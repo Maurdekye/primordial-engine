@@ -94,6 +94,25 @@ jobs:
           set -euo pipefail
           ${{ matrix.py }} -I scripts/release/fetch_deps.py ${{ matrix.platform }} "$RUNNER_TEMP/deps" | tee "$RUNNER_TEMP/deps.txt"
           echo "PE_KIT_EXTRA=$(tail -1 "$RUNNER_TEMP/deps.txt")" >> "$GITHUB_ENV"
+      - name: libopus, when the commit has voice (built here from Xiph's tarball; its SHA-256 is pe-app's pin)
+        run: |
+          set -euo pipefail
+          t=$(cygpath -u "$RUNNER_TEMP" 2> /dev/null || printf %s "$RUNNER_TEMP")
+          [ -f scripts/voice/build-libopus.sh ] || { echo "no scripts/voice/build-libopus.sh at this commit: no libopus"; exit 0; }
+          tarball=$(${{ matrix.py }} -I scripts/release/fetch_deps.py --source opus "$t/opus-src" | tail -1)
+          if [ "$RUNNER_OS" = Windows ]; then
+            # The runner's Visual Studio, wherever its image keeps it (build-libopus.sh reads PE_VS_ROOT).
+            vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+            export PE_VS_ROOT=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
+            name=opus.dll
+          else
+            name=libopus.so.0
+          fi
+          bash scripts/voice/build-libopus.sh "$tarball" "$t/opus" "$(nproc)"
+          cat "$t/opus/libopus-build.txt"
+          # pe-app's build reads PE_LIBOPUS_SHA256 in place of its committed pin, so it loads exactly these bytes.
+          echo "PE_LIBOPUS_SHA256=$(sha256sum "$t/opus/$name" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "PE_KIT_EXTRA=$PE_KIT_EXTRA $t/opus/$name $t/opus/LICENSE-libopus.txt $t/opus/libopus-build.txt" >> "$GITHUB_ENV"
       - name: Build the kit (scripts/friend-kit)
         run: |
           set -euo pipefail
@@ -132,6 +151,10 @@ jobs:
           [[ $first =~ ^pe-app\ $VERSION,\ sources\ [0-9a-f]+\ \(commit\ ${COMMIT:0:12}\)$ ]] \
             || { echo "::error::unexpected first line: $first"; exit 1; }
           echo "$first" > "$t/kit/first-line.txt"
+          if [ -n "${PE_LIBOPUS_SHA256:-}" ]; then
+            grep -a -q -F "$PE_LIBOPUS_SHA256" "$exe" || { echo "::error::pe-app doesn't hold the libopus pin it was built with"; exit 1; }
+            echo "pe-app pins the libopus built here ($PE_LIBOPUS_SHA256)"
+          fi
           if [ -s "$s/steam-audio.log" ]; then echo "Steam Audio wrote its metrics log"; else echo "no Steam Audio log (no audio device on the runner?)"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -176,7 +199,7 @@ jobs:
           features=$({ sed -e 's/#.*//' scripts/friend-kit/features.txt 2>/dev/null || true; } | xargs)
           with=()
           [[ " $features " != *" steam-audio-trial "* ]] || with+=(--with steam-audio)
-          grep -q "LICENSE-libopus" scripts/release/deps.txt && with+=(--with libopus)
+          if tar -tzf kits/kit-linux-x64/kit.tar.gz | grep -q "/LICENSE-libopus.txt$"; then with+=(--with libopus); fi
           pf=$(for f in $features; do printf 'pe-app/%s,' "$f"; done); pf=${pf%,}
           out=release-v$VERSION
           mkdir -p "$out"

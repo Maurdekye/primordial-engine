@@ -1,7 +1,9 @@
 """Fetches a platform's run-time libraries and notices (scripts/release/deps.txt), checking every SHA-256.
 
 usage: python -I scripts/release/fetch_deps.py <platform> <out dir> [--cache <dir>]
-  <platform>  windows-x64 or linux-x64.
+       python -I scripts/release/fetch_deps.py --source <name> <out dir> [--cache <dir>]
+  <platform>  windows-x64 or linux-x64: that platform's kit files.
+  --source    one source as it is downloaded (e.g. a tarball something is built from), under its URL's name.
   --cache     keep the downloads here and reuse one whose SHA-256 matches (default: <out dir>/.downloads).
 Prints each file it wrote with its SHA-256, and, last, the files as one space-separated line (for PE_KIT_EXTRA).
 Exit 0 when every file is written and matches, 1 on a mismatch, 2 on any other error. Nothing unchecked is left
@@ -72,11 +74,27 @@ def main():
         i = args.index("--cache")
         cache = args[i + 1] if i + 1 < len(args) else die("--cache needs a folder")
         del args[i:i + 2]
-    if len(args) != 2:
-        die("usage: fetch_deps.py <platform> <out dir> [--cache <dir>]")
-    platform, out = args
+    source = None
+    if args[:1] == ["--source"]:
+        source = args[1] if len(args) > 1 else die("--source needs a name")
+        args = args[2:]
+    if len(args) != (1 if source else 2):
+        die("usage: fetch_deps.py <platform> <out dir> | --source <name> <out dir>  [--cache <dir>]")
+    platform, out = (None, args[0]) if source else args
     cache = cache or os.path.join(out, ".downloads")
     sources, files = read_deps()
+    if source:
+        if source not in sources:
+            die(f"deps.txt has no source {source}")
+        url, want = sources[source]
+        data = download(source, url, want, cache)
+        path = os.path.join(out, url.rsplit("/", 1)[1])
+        os.makedirs(out, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        print(f"{want}  {os.path.basename(path)}")
+        print(path.replace(os.sep, "/"))
+        return
     mine = [f for f in files if f[0] == platform]
     if not mine:
         die(f"deps.txt has no file for {platform}")
