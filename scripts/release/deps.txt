@@ -1,0 +1,18 @@
+# The run-time libraries a release kit carries beside pe-app, and their notices: never in Git, fetched by
+# scripts/release/fetch_deps.py from their makers' own releases, and checked by SHA-256 before anything is used.
+#
+# source <name> <url> <sha256>        a download, checked whole
+# file <platform> <source> <member> <sha256>
+#                                     a file of the kit: the source itself (member "."), or a member of its zip,
+#                                     named in the kit by the member's last path part
+# <platform> is windows-x64 or linux-x64. pe-app pins the libraries' own SHA-256 too, and refuses other bytes.
+
+# Valve Steam Audio 4.8.1, unmodified (docs/steam-audio-trial.md; Apache-2.0).
+source steamaudio https://github.com/ValveSoftware/steam-audio/releases/download/v4.8.1/steamaudio_4.8.1.zip 4a0aa5ec1176f38f0b0993a37c2259d9e86f27e22d5e24f83ec4c3cb9a1d5449
+source steamaudio-license https://raw.githubusercontent.com/ValveSoftware/steam-audio/v4.8.1/LICENSE.md cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+file windows-x64 steamaudio steamaudio/lib/windows-x64/phonon.dll ca3dbc01dbc24492717011e80f6a51404ca143ae344ca660971d2c983f1e058d
+file linux-x64 steamaudio steamaudio/lib/linux-x64/libphonon.so faf7c4d69e0f104366f6553cda38d3f946f761f7db223baf12663f6fbf2387da
+file windows-x64 steamaudio steamaudio/THIRDPARTY.md a95e143e7d2466e82a28d6680c7287d9fc7d772136c323ab538a6d24472e70f0
+file linux-x64 steamaudio steamaudio/THIRDPARTY.md a95e143e7d2466e82a28d6680c7287d9fc7d772136c323ab538a6d24472e70f0
+file windows-x64 steamaudio-license . cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+file linux-x64 steamaudio-license . cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30

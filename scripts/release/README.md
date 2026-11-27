@@ -3,9 +3,16 @@
 A public release is built from one commit of main, in four steps. Nothing reaches GitHub before the last one,
 and the last one runs only on the user's go.
 
+Steps 1 to 3 run in the `release` workflow (`.github/workflows/release.yml`, started by hand with the commit
+and the version) on GitHub's hosted runners, so the binaries name only the runners' folders. It builds,
+smoke-checks (pe-app headless for five seconds; both kits must print the same build id), stages and scans, and
+keeps the result as the workflow artifact `release-v<x.y.z>`. Its token only reads: it creates no tag, release
+or draft. Step 4 runs on the publisher's machine, on the downloaded artifact.
+
 1. **Kits.** `scripts/friend-kit/build-windows.sh` and `build-linux.sh` build the Windows and Linux kits from
    the commit, with the release's features (`scripts/friend-kit/features.txt`) and the run-time libraries the
-   features need.
+   features need. `fetch_deps.py` fetches those from their makers' releases (`deps.txt`) and checks each file's
+   SHA-256.
 2. **Notices.** `python -I scripts/release/notices.py <out.md> <audit.txt> --features <list> [--with <name>]...`
    writes THIRD-PARTY-NOTICES.md from cargo metadata, for pe-app's normal dependencies on Windows and Linux x64,
    plus `notices-extra.md` (the embedded font, the run-time libraries, the standard licence texts). It exits 1
