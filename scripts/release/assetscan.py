@@ -1,0 +1,164 @@
+"""Scans a release's archives, every file inside them, for what must not be published.
+
+It FAILS on:
+  - the publication terms (scripts/publish_check.sh's term file: names of people and machines, network
+    addresses, workspace paths; the list itself is local and never in the repository);
+  - a user profile path (C:\\Users\\<name>, /c/Users/<name>, /home/<name>, /Users/<name>) naming a real user;
+  - a mail id of the team's (m and 12 hex digits, standing alone);
+  - an e-mail address outside the licence and notice files (where crate authors' addresses belong);
+  - a tailnet address (the shared address space of RFC 6598) or a .ts.net name.
+It NOTES, without failing, the absolute build paths a binary keeps (a drive path, /mnt/<drive>, /var/tmp): cargo
+records the crate folders it compiled, and a review reads them to confirm they name nothing private.
+
+usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--allow <file>] <archive>...
+  --terms    the term file (default: $PE_PUBLISH_TERMS, else scripts/publish_terms.local).
+  --no-terms run without one (a machine with no local term file); the scan says so.
+  --allow    hits to accept, one per line, # comments: each the token a FAIL line shows (the match with the
+             printable, non-space bytes around it), such as a third-party author's address or a byte run in a
+             binary that only looks like a term. Keep it beside the term file, out of the repository.
+A FAIL line shows the token, term matches included, so the output is for the local review only; never paste it
+into anything public.
+Exit 0 when nothing fails, 1 when something does, 2 on an error.
+"""
+import os
+import re
+import sys
+import tarfile
+import zipfile
+from collections import Counter, defaultdict
+
+GENERIC_USERS = {"public", "default", "default user", "all users", "<user>", "user", "username", "runner",
+                 "runneradmin", "x", "you", "me", "bob", "alice"}
+PROFILE = re.compile(rb"(?i)(?:(?<![A-Za-z0-9])[a-z]:[\\/]+users|/c/users|(?<![A-Za-z0-9])/home|"
+                     rb"(?<![A-Za-z0-9])/Users)[\\/]+([A-Za-z0-9_.<> -]{1,40}?)(?=[\\/\x00\"' ]|$)")
+FAILS = {
+    "mail id": re.compile(rb"(?<![0-9A-Za-z_])m[0-9a-f]{12}(?![0-9A-Za-z_])"),
+    "e-mail": re.compile(rb"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"),
+    "tailnet address": re.compile(rb"(?<![0-9.])100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9])"),
+    "tailnet name": re.compile(rb"(?i)\.ts\.net\b"),
+}
+NOTES = {
+    "drive path": re.compile(rb"(?<![A-Za-z0-9])[A-Za-z]:[\\/]+[A-Za-z0-9_.-]+(?:[\\/]+[A-Za-z0-9_.-]+){0,3}"),
+    "/mnt path": re.compile(rb"/mnt/[a-z]/[A-Za-z0-9_./-]{0,60}"),
+    "/var/tmp path": re.compile(rb"/var/tmp/[A-Za-z0-9_./-]{0,60}"),
+}
+# Files where crate and library authors' addresses are expected.
+LICENCE_FILE = re.compile(r"(?i)^(THIRD-PARTY-NOTICES\.md|THIRDPARTY\.md|LICENSE[^/]*|COPYING[^/]*|NOTICE[^/]*)$")
+BOUNDS = {"word": (rb"(?<![A-Za-z0-9_])", rb"(?![A-Za-z0-9_])"), "start": (rb"(?<![A-Za-z])", b"")}
+
+
+def die(msg):
+    print(f"assetscan: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def token(data, m):
+    """The match with the printable, non-space bytes around it (at most 80 on each side): what a hit is reported
+    and allowed by."""
+    a, b = m.start(), m.end()
+    while a > 0 and m.start() - a < 80 and 0x21 <= data[a - 1] <= 0x7e:
+        a -= 1
+    while b < len(data) and b - m.end() < 80 and 0x21 <= data[b] <= 0x7e:
+        b += 1
+    return data[a:b]
+
+
+def show(text):
+    return repr(text.decode("utf-8", "replace"))
+
+
+def load_terms(path):
+    terms = []
+    for line in open(path, encoding="utf-8").read().splitlines():
+        line = line.rstrip("\r")
+        if not line or line.startswith("#"):
+            continue
+        kind, _, text = line.partition(" ")
+        if kind not in ("fixed", "word", "start") or not text:
+            die(f"bad line in the term file: {line}")
+        before, after = BOUNDS.get(kind, (b"", b""))
+        terms.append((f"{kind} term #{len(terms) + 1}", re.compile(before + re.escape(text.encode()) + after, re.I)))
+    if not terms:
+        die("the term file holds no terms")
+    return terms
+
+
+def members(path):
+    if path.endswith((".tar.gz", ".tgz", ".tar")):
+        with tarfile.open(path) as t:
+            for m in t.getmembers():
+                if m.isfile():
+                    yield m.name, t.extractfile(m).read()
+    elif path.endswith(".zip"):
+        with zipfile.ZipFile(path) as z:
+            for i in z.infolist():
+                if not i.is_dir():
+                    yield i.filename, z.read(i)
+    else:
+        die(f"{path}: not a .tar.gz or .zip")
+
+
+def main():
+    args = sys.argv[1:]
+    terms_path, no_terms, allow_path, archives = os.environ.get("PE_PUBLISH_TERMS"), False, None, []
+    while args:
+        a = args.pop(0)
+        if a == "--terms":
+            terms_path = args.pop(0) if args else die("--terms needs a file")
+        elif a == "--no-terms":
+            no_terms = True
+        elif a == "--allow":
+            allow_path = args.pop(0) if args else die("--allow needs a file")
+        else:
+            archives.append(a)
+    if not archives:
+        die("usage: assetscan.py [--terms <file>] [--no-terms] [--allow <file>] <archive>...")
+    terms = []
+    if not no_terms:
+        terms_path = terms_path or os.path.join(os.path.dirname(__file__), "..", "publish_terms.local")
+        if not os.path.isfile(terms_path):
+            die(f"no term file at {terms_path} (give --terms, or --no-terms to scan without)")
+        terms = load_terms(terms_path)
+    allowed = set()
+    if allow_path:
+        allowed = {l.strip().encode() for l in open(allow_path, encoding="utf-8") if l.strip() and not l.startswith("#")}
+
+    failed, notes, files = 0, defaultdict(Counter), 0
+    for archive in archives:
+        for name, data in members(archive):
+            files += 1
+            base = name.rsplit("/", 1)[-1]
+            hits = []
+            for label, rx in terms:
+                found = Counter(token(data, m) for m in rx.finditer(data))
+                for text, n in found.most_common():
+                    if text not in allowed:
+                        hits.append(f"{label}: {show(text)} x{n}")
+            for m in PROFILE.finditer(data):
+                user = m.group(1).strip().decode("utf-8", "replace")
+                if user.lower() not in GENERIC_USERS and token(data, m) not in allowed:
+                    hits.append(f"user profile path: {show(token(data, m))}")
+            for label, rx in FAILS.items():
+                if label == "e-mail" and LICENCE_FILE.match(base):
+                    continue
+                found = Counter(token(data, m) for m in rx.finditer(data))
+                for text, n in found.most_common():
+                    if text not in allowed:
+                        hits.append(f"{label}: {show(text)} x{n}")
+            for label, rx in NOTES.items():
+                for m in rx.finditer(data):
+                    notes[label][m.group(0)[:70].decode("utf-8", "replace")] += 1
+            for h in hits:
+                print(f"FAIL {os.path.basename(archive)}: {name}: {h}")
+            failed += bool(hits)
+    for label, c in notes.items():
+        print(f"NOTE {label}: {sum(c.values())} matches, {len(c)} distinct; most common:")
+        for text, n in c.most_common(8):
+            print(f"       {n:5}  {text}")
+    print(f"assetscan: {files} files in {len(archives)} archive(s); {'no term file' if no_terms else f'{len(terms)} terms'}; "
+          f"{'FAIL: ' + str(failed) + ' file(s)' if failed else 'PASS'}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
