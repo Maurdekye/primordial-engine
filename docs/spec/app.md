@@ -408,12 +408,25 @@ ruling for drawing the world.
 - **Why.** Under Present the world was drawn at the engine's present and the head, hands and held objects at photon
   time, 46 ms ahead. A ball let go jumped back by that lead × its speed (render.md 8, D4).
 - **The display lead** (`crate::shown::DisplayLead`): the VR sink records each drawn frame's lead under Shown (the
-  runtime's predicted display time minus now). The simulation thread takes its 95th percentile over 2 s, so a few
-  late frames don't move the present. With no frame for 2 s (no XR session, the headset off) it has none.
-- **The shown present** `p_s = clock.frame_at(now + ahead)`, with `ahead` = the lead less the session's delay (never
-  below 0) + one simulation period + 5 ms, the publication's margin (`shown::ahead_ns`); `p` itself with no lead. A
-  view's time is its frame's end, so until the next tick's view is out, every display frame's moment lies before the
-  newest view's, and VR interpolates instead of guessing (render.md 7, Shown).
+  runtime's predicted display time minus now). The simulation thread reads the newest display time recorded in the
+  last 2 s, capped at now + the leads' 95th percentile over those 2 s + a 72 Hz display period, and at now + 150 ms
+  whatever the leads (`DisplayLead::newest`, `MAX_LEAD_NS`; the percentile alone misses a resume's first outlier), so one outlier (a display time 200 ms out after a stall or a resume) doesn't push the
+  shown present, which never steps back, and own stamps with it, that far ahead. With no frame for 2 s (no XR
+  session, the headset off) it has none.
+- **The shown present** (the user's direction of 2026-11-27, "remove the lookahead while finding a separate way of
+  avoiding rollbacks in solo play"; @item:primordial-engine/remove-the-hand-pose-lookahead-and-avoid-solo-ro): the
+  last frame that ends by the newest recorded display time less the session's delay,
+  `p_s = clock.frame_at(newest − delay) − 1` (`DisplayLead::newest`, `shown::shown_target`), never below `p` and
+  never below the last `p_s`; `p` itself with no display time for 2 s. The newest display time is the newest hand
+  sample's (pe-xr locates the hands for a frame before it is drawn), so every hand the simulation reads lies inside
+  pe-xr's ring, interpolated: no pose of this member's is a forecast of ours, only the runtime's own (xr.md 6.2). Until
+  2026-11-27 it ran one simulation period and 5 ms further, reading up to about 40 ms past the newest sample, which
+  pe-xr extrapolated: every quick stop then overshot by that time × the speed. The display now draws up to about a
+  simulation period and a display period past the newest view, extrapolating there (render.md 7, Shown).
+- **No own entry goes into a frame already stepped:** a stamp is at least the replica's next frame. The shown present
+  can hold for a tick (the present moves on as the lead shrinks by a frame); hand entries then wait for a new one
+  (`fresh`), and an edit, a `Leave` or an `Admit` goes in at the next frame. Before this, such an edit was a solo
+  rollback with no other member's input (the 11-27 host's nine, each a spawn).
 - **What moves to `p_s`:** step 2 (the hands at the end of `p_s`, stamps from `p_s` through stamp-ahead, which
   still stacks a slow link's lead on top and never steps a stamp down), and step 4 (`drive` to `p_s`). The grasp is
   never forecast: pe-xr's ring gives the pose at the predicted display time and the grip read now (xr.md 6.2), so a
@@ -427,9 +440,14 @@ ruling for drawing the world.
 - **Sounds and haptics** wait until the drawn time reaches their frame (render.md 8, D6).
 - **The end line:** `SimStats::shown_ahead`, `largest_shown_ahead` (frames) and `ticks_shown_ahead`.
 - **Measured** [V, fake clock, pe-app's tests]:
-  - Solo, a perfect forecast and a 46 ms lead at 144 Hz (`solo_play_on_the_shown_present_draws_every_frame_between_
-    simulated_ones`): no correction, no extrapolation miss, no cue, no frame past the newest view, and the ball
-    leaves the drawn hand 2.6 mm from it.
+  - Solo, a perfect forecast and a 46 ms lead at 144 Hz (`solo_play_on_the_shown_present_never_corrects_or_cues`): no
+    correction, no extrapolation miss and no cue; the display is past the newest view on most frames (by design), and
+    the ball leaves the drawn hand 3.2 cm from it at the launch's 3.8 m/s (2.6 mm when the
+    simulation ran a period ahead; 17 cm before B).
+  - Solo, a hard stop at 3 m/s with pe-xr's ring fed 46 ms ahead (`solo_a_hard_stop_reads_no_forecast_hand_and_does_
+    not_overshoot`): no hand read past the newest sample, no rollback, and 0.0 cm overshoot.
+  - Solo, a lead falling from 46 to 5 ms with an edit every third frame
+    (`solo_a_falling_display_lead_never_rolls_back`): no rollback; one on the code before.
   - The cost of never forecasting a grasp: the release goes in about 90 ms after the real opening, so a hand already
     slowing carries the ball on. In that test (4 m/s, opened at the peak, slowing at 25 m/s²) it left at 2.61 m/s.
   - Mixed leads on a 20 ms one-way link (`mixed_display_leads_agree_on_the_race_and_the_world`): with one member

@@ -1,13 +1,15 @@
 //! B: the local simulation runs at the moment the headset shows (app.md 3, render.md 7;
 //! @item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he; the user 2026-11-19).
 //!
-//! The XR thread measures each drawn frame's display lead: the runtime's predicted display time minus now
-//! ([`DisplayLead::record`]). The simulation thread takes a slow-moving high percentile of it ([`DisplayLead::p95`])
-//! and runs its shown present that far ahead of the present, plus one simulation period and the publication's delay
-//! ([`ahead_ns`]): stamps, hand samples and the replica's target move there, while agreement stays on the group
-//! clock. The period and the delay let the display interpolate inside simulated frames instead of guessing past them:
-//! the simulation ticks once a period, and until its next view is out, every display frame's moment must still lie
-//! before the newest view's (a view's time is the end of the frame it stepped, app.md 3).
+//! The XR thread records each drawn frame's predicted display time ([`DisplayLead::record`]): pe-xr has located the
+//! hands for that moment and put them in the hand ring before the frame is drawn, so the newest one is the newest hand
+//! sample's time. The simulation thread runs its shown present up to the last frame that ends at or before it, less
+//! the `delay` setting ([`shown_target`]): stamps, hand samples and the replica's target move there, while agreement
+//! stays on the group clock. Every hand the simulation reads then lies inside the ring, interpolated and never
+//! extrapolated, so no pose of this member's is a forecast of ours, only the runtime's own
+//! (@item:primordial-engine/remove-the-hand-pose-lookahead-and-avoid-solo-ro; the user 2026-11-27). The display draws
+//! the moment the headset shows, which lies up to about a simulation period and a display period past the newest view:
+//! the display layer extrapolates there and counts it (render.md 7).
 //!
 //! Without an XR session nothing is recorded and the shown present is the present.
 
@@ -25,6 +27,12 @@ pub const WINDOW: Duration = Duration::from_secs(2);
 #[derive(Debug, Default)]
 pub struct DisplayLead {
     samples: Mutex<VecDeque<(HostTime, i64)>>,
+}
+
+/// The host time the shown present may reach: the newest predicted display time less `delay`. A frame `f` is inside
+/// it when its end, `f + 1`'s first nanosecond, is at or before it.
+pub fn shown_target(newest: HostTime, delay: Duration) -> HostTime {
+    HostTime(newest.0.saturating_sub(i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX)))
 }
 
 impl DisplayLead {
@@ -50,22 +58,37 @@ impl DisplayLead {
         leads.sort_unstable();
         Some(leads[(leads.len() * 95 / 100).min(leads.len() - 1)])
     }
+
+    /// The newest predicted display time recorded within [`WINDOW`] of `now` (the newest hand sample's time), never
+    /// more than [`DisplayLead::p95`] plus [`SPIKE_SLACK_NS`] past `now`, nor [`MAX_LEAD_NS`] (the p95 is the largest
+    /// sample while the window holds fewer than 20, so on a resume it alone can't catch a first outlier): `None` with
+    /// none, so the shown present falls back to the present. The cap (@coordinator-opus's ruling on @engine-architect's
+    /// L1) keeps one outlier, such as a display time 200 ms out after a stall or a resume, from moving the shown
+    /// present, which never steps back and would hold that far ahead, own stamps with it, until the present caught up.
+    /// Under the cap the hands read are still inside the ring (the newest sample is past it).
+    pub fn newest(&self, now: HostTime) -> Option<HostTime> {
+        let cap = now.0.saturating_add(self.p95(now)?.saturating_add(SPIKE_SLACK_NS).min(MAX_LEAD_NS));
+        let s = self.samples.lock().ok()?;
+        let oldest = now.0.saturating_sub(window_ns());
+        s.iter()
+            .filter(|&&(t, _)| t.0 >= oldest)
+            .map(|&(t, l)| t.0.saturating_add(l))
+            .max()
+            .map(|t| HostTime(t.min(cap)))
+    }
 }
+
+/// How far past the leads' 95th percentile [`DisplayLead::newest`] may reach: one display period at the slowest rate
+/// a headset runs (72 Hz), since `now` can be up to a display period past the newest record.
+pub const SPIKE_SLACK_NS: i64 = 1_000_000_000 / 72;
+
+/// The furthest past `now` [`DisplayLead::newest`] ever reaches, whatever the leads: above any runtime's photon lead
+/// [I: SteamVR and Oculus ~40-50 ms, WiVRn's streamed lead under 100 ms]. A lead past it only runs the shown present
+/// less far ahead; the hands read stay inside the ring.
+pub const MAX_LEAD_NS: i64 = 150_000_000;
 
 fn window_ns() -> i64 {
     i64::try_from(WINDOW.as_nanos()).unwrap_or(i64::MAX)
-}
-
-/// The most a tick takes to publish its view after its frame's time, in nanoseconds, for [`ahead_ns`] [I: a tick of
-/// M1's 200-ball pit steps in a few milliseconds].
-pub const PUBLISH_MARGIN_NS: i64 = 5_000_000;
-
-/// How far ahead of the present the simulation runs, in nanoseconds: the display lead less the `delay` setting, never
-/// below zero, plus one simulation period of `period_ns` and [`PUBLISH_MARGIN_NS`], so the display interpolates; 0 with
-/// no display lead.
-pub fn ahead_ns(lead_ns: Option<i64>, delay: Duration, period_ns: i64) -> i64 {
-    let delay = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
-    lead_ns.map_or(0, |l| l.saturating_sub(delay).max(0) + period_ns + PUBLISH_MARGIN_NS)
 }
 
 #[cfg(test)]
@@ -96,12 +119,41 @@ mod tests {
     }
 
     #[test]
-    fn the_simulation_runs_the_lead_less_the_delay_plus_a_period_and_the_publication_ahead() {
-        let period = 16_666_667;
-        let extra = period + PUBLISH_MARGIN_NS;
-        assert_eq!(ahead_ns(None, Duration::ZERO, period), 0, "no headset, no lead");
-        assert_eq!(ahead_ns(Some(46 * MS), Duration::ZERO, period), 46 * MS + extra);
-        assert_eq!(ahead_ns(Some(46 * MS), Duration::from_millis(20), period), 26 * MS + extra);
-        assert_eq!(ahead_ns(Some(46 * MS), Duration::from_millis(60), period), extra, "never below the present");
+    fn the_newest_display_time_is_the_latest_recorded_less_the_delay() {
+        let lead = DisplayLead::default();
+        assert_eq!(lead.newest(HostTime(0)), None, "no headset");
+        lead.record(HostTime(100 * MS), 46 * MS);
+        // A falling lead: the newest moment never goes back.
+        lead.record(HostTime(107 * MS), 5 * MS);
+        assert_eq!(lead.newest(HostTime(107 * MS)), Some(HostTime(146 * MS)));
+        lead.record(HostTime(150 * MS), 5 * MS);
+        assert_eq!(lead.newest(HostTime(150 * MS)), Some(HostTime(155 * MS)));
+        assert_eq!(shown_target(HostTime(155 * MS), Duration::from_millis(20)), HostTime(135 * MS));
+        assert_eq!(lead.newest(HostTime(150 * MS + 2_001 * MS)), None, "the headset off");
+    }
+
+    /// L1: one display time 200 ms out (after a stall or a resume) among a steady 46 ms lead moves the newest only
+    /// to the 95th percentile plus a slow display period past now, not 200 ms.
+    #[test]
+    fn one_lead_outlier_does_not_move_the_newest_display_time() {
+        let lead = DisplayLead::default();
+        let period = 7 * MS;
+        for k in 0..100 {
+            lead.record(HostTime(k * period), 46 * MS);
+        }
+        let now = HostTime(100 * period);
+        lead.record(now, 200 * MS);
+        let newest = lead.newest(now).expect("recorded");
+        assert_eq!(newest, HostTime(now.0 + 46 * MS + SPIKE_SLACK_NS), "capped, not 200 ms out");
+        // A steady lead is never capped: the newest is the last record's display time.
+        let steady = DisplayLead::default();
+        for k in 0..100 {
+            steady.record(HostTime(k * period), 46 * MS);
+        }
+        assert_eq!(steady.newest(HostTime(99 * period + 3 * MS)), Some(HostTime(99 * period + 46 * MS)));
+        // A resume after the window emptied: the first display time is the whole window (its own p95), 200 ms out.
+        let resumed = DisplayLead::default();
+        resumed.record(HostTime(0), 200 * MS);
+        assert_eq!(resumed.newest(HostTime(0)), Some(HostTime(MAX_LEAD_NS)), "the absolute bound holds");
     }
 }

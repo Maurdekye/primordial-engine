@@ -573,8 +573,9 @@ samples, and the rig follows the body (L2, L3).
   and otherwise returns the newest sample as it is. For a time older than the ring (after a stall, while the
   simulation catches up), it returns the oldest sample it holds, and counts it.
 - **Sampling time: the simulation runs at the moment shown** (option B, the user's go and ruling, @item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he). pe-app steps the local
-  simulation ahead of the clock by the display lead, so its present is the time the headset shows, and asks for
-  hands up to about two simulation periods past the newest sample; it sets that as the lookahead. So each focused
+  simulation ahead of the clock up to the newest sample's time, never past it (since 2026-11-27,
+  @item:primordial-engine/remove-the-hand-pose-lookahead-and-avoid-solo-ro), so it never reads past the newest
+  sample and sets no lookahead: the runtime's prediction is the only one. So each focused
   display frame pe-xr reads each hand twice for the ring:
   - **at the predicted display time,** for the sample's pose, its velocities and its `sampled_at`: the same
     prediction the frame draws. Entries therefore carry poses predicted to the frame's display time.
@@ -594,8 +595,7 @@ samples, and the rig follows the body (L2, L3).
   thread, and the last reference to an old one may be freed on the simulation thread [I: small, at about 240
   allocations a second]. A fixed-size ring with a sequence counter would remove it. [R coordinator,
   after @fable-reviewer:] the ring stays behind its own small type (`HandRing`, `ring.rs`), so a swap touches one
-  file. **The switch-over threshold** is any sample older than one display period (plus the lookahead, once pe-app
-  sets one, since its reads run that far past the newest sample by design). It is judged by the tail: the ring
+  file. **The switch-over threshold** is any sample older than one display period. It is judged by the tail: the ring
   records every read's sample age (how far the asked time is past the newest sample) in a lock-free histogram with
   its exact maximum, and a run of several minutes with a build running alongside reports the max and p99.9 age with
   the frame time. That run belongs to the headset test (section 10.4).

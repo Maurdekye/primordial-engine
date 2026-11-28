@@ -566,10 +566,13 @@ pub struct Sim {
     lead: Option<crate::stamp::StampLead>,
     /// Stamp-ahead's speed test (app.md 3.2): whether a hand moves, which slows the lead's shedding.
     motion: crate::stamp::Motion,
-    /// B (app.md 3, [`crate::shown`]): the display lead the XR thread measures. The shown present runs it, less the
-    /// session's delay, plus a period and the publication's margin ahead of the present. `None` (the default) and an
-    /// empty lead keep it at the present.
+    /// B (app.md 3, [`crate::shown`]): the display times the XR thread records. The shown present runs to the last
+    /// frame that ends by the newest (capped against a spike), less the session's delay. `None` (the default) and an
+    /// empty record keep it at the present.
     shown: Option<Arc<crate::shown::DisplayLead>>,
+    /// The last shown present: the next is never below it, so this member's own entries never land in a frame already
+    /// simulated (@item:primordial-engine/remove-the-hand-pose-lookahead-and-avoid-solo-ro).
+    shown_floor: Frame,
     /// The session's delay (the genesis record's `display_delay_ms`; the user's "one per session"), 0 by default.
     display_delay: Duration,
     /// The network (S4): pe-net's handle, or a test's in-process network. `None` is a world alone.
@@ -948,6 +951,7 @@ impl Sim {
             lead,
             motion,
             shown: None,
+            shown_floor: Frame(0),
             display_delay: Duration::ZERO,
             net: None,
             net_hook: None,
@@ -1037,8 +1041,8 @@ impl Sim {
         self
     }
 
-    /// B (app.md 3, [`crate::shown`]): run the shown present ahead by `lead`'s percentile, less the session's delay,
-    /// plus a period and the publication's margin, whenever the XR thread records one.
+    /// B (app.md 3, [`crate::shown`]): run the shown present to the last frame that ends by `lead`'s newest display
+    /// time (the newest hand sample's), less the session's delay, whenever the XR thread records one.
     pub fn with_shown(mut self, lead: Arc<crate::shown::DisplayLead>) -> Sim {
         self.shown = Some(lead);
         self
@@ -1933,6 +1937,10 @@ impl Sim {
             }
             _ => (ps, None),
         };
+        // Never into a frame already stepped: while the shown present holds (the present moved on as the lead shrank by
+        // a frame) an edit, a `Leave` or an `Admit` stamped at it would be stepped again, a rollback with no one else's
+        // input (the 11-27 host's solo ones). Hand entries wait for a new shown present instead (`fresh`).
+        let stamp = stamp.max(self.replica.frame());
         // The graceful quit (app.md 4): once asked, this member's `Leave` goes out first in the frame, at the frame's
         // stamp (never below the chain's last, which a lead may hold above the present), and it is the chain's last
         // entry. No edit or hand entry follows it, and an edit still queued is refused as agreement would refuse it.
@@ -2397,13 +2405,19 @@ impl Sim {
         Some((p, report))
     }
 
-    /// B's shown present for the present `p` at `now` (app.md 3, [`crate::shown`]): `p` itself without a display lead.
+    /// B's shown present for the present `p` at `now` (app.md 3, [`crate::shown`]): the last frame that ends at or
+    /// before the newest hand sample (less the delay setting), so its hands are read inside the ring and never
+    /// forecast; `p` itself without an XR session, and never below either.
     fn shown_present(&mut self, p: Frame, now: HostTime) -> Frame {
-        let Some(lead) = &self.shown else { return p };
-        let period = i64::try_from(1_000_000_000 / u64::from(self.clock.rate_hz().max(1))).unwrap_or(i64::MAX);
-        let ahead = crate::shown::ahead_ns(lead.p95(now), self.display_delay, period);
-        let ps =
-            if ahead > 0 { self.clock.frame_at(HostTime(now.0.saturating_add(ahead))).unwrap_or(p).max(p) } else { p };
+        let newest = self.shown.as_ref().and_then(|lead| lead.newest(now));
+        let ps = newest
+            .map(|t| crate::shown::shown_target(t, self.display_delay))
+            .and_then(|t| self.clock.frame_at(t))
+            .map_or(p, |f| Frame(f.0.saturating_sub(1)).max(p));
+        // Never back below the last: a falling lead would put this member's next entries (an edit while the hands are
+        // still) into frames already stepped, a rollback with no one else's input (the 11-27 host's solo ones).
+        let ps = ps.max(self.shown_floor);
+        self.shown_floor = ps;
         self.stats.shown_ahead = ps.0 - p.0;
         self.stats.largest_shown_ahead = self.stats.largest_shown_ahead.max(self.stats.shown_ahead);
         self.stats.ticks_shown_ahead += u64::from(ps > p);
@@ -4025,9 +4039,9 @@ pub(crate) mod tests {
         assert_eq!(s.stats().hands[1].releases, 1, "only the first open sent a Release");
     }
 
-    /// B's shown present (app.md 3, [`crate::shown`]): while the XR thread records a display lead, the replica runs the
-    /// lead plus two periods ahead of the present, and this member's hand entries are stamped there. With no lead for
-    /// two seconds it falls back to the present, and no stamp ever steps down.
+    /// B's shown present (app.md 3, [`crate::shown`]): while the XR thread records display times, the replica runs to
+    /// the last frame that ends by the newest (the newest hand sample's time), and this member's hand entries are
+    /// stamped there. With none for two seconds it falls back to the present, and no stamp ever steps down.
     #[test]
     fn a_display_lead_runs_the_shown_present_ahead_and_stamps_there() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -4042,15 +4056,16 @@ pub(crate) mod tests {
         assert_eq!(s.stats().shown_ahead, 0, "no headset: the present");
         let mut stamps = Vec::new();
         for _ in 0..60 {
-            lead.record(clock.host_time_of(Frame(f)), 46_000_000);
+            lead.record(clock.host_time_of(Frame(f + 1)), 46_000_000);
             run_frames(&mut s, &clock, &mut f, 1);
             stamps.push(s.local.as_ref().expect("local").chain.last_stamp());
         }
-        // 46 ms plus a 60 Hz period and the publication's 5 ms is 67.7 ms: 4 whole frames past each frame's start.
-        assert_eq!((s.stats().shown_ahead, s.stats().largest_shown_ahead), (4, 4));
+        // The newest sample is 46 ms past the tick's frame start, 2.76 periods at 60 Hz: frame p + 1 is the last that
+        // ends by it (p + 2's start is 33.3 ms in), so the shown present is one frame ahead, with no hand forecast.
+        assert_eq!((s.stats().shown_ahead, s.stats().largest_shown_ahead), (1, 1));
         let v = slot.newest().expect("published");
-        assert_eq!(f as i64 - v.frame.0 as i64, behind - 4, "the replica runs 4 frames further ahead");
-        assert_eq!(stamps.last().copied().flatten(), Some(Frame(f + 4)), "and the hands are stamped there");
+        assert_eq!(f as i64 - v.frame.0 as i64, behind - 1, "the replica runs 1 frame further ahead");
+        assert_eq!(stamps.last().copied().flatten(), Some(Frame(f + 1)), "and the hands are stamped there");
         // The headset off: no lead after two seconds, the present again, and the stamps never step down.
         for _ in 0..150 {
             run_frames(&mut s, &clock, &mut f, 1);
@@ -4061,15 +4076,70 @@ pub(crate) mod tests {
         assert_eq!(stamps.last().copied().flatten(), Some(Frame(f)), "back at the present");
     }
 
+    /// Solo, nothing rolls back (@item:primordial-engine/remove-the-hand-pose-lookahead-and-avoid-solo-ro; the user's
+    /// direction of 2026-11-27): while the display lead falls and jitters, the shown present holds or steps back, and an
+    /// edit made then never lands in a frame already simulated. The host's solo stretch of 11-27 rolled back "alone,
+    /// stepped again 1-4 frames back", each for its own edit; here the lead drops from 46 ms to 5 ms, then jitters,
+    /// with an edit every third frame. On the code before, one rollback.
+    #[test]
+    fn solo_a_falling_display_lead_never_rolls_back() {
+        use crate::api::{Facts, Ports};
+        use pe_api::queue::Submission;
+        use pe_world::edit::{Actor, Op, Target, Transaction};
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
+        let genesis = crate::api::snapshot_of(&*replica).expect("a pe-world replica");
+        let facts = Facts { world_name: "Pit".into(), line: LineId::origin(), rate: RATE, me: Some(me) };
+        let ports = Ports::new(genesis, facts, || {});
+        let (s, _slot) = with_replica(replica, clock.clone(), Budget::new(RATE));
+        let lead = Arc::new(crate::shown::DisplayLead::default());
+        // Still hands, as while pressing a menu button: the spawns of 11-27 were each an Edit with the hands' Inputs.
+        let mut s = s
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_api(ports.clone())
+            .with_shown(lead.clone());
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }],
+            blobs: vec![],
+        };
+        let mut f = 0;
+        run_frames(&mut s, &clock, &mut f, 30);
+        for k in 0..600u64 {
+            let ms = match k {
+                0..200 => 46,
+                200..400 => 5,
+                _ => [5, 30, 12, 46, 8][(k % 5) as usize],
+            };
+            lead.record(clock.host_time_of(Frame(f + 1)), ms * 1_000_000);
+            if k % 3 == 0 {
+                let _ = ports.queue.submit(Submission { tx: tx.clone(), base: f });
+            }
+            run_frames(&mut s, &clock, &mut f, 1);
+            for line in s.take_notices().iter().filter(|l| l.starts_with("rollback")) {
+                println!("k {k}, lead {ms} ms, shown ahead {}: {line}", s.stats().shown_ahead);
+            }
+        }
+        assert!(s.stats().largest_shown_ahead >= 1, "it did run ahead: {}", s.stats().largest_shown_ahead);
+        assert!(s.stats().edits >= 100, "the edits went in: {}", s.stats().edits);
+        assert_eq!(s.stats().phases.rollbacks, 0, "solo, never a rollback: {:?}", s.stats().phases);
+    }
+
     /// B's acceptance test (@item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he; the user's: "ideally ... zero jumps in a singleplayer session"): one member in the ball pit, its hand forecast
     /// perfectly (the pose at any time from the script) and its grasp read at the real present only, never ahead; the
     /// display drawn at a 46 ms display lead under Shown, at 144 Hz. The hand picks up the top ball, lifts it, swings it
-    /// at 4 m/s (25 m/s² up and down) and opens at the peak. Every display frame lies between two simulated frames, so
-    /// nothing is guessed: no correction, no extrapolation miss, no cue and no frame past the newest view, and the ball
-    /// leaves the drawn hand with no gap. Printed: the launch speed against the hand's peak and against its speed when
-    /// the simulation let go, which is the shown lead after the real opening (a grasp is never predicted).
+    /// at 4 m/s (25 m/s² up and down) and opens at the peak. The simulation runs only to the newest hand sample, so the
+    /// display draws up to about a simulation period and a display period past the newest view, extrapolating there
+    /// (@item:primordial-engine/remove-the-hand-pose-lookahead-and-avoid-solo-ro): still no correction, no
+    /// extrapolation miss and no cue, and the ball leaves the drawn hand within 4 cm (3.2 cm measured at the launch's
+    /// 3.8 m/s; 17 cm before B). Printed: the launch speed against the hand's peak and against its speed when the
+    /// simulation let go, which is the shown lead after the real opening (a grasp is never predicted).
     #[test]
-    fn solo_play_on_the_shown_present_draws_every_frame_between_simulated_ones() {
+    fn solo_play_on_the_shown_present_never_corrects_or_cues() {
         use std::sync::atomic::AtomicI64;
         type Path = dyn Fn(f64) -> [f32; 3] + Send + Sync;
         #[derive(Clone)]
@@ -4213,9 +4283,10 @@ pub(crate) mod tests {
             hand_speed(released),
             (released - t_open) * 1e3
         );
-        assert_eq!((c.corrections, c.extrapolation_misses, c.cues, c.drawn_past_newest), (0, 0, 0, 0), "{c:?}");
+        assert_eq!((c.corrections, c.extrapolation_misses, c.cues), (0, 0, 0), "{c:?}");
+        assert!(c.drawn_past_newest > 0, "drawn past the newest view, by design now: {c:?}");
         assert_eq!(c.hand_offs, 1, "{c:?}");
-        assert!(c.hand_off_gap_max < 0.02, "the ball leaves the drawn hand where it is: {} m", c.hand_off_gap_max);
+        assert!(c.hand_off_gap_max < 0.04, "the ball leaves the drawn hand near it: {} m", c.hand_off_gap_max);
         // The grasp is read now, never forecast, so the simulation lets go the shown lead after the real opening, on a
         // hand already slowing. The throw carries the velocity the hand had at the opening, read at the first tick
         // after it (the weak-throw fix, world-model.md 8.1), so the ball leaves at that speed, within a few percent
@@ -4227,6 +4298,81 @@ pub(crate) mod tests {
             hand_speed(opened)
         );
         assert_eq!(sim.stats().hands[1].throws, 1, "the opening went as a throw");
+    }
+
+    /// The hard stop, solo (@item:primordial-engine/remove-the-hand-pose-lookahead-and-avoid-solo-ro): the headset puts
+    /// each hand sample in pe-xr's ring at its display time, 46 ms ahead, as the XR thread does. A hand sweeps at 3 m/s
+    /// and stops dead. The simulation reads every hand inside the ring, never past its newest sample, so pe-xr never
+    /// forecasts a pose, nothing rolls back, and the simulated hand doesn't overshoot the stop (with the old run-ahead
+    /// it read about 40 ms past the newest sample and overshot by that times the speed).
+    #[test]
+    fn solo_a_hard_stop_reads_no_forecast_hand_and_does_not_overshoot() {
+        use pe_seams::{Hand, HandInput, HandSource, RigPose};
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (sim, slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
+        let ring = Arc::new(pe_xr::ring::HandRing::new(pe_xr::ring::DEFAULT_WINDOW_NS, 1_000_000_000 / 144));
+        let lead = Arc::new(crate::shown::DisplayLead::default());
+        let me = crate::world::DEV_MEMBER;
+        let mut sim = sim.with_local(me, [7; 32], ring.clone()).with_shown(lead.clone());
+        let display_lead = 46_000_000_i64;
+        let (speed, t_start, t_stop) = (3.0_f64, 0.5_f64, 0.7_f64);
+        let x_at = move |t: f64| -0.6 + speed * (t.clamp(t_start, t_stop) - t_start);
+        let push = |at: HostTime| {
+            let t = at.0 as f64 / 1e9;
+            let moving = (t_start..t_stop).contains(&t);
+            for (hand, dx) in [(Hand::Left, -0.3_f32), (Hand::Right, 0.0)] {
+                ring.push(HandInput {
+                    hand,
+                    source: HandSource::Tracked,
+                    sampled_at: at,
+                    tracked: true,
+                    pose: RigPose { position: [x_at(t) as f32 + dx, 2.0, -0.4], orientation: [0.0, 0.0, 0.0, 1.0] },
+                    linear_velocity: Some([if moving { speed as f32 } else { 0.0 }, 0.0, 0.0]),
+                    angular_velocity: Some([0.0; 3]),
+                    grip: 0.0,
+                    closed: false,
+                    discontinuity: 0,
+                });
+            }
+        };
+        let mut f = 0;
+        let mut next_tick = clock.host_time_of(Frame(1));
+        let mut right = None;
+        let mut most_x = f32::MIN;
+        for k in 0..(1.2 * 144.0) as i64 {
+            let t = HostTime(k * 1_000_000_000 / 144);
+            // The XR thread: locate both hands for the display time, then record that time (vr.rs's order).
+            push(HostTime(t.0 + display_lead));
+            lead.record(t, display_lead);
+            while next_tick <= t {
+                f += 1;
+                sim.tick(next_tick).expect("ticked");
+                next_tick = clock.host_time_of(Frame(f + 1));
+            }
+            for v in slot.take().views {
+                let id = *right.get_or_insert_with(|| {
+                    v.objects.iter().find(|o| o.hand_of == Some((me, Hand::Right))).expect("my right hand").id
+                });
+                if clock.host_time_of(v.frame).0 as f64 / 1e9 > t_stop {
+                    most_x = most_x.max(rig_at(&v, id)[0]);
+                }
+            }
+        }
+        let c = &ring.counters;
+        let (extrapolated, clamped) =
+            (c.extrapolated.load(Ordering::Relaxed), c.extrapolation_clamped.load(Ordering::Relaxed));
+        let overshoot = most_x - x_at(t_stop) as f32;
+        println!(
+            "hard stop: {} ring reads, {extrapolated} extrapolated ({clamped} clamped), largest shown ahead {}, rollbacks {}, overshoot {:.1} cm",
+            c.sample_age.count(),
+            sim.stats().largest_shown_ahead,
+            sim.stats().phases.rollbacks,
+            overshoot * 100.0
+        );
+        assert_eq!(extrapolated, 0, "every hand read lies inside the ring");
+        assert_eq!(sim.stats().phases.rollbacks, 0, "solo, never a rollback");
+        assert!(sim.stats().largest_shown_ahead >= 1, "it did run ahead of the present");
+        assert!(overshoot < 0.02, "the simulated hand stops where the real one did: {:.1} cm past", overshoot * 100.0);
     }
 
     /// A ball passed from the left hand to the right stays in the right when the left opens at once (@design-reviewer's
