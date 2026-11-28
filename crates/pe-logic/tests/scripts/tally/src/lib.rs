@@ -247,9 +247,88 @@ pub mod nosy {
     }
 }
 
+pe_sdk::component! {
+    /// Bound by `follow`: the gap along x each follower keeps, in metres.
+    pub struct Follow { gap: f32 }
+}
+
+/// Before the physics, puts each bound object but the batch's first at the first's x plus `gap` times its place in the
+/// batch: the others follow the first, though nothing physical links them. A script reaches only its bound objects,
+/// but any of them through any other (re-solve step 4, logic.md 3.5a). `system!` gives its body one row, so this one
+/// is written out.
+pub mod follow {
+    use super::Follow;
+    use pe_sdk::component::Component;
+    use pe_sdk::engine::{Pose, Transform};
+    use pe_sdk::guest::{Batch, BatchArea, System};
+    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::manifest::SystemInfo;
+    use pe_sdk::space::Offset;
+
+    pub const SYSTEM: System = System {
+        info: SystemInfo {
+            name: "follow",
+            stage: Stage::PrePhysics,
+            bound: &[
+                (<Follow as Component>::NAME, Access::Read),
+                (<Pose as Component>::NAME, Access::Read),
+                (<Transform as Component>::NAME, Access::Write),
+            ],
+            reads_other: &[],
+            emits: &[],
+            creates: false,
+        },
+        run,
+    };
+
+    const SIZES: &[u32] = &[<Follow as Component>::SIZE, <Pose as Component>::SIZE, <Transform as Component>::SIZE];
+
+    fn run(area: BatchArea<'_>) -> i32 {
+        let info = &SYSTEM.info;
+        let mut b = match Batch::new(area, info, SIZES) {
+            Ok(b) => b,
+            Err(s) => return s,
+        };
+        let f: &[Follow] = match b.read::<Follow>() {
+            Ok(c) => c,
+            Err(s) => return s,
+        };
+        let pose: &[Pose] = match b.read::<Pose>() {
+            Ok(c) => c,
+            Err(s) => return s,
+        };
+        let t: &mut [Transform] = match b.write::<Transform>() {
+            Ok(c) => c,
+            Err(s) => return s,
+        };
+        if let Some(lead) = pose.first().map(Pose::pos) {
+            for i in 1..b.n() {
+                let dx = (lead - pose[i].pos()).to_array()[0] + f[i].gap * i as f32;
+                let _ = t[i].translate(Offset::new(dx, 0.0, 0.0));
+            }
+        }
+        b.finish();
+        status::OK
+    }
+}
+
 pe_sdk::script!(
     components: [
-        Counter, Doubled, Spawner, Child, Dice, Trouble, Sneak, Peeked, Wide, pe_sdk::engine::Light, Beacon, Nosy
+        Counter,
+        Doubled,
+        Spawner,
+        Child,
+        Dice,
+        Trouble,
+        Sneak,
+        Peeked,
+        Wide,
+        pe_sdk::engine::Light,
+        Beacon,
+        Nosy,
+        Follow,
+        pe_sdk::engine::Pose,
+        pe_sdk::engine::Transform,
     ],
-    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy],
+    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy, follow],
 );
