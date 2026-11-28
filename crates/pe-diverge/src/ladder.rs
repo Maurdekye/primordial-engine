@@ -1060,6 +1060,20 @@ impl Diverge {
         r
     }
 
+    /// A join this member is the inviter of (app.md 4): holds `cut`'s root for `joiner` as an open serve from `now`,
+    /// before the joiner asks, so it stays servable past `T_keep` and its snapshot is held (`Replica::set_served`)
+    /// while the JoinStart travels and the joiner starts. The hold ends as any serve does: `t_join_peer` after the
+    /// joiner's last request (or after this call, if it never asks), and `t_join` after this call. It counts toward
+    /// `SERVES_PER_PEER`, and the joiner's requests refresh it. Call it once the ladder has taken the tick on which
+    /// `cut` became final here. Returns false, and holds nothing, for a cut whose root isn't servable here (not
+    /// verified, already dropped, or a cut of another line).
+    pub fn expect_join(&mut self, replica: &mut dyn Replica, joiner: MemberKey, cut: CutRef, now: HostTime) -> bool {
+        let Some(root) = self.servable.iter().find(|(_, c)| **c == cut).map(|(r, _)| *r) else { return false };
+        self.open_serve(joiner, root, now);
+        self.name_served(replica, now);
+        true
+    }
+
     /// Names the roots under an open serve to the replica (S2 v1.9 `set_served`, level-triggered), after dropping
     /// serves past their bounds: `t_join_peer` since the peer last asked, `t_join` since it first did. Told again only
     /// when the list changes.
@@ -1283,6 +1297,22 @@ impl Diverge {
         self.physics_served.retain(|(_, r), _| servable.contains_key(r));
     }
 
+    /// Opens, or refreshes, a serve of `root` to `peer` at `now`. At most `SERVES_PER_PEER` open serves per peer, its
+    /// newest (@design-reviewer's L1 on fe61d5f1): a fetch only moves to a newer cut, so an honest peer loses nothing,
+    /// and a flooding one can't pin a snapshot per final cut for `t_join`.
+    fn open_serve(&mut self, peer: MemberKey, root: Hash, now: HostTime) {
+        self.serving.entry((peer, root)).and_modify(|t| t.1 = now).or_insert((now, now));
+        loop {
+            let mine: Vec<Hash> = self.serving.keys().filter(|k| k.0 == peer).map(|k| k.1).collect();
+            if mine.len() <= SERVES_PER_PEER {
+                break;
+            }
+            let frame = |r: &Hash| self.servable.get(r).map_or(0, |c| c.frame.0);
+            let Some(oldest) = mine.into_iter().min_by_key(frame) else { break };
+            self.serving.remove(&(peer, oldest));
+        }
+    }
+
     /// Whether to answer `peer` a request for `root`: only servable roots, and only while the peer's byte bucket is
     /// above zero (the plan's "a flooding member's excess is refused"). Otherwise the answer is sent here: `NotHeld`
     /// for a root not served, `Busy` with the wait for a peer over its budget. A refusal is counted.
@@ -1305,19 +1335,7 @@ impl Diverge {
         };
         match answer {
             Serve::Yes => {
-                self.serving.entry((peer, root)).and_modify(|t| t.1 = now).or_insert((now, now));
-                // At most `SERVES_PER_PEER` open serves per peer, its newest (@design-reviewer's L1 on fe61d5f1): a
-                // fetch only moves to a newer cut, so an honest peer loses nothing, and a flooding one can't pin a
-                // snapshot per final cut for `t_join`.
-                loop {
-                    let mine: Vec<Hash> = self.serving.keys().filter(|k| k.0 == peer).map(|k| k.1).collect();
-                    if mine.len() <= SERVES_PER_PEER {
-                        break;
-                    }
-                    let frame = |r: &Hash| self.servable.get(r).map_or(0, |c| c.frame.0);
-                    let Some(oldest) = mine.into_iter().min_by_key(frame) else { break };
-                    self.serving.remove(&(peer, oldest));
-                }
+                self.open_serve(peer, root, now);
                 return true;
             }
             Serve::NotHeld => self.send(peer, Msg::NotHeld { cut, root }),

@@ -1475,6 +1475,57 @@ fn a_donor_keeps_serving_a_root_past_t_keep_while_its_peer_asks() {
     assert!(r.iter().any(|m| matches!(m, Msg::NotHeld { cut: c, .. } if *c == cut)), "{r:?}");
 }
 
+/// An inviter holds the root a joiner will ask for before it asks (`expect_join`, app.md 4): it stays servable and
+/// named past `T_keep`, so a first request that comes late is still served. A joiner that never asks is let go after
+/// `t_join_peer`; one that keeps asking is let go at `t_join`. A cut not servable here holds nothing.
+#[test]
+fn an_inviter_holds_the_join_root_for_a_joiner_that_asks_late() {
+    let mut net = Net::new(3, 40, &[]);
+    net.run(20);
+    let (cut, root) = net.peers[0].d.verified_cut().expect("a verified cut");
+    let joiner = key(9);
+    let ask = |net: &mut Net| -> Vec<Msg> {
+        let now = net.now();
+        let p = &mut net.peers[0];
+        let m = Msg::RecordRequest { cut, root, keys: vec![obj(3)] }.encode().unwrap().to_vec();
+        let _ = p.d.receive(joiner, &m, &mut p.r, &mut p.src, now, &common::Clock);
+        p.d.tick(now, &common::Clock, &mut p.r, &mut p.src).iter().filter_map(|o| Msg::decode(&o.bytes).ok()).collect()
+    };
+    let served = |r: &Vec<Msg>| r.iter().any(|m| matches!(m, Msg::RecordReply { cut: c, .. } if *c == cut));
+    // Not servable here: another line's cut, or one this member never verified.
+    let other = CutRef { line: LineId(Hash([7; 32])), ..cut };
+    let unknown = CutRef { height: cut.height + 1_000, frame: Frame(cut.frame.0 + 1_000), ..cut };
+    for c in [other, unknown] {
+        let (now, p) = (net.now(), &mut net.peers[0]);
+        assert!(!p.d.expect_join(&mut p.r, joiner, c, now), "{c:?}");
+    }
+    let (now, p) = (net.now(), &mut net.peers[0]);
+    assert!(p.d.expect_join(&mut p.r, joiner, cut, now));
+    assert_eq!(p.r.served.last(), Some(&vec![root]), "named to the replica at once");
+    // Four seconds of final cuts later (T_keep is 1.5 s), the first request is still served.
+    net.run(4 * 60);
+    assert_eq!(net.peers[0].r.served.last(), Some(&vec![root]));
+    assert!(served(&ask(&mut net)));
+    // Asked every 4 s, under t_join_peer (5 s): served until t_join (25 s) from expect_join, then let go.
+    for _ in 0..5 {
+        net.run(4 * 60);
+        assert!(served(&ask(&mut net)));
+    }
+    // At about 27 s: let go already, since `t_join` runs from the call (25 s), not from the first request (29 s), and
+    // the last request at 24 s is within `t_join_peer`.
+    net.run(3 * 60);
+    assert_eq!(net.peers[0].r.served.last(), Some(&vec![]), "{:?}", net.peers[0].r.served);
+    let r = ask(&mut net);
+    assert!(r.iter().any(|m| matches!(m, Msg::NotHeld { cut: c, .. } if *c == cut)), "{r:?}");
+    // A joiner that never asks: let go after t_join_peer.
+    let (cut2, root2) = net.peers[0].d.verified_cut().expect("a verified cut");
+    let (now, p) = (net.now(), &mut net.peers[0]);
+    assert!(p.d.expect_join(&mut p.r, key(10), cut2, now));
+    assert_eq!(p.r.served.last(), Some(&vec![root2]));
+    net.run(6 * 60);
+    assert_eq!(net.peers[0].r.served.last(), Some(&vec![]), "{:?}", net.peers[0].r.served);
+}
+
 /// A peer holds at most two open serves, its newest (@design-reviewer's L1 on fe61d5f1): asking for each new final
 /// cut pins no more than two snapshots.
 #[test]
