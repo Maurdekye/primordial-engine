@@ -76,6 +76,10 @@ pub const PLANE_VERSION: u32 = 5;
 /// starts it from, which the frame-0 root covers. Its record carries no balls.
 pub const HOME: &str = "home";
 pub const HOME_VERSION: u32 = 1;
+/// The tower-and-cannon game (pe-world `preset::tower_on`, the user's second test world), with the jenga tower
+/// standing. Its record carries no balls.
+pub const TOWER: &str = "tower";
+pub const TOWER_VERSION: u32 = 1;
 /// Bounds a record keeps: `decode` refuses bytes past them, and `ball_pit` refuses values past them, so a record A
 /// sends is one B can read.
 const MAX_BUILD: usize = 256;
@@ -300,6 +304,13 @@ impl Genesis {
                     balls: 0,
                     origin: params.origin,
                 },
+                preset::Preset::Tower => Preset {
+                    name: TOWER.into(),
+                    version: TOWER_VERSION,
+                    seed: params.seed,
+                    balls: 0,
+                    origin: params.origin,
+                },
             },
             epoch_ns: params.epoch_ns,
             root: Hash([0; 32]),
@@ -368,6 +379,7 @@ impl Genesis {
             (PRESET, PRESET_VERSION) => Ok(preset::Preset::BallPit { balls: p.balls as usize }),
             (PLANE, PLANE_VERSION) if p.balls == 0 => Ok(preset::Preset::Plane),
             (HOME, HOME_VERSION) if p.balls == 0 => Ok(preset::Preset::Home),
+            (TOWER, TOWER_VERSION) if p.balls == 0 => Ok(preset::Preset::Tower),
             _ => Err(GenesisError::Preset { name: p.name.clone(), version: p.version }),
         }
     }

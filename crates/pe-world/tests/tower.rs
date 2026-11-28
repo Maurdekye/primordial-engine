@@ -1,0 +1,128 @@
+//! The tower-and-cannon game's world (`preset::tower`): the towers' layouts rest without gaps or overlaps on the base,
+//! and the world builds with its lobby, arena and template folder. The physics side (each tower stands, a cannonball
+//! knocks it down) is pe-replica's `tests/tower.rs`.
+
+use pe_core::{LineId, MemberKey, ObjectId, Pos};
+use pe_seams::test_util::TestKeys;
+use pe_world::components::Body;
+use pe_world::preset::tower::{self, BASE_AT, BASE_HALF, Kind, LOBBY_AT, LOBBY_HALF, names};
+use pe_world::preset::{Preset, Session, find, m1_session};
+use pe_world::{BlobStore, World, perm};
+
+const LINE: LineId = LineId(pe_core::Hash([7; 32]));
+
+fn session(members: usize) -> Session {
+    let keys = TestKeys::new(5, members as u32);
+    Session {
+        seed: 5,
+        origin: Pos::ORIGIN,
+        preset: Preset::Tower,
+        line: LINE,
+        rate: pe_seams::SimRate::DEFAULT,
+        gravity: pe_world::GRAVITY,
+        agree: b"pe-agree's settings".to_vec(),
+        members: (0..members).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect::<Vec<(MemberKey, u32)>>(),
+    }
+}
+
+fn subtree(w: &World, top: ObjectId) -> Vec<ObjectId> {
+    let snap = w.snapshot(w.frame());
+    let mut out = vec![];
+    let mut stack = vec![top];
+    while let Some(x) = stack.pop() {
+        out.push(x);
+        stack.extend(snap.children(x));
+    }
+    out
+}
+
+fn y(w: &World, id: ObjectId) -> f64 {
+    (w.store().world_transform(id).expect("placed").pos - Pos::ORIGIN).0[1]
+}
+
+#[test]
+fn every_tower_rests_piece_on_piece_inside_the_base() {
+    const EPS: f64 = 1e-9;
+    for kind in Kind::ALL {
+        let ps = tower::pieces(kind);
+        for (i, p) in ps.iter().enumerate() {
+            let h = p.half.map(f64::from);
+            // Inside the base's top, with room to spare.
+            assert!(
+                p.at[0].abs() + h[0] < f64::from(BASE_HALF[0]) + EPS
+                    && p.at[2].abs() + h[2] < f64::from(BASE_HALF[2]) + EPS,
+                "{kind:?} piece {i} hangs over the base's edge"
+            );
+            let bottom = p.at[1] - h[1];
+            // Supported: on the base's top, or on the top of a piece below that it overlaps horizontally.
+            let supported = bottom.abs() < EPS
+                || ps.iter().any(|q| {
+                    let g = q.half.map(f64::from);
+                    (q.at[1] + g[1] - bottom).abs() < EPS
+                        && (q.at[0] - p.at[0]).abs() < g[0] + h[0] - EPS
+                        && (q.at[2] - p.at[2]).abs() < g[2] + h[2] - EPS
+                });
+            assert!(supported, "{kind:?} piece {i} rests on nothing");
+            for (j, q) in ps.iter().enumerate().skip(i + 1) {
+                let g = q.half.map(f64::from);
+                let apart = (0..3).any(|a| (q.at[a] - p.at[a]).abs() >= g[a] + h[a] - EPS);
+                assert!(apart, "{kind:?} pieces {i} and {j} overlap");
+            }
+        }
+    }
+    // Every seat is on the tower's top, over a top piece, and inside the base.
+    for kind in Kind::ALL {
+        let ps = tower::pieces(kind);
+        for s in tower::seats(kind) {
+            assert!(
+                ps.iter().any(|p| (p.at[1] + f64::from(p.half[1]) - s[1]).abs() < EPS
+                    && (p.at[0] - s[0]).abs() <= f64::from(p.half[0])
+                    && (p.at[2] - s[2]).abs() <= f64::from(p.half[2])),
+                "{kind:?} seat {s:?} is over no top piece"
+            );
+        }
+    }
+    assert!((tower::height(Kind::Jenga) - 1.8).abs() < 1e-6);
+    assert!((tower::height(Kind::Scaffold) - 4.0).abs() < 1e-6);
+    assert!((tower::height(Kind::Pyramid) - 1.5).abs() < 1e-6);
+}
+
+#[test]
+fn the_world_has_its_lobby_arena_and_templates_and_the_members_stand_in_the_lobby() {
+    let w = m1_session(&session(4), BlobStore::default()).expect("the tower world");
+    // Deterministic: the same session builds the same root.
+    let again = m1_session(&session(4), BlobStore::default()).expect("the tower world");
+    assert_eq!(w.root_hash(pe_seams::DomainId(0)), again.root_hash(pe_seams::DomainId(0)));
+    for label in [names::ROOT, names::LOBBY, names::START, names::START_CAP, names::BASE, names::DECK, names::CANNON] {
+        assert!(find(&w, label).is_some(), "{label} is missing");
+    }
+    for kind in Kind::ALL {
+        let label = format!("{}{}", names::PEDESTAL_PREFIX, kind.name());
+        assert!(find(&w, &label).is_some(), "{label} is missing");
+    }
+    // The jenga tower stands on the base, its pieces live; the base's top is at the origin's height.
+    let base = find(&w, names::BASE).expect("the base");
+    assert!((y(&w, base) - BASE_AT[1]).abs() < 1e-9 && (BASE_AT[1] + f64::from(BASE_HALF[1])).abs() < 1e-9);
+    let standing = find(&w, names::TOWER).expect("the tower");
+    let live: Vec<_> = subtree(&w, standing).into_iter().filter(|&id| w.store().get::<Body>(id).is_some()).collect();
+    assert_eq!(live.len(), tower::pieces(Kind::Jenga).len());
+    let physical = w.physical();
+    assert!(live.iter().all(|id| physical.contains(id) && !w.inert(*id)));
+    // The template folder holds the three towers and the cannonball, inert and parked below the void.
+    let folder = find(&w, names::TEMPLATES).expect("the template folder");
+    assert!(y(&w, folder) < -40.0);
+    let held: Vec<_> = subtree(&w, folder).into_iter().filter(|&id| w.store().get::<Body>(id).is_some()).collect();
+    let want: usize = Kind::ALL.iter().map(|&k| tower::pieces(k).len()).sum::<usize>() + 1;
+    assert_eq!(held.len(), want);
+    assert!(held.iter().all(|&id| w.inert(id) && !physical.contains(&id)));
+    // Every member's player body starts on the lobby floor.
+    let (lx, lz) = (LOBBY_AT[0], LOBBY_AT[2]);
+    for p in w.players() {
+        let at = (w.store().world_transform(p.body).expect("placed").pos - Pos::ORIGIN).0;
+        assert!(
+            (at[0] - lx).abs() < f64::from(LOBBY_HALF[0]) && (at[2] - lz).abs() < f64::from(LOBBY_HALF[2]),
+            "a member starts off the lobby: {at:?}"
+        );
+    }
+    assert_eq!(w.players().len(), 4);
+}

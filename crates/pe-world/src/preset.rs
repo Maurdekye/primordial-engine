@@ -24,6 +24,7 @@ use crate::world::{BlobStore, World, perm};
 pub mod course;
 pub mod home;
 pub mod pool;
+pub mod tower;
 
 /// The context of the reserved line M1's disposable worlds are made on.
 pub const M1_LINE_CONTEXT: &str = "pe.m1.disposable";
@@ -119,6 +120,8 @@ pub enum Preset {
     /// A home domain ([`home::home_on`]): its content is given beside the session ([`m1_session_with`]), and the
     /// frame-0 root covers it.
     Home,
+    /// The tower-and-cannon game ([`tower_on`]), with the jenga tower standing.
+    Tower,
 }
 
 /// What M1's session genesis is built from ([`m1_session`]): the preset and its arguments, and the settings and
@@ -174,6 +177,7 @@ pub fn m1_session_with(
     let mut w = match s.preset {
         Preset::BallPit { balls } => ball_pit_on(s.line, s.seed, blobs, s.origin, balls),
         Preset::Plane => plane_on(s.line, s.seed, blobs, s.origin),
+        Preset::Tower => tower_on(s.line, s.seed, blobs, s.origin, tower::Kind::Jenga),
         Preset::Home => {
             let empty = crate::content::Content::default();
             home::home_on(s.line, s.seed, blobs, s.origin, home.unwrap_or(&empty)).map_err(SessionError::Home)?.world
@@ -318,6 +322,48 @@ pub fn plane_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World
     w.set_member(MemberKey::LOGIC, perm::EDIT);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.m1.plane.chain", line, seed), &tx);
     assert!(matches!(outcome, Outcome::Applied { .. }), "the plane transaction was refused: {outcome:?}");
+    w.set_member(MemberKey::LOGIC, 0);
+    w
+}
+
+/// The tower-and-cannon game's world ([`tower`]): its lobby, arena and template folder, with the `standing` tower on
+/// the base. Each member gets a player body, and the world carries its `Limits` row, as on [`plane_on`]. One genesis
+/// transaction by world logic, with the M1 marker. Deterministic: the same arguments give the same world and root on
+/// every machine. `seed` only seeds the ids' chain.
+///
+/// # Panics
+/// As [`plane_on`].
+pub fn tower_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, standing: tower::Kind) -> World {
+    assert_ne!(line, LineId::origin(), "an M1 world is never on the origin's line");
+    let mut w = World::new(seed, blobs.clone());
+    w.set_origin(origin);
+    w.m1_marker = Some(m1_line());
+    w.line = line;
+    crate::components::register_player(&mut w.store);
+    crate::components::register_limits(&mut w.store);
+    let mut used = Vec::new();
+    let mut ops = Vec::new();
+    let mut next = 0u32;
+    let mut create = |ops: &mut Vec<Op>, parent: Target, rows: Vec<Row>| {
+        let new = next;
+        next += 1;
+        ops.push(Op::Create { new, parent, index: None, rows });
+        new
+    };
+    let root =
+        create(&mut ops, Target::Root, vec![row(Transform::at(origin)), name(&blobs, &mut used, tower::names::ROOT)]);
+    tower::ops(Target::New(root), standing, (origin, tower::parked(origin)), &blobs, &mut used, &mut ops, &mut create);
+    let tx = Transaction {
+        inline: vec![],
+        actor: Actor::Person,
+        label: Some("Tower game (disposable genesis)".into()),
+        preconditions: Vec::new(),
+        ops,
+        blobs: used,
+    };
+    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.m1.tower.chain", line, seed), &tx);
+    assert!(matches!(outcome, Outcome::Applied { .. }), "the tower transaction was refused: {outcome:?}");
     w.set_member(MemberKey::LOGIC, 0);
     w
 }
