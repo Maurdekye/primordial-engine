@@ -933,6 +933,7 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   |---|---|---|---|---|
   | `N TPS` | frames the shown world (the published view, S5) advanced in the last second; a rollback's re-steps don't count | >= 58/60 of the rate | >= 50/60 | below |
   | `N MSPT` | the mean simulation tick's work over the last second, re-simulation included | < 0.6 of a frame period | <= one period | above |
+  | `sim busy N%` | the share of the last second the simulation thread spent in its ticks: how near it is to falling behind before TPS shows it (@coordinator-opus, after the stress test: MSPT 0.8 to 26 ms at 60 TPS) | < 60 % | <= 85 % | above |
   | `N ticks behind` | the present + 1 less the shown frame: "Behind by" (divergence.md 4.6) in ticks | <= 6 | <= 30 | above |
   | `input delay N ms` | stamp-ahead's lead (3.2) times the frame period | <= 50 ms | <= 150 ms | above |
   | `unconfirmed N s` | the present less the newest final cut's frame; shown only past 2 s | | <= 10 s | above |

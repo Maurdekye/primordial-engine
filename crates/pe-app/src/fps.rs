@@ -3,7 +3,7 @@
 //! alone without a menu), so it counts the frames the UI is asked for: every drawn frame, in the window and the
 //! headset. The label's image changes at most once a second; pe-render writes it into the same texture.
 //!
-//! Under the count, while it is on, the lag readout ([`crate::lag`]): TPS, MSPT, ticks behind, input delay and, past
+//! Under the count, while it is on, the lag readout ([`crate::lag`]): TPS, MSPT, sim busy, ticks behind, input delay and, past
 //! 2 s, the unconfirmed time, each in its traffic-light colour. Its figures also change once a second.
 
 use std::sync::Arc;
@@ -207,6 +207,7 @@ mod tests {
             rate_hz: 60,
             tps: 45.0,
             mspt: 12.0,
+            busy_pct: 90.0,
             behind: 3,
             input_delay_ms: 200.0,
             unconfirmed_s: 4.0,
@@ -214,8 +215,8 @@ mod tests {
         readout.set(Some(f));
         let with = frame(&mut ui, 62);
         let (text, tones) = lines(&ui);
-        assert_eq!(text.len(), 6, "{text:?}");
-        assert_eq!(tones, vec![Tone::Plain, Tone::Bad, Tone::Fair, Tone::Good, Tone::Bad, Tone::Fair]);
+        assert_eq!(text.len(), 7, "{text:?}");
+        assert_eq!(tones, vec![Tone::Plain, Tone::Bad, Tone::Fair, Tone::Bad, Tone::Good, Tone::Bad, Tone::Fair]);
         assert!(!Arc::ptr_eq(&out.overlays[0].image, &with.overlays[0].image), "the readout redraws the label");
         let same = frame(&mut ui, 63);
         assert!(Arc::ptr_eq(&with.overlays[0].image, &same.overlays[0].image), "same figures, same image");

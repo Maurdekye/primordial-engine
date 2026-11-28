@@ -5,6 +5,9 @@
 //! - **TPS**: frames the shown world advanced in the last second (the published view's frame, S5). A rollback's
 //!   re-steps don't count, and a member that can't keep up shows fewer than the world's rate.
 //! - **MSPT**: the mean simulation tick's work over the last second, re-simulation included.
+//! - **Sim busy**: the share of the last second the simulation thread spent in its ticks (@coordinator-opus, after
+//!   @xr-eng's read of the stress test, where MSPT rose from 0.8 to 26 ms while TPS stayed 60): how close it is to
+//!   falling behind before TPS shows it.
 //! - **Ticks behind**: the present + 1 less the shown frame, the same lag as the status line's "Behind by"
 //!   ([`crate::slow`]), in ticks.
 //! - **Input delay**: stamp-ahead's lead (app.md 3.2), in ms: how far ahead of the present this member's inputs are
@@ -12,9 +15,8 @@
 //! - **Unconfirmed**: the present less the newest final cut's frame, in seconds: how long an action takes to be final.
 //!   Shown only past [`UNCONFIRMED_SHOWN_S`].
 //!
-//! Each value is coloured by how good it is ([`LagFigures::lines`]): green, yellow, red, the user's thresholds
-//!. TPS and MSPT scale with the world's rate (@coordinator-opus); at 60 Hz they are the
-//! item's numbers. It is on by default; the Settings page's button and the console's `lag on|off` switch it
+//! Each value is coloured by how good it is ([`LagFigures::lines`]): green, yellow, red, the user's thresholds. TPS
+//! and MSPT scale with the world's rate (@coordinator-opus); at 60 Hz they are the item's numbers. It is on by default; the Settings page's button and the console's `lag on|off` switch it
 //! ([`shown`]), and off leaves the frame-rate label alone.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +41,9 @@ const BEHIND_YELLOW: u64 = 30;
 /// Input delay, ms: green up to this, yellow up to [`DELAY_YELLOW_MS`], red past it.
 const DELAY_GREEN_MS: f64 = 50.0;
 const DELAY_YELLOW_MS: f64 = 150.0;
+/// Sim busy, percent: green under this, yellow up to [`BUSY_YELLOW`], red past it.
+const BUSY_GREEN: f64 = 60.0;
+const BUSY_YELLOW: f64 = 85.0;
 
 /// One second's figures.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +51,8 @@ pub struct LagFigures {
     pub rate_hz: u32,
     pub tps: f64,
     pub mspt: f64,
+    /// Percent of the second spent in ticks.
+    pub busy_pct: f64,
     pub behind: u64,
     pub input_delay_ms: f64,
     pub unconfirmed_s: f64,
@@ -71,6 +78,13 @@ impl LagFigures {
         } else {
             Tone::Bad
         };
+        let busy = if self.busy_pct < BUSY_GREEN {
+            Tone::Good
+        } else if self.busy_pct <= BUSY_YELLOW {
+            Tone::Fair
+        } else {
+            Tone::Bad
+        };
         let behind = match self.behind {
             b if b <= BEHIND_GREEN => Tone::Good,
             b if b <= BEHIND_YELLOW => Tone::Fair,
@@ -86,6 +100,7 @@ impl LagFigures {
         let mut l = vec![
             (format!("{:.0} TPS", self.tps), tps),
             (format!("{:.1} MSPT", self.mspt), mspt),
+            (format!("sim busy {:.0}%", self.busy_pct), busy),
             (format!("{} {} behind", self.behind, if self.behind == 1 { "tick" } else { "ticks" }), behind),
             (format!("input delay {:.0} ms", self.input_delay_ms), delay),
         ];
@@ -137,6 +152,7 @@ impl LagSampler {
             rate_hz: m.rate_hz,
             tps: m.shown.saturating_sub(shown_then) as f64 / span,
             mspt: self.tick_ns as f64 / f64::from(self.ticks.max(1)) / 1e6,
+            busy_pct: (self.tick_ns as f64 / 1e9 / span * 100.0).min(100.0),
             behind: (m.present + 1).saturating_sub(m.shown),
             input_delay_ms: m.lead as f64 * 1000.0 / rate,
             unconfirmed_s: m.final_frame.map_or(0.0, |f| m.present.saturating_sub(f) as f64 / rate),
@@ -211,8 +227,8 @@ mod tests {
         HostTime::from_millis(ms)
     }
 
-    fn figures(tps: f64, mspt: f64, behind: u64, delay: f64, unconfirmed: f64) -> LagFigures {
-        LagFigures { rate_hz: 60, tps, mspt, behind, input_delay_ms: delay, unconfirmed_s: unconfirmed }
+    fn figures(tps: f64, mspt: f64, busy: f64, behind: u64, delay: f64, unconfirmed: f64) -> LagFigures {
+        LagFigures { rate_hz: 60, tps, mspt, busy_pct: busy, behind, input_delay_ms: delay, unconfirmed_s: unconfirmed }
     }
 
     fn tones(f: &LagFigures) -> Vec<Tone> {
@@ -223,25 +239,24 @@ mod tests {
     #[test]
     fn each_value_is_green_yellow_or_red_by_the_item_s_thresholds() {
         use Tone::*;
-        assert_eq!(tones(&figures(60.0, 4.0, 2, 33.0, 0.3)), vec![Good, Good, Good, Good]);
-        assert_eq!(tones(&figures(58.0, 9.9, 6, 50.0, 2.0)), vec![Good, Good, Good, Good], "the green edges");
-        assert_eq!(tones(&figures(57.0, 10.0, 7, 51.0, 2.1)), vec![Fair, Fair, Fair, Fair, Fair]);
-        assert_eq!(
-            tones(&figures(50.0, 16.6, 30, 150.0, 10.0)),
-            vec![Fair, Fair, Fair, Fair, Fair],
-            "the yellow edges"
-        );
-        assert_eq!(tones(&figures(49.0, 16.8, 31, 151.0, 10.1)), vec![Bad, Bad, Bad, Bad, Bad]);
-        let l = figures(60.0, 4.04, 1, 33.3, 3.44).lines();
+        assert_eq!(tones(&figures(60.0, 4.0, 24.0, 2, 33.0, 0.3)), vec![Good; 5]);
+        assert_eq!(tones(&figures(58.0, 9.9, 59.9, 6, 50.0, 2.0)), vec![Good; 5], "the green edges");
+        assert_eq!(tones(&figures(57.0, 10.0, 60.0, 7, 51.0, 2.1)), vec![Fair; 6]);
+        assert_eq!(tones(&figures(50.0, 16.6, 85.0, 30, 150.0, 10.0)), vec![Fair; 6], "the yellow edges");
+        assert_eq!(tones(&figures(49.0, 16.8, 85.1, 31, 151.0, 10.1)), vec![Bad; 6]);
+        let l = figures(60.0, 4.04, 24.4, 1, 33.3, 3.44).lines();
         let text: Vec<&str> = l.iter().map(|x| x.0.as_str()).collect();
-        assert_eq!(text, ["60 TPS", "4.0 MSPT", "1 tick behind", "input delay 33 ms", "unconfirmed 3.4 s"]);
+        assert_eq!(
+            text,
+            ["60 TPS", "4.0 MSPT", "sim busy 24%", "1 tick behind", "input delay 33 ms", "unconfirmed 3.4 s"]
+        );
     }
 
     /// TPS and MSPT scale with the world's rate (@coordinator-opus): at 30 Hz, 29 TPS and 19 ms are
     /// green, 26 TPS yellow, 34 ms red.
     #[test]
     fn tps_and_mspt_scale_with_the_world_s_rate() {
-        let at30 = |tps, mspt| LagFigures { rate_hz: 30, ..figures(tps, mspt, 0, 0.0, 0.0) };
+        let at30 = |tps, mspt| LagFigures { rate_hz: 30, ..figures(tps, mspt, 0.0, 0, 0.0, 0.0) };
         assert_eq!(tones(&at30(29.0, 19.0))[..2], [Tone::Good, Tone::Good]);
         assert_eq!(tones(&at30(26.0, 30.0))[..2], [Tone::Fair, Tone::Fair]);
         assert_eq!(tones(&at30(24.0, 34.0))[..2], [Tone::Bad, Tone::Bad]);
@@ -273,6 +288,7 @@ mod tests {
         let f = last.expect("a second's figures");
         assert!((f.tps - 55.0).abs() < 1e-9, "{f:?}");
         assert!((f.mspt - 4.0).abs() < 0.05, "the mean of 61 ticks of 3 and 5 ms: {f:?}");
+        assert!((f.busy_pct - 24.3).abs() < 0.05, "243 ms of ticks in the second: {f:?}");
         assert_eq!(f.behind, 4);
         assert!((f.input_delay_ms - 33.333).abs() < 0.01 && (f.unconfirmed_s - 3.0).abs() < 1e-9, "{f:?}");
         // The next second starts afresh: a stalled view reads 0 TPS.
@@ -282,6 +298,7 @@ mod tests {
         let f = last.expect("the next second's");
         assert_eq!(f.tps, 0.0);
         assert!((f.mspt - 1.0).abs() < 1e-9);
+        assert!((f.busy_pct - 6.0).abs() < 1e-9, "60 ticks of 1 ms");
     }
 
     /// The console's `lag on|off` switches it (a flag of the test's own, so the process's isn't
