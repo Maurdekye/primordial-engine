@@ -2602,6 +2602,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pe-fork"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "bytes",
+ "pe-core",
+ "pe-logic",
+ "pe-replica",
+ "pe-seams",
+ "pe-sim",
+ "pe-world",
+]
+
+[[package]]
 name = "pe-harness"
 version = "0.1.0"
 dependencies = [

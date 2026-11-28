@@ -46,11 +46,27 @@ pub struct RunSettings {
     /// Skip copying in a column the instance's area already holds unchanged (3.3a (c)). Nothing a script can see
     /// depends on it; the switch is for tests and measurements.
     pub skip_unchanged: bool,
+    /// When an instance goes back to its initial state (logic.md 10.4.2): every frame live, before every call in
+    /// `code.test`'s run C. A script that keeps nothing in its memory from one call to the next gives the same rows
+    /// either way, so, like `skip_unchanged`, it is not part of the runner's identity.
+    pub reset: Reset,
+}
+
+/// When an instance is reset to its state after instantiation (logic.md 5.1, 10.4.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reset {
+    /// At the start of each frame: the live runner's, always.
+    #[default]
+    PerFrame,
+    /// Also before every call of a system's export, with one row per call: `code.test`'s run C only (@shader-reviewer).
+    /// Memory a script carries from one row or call to the next within a frame then shows as a difference from a
+    /// `PerFrame` run, however few the rows.
+    PerCall,
 }
 
 impl Default for RunSettings {
     fn default() -> Self {
-        RunSettings { fuel_per_call: 50_000_000, skip_unchanged: true }
+        RunSettings { fuel_per_call: 50_000_000, skip_unchanged: true, reset: Reset::PerFrame }
     }
 }
 
@@ -1000,7 +1016,9 @@ fn call_system(
     };
     let mut rows: Rows = Vec::new();
     let mut cmds = Vec::new();
-    for (batch_no, chunk) in objects.chunks(plan.rows).enumerate() {
+    // Run C (10.4.2) calls once per row, so state carried from row to row shows even where every row fits one batch.
+    let per_batch = if settings.reset == Reset::PerCall { 1 } else { plan.rows };
+    for (batch_no, chunk) in objects.chunks(per_batch).enumerate() {
         // Copy in: the header, the ids, then each column unless the area holds it unchanged.
         let mut header = BatchHeader {
             frame: frame.0,
@@ -1014,6 +1032,11 @@ fn call_system(
             ..BatchHeader::default()
         };
         header.columns[..plan.columns.len()].copy_from_slice(&plan.columns);
+        // Run C (10.4.2): back to the initial image before every call (one row each). `Loaded::reset` clears the resident-rows cache
+        // too, so the columns are copied in afresh, never trusted from memory the reset just wiped (@iter-bench).
+        if settings.reset == Reset::PerCall {
+            script.reset();
+        }
         let same_ids = settings.skip_unchanged && script.resident_ids == chunk;
         let mem = script.inst.memory_mut();
         let area = &mut mem[base..base + script.manifest.batch_cap as usize];
@@ -1023,7 +1046,7 @@ fn call_system(
             area[at..at + 16].copy_from_slice(&bytes_of(id));
         }
         // Where this batch's rows sit in each bound column: batches are consecutive slices of `objects`.
-        let lo = batch_no * plan.rows;
+        let lo = batch_no * per_batch;
         let places: Vec<Place> = indices
             .iter()
             .map(|ix| if ix.is_empty() { Place::Rows(&[]) } else { place(&ix[lo..lo + chunk.len()]) })

@@ -929,6 +929,39 @@ fn saved_at_cut_at_a_diverged_cut_is_my_state_the_import_patches_onto() {
     assert_eq!(import_until_done(&mut bad, &mut s, &import, 48).0, r32, "the repair checks onto that base");
 }
 
+/// A fork (logic.md 10.4.1) at `Cv` steps exactly as the live replica did from there: fed the entries stamped at or
+/// after `Cv`'s frame, it reaches the live roots at every later cut frame, bit for bit, because its physics is rebuilt
+/// from `Cv`'s canonical transfer, contacts and velocities included (@vdw-physics). Forking leaves the
+/// live replica as it was, and there is no fork before the first agreed finalize.
+#[test]
+fn a_fork_at_cv_steps_exactly_as_the_live_replica_did() {
+    let config = || {
+        let clock = Arc::new(MockClock::new(SimRate::DEFAULT));
+        let mut c = ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), clock);
+        c.cut_every = K;
+        c
+    };
+    let (mut live, mut s) = reference(48);
+    assert!(live.fork_at_agreed(config()).is_none(), "no Cv yet");
+    let all = scene();
+    let c16 = cut(&all, 2, 16);
+    let r16 = live.live_root(Frame(16)).expect("live");
+    assert_eq!(live.root_at_cut(&c16, &mut s), Ok(r16));
+    assert_eq!(live.finalize(&FinalCut { cut: c16, root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    let before = roots(&mut live, 48);
+    let mut fork = live.fork_at_agreed(config()).expect("a fork at Cv");
+    assert_eq!(fork.frame(), Frame(16));
+    let agreed = |r: &ReplicaImpl<MockWorld>| r.agreed_state().map(|(f, w)| (f, w.root()));
+    assert_eq!((fork.faults(), agreed(&fork)), (0, agreed(&live)), "no faults, and the parent's agreed state");
+    let mut later = Source::default();
+    all.iter().filter(|e| e.entry.stamp.0 >= 16).cloned().for_each(|e| later.add(e));
+    fork.advance(Frame(48), &mut later);
+    assert_eq!(fork.faults(), 0);
+    let expected: Vec<(u64, Hash)> = before.iter().filter(|(f, _)| *f >= 16).copied().collect();
+    assert_eq!(roots(&mut fork, 48), expected, "the fork's roots are the live ones");
+    assert_eq!(roots(&mut live, 48), before, "forking leaves the live replica as it was");
+}
+
 // ---- the world's settings on import (world-model.md 6.6; @coordinator-opus) --------------------------
 
 /// A replica of `world`, at its rate, that had every entry from the start, run to `to`.

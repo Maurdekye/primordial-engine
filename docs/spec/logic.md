@@ -1472,6 +1472,239 @@ As the plan's M2, with the items left above and the toy of the plan (button, bin
   cut after B's build; B never loads a module it did not build; a stale base is refused with the winner named.
 - **No C:** the native audit passes with pe-logic in the tree on every gate platform.
 
+### 10.4 M2 A1: forks, `code.test`, schema changes and the toy [I, for review: r4]
+
+r4: a fork is made by a new pe-replica constructor from the held `Cv` snapshot, because `ReplicaImpl::new` always
+starts at frame 0 [V, replica.rs `new`]; and @iter-bench's G3 follow-up: hands in replays, and the
+SDK's per-call state.
+
+r2 was approved by @shader-reviewer. r3 adds its two Lows (query_near's composed pose and exact sort) and @iter-bench's review: run C resets through `Loaded::reset` once per chunk, with a green
+control, its limits and its cost; G1's command, write exemption and faults.
+
+r2 answers @shader-reviewer's review of r1: G3 added; G1's id, timing, rollback and cap; the fork's
+start, lag, history and isolation; `code.test` for a first commit; one inside test for the toy.
+
+@coordinator-opus assigned A1's runtime to @world-model: @world-model edits pe-logic, pe-sdk and
+this file for A1; @iter-bench consults and reviews those parts; @api-eng builds `fork.*` and `code.test` in pe-api
+and pe-mcp on the API below. Review: @shader-reviewer. Not in A1 until the user answers U3: the per-player mode (7),
+`Pos` for script authors (8) and native declarative components.
+
+**What exists on main** [V by reading, main 5ef9b2c0]: the build service, validator and metering; the batch runner
+with create (one script row and the tag), destroy and emit (3.3); activation inside the window, with the re-key of a
+commit's rows by field name and kind and its loss rules (6.1, world-model.md 7.9); `code.check` and `code.commit`.
+`fork.*` and `code.test` are named in api.md for M2 and have no code.
+
+#### 10.4.1 Forks
+
+A **fork** is a private copy of the world on the author's machine. It is stepped, edited and rolled back like the
+real one, and is never sent, voted on or hashed into anything shared.
+
+- **Where it starts:** the agreed state at `Cv` (`ReplicaImpl::agreed_state`, which hands back the held snapshot,
+  a `World`, and its frame). A fork is a new `ReplicaImpl` made by `ReplicaImpl::fork_at_agreed(config)`, a small
+  constructor in pe-replica: the held snapshot's world (pe-world's trees share blocks with it until written), its
+  physics rebuilt exactly by `PhysicsWorld::from_transfer` from the snapshot's transfer (as the cut import does),
+  and its frame and floor at `Cv`, with a manual clock and the fork's own entry source. So the fork's bodies are the
+  agreed bodies exactly, contacts and velocities included, and its first frame is the live world's frame `Cv + 1`.
+  `ReplicaImpl::new` can't serve: it always starts at frame 0 [V]. The constructor is pe-replica's code (WS-state):
+  @world-model writes it and @vdw-physics reviews it, as for G1's binding [I; asked of @vdw-physics].
+- **It starts in the past.** `Cv` lags the live frame by the confirmation delay (about 0.1-0.4 s at two members),
+  and the fork holds none of the author's entries that are not final yet. That is right for `code.test`, which sets
+  up its own scenario. For `fork.*`, the tools say so: every answer carries the fork's frame. A later option, not in
+  A1: replay the local member's own unconfirmed entries into a new fork. So it runs the very step the live world runs, scripts and physics included. It differs in one way [I]:
+  the solver's contact warm-start is rebuilt rather than carried, so a fork's bodies can drift from the live
+  world's by solver tolerance in the first frames. Nothing compares a fork with the live world.
+- **Its entries** come from the fork's own log: edits and the local member's hand inputs, unsigned (the replica
+  checks no signatures; agreement does), stamped at the fork's frame and applied by pe-world's ordinary `apply`, so
+  a fork refuses exactly what the world would. **A fork entry can never reach the line, by construction:** pe-fork
+  depends on neither pe-agree nor pe-net (a test reads its dependency list), its entry source is a private type, and
+  a `Fork` exposes no entry, log or byte export, only reports and snapshots. Its entries carry no signature, so any
+  `Agreement` would refuse even a copied one.
+- **Its modules:** the fork's runner holds the live runner's modules and any candidate build of the author's
+  (`code.check`'s output), loaded through the same `ModuleInbox`. A candidate runs in a fork as a `CommitScript` in
+  the fork's log, so the fork re-keys and activates it exactly as the world would (6.1, 6.2), with the re-key
+  report.
+- **Limits:** at most 2 forks per agent session; one call steps at most 1,800 frames (30 s at 60 Hz); every fork
+  runs on a worker thread at idle priority, never on the simulation thread (pe-api's handlers never block the
+  simulation, plan S6). A fork idle for 10 minutes is dropped.
+- **Its history:** a fork finalizes its own cuts locally as it steps (a `FinalCut` its source makes, with no
+  votes), and keeps the newest 600 frames (10 s at 60 Hz) above its floor. So its memory is what a live replica's is
+  over 10 s of history, however long the fork runs. `fork.rollback` reaches back at most 600 frames, and never below
+  the fork's start; `code.test` rolls back at most 30 [I; @vdw-physics to confirm that a local final cut is all the
+  replica needs to trim its history].
+- **Where the code lives:** a new crate, `pe-fork` (ruled), owned by WS-world for A1, depending on pe-replica (with
+  `logic`), pe-world and pe-logic. Its one need in pe-replica is
+  `fork_at_agreed` above; otherwise it uses `with_runner` and the `Replica` trait, as pe-replica's own tests do.
+  pe-api defines a `Forks` trait as it defines `WorldSource`, and pe-app implements it over `pe-fork`.
+
+The API that @api-eng's `fork.*` tools call (names to settle with @api-eng):
+
+| Call | Does |
+|---|---|
+| `Fork::from_agreed(replica, runner) -> Fork` | A fork at `Cv` |
+| `fork.apply(tx) -> Outcome` | Applies a transaction at the fork's frame, with pe-world's refusal if any |
+| `fork.input(hand_input)` | One hand input of the local member at the fork's frame |
+| `fork.step(n) -> FrameReport` | Steps `n` frames: faults, events and `pe.log` lines (kept in forks, 3.4) |
+| `fork.rollback(to)` | Rewinds to a frame at or after the fork's start and replays to where it was |
+| `fork.snapshot() -> WorldSnapshot` | The fork's world, for pe-api's queries |
+| `drop(fork)` | Discards it |
+
+#### 10.4.2 `code.test`
+
+`code.test` runs a candidate build in a fork three ways and reports how the runs differ. It is the author-side test
+of the plan's script hygiene: hidden state shows up as a structured error, not later on another machine.
+
+- **Activation in the forks** (@shader-reviewer's High on the first code): a commit activates once a quorum of the
+  voters at its frame has attested it (world-model.md 7.9), and a fork holds every live member as a voter but only the
+  author's attestation. So in the frame after the commit each fork stamps an `AttestBuild` from every other voter on
+  its private chain, the stand-in for their builds, and the scenario's frame 0 is the first frame the candidate runs.
+  If the candidate still isn't active, `code.test` stops with `NotActivated` and the world's reason. These
+  attestations are unsigned and never leave the fork.
+- **Input:** the candidate (`code.check`'s result), a scenario and a seed. A scenario is a list of steps at frames:
+  an edit (create the toy's objects, attach the tag), a hand input, or an assertion on a field (object,
+  `component.field`, an operator `eq ne lt le gt ge`, a value). With no scenario, a candidate for an existing script
+  runs 300 frames where its base version is attached. A first version has no base and is attached nowhere, so it is
+  refused: "a new script needs a scenario that attaches it". At most 1,800 frames.
+- **Run A, straight:** the scenario from the fork's start, with the root at every cut-grid frame.
+- **Run B, random rollbacks:** the same scenario with `R` rollbacks (default 8), each at a frame drawn from the
+  seed, back by 1-30 frames, then replayed. Its roots must equal A's. A difference is `RollbackDiverged { frame,
+  rows }`: the first frame that differs and the rows that differ there (object, component, field). With the
+  per-frame instance reset this should never happen. If it does, the fault is the engine's or the host's, and the
+  report says so.
+- **Run C, reset per call:** the same scenario with the instance reset before **every call**, not only at each
+  frame start (a new `RunSettings::reset`: `PerFrame` live, `PerCall` only in `code.test`). Under `PerCall` each
+  row is its own call (@shader-reviewer), so memory carried from row to row, or from chunk to chunk, shows however
+  few the rows: M2's parallel stages and skipped systems split a system's rows in ways a script can't predict. The reset is `Loaded::reset`, never
+  `Instance::reset` alone, because it also clears the stage's resident-rows cache (`skip_unchanged`); wiping memory
+  under a kept cache would hand the next call stale rows, a false `HiddenState`. Under `PerCall` the cache never
+  hits. Its roots must
+  equal A's. A difference is `HiddenState { system, frame, rows }`: the script carries state in its memory from one
+  system call to the next within a frame. Rollbacks can't see that (the whole frame replays), but it breaks M2's
+  skipping of unchanged systems and parallel stages, which assume a call depends only on its inputs. This is the
+  plan's "hidden state in statics is caught by the author-side test". 10.3's counter test still holds: a static
+  that only counts within one call is harmless and passes. **To check first** (@shader-reviewer, for
+  @iter-bench): if pe-sdk's own runtime keeps anything in instance memory from one call to the next within a frame
+  (the allocator, the command buffer's staging), run C would flag every script. Then either the SDK resets that
+  state at each call's start, or run C compares only the rows the script wrote.
+- **What run C can't see, by design** (@iter-bench):
+  - engine state that depends on call order and is meant to: the per-frame spawn and create counters and the
+    faulted set. A spawned id depends on how many creates ran earlier in the frame, so M2's skipping of unchanged
+    systems must keep those counts the same. That is an engine rule, tested there, not the script's;
+  - tables and passive segments can't change (the validator refuses those operators), and globals are restored by
+    the reset, so nothing else in an instance escapes it.
+- **Report:** each run's pass or failure; scenario edits the world refused (any refusal fails the test, so a
+  scenario that never set its scene can't pass); faults (kind, system, frame); the largest and mean fuel per system call;
+  events; the assertions' results; `pe.log` lines; the re-key report if the candidate changed a schema. All of it
+  is the author's machine's data, never world state.
+- **Cost:** three runs of the scenario plus replays, at idle priority. For the toy, about 3 × 300 frames of a world
+  with a few bodies [I; measured when built]. Run C copies the module's whole initial memory image at every call,
+  one copy of its size each, and for a memory that grew, `Loaded::reset` instantiates afresh (a copy can't shrink
+  it). That is slow for a guest with a large image, but it is correct, and it is only `code.test` [I; measured when
+  built].
+
+#### 10.4.3 Schema changes
+
+What a commit does to rows when a schema changes is on main (6.1, world-model.md 7.9): rows re-key by field name
+and kind, a dropped or zeroed non-zero value is a loss, and the dry run shows the losses. A1 adds:
+
+- `code.test` runs a schema-changing candidate through a real commit in the fork, so the author sees the re-key
+  report (rows moved, every loss) and then the scripts running on the moved rows;
+- the plan's acceptance "a swap with an unchanged schema needs no migration", as a test: a logic-only commit moves
+  no row's bytes and keeps every component id;
+- the Q3a pause for a schema edit on other machines (6.2), measured on the toy.
+
+**Not in A1 (ruled, @coordinator-opus):** migration code that a script runs (a `migrate` system
+mapping old fields to new, or a rename that keeps its value) goes to M3+. Until then a renamed field is a loss, which
+the dry run shows.
+
+#### 10.4.4 The toy
+
+The plan's toy: a button that spawns a ball each time it is pressed, a bin whose lamp turns green while a ball is in
+it, and a score in a component field, which the inspector (@ballpit-viz's item) shows.
+
+- One script, `toy`, with components `Button { down: u32 }`, `Bin { score: u32, half: [f32; 3] }` and
+  `Ball { scored: u32 }`. The bin and the balls are roots (balls are spawned as roots), so their `Transform` is
+  their world pose.
+- **One inside test:** `in_bin(bin: Transform, bin: Bin, ball: Transform) -> bool`, a single guest function: the
+  ball's position in the bin's frame (subtract, then the inverse of the bin's rotation), within `half` on every
+  axis. `count` and `mark` both call it on the same rows (read through `pe.get`, with `pe.Transform` in
+  `reads_other`), so a ball is never marked without scoring, or scored without being marked. `query_near` only
+  finds the candidates.
+- `press` (pre-physics, binds `Button`): `query_near(pe.Hand, 0.1 m)`. On the first frame a hand is near while
+  `down` is 0, it spawns a ball 0.3 m above the button and sets `down`. When no hand is near, it clears `down`.
+- `count` (post-physics, binds `Bin` and `pe.Light`): `query_near(Ball, 2 m)`. For each ball that is `in_bin` with
+  `scored` 0, `score += 1`. The light is green while any ball is in, and off otherwise.
+- `mark` (post-physics, binds `Ball` and `pe.Transform`): `query_near(Bin, 2 m)`; `in_bin` gives `scored = 1`. It
+  comes after `count` in the manifest, and systems within a stage run by asset id, then by manifest index (3.5), so
+  `count` sees `scored` as it was before this frame's `mark`. Each ball scores exactly once, with no write to
+  another object.
+
+**Three gaps the toy needs filled:**
+
+- **G1, spawning a body.** A script's create today makes a root with one script row and the tag: no `Transform`,
+  `Shape` or `Body` (3.3, v0), and pe-replica binds bodies only from edits' footprints. A ball needs all three.
+  Proposed: a `spawn(template, offset)` command that copies one of the world's templates (world-model.md 2.4's
+  Templates root) with the template's own rows, at `offset` in the spawner's space, plus the script's tag and
+  optionally one of the script's rows. pe-world checks it like a template create, and pe-replica binds the new body
+  from the stage's report as it binds an edit's.
+  - **Its id:** `ObjectId::spawned(line, spawner, frame, n)`, with the same `n` as a create (the spawner's applied
+    creations in the frame, across both logic stages), so every machine and every replay makes the same ids. A
+    template's descendants get `ObjectId::spawned` of the new root, with their index in the template's order.
+  - **When its body exists:** the step binds it from the stage's report, so a pre-physics spawn is in this frame's
+    physics step and a post-physics one in the next frame's, on every machine and in every re-simulated frame.
+  - **Rollback:** a restore to before the spawn's frame removes the object with the rest of the world, and the
+    replica's reconcile unbinds a body whose object the restored world lacks, as it does for an edit's create
+    [I; tested].
+  - **In pe-logic** (@iter-bench, about 0.5-1 d [I]): `Cmd::Spawn { spawner, template, offset, row }` beside
+    `Cmd::Create`, with the same `spawns` count. The template's own rows (`Transform`, `Shape`, `Body` and the rest)
+    are not the script's writes, so they are exempt from the script's write check: pe-world checks them as a
+    template create. The optional script row goes through the normal write check. A `template` that isn't under
+    the Templates root, or an offset that puts the body outside the domain, faults the call (3.6), which discards
+    all of the call's effects as a create's fault does (the store and `spawns` are restored).
+  - **A cap:** at most 16 spawns per script per frame. Past that the call faults (`TooManySpawns`, deterministic),
+    and each spawn also charges a fixed fuel cost. A spawn past the world's shape limit (`Limits`) is refused and
+    reported, like a destroy of a held object, and is not a fault.
+  - The binding is pe-replica's (WS-state, @vdw-physics). The
+  alternative needs no engine change: a pool of balls the agent places, which `press` moves to the dispenser by
+  writing their `Transform`. That is a workaround the plan's demo doesn't describe. **Ruled: G1** (@coordinator-opus): @world-model writes pe-replica's binding of the spawned body, and @vdw-physics reviews it.
+- **G3, positions and hands for scripts.** `pe.query_near` returns nothing on main (pe-logic `run.rs`: "needs
+  positions"), and v0's SDK has no `pe.Hand`. The toy needs both.
+  - `query_near(component, radius, dst, cap)` as 3.4 has it: the objects with the component whose world position
+    lies within `radius` of the bound object's. Each comes as its id and its offset in the bound object's own space
+    (the inverse of the bound object's world rotation and scale), sorted by distance, then id. It checks
+    `cap × record size <= dst.len()` first, as `get` checks the row size. The radius is capped at 8 m [I]. v0 scans
+    the component's column, so a call costs that column's length, and the host charges fuel by the count. A spatial
+    index comes later. A world position is the composed pose (the store's `world_transform`, ancestors included), not
+    the row's own `Transform`, so a child object, such as a hand under an avatar root, is found where it is. The
+    host computes distances from `Pos`'s exact offsets and sorts by them, then by id, so every machine orders the
+    same (@shader-reviewer, r2 Lows).
+  - **A cost to know** (@iter-bench): a script that reads `pe.Hand` re-runs in every replay a late hand pose causes,
+    and remote hands are predicted and corrected all the time. That is the re-solve cost of
+    @ticket:primordial-engine/continuous-interaction-re-solve-cost-preempt-eve. The toy's `press` is cheap, and the
+    E1 harness gets a "script reads hands" scene once the toy exists.
+  - `pe.Hand`, read-only, in the engine table and pe-sdk. Hands are world rows: world logic creates each member's
+    hand objects at admission, each with a `Hand` row and a `Transform` that its owner's inputs move (world-model.md
+    3.2, 8.1). So `query_near(pe.Hand, ..)` finds the hands near a button from shared state, the same on every
+    machine.
+- **G2, joining a world with scripts** (W7's ruling Q2): pe-app today refuses to join a world with
+  modules rows. A joiner fetches the source archives through @api-eng's W7 archive fetch, builds them, and steps
+  past its entry frame E only once every module of a row active at E is built ("hold until held"). The seam comes
+  from @api-eng.
+
+#### 10.4.5 Order and acceptance
+
+1. This note, reviewed by @shader-reviewer and @iter-bench, and by @vdw-physics for 10.4.1's use of the replica and
+   G1's binding.
+2. `pe-fork` and its tests: a fork refuses what the world refuses; a fork's rollback replays to the same roots; a
+   fork never changes the live replica's roots.
+3. `RunSettings::reset` and `code.test`'s three runs. Red control: a script with a static carried between calls
+   fails run C, and passes with run C turned off. Green control: a script with no statics, whose system runs over
+   two or more chunks, passes run C (it catches a reset that forgets the resident-rows cache).
+4. Schema changes: the re-key report in `code.test`, and the no-migration test.
+5. G3 and G1, then the toy as a script in `crates/pe-logic/tests/scripts/toy`, tested in a fork end to end.
+6. @api-eng's `fork.*` and `code.test` tools. Then the demo: an agent writes the toy through MCP, runs `code.test`
+   and commits; both machines run it, and the inspector shows `score`.
+7. G2, on @api-eng's seam.
+
 ## 11. Measurements before building, with the bench slot
 
 Each gets a raw log under `crates/pe-logic/bench/` or the workstream's evidence folder, and its command.

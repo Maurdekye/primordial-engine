@@ -4706,6 +4706,75 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     }
 }
 
+/// Forks (logic.md 10.4.1; @vdw-physics): a private replica on this machine, at the state of `Cv`,
+/// which nothing sends, votes on or hashes into anything shared.
+impl<W: WorldModel + Clone> ReplicaImpl<W> {
+    /// A new replica at `Cv`, the newest final cut whose root this replica matched, exactly as it was there: the held
+    /// snapshot's world, and a physics world rebuilt from its canonical transfer (`PhysicsWorld::from_transfer`, as a
+    /// cut import's new physics is), so its bodies are the agreed bodies, contacts and velocities included, and its
+    /// steps from `Cv` are the steps this replica took from there [V tests/replica.rs,
+    /// `a_fork_at_cv_steps_exactly_as_the_live_replica_did`].
+    ///
+    /// The fork has its own history from `Cv` up (a rollback never reaches below it), its own counts (no faults, no
+    /// scripts, no runner: give it one with [`Self::with_runner`]), its own physics epoch and lineage, and this
+    /// replica's record of absent blobs. `None` before the first agreed finalize, or if the world's rate isn't
+    /// this replica's (the import's rate rule), or the transfer doesn't rebuild. This replica is not changed.
+    pub fn fork_at_agreed(&self, config: ReplicaConfig) -> Option<ReplicaImpl<W>> {
+        let (cut, root) = self.cv.as_ref()?;
+        let held = self.held.get(root)?;
+        let c = cut.at.frame;
+        let mut world = self.world.clone();
+        world.restore(&held.world);
+        let settings = world.settings();
+        if settings.rate != self.rate {
+            return None;
+        }
+        let mut r = ReplicaImpl::new(world, config).ok()?;
+        r.physics = restored(physics_config(r.config.physics, &settings, r.rate).ok()?, &held.transfer, held.global)?;
+        // `new` took a root at frame 0, which rewrote the world's body rows from the physics it built from rows: the
+        // snapshot's own rows come back, so the fork's state is exactly the held one.
+        r.world.restore(&held.world);
+        r.origin = settings.origin;
+        r.frame = c;
+        r.reached = c;
+        r.epoch += 1;
+        r.lineage += 1;
+        let image = Arc::new(r.physics.save_image().ok()?);
+        // Its vector is based on Cv's root, as an import's is: it never stepped the entries below Cv.
+        r.vector = Vector::based_on(*root);
+        r.ring = Ring::new();
+        let key = Key { world: r.world.save(), vector: r.vector.clone(), image: image.clone(), stale: None };
+        r.first = Some((c, key.clone()));
+        r.ring.insert(c, key);
+        r.ring.pin([c]);
+        r.live.clear();
+        r.live.insert(c, *root);
+        r.live_transfers.clear();
+        r.held.clear();
+        let fork_held = Held {
+            frame: c,
+            world: r.world.save(),
+            vector: r.vector.clone(),
+            image,
+            transfer: held.transfer.clone(),
+            global: held.global,
+            epoch: r.epoch,
+            mark: None,
+        };
+        r.held.insert(*root, fork_held);
+        // Its history starts at Cv as an import's does: nothing below it can be restored into its physics world.
+        r.imported = Some((cut.at, *root));
+        r.unknown_to = c;
+        r.absent = self.absent.clone();
+        // Its own counts start at zero: `new` counted bodies it couldn't build into a physics world now replaced.
+        r.faults = 0;
+        // Its agreed state is Cv until its first local finalize, so a fork of a fork starts there too.
+        r.cv = Some((cut.clone(), *root));
+        r.publish();
+        Some(r)
+    }
+}
+
 /// Test-only damage to the physics world (feature `test-util`; it stays out of shipped builds only because no crate
 /// turns it on outside its `[dev-dependencies]`, and the gate doesn't check it): M1's "What the hash covers" for the physics, the divergence most likely in practice. A body's state
 /// lives in the physics world, and `take_root` rewrites every `BodyState` row from it before each root, so damage to

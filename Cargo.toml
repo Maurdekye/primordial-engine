@@ -12,6 +12,7 @@ members = [
     "crates/pe-seams",
     # M1 crates, by workstream.
     "crates/pe-world",      # WS-world
+    "crates/pe-fork",       # WS-world (M2 A1: forks, logic.md 10.4.1)
     "crates/pe-log",        # WS-agree
     "crates/pe-agree",      # WS-agree
     "crates/pe-replica",    # WS-state

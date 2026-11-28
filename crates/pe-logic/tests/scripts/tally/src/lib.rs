@@ -314,6 +314,22 @@ pub mod follow {
     }
 }
 
+pe_sdk::component! {
+    /// What `carry` saw of its static: how many rows the instance had run since its last reset.
+    pub struct Carried { seen: u32 }
+}
+
+/// Hidden state (logic.md 10.4.2): a count kept in the module's memory from one call to the next. Safe code; the
+/// per-frame reset clears it every frame, but within a frame it runs on from chunk to chunk, which `code.test`'s
+/// run C (a reset before every call) shows.
+static RUN_SO_FAR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pe_sdk::system! {
+    fn carry(stage: PostPhysics, read: [], write: [k: Carried]) |_ctx, me| {
+        me.k.seen = RUN_SO_FAR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pe_sdk::script!(
     components: [
         Counter,
@@ -331,6 +347,7 @@ pe_sdk::script!(
         Follow,
         pe_sdk::engine::Pose,
         pe_sdk::engine::Transform,
+        Carried,
     ],
-    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy, follow],
+    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy, follow, carry],
 );

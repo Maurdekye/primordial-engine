@@ -287,6 +287,53 @@ fn load_metered_refuses_other_bytes() {
     });
 }
 
+/// `code.test`'s run C (logic.md 10.4.2): an instance reset before every call (`Reset::PerCall`) changes nothing for
+/// a script that keeps nothing between calls. Green: `count` and `double` over 5000 rows, several calls each, give the
+/// same state either way (and so the reset also clears the resident-rows cache: a wiped memory under a kept cache
+/// would read zeroed rows; @iter-bench). Red: `carry` keeps a count in a static, which runs on from call to call
+/// within a frame, so the two runs differ.
+#[test]
+fn a_reset_before_every_call_shows_only_state_carried_between_calls() {
+    big_stack(|| {
+        let run = |reset: run::Reset, carried: bool| {
+            let mut w = World::new(RunSettings { reset, ..RunSettings::default() });
+            for k in 1..=5000u128 {
+                let mut rows = vec![("Counter", counter(k as u32, 1)), ("Doubled", le(&[0], &[8]))];
+                if carried {
+                    rows.push(("Carried", le(&[0], &[4])));
+                }
+                w.object(k, &rows);
+            }
+            let mut calls = 0;
+            for f in 1..=2 {
+                let (pre, post) = w.frame(f);
+                assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+                calls += pre.calls;
+            }
+            let last = w.row("Carried", ObjectId::from_u128(5000)).map(|r| u32s(&r)[0]);
+            (w.store.state_hash(), calls, last)
+        };
+        let (frame, per_call) = (run(run::Reset::PerFrame, false), run(run::Reset::PerCall, false));
+        assert!(frame.1 > 4, "several calls per system: {}", frame.1);
+        assert_eq!(per_call.1, 2 * 2 * 5000, "per call, one row a call: two systems, two frames");
+        assert_eq!((frame.0, frame.2), (per_call.0, per_call.2), "green: no hidden state, the same state");
+        let (frame, per_call) = (run(run::Reset::PerFrame, true), run(run::Reset::PerCall, true));
+        assert_ne!(frame.0, per_call.0, "red: the static runs on between calls");
+        assert_eq!(frame.2, Some(4999), "per frame, the last row saw every row before it in the frame");
+        assert_eq!(per_call.2, Some(0), "per call, one row a call: it saw no row before it");
+        // One row a call: so even three rows, which fit one batch, show the static.
+        let few = |reset: run::Reset| {
+            let mut w = World::new(RunSettings { reset, ..RunSettings::default() });
+            for k in 1..=3u128 {
+                w.object(k, &[("Carried", le(&[0], &[4]))]);
+            }
+            w.frame(1);
+            w.row("Carried", ObjectId::from_u128(3)).map(|r| u32s(&r)[0])
+        };
+        assert_eq!((few(run::Reset::PerFrame), few(run::Reset::PerCall)), (Some(2), Some(0)));
+    });
+}
+
 #[test]
 fn a_system_over_many_objects_runs_in_batches() {
     big_stack(|| {

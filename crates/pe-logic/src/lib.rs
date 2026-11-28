@@ -59,7 +59,7 @@ pub fn identity(settings: &Settings, run: &run::RunSettings) -> Vec<u8> {
     b.push(*nan_observe as u8);
     b.extend_from_slice(&(*max_wasm_stack as u64).to_le_bytes());
     b.extend_from_slice(&(*max_memory as u64).to_le_bytes());
-    let run::RunSettings { fuel_per_call, skip_unchanged: _ } = run;
+    let run::RunSettings { fuel_per_call, skip_unchanged: _, reset: _ } = run;
     b.extend_from_slice(&fuel_per_call.to_le_bytes());
     b
 }
@@ -84,7 +84,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn every_result_setting_moves_the_identity_and_the_skip_switch_does_not() {
+    fn every_result_setting_moves_the_identity_and_the_skip_and_reset_switches_do_not() {
         let (s, r) = (Settings::default(), run::RunSettings::default());
         let base = identity(&s, &r);
         let mut v = Vec::new();
@@ -105,6 +105,7 @@ mod identity_tests {
             assert_ne!(*x, base, "setting {i} left the identity unchanged");
         }
         assert_eq!(identity(&s, &run::RunSettings { skip_unchanged: !r.skip_unchanged, ..r }), base);
+        assert_eq!(identity(&s, &run::RunSettings { reset: run::Reset::PerCall, ..r }), base);
         assert!(check_identity(&base, &s, &r).is_ok());
         assert!(matches!(check_identity(&v[0], &s, &r), Err(runtime::LoadError::OtherRunner)));
     }
