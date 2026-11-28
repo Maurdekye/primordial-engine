@@ -405,6 +405,7 @@ fn the_logic_hooks_guard_check_tombstone_size_and_fault() {
         orphaned: vec![],
         written: vec![],
         faults: vec![(asset(), 1)],
+        scripts: vec![],
     };
     let fp = f.w.after_logic(Frame(1), &report);
     assert_eq!(fp.created, vec![spawned]);

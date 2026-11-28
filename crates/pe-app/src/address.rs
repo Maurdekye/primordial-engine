@@ -1,0 +1,607 @@
+//! Join by address (M2, app.md 4.3; @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib).
+//!
+//! A session whose world is visible (`pe_world::components::Visibility`, set by any admin; the user's C12) answers
+//! status queries on its own socket (transport.md 6.8) with a signed status card: an invite you fetch instead of
+//! paste. A joiner queries the address, checks the card, turns it into today's [`Invite`] and joins as by invite.
+//!
+//! - **The opener's side** ([`Opener`]): once a second it reads the world's visibility and admins, and sets pe-net's
+//!   card when anything in it changed, or every [`REISSUE`]; an Invite-only world clears it, so nothing answers (B7).
+//!   The card's **ticket** (B6) is the invite id a join by address carries in its hello: a fresh one every
+//!   [`TICKET_EVERY`], each taken for [`TICKET_VALID`], so a card more than 2 minutes old can't start a join.
+//! - **Who is let in** (`crate::join`'s `Inviter`): a hello with a live ticket, from an address the visibility takes
+//!   (`Visibility::admits`, "LAN and VPN" or any), as a Guest (EDIT only, B4), at once (C14). Until S1's joins at
+//!   n >= 3, a session with two players says "full" in its card and refuses (B5).
+//! - **The joiner's side** ([`query`], [`resolve`]): from a socket of its own (no session needed), up to three
+//!   queries [`RETRY`] apart within [`T_STATUS_WAIT`]; then the card's signature, its build against this one's, its
+//!   "not joinable", and its ticket's expiry, before the invite is made.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pe_net::status::Asker;
+use pe_net_crypto::identity::{Identity, Invite, Pin};
+use pe_net_crypto::status::{StatusCard, Visibility as CardVisibility};
+use pe_seams::world_api::{ApplyOpts, Caller, Query, RefusalCode, Status, Transaction, WorldApi};
+use pe_seams::{HostTime, LineId, MemberKey};
+use pe_world::components::Visibility;
+use serde_json::json;
+
+use crate::leave::player;
+
+/// The port every session binds by default and an address without one names (C13: dedicated, unassigned by IANA).
+pub const PORT: u16 = 24642;
+/// How often the opener's ticket is replaced.
+pub const TICKET_EVERY: Duration = Duration::from_secs(60);
+/// How long a ticket is taken after it was issued (B6: 2 minutes).
+pub const TICKET_VALID: Duration = Duration::from_secs(120);
+/// The card is signed again at least this often, so its `issued` stays recent.
+pub const REISSUE: Duration = Duration::from_secs(30);
+/// `T_status_wait` (transport.md 10): how long a joiner waits for a card.
+pub const T_STATUS_WAIT: Duration = Duration::from_secs(2);
+/// The gap between a joiner's queries to one address (a lost datagram is asked again).
+pub const RETRY: Duration = Duration::from_millis(600);
+/// The most players a session takes until S1's joins at n >= 3 land (B5).
+pub const MAX_PLAYERS: usize = 2;
+
+/// The card's "not joinable" when the session already has [`MAX_PLAYERS`] (B5).
+pub const FULL: &str = "full: more players come in a later version";
+/// The card's "not joinable" while a join is in flight (one at a time).
+pub const JOINING: &str = "a player is joining: try again in a moment";
+/// Why a join by address is refused when the world isn't visible any more.
+pub const NOT_OPEN: &str = "this domain no longer takes joins by address: ask for an invite";
+/// Why a join by address from outside the LAN is refused at "LAN and VPN".
+pub const LAN_ONLY: &str = "this domain takes joins from its LAN and VPN only";
+
+/// The card's visibility for the world's; `None` for Invite-only, which has no card.
+pub fn card_visibility(v: Visibility) -> Option<CardVisibility> {
+    match v {
+        Visibility::InviteOnly => None,
+        Visibility::Lan => Some(CardVisibility::Lan),
+        Visibility::Internet => Some(CardVisibility::Internet),
+    }
+}
+
+/// Whether a join from `from` is taken at visibility `v`. At Internet the address doesn't matter, so a connection
+/// that moved since its handshake (`None`) is taken too; at LAN and VPN it must be a handshake-validated LAN address
+/// (@design-reviewer's L1 on f4ac4171).
+pub fn admits(v: Visibility, from: Option<SocketAddr>) -> bool {
+    match (card_visibility(v), from) {
+        (Some(CardVisibility::Internet), _) => true,
+        (Some(c), Some(a)) => c.admits(a.ip()),
+        _ => false,
+    }
+}
+
+fn unix_now() -> u64 {
+    crate::net::unix_now()
+}
+
+fn random8() -> [u8; 8] {
+    let mut b = [0u8; 8];
+    // The OS's randomness; a failure leaves a zero ticket, which `takes` never accepts.
+    if pe_net_crypto::random::os().fill(&mut b).is_err() {
+        b = [0; 8];
+    }
+    b
+}
+
+/// What the opener's card says about the session now (module doc).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub visibility: Visibility,
+    pub members: Vec<MemberKey>,
+    pub admins: Vec<MemberKey>,
+    pub epoch: u64,
+    /// A join is in flight.
+    pub joining: bool,
+}
+
+/// The opener's side (module doc): the tickets, and the card pe-net answers with.
+pub struct Opener {
+    seed: [u8; 32],
+    me: MemberKey,
+    line: LineId,
+    label: String,
+    build: String,
+    /// The current ticket and when it was issued, then the one before it.
+    tickets: Vec<([u8; 8], u64)>,
+    /// The facts the last card set said, and when it was signed (unix s); `None` when no card is set.
+    last: Option<(Facts, u64)>,
+    /// The visibility the last tick read (admission uses it between ticks).
+    visibility: Visibility,
+    next_tick: Option<HostTime>,
+    /// Cards set (signed and handed to pe-net) and cleared, for the log and tests.
+    pub cards: u64,
+    pub cleared: u64,
+}
+
+impl Opener {
+    /// The opener of the session on `line`, signing with this machine's identity seed, its card naming `label`.
+    pub fn new(seed: [u8; 32], me: MemberKey, line: LineId, label: String) -> Opener {
+        let build = String::from_utf8_lossy(crate::net::build_id()).into_owned();
+        Opener {
+            seed,
+            me,
+            line,
+            label,
+            build,
+            tickets: Vec::new(),
+            last: None,
+            visibility: Visibility::InviteOnly,
+            next_tick: None,
+            cards: 0,
+            cleared: 0,
+        }
+    }
+
+    /// The visibility the last tick read.
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    /// The visibility the hook read from the agreed world at a join request: the join is judged on it.
+    pub fn note_visibility(&mut self, v: Visibility) {
+        self.visibility = v;
+    }
+
+    /// Whether the once-a-second tick is due (the hook reads the world only then).
+    pub fn due(&self, now: HostTime) -> bool {
+        self.next_tick.is_none_or(|t| now >= t)
+    }
+
+    /// Whether `token` is a ticket this opener issued within [`TICKET_VALID`], while the world is visible.
+    pub fn takes(&self, token: &[u8], now_unix_s: u64) -> bool {
+        self.visibility != Visibility::InviteOnly && self.takes_token(token, now_unix_s)
+    }
+
+    /// Whether `token` is one of this opener's live tickets, whatever the visibility (the hook then reads the agreed
+    /// visibility before the join is judged).
+    pub fn takes_token(&self, token: &[u8], now_unix_s: u64) -> bool {
+        token.len() == 8
+            && token != [0u8; 8]
+            && self
+                .tickets
+                .iter()
+                .any(|(t, at)| t[..] == *token && now_unix_s < at.saturating_add(TICKET_VALID.as_secs()))
+    }
+
+    /// The pin a join by address is checked against now: the current epoch and its members (as an invite's).
+    pub fn pin(&self, epoch: u64, members: &[MemberKey]) -> Pin {
+        Pin { epoch, members: pe_agree::core::members_hash(self.line, epoch, members).0 }
+    }
+
+    /// Once a second: the card pe-net is to answer with, if it changed. `Some(None)` clears it (Invite-only);
+    /// `Some(Some(bytes))` sets a new one; `None` leaves pe-net's as it is.
+    pub fn tick(&mut self, now: HostTime, now_unix_s: u64, facts: Facts) -> Option<Option<Vec<u8>>> {
+        self.next_tick = Some(now.plus(Duration::from_secs(1)));
+        self.visibility = facts.visibility;
+        let Some(vis) = card_visibility(facts.visibility) else {
+            self.tickets.clear();
+            return self.last.take().map(|_| {
+                self.cleared += 1;
+                None
+            });
+        };
+        let fresh = self.tickets.first().is_some_and(|(_, at)| now_unix_s < at.saturating_add(TICKET_EVERY.as_secs()));
+        let rotated = !fresh;
+        if rotated {
+            self.tickets.insert(0, (random8(), now_unix_s));
+            self.tickets.truncate(2);
+        }
+        let stale = self.last.as_ref().is_none_or(|(f, at)| {
+            *f != facts || now_unix_s >= at.saturating_add(REISSUE.as_secs()) || now_unix_s < *at
+        });
+        if !rotated && !stale {
+            return None;
+        }
+        let (ticket, issued_at) = self.tickets[0];
+        let not_joinable = if facts.members.len() >= MAX_PLAYERS {
+            Some(FULL.to_string())
+        } else if facts.joining {
+            Some(JOINING.to_string())
+        } else {
+            None
+        };
+        let mut admins: Vec<String> =
+            facts.admins.iter().take(pe_net_crypto::status::MAX_ADMINS).map(|a| player(*a)).collect();
+        admins.sort();
+        let card = StatusCard {
+            key: self.me.0,
+            issued_unix_s: now_unix_s,
+            ticket,
+            ticket_expiry_unix_s: issued_at.saturating_add(TICKET_VALID.as_secs()),
+            pin: Some(self.pin(facts.epoch, &facts.members)),
+            visibility: vis,
+            players: u16::try_from(facts.members.len()).unwrap_or(u16::MAX),
+            max_players: MAX_PLAYERS as u16,
+            not_joinable,
+            build: self.build.chars().take(pe_net_crypto::status::MAX_BUILD).collect(),
+            label: truncated(&self.label, pe_net_crypto::status::MAX_LABEL),
+            admins,
+        };
+        match card.sign(&Identity::from_seed(&self.seed)) {
+            Ok(bytes) => {
+                self.last = Some((facts, now_unix_s));
+                self.cards += 1;
+                Some(Some(bytes))
+            }
+            Err(e) => {
+                crate::err!("address: the status card couldn't be made ({e}); nothing answers queries");
+                self.last = None;
+                Some(None)
+            }
+        }
+    }
+}
+
+/// `s` cut to at most `max` bytes on a character boundary, control characters dropped.
+fn truncated(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A card that answered a query.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub card: StatusCard,
+    /// The address that answered: the one to dial.
+    pub from: SocketAddr,
+    pub rtt: Duration,
+}
+
+/// An address as a player types it: `host`, `host:port`, `[v6]:port` or a bare IPv6 address, the port
+/// [`PORT`] when none is given. A name is looked up (the first address it gives).
+pub fn parse_address(s: &str) -> Result<SocketAddr, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("type an address, such as 192.168.1.20 or sam-pc:24642".into());
+    }
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, PORT));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<Ipv6Addr>()
+    {
+        return Ok(SocketAddr::new(ip.into(), PORT));
+    }
+    let with_port = match s.rsplit_once(':') {
+        Some((_, p)) if p.parse::<u16>().is_ok() => s.to_string(),
+        Some(_) => return Err(format!("`{s}` isn't an address: the part after `:` must be a port number")),
+        None => format!("{s}:{PORT}"),
+    };
+    with_port
+        .to_socket_addrs()
+        .map_err(|e| format!("couldn't find `{s}`: {e}"))?
+        .next()
+        .ok_or_else(|| format!("couldn't find `{s}`"))
+}
+
+/// Query `addr` for its card, from a socket of this function's own, waiting up to `wait`.
+pub fn query(addr: SocketAddr, wait: Duration) -> Result<Found, String> {
+    let bind: SocketAddr =
+        if addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let socket = UdpSocket::bind(bind).map_err(|e| format!("couldn't open a socket to ask {addr}: {e}"))?;
+    let start = Instant::now();
+    let host = || HostTime(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX));
+    let mut asker = Asker::new(wait, 4);
+    let mut buf = [0u8; 2048];
+    let mut next_send = Duration::ZERO;
+    while start.elapsed() < wait {
+        if start.elapsed() >= next_send {
+            let q = asker.ask(host(), addr, random8(), false);
+            let _ = socket.send_to(&q, addr);
+            next_send = start.elapsed() + RETRY;
+        }
+        let left = wait.saturating_sub(start.elapsed()).min(next_send.saturating_sub(start.elapsed()));
+        socket.set_read_timeout(Some(left.max(Duration::from_millis(1)))).map_err(|e| e.to_string())?;
+        if let Ok((n, from)) = socket.recv_from(&mut buf)
+            && let Some(a) = asker.answer(host(), from, &buf[..n])
+        {
+            let card = StatusCard::verify(&a.card).map_err(|e| format!("{addr} answered with a bad card: {e}"))?;
+            return Ok(Found { card, from: a.from, rtt: a.rtt });
+        }
+    }
+    Err(format!(
+        "nothing answered at {addr}: the domain may be closed, Invite-only, or behind a firewall (its port is {})",
+        addr.port()
+    ))
+}
+
+/// Why a card can't be joined now, in player words; `None` if it can.
+pub fn not_joinable(card: &StatusCard, now_unix_s: u64) -> Option<String> {
+    let own = String::from_utf8_lossy(crate::net::build_id());
+    if card.build != own.chars().take(pe_net_crypto::status::MAX_BUILD).collect::<String>() {
+        return Some(format!("it runs another build of the game ({})", card.build));
+    }
+    if let Some(why) = &card.not_joinable {
+        return Some(why.clone());
+    }
+    if now_unix_s >= card.ticket_expiry_unix_s {
+        return Some("its answer is too old (check this machine's clock)".into());
+    }
+    None
+}
+
+/// Query `addr` and make the invite its card stands for, or say why it can't be joined. `pinned`: a favourite's key,
+/// which the card must carry (the key-changed warning is the caller's, before it passes `None` to join anyway).
+pub fn resolve(addr: SocketAddr, pinned: Option<MemberKey>) -> Result<(Invite, Found), String> {
+    let found = query(addr, T_STATUS_WAIT)?;
+    let label = &found.card.label;
+    if let Some(k) = pinned
+        && k.0 != found.card.key
+    {
+        return Err(format!("{addr} now answers with another key than the one saved for {label}"));
+    }
+    if let Some(why) = not_joinable(&found.card, unix_now()) {
+        return Err(format!("{label} can't be joined: {why}"));
+    }
+    // The address asked, not the reply's source: a reply had to carry the query's nonce, but the dial goes where the
+    // player pointed (@design-reviewer's L4 on 387d0ab1).
+    Ok((found.card.invite(addr), found))
+}
+
+// ---- who may join: the world's Access row, changed by an admin's edit (C12) -----------------------------------
+
+/// The session's handle on its world's visibility: the console's `visibility` and the Sessions page read and change
+/// it through pe-api, as this machine's member, off the caller's thread for a change. One per session, as the spawner.
+pub struct AccessEdit {
+    api: Arc<dyn WorldApi>,
+    caller: Caller,
+    /// The last change's result, for the page and the console.
+    status: Arc<Mutex<Option<String>>>,
+    /// The last read and when, so a page drawn every frame asks pe-api at most every [`ACCESS_READ_EVERY`].
+    read: Mutex<Option<(Instant, Option<Visibility>)>>,
+}
+
+/// How long a visibility change is asked again while pe-api answers not ready or rate limited.
+pub const ACCESS_RETRY: Duration = Duration::from_secs(10);
+/// How often [`AccessEdit::cached`] reads the world again.
+pub const ACCESS_READ_EVERY: Duration = Duration::from_millis(500);
+
+static ACCESS: Mutex<Option<Arc<AccessEdit>>> = Mutex::new(None);
+
+/// The session's handle over `api`, as `member`, installed in place of any before.
+pub fn install_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
+    let a = Arc::new(AccessEdit {
+        api,
+        caller: crate::spawn::person(member),
+        status: Arc::new(Mutex::new(None)),
+        read: Mutex::new(None),
+    });
+    *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
+    a
+}
+
+/// Takes the installed handle out only if it is `mine` (as `spawn::uninstall_if`).
+pub fn uninstall_access_if(mine: &Arc<AccessEdit>) {
+    let mut slot = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, mine)) {
+        *slot = None;
+    }
+}
+
+/// The running session's handle, if it has a member.
+pub fn access() -> Option<Arc<AccessEdit>> {
+    ACCESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The visibility change's transaction: `/World settings`' `Access.visibility`.
+pub fn visibility_tx(v: Visibility) -> Transaction {
+    serde_json::from_value(json!({"label": format!("Who may join: {}", v.label()), "ops": [{
+        "op": "set", "id": crate::spawn::SETTINGS, "field": "Access.visibility", "value": v.code()
+    }]}))
+    .expect("a visibility change is a transaction")
+}
+
+impl AccessEdit {
+    /// The world's visibility now, from pe-api; an error when the world has no Access row (the ball pit).
+    pub fn now(&self) -> Result<Visibility, String> {
+        let q: Query = serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": ["Access"]}))
+            .expect("a query");
+        self.api
+            .query(&self.caller, &q)
+            .ok()
+            .and_then(|r| serde_json::to_value(&r).ok())
+            .and_then(|v| v["objects"][0]["components"]["Access"]["visibility"].as_u64())
+            .and_then(|c| u32::try_from(c).ok())
+            .and_then(Visibility::of_code)
+            .ok_or_else(|| "this world has no Access row: who may join is fixed at Invite only".into())
+    }
+
+    /// [`AccessEdit::now`], read again at most every [`ACCESS_READ_EVERY`] (the page asks each frame); `None` without
+    /// an Access row.
+    pub fn cached(&self) -> Option<Visibility> {
+        let mut r = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        match *r {
+            Some((at, v)) if at.elapsed() < ACCESS_READ_EVERY => v,
+            _ => {
+                let v = self.now().ok();
+                *r = Some((Instant::now(), v));
+                v
+            }
+        }
+    }
+
+    /// Change it: one pe-api edit, on a thread of its own (pe-api waits until this machine applied or refused it).
+    /// Only an admin's is applied (pe-world refuses a Guest's).
+    pub fn set(&self, v: Visibility) {
+        let (api, caller, status) = (self.api.clone(), self.caller.clone(), self.status.clone());
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Who may join: setting {}…", v.label()));
+        let spawned = std::thread::Builder::new().name("pe-access".into()).spawn(move || {
+            // A machine still catching up (`NotReady`) or over pe-api's rate (`RateLimited`) is asked again, for up
+            // to ACCESS_RETRY: a press right after a join or under load would otherwise just fail.
+            let end = Instant::now() + ACCESS_RETRY;
+            let outcome = loop {
+                let r = api.apply(&caller, visibility_tx(v), &ApplyOpts::default());
+                let again = matches!(&r, Ok(o) if o.refusal.as_ref().is_some_and(|f| {
+                    matches!(f.code, RefusalCode::NotReady | RefusalCode::RateLimited)
+                }));
+                if !again || Instant::now() >= end {
+                    break r;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            let said = match outcome {
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
+                    format!("Who may join: {} (every member takes it at this change's frame)", v.label())
+                }
+                Ok(o) => match o.refusal {
+                    Some(f) if f.code == RefusalCode::NotPermitted => {
+                        "Who may join: only an admin can change it".to_string()
+                    }
+                    Some(f) => format!("Who may join: refused ({:?}: {})", f.code, f.message),
+                    None => format!("Who may join: {:?}", o.status),
+                },
+                Err(e) => format!("Who may join: failed ({e:?})"),
+            };
+            crate::out!("address: {said}");
+            *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(said);
+        });
+        // Read again at once, so the page shows the change as soon as it is applied.
+        *self.read.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Err(e) = spawned {
+            crate::err!("address: the visibility change didn't start ({e})");
+        }
+    }
+
+    /// The last change's result.
+    pub fn status(&self) -> Option<String> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The console's `visibility` (who may join now) and `visibility invite|lan|internet` (a change).
+    pub fn on_command(&self, args: &str) -> Result<String, String> {
+        let arg = args.trim();
+        if arg.is_empty() {
+            return self
+                .now()
+                .map(|v| format!("who may join: {} (`visibility invite|lan|internet` to change it)", v.label()));
+        }
+        let v = Visibility::parse(arg).ok_or_else(|| format!("`visibility {arg}`: say invite, lan or internet"))?;
+        self.set(v);
+        Ok(format!("visibility {}: queued", v.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(v: Visibility, members: Vec<MemberKey>) -> Facts {
+        Facts { visibility: v, admins: members.clone(), members, epoch: 0, joining: false }
+    }
+
+    fn opener() -> (Opener, MemberKey) {
+        let seed = [3; 32];
+        let me = MemberKey(Identity::from_seed(&seed).public());
+        (Opener::new(seed, me, LineId::origin(), "Sam's domain".into()), me)
+    }
+
+    fn s(n: i64) -> HostTime {
+        HostTime(n * 1_000_000_000)
+    }
+
+    #[test]
+    fn invite_only_sets_no_card_and_takes_no_ticket() {
+        let (mut o, me) = opener();
+        assert_eq!(o.tick(s(0), 1_000, facts(Visibility::InviteOnly, vec![me])), None);
+        assert!(!o.takes(&[1; 8], 1_000));
+    }
+
+    #[test]
+    fn a_visible_world_s_card_is_signed_and_names_a_ticket_it_then_takes() {
+        let (mut o, me) = opener();
+        let card = o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me])).flatten().expect("a card");
+        let c = StatusCard::verify(&card).unwrap();
+        assert_eq!((c.key, c.players, c.max_players, c.not_joinable.as_deref()), (me.0, 1, 2, None));
+        assert_eq!(c.visibility, CardVisibility::Lan);
+        assert_eq!(c.label, "Sam's domain");
+        assert_eq!(c.pin, Some(o.pin(0, &[me])));
+        assert!(o.takes(&c.ticket, 1_000));
+        assert!(o.takes(&c.ticket, 1_119));
+        assert!(!o.takes(&c.ticket, 1_120), "2 minutes");
+        assert!(!o.takes(&[0; 8], 1_000));
+        assert!(not_joinable(&c, 1_000).is_none());
+        assert_eq!(c.invite("10.0.0.2:24642".parse().unwrap()).id, c.ticket);
+    }
+
+    #[test]
+    fn the_card_changes_only_when_its_facts_change_its_ticket_rotates_or_it_ages() {
+        let (mut o, me) = opener();
+        let first =
+            StatusCard::verify(&o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me])).flatten().unwrap()).unwrap();
+        assert_eq!(o.tick(s(1), 1_001, facts(Visibility::Lan, vec![me])), None, "nothing changed");
+        let lan_to_net = o.tick(s(2), 1_002, facts(Visibility::Internet, vec![me])).flatten().unwrap();
+        assert_eq!(StatusCard::verify(&lan_to_net).unwrap().ticket, first.ticket, "same ticket");
+        assert!(o.tick(s(33), 1_033, facts(Visibility::Internet, vec![me])).is_some(), "reissued after 30 s");
+        let rotated =
+            StatusCard::verify(&o.tick(s(60), 1_060, facts(Visibility::Internet, vec![me])).flatten().unwrap())
+                .unwrap();
+        assert_ne!(rotated.ticket, first.ticket);
+        assert!(o.takes(&first.ticket, 1_061) && o.takes(&rotated.ticket, 1_061), "the last two are taken");
+        assert_eq!(o.tick(s(61), 1_061, facts(Visibility::InviteOnly, vec![me])), Some(None), "cleared");
+        assert!(!o.takes(&rotated.ticket, 1_061));
+    }
+
+    #[test]
+    fn two_players_make_the_card_full_and_a_join_in_flight_says_so() {
+        let (mut o, me) = opener();
+        let other = MemberKey([9; 32]);
+        let full = o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me, other])).flatten().unwrap();
+        assert_eq!(StatusCard::verify(&full).unwrap().not_joinable.as_deref(), Some(FULL));
+        let joining = Facts { joining: true, ..facts(Visibility::Lan, vec![me]) };
+        let c = StatusCard::verify(&o.tick(s(1), 1_001, joining).flatten().unwrap()).unwrap();
+        assert_eq!(c.not_joinable.as_deref(), Some(JOINING));
+        assert_eq!(not_joinable(&c, 1_001).as_deref(), Some(JOINING));
+    }
+
+    #[test]
+    fn lan_admits_its_own_classes_only() {
+        let a = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        assert!(admits(Visibility::Lan, a("192.168.1.5:1")));
+        assert!(
+            admits(Visibility::Lan, Some(SocketAddr::new(Ipv4Addr::new(100, 101, 1, 2).into(), 1))),
+            "Tailscale (RFC 6598)"
+        );
+        assert!(!admits(Visibility::Lan, a("8.8.8.8:1")));
+        assert!(admits(Visibility::Internet, a("8.8.8.8:1")));
+        assert!(!admits(Visibility::InviteOnly, a("192.168.1.5:1")));
+        assert!(admits(Visibility::Internet, None), "at Internet the address doesn't matter");
+        assert!(!admits(Visibility::Lan, None), "at LAN it must be a validated LAN address");
+    }
+
+    #[test]
+    fn addresses_parse_with_the_default_port() {
+        assert_eq!(parse_address("192.168.1.20").unwrap(), "192.168.1.20:24642".parse().unwrap());
+        assert_eq!(parse_address(" 10.0.0.1:5000 ").unwrap(), "10.0.0.1:5000".parse().unwrap());
+        assert_eq!(parse_address("::1").unwrap(), "[::1]:24642".parse().unwrap());
+        assert_eq!(parse_address("[::1]").unwrap(), "[::1]:24642".parse().unwrap());
+        assert_eq!(parse_address("[::1]:7").unwrap(), "[::1]:7".parse().unwrap());
+        assert_eq!(parse_address("localhost:9").unwrap().port(), 9);
+        assert!(parse_address("").is_err());
+        assert!(parse_address("10.0.0.1:port").is_err());
+    }
+
+    #[test]
+    fn labels_are_cut_on_a_character_boundary() {
+        assert_eq!(truncated("é".repeat(40).as_str(), 7), "ééé");
+        assert_eq!(truncated("a\nb", 10), "ab");
+    }
+
+    #[test]
+    fn a_query_to_a_closed_port_says_nothing_answered() {
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = query(free, Duration::from_millis(300)).unwrap_err();
+        assert!(e.starts_with("nothing answered"), "{e}");
+    }
+}

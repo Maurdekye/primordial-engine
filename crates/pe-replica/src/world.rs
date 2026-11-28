@@ -12,6 +12,7 @@ use pe_seams::{
     SimRate, Stage, Tree, ViewFlags, ViewObject,
 };
 use pe_world::script::AssetId;
+pub use pe_world::script::ScriptTouch;
 
 use crate::logic::{ScriptEvent, ScriptRunner};
 
@@ -85,6 +86,9 @@ pub struct LogicFx {
     pub fp_resets: u32,
     /// Scripts that did not run on this machine (a build fault here: [`crate::logic::StageOutcome::missing`]).
     pub missing: Vec<AssetId>,
+    /// What each script that ran in this stage touched and read, for re-solve step 4's reach (in the order the
+    /// scripts ran; [`ScriptTouch`]). Not world state.
+    pub scripts: Vec<ScriptTouch>,
 }
 
 impl Effects {

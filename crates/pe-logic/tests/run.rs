@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use pe_core::{Frame, Hash, LineId, ObjectId};
-use pe_logic::run::{self, EngineComponent, Loaded, Logic, Refused, RunSettings, StageCtx, StageReport};
+use pe_logic::run::{self, EngineComponent, Loaded, Logic, Refused, RunSettings, StageCtx, StageReport, Touch};
 use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, FieldKind, Registry, SimStore};
@@ -837,5 +837,127 @@ fn an_untagged_object_under_a_surviving_parent_is_not_moved() {
         assert!(post.faults.is_empty(), "{post:?}");
         assert_eq!((post.removed.as_slice(), post.orphaned.as_slice()), ([a].as_slice(), [b].as_slice()));
         assert_eq!((w.store.parent(b), w.store.parent(c), w.store.parent(d)), (None, Some(b), Some(c)));
+    });
+}
+
+/// Re-solve step 4's per-script report ([`Touch`]) for the tally script, one stage.
+fn touch(touched: &[ObjectId], reads: &[ObjectId]) -> Vec<Touch> {
+    let sorted = |v: &[ObjectId]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    vec![Touch { script: KEY, reads_other: false, touched: sorted(touched), reads: sorted(reads) }]
+}
+
+/// The touched set is exactly every system's bound objects plus every object the commands named or changed, over
+/// several batches, with creates, an accepted destroy that orphans, a destroy of an object already gone and a refused
+/// destroy; the reads are exactly the destroys' subtrees and the targets' ancestors that aren't touched. Red control:
+/// without the destroy targets the refused target and the gone one are missing, and this fails.
+#[test]
+fn the_touch_is_the_bound_objects_and_every_command_target() {
+    big_stack(|| {
+        let mut w = World::new(RunSettings::default());
+        // Bound by `count` and `double`: more than one batch.
+        let n = 5000u128;
+        let counters: Vec<ObjectId> =
+            (1..=n).map(|k| w.object(k, &[("Counter", counter(0, 1)), ("Doubled", le(&[0], &[8]))])).collect();
+        // Not attached to the script: never touched.
+        w.untagged(9000, &[("Counter", counter(0, 1))]);
+        let sp = w.object(9001, &[("Spawner", le(&[2, 0], &[4, 4]))]);
+        // `trouble` destroys v, which sits under an untagged root r and has an untagged child u: u is orphaned, r is
+        // read (an orphan keeps its world pose).
+        let r = w.untagged(9010, &[]);
+        let v = w.object(9011, &[]);
+        let u = w.untagged(9012, &[]);
+        w.store.set_parent(v, Some(r), None).unwrap();
+        w.store.set_parent(u, Some(v), None).unwrap();
+        let t1 = w.object(9002, &[("Trouble", trouble(5, v))]);
+        // And it destroys h, which the guard holds: refused, its tagged child h2 read but not touched.
+        let h = w.object(9020, &[]);
+        let h2 = w.object(9021, &[]);
+        w.store.set_parent(h2, Some(h), None).unwrap();
+        let t2 = w.object(9003, &[("Trouble", trouble(5, h))]);
+
+        let (pre, post) = w.frame_guarded(1, &[h]);
+        assert!(pre.faults.is_empty() && post.faults.is_empty(), "{:?} {:?}", pre.faults, post.faults);
+        assert!(pre.batches > 2, "batches {}", pre.batches);
+        let c1 = ObjectId::spawned(w.line, sp, Frame(1), 0);
+        assert_eq!(pre.created, [(c1, sp)]);
+        let mut want: Vec<ObjectId> = counters.clone();
+        want.extend([sp, c1]);
+        assert_eq!(pre.touches, touch(&want, &[]));
+        assert_eq!((post.removed.as_slice(), post.orphaned.as_slice()), ([v].as_slice(), [u].as_slice()));
+        assert!(matches!(post.refused.as_slice(), [(x, Refused::Guarded(g))] if *x == h && *g == h));
+        // `reap` binds c1 (born this frame, reaped at frame 3); `trouble` binds t1 and t2.
+        assert_eq!(post.touches, touch(&[c1, t1, t2, v, u, h], &[r, h2]));
+        // Bytes per frame at 5,000 bound objects (re-solve step 4's record).
+        let bytes: usize =
+            (pre.touches.iter().chain(&post.touches)).map(|t| 16 * (t.touched.len() + t.reads.len())).sum();
+        eprintln!("touch record: {bytes} bytes for frame 1 ({} objects)", n);
+
+        // Frame 2: v is gone, but still named, so still touched; u is a root now and not reported.
+        let (pre, post) = w.frame_guarded(2, &[h]);
+        let c2 = ObjectId::spawned(w.line, sp, Frame(2), 0);
+        let mut want: Vec<ObjectId> = counters.clone();
+        want.extend([sp, c2]);
+        assert_eq!(pre.touches, touch(&want, &[]));
+        assert!(post.removed.is_empty());
+        assert_eq!(post.touches, touch(&[c1, c2, t1, t2, v, h], &[h2]));
+
+        // Frame 3: the spawner is spent and reported (bound) all the same; c1 is reaped, its own target.
+        let (pre, post) = w.frame_guarded(3, &[h]);
+        assert!(pre.created.is_empty());
+        let mut want: Vec<ObjectId> = counters.clone();
+        want.push(sp);
+        assert_eq!(pre.touches, touch(&want, &[]));
+        assert_eq!(post.destroyed, [c1]);
+        assert_eq!(post.touches, touch(&[c1, c2, t1, t2, v, h], &[h2]));
+    });
+}
+
+/// A script that doesn't run still reports what it is bound to: kept faulted by the world, every system's objects;
+/// faulted earlier in the frame, the skipped later systems' objects too. Whether a script is faulted can differ
+/// between two histories (re-solve step 4).
+#[test]
+fn a_faulted_script_still_reports_what_it_is_bound_to() {
+    big_stack(|| {
+        let mut w = World::new(RunSettings::default());
+        let a = w.object(1, &[("Counter", counter(0, 1))]);
+        let bad = w.object(2, &[("Trouble", trouble(2, ObjectId::NONE))]);
+        // Bound by `widen`, which runs after `trouble` in post-physics.
+        let wide = w.object(3, &[("Wide", le(&[0, 0, 0], &[8, 8, 8]))]);
+        let (pre, post) = w.frame(1);
+        assert_eq!(pre.touches, touch(&[a], &[]));
+        assert_eq!(post.faults.len(), 1);
+        assert!(post.written.is_empty(), "widen did not run: {:?}", post.written);
+        assert_eq!(post.touches, touch(&[bad, wide], &[]));
+
+        w.store.set_frame(Frame(2));
+        let faulted = BTreeSet::from([KEY]);
+        let pre = w.stage(Stage::PrePhysics, &faulted);
+        let post = w.stage(Stage::PostPhysics, &faulted);
+        assert_eq!((pre.calls, post.calls, pre.join_steps, post.join_steps), (0, 0, 0, 0));
+        assert_eq!(pre.touches, touch(&[a], &[]));
+        assert_eq!(post.touches, touch(&[bad, wide], &[]));
+    });
+}
+
+/// A system that declares `reads_other` (`nosy`, Counter) raises its script's flag in the stages where it has bound
+/// objects, and only there: under re-solve step 4's M2 rule such a script makes a replay full.
+#[test]
+fn a_system_that_declares_reads_other_flags_its_script() {
+    big_stack(|| {
+        let mut w = World::new(RunSettings::default());
+        let a = w.object(1, &[("Counter", counter(0, 1))]);
+        let (pre, post) = w.frame(1);
+        // Nothing carries Nosy yet: no post-physics system is bound, and no flag.
+        assert_eq!(pre.touches, touch(&[a], &[]));
+        assert_eq!(post.touches, []);
+        let n = w.object(2, &[("Nosy", le(&[0], &[4]))]);
+        let (pre, post) = w.frame(2);
+        assert_eq!(pre.touches, touch(&[a], &[]));
+        assert_eq!(post.touches, [Touch { script: KEY, reads_other: true, touched: vec![n], reads: vec![] }]);
     });
 }

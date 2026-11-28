@@ -682,6 +682,13 @@ pub trait WorldFacts {
     /// The cut this machine's state is verified at (pe-diverge's Cv), whose state it serves; `None` without one, or
     /// without pe-diverge.
     fn verified_cut(&self) -> Option<CutRef>;
+    /// Who may join by address (M2), and the world's admins (permission bit ADMIN), from the AGREED world (the state at
+    /// Cv, pe-diverge's verified cut), never the predicted one: a predicted edit that agreement later voids must not
+    /// open the session even for a moment (@design-reviewer's M1 on f4ac4171). Invite-only and none when there is no
+    /// agreed world yet.
+    fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
+        (pe_world::components::Visibility::InviteOnly, Vec::new())
+    }
 }
 
 /// The replica's present world, as the hook asks it: pe-world's snapshot, read only when asked.
@@ -695,6 +702,15 @@ impl WorldFacts for ReplicaFacts<'_> {
 
     fn verified_cut(&self) -> Option<CutRef> {
         self.1.and_then(|d| d.d.verified_cut()).map(|(cut, _)| cut)
+    }
+
+    fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
+        match crate::api::agreed_of(self.0) {
+            Some(s) => {
+                (s.visibility(), s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect())
+            }
+            None => (pe_world::components::Visibility::InviteOnly, Vec::new()),
+        }
     }
 }
 

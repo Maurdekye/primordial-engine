@@ -408,6 +408,18 @@ impl Loaded {
         self.key
     }
 
+    /// The components a system's bound objects carry: the tag is bound implicitly, so only objects carrying it run
+    /// the script (3.2); it is joined, never copied in. `pe.Pose` is computed, not stored: an object has one when it
+    /// has a `Transform`.
+    fn join(&self, plan: &Plan) -> Vec<ComponentId> {
+        let mut join: Vec<ComponentId> =
+            plan.bound.iter().map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
+        join.push(self.tag);
+        join.sort();
+        join.dedup();
+        join
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -477,6 +489,71 @@ pub struct StageReport {
     /// Times the floating-point environment had changed at a guest entry and was restored (5.2b; N11). Local,
     /// not world state.
     pub fp_resets: u32,
+    /// What each script touched and read, for re-solve step 4's reach: one per script bound to some object this
+    /// stage, in the order the scripts ran. Not world state.
+    pub touches: Vec<Touch>,
+}
+
+/// What one script touched and read in one stage, for re-solve step 4's reach (pe-world's `ScriptTouch`; logic.md
+/// 3.5a). A call's outputs depend only on its bound rows, the frame, the
+/// seed and the objects listed here, so a script none of whose `touched` or `reads` changed computes the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Touch {
+    pub script: ScriptKey,
+    /// Some system with bound objects this stage declares a non-empty `reads_other`: it may read any object.
+    pub reads_other: bool,
+    /// Sorted, deduplicated: every system's bound objects, skipped systems' included (the script is faulted, or
+    /// faulted earlier this frame), and every object its commands named or changed: creates, destroy targets, what
+    /// the destroys removed or orphaned. Kept when a call faults: its fault was decided by what it read.
+    pub touched: Vec<ObjectId>,
+    /// Sorted, deduplicated, disjoint from `touched`: what the stage read without binding or changing it: the
+    /// ancestors of objects whose `pe.Pose` was read and of destroy targets (an orphan keeps its world pose), and the
+    /// whole subtree of every destroy (which objects carry the tag, which are held), refused ones included.
+    pub reads: Vec<ObjectId>,
+}
+
+/// A script's [`Touch`] as it is gathered over a stage.
+#[derive(Default)]
+struct Gather {
+    reads_other: bool,
+    touched: BTreeSet<ObjectId>,
+    reads: BTreeSet<ObjectId>,
+    /// Objects whose ancestors are already in `reads`, so a walk stops at the first one it meets.
+    walked: BTreeSet<ObjectId>,
+}
+
+impl Gather {
+    /// One system's bound objects, whether its call runs or is skipped.
+    fn bind(&mut self, plan: &Plan, objects: &[ObjectId], store: &SimStore) {
+        if objects.is_empty() {
+            return;
+        }
+        self.reads_other |= !plan.reads_other.is_empty();
+        self.touched.extend(objects.iter().copied());
+        if plan.bound.iter().any(|b| b.id == pose::ID) {
+            for &o in objects {
+                self.ancestors(store, o);
+            }
+        }
+    }
+
+    /// Every ancestor of `id` into `reads`.
+    fn ancestors(&mut self, store: &SimStore, id: ObjectId) {
+        let mut at = id;
+        while self.walked.insert(at) {
+            let Some(p) = store.parent(at) else { break };
+            self.reads.insert(p);
+            at = p;
+        }
+    }
+
+    fn finish(self, script: ScriptKey) -> Option<Touch> {
+        if self.touched.is_empty() {
+            return None;
+        }
+        let reads = self.reads.difference(&self.touched).copied().collect();
+        Some(Touch { script, reads_other: self.reads_other, touched: self.touched.into_iter().collect(), reads })
+    }
 }
 
 impl StageReport {
@@ -651,16 +728,34 @@ impl Logic {
             // The area's columns are trusted only within a stage: between stages the engine's own systems run.
             script.resident.clear();
             script.resident_ids.clear();
+            let key = script.key;
+            let mut gather = Gather::default();
             for pi in 0..script.plans.len() {
-                let key = script.key;
-                if ctx.faulted.contains(&key) || self.faulted_now.contains(&key) {
-                    break;
-                }
-                let plan = script.plans[pi].clone();
-                if plan.stage != stage {
+                if script.plans[pi].stage != stage {
                     continue;
                 }
-                let outcome = call_system(script, &plan, store, rate_hz, settings, ctx.validate, &mut report);
+                let plan = script.plans[pi].clone();
+                // A skipped system (the script is faulted, 3.6) still reports its bound objects: whether it is
+                // faulted can differ between two histories (re-solve step 4). Its join is not a call's host work.
+                let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
+                let mut no_steps = 0;
+                let steps = if skipped { &mut no_steps } else { &mut report.join_steps };
+                let objects = bound_objects(store, &script.join(&plan), steps);
+                gather.bind(&plan, &objects, store);
+                if skipped {
+                    continue;
+                }
+                let outcome = call_system(
+                    script,
+                    &plan,
+                    &objects,
+                    store,
+                    rate_hz,
+                    settings,
+                    ctx.validate,
+                    &mut report,
+                    &mut gather,
+                );
                 let fault = match outcome {
                     Ok((rows, cmds)) if rows.is_empty() && cmds.is_empty() => None,
                     Ok((rows, cmds)) => {
@@ -671,7 +766,7 @@ impl Logic {
                         let spawns = creates.then(|| self.spawns.clone());
                         let mut part = StageReport::default();
                         let tag = (script.tag, script.tag_size);
-                        let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part };
+                        let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part, gather: &mut gather };
                         match a.apply(key, &plan, store, ctx, rows, cmds) {
                             Ok(()) => {
                                 report.absorb(part);
@@ -695,6 +790,7 @@ impl Logic {
                     self.faulted_now.insert(key);
                 }
             }
+            report.touches.extend(gather.finish(key));
         }
         report
     }
@@ -702,25 +798,21 @@ impl Logic {
 
 type Rows = Vec<(ComponentId, ObjectId, Vec<u8>)>;
 
-/// Run every batch of one system call. Returns the changed rows, validated, and the commands, checked; nothing is
-/// applied yet.
+/// Run every batch of one system call over its bound objects (from [`Loaded::join`]). Returns the changed rows,
+/// validated, and the commands, checked; nothing is applied yet. The destroy targets it parses go into `gather`,
+/// even if the call faults.
+#[allow(clippy::too_many_arguments)]
 fn call_system(
     script: &mut Loaded,
     plan: &Plan,
+    objects: &[ObjectId],
     store: &SimStore,
     rate_hz: u32,
     settings: RunSettings,
     validate: Option<Validate<'_>>,
     report: &mut StageReport,
+    gather: &mut Gather,
 ) -> Result<(Rows, Vec<Cmd>), Fault> {
-    // The tag is bound implicitly: only objects carrying it run the script (3.2). It is joined, never copied in.
-    // `pe.Pose` is computed, not stored: an object has one when it has a `Transform`.
-    let mut join: Vec<ComponentId> =
-        plan.bound.iter().map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
-    join.push(script.tag);
-    join.sort();
-    join.dedup();
-    let objects = bound_objects(store, &join, &mut report.join_steps);
     if objects.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -730,7 +822,7 @@ fn call_system(
     let indices: Vec<Vec<usize>> = (plan.bound.iter())
         .map(|b| match b.id {
             pose::ID => Vec::new(),
-            id => row_indices(store.column_raw(id).0, &objects, &mut report.join_steps),
+            id => row_indices(store.column_raw(id).0, objects, &mut report.join_steps),
         })
         .collect();
     let registry = store.registry().clone();
@@ -883,7 +975,7 @@ fn call_system(
             return Err(Fault::BadCommand(format!("command length {len} of {}", plan.cmd_cap)));
         }
         let buf = &area[plan.cmd_at as usize..][..len as usize];
-        parse_commands(script, plan, store, chunk, buf, &mut cmds)?;
+        parse_commands(script, plan, store, chunk, buf, &mut cmds, gather)?;
 
         // The write columns, compared row by row above, now equal the store for these ids once the call's rows are
         // written (all or none of them). The read columns are not trusted: nothing stops a script from writing
@@ -965,6 +1057,7 @@ fn parse_commands(
     chunk: &[ObjectId],
     mut buf: &[u8],
     out: &mut Vec<Cmd>,
+    gather: &mut Gather,
 ) -> Result<(), Fault> {
     let bad = |m: String| Err(Fault::BadCommand(m));
     let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
@@ -1007,6 +1100,8 @@ fn parse_commands(
                 }
                 let Ok(id) = <[u8; 16]>::try_from(p) else { return bad("destroy: payload".into()) };
                 let id = object_of(id);
+                // Named, so touched, before its tag is checked: a refusal here faults the call by its state.
+                gather.touched.insert(id);
                 // A script destroys only objects carrying its tag (3.3; coordinator-opus): what it created,
                 // and what an editor attached it to. An object already gone is left to the apply step.
                 if store.exists(id) && store.get_raw(script.tag, id).is_none() {
@@ -1037,6 +1132,8 @@ struct Apply<'r> {
     /// The script's tag and its row size.
     tag: (ComponentId, usize),
     report: &'r mut StageReport,
+    /// What the commands touched and read: kept if the call faults (the report part is not).
+    gather: &'r mut Gather,
 }
 
 impl Apply<'_> {
@@ -1061,6 +1158,8 @@ impl Apply<'_> {
                     let n = self.spawns.entry(spawner).or_insert(0);
                     let id = ObjectId::spawned(ctx.line, spawner, frame, *n);
                     *n += 1;
+                    // Touched before it is made: a create that faults (the id is taken) did so by its state.
+                    self.gather.touched.insert(id);
                     let other = |e: pe_core::Error| Fault::Other(format!("create: {e}"));
                     store.create(id).map_err(other)?;
                     store.insert_raw(self.tag.0, id, &vec![0; self.tag.1]).map_err(other)?;
@@ -1086,6 +1185,10 @@ impl Apply<'_> {
             return;
         }
         let subtree = store.subtree(id);
+        // The destroy reads the whole subtree (the tag, the guard) and the target's ancestors (an orphan keeps its
+        // world pose), whether or not it goes ahead; what it removes or orphans is touched below.
+        self.gather.reads.extend(subtree.iter().copied());
+        self.gather.ancestors(store, id);
         let foreign: BTreeSet<ObjectId> =
             subtree.iter().copied().filter(|&x| store.get_raw(self.tag.0, x).is_none()).collect();
         // What survives: each object without the tag, with everything beneath it (the orphan rule). The subtree lists
@@ -1131,6 +1234,7 @@ impl Apply<'_> {
         }
         match refusal {
             None => {
+                self.gather.touched.extend(orphaned.iter().chain(&removed).copied());
                 self.report.orphaned.extend(orphaned);
                 self.report.removed.extend(removed);
                 self.report.destroyed.push(id);

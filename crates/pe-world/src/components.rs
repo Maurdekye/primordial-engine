@@ -51,6 +51,8 @@ pub mod ids {
     pub const FOLDER: ComponentId = ComponentId(14);
     /// Registered only in worlds whose preset holds the starter set ([`register_folder`] registers it too).
     pub const STARTER: ComponentId = ComponentId(15);
+    /// Registered only in worlds whose preset sets who may join as a row ([`register_access`]).
+    pub const ACCESS: ComponentId = ComponentId(16);
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -481,6 +483,112 @@ impl crate::World {
     pub fn set_limits(&mut self, id: pe_core::ObjectId, limits: Limits) -> Result<(), crate::WorldError> {
         register_limits(&mut self.store);
         self.insert(id, limits)
+    }
+}
+
+/// Who may join this world's session by its address (M2; app.md, "Join by address"): the user's C12, set by any
+/// admin, default Invite-only. A visible session answers status queries (transport.md 6.8) and admits a join by
+/// address at once from an address its visibility takes (C14), as a Guest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visibility {
+    /// Only by an invite (as before M2): no status query is answered.
+    #[default]
+    InviteOnly,
+    /// Joins from private and local addresses, Tailscale's included ("LAN and VPN").
+    Lan,
+    /// Joins from any address.
+    Internet,
+}
+
+impl Visibility {
+    /// The row's value.
+    pub fn code(self) -> u32 {
+        match self {
+            Visibility::InviteOnly => 0,
+            Visibility::Lan => 1,
+            Visibility::Internet => 2,
+        }
+    }
+
+    /// The level a row's value names; `None` for any other.
+    pub fn of_code(c: u32) -> Option<Self> {
+        match c {
+            0 => Some(Visibility::InviteOnly),
+            1 => Some(Visibility::Lan),
+            2 => Some(Visibility::Internet),
+            _ => None,
+        }
+    }
+
+    /// The text form (settings files, the console): `invite`, `lan`, `internet`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Visibility::InviteOnly => "invite",
+            Visibility::Lan => "lan",
+            Visibility::Internet => "internet",
+        }
+    }
+
+    /// The level a text form names (case-insensitive); `None` for any other text.
+    pub fn parse(s: &str) -> Option<Self> {
+        [Visibility::InviteOnly, Visibility::Lan, Visibility::Internet]
+            .into_iter()
+            .find(|v| v.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// What a player reads: "Invite only", "LAN and VPN", "Internet".
+    pub fn label(self) -> &'static str {
+        match self {
+            Visibility::InviteOnly => "Invite only",
+            Visibility::Lan => "LAN and VPN",
+            Visibility::Internet => "Internet",
+        }
+    }
+}
+
+/// The world's access row: world state, so an admin's edit changes it and every member takes it at that edit's frame,
+/// as [`Limits`]. On the `World settings` root. Only an admin changes it, and only to a value
+/// [`Visibility::of_code`] names. The first row in id order counts ([`World::visibility`](crate::World::visibility));
+/// without one, Invite-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Access {
+    /// [`Visibility::code`].
+    pub visibility: u32,
+}
+
+impl Component for Access {
+    const ID: ComponentId = ids::ACCESS;
+    const NAME: &'static str = "Access";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Access; "visibility": visibility, U32, 1;]
+    }
+}
+
+/// Registers [`Access`] in `store`'s registry: a preset that sets who may join as a row calls it at genesis.
+pub fn register_access(store: &mut pe_sim::SimStore) {
+    store.register_engine(Access::desc()).expect("the engine's Access description");
+}
+
+impl crate::World {
+    /// Gives this world its access row: [`Access`] registered, on `id` (an existing object), as world logic does at
+    /// genesis. Not an edit: for a preset, or a test.
+    pub fn set_access(&mut self, id: pe_core::ObjectId, access: Access) -> Result<(), crate::WorldError> {
+        register_access(&mut self.store);
+        self.insert(id, access)
+    }
+
+    /// Who may join by address (M2): the first [`Access`] row's level, in id order; Invite-only without one, or for a
+    /// value no level names (an edit can't write one; see `apply`).
+    pub fn visibility(&self) -> Visibility {
+        if self.store.registry().get(ids::ACCESS).is_none() {
+            return Visibility::InviteOnly;
+        }
+        self.store
+            .iter::<Access>()
+            .min_by_key(|(id, _)| *id)
+            .and_then(|(_, a)| Visibility::of_code(a.visibility))
+            .unwrap_or_default()
     }
 }
 

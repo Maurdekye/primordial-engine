@@ -36,6 +36,7 @@ pub mod labels;
 pub mod menu;
 pub mod notices;
 pub mod pacing;
+pub mod page_list;
 pub mod pose;
 pub mod present;
 pub mod rig;

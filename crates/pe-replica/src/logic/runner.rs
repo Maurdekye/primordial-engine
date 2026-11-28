@@ -33,7 +33,7 @@ use pe_logic::runtime::{self, LoadError, Script, Settings};
 use pe_sdk::layout::Stage as SdkStage;
 use pe_seams::Stage;
 use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore};
-use pe_world::script::{AssetId, ENGINE_COMPONENTS, script_component_id, tag_desc};
+use pe_world::script::{AssetId, ENGINE_COMPONENTS, ScriptTouch, script_component_id, tag_desc};
 
 use super::{ScriptEvent, ScriptRow, ScriptRunner, StageOutcome, StageWorld};
 
@@ -430,6 +430,9 @@ impl ScriptRunner for LogicRunner {
         out.report.removed = r.removed;
         out.report.orphaned = r.orphaned;
         out.report.written = r.written;
+        out.report.scripts = (r.touches.into_iter())
+            .map(|t| ScriptTouch { script: t.script.0, reads_other: t.reads_other, touched: t.touched, reads: t.reads })
+            .collect();
         for e in r.events {
             let name = self.event_name(e.script, &e.system, e.index);
             debug_assert!(name.is_some(), "an event names a system and an index its script declares");

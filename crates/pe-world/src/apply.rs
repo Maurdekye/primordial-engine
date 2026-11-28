@@ -451,6 +451,24 @@ impl World {
                 return Err((None, invalid()));
             }
         }
+        // Who may join by address (M2, `components::Access`): only an admin changes it, as the limits, and only to a
+        // level `Visibility` names, so a guest can't open the world to the Internet. The world holds at most one row,
+        // so a second can't silently override the settings root's (@design-reviewer's L2 on 387d0ab1). The logic
+        // author passes only because it is world logic at genesis (presets' drafts): `MemberKey::LOGIC` is the
+        // all-zero key, a small-order point `verify_strict` refuses, so no member's or script's entry can carry it
+        // (@design-reviewer's L1).
+        if work.store.registry().get(ids::ACCESS).is_some()
+            && work.store.column_raw(ids::ACCESS) != self.store.column_raw(ids::ACCESS)
+        {
+            if !src.author.is_logic() && !self.permits(src.author, perm::ADMIN) {
+                return Err((None, Reason::NoPermission));
+            }
+            let bad = |a: &crate::components::Access| crate::components::Visibility::of_code(a.visibility).is_none();
+            if work.store.count(ids::ACCESS) > 1 || work.store.iter::<crate::components::Access>().any(|(_, a)| bad(a))
+            {
+                return Err((None, invalid()));
+            }
+        }
         // The world's shape limit (7.1; 7.6 step 5), on the state after every op: never past `shape_limit` by an edit
         // that adds shapes. An edit that adds none (a delete, a colour, a move) passes even past it.
         // The limit is the world's after the edit (`shape_limit`), so one edit may raise it and add shapes together.

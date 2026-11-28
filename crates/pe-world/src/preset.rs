@@ -23,6 +23,7 @@ use crate::world::{BlobStore, World, perm};
 
 pub mod course;
 pub mod home;
+pub mod pool;
 
 /// The context of the reserved line M1's disposable worlds are made on.
 pub const M1_LINE_CONTEXT: &str = "pe.m1.disposable";
@@ -214,7 +215,7 @@ pub mod plane_names {
     pub const LAMP: &str = "Lamp";
     /// The empty root spawned objects go under.
     pub const SPAWNED: &str = "Spawned";
-    /// The root that carries the world's `Limits` row (7.1).
+    /// The root that carries the world's `Limits` row (7.1) and its `Access` row (M2).
     pub const SETTINGS: &str = "World settings";
     pub const TEMPLATES: &str = crate::templates::FOLDER;
     /// The templates, in their folder's order.
@@ -311,6 +312,8 @@ pub fn plane_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World
     crate::components::register_player(&mut w.store);
     // The world's limits as a row on their own `World settings` root, so an edit can change them mid-session (7.1).
     crate::components::register_limits(&mut w.store);
+    // Who may join by address (M2), on the same root: Invite-only until an admin changes it.
+    crate::components::register_access(&mut w.store);
     let tx = plane_transaction(&blobs, origin);
     w.set_member(MemberKey::LOGIC, perm::EDIT);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.m1.plane.chain", line, seed), &tx);
@@ -432,7 +435,12 @@ fn plane_transaction(blobs: &BlobStore, origin: Pos) -> Transaction {
     // The world's limits, on a root of their own and as the last op, so the course's and the templates' objects
     // keep their ids (@world-model).
     let limits = crate::components::Limits { max_shapes: crate::edit::MAX_SHAPES as u32 };
-    create(&mut ops, Target::Root, vec![row(Transform::at(origin)), name(blobs, &mut used, n::SETTINGS), row(limits)]);
+    let access = crate::components::Access::default();
+    create(
+        &mut ops,
+        Target::Root,
+        vec![row(Transform::at(origin)), name(blobs, &mut used, n::SETTINGS), row(limits), row(access)],
+    );
     Transaction {
         inline: vec![],
         actor: Actor::Person,

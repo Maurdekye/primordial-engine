@@ -472,11 +472,12 @@ impl WorldModel for PeWorld {
         }
         let (line, rate_hz) = (self.world.line(), self.world.rate().hz());
         let before = self.world.clone();
-        let out = self.world.logic_stage(|store, guard, faulted, check| {
+        let mut out = self.world.logic_stage(|store, guard, faulted, check| {
             let world = StageWorld { frame, line, rate_hz, guard, faulted, check };
             runner.run_stage(stage, &scripts, store, &world)
         });
         let mut footprint = self.world.after_logic(frame, &out.report);
+        pe_world::script::stage_reads(before.store(), self.world.store(), &mut out.report);
         // `after_logic` names a moved or removed object only if it has a body. The physics needs the rest too: a moved
         // parent without one carries the bodies beneath it, and a removed shape changes its owner's body
         // (@engine-architect's Medium on 4ac9019f).
@@ -503,7 +504,15 @@ impl WorldModel for PeWorld {
                 (e, at)
             })
             .collect();
-        LogicFx { effects, events, host_faults: out.host_faults, fp_resets: out.fp_resets, missing: out.missing }
+        let scripts = out.report.scripts;
+        LogicFx {
+            effects,
+            events,
+            host_faults: out.host_faults,
+            fp_resets: out.fp_resets,
+            missing: out.missing,
+            scripts,
+        }
     }
 
     fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
