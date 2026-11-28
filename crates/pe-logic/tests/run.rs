@@ -21,7 +21,11 @@ const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
 
 /// The engine components the test worlds let scripts bind: pe-world's `Light`, under its own id and description.
 const LIGHT: ComponentId = pe_world::components::ids::LIGHT;
-const ENGINE: &[EngineComponent<'static>] = &[EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true }];
+/// The engine components tally binds: `pe.Light` (`brighten`) and `pe.Transform` (`follow`).
+const ENGINE: &[EngineComponent<'static>] = &[
+    EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: true },
+    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
+];
 
 /// A `Light` row: kind, intensity, range, colour, inner and outer angle.
 fn light(intensity: f32) -> Vec<u8> {
