@@ -8,6 +8,14 @@
 //!   velocity at release throws.
 //! - **Push** (deliberate, review L3): holding Shift drives the hand along the ray to 10 cm past the surface it
 //!   hovers over, at about 1 m/s.
+//! - **Strike** (a device mapping, like mouse look; @coordinator-opus, the pool table's desktop C3):
+//!   while holding something, hold F and drag the mouse down to draw the hand back along the held object's long
+//!   axis (up to `strike_max_draw`); let go of F and the hand thrusts forward along that axis, past where it started,
+//!   at a speed that grows with the draw (at least `strike_min_speed`), then eases back to the ray. A draw under
+//!   `strike_dead_zone` does nothing. The ray is frozen from the F press to the end of the thrust. With F already
+//!   held when the grab closes, the strike arms on the grab's frame: the draw starts with the grab. Generic: it knows nothing of cues, only the held solid's longest axis ([`long_axis`]), so a cue
+//!   strikes a ball as a VR hand would, through ordinary Hand inputs. A cue's own aim and power belong to its scripts
+//!   once per-player fields exist (logic.md 7).
 //! - **Orientation:** the hand faces along the ray; Q and E roll it.
 //! - **Hit tests** use each drawn object's own shape (a sphere, a box, a capsule; a mesh by its bounding sphere), on
 //!   the CPU, against the last drawn poses: the render thread never asks the simulation. A ray hits a solid only
@@ -39,6 +47,24 @@ pub struct DesktopHandSettings {
     pub wheel_step: f64,
     /// Radians of roll per second while Q or E is held.
     pub roll_rate: f64,
+    /// Metres of strike draw per pixel the cursor moves down while F is held.
+    pub strike_per_px: f64,
+    /// The most a strike draws back, metres.
+    pub strike_max_draw: f64,
+    /// The thrust's speed at the full draw, m/s (pe-replica caps a hand at 10 m/s).
+    pub strike_max_speed: f64,
+    /// How far the thrust carries past where the draw started, metres.
+    pub strike_follow: f64,
+    /// How fast the hand eases back to the ray after a thrust, m/s.
+    pub strike_return: f64,
+    /// A draw shorter than this, metres, cancels the strike when F is let go (a tap of F with a jittery mouse).
+    pub strike_dead_zone: f64,
+    /// The thrust's least speed, m/s, so a short draw still ends in a fraction of a second.
+    pub strike_min_speed: f64,
+    /// The longest frame the strike steps by, seconds: after a hitch the stroke keeps its speed instead of jumping
+    /// to its end in one frame (pe-replica's hand-speed cap would then smear it, and the hit would depend on the
+    /// frame rate).
+    pub strike_max_dt: f64,
 }
 
 impl Default for DesktopHandSettings {
@@ -53,6 +79,14 @@ impl Default for DesktopHandSettings {
             max_depth: 20.0,
             wheel_step: 0.1,
             roll_rate: 2.0,
+            strike_per_px: 0.001,
+            strike_max_draw: 0.3,
+            strike_max_speed: 8.0,
+            strike_follow: 0.12,
+            strike_return: 0.5,
+            strike_dead_zone: 0.005,
+            strike_min_speed: 1.0,
+            strike_max_dt: 0.05,
         }
     }
 }
@@ -70,6 +104,27 @@ pub struct PointerInput {
     pub wheel: f64,
     /// −1 (Q), 0 or +1 (E).
     pub roll: f64,
+    /// F held: a strike draws (module doc).
+    pub strike: bool,
+    /// The cursor's height in the window, pixels from the top: the strike's draw reads its change.
+    pub cursor_y: f64,
+    /// The long axis of what the hand holds, a unit vector in the world ([`long_axis`]); `None` holding nothing.
+    pub held_axis: Option<DVec3>,
+}
+
+impl PointerInput {
+    /// A frame's input with no strike: the cursor at 0 and nothing held.
+    pub fn plain(
+        at: HostTime,
+        origin: Pos,
+        dir: DVec3,
+        left: bool,
+        shift: bool,
+        wheel: f64,
+        roll: f64,
+    ) -> PointerInput {
+        PointerInput { at, origin, dir, left, shift, wheel, roll, strike: false, cursor_y: 0.0, held_axis: None }
+    }
 }
 
 /// A solid's shape, world scale applied, in the target's own frame (a capsule along its y axis).
@@ -209,6 +264,38 @@ pub fn first_hit(origin: Pos, dir: DVec3, targets: &[Target]) -> Option<f64> {
     targets.iter().filter_map(|t| t.entry(origin, d)).fold(None, |best, t| Some(best.map_or(t, |b: f64| b.min(t))))
 }
 
+/// A held solid's long axis in the world, as a unit vector pointing along `dir` (the ray), not back at the eye: a
+/// capsule's segment, a box's longest side (the first of equal ones), or `dir` itself for a sphere.
+pub fn long_axis(t: &Target, dir: DVec3) -> DVec3 {
+    let dir = dir.normalize_or(DVec3::NEG_Z);
+    let local = match t.solid {
+        Solid::Sphere { .. } => return dir,
+        Solid::Capsule { .. } => DVec3::Y,
+        Solid::Box { half_extents: h } => {
+            if h.x >= h.y && h.x >= h.z {
+                DVec3::X
+            } else if h.y >= h.z {
+                DVec3::Y
+            } else {
+                DVec3::Z
+            }
+        }
+    };
+    let a = (t.pose.rot * local).normalize_or(dir);
+    if a.dot(dir) < 0.0 { -a } else { a }
+}
+
+/// A strike in progress (module doc).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Strike {
+    /// F held: the frozen ray and axis, the cursor height at the press, and the draw so far (metres, `<= 0`).
+    Drawing { origin: Pos, dir: DVec3, axis: DVec3, y0: f64, along: f64 },
+    /// F let go: the hand moves along the axis at `speed` until `strike_follow` past the start.
+    Thrusting { origin: Pos, dir: DVec3, axis: DVec3, along: f64, speed: f64 },
+    /// After a thrust: the hand's leftover offset from the ray (a world vector) eases back to zero.
+    Returning { offset: DVec3 },
+}
+
 pub struct DesktopHand {
     settings: DesktopHandSettings,
     depth: f64,
@@ -217,6 +304,7 @@ pub struct DesktopHand {
     discontinuity: u32,
     last: Option<(HostTime, WorldPose)>,
     velocity: DVec3,
+    strike: Option<Strike>,
 }
 
 impl DesktopHand {
@@ -229,6 +317,7 @@ impl DesktopHand {
             discontinuity: 0,
             last: None,
             velocity: DVec3::ZERO,
+            strike: None,
         }
     }
 
@@ -264,9 +353,10 @@ impl DesktopHand {
             self.depth = self.depth.clamp(s.min_depth, s.max_depth);
         }
         self.roll += input.roll * s.roll_rate * dt;
+        let (origin, dir, offset) = self.strike_step(input, dir, dt);
         let face = DQuat::from_rotation_arc(DVec3::NEG_Z, dir);
         let rot = (face * DQuat::from_rotation_z(self.roll)).normalize();
-        let pose = WorldPose { pos: input.origin, rot }.moved(dir * self.depth);
+        let pose = WorldPose { pos: origin, rot }.moved(dir * self.depth + offset);
         if let Some((t, p)) = self.last
             && input.at > t
         {
@@ -296,6 +386,62 @@ impl DesktopHand {
             discontinuity: self.discontinuity,
         };
         (pose, hand)
+    }
+}
+
+impl DesktopHand {
+    /// Whether a strike is drawing, thrusting or easing back.
+    pub fn striking(&self) -> bool {
+        self.strike.is_some()
+    }
+
+    /// One frame of the strike (module doc): the ray to place the hand on (frozen while drawing and thrusting) and the
+    /// hand's offset from its place on it.
+    fn strike_step(&mut self, input: &PointerInput, dir: DVec3, dt: f64) -> (Pos, DVec3, DVec3) {
+        let s = self.settings;
+        let dt = dt.min(s.strike_max_dt);
+        let next = match self.strike {
+            None => match input.held_axis {
+                Some(axis) if self.closed && input.strike => {
+                    Some(Strike::Drawing { origin: input.origin, dir, axis, y0: input.cursor_y, along: 0.0 })
+                }
+                _ => None,
+            },
+            Some(Strike::Drawing { .. }) if !self.closed => None,
+            Some(Strike::Drawing { origin, dir, axis, y0, .. }) => {
+                let along = -((input.cursor_y - y0) * s.strike_per_px).clamp(0.0, s.strike_max_draw);
+                if input.strike {
+                    Some(Strike::Drawing { origin, dir, axis, y0, along })
+                } else if -along >= s.strike_dead_zone {
+                    let speed = (s.strike_max_speed * (-along / s.strike_max_draw)).max(s.strike_min_speed);
+                    Some(Strike::Thrusting { origin, dir, axis, along, speed })
+                } else {
+                    None
+                }
+            }
+            Some(Strike::Thrusting { origin, dir: d, axis, along, speed }) => {
+                let along = (along + speed * dt).min(s.strike_follow);
+                if along >= s.strike_follow || !self.closed {
+                    // The thrust's end, relative to where the live ray puts the hand, eased back from there.
+                    let end = WorldPose { pos: origin, rot: DQuat::IDENTITY }.moved(d * self.depth + axis * along);
+                    let live = WorldPose { pos: input.origin, rot: DQuat::IDENTITY }.moved(dir * self.depth);
+                    Some(Strike::Returning { offset: offset_vec(end.pos - live.pos) })
+                } else {
+                    Some(Strike::Thrusting { origin, dir: d, axis, along, speed })
+                }
+            }
+            Some(Strike::Returning { offset }) => {
+                let (step, len) = (s.strike_return * dt, offset.length());
+                (len > step).then(|| Strike::Returning { offset: offset * ((len - step) / len) })
+            }
+        };
+        self.strike = next;
+        match next {
+            Some(Strike::Drawing { origin, dir, axis, along, .. })
+            | Some(Strike::Thrusting { origin, dir, axis, along, .. }) => (origin, dir, axis * along),
+            Some(Strike::Returning { offset }) => (input.origin, dir, offset),
+            None => (input.origin, dir, DVec3::ZERO),
+        }
     }
 }
 
@@ -340,15 +486,7 @@ mod tests {
     const RIG: RigTransform = RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 };
 
     fn input(t_ms: i64, left: bool, shift: bool) -> PointerInput {
-        PointerInput {
-            at: HostTime::from_millis(t_ms),
-            origin: Pos::ORIGIN,
-            dir: DVec3::NEG_Z,
-            left,
-            shift,
-            wheel: 0.0,
-            roll: 0.0,
-        }
+        PointerInput::plain(HostTime::from_millis(t_ms), Pos::ORIGIN, DVec3::NEG_Z, left, shift, 0.0, 0.0)
     }
 
     #[test]
@@ -377,6 +515,95 @@ mod tests {
         assert_eq!(h.depth(), d, "locked while closed");
         h.update(&PointerInput { wheel: 2.0, ..input(48, true, false) }, &[], &RIG);
         assert!((h.depth() - (d + 0.2)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_strike_draws_back_along_the_held_axis_thrusts_past_the_start_and_eases_back() {
+        let mut h = DesktopHand::new(DesktopHandSettings::default());
+        let ball = [Target::sphere(at(0.0, 0.0, -2.0), 0.5)];
+        h.update(&input(0, false, false), &ball, &RIG);
+        let (start, _) = h.update(&input(10, true, false), &[], &RIG);
+        // Held along x, the ray along -z: the axis is the held solid's, not the ray.
+        let cue = Target {
+            pose: WorldPose { pos: at(0.0, 0.0, -1.47), rot: DQuat::from_rotation_z(-std::f64::consts::FRAC_PI_2) },
+            solid: Solid::Capsule { radius: 0.012, half_height: 0.72 },
+        };
+        let axis = long_axis(&cue, DVec3::new(0.3, 0.0, -1.0).normalize());
+        assert!((axis - DVec3::X).length() < 1e-9, "{axis}");
+        let held = |t, strike, y| PointerInput { strike, cursor_y: y, held_axis: Some(axis), ..input(t, true, false) };
+        h.update(&held(20, true, 100.0), &[], &RIG);
+        // 200 px down draws 0.2 m back along +x's opposite; the cursor's ray is frozen meanwhile.
+        let (drawn, _) =
+            h.update(&PointerInput { dir: DVec3::new(1.0, 0.0, -1.0), ..held(30, true, 300.0) }, &[], &RIG);
+        let d = offset_vec(drawn.pos - start.pos);
+        assert!((d - DVec3::new(-0.2, 0.0, 0.0)).length() < 1e-9, "{d}");
+        // Let go of F: the thrust starts from the draw, at 8 m/s x 0.2 / 0.3, up to 0.12 m past the start.
+        h.update(&held(40, false, 300.0), &[], &RIG);
+        let (p1, _) = h.update(&held(50, false, 300.0), &[], &RIG);
+        let x1 = offset_vec(p1.pos - start.pos).x;
+        assert!((x1 - (-0.2 + 8.0 * 0.2 / 0.3 * 0.01)).abs() < 1e-9, "{x1}");
+        let mut t = 50;
+        let mut most: f64 = x1;
+        while h.striking() && t < 3000 {
+            t += 10;
+            let (p, _) = h.update(&held(t, false, 300.0), &[], &RIG);
+            most = most.max(offset_vec(p.pos - start.pos).x);
+        }
+        assert!((most - 0.12).abs() < 1e-9, "the thrust carries 0.12 m past the start: {most}");
+        assert!(!h.striking(), "eased back by {t} ms");
+        let (end, _) = h.update(&held(t + 10, false, 300.0), &[], &RIG);
+        assert!(offset_vec(end.pos - start.pos).length() < 1e-9, "back on the ray");
+    }
+
+    /// A hand holding a solid along `axis` at t = 10 ms, F pressed at 20 ms with the cursor at 100 px.
+    fn holding(axis: DVec3) -> (DesktopHand, Pos, impl Fn(i64, bool, f64) -> PointerInput) {
+        let mut h = DesktopHand::new(DesktopHandSettings::default());
+        let ball = [Target::sphere(at(0.0, 0.0, -2.0), 0.5)];
+        h.update(&input(0, false, false), &ball, &RIG);
+        let (start, _) = h.update(&input(10, true, false), &[], &RIG);
+        let held =
+            move |t, strike, y| PointerInput { strike, cursor_y: y, held_axis: Some(axis), ..input(t, true, false) };
+        h.update(&held(20, true, 100.0), &[], &RIG);
+        (h, start.pos, held)
+    }
+
+    #[test]
+    fn a_tiny_draw_does_nothing_and_a_short_one_ends_quickly() {
+        // 1 px (1 mm, under the 5 mm dead zone): letting go of F ends the strike at once.
+        let (mut h, _, held) = holding(DVec3::NEG_Z);
+        h.update(&held(30, true, 101.0), &[], &RIG);
+        h.update(&held(40, false, 101.0), &[], &RIG);
+        assert!(!h.striking(), "a 1 px draw is cancelled");
+        // 6 px: the thrust runs at the 1 m/s floor, so its 0.126 m are done in well under 300 ms.
+        let (mut h, _, held) = holding(DVec3::NEG_Z);
+        h.update(&held(30, true, 106.0), &[], &RIG);
+        h.update(&held(40, false, 106.0), &[], &RIG);
+        let mut t = 40;
+        while matches!(h.strike, Some(Strike::Thrusting { .. })) {
+            t += 10;
+            h.update(&held(t, false, 106.0), &[], &RIG);
+        }
+        assert!(t - 40 <= 200, "the thrust took {} ms", t - 40);
+    }
+
+    #[test]
+    fn a_hitch_does_not_make_the_thrust_jump() {
+        // A full draw thrusts at 8 m/s; a 300 ms frame steps it by 50 ms (0.4 m) at most, not to its end at once.
+        let (mut h, start, held) = holding(DVec3::NEG_Z);
+        h.update(&held(30, true, 400.0), &[], &RIG);
+        h.update(&held(40, false, 400.0), &[], &RIG);
+        let (p, _) = h.update(&held(340, false, 400.0), &[], &RIG);
+        let along = -offset_vec(p.pos - start).z;
+        assert!((along - (-0.3 + 8.0 * 0.05)).abs() < 1e-9, "{along}");
+    }
+
+    #[test]
+    fn a_strike_needs_something_held() {
+        let mut h = DesktopHand::new(DesktopHandSettings::default());
+        h.update(&PointerInput { strike: true, cursor_y: 0.0, ..input(0, false, false) }, &[], &RIG);
+        assert!(!h.striking(), "an open hand doesn't strike");
+        h.update(&PointerInput { strike: true, ..input(10, true, false) }, &[], &RIG);
+        assert!(!h.striking(), "holding nothing drawable doesn't strike");
     }
 
     #[test]

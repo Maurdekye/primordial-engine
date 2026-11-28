@@ -61,15 +61,7 @@ fn from_a_spawn_slot_the_hand_reaches_the_floor_and_the_balls() {
         let hit = first_hit(eye, dir, &targets).expect("the ball or what is before it");
         assert!(hit > 0.5 && hit <= dist - BALL_R + 1e-6, "ball {k}: hit {hit:.3} m, the ball at {dist:.3} m");
         let mut hand = DesktopHand::new(DesktopHandSettings::default());
-        let input = PointerInput {
-            at: HostTime::from_millis(0),
-            origin: eye,
-            dir,
-            left: false,
-            shift: false,
-            wheel: 0.0,
-            roll: 0.0,
-        };
+        let input = PointerInput::plain(HostTime::from_millis(0), eye, dir, false, false, 0.0, 0.0);
         hand.update(&input, &targets, &rig);
         assert!((hand.depth() - (hit - 0.03)).abs() < 1e-9, "ball {k}: the hand 3 cm short of the hit");
     }

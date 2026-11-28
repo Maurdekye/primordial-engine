@@ -181,6 +181,8 @@ struct Pointer {
     left: bool,
     right: bool,
     shift: bool,
+    /// F, held: a strike draws (desktop_hand's module doc).
+    strike: bool,
     wheel: f64,
     last_drag: Option<[f64; 2]>,
     keys: [bool; 8], // W A S D Space C Q E
@@ -198,11 +200,10 @@ struct Pointer {
 /// world drawn with no status line up (a joiner's catch-up doesn't use them up), and whenever H is held.
 pub const HELP_LINES: [&str; 2] = [
     "Point: mouse  ·  Grab: hold the left button, let go to throw  ·  While holding, nearer / farther: wheel  ·  Push: Shift",
-    "Look: right-drag  ·  Move: W A S D, Space up, C down  ·  Roll: Q / E  ·  Hold H to show these again",
+    "Look: right-drag  ·  Move: W A S D, Space up, C down  ·  Roll: Q / E  ·  Strike: F + drag down  ·  Hold H to show these again",
 ];
 /// The controls' second line in a world with a body for the player (L4b): the keys walk it.
-pub const HELP_WALK: &str =
-    "Look: right-drag  ·  Walk: W A S D  ·  Jump: Space  ·  Roll: Q / E  ·  Hold H to show these again";
+pub const HELP_WALK: &str = "Look: right-drag  ·  Walk: W A S D  ·  Jump: Space  ·  Roll: Q / E  ·  Strike: F + drag down  ·  Hold H to show these again";
 pub const HELP_S: f64 = 30.0;
 /// The controls' fade at the end of [`HELP_S`], seconds.
 const HELP_FADE_S: f64 = 1.0;
@@ -267,6 +268,8 @@ pub struct DesktopView {
     /// `view_capture`'s server, when the config gives a queue.
     captures: Option<crate::capture_service::CaptureServer>,
     targets: Vec<Target>,
+    /// What the local player's hand holds, as a solid at its drawn pose: the strike's axis (desktop_hand's module doc).
+    held: Option<Target>,
     /// The notices strip's image (render.md 8.1).
     strip: StripCache,
     /// Seconds of the controls shown with no status line up ([`HELP_S`]).
@@ -410,6 +413,7 @@ impl DesktopView {
             last_view: None,
             captures,
             targets: Vec::new(),
+            held: None,
             strip: StripCache::default(),
             help_shown_s: 0.0,
             report,
@@ -589,6 +593,9 @@ impl DesktopView {
             shift: self.pointer.shift,
             wheel: std::mem::take(&mut self.pointer.wheel),
             roll,
+            strike: self.pointer.strike,
+            cursor_y: self.pointer.pos.map_or(0.0, |p| p[1]),
+            held_axis: self.held.as_ref().map(|t| crate::desktop_hand::long_axis(t, dir)),
         };
         let (_, hand) = self.hand.update(&input, &self.targets, &rig);
         self.feed.push(hand);
@@ -619,6 +626,11 @@ impl DesktopView {
         // The hand hits what is drawn, never its own hand or what it holds.
         self.targets =
             frame.display.objects.iter().filter_map(|d| Target::of_object(view.object(d.id)?, d.pose)).collect();
+        self.held = frame.display.objects.iter().find_map(|d| {
+            let o = view.object(d.id)?;
+            let shape = o.shape.as_ref().filter(|_| o.flags.contains(pe_seams::ViewFlags::HELD_LOCAL))?;
+            Some(Target::of_shape(d.pose, shape, o.scale, o.radius as f64))
+        });
 
         let g = self.gfx.as_mut().expect("checked above");
         let color =
@@ -668,6 +680,7 @@ impl DesktopView {
         // The button's release may never arrive while unfocused: a held grab lets go (@design-reviewer, bf02b942).
         self.pointer.left = false;
         self.pointer.shift = false;
+        self.pointer.strike = false;
         let at = (self.cfg.clock)();
         let still = self.walker.standstill(at);
         if let Some(moves) = &self.cfg.moves {
@@ -739,6 +752,10 @@ impl DesktopView {
                 let down = event.state == ElementState::Pressed;
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyH) {
                     self.pointer.help = down;
+                    return false;
+                }
+                if event.physical_key == PhysicalKey::Code(KeyCode::KeyF) {
+                    self.pointer.strike = down;
                     return false;
                 }
                 if event.physical_key == PhysicalKey::Code(KeyCode::Tab) {

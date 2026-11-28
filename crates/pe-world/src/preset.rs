@@ -23,6 +23,7 @@ use crate::world::{BlobStore, World, perm};
 
 pub mod course;
 pub mod home;
+pub mod pool;
 
 /// The context of the reserved line M1's disposable worlds are made on.
 pub const M1_LINE_CONTEXT: &str = "pe.m1.disposable";

@@ -181,8 +181,13 @@ pub fn starter() -> Content {
         b.top(&rows, label);
         x += f64::from(half[0]) + STARTER_STEP;
     }
+    // The pool table, on a spot of its own ahead of the row (@domain-eng).
+    super::pool::pool_table(&mut b, POOL_TABLE_AT, &[starter_row(super::pool::names::ROOT)]);
     b.finish()
 }
+
+/// Where the starter pool table stands: its floor point, relative to the origin, long axis along x.
+pub const POOL_TABLE_AT: [f64; 3] = [0.0, 0.0, -4.0];
 
 fn starter_row(name: &str) -> crate::edit::Row {
     row(Starter { key: starter_key(name) })
