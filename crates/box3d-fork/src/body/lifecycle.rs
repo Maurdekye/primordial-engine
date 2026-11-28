@@ -451,6 +451,10 @@ pub fn destroy_body(world: &mut World, body_id: BodyId) {
     world.locked = true;
 
     let body_index = get_body_full_id(world, body_id);
+    // Primordial Engine fork: a destroyed body's contact cap goes with it (its id may be reused).
+    if let Ok(i) = world.contact_force_caps.binary_search_by_key(&body_index, |&(b, _)| b) {
+        world.contact_force_caps.remove(i);
+    }
 
     // Wake bodies attached to this body, even if this body is static.
     let wake_bodies = true;

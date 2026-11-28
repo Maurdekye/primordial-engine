@@ -78,6 +78,7 @@ unsafe fn prepare_constraint_w(
     sims: &[BodySim],
     states: &[BodyState],
     warm_start_scale: FloatW,
+    caps: &[(i32, f32)],
 ) -> bool {
     debug_assert!(manifolds_out.len() == manifold_count as usize);
     let zero_sim = BodySim {
@@ -161,6 +162,10 @@ unsafe fn prepare_constraint_w(
     let friction = gather_lanes!(|l| contact_field(l, |c| c.friction));
     let rolling_resistance = gather_lanes!(|l| contact_field(l, |c| c.rolling_resistance));
     let restitution = gather_lanes!(|l| contact_field(l, |c| c.restitution));
+    let max_normal_impulses = gather_lanes!(|l| match contact_lanes[l] {
+        Some(c) => crate::contact_solver::contact_cap(caps, c.contact_id),
+        None => f32::MAX,
+    });
     let tangent_velocity = Vec3W {
         x: gather_lanes!(|l| contact_field(l, |c| c.tangent_velocity.x)),
         y: gather_lanes!(|l| contact_field(l, |c| c.tangent_velocity.y)),
@@ -305,7 +310,7 @@ unsafe fn prepare_constraint_w(
             cp.anchor_as = r_a;
             cp.anchor_bs = r_b;
             cp.base_separations = sub_w(separation, dot_w(sub_vw(r_b, r_a), normal));
-            cp.normal_impulses = mul_w(warm_start_scale, normal_impulse);
+            cp.normal_impulses = min_w(mul_w(warm_start_scale, normal_impulse), max_normal_impulses);
             cp.total_normal_impulses = zero;
             cp.relative_velocities = zero;
             cp.restitution_impulses = zero;
@@ -397,6 +402,7 @@ unsafe fn prepare_constraint_w(
         friction,
         rolling_resistance,
         restitution,
+        max_normal_impulses,
         manifold_count,
     };
 
@@ -500,6 +506,7 @@ pub fn prepare_contacts_convex(
     sims: &[BodySim],
     states: &[BodyState],
     enable_warm_starting: bool,
+    caps: &[(i32, f32)],
 ) -> bool {
     allocate_contacts_convex(set, contact_ids.len());
     let wide_count = set.len();
@@ -513,6 +520,7 @@ pub fn prepare_contacts_convex(
             sims,
             states,
             enable_warm_starting,
+            caps,
         )
     }
 }
@@ -531,6 +539,7 @@ pub(crate) unsafe fn prepare_contacts_convex_range(
     sims: &[BodySim],
     states: &[BodyState],
     enable_warm_starting: bool,
+    caps: &[(i32, f32)],
 ) -> bool {
     let warm_start_scale = warm_start_scale_w(enable_warm_starting);
     let mut any_restitution = false;
@@ -560,6 +569,7 @@ pub(crate) unsafe fn prepare_contacts_convex_range(
                 sims,
                 states,
                 warm_start_scale,
+                caps,
             )
         };
         any_restitution = any_restitution || have_restitution;
@@ -584,6 +594,7 @@ pub fn prepare_contacts_mesh_wide(
     sims: &[BodySim],
     states: &[BodyState],
     enable_warm_starting: bool,
+    caps: &[(i32, f32)],
 ) -> bool {
     allocate_contacts_mesh_wide(set, manifold_starts);
     let group_count = set.len();
@@ -598,6 +609,7 @@ pub fn prepare_contacts_mesh_wide(
             sims,
             states,
             enable_warm_starting,
+            caps,
         )
     }
 }
@@ -617,6 +629,7 @@ pub(crate) unsafe fn prepare_contacts_mesh_wide_range(
     sims: &[BodySim],
     states: &[BodyState],
     enable_warm_starting: bool,
+    caps: &[(i32, f32)],
 ) -> bool {
     let warm_start_scale = warm_start_scale_w(enable_warm_starting);
     let mut any_restitution = false;
@@ -651,6 +664,7 @@ pub(crate) unsafe fn prepare_contacts_mesh_wide_range(
                 sims,
                 states,
                 warm_start_scale,
+                caps,
             )
         };
         any_restitution = any_restitution || have_restitution;

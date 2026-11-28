@@ -7,8 +7,8 @@ use box3d_rust::body::{
     body_apply_linear_impulse_to_center, body_apply_torque, body_get_angular_velocity, body_get_contact_capacity,
     body_get_contact_data, body_get_linear_velocity, body_get_local_center, body_get_mass, body_get_shape_count,
     body_get_shapes, body_get_transform, body_get_type, body_is_awake, body_is_valid, body_reset_history,
-    body_set_angular_velocity, body_set_awake, body_set_linear_velocity, body_set_target_transform, body_set_transform,
-    create_body, destroy_body,
+    body_set_angular_velocity, body_set_awake, body_set_linear_velocity, body_set_max_contact_force,
+    body_set_target_transform, body_set_transform, create_body, destroy_body,
 };
 use box3d_rust::core::get_length_units_per_meter;
 use box3d_rust::distance::{DistanceInput, SimplexCache, make_proxy, shape_distance};
@@ -234,6 +234,9 @@ pub struct PhysicsWorld {
     pub(crate) joints: BTreeMap<JointKey, JointEntry>,
     /// The static body grabs with no `a` attach to (created on first use).
     pub(crate) anchor: Option<BodyId>,
+    /// The bodies whose contacts push with at most a force, N ([`PhysicsWorld::set_contact_cap`]): a setting, like a
+    /// kinematic target, in no image or hash.
+    pub(crate) contact_caps: BTreeMap<ObjectId, f32>,
     /// The players' states ([`PhysicsWorld::move_player`]), by object; each is also a bound body.
     pub(crate) players: BTreeMap<ObjectId, crate::player::PlayerState>,
     pub(crate) images: crate::image::ImageRegistry,
@@ -440,6 +443,7 @@ fn nearest_on(world: &World, shape: ShapeId, q: Vec3) -> Option<(f32, Vec3)> {
             let c = shape_get_capsule(world, shape);
             make_proxy(&[c.center1, c.center2], c.radius)
         }
+        // Box3D's hulls have no rounding radius (`HullData` has none), so 0 is exact.
         ShapeType::Hull => make_proxy(get_hull_points(shape_get_hull(world, shape)?), 0.0),
         ShapeType::Mesh => {
             let (data, scale) = shape_get_mesh(world, shape)?;
@@ -484,6 +488,7 @@ impl PhysicsWorld {
             objects: BTreeMap::new(),
             joints: BTreeMap::new(),
             anchor: None,
+            contact_caps: BTreeMap::new(),
             players: BTreeMap::new(),
             images: crate::image::ImageRegistry::default(),
             poisoned: false,
@@ -632,6 +637,7 @@ impl PhysicsWorld {
         self.usable()?;
         let body = self.bodies.remove(&id).ok_or(PhysicsError::NotBound(id))?;
         self.bodies_gen = fresh_gen();
+        self.contact_caps.remove(&id);
         self.objects.remove(&body.index1);
         self.players.remove(&id);
         destroy_body(&mut self.world, body);
@@ -1108,7 +1114,17 @@ impl PhysicsWorld {
             joint_set_local_frame_a(&mut self.world, id, frame);
         }
         self.world.swept_iteration_budget = self.config.swept_budget;
+        // The contact caps hold for this step only in Box3D, so its world between steps (images, digests) never has
+        // one.
+        let capped: Vec<(BodyId, f32)> =
+            self.contact_caps.iter().filter_map(|(id, &f)| self.bodies.get(id).map(|&b| (b, f))).collect();
+        for &(body, force) in &capped {
+            body_set_max_contact_force(&mut self.world, body, Some(force));
+        }
         self.world.step(dt, self.config.sub_steps);
+        for &(body, _) in &capped {
+            body_set_max_contact_force(&mut self.world, body, None);
+        }
         for &(id, home, _) in &moved {
             joint_set_local_frame_a(&mut self.world, id, home);
         }
@@ -1193,6 +1209,58 @@ impl PhysicsWorld {
         Ok([p.x, p.y, p.z])
     }
 
+    /// All the touching contacts of `id`'s body push with at most `force` N in all from the next step on, `None`
+    /// for no cap (the user's ruling of 2026-11-27 for the hands: "apply at most an impulse of 110N when hands
+    /// collide with an object"). For each body it touches the force is shared evenly by their touching points, each
+    /// point's normal impulse in a sub-step at most `force h / n` in every solver pass; friction and rolling
+    /// resistance follow from it (Box3D's `body_set_max_contact_force`). A setting like a kinematic target: in no
+    /// image, digest or state hash, so a caller sets it again after [`PhysicsWorld::restore_image`], which clears
+    /// every cap; removing the body clears its own. Refuses an unbound object and a force not finite or below 0.
+    pub fn set_contact_cap(&mut self, id: ObjectId, force: Option<f32>) -> Result<(), PhysicsError> {
+        self.usable()?;
+        self.live_body(id)?;
+        match force {
+            Some(f) if !(f.is_finite() && f >= 0.0) => Err(PhysicsError::InvalidValue("contact cap")),
+            Some(f) => {
+                self.contact_caps.insert(id, f);
+                Ok(())
+            }
+            None => {
+                self.contact_caps.remove(&id);
+                Ok(())
+            }
+        }
+    }
+
+    /// The normal impulse the touching contacts between `a`'s and `b`'s bodies applied over the latest step, N s: the
+    /// sum of their manifold points' total normal impulse (Box3D's sum over the step's sub-steps, restitution
+    /// included), 0 when they don't touch. For measuring, never for play. Refuses an unbound object.
+    pub fn normal_impulse_between(&self, a: ObjectId, b: ObjectId) -> Result<f32, PhysicsError> {
+        let (ba, bb) = (self.live_body(a)?, self.live_body(b)?);
+        if self.world.locked {
+            return Err(PhysicsError::Locked);
+        }
+        let world = &self.world;
+        let mut sum = 0.0f32;
+        for c in body_get_contact_data(world, ba, usize::MAX) {
+            let (x, y) = (shape_get_body(world, c.shape_id_a), shape_get_body(world, c.shape_id_b));
+            if !((x == ba && y == bb) || (x == bb && y == ba)) {
+                continue;
+            }
+            for m in &c.manifolds {
+                for p in &m.points[..m.point_count as usize] {
+                    sum += p.total_normal_impulse;
+                }
+            }
+        }
+        Ok(sum)
+    }
+
+    /// The cap [`PhysicsWorld::set_contact_cap`] gave `id`'s contacts, if any.
+    pub fn contact_cap(&self, id: ObjectId) -> Option<f32> {
+        self.contact_caps.get(&id).copied()
+    }
+
     /// The anchor of the grab under `key` on its object (`b`), in the object's frame: the point of the object its
     /// spring pulls to [`PhysicsWorld::grab_anchor`].
     pub fn grab_object_anchor(&self, key: JointKey) -> Result<[f32; 3], PhysicsError> {
@@ -1211,9 +1279,10 @@ impl PhysicsWorld {
     /// frame: `point` itself if it lies in or on one of the object's shapes. A grab holds its object by it, the point
     /// the hand took hold of (the user's ruling of 2026-11-27: "grab them by the point i grab"). A
     /// sphere, capsule or hull (a box) by Box3D's GJK distance; a mesh by the box of its scaled vertices, as the mover
-    /// and the pick take a mesh, its back skipped. Among several shapes the nearest wins, the first in the body's shape
-    /// order on a tie; a body with no shape answers its origin. Computed in the object's frame, so the same wherever
-    /// the object is.
+    /// and the pick take a mesh, its back skipped; so a point inside a concave mesh's box but outside its triangles
+    /// counts as inside, and answers itself, which may lie in empty space. Among several shapes the nearest wins, the
+    /// first in the body's shape order on a tie; a body with no shape answers its origin. Computed in the object's
+    /// frame, so the same wherever the object is.
     pub fn nearest_point(&self, object: ObjectId, point: [f64; 3]) -> Result<[f32; 3], PhysicsError> {
         position(&point, "nearest point")?;
         let body = self.live_body(object)?;

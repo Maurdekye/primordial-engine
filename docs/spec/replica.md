@@ -321,6 +321,17 @@ The rules are world-model.md 8.1's (the speed cap, the teleport distance and the
   (`World::admit`; world-model.md 8). It has no `Body` in the world model: its body is the replica's own, a kinematic
   sphere of radius `HAND_RADIUS` (9 cm) under the hand object's id. It exists only while the hand is physical, and is
   rebuilt every frame from the row and the physics state, so a rollback or a replay repeats it exactly.
+- **A hand pushes with at most its strength** (the user's ruling of 2026-11-27: "apply at most an impulse of 110N
+  when hands collide with an object"): every frame its body's contacts are capped at its `Hand` row's strength (110 N
+  by default; pe-physics `set_contact_cap`). For each body it touches, the strength is shared by their touching
+  points: each point's normal impulse in a sub-step is at most strength x h / n, in every solver pass. n counts a
+  contact's speculative points too (near but not yet overlapping), since they can push within the step; so a hand
+  pressing one shape of a compound while only near another pushes with somewhat less than its strength, never more
+  (@design-reviewer's L2). Friction and
+  rolling resistance follow from it, so rubbing adds up to the friction coefficient times that sideways. Statics never
+  meet a kinematic hand, so walls are unchanged. The cap is a setting, not state: no image or hash holds it, and the
+  next frame sets it again. A fast hand therefore sinks into an object it can't speed up in time: about
+  m v^2 / (2 x 110 N) before the object moves with it (measured in `a_fast_hand_sweeps_through_a_box_it_cannot_speed_up_in_time`).
 - **pe-world applies hand inputs.** It refuses one whose author does not own the hand (`NotYourHand`), and writes the
   hand's `Transform` (its target) and its `Hand` row: grip and the engaged flag, the span, and the input before. As in
   the old packs (D73(a)), one input may carry poses for several frames, and `end_frame` writes each pending one. The

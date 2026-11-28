@@ -570,6 +570,8 @@ impl PhysicsWorld {
         self.joints = image.joints.iter().map(|&(k, id, kind)| (k, JointEntry { id, kind })).collect();
         self.anchor = image.anchor;
         self.players = players;
+        // A setting, not state: the caller sets it again.
+        self.contact_caps.clear();
         Ok(())
     }
 }

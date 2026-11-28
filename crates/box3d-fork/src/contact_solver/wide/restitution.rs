@@ -114,7 +114,8 @@ pub(crate) unsafe fn apply_restitution_w_range(
 
                 let neg_impulse = mul_w(normal_mass, add_w(vn, velocity_bias));
 
-                let new_impulse = max_w(sub_w(cp.normal_impulses, neg_impulse), zero);
+                // Primordial Engine fork: capped as in the solve.
+                let new_impulse = min_w(max_w(sub_w(cp.normal_impulses, neg_impulse), zero), c.max_normal_impulses);
                 let mut impulse = sub_w(new_impulse, cp.normal_impulses);
 
                 let approach_impulse = min_w(

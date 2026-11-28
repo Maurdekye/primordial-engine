@@ -95,7 +95,9 @@ pub fn apply_restitution(
 
                 let mut impulse = -cp.normal_mass * (vn + velocity_bias);
 
-                let new_impulse = max_float(cp.normal_impulse + impulse, 0.0);
+                // Primordial Engine fork: capped as in the solve.
+                let new_impulse =
+                    min_float(max_float(cp.normal_impulse + impulse, 0.0), contact_constraint.max_normal_impulse);
                 impulse = new_impulse - cp.normal_impulse;
 
                 let approach_impulse = min_float(

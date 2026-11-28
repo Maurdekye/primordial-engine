@@ -28,6 +28,20 @@ pub use solve::{push_contacts, solve_contacts};
 pub use store::{flag_hit_events, store_impulses};
 pub use warm_start::warm_start_contacts;
 
+/// Primordial Engine fork (the hand's contact cap): the most accumulated normal impulse a point of contact
+/// `contact_id` may carry in a sub-step, from `caps` (contact id, cap; sorted by id), `f32::MAX` for a contact not in
+/// it. With no caps every contact gets `f32::MAX`, and clamping to it changes no bit.
+#[inline]
+pub fn contact_cap(caps: &[(i32, f32)], contact_id: i32) -> f32 {
+    if caps.is_empty() {
+        return f32::MAX;
+    }
+    match caps.binary_search_by_key(&contact_id, |&(id, _)| id) {
+        Ok(i) => caps[i].1,
+        Err(_) => f32::MAX,
+    }
+}
+
 /// (b3ManifoldConstraintPoint)
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ManifoldConstraintPoint {
@@ -104,6 +118,9 @@ pub struct ContactConstraint {
     pub restitution: f32,
     pub rolling_resistance: f32,
     pub manifold_count: i32,
+    /// Primordial Engine fork: the most accumulated normal impulse each point may carry in a sub-step
+    /// ([`contact_cap`]), `f32::MAX` for none.
+    pub max_normal_impulse: f32,
 }
 
 impl Default for ContactConstraint {
@@ -123,6 +140,7 @@ impl Default for ContactConstraint {
             restitution: 0.0,
             rolling_resistance: 0.0,
             manifold_count: 0,
+            max_normal_impulse: f32::MAX,
         }
     }
 }

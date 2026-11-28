@@ -371,6 +371,9 @@ fn sync_with<W: WorldModel + ?Sized>(
         let held: Vec<ObjectId> =
             claims.iter().filter(|c| c.hand == hand.hand && physics.has_body(c.object)).map(|c| c.object).collect();
         faults += u64::from(drive(physics, hand, &held, origin, rate, frame, g).is_err());
+        // The hand pushes with at most its strength (the user's ruling of 2026-11-27: "apply at most an impulse of
+        // 110N when hands collide with an object"), set every frame from its row, as the physics keeps it in no image.
+        faults += u64::from(physics.set_contact_cap(hand.hand, Some(strength_of(hand.strength))).is_err());
     }
     let t = grab_ns.is_some().then(std::time::Instant::now);
     if passes.active && !physics.is_poisoned() {

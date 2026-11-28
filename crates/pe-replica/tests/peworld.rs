@@ -1294,8 +1294,10 @@ fn a_closed_hand_pushes_a_ball_and_an_open_one_passes_through_unless_always_with
 /// move past the teleport distance in one frame places the hand's body without sweeping it, and without carrying its
 /// speed into what it touches; a shorter move faster than the cap is slowed to it. A closed hand resting against the
 /// ball teleports through it, 1.19 m in one frame (71 m/s), and leaves it where it was; one that teleports 0.75 m into
-/// the ball's side pushes it out gently; one that moves 0.45 m into it in one frame (27 m/s) is slowed to the cap and
-/// hits it at that speed, plus at most the solver's push-out speed.
+/// the ball's side pushes it out gently; one that moves 0.45 m into it in one frame (27 m/s) is slowed to the cap, and
+/// hits it with at most its strength (the user's ruling of 2026-11-27: "apply at most an impulse of 110N when hands
+/// collide with an object"): the 3.35 kg ball gets at most 110 N x dt / m, 0.55 m/s a frame, where before the cap it
+/// took the cap's 10 m/s.
 #[test]
 fn a_teleport_hits_nothing_and_a_fast_move_hits_at_the_cap() {
     let run = |from: f64, to: f64| {
@@ -1321,7 +1323,13 @@ fn a_teleport_hits_nothing_and_a_fast_move_hits_at_the_cap() {
     assert!(top < contact_speed() + 1.0, "a teleport into the ball pushes it out gently: {top} m/s");
     assert!(after[0] > 2.05, "and out of the hand: {after:?}");
     let (_, top, _) = run(1.5, 1.95);
-    assert!(top > 0.5 * cap && top < cap + contact_speed(), "a fast move hits it at the cap: {top} m/s");
+    let mass = 800.0 * 4.0 / 3.0 * std::f64::consts::PI * 0.1f64.powi(3);
+    let most = f64::from(pe_world::components::DEFAULT_STRENGTH) / 60.0 / mass;
+    println!(
+        "RESULT a fast move into the {mass:.2} kg ball: it leaves at {top:.3} m/s (the strength's {most:.3} a frame)"
+    );
+    assert!(top < cap + contact_speed(), "never past the cap: {top} m/s");
+    assert!(top > 0.5 * most && top <= most * 1.02, "a fast move hits it with the hand's strength: {top} m/s");
 }
 
 /// Box3D's speed cap for overlap resolution, m/s, as pe-physics's engine world has it: a body driven at exactly the
@@ -1911,6 +1919,98 @@ fn a_plank_held_by_its_end_stays_level() {
     assert!(tilt < 2.0, "it stays level: {tilt} deg");
     assert!(far[1] > 0.25, "and came up whole: its far end is at {} m", far[1]);
     assert_eq!(r.faults(), 0);
+}
+
+/// A replica of `world` whose physics runs on `workers` workers.
+fn replica_with_workers(world: World, workers: i32) -> ReplicaImpl<PeWorld> {
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    config.physics = config.physics.with_workers(workers);
+    ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
+}
+
+/// An empty closed hand at hand height `y` moves along x from `from` to `to` at `speed` m/s, one pose a frame from
+/// frame 10, then stays closed there for 60 frames, against a box `id` resting at x = 2 (`half`, `density`,
+/// `friction`). Per frame, the normal impulse between the hand and the box; at the end, the box's centre, the replica's
+/// physics state hash and its faults.
+fn push_box(
+    workers: i32,
+    y: f64,
+    (from, to, speed): (f64, f64, f64),
+    (half, density, friction): ([f32; 3], f32, f32),
+) -> (Vec<f32>, [f64; 3], u64, u64) {
+    const BOX: u128 = BALL + 7;
+    let dt = 1.0 / 60.0;
+    let steps = ((to - from) / (speed * dt)).round() as u32;
+    let mut points: Vec<[f64; 3]> =
+        (1..=steps).map(|k| [from + (to - from) * f64::from(k) / f64::from(steps), y, 0.0]).collect();
+    points.extend(std::iter::repeat_n([to, y, 0.0], 60));
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut s = Source::default();
+    for e in closed_path(&mut b, 10, &points) {
+        s.add(e);
+    }
+    let mut w = with_hands_and_balls(&[(HAND, [from, y, 0.0])], &[]);
+    add_box(&mut w, BOX, [2.0, f64::from(half[1]), 0.0], half, density, friction);
+    let mut r = replica_with_workers(w, workers);
+    r.advance(Frame(9), &mut s);
+    let mut impulses = Vec::new();
+    for f in 10..10 + points.len() as u64 {
+        r.advance(Frame(f), &mut s);
+        impulses.push(r.physics().normal_impulse_between(oid(HAND), oid(BOX)).unwrap_or(0.0));
+    }
+    let at = r.physics().pose(oid(BOX)).expect("the box").position;
+    (impulses, at, r.physics().state_hash().expect("a hash"), r.faults())
+}
+
+/// The hand's contact cap (the user's ruling of 2026-11-27: "apply at most an impulse of 110N when hands collide
+/// with an object"): a closed hand pressed 1 m/s into the 300 kg crate, and into the 18 kg sack (friction 0.3, which
+/// 110 N slides), pushes with at most its strength: each step's normal impulse between the two at most 110 N x dt.
+/// The crate doesn't move; the sack slides. The same on 1 and 4 workers, bit for bit.
+#[test]
+fn a_hand_pushes_with_at_most_its_strength() {
+    let dt = 1.0 / 60.0f32;
+    let cap = 110.0 * dt * (1.0 + 1e-4);
+    let crate_box = ([0.5f32; 3], 300.0, 0.9);
+    let sack = ([0.3f32, 0.15, 0.2], 250.0, 0.3);
+    for (name, body, from, to) in [("crate", crate_box, 1.3, 1.9), ("sack", sack, 1.5, 2.5)] {
+        let (impulses, at, hash, faults) = push_box(1, 0.15, (from, to, 1.0), body);
+        let max = impulses.iter().copied().fold(0.0f32, f32::max);
+        println!(
+            "RESULT cap {name}: max step impulse {max:.4} N s (cap 110 N x dt = {:.4}), moved {:.1} cm",
+            110.0 * dt,
+            (at[0] - 2.0) * 100.0
+        );
+        assert_eq!(faults, 0);
+        assert!(max > 0.5 * 110.0 * dt, "{name}: the hand pressed on it: {max}");
+        assert!(max <= cap, "{name}: at most the hand's strength: {max} > {cap}");
+        let (_, at4, hash4, _) = push_box(4, 0.15, (from, to, 1.0), body);
+        assert_eq!((hash, at), (hash4, at4), "{name}: the same on 4 workers");
+        if name == "crate" {
+            assert!((at[0] - 2.0).abs() < 1e-3, "the crate didn't move: {at:?}");
+        } else {
+            assert!(at[0] - 2.0 > 0.1, "the sack slid: {at:?}");
+        }
+    }
+}
+
+/// The cost of the cap (reported to the user before it lands): a closed hand swept through a box resting on the floor,
+/// at the box's centre height, at 2 and 5 m/s, for a 1 kg and a 3 kg box (a 20 cm cube). With 110 N the box can't
+/// reach the hand's speed before the hand is inside it. Printed: where the box ends up, and the most impulse in a step.
+#[test]
+fn a_fast_hand_sweeps_through_a_box_it_cannot_speed_up_in_time() {
+    for (kg, speed) in [(1.0f32, 2.0), (1.0, 5.0), (3.0, 2.0), (3.0, 5.0)] {
+        let density = kg / 0.008;
+        let (impulses, at, _, faults) = push_box(1, 0.1, (1.5, 3.0, speed), ([0.1; 3], density, 0.6));
+        let max = impulses.iter().copied().fold(0.0f32, f32::max);
+        println!(
+            "RESULT slap {kg} kg at {speed} m/s: the box ends at x {:.3} (started 2.000, hand ends at 3.000), max step impulse {max:.3} N s",
+            at[0]
+        );
+        assert_eq!(faults, 0);
+        assert!(max <= 110.0 / 60.0 * (1.0 + 1e-4), "capped: {max}");
+    }
 }
 
 /// A closed, empty hand runs along x at 15 m/s (1.5 times the cap) for one second from frame 10, through pit balls
@@ -3818,9 +3918,8 @@ fn a_fast_swing_s_throw_leaves_at_the_hand_s_speed() {
     for (ball, rb, density, held) in [("pit ball", 0.03_f64, 160.0, 0.005), ("20 cm ball", 0.1, 24.0, 0.025)] {
         for radius in [None, Some(0.6_f64)] {
             for v in [8.0, 12.0, 15.0, 20.0, 25.0, 40.0] {
-                if rb > 0.05 && radius.is_some() && v > 20.0 {
-                    continue;
-                }
+                // Past 20 m/s on the arc the 20 cm ball needs more than the grip (below), so it leaves the hand.
+                let beyond = rb > 0.05 && radius.is_some() && v > 20.0;
                 let keys = keys();
                 let mut b = EntryBuilder::new(&keys, 0);
                 let mut s = Source::default();
@@ -3880,6 +3979,18 @@ fn a_fast_swing_s_throw_leaves_at_the_hand_s_speed() {
                 // The hand is never placed (a 40 m/s swing included, @fable-reviewer), and the ball leaves
                 // at the hand's speed from within millimetres of its place.
                 assert!(trail < 1e-6, "{shape}, {v} m/s: the hand's body is on its target: {trail}");
+                if beyond {
+                    // The grip's ruling: what the hold can't keep within 110 N it loses (@design-reviewer's L1). Lost,
+                    // the ball is away from its place, or (at 40 m/s, measured) left behind where the circling hand
+                    // passes it again, so the throw's grip-limited change (110 N / 60 Hz / 0.1 kg, 18.3 m/s) can't
+                    // bring it to the hand's speed: 18.24 m/s, against the throw's 40.
+                    assert!(
+                        gap.is_none_or(|g| g > pe_seams::BREAK_AWAY) || along < 0.9 * v,
+                        "{ball}, {shape}, {v} m/s: past the grip it leaves the hand: {gap:?}, leaves at {along}"
+                    );
+                    assert_eq!(r.faults(), 0);
+                    continue;
+                }
                 assert!(gap.is_some_and(|g| g < held), "{ball}, {shape}, {v} m/s: held within {held} m: {gap:?}");
                 assert!((along - v).abs() < 0.01 * v, "{ball}, {shape}, {v} m/s: leaves at {along}");
                 assert_eq!(r.faults(), 0);
@@ -4126,8 +4237,9 @@ fn measure_a_two_hand_hold_and_release() {
 
 /// A small held object pushes large movable ones at the whole grip (the user's correction of 2026-11-26: "push large objects while holding another small object"): a pit ball held at 0.3 m is carried at
 /// 1 m/s into a 1 m crate on the floor, of 10 kg and of 300 kg. Only fixed surfaces lower the hold's force; a crate
-/// never does, so the hold keeps the holder's 110 N against it and the ball stays in the hand. Both crates are pushed
-/// along: the hand's own body is kinematic and pushes them too, whatever their mass.
+/// never does, so the hold keeps the holder's 110 N against it. The 10 kg crate is pushed along and the ball stays in
+/// the hand. The 300 kg one stays where it is: the hold and the hand each push with at most the holder's 110 N (the
+/// hand's contacts capped, the user's ruling of 2026-11-27), against 1.77 kN of friction at rest.
 #[test]
 fn a_small_held_ball_pushes_a_large_crate_with_the_whole_grip() {
     use pe_world::input::MAX_POSES;
@@ -4165,9 +4277,14 @@ fn a_small_held_ball_pushes_a_large_crate_with_the_whole_grip() {
         let moved = at(&r, CRATE)[0] - before[0];
         println!("RESULT a held ball pushes a {kg} kg crate: it moves {moved:.3} m; the hold's least force {least} N");
         assert_eq!(least, pe_world::components::DEFAULT_STRENGTH, "a crate never lowers the grip");
-        assert!(moved > 0.3, "pushed along: {moved}");
         let gap = pe_replica::hands::hold_gap(r.physics(), oid(BALL), oid(HAND)).expect("still held");
-        assert!(gap < pe_seams::BREAK_AWAY, "the ball stays in the hand: {gap}");
+        println!("RESULT {kg} kg crate: the ball ends {:.1} mm from its place in the hand", gap * 1000.0);
+        if kg < 100.0 {
+            assert!(moved > 0.3, "pushed along: {moved}");
+            assert!(gap < pe_seams::BREAK_AWAY, "the ball stays in the hand: {gap}");
+        } else {
+            assert!(moved.abs() < 0.01, "220 N doesn't move 300 kg: {moved}");
+        }
         assert_eq!(r.faults(), 0);
     }
 }

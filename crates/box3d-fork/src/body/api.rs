@@ -807,3 +807,35 @@ pub fn body_collide_mover(
 
     result_count
 }
+
+/// Primordial Engine fork (the hand's contact cap): all the touching contacts of `body_id` push with at most `force` N
+/// in all, `None` for no cap. Each step, for each body it touches, the force is shared evenly by the touching
+/// points between the two (over all their shape pairs): each point's accumulated normal impulse in a sub-step is at
+/// most `force h / n`, in every pass that changes it (the solve, the relax and restitution), and its warm start too.
+/// Friction and rolling resistance follow, as they are bounded by the normal impulse. Between two capped bodies the
+/// smaller share holds. A setting for the steps that follow, like a kinematic target: not in the image, the recording
+/// or the state hash, so a caller that restores an image sets it again. Destroying the body clears it. A force that is
+/// not finite and at least 0 clears it too.
+pub fn body_set_max_contact_force(world: &mut World, body_id: BodyId, force: Option<f32>) {
+    debug_assert!(!world.locked);
+    if world.locked {
+        return;
+    }
+    let id = get_body_full_id(world, body_id);
+    let caps = &mut world.contact_force_caps;
+    let at = caps.binary_search_by_key(&id, |&(b, _)| b);
+    match (at, force.filter(|f| f.is_finite() && *f >= 0.0)) {
+        (Ok(i), Some(f)) => caps[i].1 = f,
+        (Err(i), Some(f)) => caps.insert(i, (id, f)),
+        (Ok(i), None) => {
+            caps.remove(i);
+        }
+        (Err(_), None) => {}
+    }
+}
+
+/// The force `body_set_max_contact_force` gave `body_id`, if any.
+pub fn body_get_max_contact_force(world: &World, body_id: BodyId) -> Option<f32> {
+    let id = get_body_full_id(world, body_id);
+    world.contact_force_caps.binary_search_by_key(&id, |&(b, _)| b).ok().map(|i| world.contact_force_caps[i].1)
+}

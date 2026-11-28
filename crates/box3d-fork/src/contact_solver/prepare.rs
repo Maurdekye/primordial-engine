@@ -9,7 +9,7 @@ use crate::constants::{speculative_distance, MIN_FRICTION_WEIGHT};
 use crate::contact::{contact_flags, Contact};
 use crate::core::NULL_INDEX;
 use crate::math_functions::{
-    add, add_mm, clamp_float, cross, distance, dot, invert2, invert_matrix, mul_add, mul_mv,
+    add, add_mm, clamp_float, cross, distance, dot, invert2, invert_matrix, min_float, mul_add, mul_mv,
     mul_sv, perp, sub, Vec2, MAT2_ZERO, MAT3_ZERO, VEC3_ZERO,
 };
 use crate::solver::StepContext;
@@ -35,7 +35,9 @@ pub fn prepare_one_contact(
     states: &[BodyState],
     context: &StepContext,
     warm_start_scale: f32,
+    caps: &[(i32, f32)],
 ) -> ContactConstraint {
+    let max_normal_impulse = super::contact_cap(caps, contact.contact_id);
     let index_a = decode_awake_index(contact.encoded_body_sim_a);
     let index_b = decode_awake_index(contact.encoded_body_sim_b);
 
@@ -80,6 +82,7 @@ pub fn prepare_one_contact(
         restitution: contact.restitution,
         rolling_resistance: contact.rolling_resistance,
         manifold_count,
+        max_normal_impulse,
     };
 
     // Only sample contact point normal velocity if needed.
@@ -135,7 +138,7 @@ pub fn prepare_one_contact(
                 r_a: mp.anchor_a,
                 r_b: mp.anchor_b,
                 base_separation: s - dot(sub(mp.anchor_b, mp.anchor_a), normal),
-                normal_impulse: warm_start_scale * mp.normal_impulse,
+                normal_impulse: min_float(warm_start_scale * mp.normal_impulse, max_normal_impulse),
                 total_normal_impulse: 0.0,
                 restitution_impulse: 0.0,
                 ..ManifoldConstraintPoint::default()
@@ -231,6 +234,7 @@ pub fn prepare_mesh_contacts(
     sims: &[BodySim],
     states: &[BodyState],
     context: &StepContext,
+    caps: &[(i32, f32)],
 ) -> bool {
     let warm_start_scale = if context.enable_warm_starting {
         1.0
@@ -252,6 +256,7 @@ pub fn prepare_mesh_contacts(
             states,
             context,
             warm_start_scale,
+            caps,
         ));
     }
 

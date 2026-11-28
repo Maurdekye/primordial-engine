@@ -327,6 +327,9 @@ mod determinism_tests;
 mod parallel_tests;
 
 #[cfg(test)]
+mod contact_cap_tests;
+
+#[cfg(test)]
 mod restitution_tests;
 
 #[cfg(test)]

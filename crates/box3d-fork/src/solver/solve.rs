@@ -185,6 +185,40 @@ fn maybe_flag_joint_reaction(world: &mut World, joint: &crate::joint::JointSim, 
     }
 }
 
+/// Primordial Engine fork (the hand's contact cap, [`crate::body::body_set_max_contact_force`]): for each touching
+/// contact of a capped body, the most accumulated normal impulse a point may carry in a sub-step of `h`: the body's
+/// force times `h`, shared evenly by the touching manifold points between it and that contact's other body, over all
+/// their shape pairs. The counts are integer sums, the same in any order. Sorted by contact id; between two capped
+/// bodies the smaller share. Empty when no body has a cap, and then every contact's cap is `f32::MAX`.
+fn contact_caps(world: &World, h: f32) -> Vec<(i32, f32)> {
+    let mut out: Vec<(i32, f32)> = Vec::new();
+    for &(body_id, force) in &world.contact_force_caps {
+        let body = &world.bodies[body_id as usize];
+        let mut touching: Vec<(i32, i32, i32)> = Vec::new();
+        let mut key = body.head_contact_key;
+        while key != NULL_INDEX {
+            let contact_id = key >> 1;
+            let edge = (key & 1) as usize;
+            let contact = &world.contacts[contact_id as usize];
+            key = contact.edges[edge].next_key;
+            if (contact.flags & crate::contact::contact_flags::TOUCHING) == 0 {
+                continue;
+            }
+            let points: i32 = contact.manifolds.iter().map(|m| m.point_count).sum();
+            if points > 0 {
+                touching.push((contact_id, contact.edges[edge ^ 1].body_id, points));
+            }
+        }
+        for &(contact_id, other, _) in &touching {
+            let n: i32 = touching.iter().filter(|t| t.1 == other).map(|t| t.2).sum();
+            out.push((contact_id, force * h / n as f32));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    out.dedup_by_key(|c| c.0);
+    out
+}
+
 /// Everything `solve_stages` needs, so the parallel path can hand it to worker 0.
 struct SolveArgs<'a> {
     world: &'a mut World,
@@ -223,6 +257,8 @@ fn solve_stages(args: SolveArgs<'_>, stages: &dyn Stages) {
     // Primordial Engine fork (D2): every color's wide constraints are one stage of blocks;
     // each constraint reads its lane contacts and bodies and writes only its own slot (and
     // the hit-event normal velocities of its own lane contacts). Overflow runs on worker 0.
+    let caps = contact_caps(world, context.h);
+    let caps = &caps[..];
     let any_restitution = {
         let World {
             constraint_graph,
@@ -278,6 +314,7 @@ fn solve_stages(args: SolveArgs<'_>, stages: &dyn Stages) {
                                 sims,
                                 states,
                                 warm,
+                                caps,
                             )
                         } else {
                             prepare_contacts_convex_range(
@@ -288,6 +325,7 @@ fn solve_stages(args: SolveArgs<'_>, stages: &dyn Stages) {
                                 sims,
                                 states,
                                 warm,
+                                caps,
                             )
                         }
                     };
@@ -310,6 +348,7 @@ fn solve_stages(args: SolveArgs<'_>, stages: &dyn Stages) {
             sims,
             states,
             context,
+            caps,
         );
         any_wide.into_inner() || overflow_restitution
     };

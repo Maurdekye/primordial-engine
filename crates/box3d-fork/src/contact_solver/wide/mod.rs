@@ -173,6 +173,9 @@ pub struct ContactConstraintWide {
     pub friction: FloatW,
     pub rolling_resistance: FloatW,
     pub restitution: FloatW,
+    /// Primordial Engine fork: each lane's cap on a point's accumulated normal impulse in a sub-step
+    /// ([`crate::contact_solver::contact_cap`]), `f32::MAX` for none.
+    pub max_normal_impulses: FloatW,
 
     pub manifold_count: i32,
 }

@@ -7,7 +7,7 @@ use super::ContactConstraint;
 use crate::body::{body_flags, BodyState, IDENTITY_BODY_STATE};
 use crate::core::NULL_INDEX;
 use crate::math_functions::{
-    add, blend2, clamp_float, cross, dot, dot2, max_float, mul_add, mul_mv, mul_mv2, mul_sub,
+    add, blend2, clamp_float, cross, dot, dot2, max_float, min_float, mul_add, mul_mv, mul_mv2, mul_sub,
     mul_sv, neg, rotate_vector, sub, sub2, Vec2,
 };
 use crate::solver::StepContext;
@@ -99,8 +99,11 @@ pub fn push_contacts(
                 let mut delta_impulse = -cp.normal_mass * (mass_scale * vn + velocity_bias)
                     - impulse_scale * cp.normal_impulse;
 
-                // clamp the accumulated impulse
-                let new_impulse = max_float(cp.normal_impulse + delta_impulse, 0.0);
+                // clamp the accumulated impulse (Primordial Engine fork: and to the contact's cap)
+                let new_impulse = min_float(
+                    max_float(cp.normal_impulse + delta_impulse, 0.0),
+                    contact_constraint.max_normal_impulse,
+                );
                 delta_impulse = new_impulse - cp.normal_impulse;
                 cp.normal_impulse = new_impulse;
 
@@ -203,8 +206,11 @@ pub fn solve_contacts(
                 // incremental normal impulse
                 let mut delta_impulse = -cp.normal_mass * (vn + velocity_bias);
 
-                // clamp the accumulated impulse
-                let new_impulse = max_float(cp.normal_impulse + delta_impulse, 0.0);
+                // clamp the accumulated impulse (Primordial Engine fork: and to the contact's cap)
+                let new_impulse = min_float(
+                    max_float(cp.normal_impulse + delta_impulse, 0.0),
+                    contact_constraint.max_normal_impulse,
+                );
                 delta_impulse = new_impulse - cp.normal_impulse;
                 cp.normal_impulse = new_impulse;
                 cp.total_normal_impulse += new_impulse;

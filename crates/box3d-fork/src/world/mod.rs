@@ -289,6 +289,9 @@ pub struct World {
     pub max_linear_speed: f32,
     pub isotropic_inertia_tolerance: f32,
     pub contact_speed: f32,
+    /// Primordial Engine fork (the hand's contact cap; not in the image, recording or hash): bodies whose contacts
+    /// push with at most a force, N, as (body id, force) sorted by id ([`crate::body::body_set_max_contact_force`]).
+    pub contact_force_caps: Vec<(i32, f32)>,
     pub contact_hertz: f32,
     pub contact_damping_ratio: f32,
     pub contact_recycle_distance: f32,
@@ -516,6 +519,7 @@ impl World {
                 1.0,
             ),
             contact_speed: def.contact_speed,
+            contact_force_caps: Vec::new(),
             contact_hertz: def.contact_hertz,
             contact_damping_ratio: def.contact_damping_ratio,
             contact_recycle_distance: contact_recycle_distance(),

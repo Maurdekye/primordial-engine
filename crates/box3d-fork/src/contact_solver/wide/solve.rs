@@ -217,6 +217,8 @@ pub(crate) unsafe fn push_contacts_w_range(
                     mul_w(point_impulse_scale, cp.normal_impulses),
                 );
                 let impulse = max_w(neg_w(neg_impulse), neg_w(cp.normal_impulses));
+                // Primordial Engine fork: the accumulated impulse at most the lane's cap (`f32::MAX`, no change, for none).
+                let impulse = min_w(impulse, sub_w(c.max_normal_impulses, cp.normal_impulses));
                 cp.normal_impulses = add_w(cp.normal_impulses, impulse);
 
                 linear_normal_velocity = mul_add_w(linear_normal_velocity, inv_mass, impulse);
@@ -324,6 +326,8 @@ pub(crate) unsafe fn solve_contacts_w_range(
 
                 let neg_impulse = mul_w(cp.normal_masses, add_w(vn, velocity_bias));
                 let impulse = max_w(neg_w(neg_impulse), neg_w(cp.normal_impulses));
+                // Primordial Engine fork: the accumulated impulse at most the lane's cap (`f32::MAX`, no change, for none).
+                let impulse = min_w(impulse, sub_w(c.max_normal_impulses, cp.normal_impulses));
                 let new_impulse = add_w(cp.normal_impulses, impulse);
                 cp.normal_impulses = new_impulse;
                 cp.total_normal_impulses = add_w(cp.total_normal_impulses, new_impulse);
