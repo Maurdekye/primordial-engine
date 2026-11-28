@@ -91,8 +91,12 @@ else
     # pass as one: git first deletes main from packed-refs, which this hook sees with zeros as the old value, and
     # refuses. Whether packed-refs.lock is there says nothing: another git process (a branch deletion, another
     # worktree's gc) may hold it while this pack-refs prunes (2026-11-28, a worktree's auto gc refused this way).
+    # That packed-refs phase was measured on git 2.52 only (test_gate.sh case
+    # hook-lets-a-prune-pass-while-packed-refs-is-locked); any other git keeps the older rule, under which a held
+    # packed-refs.lock means a deletion. Add a version here only after that case passes on it.
     common=$(git rev-parse --path-format=absolute --git-common-dir) && [ "$old" = "$tip" ] &&
-      grep -qx "$tip refs/heads/main" "$common/packed-refs" 2> /dev/null && exit 0
+      grep -qx "$tip refs/heads/main" "$common/packed-refs" 2> /dev/null &&
+      case $(git version) in "git version 2.52."*) exit 0 ;; *) [ ! -e "$common/packed-refs.lock" ] && exit 0 ;; esac
     refuse "deleting main" ;;
   esac
   old=$tip from=$tip

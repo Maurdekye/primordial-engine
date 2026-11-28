@@ -45,7 +45,8 @@ if [ -n "$tip" ]; then
   [ "$tip" != "$new" ] || exit 0               # main stays where it is: nothing lands, nothing to check
   case "$new" in *[!0]*) ;; *)                 # pack-refs (git gc) dropping main's loose file: see the trampoline
     common=$(git rev-parse --path-format=absolute --git-common-dir) && [ "$old" = "$tip" ] &&
-      grep -qx "$tip refs/heads/main" "$common/packed-refs" 2> /dev/null && exit 0 ;;
+      grep -qx "$tip refs/heads/main" "$common/packed-refs" 2> /dev/null &&
+      case $(git version) in "git version 2.52."*) exit 0 ;; *) [ ! -e "$common/packed-refs.lock" ] && exit 0 ;; esac ;;
   esac
 elif common=$(git rev-parse --path-format=absolute --git-common-dir) && [ ! -f "$common/refs/heads/main" ] &&
      { packed "$common"; [ $? = 1 ]; }; then     # a packed-refs file grep can't read counts as main being there
