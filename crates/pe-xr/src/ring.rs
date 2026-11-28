@@ -143,8 +143,8 @@ impl HandRing {
         self.display_period_ns.store(ns.max(0), Ordering::Relaxed);
     }
 
-    /// How far past the newest sample the application asks, beyond one display period (spec 6.2): with the
-    /// simulation run at the shown time, about two simulation periods. The longest extrapolation is one display
+    /// How far past the newest sample the application asks, beyond one display period (spec 6.2). pe-app sets none
+    /// since 2026-11-27: its simulation never reads past the newest sample. The longest extrapolation is one display
     /// period plus this. Zero until set.
     pub fn set_lookahead_ns(&self, ns: i64) {
         self.lookahead_ns.store(ns.max(0), Ordering::Relaxed);
