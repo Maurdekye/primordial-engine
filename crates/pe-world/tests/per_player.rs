@@ -1,0 +1,241 @@
+//! Per-player fields as a player's input (logic.md 7.4; U3): `SetFieldMode` edits and `Input::Publish`.
+
+use bytes::Bytes;
+use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{Class, DomainId, Outcome, Reason, SignedEntry};
+use pe_sim::{Component, Transform};
+use pe_world::components::{Light, Protection, light_kind};
+use pe_world::edit::{Actor, Op, Target, Transaction};
+use pe_world::per_player::{FeedKey, Mode, ModeKey, ModeRow, Selector};
+use pe_world::preset::m1_line;
+use pe_world::{BlobStore, Input, World, perm};
+
+const LAMP: u128 = 10;
+const OTHER: u128 = 11;
+/// `Light`'s fields in offset order: kind, intensity, range, color, inner_angle, outer_angle.
+const INTENSITY: u16 = 1;
+const RANGE: u16 = 2;
+const COLOR: u16 = 3;
+
+fn oid(n: u128) -> ObjectId {
+    ObjectId::from_u128(n)
+}
+
+struct Fx {
+    a: EntryBuilder,
+    b: EntryBuilder,
+    ka: MemberKey,
+    kb: MemberKey,
+    hand_b: ObjectId,
+    w: World,
+}
+
+/// A (admin) and B joined at frame 0, a lamp A made, and another object B made and protected.
+fn fx() -> Fx {
+    let keys = TestKeys::new(1, 3);
+    let (ka, kb) = (keys.key(0), keys.key(1));
+    let mut w = World::new(1, BlobStore::default());
+    w.admit(m1_line(), ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    let hands_b = w.admit(m1_line(), kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    let light = Light {
+        kind: light_kind::POINT,
+        intensity: 1.0,
+        range: 5.0,
+        color: [1.0; 3],
+        inner_angle: 0.0,
+        outer_angle: 0.0,
+    };
+    for (n, by) in [(LAMP, ka), (OTHER, kb)] {
+        w.create(oid(n), None, by, pe_world::GENESIS).unwrap();
+        w.insert(oid(n), Transform::at(Pos::ORIGIN.checked_add(Offset([0.0, 2.0, 0.0])).unwrap())).unwrap();
+        w.insert(oid(n), light).unwrap();
+    }
+    w.insert(oid(OTHER), Protection { owner: kb }).unwrap();
+    Fx { a: EntryBuilder::new(&keys, 0), b: EntryBuilder::new(&keys, 1), ka, kb, hand_b: hands_b[0], w }
+}
+
+fn edit(w: &mut World, f: u64, b: &mut EntryBuilder, ops: Vec<Op>) -> Outcome {
+    let t =
+        Transaction { inline: vec![], actor: Actor::Person, label: None, preconditions: vec![], ops, blobs: vec![] };
+    let e: SignedEntry = b.next(Class::Edit, Frame(f), Bytes::from(t.encode()));
+    w.apply_edit(Frame(f), &e).0
+}
+
+fn input(w: &mut World, f: u64, b: &mut EntryBuilder, i: Input) -> Outcome {
+    let e: SignedEntry = b.next(Class::Input, Frame(f), Bytes::from(i.encode()));
+    w.apply_input(Frame(f), &e).0
+}
+
+fn applied(o: &Outcome) -> bool {
+    matches!(o, Outcome::Applied { .. })
+}
+
+fn reason(o: &Outcome) -> Reason {
+    match o {
+        Outcome::Refused { reason, .. } => reason.clone(),
+        a => panic!("applied: {a:?}"),
+    }
+}
+
+fn decoupled(selector: Selector) -> Option<ModeRow> {
+    Some(ModeRow { mode: Mode::Decoupled, selector })
+}
+
+fn set_mode(object: u128, field: u16, mode: Option<ModeRow>) -> Op {
+    Op::SetFieldMode { id: Target::Existing(oid(object)), component: Light::ID, field, mode }
+}
+
+fn publish(object: u128, field: u16, value: &[u8]) -> Input {
+    Input::Publish { object: oid(object), component: Light::ID, field, value: value.to_vec() }
+}
+
+fn key(object: u128, field: u16) -> ModeKey {
+    ModeKey { component: Light::ID, field, object: Some(oid(object)) }
+}
+
+#[test]
+fn a_decoupled_field_takes_each_members_publish_in_the_agreed_order() {
+    let mut f = fx();
+    let root = f.w.root_hash(DomainId(7));
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Latest))])));
+    assert_eq!(f.w.per_player().modes.get(&key(LAMP, INTENSITY)), decoupled(Selector::Latest).as_ref());
+    assert_ne!(f.w.root_hash(DomainId(7)), root, "the field modes table is in the root");
+    // B then A publish in frame 2; A's second publish replaces its first. Indices follow the frame's applied order.
+    assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INTENSITY, &3.0f32.to_le_bytes()))));
+    assert!(applied(&input(&mut f.w, 2, &mut f.a, publish(LAMP, INTENSITY, &4.0f32.to_le_bytes()))));
+    assert!(applied(&input(&mut f.w, 2, &mut f.a, publish(LAMP, INTENSITY, &5.0f32.to_le_bytes()))));
+    let feed = &f.w.per_player().feed;
+    let of = |m: MemberKey| &feed[&FeedKey { object: oid(LAMP), component: Light::ID, field: INTENSITY, member: m }];
+    assert_eq!((of(f.kb).value.as_slice(), of(f.kb).frame, of(f.kb).index), (&3.0f32.to_le_bytes()[..], Frame(2), 0));
+    assert_eq!((of(f.ka).value.as_slice(), of(f.ka).frame, of(f.ka).index), (&5.0f32.to_le_bytes()[..], Frame(2), 2));
+    // A new frame starts its indices again; the base value in the row is untouched.
+    assert!(applied(&input(&mut f.w, 3, &mut f.b, publish(LAMP, INTENSITY, &6.0f32.to_le_bytes()))));
+    let b =
+        &f.w.per_player().feed[&FeedKey { object: oid(LAMP), component: Light::ID, field: INTENSITY, member: f.kb }];
+    assert_eq!((b.frame, b.index), (Frame(3), 0));
+    assert_eq!(f.w.store().get::<Light>(oid(LAMP)).unwrap().intensity, 1.0);
+}
+
+#[test]
+fn a_publish_needs_a_decoupled_field_and_a_valid_value() {
+    let mut f = fx();
+    assert!(applied(&edit(
+        &mut f.w,
+        1,
+        &mut f.a,
+        vec![
+            set_mode(LAMP, INTENSITY, decoupled(Selector::Latest)),
+            set_mode(LAMP, COLOR, Some(ModeRow { mode: Mode::Desynchronized, selector: Selector::Latest })),
+        ]
+    )));
+    let bad = |r: Reason| matches!(r, Reason::Invalid { .. });
+    // A field that isn't per-player, a locked one, a wrong length, a non-finite float.
+    assert!(bad(reason(&input(&mut f.w, 2, &mut f.b, publish(LAMP, RANGE, &2.0f32.to_le_bytes())))));
+    assert!(bad(reason(&input(&mut f.w, 2, &mut f.b, publish(LAMP, COLOR, &[0; 12])))));
+    assert!(bad(reason(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INTENSITY, &[0; 8])))));
+    assert!(bad(reason(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INTENSITY, &f32::NAN.to_le_bytes())))));
+    assert!(bad(reason(&input(&mut f.w, 2, &mut f.b, publish(OTHER, INTENSITY, &2.0f32.to_le_bytes())))));
+    assert!(f.w.per_player().feed.is_empty());
+    // An object that isn't there.
+    assert_eq!(
+        reason(&input(&mut f.w, 2, &mut f.b, publish(99, INTENSITY, &2.0f32.to_le_bytes()))),
+        Reason::Unknown(oid(99))
+    );
+}
+
+#[test]
+fn set_field_mode_holds_eligibility_selectors_rights_and_hands() {
+    let mut f = fx();
+    let bad = |r: Reason| matches!(r, Reason::Invalid { .. });
+    // `range` isn't a look field (Q-A4); `any` gathers bools, not floats.
+    assert!(bad(reason(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, RANGE, decoupled(Selector::Latest))]))));
+    assert!(bad(reason(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Any))]))));
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Max))])));
+    // B's protected object, by A.
+    assert_eq!(
+        reason(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(OTHER, INTENSITY, decoupled(Selector::Latest))])),
+        Reason::Protected { owner: f.kb }
+    );
+    // A hand, by its own member.
+    let on_hand = Op::SetFieldMode {
+        id: Target::Existing(f.hand_b),
+        component: Light::ID,
+        field: INTENSITY,
+        mode: decoupled(Selector::Latest),
+    };
+    assert!(!applied(&edit(&mut f.w, 1, &mut f.b, vec![on_hand])));
+    assert_eq!(f.w.per_player().modes.len(), 1);
+}
+
+#[test]
+fn leaving_decoupled_drops_the_fields_published_values() {
+    let mut f = fx();
+    assert!(applied(&edit(
+        &mut f.w,
+        1,
+        &mut f.a,
+        vec![
+            set_mode(LAMP, INTENSITY, decoupled(Selector::Latest)),
+            set_mode(LAMP, COLOR, decoupled(Selector::Latest))
+        ]
+    )));
+    assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INTENSITY, &3.0f32.to_le_bytes()))));
+    let white: Vec<u8> = [1.0f32; 3].iter().flat_map(|x| x.to_le_bytes()).collect();
+    assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(LAMP, COLOR, &white))));
+    // A selector change keeps them; synchronized again drops only that field's.
+    assert!(applied(&edit(&mut f.w, 3, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Min))])));
+    assert_eq!(f.w.per_player().feed.len(), 2);
+    assert!(applied(&edit(&mut f.w, 3, &mut f.a, vec![set_mode(LAMP, INTENSITY, None)])));
+    assert!(!f.w.per_player().modes.contains_key(&key(LAMP, INTENSITY)));
+    let fields: Vec<u16> = f.w.per_player().feed.keys().map(|k| k.field).collect();
+    assert_eq!(fields, vec![COLOR]);
+    // Deleting the object takes the rest; undeleting brings its modes back, not its published values.
+    assert!(applied(&edit(&mut f.w, 4, &mut f.a, vec![Op::Delete { id: Target::Existing(oid(LAMP)) }])));
+    assert!(f.w.per_player().modes.is_empty() && f.w.per_player().feed.is_empty());
+    assert!(applied(&edit(&mut f.w, 5, &mut f.a, vec![Op::Undelete { id: oid(LAMP) }])));
+    assert_eq!(f.w.per_player().modes.get(&key(LAMP, COLOR)), decoupled(Selector::Latest).as_ref());
+    assert!(f.w.per_player().feed.is_empty());
+}
+
+#[test]
+fn the_op_and_the_input_round_trip_canonically() {
+    for mode in [None, decoupled(Selector::Member(MemberKey([4; 32]))), decoupled(Selector::Owner)] {
+        let t = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![set_mode(LAMP, COLOR, mode)],
+            blobs: vec![],
+        };
+        assert_eq!(Transaction::decode(&t.encode()).unwrap(), t);
+    }
+    let p = publish(LAMP, INTENSITY, &2.0f32.to_le_bytes());
+    assert_eq!(Input::decode(&p.encode()), Some(p));
+    // A value past 64 bytes, and an empty one, don't decode.
+    assert_eq!(Input::decode(&publish(LAMP, COLOR, &[0; 65]).encode()), None);
+    assert_eq!(Input::decode(&publish(LAMP, COLOR, &[]).encode()), None);
+    // A locked mode with a selector other than latest is not canonical.
+    let locked = Transaction {
+        inline: vec![],
+        actor: Actor::Person,
+        label: None,
+        preconditions: vec![],
+        ops: vec![set_mode(LAMP, COLOR, Some(ModeRow { mode: Mode::Desynchronized, selector: Selector::Max }))],
+        blobs: vec![],
+    };
+    assert_eq!(Transaction::decode(&locked.encode()), None);
+}
+
+#[test]
+fn the_stage_view_asks_an_owner_only_for_objects_with_published_values() {
+    // An owner selector on an object nobody has published to reads the base value whoever owns it, so the view
+    // doesn't look the owner up (@shader-reviewer: no walk of the column every stage).
+    let mut f = fx();
+    assert!(applied(&edit(&mut f.w, 1, &mut f.b, vec![set_mode(OTHER, INTENSITY, decoupled(Selector::Owner))])));
+    assert!(f.w.per_player_view().expect("a mode row").owners.is_empty());
+    assert!(applied(&input(&mut f.w, 2, &mut f.a, publish(OTHER, INTENSITY, &3.0f32.to_le_bytes()))));
+    let v = f.w.per_player_view().expect("a mode row");
+    assert_eq!(v.owners.into_iter().collect::<Vec<_>>(), vec![(oid(OTHER), f.kb)]);
+}

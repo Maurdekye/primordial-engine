@@ -773,6 +773,7 @@ impl Builds for Builder {
             toolchain,
             sdk,
             components,
+            modes: b.described.modes,
             systems: b.described.systems,
             warnings: b.warnings.iter().filter_map(rustc_diagnostic).collect(),
             build_ms: b.build_ms,
@@ -801,7 +802,8 @@ fn components_match(b: &Built, p: &PendingCommit) -> bool {
     let mut ids: Vec<_> = b.described.components.iter().map(|c| c.id()).collect();
     ids.push(tag_desc(&p.v()).id());
     ids.sort();
-    ids == p.components
+    // The declared per-player modes too (logic.md 7.4): a mismatch is a description mismatch, the same reason.
+    ids == p.components && b.described.modes == p.modes
 }
 
 /// Whether `b`'s components, with the version's tag, are active version `row`'s.
@@ -820,7 +822,8 @@ fn active_components_match(b: &Built, row: &ModuleRow) -> bool {
 /// dep-info is the last build's, maybe another version's; the detail, which the bundle's report carries, says so
 /// (@engine-architect's nit on app-b-r1).
 fn components_differ(cached: bool) -> Failed {
-    let mut detail = "the module's components differ from the commit's".to_string();
+    let mut detail =
+        "the module's components differ from the commit's, or its declared per-player modes do".to_string();
     if cached {
         detail.push_str(
             " (the module came from this machine's build cache: nothing was built for this check, so a bug bundle's \

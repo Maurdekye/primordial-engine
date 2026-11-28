@@ -211,6 +211,9 @@ pub struct PendingCommit {
     pub author_module: Hash,
     /// The new version's component ids, strictly ascending, its tag among them.
     pub components: Vec<ComponentId>,
+    /// Its declared per-player modes (logic.md 7.4), in (component, field) order: kept here, not in the field modes
+    /// table, until activation writes them as component-wide rows.
+    pub modes: Vec<crate::per_player::Declared>,
     /// `c`, the commit's frame.
     pub commit_frame: Frame,
     /// `D`: voided at `end_frame(D)` if not activated by then.
@@ -297,6 +300,13 @@ impl PendingCommit {
                 b.extend_from_slice(&f.0.to_le_bytes());
             }
         }
+        // The declared modes last, and only when there are some, so a commit without any keeps its record.
+        if !self.modes.is_empty() {
+            b.extend_from_slice(&(self.modes.len() as u32).to_le_bytes());
+            for d in &self.modes {
+                crate::per_player::declared_bytes(b, d);
+            }
+        }
     }
 
     fn read(r: &mut Rd) -> Option<PendingCommit> {
@@ -368,6 +378,26 @@ impl PendingCommit {
                 Some((Frame(u64::from_le_bytes(r.arr()?)), kind))
             }
         };
+        let mut modes = Vec::new();
+        if !r.0.is_empty() {
+            let n = u32::from_le_bytes(r.arr()?) as usize;
+            if n == 0 || n > crate::per_player::MAX_DECLARED {
+                return None;
+            }
+            for _ in 0..n {
+                let d = crate::per_player::declared_from(&r.arr()?)?;
+                let after = modes
+                    .last()
+                    .is_none_or(|l: &crate::per_player::Declared| (l.component, l.field) < (d.component, d.field));
+                if !after
+                    || !components.contains(&d.component)
+                    || matches!(d.row.selector, crate::per_player::Selector::Member(_))
+                {
+                    return None;
+                }
+                modes.push(d);
+            }
+        }
         Some(PendingCommit {
             version: Version { entry, op },
             author,
@@ -376,6 +406,7 @@ impl PendingCommit {
             sdk,
             author_module,
             components,
+            modes,
             commit_frame,
             deadline,
             voters,
@@ -569,6 +600,36 @@ pub struct RekeyReport {
     pub rows: u32,
     pub losses: Vec<Loss>,
     pub blocked: Vec<ObjectId>,
+    /// The per-player rows it drops (logic.md 7.4), in order: not losses, but listed.
+    pub per_player: Vec<PerPlayerDrop>,
+}
+
+/// A per-player row a re-key drops (logic.md 7.4): its field has no field of the same name, kind, count and unit on
+/// the new version. Not a 7.9 loss, since a mode is configuration and a published value is a player's input, so it
+/// never blocks a commit; the report lists it. One entry per field and object, however many members published it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PerPlayerDrop {
+    pub component: String,
+    pub field: String,
+    /// `None`: a component-wide mode row.
+    pub object: Option<ObjectId>,
+    /// `true`: a mode row (live or a tombstone's); `false`: published values.
+    pub mode: bool,
+}
+
+/// The per-player tables after a re-key (logic.md 7.4), and each tombstone's mode rows that it rewrites.
+pub(crate) struct PerPlayerRekey {
+    tables: crate::per_player::Tables,
+    stones: Vec<(ObjectId, Vec<(crate::per_player::ModeKey, crate::per_player::ModeRow)>)>,
+}
+
+/// Where field `i` of `old` lands on `new` for the per-player tables: the field `map_row` copies it to (same name,
+/// kind, count and unit).
+fn map_field(old: &ComponentDesc, new: &ComponentDesc, i: u16) -> Option<u16> {
+    let f = old.fields().get(usize::from(i))?;
+    let j = (new.fields().iter())
+        .position(|g| g.name == f.name && g.kind == f.kind && g.count == f.count && g.unit == f.unit)?;
+    u16::try_from(j).ok()
 }
 
 /// One kind of data a re-key loses: a component's field zeroed or dropped, or a whole component dropped.
@@ -686,6 +747,7 @@ impl World {
         &self,
         old: &[ComponentId],
         new: &[ComponentDesc],
+        declared: &[crate::per_player::Declared],
         committer: MemberKey,
     ) -> (RekeyReport, Vec<Move>) {
         let mut report = RekeyReport::default();
@@ -734,7 +796,143 @@ impl World {
         report.objects = objects.into_iter().collect();
         report.blocked = blocked.into_iter().collect();
         report.losses = losses.into_iter().collect();
+        report.per_player = self.rekey_per_player(old, new, declared).1;
         (report, moves)
+    }
+
+    /// The per-player half of re-keying `old` onto `new` (logic.md 7.4), and what it drops:
+    /// - the old components' component-wide rows give way to the new version's `declared` modes; an old one whose
+    ///   field has no declared row on the new version (gone, or now synchronized) is listed;
+    /// - every object mode row (live or in a tombstone) and every feed row of an old component moves to the new
+    ///   component of the same name, at the field `map_field` gives, and is dropped and listed when there is none;
+    /// - a feed row whose field is no longer decoupled on its object afterwards is dropped and listed: every
+    ///   player's value of a field that went from decoupled to synchronized goes.
+    ///
+    /// Rows of other components stay. Pure, like [`World::rekey_plan`]; [`World::apply_per_player_rekey`] writes
+    /// the result. Two old fields never land on one new field: names are unique in a version.
+    pub(crate) fn rekey_per_player(
+        &self,
+        old: &[ComponentId],
+        new: &[ComponentDesc],
+        declared: &[crate::per_player::Declared],
+    ) -> (PerPlayerRekey, Vec<PerPlayerDrop>) {
+        use crate::per_player::{FeedKey, Mode, ModeKey, Tables};
+        let reg = self.store.registry();
+        // `None`: not an old component, untouched. `Some(Err)`: dropped, with its component's and field's names.
+        let remap = |c: ComponentId, field: u16| -> Option<Result<(ComponentId, u16), (String, String)>> {
+            let od = old.contains(&c).then(|| reg.get(c)).flatten()?;
+            let to = (new.iter().find(|d| d.name() == od.name()))
+                .and_then(|nd| map_field(od, nd, field).map(|j| (nd.id(), j)));
+            let name = od.fields().get(usize::from(field)).map_or_else(String::new, |f| f.name.clone());
+            Some(to.ok_or_else(|| (od.name().to_string(), name)))
+        };
+        let mut drops = BTreeSet::new();
+        let mut tables = Tables::default();
+        let object_key = |k: &ModeKey, drops: &mut BTreeSet<PerPlayerDrop>| match remap(k.component, k.field) {
+            None => Some(*k),
+            Some(Ok((component, field))) => Some(ModeKey { component, field, object: k.object }),
+            Some(Err((component, field))) => {
+                drops.insert(PerPlayerDrop { component, field, object: k.object, mode: true });
+                None
+            }
+        };
+        for (k, r) in &self.per_player.modes {
+            if k.object.is_some() {
+                if let Some(k) = object_key(k, &mut drops) {
+                    tables.modes.insert(k, *r);
+                }
+                continue;
+            }
+            match remap(k.component, k.field) {
+                None => {
+                    tables.modes.insert(*k, *r);
+                }
+                Some(Ok((c, f))) if declared.iter().any(|d| (d.component, d.field) == (c, f)) => {}
+                Some(Ok(_)) => {
+                    let (component, field) = reg.get(k.component).map_or_else(Default::default, |d| {
+                        let f = d.fields().get(usize::from(k.field)).map_or_else(String::new, |f| f.name.clone());
+                        (d.name().to_string(), f)
+                    });
+                    drops.insert(PerPlayerDrop { component, field, object: None, mode: true });
+                }
+                Some(Err((component, field))) => {
+                    drops.insert(PerPlayerDrop { component, field, object: None, mode: true });
+                }
+            }
+        }
+        for d in declared {
+            tables.modes.insert(ModeKey { component: d.component, field: d.field, object: None }, d.row);
+        }
+        let mut feed = Vec::new();
+        for (k, v) in &self.per_player.feed {
+            match remap(k.component, k.field) {
+                None => feed.push((*k, v.clone(), None)),
+                Some(Ok((component, field))) => {
+                    let name = reg.get(k.component).and_then(|d| {
+                        let f = d.fields().get(usize::from(k.field))?;
+                        Some((d.name().to_string(), f.name.clone()))
+                    });
+                    feed.push((FeedKey { component, field, ..*k }, v.clone(), name));
+                }
+                Some(Err((component, field))) => {
+                    drops.insert(PerPlayerDrop { component, field, object: Some(k.object), mode: false });
+                }
+            }
+        }
+        for (k, v, name) in feed {
+            let decoupled = tables.mode_of(k.object, k.component, k.field).is_some_and(|r| r.mode == Mode::Decoupled);
+            match name {
+                // A row of a component this re-key doesn't touch keeps its mode, so it is still decoupled.
+                None => {
+                    tables.feed.insert(k, v);
+                }
+                Some(_) if decoupled => {
+                    tables.feed.insert(k, v);
+                }
+                Some((component, field)) => {
+                    drops.insert(PerPlayerDrop { component, field, object: Some(k.object), mode: false });
+                }
+            }
+        }
+        let mut stones = Vec::new();
+        for (&obj, stone) in self.tombstones.iter().filter(|(_, t)| !t.modes.is_empty()) {
+            let mut modes: Vec<_> =
+                stone.modes.iter().filter_map(|(k, r)| object_key(k, &mut drops).map(|k| (k, *r))).collect();
+            modes.sort_by_key(|(k, _)| *k);
+            if modes != stone.modes {
+                stones.push((obj, modes));
+            }
+        }
+        (PerPlayerRekey { tables, stones }, drops.into_iter().collect())
+    }
+
+    /// Writes a version's declared modes where no re-key runs (a first version, or the same source again): the
+    /// component-wide rows of the asset's `old` components give way to `declared`.
+    pub(crate) fn set_declared(&mut self, old: &[ComponentId], declared: &[crate::per_player::Declared]) {
+        use crate::per_player::ModeKey;
+        let has =
+            |t: &crate::per_player::Tables| t.modes.keys().any(|k| k.object.is_none() && old.contains(&k.component));
+        if declared.is_empty() && !has(&self.per_player) {
+            return;
+        }
+        let t = Arc::make_mut(&mut self.per_player);
+        t.modes.retain(|k, _| k.object.is_some() || !old.contains(&k.component));
+        for d in declared {
+            t.modes.insert(ModeKey { component: d.component, field: d.field, object: None }, d.row);
+        }
+    }
+
+    /// Writes a [`World::rekey_per_player`] result.
+    pub(crate) fn apply_per_player_rekey(&mut self, r: PerPlayerRekey) {
+        self.per_player = Arc::new(r.tables);
+        if !r.stones.is_empty() {
+            let t = Arc::make_mut(&mut self.tombstones);
+            for (obj, modes) in r.stones {
+                if let Some(stone) = t.get_mut(&obj) {
+                    stone.modes = modes;
+                }
+            }
+        }
     }
 
     /// Whether `who` could edit `obj` for 7.9's loss rule: not held by another member, and not protected (7.8) by
@@ -1014,6 +1212,7 @@ mod tests {
             sdk: Hash([2; 32]),
             author_module: Hash([3; 32]),
             components: vec![ComponentId(1 << 100)],
+            modes: Vec::new(),
             commit_frame: Frame(5),
             deadline: Frame(1205),
             voters: vec![a, b, c],
@@ -1053,5 +1252,31 @@ mod tests {
         p.failed.pop();
         assert!(!p.quorum_unreachable(|_| true), "C could still attest");
         assert!(p.quorum_unreachable(|k| *k != MemberKey([3; 32])), "unless C left");
+    }
+
+    /// A pending commit's declared modes (logic.md 7.4) round-trip; a commit without any keeps its old record; and
+    /// decoding is strict: out of order, a component not the commit's, or a selector naming a member does not decode.
+    #[test]
+    fn declared_modes_round_trip_in_the_pending_record() {
+        use crate::per_player::{Declared, Mode, ModeRow, Selector};
+        let c = ComponentId(1 << 100);
+        let row = ModeRow { mode: Mode::Decoupled, selector: Selector::Sum };
+        let d = |field| Declared { component: c, field, row };
+        let plain = modules_value(None, Some(&pending()));
+        let mut p = pending();
+        p.modes = vec![d(0), d(2)];
+        let b = modules_value(None, Some(&p));
+        assert_eq!(b.len(), plain.len() + 4 + 2 * 52);
+        assert_eq!(modules_value_from(&b), Some((None, Some(p.clone()))));
+        for bad in [
+            vec![d(2), d(0)],
+            vec![d(0), d(0)],
+            vec![Declared { component: ComponentId(1 << 101), ..d(0) }],
+            vec![Declared { row: ModeRow { selector: Selector::Member(MemberKey([1; 32])), ..row }, ..d(0) }],
+        ] {
+            let mut q = pending();
+            q.modes = bad;
+            assert_eq!(modules_value_from(&modules_value(None, Some(&q))), None);
+        }
     }
 }

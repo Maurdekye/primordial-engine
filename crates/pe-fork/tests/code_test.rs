@@ -79,7 +79,7 @@ fn genesis_of(members: usize) -> World {
 /// The candidate: its commit (a new asset), activating at the end of frame `at` (the one member is its quorum).
 fn candidate(at: Frame) -> Transaction {
     tx(vec![
-        Op::Register { components: vec![tag_desc(&Hash(BlobRef::of(&archive()).hash))] },
+        Op::Register { components: vec![tag_desc(&Hash(BlobRef::of(&archive()).hash))], modes: vec![] },
         Op::commit_script(AssetTarget::New(0), None, archive(), Hash([1; 32]), Hash([2; 32]), MODULE, at.0),
     ])
 }

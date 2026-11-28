@@ -29,6 +29,7 @@ use pe_sdk::layout::{
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::acts::{ActError, Launch, StageActs, pos_from_row};
 
+use crate::feed::{self, PerPlayer};
 use crate::manifest::{self, Manifest};
 use crate::pose;
 use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
@@ -634,11 +635,24 @@ pub struct StageCtx<'a> {
     /// The world's side of the physical commands, copy, set_velocity and place_player (world-model.md 7.9). None: a
     /// call that gives one faults (fail closed).
     pub acts: Option<&'a StageActs>,
+    /// The world's per-player tables (7.4), a snapshot at the start of the stage: a decoupled field reads as its
+    /// selector's result. None: no field is per-player.
+    pub per_player: Option<Arc<dyn PerPlayer>>,
 }
 
 impl<'a> StageCtx<'a> {
     pub fn new(line: LineId, rate_hz: u32, stage: Stage, faulted: &'a BTreeSet<ScriptKey>) -> StageCtx<'a> {
-        StageCtx { line, rate_hz, stage, faulted, guard: None, destroy: None, validate: None, acts: None }
+        StageCtx {
+            line,
+            rate_hz,
+            stage,
+            faulted,
+            guard: None,
+            destroy: None,
+            validate: None,
+            acts: None,
+            per_player: None,
+        }
     }
 }
 
@@ -664,6 +678,7 @@ fn near_cell(pos: Pos) -> [i128; 3] {
 /// The host functions over the store as it was at the start of a system call (3.4).
 struct StoreServices {
     store: SimStore,
+    per_player: Option<Arc<dyn PerPlayer>>,
     reads: Vec<(ComponentId, usize)>,
     bound: Vec<ObjectId>,
     near: Arc<Mutex<NearSnapshot>>,
@@ -713,6 +728,12 @@ impl Services for StoreServices {
         }
         let Some(row) = self.store.get_raw(c, object) else { return Ok(false) };
         dst.copy_from_slice(row);
+        // A per-player field reads as its plain read here too (7.4).
+        if let (Some(w), Some(desc)) = (self.per_player.as_deref(), self.store.registry().get(c))
+            && w.any(c)
+        {
+            feed::substitute(desc, object, dst, w);
+        }
         Ok(true)
     }
 
@@ -912,7 +933,7 @@ impl Logic {
                     store,
                     rate_hz,
                     settings,
-                    Checks { validate: ctx.validate, guard: ctx.guard },
+                    Checks { validate: ctx.validate, guard: ctx.guard, per_player: ctx.per_player.as_ref() },
                     &mut report,
                     &mut gather,
                 );
@@ -969,6 +990,8 @@ struct Checks<'a> {
     /// Held objects: a `Transform` write on one is refused, not a fault (D3, @coordinator-opus): scripts can't see
     /// holds, so a fault would let any player kill a script by grabbing.
     guard: Option<&'a dyn Fn(ObjectId) -> bool>,
+    /// The stage's per-player tables (7.4): what a decoupled field reads as.
+    per_player: Option<&'a Arc<dyn PerPlayer>>,
 }
 
 /// Run every batch of one system call over its bound objects (from [`Loaded::join`]). Returns the changed rows,
@@ -986,7 +1009,7 @@ fn call_system(
     report: &mut StageReport,
     gather: &mut Gather,
 ) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
-    let validate = checks.validate;
+    let (validate, per_player) = (checks.validate, checks.per_player);
     let mut held = Vec::new();
     if objects.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
@@ -1005,8 +1028,12 @@ fn call_system(
     let frame = store.frame();
     let system_key = fold_key(&script.key, plan.index);
     let near = Arc::new(Mutex::new(NearSnapshot::default()));
+    // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
+    // area holds plain reads there, not the store's bytes (7.4).
+    let per_column: Vec<bool> = plan.bound.iter().map(|b| per_player.is_some_and(|w| w.any(b.id))).collect();
     let services = |chunk: &[ObjectId]| StoreServices {
         store: store.clone(),
+        per_player: per_player.cloned(),
         reads: plan.reads_other.clone(),
         bound: chunk.to_vec(),
         near: Arc::clone(&near),
@@ -1052,10 +1079,12 @@ fn call_system(
             .map(|ix| if ix.is_empty() { Place::Rows(&[]) } else { place(&ix[lo..lo + chunk.len()]) })
             .collect();
         report.batches += 1;
-        for ((b, &at), pl) in plan.bound.iter().zip(&plan.columns).zip(&places) {
+        // What the plain reads replaced, per bound column and row, for the write-back (7.4).
+        let mut substituted: Vec<Vec<(usize, feed::Substituted)>> = vec![Vec::new(); plan.bound.len()];
+        for (bi, ((b, &at), pl)) in plan.bound.iter().zip(&plan.columns).zip(&places).enumerate() {
             let bytes = b.size * chunk.len();
             let held = Resident { at, id: b.id, bytes };
-            if same_ids && script.resident.contains(&held) {
+            if same_ids && !per_column[bi] && script.resident.contains(&held) {
                 report.skipped_in += bytes as u64;
                 continue;
             }
@@ -1078,6 +1107,15 @@ fn call_system(
                 }
             }
             report.copied_in += bytes as u64;
+            if let (true, Some(w)) = (per_column[bi], per_player) {
+                let desc = registry.get(b.id).expect("bound at bind");
+                for (k, &o) in chunk.iter().enumerate() {
+                    let s = feed::substitute(desc, o, &mut area[at + b.size * k..][..b.size], &**w);
+                    if !s.fields.is_empty() && b.access == Access::Write {
+                        substituted[bi].push((k, s));
+                    }
+                }
+            }
         }
         script.resident.clear();
         script.resident_ids.clear();
@@ -1096,6 +1134,16 @@ fn call_system(
         };
         ran?;
 
+        // A written per-player field the script left as it read it keeps its base value: put the base back before the
+        // comparison, so only a real write sets it (7.4, Q-A3 (a)).
+        if substituted.iter().any(|s| !s.is_empty()) {
+            let area = &mut script.inst.memory_mut()[base..base + script.manifest.batch_cap as usize];
+            for ((b, &at), subs) in plan.bound.iter().zip(&plan.columns).zip(&substituted) {
+                for (k, s) in subs {
+                    feed::restore(&mut area[at as usize + b.size * k..][..b.size], s);
+                }
+            }
+        }
         // Read back: the changed rows of the write columns, each validated, and the commands.
         let area = &script.inst.memory()[base..base + script.manifest.batch_cap as usize];
         let mut skipped = false;

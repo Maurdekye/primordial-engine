@@ -1439,7 +1439,7 @@ pub fn to_world_built(
                 };
                 // Its components, the tag included, registered under the commit (world-model.md 7.9), then the
                 // commit; `activate_at` is set by the submitting machine's step 2 (api.md 7).
-                ops.push(Op::Register { components: b.components.clone() });
+                ops.push(Op::Register { components: b.components.clone(), modes: b.modes.clone() });
                 ops.push(Op::commit_script(target, base, archive.into(), b.toolchain, b.sdk, b.module, 0));
                 continue;
             }

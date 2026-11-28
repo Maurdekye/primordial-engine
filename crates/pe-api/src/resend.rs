@@ -154,7 +154,7 @@ pub fn bytes(tx: &Transaction) -> usize {
         Op::SetRow { row, .. } => row.bytes.len(),
         Op::SetField { value, .. } => value.len(),
         Op::CommitScript { archive, .. } => archive.len(),
-        Op::Register { components } => components.len() * 256,
+        Op::Register { components, .. } => components.len() * 256,
         _ => 0,
     } + 48;
     tx.ops.iter().map(op).sum::<usize>() + tx.preconditions.len() * 80 + 128
@@ -262,9 +262,11 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
     });
     let op = tx.ops.iter().any(|op| match op {
         Op::Create { parent, .. } => tgt(parent),
-        Op::Delete { id: t } | Op::SetRow { id: t, .. } | Op::SetField { id: t, .. } | Op::RemoveRow { id: t, .. } => {
-            tgt(t)
-        }
+        Op::Delete { id: t }
+        | Op::SetRow { id: t, .. }
+        | Op::SetField { id: t, .. }
+        | Op::RemoveRow { id: t, .. }
+        | Op::SetFieldMode { id: t, .. } => tgt(t),
         Op::Reparent { id: t, parent, .. } => tgt(t) || tgt(parent),
         Op::Copy { source, parent, .. } => tgt(source) || tgt(parent),
         Op::Undelete { id: o } => id(o),
@@ -299,9 +301,11 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
     for op in &mut out.ops {
         match op {
             Op::Create { parent, .. } => *parent = m.target(*parent),
-            Op::Delete { id } | Op::SetRow { id, .. } | Op::SetField { id, .. } | Op::RemoveRow { id, .. } => {
-                *id = m.target(*id)
-            }
+            Op::Delete { id }
+            | Op::SetRow { id, .. }
+            | Op::SetField { id, .. }
+            | Op::RemoveRow { id, .. }
+            | Op::SetFieldMode { id, .. } => *id = m.target(*id),
             Op::Reparent { id, parent, .. } => {
                 *id = m.target(*id);
                 *parent = m.target(*parent);

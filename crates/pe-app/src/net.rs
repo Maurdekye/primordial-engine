@@ -2664,7 +2664,7 @@ mod tests {
         let v = pe_seams::Hash(pe_world::BlobRef::of(&archive).hash);
         let h = |n| pe_seams::Hash([n; 32]);
         let ops = vec![
-            Op::Register { components: vec![tag_desc(&v)] },
+            Op::Register { components: vec![tag_desc(&v)], modes: vec![] },
             Op::commit_script(AssetTarget::New(0), None, archive, h(1), h(2), h(3), 0),
         ];
         let tx = Transaction {

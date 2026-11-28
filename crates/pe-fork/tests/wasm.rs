@@ -130,7 +130,7 @@ fn candidate(at: Frame) -> Transaction {
     let mut descs = vec![tag_desc(&v())];
     descs.extend(components);
     tx(vec![
-        Op::Register { components: descs },
+        Op::Register { components: descs, modes: vec![] },
         Op::commit_script(
             AssetTarget::New(0),
             None,

@@ -147,7 +147,9 @@ pub enum Op {
     /// Restores a deleted subtree from its tombstones, with the same ids (7.5).
     Undelete { id: ObjectId },
     /// Registers a script version's components, its tag included, with the transaction's one `CommitScript` (7.9).
-    Register { components: Vec<ComponentDesc> },
+    /// `modes`: the component-wide per-player modes its schema declares (logic.md 7.4), beside the descriptions and
+    /// never in them, in one encoding ([`crate::per_player::Declared`]).
+    Register { components: Vec<ComponentDesc>, modes: Vec<crate::per_player::Declared> },
     /// Commits a version of script `script` (an asset id): writes its modules row and re-keys the old version's rows
     /// (7.9). `base` is the version the author edited (`None`: a new script); `activate_at` must be the entry's stamp.
     /// `archive` is the version's source, a canonical archive (logic.md 4.1a), carried inside the entry so every
@@ -179,6 +181,10 @@ pub enum Op {
         sdk: Hash,
         module: Option<Hash>,
     },
+    /// Sets the per-player mode of field `field` of `component` on object `id` (logic.md 7.4): decoupled with a
+    /// selector, desynchronized (locked), or `None`, synchronized, which removes the object's row and falls back to
+    /// the component-wide one. Under the object's edit right; never on a hand or a player body.
+    SetFieldMode { id: Target, component: ComponentId, field: u16, mode: Option<crate::per_player::ModeRow> },
 }
 
 impl Op {
@@ -422,7 +428,7 @@ impl Transaction {
                     w.u8(7);
                     w.id(*id);
                 }
-                Op::Register { components } => {
+                Op::Register { components, modes } => {
                     w.u8(8);
                     w.len(components.len());
                     for d in components {
@@ -437,6 +443,12 @@ impl Transaction {
                             w.text(&f.unit);
                         }
                     }
+                    w.len(modes.len());
+                    let mut b = Vec::new();
+                    for d in modes {
+                        crate::per_player::declared_bytes(&mut b, d);
+                    }
+                    w.raw(&b);
                 }
                 Op::CommitScript { script, base, archive, toolchain, sdk, author_module, activate_at, .. } => {
                     w.u8(9);
@@ -470,6 +482,15 @@ impl Transaction {
                     w.raw(script);
                     w.raw(&version.0);
                     w.raw(&module.0);
+                }
+                Op::SetFieldMode { id, component, field, mode } => {
+                    w.u8(12);
+                    w.target(*id);
+                    w.u128(component.0);
+                    w.u16(*field);
+                    let mut b = Vec::new();
+                    crate::per_player::encode_mode(&mut b, mode);
+                    w.raw(&b);
                 }
                 Op::BuildFailed { script, version, reason, toolchain, sdk, module } => {
                     w.u8(11);
@@ -704,7 +725,15 @@ impl<'a> R<'a> {
                         }
                         components.push(d);
                     }
-                    Op::Register { components }
+                    let n = self.count(52, crate::per_player::MAX_DECLARED)?;
+                    let mut modes = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        modes.push(crate::per_player::declared_from(&self.arr()?)?);
+                    }
+                    if !crate::per_player::declared_canonical(&modes, &components) {
+                        return None;
+                    }
+                    Op::Register { components, modes }
                 }
                 9 => {
                     let script = match self.u8()? {
@@ -737,6 +766,14 @@ impl<'a> R<'a> {
                     sdk: Hash(self.arr()?),
                     module: if self.flag()? { Some(Hash(self.arr()?)) } else { None },
                 },
+                12 => {
+                    let id = self.target()?;
+                    let component = self.component()?;
+                    let field = self.u16()?;
+                    let first = self.u8()?;
+                    let mode = crate::per_player::decode_mode(first, || self.arr())?;
+                    Op::SetFieldMode { id, component, field, mode }
+                }
                 _ => return None,
             });
         }

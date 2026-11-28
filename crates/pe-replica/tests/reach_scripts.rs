@@ -179,7 +179,7 @@ fn scene_on_this_thread(red: Red, nosy: bool) -> (ReachStats, f64, f64) {
     components.extend(descs.iter().cloned());
     let mut k0 = EntryBuilder::new(&keys, 0);
     let commit = tx(vec![
-        Op::Register { components },
+        Op::Register { components, modes: vec![] },
         Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), *module, 0),
     ]);
     let applied = |o: &pe_seams::Outcome| assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "refused: {o:?}");

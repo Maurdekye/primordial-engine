@@ -115,7 +115,7 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             },
             Op::Undelete { id } => format!("restored {}", name(snap, *id)),
             // Slice D (world-model.md 7.9): logic ops name no object; the summary's cap trims a long list.
-            Op::Register { components } => {
+            Op::Register { components, .. } => {
                 // Every Register carries the script's tag; it says nothing to a reader (chunks-reviewer's nit).
                 let names: Vec<&str> =
                     components.iter().map(|d| d.name()).filter(|n| *n != pe_world::script::TAG_NAME).collect();
@@ -139,6 +139,10 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
                 let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();
                 format!("could not build script {hex}… ({})", reason.name())
             }
+            Op::SetFieldMode { mode, .. } => match mode {
+                None => "made a field shared again".to_string(),
+                Some(_) => "made a field per-player".to_string(),
+            },
         })
         .collect();
     let mut s = String::new();
@@ -230,7 +234,10 @@ mod tests {
             actor: pe_world::edit::Actor::Person,
             label: None,
             preconditions: vec![],
-            ops: vec![Op::Register { components: vec![d, pe_world::script::tag_desc(&Hash([5; 32]))] }, commit],
+            ops: vec![
+                Op::Register { components: vec![d, pe_world::script::tag_desc(&Hash([5; 32]))], modes: vec![] },
+                commit,
+            ],
             blobs: vec![],
         };
         let applied = WorldOutcome::Applied { created: vec![], overwrote: vec![], notes: vec![], inverse: None };

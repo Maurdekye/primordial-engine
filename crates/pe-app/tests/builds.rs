@@ -100,7 +100,7 @@ fn commit_world(source: &[u8], built: Option<&Built>, ids: (Hash, Hash), module:
     let mut descs = vec![tag_desc(&Hash(BlobRef::of(source).hash))];
     descs.extend(built.iter().flat_map(|b| b.described.components.iter().cloned()));
     let commit = tx(vec![
-        Op::Register { components: descs },
+        Op::Register { components: descs, modes: vec![] },
         Op::commit_script(AssetTarget::New(0), None, Bytes::copy_from_slice(source), ids.0, ids.1, module, 0),
     ]);
     let mut a = EntryBuilder::new(keys(), 0);
@@ -425,7 +425,7 @@ fn the_build_port_answers_as_the_authors_build() {
         w.set_member(keys().key(0), perm::EDIT);
         let (ids, module) = ((api.toolchain, api.sdk), api.module);
         let commit = tx(vec![
-            Op::Register { components: api.components.clone() },
+            Op::Register { components: api.components.clone(), modes: vec![] },
             Op::commit_script(AssetTarget::New(0), None, Bytes::copy_from_slice(archive()), ids.0, ids.1, module, 0),
         ]);
         let entry = EntryBuilder::new(keys(), 0).next(Class::Edit, Frame(0), Bytes::from(commit.encode()));

@@ -348,6 +348,27 @@ fn pose_is_the_composed_world_transform_and_place_follows_the_hierarchy() {
     });
 }
 
+#[test]
+fn pose_in_the_stage_that_moved_the_object_is_the_new_pose() {
+    big_stack(|| {
+        // `walk` writes the Transform and `seen` reads pe.Pose, both pre-physics and in that order, over the same
+        // objects: the Pose column is computed afresh, never the area's copy from before the write (@world-model).
+        let mut w = World::new();
+        let o = w.object(
+            1,
+            &[("Where", where_row([0.0; 3], [2.0, 0.0, 0.0])), ("Seen", pose::pos_row(Pos::ORIGIN).to_vec())],
+        );
+        w.store.insert(o, transform([5, 0, 0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3])).unwrap();
+        for f in 1..=3 {
+            let (pre, post) = w.frame(f);
+            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+            let now = w.store.world_transform(o).unwrap().pos;
+            assert_eq!(&w.row("Seen", o)[..], &pose::pos_row(now), "frame {f}");
+        }
+        assert_eq!(w.store.get::<Transform>(o).unwrap().pos, [7.0, 1.0, 1.0]);
+    });
+}
+
 /// A 48-byte `Pos` row back into a pe-core `Pos`.
 fn decode(b: &[u8]) -> Pos {
     let c = |a: usize| i64::from_le_bytes(b[8 * a..8 * a + 8].try_into().unwrap());

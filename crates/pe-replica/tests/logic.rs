@@ -82,7 +82,7 @@ fn commit(b: &mut EntryBuilder, at: u64) -> SignedEntry {
 /// The mover's code commit, stamped `at`, with `activate_at` (pe-world refuses one that isn't the stamp).
 fn commit_activating(b: &mut EntryBuilder, at: u64, activate_at: u64) -> SignedEntry {
     let t = tx(vec![
-        Op::Register { components: vec![tag_desc(&v1())] },
+        Op::Register { components: vec![tag_desc(&v1())], modes: vec![] },
         Op::commit_script(AssetTarget::New(0), None, archive(), Hash([1; 32]), Hash([2; 32]), MODULE, activate_at),
     ]);
     b.next(Class::Edit, Frame(at), Bytes::from(t.encode()))
@@ -1108,7 +1108,7 @@ fn commit_second(b: &mut EntryBuilder, at: u64, base: pe_world::Version) -> Sign
         .into();
     let v2 = Hash(BlobRef::of(&source).hash);
     let t = tx(vec![
-        Op::Register { components: vec![tag_desc(&v2)] },
+        Op::Register { components: vec![tag_desc(&v2)], modes: vec![] },
         Op::commit_script(AssetTarget::Existing(asset()), Some(base), source, Hash([1; 32]), Hash([2; 32]), MODULE, at),
     ]);
     b.next(Class::Edit, Frame(at), Bytes::from(t.encode()))
@@ -1562,7 +1562,7 @@ mod lamp {
         let mut components = vec![tag_desc(&v())];
         components.extend(descs.iter().cloned());
         let commit = tx(vec![
-            Op::Register { components },
+            Op::Register { components, modes: vec![] },
             Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), *module, 0),
         ]);
         applied(&w.apply_edit(Frame(0), &b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
@@ -1651,6 +1651,7 @@ mod lamp {
                 faulted: &faulted,
                 check: &check,
                 acts: None,
+                per_player: None,
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -1687,7 +1688,7 @@ mod lamp {
             let mut components = vec![tag_desc(&v())];
             components.extend(descs.iter().cloned());
             let commit = tx(vec![
-                Op::Register { components },
+                Op::Register { components, modes: vec![] },
                 Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), module, 0),
             ]);
             applied(&w.apply_edit(Frame(0), &b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
@@ -1780,7 +1781,7 @@ mod lamp {
             let mut components = vec![tag_desc(&v())];
             components.extend(descs.iter().cloned());
             let commit = tx(vec![
-                Op::Register { components },
+                Op::Register { components, modes: vec![] },
                 Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), *module, 20),
             ]);
             let mut s = Source::default();
@@ -1893,7 +1894,7 @@ mod lamp {
                 .unwrap();
             let mut author = EntryBuilder::on_line(&keys, 0, line);
             let commit = tx(vec![
-                Op::Register { components },
+                Op::Register { components, modes: vec![] },
                 Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), module, 0),
             ]);
             let entry = author.next(Class::Edit, Frame(0), Bytes::from(commit.encode()));
@@ -1990,7 +1991,7 @@ mod lamp {
             let mut components = vec![tag_desc(&v())];
             components.extend(descs.iter().cloned());
             let commit = tx(vec![
-                Op::Register { components },
+                Op::Register { components, modes: vec![] },
                 Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), module, 0),
             ]);
             applied(&w.apply_edit(Frame(0), &b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
@@ -2090,6 +2091,7 @@ mod lamp {
                 faulted: &faulted,
                 check: &check,
                 acts: None,
+                per_player: None,
             };
             assert!(inbox.load(b"not a module").is_err());
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world(0));
@@ -2180,6 +2182,7 @@ mod lamp {
                 faulted: &faulted,
                 check: &check,
                 acts: None,
+                per_player: None,
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -2217,7 +2220,7 @@ mod lamp {
             let mut components = vec![tag_desc(&v())];
             components.extend(descs.iter().cloned());
             let commit = tx(vec![
-                Op::Register { components },
+                Op::Register { components, modes: vec![] },
                 Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), *module, 2),
             ]);
             let commit = a.next(Class::Edit, Frame(2), Bytes::from(commit.encode()));
@@ -2302,6 +2305,7 @@ mod lamp {
                 faulted: &faulted,
                 check: &check,
                 acts: None,
+                per_player: None,
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -2354,6 +2358,7 @@ mod lamp {
                 faulted: &faulted,
                 check: &check,
                 acts: None,
+                per_player: None,
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);

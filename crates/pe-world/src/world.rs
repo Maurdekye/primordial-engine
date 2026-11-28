@@ -177,6 +177,11 @@ pub struct World {
     pub(crate) per_player: Arc<crate::per_player::Tables>,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
+    /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
+    /// its frame's applied order (logic.md 7.4). Not state: a frame is always applied from its start. Keeping it out
+    /// of the root is sound only because a save is a whole `World` clone at a frame boundary (`PeWorld::save`) and an
+    /// imported world's (0, 0) behaves like any earlier frame; a save made field by field must keep it.
+    pub(crate) input_seq: (Frame, u32),
 }
 
 impl World {
@@ -206,6 +211,7 @@ impl World {
             stage_start: None,
             per_player: Arc::default(),
             caps: crate::apply::Caps::Judge,
+            input_seq: (Frame(0), 0),
         }
     }
 
@@ -284,8 +290,7 @@ impl World {
     }
 
     /// The mode row of a field on an object, as [`crate::per_player::Tables::mode_of`], noting the object row and the
-    /// component-wide row as read: what a `SetFieldMode` or `Publish` apply consults (neither op exists yet [V]).
-    #[allow(dead_code)]
+    /// component-wide row as read: what a `Publish` apply consults.
     pub(crate) fn mode_of(
         &self,
         object: ObjectId,
@@ -296,6 +301,11 @@ impl World {
         self.note_table(crate::putback::Read::Mode(ModeKey { component, field, object: Some(object) }));
         self.note_table(crate::putback::Read::Mode(ModeKey { component, field, object: None }));
         self.per_player.mode_of(object, component, field)
+    }
+
+    /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
+    pub fn per_player(&self) -> &crate::per_player::Tables {
+        &self.per_player
     }
 
     /// `id`'s tombstone, noted as a read of its existence (`crate::putback`: existence covers the tombstone).

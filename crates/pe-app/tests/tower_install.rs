@@ -73,7 +73,7 @@ fn run() {
         components.insert(0, tag);
     }
     let commit = tx(vec![
-        Op::Register { components },
+        Op::Register { components, modes: built.modes.clone() },
         Op::commit_script(AssetTarget::New(0), None, Bytes::from(source), built.toolchain, built.sdk, built.module, 1),
     ]);
     let run_by = |b: &mut EntryBuilder, w: &mut pe_world::World, t: Transaction| {

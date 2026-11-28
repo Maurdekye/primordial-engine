@@ -17,6 +17,7 @@
 
 pub mod abi;
 pub mod build;
+pub mod feed;
 pub mod manifest;
 pub mod meter;
 pub mod pose;

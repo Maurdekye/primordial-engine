@@ -52,8 +52,14 @@ fn a_colour_field_is_marked_in_the_manifest_and_the_description() {
 #[test]
 fn a_colour_anywhere_but_three_or_four_f32_is_refused_with_why() {
     for (kind, count) in [(FieldKind::F32, 2), (FieldKind::F32, 5), (FieldKind::F64, 3), (FieldKind::U32, 4)] {
-        let fields: &'static [FieldDesc] =
-            Box::leak(Box::new([FieldDesc { name: "c", kind, count, offset: 0, color: Some(ColorSpace::LinearSrgb) }]));
+        let fields: &'static [FieldDesc] = Box::leak(Box::new([FieldDesc {
+            name: "c",
+            kind,
+            count,
+            offset: 0,
+            color: Some(ColorSpace::LinearSrgb),
+            mode: None,
+        }]));
         let size = kind.size() * count;
         let c = pe_sdk::component::ComponentInfo { name: "Bad", size, align: kind.size().min(8), fields };
         let e = decoded(&[c]).expect_err("refused");

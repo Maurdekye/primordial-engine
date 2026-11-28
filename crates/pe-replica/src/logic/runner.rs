@@ -235,6 +235,9 @@ pub struct Described {
     pub components: Vec<ComponentDesc>,
     /// Its systems' names, in the manifest's order (what pe-api's `code_check` reports).
     pub systems: Vec<String>,
+    /// The per-player modes its components declare (logic.md 7.4), under V's ids, ascending by (component, field):
+    /// what the commit's `Register` carries beside the descriptions, and a voter's build must give the same.
+    pub modes: Vec<pe_world::per_player::Declared>,
 }
 
 impl Described {
@@ -243,8 +246,32 @@ impl Described {
     fn of(module: Hash, manifest: &Manifest, v: &Hash) -> Result<Described, LoadError> {
         let components = own_components(manifest, v).map_err(refused)?;
         let systems = manifest.systems.iter().map(|s| s.name.clone()).collect();
-        Ok(Described { module, components, systems })
+        let modes = declared_modes(manifest, &components).map_err(refused)?;
+        Ok(Described { module, components, systems, modes })
     }
+}
+
+/// `manifest`'s declared per-player modes (logic.md 7.4) on `own` (its own components under V's ids, in its order),
+/// as pe-world's `Register` carries them: each field by its index in the component's description, ascending by
+/// (component id, field). pe-logic's manifest check has refused a mode on an engine component, a field out of range
+/// and an unknown mode or selector; a selector naming a member has no code there.
+fn declared_modes(manifest: &Manifest, own: &[ComponentDesc]) -> Result<Vec<pe_world::per_player::Declared>, String> {
+    use pe_world::per_player::{Declared, Mode, ModeRow, Selector};
+    let mut out = Vec::new();
+    for m in &manifest.modes {
+        let c = &manifest.components[m.component];
+        let f = &c.fields[m.field];
+        let desc = (own.iter().find(|d| d.name() == c.name)).ok_or_else(|| format!("{}: not its own", c.name))?;
+        let field = (desc.fields().iter().position(|g| g.name == f.name))
+            .and_then(|i| u16::try_from(i).ok())
+            .ok_or_else(|| format!("{}.{}: no such field", c.name, f.name))?;
+        let mode = Mode::from_code(m.mode).ok_or_else(|| format!("{}.{}: mode {}", c.name, f.name, m.mode))?;
+        let selector = (Selector::from_code(m.selector, [0; 32]))
+            .ok_or_else(|| format!("{}.{}: selector {}", c.name, f.name, m.selector))?;
+        out.push(Declared { component: desc.id(), field, row: ModeRow { mode, selector } });
+    }
+    out.sort_by_key(|d| (d.component, d.field));
+    Ok(out)
 }
 
 /// `manifest`'s own components (not the engine's) under the ids version `v` gives them, in the manifest's order. An
@@ -257,6 +284,69 @@ fn own_components(manifest: &Manifest, v: &Hash) -> Result<Vec<ComponentDesc>, S
         run::component_desc(c, id).map_err(|e| e.to_string())
     })
     .collect()
+}
+
+/// pe-world's per-player snapshot as pe-logic's runner reads it (logic.md 7.4).
+struct View(pe_world::per_player::PerPlayerView);
+
+impl pe_logic::feed::PerPlayer for View {
+    fn any(&self, component: ComponentId) -> bool {
+        self.0.tables.any(component)
+    }
+
+    fn fields(&self, object: pe_core::ObjectId, component: ComponentId, fields: u16) -> Vec<pe_logic::feed::PerField> {
+        use pe_logic::feed::{Mode, PerField, Selector};
+        use pe_world::per_player as w;
+        (self.0.tables.fields_of(object, component, fields).into_iter())
+            .map(|(field, r)| PerField {
+                field,
+                mode: match r.mode {
+                    w::Mode::Decoupled => Mode::Decoupled,
+                    w::Mode::Desynchronized => Mode::Desynchronized,
+                },
+                selector: match r.selector {
+                    w::Selector::Latest => Selector::Latest,
+                    w::Selector::Any => Selector::Any,
+                    w::Selector::All => Selector::All,
+                    w::Selector::Sum => Selector::Sum,
+                    w::Selector::Average => Selector::Average,
+                    w::Selector::Min => Selector::Min,
+                    w::Selector::Max => Selector::Max,
+                    w::Selector::Member(m) => Selector::Member(m),
+                    w::Selector::Holder => Selector::Holder,
+                    w::Selector::Owner => Selector::Owner,
+                },
+            })
+            .collect()
+    }
+
+    fn feed(
+        &self,
+        object: pe_core::ObjectId,
+        component: ComponentId,
+        field: u16,
+    ) -> Vec<pe_logic::feed::Published<'_>> {
+        (self.0.tables.feed_of(object, component, field).into_iter())
+            .map(|(member, v)| pe_logic::feed::Published {
+                member,
+                value: &v.value[..],
+                frame: v.frame.0,
+                order: u64::from(v.index),
+            })
+            .collect()
+    }
+
+    fn members(&self) -> &[pe_core::MemberKey] {
+        &self.0.members
+    }
+
+    fn holder(&self, object: pe_core::ObjectId) -> Option<pe_core::MemberKey> {
+        self.0.holders.get(&object).copied()
+    }
+
+    fn owner(&self, object: pe_core::ObjectId) -> Option<pe_core::MemberKey> {
+        self.0.owners.get(&object).copied()
+    }
 }
 
 /// 3.2's table of the engine components a script may name, as pe-logic's bind takes it.
@@ -559,6 +649,7 @@ impl ScriptRunner for LogicRunner {
         ctx.guard = Some(world.guard);
         ctx.validate = Some(world.check);
         ctx.acts = world.acts;
+        ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
         let r = self.logic.run_stage(store, &mut ctx);
         let mut out = StageOutcome { missing, fp_resets: r.fp_resets, ..StageOutcome::default() };
         self.faults.retain(|a, _| world.faulted.contains(a));

@@ -2017,6 +2017,7 @@ mod tests {
             toolchain: pe_core::Hash([1; 32]),
             sdk: pe_core::Hash([2; 32]),
             components: vec![pe_world::script::tag_desc(&pe_core::Hash([4; 32]))],
+            modes: vec![],
             systems: vec!["pulse".into()],
             warnings: vec![],
             build_ms: 812,
@@ -2069,6 +2070,7 @@ mod tests {
                 toolchain: Hash([1; 32]),
                 sdk: Hash([2; 32]),
                 components: vec![pe_world::script::tag_desc(&v_of_archive(archive))],
+                modes: vec![],
                 systems: vec![],
                 warnings: vec![],
                 build_ms: 5,
@@ -2096,7 +2098,7 @@ mod tests {
             Hash([3; 32]),
             4,
         );
-        let ops = vec![Op::Register { components: vec![pe_world::script::tag_desc(&v)] }, commit];
+        let ops = vec![Op::Register { components: vec![pe_world::script::tag_desc(&v)], modes: vec![] }, commit];
         let tx = WTx { inline: vec![], actor: Actor::Person, label: None, preconditions: vec![], ops, blobs: vec![] };
         let draft =
             pe_world::Draft { author: ALICE, line: LineId(Hash([7; 32])), chain: ChainId(Hash([9; 32])), seq: 1 };
@@ -2167,7 +2169,7 @@ mod tests {
             Hash([3; 32]),
             4,
         );
-        let d = world_op(w, ALICE, chain, vec![Op::Register { components }, commit]);
+        let d = world_op(w, ALICE, chain, vec![Op::Register { components, modes: vec![] }, commit]);
         let asset = pe_world::script::asset_created(d.line, d.author, d.chain, d.seq, 0);
         if activate {
             world_op(w, BOB, chain + 100, vec![Op::AttestBuild { script: asset, version: v, module: Hash([3; 32]) }]);

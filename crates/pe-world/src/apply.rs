@@ -166,6 +166,8 @@ struct Cx {
     script: Option<(AssetId, Hash)>,
     /// The descriptions its `Register` registered.
     registered: Option<Vec<pe_sim::ComponentDesc>>,
+    /// The per-player modes its `Register` declared (logic.md 7.4).
+    declared: Vec<crate::per_player::Declared>,
 }
 
 impl Cx {
@@ -447,6 +449,7 @@ impl World {
             undo_pre: BTreeMap::new(),
             script,
             registered: None,
+            declared: Vec::new(),
         };
         let mut work = self.clone_recording();
         for (i, op) in tx.ops.iter().enumerate() {
@@ -717,10 +720,28 @@ impl World {
             }
             Op::Copy { source, new, parent, index, size } => self.op_copy(cx, i, *source, *new, *parent, *index, *size),
             Op::Undelete { id } => self.op_undelete(cx, i, *id),
-            Op::Register { components } => {
+            Op::SetFieldMode { id, component, field, mode } => {
+                let id = self.live(cx, *id)?;
+                self.op_set_field_mode(cx, id, *component, *field, *mode)
+            }
+            Op::Register { components, modes } => {
                 let (asset, v) = cx.script.ok_or_else(invalid)?;
+                // Each declared mode passes `SetFieldMode`'s field checks (logic.md 7.4): an eligible field of a
+                // script component (never the tag) and a selector that reads its kind. The codec held the rest.
+                for d in modes {
+                    let desc = components.iter().find(|c| c.id() == d.component).ok_or_else(invalid)?;
+                    let f = desc.fields().get(usize::from(d.field)).ok_or_else(invalid)?;
+                    let script = desc.name() != crate::script::TAG_NAME;
+                    if !script
+                        || !crate::per_player::eligible(d.component, true, f)
+                        || !crate::per_player::selector_fits(d.row.selector, f)
+                    {
+                        return Err(invalid());
+                    }
+                }
                 self.register_script(&asset, &v, components)?;
                 cx.registered = Some(components.clone());
+                cx.declared = modes.clone();
                 Ok(())
             }
             Op::CommitScript { script, base, source, toolchain, sdk, author_module, activate_at, .. } => {
@@ -867,6 +888,7 @@ impl World {
             return Err((VoidKind::AuthorRevokedAtActivation, None));
         }
         let mut report = None;
+        let old_components = self.module_of(&a).map(|m| m.components.clone()).unwrap_or_default();
         if let Some(m) = self.module_of(&a).cloned()
             && m.v() != p.v()
         {
@@ -875,7 +897,7 @@ impl World {
             // Unreachable: the commit registered every one of them, and registered ids are never removed.
             debug_assert!(new.is_some(), "a pending commit's components are registered");
             let new = new.ok_or((VoidKind::RekeyBlockedAtActivation, None))?;
-            let (r, moves) = self.rekey_plan(&m.components, &new, p.author);
+            let (r, moves) = self.rekey_plan(&m.components, &new, &p.modes, p.author);
             if r.rows > MAX_REKEY_ROWS {
                 return Err((VoidKind::RekeyTooLarge, None));
             }
@@ -888,8 +910,16 @@ impl World {
             let moved = w.apply_rekey(moves, p.version.entry, p.version.op);
             debug_assert!(moved.is_ok(), "a planned re-key applies: {moved:?}");
             moved.map_err(|_| (VoidKind::RekeyBlockedAtActivation, None))?;
+            // The per-player tables move with the rows (logic.md 7.4), in the same step, and the new version's
+            // declared modes become its components' component-wide rows.
+            let (pp, _) = self.rekey_per_player(&m.components, &new, &p.modes);
+            w.apply_per_player_rekey(pp);
             *self = w;
             report = Some(r);
+        } else {
+            // A first version, or the same source again: no row moves, and the declared modes replace the
+            // component-wide rows the asset's components had (the same ones, for the same source).
+            self.set_declared(&old_components, &p.modes);
         }
         let row = ModuleRow {
             version: p.version,
@@ -931,16 +961,17 @@ impl World {
             (Some(m), Some(b)) if m.version == b => {}
             _ => return Err(stale),
         }
-        let components = match &row {
-            // The same source (a toolchain or SDK change): the same components, no re-key at activation.
-            Some(m) if m.v() == new.v() => m.components.clone(),
+        let (components, modes) = match &row {
+            // The same source (a toolchain or SDK change): the same components and declared modes (the live
+            // component-wide rows), no re-key at activation.
+            Some(m) if m.v() == new.v() => (m.components.clone(), self.per_player.declared_of(&m.components)),
             _ => {
                 let reg = cx.registered.clone().ok_or_else(invalid)?;
                 let mut ids: Vec<ComponentId> = reg.iter().map(|d| d.id()).collect();
                 ids.sort();
                 // The re-key's limits now, so the author hears at once; they are judged again at `F`.
                 if let Some(m) = &row {
-                    let (report, _) = self.rekey_plan(&m.components, &reg, cx.author);
+                    let (report, _) = self.rekey_plan(&m.components, &reg, &cx.declared, cx.author);
                     if report.rows > MAX_REKEY_ROWS {
                         return Err(Reason::TooLarge { limit: MAX_REKEY_ROWS });
                     }
@@ -949,7 +980,7 @@ impl World {
                         return Err(rekey_blocked(&report.blocked));
                     }
                 }
-                ids
+                (ids, cx.declared.clone())
             }
         };
         let voters: Vec<MemberKey> = self.members.keys().copied().collect();
@@ -963,6 +994,7 @@ impl World {
             sdk: new.sdk,
             author_module: new.author_module,
             components,
+            modes,
             commit_frame: cx.frame,
             deadline,
             voters,
@@ -1504,6 +1536,66 @@ impl World {
         self.store.set_row_version(c, id, RowVersion { entry: v.entry.0.0, op: v.op, tag, _pad: 0 });
         self.touch(id, v, false);
         cx.fp.rows.push((id, c));
+        Ok(())
+    }
+
+    /// `SetFieldMode` (logic.md 7.4; @world-model): an eligible field (Q-A4), a selector that reads its
+    /// kind, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
+    /// decoupled drops the field's published values on the object, since nothing reads them any more.
+    fn op_set_field_mode(
+        &mut self,
+        cx: &mut Cx,
+        id: ObjectId,
+        c: ComponentId,
+        field: u16,
+        mode: Option<crate::per_player::ModeRow>,
+    ) -> Result<(), Reason> {
+        use crate::per_player::{MAX_PER_OBJECT, Mode, ModeKey};
+        let bad = || invalid_field(c, u32::from(field));
+        let desc = self.store.registry().get(c).ok_or_else(bad)?;
+        let f = desc.fields().get(field as usize).ok_or_else(bad)?;
+        let script = self.script_ids.contains_key(&c) && !self.is_tag(c);
+        if !crate::per_player::eligible(c, script, f)
+            || mode.is_some_and(|m| !crate::per_player::selector_fits(m.selector, f))
+        {
+            return Err(bad());
+        }
+        self.superseded(c)?;
+        if self.placed_by_logic(id).is_some() {
+            return Err(bad());
+        }
+        if let Some(owner) = self.protected_by(id)
+            && owner != cx.author
+        {
+            return Err(Reason::Protected { owner });
+        }
+        let key = ModeKey { component: c, field, object: Some(id) };
+        // Read for the put-back (divergence.md 9.3): this row, the component-wide row the feed check below consults,
+        // and, for a new row, the object's other rows its cap counts.
+        self.note_table(crate::putback::Read::Mode(key));
+        self.note_table(crate::putback::Read::Mode(ModeKey { object: None, ..key }));
+        let prior = self.per_player.modes.get(&key).copied();
+        if prior == mode {
+            return Ok(());
+        }
+        if prior.is_none() {
+            for k in self.per_player.modes.keys().filter(|k| k.object == Some(id)) {
+                self.note_table(crate::putback::Read::Mode(*k));
+            }
+            if self.per_player.object_rows(id) >= MAX_PER_OBJECT {
+                return Err(bad());
+            }
+        }
+        let t = Arc::make_mut(&mut self.per_player);
+        match mode {
+            Some(m) => t.modes.insert(key, m),
+            None => t.modes.remove(&key),
+        };
+        // What the field is now on the object, the component-wide row included.
+        if t.mode_of(id, c, field).is_none_or(|m| m.mode != Mode::Decoupled) {
+            t.feed.retain(|k, _| !(k.object == id && k.component == c && k.field == field));
+        }
+        cx.undo.push(Op::SetFieldMode { id: Target::Existing(id), component: c, field, mode: prior });
         Ok(())
     }
 

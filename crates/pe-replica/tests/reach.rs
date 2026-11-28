@@ -765,7 +765,7 @@ fn script_scene(red: Red, reads_other: bool) -> (ReachStats, [ObjectId; 3]) {
     };
     let mut k0 = EntryBuilder::new(&keys, 0);
     let commit = tx(vec![
-        Op::Register { components: vec![pe_world::script::tag_desc(&follower_version())] },
+        Op::Register { components: vec![pe_world::script::tag_desc(&follower_version())], modes: vec![] },
         Op::commit_script(
             AssetTarget::New(0),
             None,

@@ -3482,7 +3482,7 @@ pub(crate) mod tests {
         let archive: bytes::Bytes = pack_source(&[("src/lib.rs", b"// a script\n".as_slice())]).expect("one").into();
         let v = Hash(pe_world::BlobRef::of(&archive).hash);
         let ops = vec![
-            Op::Register { components: vec![tag_desc(&v)] },
+            Op::Register { components: vec![tag_desc(&v)], modes: vec![] },
             Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), 0),
         ];
         let tx = Transaction {
@@ -3563,7 +3563,7 @@ pub(crate) mod tests {
         .into();
         let v = Hash(pe_world::BlobRef::of(&archive).hash);
         let ops = vec![
-            Op::Register { components: vec![tag_desc(&v)] },
+            Op::Register { components: vec![tag_desc(&v)], modes: vec![] },
             Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), 0),
         ];
         let tx = Transaction {

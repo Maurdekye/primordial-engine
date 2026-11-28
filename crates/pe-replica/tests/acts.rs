@@ -77,7 +77,7 @@ fn scripted(tagged: &[ObjectId]) -> World {
     let keys = keys();
     let mut b = EntryBuilder::on_line(&keys, 0, LINE);
     let commit = tx(vec![
-        Op::Register { components: vec![tag_desc(&v1())] },
+        Op::Register { components: vec![tag_desc(&v1())], modes: vec![] },
         Op::commit_script(AssetTarget::New(0), None, archive(), Hash([1; 32]), Hash([2; 32]), MODULE, 0),
     ]);
     let e = b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()));

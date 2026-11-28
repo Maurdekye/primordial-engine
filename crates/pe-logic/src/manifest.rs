@@ -45,6 +45,22 @@ pub struct Manifest {
     pub batch_cap: u32,
     pub components: Vec<Component>,
     pub systems: Vec<System>,
+    /// The per-player modes its components declare (logic.md 7.4), ascending by (component, field).
+    pub modes: Vec<DeclaredMode>,
+}
+
+/// A per-player mode a script's own component declares on one of its fields (logic.md 7.4): `#[decoupled]` or
+/// `#[desynchronized]` in pe-sdk's `component!`. pe-world's codes: `mode` 1 decoupled, 2 desynchronized; `selector`
+/// 0 latest, 1 any, 2 all, 3 sum, 4 average, 5 min, 6 max, 8 holder, 9 owner (never 7, a named member, which a
+/// schema can't express), and 0 when desynchronized. Whether the field may be per-player and the selector reads its
+/// kind is pe-world's check, at the commit's `Register`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclaredMode {
+    /// Indices into [`Manifest::components`] and that component's fields.
+    pub component: usize,
+    pub field: usize,
+    pub mode: u8,
+    pub selector: u8,
 }
 
 /// Why a manifest was refused: the API's `Manifest` diagnostic kind.
@@ -183,10 +199,44 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
         }
         systems.push(System { name, stage, creates, physics, bound, reads_other, emits });
     }
+    // The per-player modes, only when some field has one (pe-sdk writes no empty section).
+    let mut modes: Vec<DeclaredMode> = Vec::new();
+    if r.at != b.len() {
+        // pe-world's cap, so a module whose `Register` no machine could decode is refused here, with a reason.
+        let n = r.count(pe_world::per_player::MAX_DECLARED as u32, "per-player modes")?;
+        if n == 0 {
+            return Err(ManifestError("an empty per-player modes section".into()));
+        }
+        for _ in 0..n {
+            let (component, field) = (r.u32()? as usize, r.u32()? as usize);
+            let (mode, selector) = (r.u8()?, r.u8()?);
+            let c = (components.get(component))
+                .ok_or_else(|| ManifestError(format!("a per-player mode on component {component}, not declared")))?;
+            let at = || format!("{}.{field}", c.name);
+            if c.name.starts_with(ENGINE_PREFIX) || field >= c.fields.len() {
+                return Err(ManifestError(format!(
+                    "a per-player mode on {}: not a field of a script's component",
+                    at()
+                )));
+            }
+            let fits = match mode {
+                1 => matches!(selector, 0..=6 | 8 | 9),
+                2 => selector == 0,
+                _ => false,
+            };
+            if !fits {
+                return Err(ManifestError(format!("{}: mode {mode} with selector {selector}", at())));
+            }
+            if modes.last().is_some_and(|l| (l.component, l.field) >= (component, field)) {
+                return Err(ManifestError(format!("{}: per-player modes out of order or twice", at())));
+            }
+            modes.push(DeclaredMode { component, field, mode, selector });
+        }
+    }
     if r.at != b.len() {
         return Err(ManifestError("trailing bytes".into()));
     }
-    Ok(Manifest { abi, sdk, batch_addr, batch_cap, components, systems })
+    Ok(Manifest { abi, sdk, batch_addr, batch_cap, components, systems, modes })
 }
 
 /// The store's layout rules, checked here so a bad declaration is refused at submission: fields inside the row,

@@ -21,6 +21,49 @@ use pe_sim::ComponentId;
 pub const MAX_PER_OBJECT: usize = 16;
 /// The largest published value: a `Pos` (48 bytes) or a colour fits.
 pub const MAX_VALUE: usize = 64;
+/// At most this many declared modes in one `Register` (a script version's component-wide rows).
+pub const MAX_DECLARED: usize = 64;
+
+/// A component-wide mode a script version declares in its schema (`#[decoupled]`, `#[desynchronized]`; logic.md
+/// 7.4). It travels in the version's `Register`, in a list beside the descriptions, never inside one and never in a
+/// component id (@shader-reviewer): changing a field's mode re-keys nothing. The commit keeps the list until
+/// activation, which writes it as the components' component-wide rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub component: ComponentId,
+    /// The field's index in its description (fields in offset order).
+    pub field: u16,
+    pub row: ModeRow,
+}
+
+/// Whether `d` is one encoding of a `Register`'s declared modes: strictly ascending by (component, field), each
+/// component one of `components` and each field index in range, at most [`MAX_DECLARED`], and no selector that names
+/// a member, which a schema can't express. Synchronized has no row (`Declared` can't carry one). Eligibility and the
+/// selector's fit are `Register`'s apply checks.
+pub(crate) fn declared_canonical(d: &[Declared], components: &[pe_sim::ComponentDesc]) -> bool {
+    let in_range =
+        |x: &Declared| components.iter().any(|c| c.id() == x.component && usize::from(x.field) < c.fields().len());
+    d.len() <= MAX_DECLARED
+        && d.windows(2).all(|w| (w[0].component, w[0].field) < (w[1].component, w[1].field))
+        && d.iter().all(|x| in_range(x) && !matches!(x.row.selector, Selector::Member(_)))
+}
+
+/// A declared mode's bytes, in a `Register` and in a pending commit's record: component `u128` LE, field `u16` LE,
+/// then the field modes table's value bytes (34).
+pub(crate) fn declared_bytes(out: &mut Vec<u8>, d: &Declared) {
+    out.extend_from_slice(&d.component.0.to_le_bytes());
+    out.extend_from_slice(&d.field.to_le_bytes());
+    out.extend_from_slice(&mode_value_bytes(&d.row));
+}
+
+/// [`declared_bytes`]'s inverse for one declared mode (52 bytes); `None` unless canonical and a decoupled or
+/// desynchronized row.
+pub(crate) fn declared_from(b: &[u8; 52]) -> Option<Declared> {
+    let component = ComponentId(u128::from_le_bytes(b[..16].try_into().ok()?));
+    let field = u16::from_le_bytes(b[16..18].try_into().ok()?);
+    let row = decode_mode(b[18], || b[19..].try_into().ok())??;
+    Some(Declared { component, field, row })
+}
 
 /// A per-player field's mode (the user's names).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -140,26 +183,19 @@ impl Tables {
         row(Some(object)).or_else(|| row(None))
     }
 
-    /// The per-player fields of `component` on `object`, by field index: each object row, and each component-wide
-    /// row no object row overrides.
-    pub fn fields_of(&self, object: ObjectId, component: ComponentId) -> Vec<(u16, ModeRow)> {
-        let lo = ModeKey { component, field: 0, object: None };
-        let mut out: BTreeMap<u16, ModeRow> = BTreeMap::new();
-        for (k, r) in self.modes.range(lo..) {
-            if k.component != component {
-                break;
-            }
-            match k.object {
-                None => {
-                    out.entry(k.field).or_insert(*r);
-                }
-                Some(o) if o == object => {
-                    out.insert(k.field, *r);
-                }
-                Some(_) => {}
-            }
-        }
-        out.into_iter().collect()
+    /// The per-player fields of `component` on `object`, by field index, for a component of `fields` fields: each
+    /// object row, and each component-wide row no object row overrides. Two lookups a field, whatever other objects
+    /// have rows of the component (the runner asks once per row of a column, @shader-reviewer).
+    pub fn fields_of(&self, object: ObjectId, component: ComponentId, fields: u16) -> Vec<(u16, ModeRow)> {
+        (0..fields).filter_map(|field| self.mode_of(object, component, field).map(|r| (field, r))).collect()
+    }
+
+    /// The component-wide rows of `components` as declared modes, in (component, field) order.
+    pub fn declared_of(&self, components: &[ComponentId]) -> Vec<Declared> {
+        (self.modes.iter())
+            .filter(|(k, _)| k.object.is_none() && components.contains(&k.component))
+            .map(|(k, r)| Declared { component: k.component, field: k.field, row: *r })
+            .collect()
     }
 
     /// Whether any object has a per-player field of `component`.
@@ -286,6 +322,108 @@ impl Tables {
         }
         Some(m)
     }
+}
+
+/// The engine's fields that may be per-player (Q-A4): a light's colour and intensity, and an appearance's tints.
+const ENGINE_FIELDS: [(ComponentId, &str); 4] = [
+    (crate::components::ids::LIGHT, "color"),
+    (crate::components::ids::LIGHT, "intensity"),
+    (crate::components::ids::APPEARANCE, "base"),
+    (crate::components::ids::APPEARANCE, "emissive"),
+];
+
+/// The per-player tables as a logic stage reads them (logic.md 7.4): a snapshot at the stage's start, with what the
+/// selectors need from the rest of the world. [`crate::World::per_player_view`] makes it.
+#[derive(Clone, Debug)]
+pub struct PerPlayerView {
+    pub tables: std::sync::Arc<Tables>,
+    /// The world's members, in key order (Q-A2's member order).
+    pub members: Vec<MemberKey>,
+    /// Each held object's holder (the claims table).
+    pub holders: BTreeMap<ObjectId, MemberKey>,
+    /// The owner (world-model.md 7.8: its own `Protection`, else its nearest protected ancestor's) of every object
+    /// with a published value of a field whose selector may be the owner. Only those: an object without one reads
+    /// the base value whoever owns it, so its owner is never asked.
+    pub owners: BTreeMap<ObjectId, MemberKey>,
+}
+
+impl crate::World {
+    /// The stage's [`PerPlayerView`], or `None` when no field is per-player anywhere, so the runner skips the
+    /// per-player path entirely.
+    pub fn per_player_view(&self) -> Option<PerPlayerView> {
+        if self.per_player.modes.is_empty() {
+            return None;
+        }
+        // Bounded by the feed, not by the columns: a component-wide owner row doesn't walk its column every stage.
+        let owner_fields: std::collections::BTreeSet<(ComponentId, u16)> = (self.per_player.modes.iter())
+            .filter(|(_, r)| r.selector == Selector::Owner)
+            .map(|(k, _)| (k.component, k.field))
+            .collect();
+        let owned: std::collections::BTreeSet<ObjectId> = if owner_fields.is_empty() {
+            Default::default()
+        } else {
+            (self.per_player.feed.keys())
+                .filter(|k| owner_fields.contains(&(k.component, k.field)))
+                .map(|k| k.object)
+                .collect()
+        };
+        Some(PerPlayerView {
+            tables: std::sync::Arc::clone(&self.per_player),
+            members: self.members.keys().copied().collect(),
+            holders: self.claims.iter().map(|(o, c)| (*o, c.member)).collect(),
+            owners: owned.into_iter().filter_map(|o| self.protected_by(o).map(|m| (o, m))).collect(),
+        })
+    }
+}
+
+/// Whether field `f` of component `c` may be per-player (Q-A4; logic.md 7.4): a script component's scalar, bool,
+/// colour or `Pos` field (`script` says `c` is a script's, not its tag), or one of [`ENGINE_FIELDS`]. Padding never.
+pub(crate) fn eligible(c: ComponentId, script: bool, f: &pe_sim::FieldDesc) -> bool {
+    use pe_sim::FieldKind as K;
+    if f.name.starts_with('_') {
+        return false;
+    }
+    if !script {
+        return ENGINE_FIELDS.iter().any(|&(e, n)| e == c && n == f.name);
+    }
+    matches!(
+        f.kind,
+        K::U8 | K::U16 | K::U32 | K::U64 | K::I8 | K::I16 | K::I32 | K::I64 | K::F32 | K::F64 | K::Bool | K::Pos
+    )
+}
+
+/// Whether `selector` reads a field of this kind (logic.md 7.4): any and all gather bools; sum, average, min and max
+/// gather numbers (a colour is numbers); the rest pick one value, so they read any kind.
+pub(crate) fn selector_fits(selector: Selector, f: &pe_sim::FieldDesc) -> bool {
+    use pe_sim::FieldKind as K;
+    match selector {
+        Selector::Any | Selector::All => f.kind == K::Bool,
+        Selector::Sum | Selector::Average | Selector::Min | Selector::Max => !matches!(f.kind, K::Bool | K::Pos),
+        Selector::Latest | Selector::Member(_) | Selector::Holder | Selector::Owner => true,
+    }
+}
+
+/// A `SetFieldMode`'s mode in its op (world-model.md 6.6's value bytes, or a lone 0 for synchronized): canonical, so
+/// a desynchronized mode carries the latest selector, which it never reads.
+pub(crate) fn encode_mode(out: &mut Vec<u8>, mode: &Option<ModeRow>) {
+    match mode {
+        None => out.push(0),
+        Some(r) => out.extend_from_slice(&mode_value_bytes(r)),
+    }
+}
+
+/// [`encode_mode`]'s inverse; `None` (the outer one) for bytes that aren't canonical.
+pub(crate) fn decode_mode(first: u8, rest: impl FnOnce() -> Option<[u8; 33]>) -> Option<Option<ModeRow>> {
+    if first == 0 {
+        return Some(None);
+    }
+    let mode = Mode::from_code(first)?;
+    let b = rest()?;
+    let selector = Selector::from_code(b[0], b[1..].try_into().ok()?)?;
+    if mode == Mode::Desynchronized && selector != Selector::Latest {
+        return None;
+    }
+    Some(Some(ModeRow { mode, selector }))
 }
 
 /// A delete's tombstones take their objects' object-scope mode rows, and the objects' rows leave both tables
@@ -421,8 +559,26 @@ mod tests {
         assert_eq!(t.mode_of(o, c, 1).unwrap().mode, Mode::Desynchronized);
         assert_eq!(t.mode_of(ObjectId::from_u128(6), c, 1).unwrap().mode, Mode::Decoupled);
         assert_eq!(t.mode_of(o, c, 0), None);
-        assert_eq!(t.fields_of(o, c).len(), 1);
+        assert_eq!(t.fields_of(o, c, 4).len(), 1);
         assert!(t.any(c) && t.any(ComponentId(2001)) && !t.any(ComponentId(1999)));
+    }
+
+    #[test]
+    fn fields_of_looks_up_its_own_fields_among_many_objects_rows() {
+        // Hundreds of objects with object rows on one component (@shader-reviewer): each object's answer is its own
+        // rows over the component-wide ones, found by lookup, not by walking the others' rows.
+        let mut t = tables();
+        let c = ComponentId(2000);
+        let own = ModeRow { mode: Mode::Decoupled, selector: Selector::Sum };
+        for i in 100..400 {
+            t.modes.insert(ModeKey { component: c, field: 2, object: Some(ObjectId::from_u128(i)) }, own);
+        }
+        let wide = ModeRow { mode: Mode::Decoupled, selector: Selector::Latest };
+        for i in 100..400 {
+            assert_eq!(t.fields_of(ObjectId::from_u128(i), c, 3), vec![(1, wide), (2, own)], "object {i}");
+        }
+        assert_eq!(t.fields_of(ObjectId::from_u128(7), c, 3), vec![(1, wide)], "an object without rows");
+        assert_eq!(t.fields_of(ObjectId::from_u128(150), c, 2), vec![(1, wide)], "only the description's fields");
     }
 
     #[test]

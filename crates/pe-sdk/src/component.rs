@@ -124,6 +124,43 @@ pub struct FieldDesc {
     pub offset: u32,
     /// Set by the field's type: [`LinearRgb`] and [`LinearRgba`] are colours.
     pub color: Option<ColorSpace>,
+    /// Its per-player mode on every object (logic.md 7.4), from a `#[decoupled]` or `#[desynchronized]` attribute
+    /// in [`component!`](crate::component!); `None`: synchronized, the default.
+    pub mode: Option<FieldMode>,
+}
+
+/// A per-player field's mode, declared in a component's schema (logic.md 7.4). A schema-declared mode holds on every
+/// object; an edit can set a field's mode on one object too (pe-world's `SetFieldMode`). The mode is not part of
+/// the component's description or id, so changing it re-keys nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldMode {
+    /// Each player publishes their own value; a shared script's plain read gives the selector's result.
+    Decoupled(Selector),
+    /// Each player keeps their own value and never publishes it; a shared script reads the shared value.
+    Desynchronized,
+}
+
+/// What a shared script's plain read of a decoupled field gives (logic.md 7.4). Codes are pe-world's. A selector
+/// naming one player isn't here: a schema can't know a player, so only an edit on one object can set one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Selector {
+    /// The most recent published value (the default).
+    Latest = 0,
+    /// A bool: whether any player's value is true.
+    Any = 1,
+    /// A bool: whether every player's value is true.
+    All = 2,
+    /// Numbers: the sum over players.
+    Sum = 3,
+    /// Numbers: the mean over players.
+    Average = 4,
+    Min = 5,
+    Max = 6,
+    /// The value of the player holding the object.
+    Holder = 8,
+    /// The value of the object's owner.
+    Owner = 9,
 }
 
 #[doc(hidden)]
@@ -158,7 +195,9 @@ pub const fn info<C: Component>() -> ComponentInfo {
 }
 
 /// Declares a component: a `#[repr(C)]` struct of [`Field`] types. A field of type [`LinearRgb`] or [`LinearRgba`] is
-/// marked a colour.
+/// marked a colour. A field may carry one per-player mode (logic.md 7.4): `#[decoupled]` (the latest value),
+/// `#[decoupled(sum)]` with a selector (`latest`, `any`, `all`, `sum`, `average`, `min`, `max`, `holder`, `owner`),
+/// or `#[desynchronized]`. These attributes go into the manifest, not onto the struct.
 ///
 /// ```
 /// pe_sdk::component! {
@@ -175,14 +214,39 @@ pub const fn info<C: Component>() -> ComponentInfo {
 /// }
 /// assert_eq!(Glow::FIELDS[0].color, Some(pe_sdk::layout::ColorSpace::LinearSrgb));
 /// assert_eq!(Glow::FIELDS[1].color, None);
+///
+/// pe_sdk::component! {
+///     /// A vote each player casts.
+///     pub struct Vote {
+///         /// Whether this player is in.
+///         #[decoupled(any)]
+///         ready: bool,
+///         #[desynchronized]
+///         hue: f32,
+///         count: u32,
+///     }
+/// }
+/// use pe_sdk::component::{FieldMode, Selector};
+/// assert_eq!(Vote::FIELDS[0].mode, Some(FieldMode::Decoupled(Selector::Any)));
+/// assert_eq!(Vote::FIELDS[1].mode, Some(FieldMode::Desynchronized));
+/// assert_eq!(Vote::FIELDS[2].mode, None);
+/// ```
+///
+/// A field takes one mode: two mode attributes on it don't compile.
+/// ```compile_fail
+/// pe_sdk::component! {
+///     pub struct Both { #[decoupled] #[desynchronized] x: f32 }
+/// }
+/// ```
+/// ```compile_fail
+/// pe_sdk::component! {
+///     pub struct Twice { #[decoupled(sum)] #[decoupled] x: f32 }
+/// }
 /// ```
 #[macro_export]
 macro_rules! component {
-    ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? }) => {
-        $(#[$m])*
-        #[repr(C)]
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        $vis struct $name { $($(#[$fm])* pub $f: $t),* }
+    ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$($fm:tt)*])* $f:ident : $t:ty),* $(,)? }) => {
+        $crate::__pe_struct! { @f [$(#[$m])* ; $vis $name] [] [] $($(#[$($fm)*])* $f : $t,)* }
 
         impl $crate::component::Component for $name {
             fn decode_row(bytes: &[u8]) -> Option<Self> {
@@ -200,8 +264,112 @@ macro_rules! component {
                     count: <$t as $crate::component::Field>::COUNT,
                     offset: ::core::mem::offset_of!($name, $f) as u32,
                     color: <$t as $crate::component::Field>::COLOR,
+                    mode: $crate::__pe_mode!($([$($fm)*])*),
                 }),*
             ];
         }
+    };
+}
+
+/// [`component!`]'s struct: each field keeps its attributes but the per-player modes, which only the manifest
+/// carries.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_struct {
+    (@f $h:tt [$($done:tt)*] [$($keep:tt)*] #[decoupled $($x:tt)*] $($rest:tt)*) => {
+        $crate::__pe_struct! { @f $h [$($done)*] [$($keep)*] $($rest)* }
+    };
+    (@f $h:tt [$($done:tt)*] [$($keep:tt)*] #[desynchronized $($x:tt)*] $($rest:tt)*) => {
+        $crate::__pe_struct! { @f $h [$($done)*] [$($keep)*] $($rest)* }
+    };
+    (@f $h:tt [$($done:tt)*] [$($keep:tt)*] #[$($a:tt)*] $($rest:tt)*) => {
+        $crate::__pe_struct! { @f $h [$($done)*] [$($keep)* #[$($a)*]] $($rest)* }
+    };
+    (@f $h:tt [$($done:tt)*] [$($keep:tt)*] $f:ident : $t:ty, $($rest:tt)*) => {
+        $crate::__pe_struct! { @f $h [$($done)* $($keep)* pub $f: $t,] [] $($rest)* }
+    };
+    (@f [$(#[$m:meta])* ; $vis:vis $name:ident] [$($done:tt)*] []) => {
+        $(#[$m])*
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        $vis struct $name { $($done)* }
+    };
+}
+
+/// A field's per-player mode from its attributes (logic.md 7.4): its `#[decoupled]`, `#[decoupled(selector)]` or
+/// `#[desynchronized]`, else `None`. A second mode attribute on the field doesn't compile.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_mode {
+    () => { ::core::option::Option::None };
+    ([decoupled] $($r:tt)*) => {
+        $crate::__pe_one_mode!(
+            ::core::option::Option::Some($crate::component::FieldMode::Decoupled($crate::component::Selector::Latest));
+            $($r)*
+        )
+    };
+    ([decoupled($s:ident)] $($r:tt)*) => {
+        $crate::__pe_one_mode!(
+            ::core::option::Option::Some($crate::component::FieldMode::Decoupled($crate::__pe_selector!($s)));
+            $($r)*
+        )
+    };
+    ([desynchronized] $($r:tt)*) => {
+        $crate::__pe_one_mode!(::core::option::Option::Some($crate::component::FieldMode::Desynchronized); $($r)*)
+    };
+    ([$($other:tt)*] $($r:tt)*) => { $crate::__pe_mode!($($r)*) };
+}
+
+/// `$mode`, after checking that no attribute in the rest is a second mode.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_one_mode {
+    ($mode:expr ;) => { $mode };
+    ($mode:expr ; [decoupled $($x:tt)*] $($r:tt)*) => {
+        compile_error!("a field takes one per-player mode: #[decoupled], #[decoupled(selector)] or #[desynchronized]")
+    };
+    ($mode:expr ; [desynchronized $($x:tt)*] $($r:tt)*) => {
+        compile_error!("a field takes one per-player mode: #[decoupled], #[decoupled(selector)] or #[desynchronized]")
+    };
+    ($mode:expr ; [$($other:tt)*] $($r:tt)*) => { $crate::__pe_one_mode!($mode ; $($r)*) };
+}
+
+/// A selector's name in `#[decoupled(...)]`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_selector {
+    (latest) => {
+        $crate::component::Selector::Latest
+    };
+    (any) => {
+        $crate::component::Selector::Any
+    };
+    (all) => {
+        $crate::component::Selector::All
+    };
+    (sum) => {
+        $crate::component::Selector::Sum
+    };
+    (average) => {
+        $crate::component::Selector::Average
+    };
+    (min) => {
+        $crate::component::Selector::Min
+    };
+    (max) => {
+        $crate::component::Selector::Max
+    };
+    (holder) => {
+        $crate::component::Selector::Holder
+    };
+    (owner) => {
+        $crate::component::Selector::Owner
+    };
+    ($other:ident) => {
+        compile_error!(concat!(
+            "unknown selector `",
+            stringify!($other),
+            "`: latest, any, all, sum, average, min, max, holder or owner"
+        ))
     };
 }

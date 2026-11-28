@@ -129,7 +129,7 @@ impl Game {
         let chains = (0..3).map(|i| EntryBuilder::on_line(&keys, i, LINE)).collect();
         let mut g = Game { r, s: Source::default(), keys, chains, frame: 0 };
         let commit = tx(vec![
-            Op::Register { components },
+            Op::Register { components, modes: built.modes.clone() },
             Op::commit_script(
                 AssetTarget::New(0),
                 None,

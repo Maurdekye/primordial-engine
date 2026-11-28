@@ -36,6 +36,11 @@ pe_sdk::component! {
 }
 
 pe_sdk::component! {
+    /// Where `seen` found the object, in the same stage as `walk` moved it.
+    pub struct Seen { at: Pos }
+}
+
+pe_sdk::component! {
     /// Moves `p` by `by` metres along x each frame with the trapping `+`.
     pub struct Far { p: Pos, by: f32, _pad: u32 }
 }
@@ -82,6 +87,13 @@ pe_sdk::system! {
 pe_sdk::system! {
     fn walk(stage: PrePhysics, read: [w: Where], write: [t: Transform]) |_ctx, me| {
         let _ = me.t.translate(me.w.step.get());
+    }
+}
+
+pe_sdk::system! {
+    // After `walk` in the manifest, so in the same stage it sees `walk`'s writes (3.5).
+    fn seen(stage: PrePhysics, read: [pose: Pose], write: [s: Seen]) |_ctx, me| {
+        me.s.at = me.pose.pos();
     }
 }
 
@@ -161,6 +173,6 @@ pe_sdk::system! {
 }
 
 pe_sdk::script!(
-    components: [PosCase, More, Where, Far, Pose, Transform, Target, Nearby, Hand, Player, HandRead],
-    systems: [cases, more, walk, locate, overflow, nearby, read_hand]
+    components: [PosCase, More, Where, Seen, Far, Pose, Transform, Target, Nearby, Hand, Player, HandRead],
+    systems: [cases, more, walk, seen, locate, overflow, nearby, read_hand]
 );

@@ -153,6 +153,7 @@ pub fn five_kinds() -> World {
         sdk: module.sdk,
         author_module: module.author_module,
         components: module.components.clone(),
+        modes: Vec::new(),
         commit_frame: Frame(5),
         deadline: Frame(1205),
         voters: vec![a, b],

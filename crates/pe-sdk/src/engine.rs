@@ -33,6 +33,7 @@ macro_rules! engine_component {
                     count: <$t as crate::component::Field>::COUNT,
                     offset: ::core::mem::offset_of!($name, $f) as u32,
                     color: <$t as crate::component::Field>::COLOR,
+                    mode: None,
                 }),*
             ];
         }

@@ -323,6 +323,7 @@ mod tests {
                 toolchain: Hash([1; 32]),
                 sdk: Hash([2; 32]),
                 components: vec![pe_world::script::tag_desc(&v)],
+                modes: vec![],
                 systems: vec![],
                 warnings: vec![],
                 build_ms: 5,
@@ -446,7 +447,7 @@ mod tests {
             self.run(
                 false,
                 vec![
-                    Op::Register { components: vec![pe_world::script::tag_desc(&v)] },
+                    Op::Register { components: vec![pe_world::script::tag_desc(&v)], modes: vec![] },
                     Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), module, 1),
                 ],
             );

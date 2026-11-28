@@ -2957,7 +2957,7 @@ fn a_script_commit_activates_at_its_frame_s_end_and_no_record_names_the_re_key()
     };
     let commit = |target, base, src: u8, at: u64| {
         tx(vec![
-            Op::Register { components: vec![tag_desc(&version(src)), blink(src)] },
+            Op::Register { components: vec![tag_desc(&version(src)), blink(src)], modes: vec![] },
             Op::commit_script(target, base, archive(src), Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), at),
         ])
     };

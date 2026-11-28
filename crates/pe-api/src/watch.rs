@@ -94,7 +94,7 @@ fn touched(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSnapsho
             Op::Undelete { id } => t.created.push((*id).into()),
             Op::Delete { id } => t.deleted.extend(at(id)),
             Op::Reparent { id, .. } => t.reparented.extend(at(id)),
-            Op::SetField { id, component, field, .. } => {
+            Op::SetField { id, component, field, .. } | Op::SetFieldMode { id, component, field, .. } => {
                 t.set.extend(at(id).map(|o| (o, field_name(snap, &names, o, *component, Some(*field)))))
             }
             Op::SetRow { id, row } => {
@@ -131,7 +131,8 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
             | Op::Reparent { id, .. }
             | Op::SetField { id, .. }
             | Op::SetRow { id, .. }
-            | Op::RemoveRow { id, .. } => at(id),
+            | Op::RemoveRow { id, .. }
+            | Op::SetFieldMode { id, .. } => at(id),
             Op::Register { .. } | Op::CommitScript { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } => None,
         });
     }

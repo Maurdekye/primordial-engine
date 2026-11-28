@@ -61,7 +61,7 @@ fn tag(src: u8) -> ComponentId {
 
 fn commit_to(target: AssetTarget, base: Option<pe_seams::Version>, src: u8, toolchain: u8) -> Transaction {
     tx(vec![
-        Op::Register { components: vec![tag_desc(&v_of(src)), blink(src)] },
+        Op::Register { components: vec![tag_desc(&v_of(src)), blink(src)], modes: vec![] },
         Op::commit_script(target, base, archive(src), Hash([toolchain; 32]), Hash([2; 32]), Hash([3; 32]), 1),
     ])
 }
@@ -243,7 +243,7 @@ fn a_commit_registers_its_version_and_writes_the_modules_row() {
         *activate_at = 0;
     }
     assert!(matches!(refused(&run(&mut f.w, &mut f.a, &late)), Reason::Invalid { .. }));
-    let alone = tx(vec![Op::Register { components: vec![tag_desc(&v_of(2)), blink(2)] }]);
+    let alone = tx(vec![Op::Register { components: vec![tag_desc(&v_of(2)), blink(2)], modes: vec![] }]);
     assert!(matches!(refused(&run(&mut f.w, &mut f.a, &alone)), Reason::Invalid { .. }));
     let mut swapped = first(2, 1);
     swapped.ops.swap(0, 1);
@@ -251,7 +251,7 @@ fn a_commit_registers_its_version_and_writes_the_modules_row() {
     // An id that is not its derivation is refused.
     let mut forged = first(2, 1);
     let bad = ComponentDesc::new(ComponentId((1 << 40) + 5), "Blink", blink_fields(2)).unwrap();
-    forged.ops[0] = Op::Register { components: vec![tag_desc(&v_of(2)), bad] };
+    forged.ops[0] = Op::Register { components: vec![tag_desc(&v_of(2)), bad], modes: vec![] };
     assert!(matches!(refused(&run(&mut f.w, &mut f.a, &forged)), Reason::Invalid { .. }));
     // Another asset may not take a version any asset has had.
     assert!(matches!(refused(&run(&mut f.w, &mut f.b, &first(1, 1))), Reason::Invalid { .. }));
@@ -370,7 +370,7 @@ fn a_script_component_name_may_not_pose_as_an_engine_one() {
     let id = script_component_id(&v, "pe.Light", fields.clone()).unwrap();
     let posing = ComponentDesc::new(id, "pe.Light", fields).unwrap();
     let mut t = first(1, 1);
-    t.ops[0] = Op::Register { components: vec![tag_desc(&v), posing] };
+    t.ops[0] = Op::Register { components: vec![tag_desc(&v), posing], modes: vec![] };
     assert!(matches!(refused(&run(&mut f.w, &mut f.a, &t)), Reason::Invalid { .. }));
 }
 
@@ -1084,4 +1084,112 @@ fn a_colour_field_is_kept_by_the_op_the_registry_and_import() {
     let got = World::new(0, f.w.blobs().clone()).import(d, &imp).unwrap();
     assert_eq!(got.root_hash(d), f.w.root_hash(d));
     assert_eq!(tint(&got), Some(Some(ColorSpace::LinearSrgb)));
+}
+
+#[test]
+fn a_rekey_moves_per_player_rows_by_field_and_drops_and_lists_the_rest() {
+    use pe_world::Input;
+    use pe_world::per_player::{FeedKey, Mode, ModeKey, ModeRow, Selector};
+    let mut f = fx();
+    with_v1(&mut f);
+    let ka = TestKeys::new(1, 3).key(0);
+    let latest = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+    let set_mode =
+        |field| Op::SetFieldMode { id: Target::Existing(oid(LAMP)), component: blink(1).id(), field, mode: latest };
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set_mode(0), set_mode(1)])));
+    for field in [0, 1] {
+        let i =
+            Input::Publish { object: oid(LAMP), component: blink(1).id(), field, value: 3.0f32.to_le_bytes().to_vec() };
+        let e: SignedEntry = f.a.next(Class::Input, Frame(1), Bytes::from(i.encode()));
+        assert!(matches!(f.w.apply_input(Frame(1), &e).0, Outcome::Applied { .. }));
+    }
+    let base = f.w.modules()[&asset()].version;
+    // v3 keeps `period` (field 0) and retypes `phase` (f32 -> f64, now field 2).
+    let (r, end) = land(&mut f, false, &commit(asset(), Some(base), 3, 1));
+    ok(&r);
+    let rk = rekeyed(&end);
+    let drop = |mode| pe_world::PerPlayerDrop {
+        component: "Blink".into(),
+        field: "phase".into(),
+        object: Some(oid(LAMP)),
+        mode,
+    };
+    assert_eq!(rk.per_player, vec![drop(false), drop(true)]);
+    let pp = f.w.per_player();
+    let mk = |c: ComponentId, field| ModeKey { component: c, field, object: Some(oid(LAMP)) };
+    assert_eq!(pp.modes.keys().copied().collect::<Vec<_>>(), vec![mk(blink(3).id(), 0)], "period moved, phase dropped");
+    let fk = FeedKey { object: oid(LAMP), component: blink(3).id(), field: 0, member: ka };
+    assert_eq!(pp.feed.keys().copied().collect::<Vec<_>>(), vec![fk]);
+    assert_eq!(pp.feed[&fk].value, 3.0f32.to_le_bytes().to_vec());
+}
+
+/// `commit`'s `Register` with `modes` (field index, row) declared on version `src`'s `Blink` (logic.md 7.4).
+fn with_modes(mut t: Transaction, src: u8, modes: &[(u16, pe_world::per_player::ModeRow)]) -> Transaction {
+    let Some(Op::Register { modes: m, .. }) = t.ops.first_mut() else { panic!("no Register") };
+    *m = (modes.iter())
+        .map(|&(field, row)| pe_world::per_player::Declared { component: blink(src).id(), field, row })
+        .collect();
+    t
+}
+
+fn latest() -> pe_world::per_player::ModeRow {
+    use pe_world::per_player::{Mode, ModeRow, Selector};
+    ModeRow { mode: Mode::Decoupled, selector: Selector::Latest }
+}
+
+/// A `Register`'s declared modes have one encoding: ascending by field, each once, each in range, and no selector
+/// naming a member. A selector that doesn't read the field's kind is refused `Invalid` at apply.
+#[test]
+fn declared_modes_decode_strictly_and_must_fit_their_fields() {
+    use pe_world::per_player::{ModeRow, Selector};
+    let good = with_modes(first(2, 1), 2, &[(1, latest()), (2, latest())]);
+    let b = good.encode();
+    assert_eq!(Transaction::decode(&b).map(|t| t.encode()), Some(b));
+    let member = ModeRow { selector: Selector::Member(pe_core::MemberKey([1; 32])), ..latest() };
+    for bad in
+        [vec![(2, latest()), (1, latest())], vec![(1, latest()), (1, latest())], vec![(3, latest())], vec![(1, member)]]
+    {
+        assert!(Transaction::decode(&with_modes(first(2, 1), 2, &bad).encode()).is_none(), "{bad:?}");
+    }
+    let mut f = fx();
+    let any = ModeRow { selector: Selector::Any, ..latest() };
+    let r = run(&mut f.w, &mut f.a, &with_modes(first(2, 1), 2, &[(1, any)]));
+    assert!(matches!(refused(&r), Reason::Invalid { .. }), "any reads bools, phase is f32");
+}
+
+/// Declared modes wait in the pending commit and become component-wide rows at activation. A later version that
+/// no longer declares a field drops every player's value of it, and its re-key report lists the mode and the values
+/// (logic.md 7.4).
+#[test]
+fn declared_modes_activate_and_a_field_turned_synchronized_drops_and_lists_its_values() {
+    use pe_world::Input;
+    use pe_world::per_player::ModeKey;
+    let mut f = fx();
+    let t = with_modes(first(2, 1), 2, &[(1, latest())]);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    assert_eq!(f.w.pending()[&asset()].modes.len(), 1);
+    assert!(f.w.per_player().modes.is_empty(), "nothing live before activation");
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+    f.w.end_frame(Frame(1));
+    let wide = |c: ComponentId, field| ModeKey { component: c, field, object: None };
+    assert_eq!(f.w.per_player().modes.keys().copied().collect::<Vec<_>>(), vec![wide(blink(2).id(), 1)]);
+    ok(&run(
+        &mut f.w,
+        &mut f.a,
+        &tx(vec![set(LAMP, tag(2), vec![]), set(LAMP, blink(2).id(), f32s(&[2.0, 0.5, 0.0]))]),
+    ));
+    let i =
+        Input::Publish { object: oid(LAMP), component: blink(2).id(), field: 1, value: 3.0f32.to_le_bytes().to_vec() };
+    let e: SignedEntry = f.a.next(Class::Input, Frame(1), Bytes::from(i.encode()));
+    assert!(matches!(f.w.apply_input(Frame(1), &e).0, Outcome::Applied { .. }));
+    assert_eq!(f.w.per_player().feed.len(), 1);
+    // v5 has v2's fields and declares `red` instead of `phase`.
+    let base = f.w.modules()[&asset()].version;
+    let (r, end) = land(&mut f, false, &with_modes(commit(asset(), Some(base), 5, 1), 5, &[(2, latest())]));
+    ok(&r);
+    let drop =
+        |object, mode| pe_world::PerPlayerDrop { component: "Blink".into(), field: "phase".into(), object, mode };
+    assert_eq!(rekeyed(&end).per_player, vec![drop(None, true), drop(Some(oid(LAMP)), false)]);
+    assert_eq!(f.w.per_player().modes.keys().copied().collect::<Vec<_>>(), vec![wide(blink(5).id(), 2)]);
+    assert!(f.w.per_player().feed.is_empty(), "phase is synchronized now");
 }

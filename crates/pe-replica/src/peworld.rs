@@ -506,8 +506,10 @@ impl WorldModel for PeWorld {
         }
         let (line, rate_hz) = (self.world.line(), self.world.rate().hz());
         let before = self.world.clone();
+        let view = self.world.per_player_view();
         let mut out = self.world.logic_stage(|store, guard, faulted, check, acts| {
-            let world = StageWorld { frame, line, rate_hz, guard, faulted, check, acts: Some(acts) };
+            let world =
+                StageWorld { frame, line, rate_hz, guard, faulted, check, acts: Some(acts), per_player: view.as_ref() };
             runner.run_stage(stage, &scripts, store, &world)
         });
         let mut footprint = self.world.after_logic(frame, &out.report);

@@ -2031,7 +2031,9 @@ its reason and the index of the op [I]:
 - **As built** (world/edit-v1, `crates/pe-world/src/edit.rs` and `apply.rs`) [I; each to the reviewers, and the
   multi-way ones to @coordinator-opus]:
   - the codec is `edit.rs`'s: little-endian, one-byte tags, flags 0 or 1, `u16`-prefixed text, `u32`-prefixed bytes
-    and lists, ids as `u128`. It is strict, so every accepted payload has exactly one encoding;
+    and lists, ids as `u128`. It is strict, so every accepted payload has exactly one encoding. It has no
+    version number: it may change in place (as `Register` gained its declared per-player modes, logic.md 7.4) only
+    until agreed logs are persisted. After that, a change like this needs a versioned codec;
   - a `Version` precondition on a row that does not exist compares against the all-zero version, so it holds only
     if the author read "no row", or a row only ever stored by a trusted write (`World::insert`) and never edited,
     which reads zero too. No edit-writable row on a running world's non-hand objects is stored that way (the preset

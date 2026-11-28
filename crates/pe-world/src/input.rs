@@ -55,6 +55,9 @@ pub enum Input {
     Move { body: ObjectId, samples: Vec<MoveSample>, hold: u8 },
     /// As `Hand`, for a hand whose parent is the author's player body: each pose is in the body's frame (8.2).
     BodyHand { hand: ObjectId, poses: Vec<BodyHandPose>, hold: u8 },
+    /// The author's value of a decoupled field of `component` on `object` (logic.md 7.4): what a shared script's plain
+    /// read of that field gathers. The value is the field's bytes, at most 64.
+    Publish { object: ObjectId, component: pe_sim::ComponentId, field: u16, value: Vec<u8> },
 }
 
 const TAG_HAND: u8 = 0;
@@ -65,6 +68,7 @@ const TAG_HAND_MODE: u8 = 4;
 const TAG_THROW: u8 = 5;
 const TAG_MOVE: u8 = 6;
 const TAG_BODY_HAND: u8 = 7;
+const TAG_PUBLISH: u8 = 8;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -178,6 +182,16 @@ impl R<'_> {
                 }
                 Input::BodyHand { hand, poses, hold: self.u8()? }
             }
+            TAG_PUBLISH => {
+                let object = self.id()?;
+                let component = self.component()?;
+                let field = self.u16()?;
+                let n = self.u8()? as usize;
+                if n == 0 || n > crate::per_player::MAX_VALUE {
+                    return None;
+                }
+                Input::Publish { object, component, field, value: self.take(n)?.to_vec() }
+            }
             _ => return None,
         })
     }
@@ -275,6 +289,15 @@ impl Input {
                     w.u8(u8::from(p.engaged));
                 }
                 w.u8(*hold);
+            }
+            Input::Publish { object, component, field, value } => {
+                w.u8(TAG_PUBLISH);
+                w.id(*object);
+                w.u128(component.0);
+                w.u16(*field);
+                // At most 64 bytes, so one length byte (a longer value encodes, and decodes as malformed).
+                w.u8(value.len().min(255) as u8);
+                w.raw(value);
             }
         }
         w.0
@@ -497,6 +520,10 @@ impl World {
         };
         let mut fp = Footprint::default();
         let mut notes = Vec::new();
+        // The input's index in its frame's applied order (logic.md 7.4): every machine applies a frame's inputs in one
+        // order, so this is a function of the agreed log.
+        let index = if self.input_seq.0 == frame { self.input_seq.1 } else { 0 };
+        self.input_seq = (frame, index.saturating_add(1));
         let r = match input {
             Input::Hand { hand, poses, hold } => self.hand_input(frame, e.author, hand, poses, hold, &mut fp),
             Input::Grab { object, hand } => self.grab(frame, e.author, object, hand, &mut fp),
@@ -511,11 +538,54 @@ impl World {
             Input::HandMode { hand, mode } => self.set_hand_mode(e.author, hand, mode, &mut notes),
             Input::Move { body, samples, hold } => self.move_input(frame, e.author, body, samples, hold, &mut fp),
             Input::BodyHand { hand, poses, hold } => self.body_hand_input(frame, e.author, hand, poses, hold, &mut fp),
+            Input::Publish { object, component, field, value } => {
+                self.publish(frame, index, e.author, object, component, field, value)
+            }
         };
         match r {
             Ok(()) => (Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes, inverse: None }, fp),
             Err(reason) => (Outcome::Refused { op: None, reason }, Footprint::default()),
         }
+    }
+
+    /// A member's publish (logic.md 7.4): the object live, the author a member, the field decoupled on the object
+    /// (not synchronized, not locked), and the value the field's size, valid for its kind as a row write would be. A
+    /// later publish of the same field by the same member replaces it, so the frame's last one is what stays.
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &mut self,
+        frame: Frame,
+        index: u32,
+        author: MemberKey,
+        object: ObjectId,
+        component: pe_sim::ComponentId,
+        field: u16,
+        value: Vec<u8>,
+    ) -> Result<(), Reason> {
+        use crate::per_player::{FeedKey, FeedValue, Mode};
+        if !self.store.exists(object) {
+            return Err(self.absent(object));
+        }
+        if !self.members.contains_key(&author) {
+            return Err(Reason::NoPermission);
+        }
+        if self.mode_of(object, component, field).is_none_or(|m| m.mode != Mode::Decoupled) {
+            return Err(invalid());
+        }
+        let desc = self.store.registry().get(component).ok_or_else(invalid)?;
+        let f = desc.fields().get(field as usize).ok_or_else(invalid)?;
+        let len = (f.kind.size() as usize).saturating_mul(f.count as usize);
+        if value.len() != len {
+            return Err(invalid());
+        }
+        let mut row = self.store.get_raw(component, object).ok_or_else(invalid)?.to_vec();
+        row.get_mut(f.offset as usize..f.offset as usize + len).ok_or_else(invalid)?.copy_from_slice(&value);
+        if desc.invalid_field(&row).is_some() {
+            return Err(invalid());
+        }
+        let key = FeedKey { object, component, field, member: author };
+        Arc::make_mut(&mut self.per_player).feed.insert(key, FeedValue { value, frame, index });
+        Ok(())
     }
 
     /// `Unknown`, or `Deleted` if a tombstone names the object.

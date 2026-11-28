@@ -1340,6 +1340,97 @@ across k.
 M1 has no per-player script and no draw system. The manifest carries `mode` from v0, so no ABI change is needed
 for local scripts; draw and `state_at` systems are new kinds.
 
+### 7.4 Per-player fields as a player's input: what M2 builds (U3, @logic-eng) [I, for review; partly built on `logic/u3-feed`]
+
+The user put per-player values in M2 (U3). The rulings are 7.1 point 2 and
+world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
+- Q-A2: a gather counts every member in the world's member list at that frame, in member order. A member who never
+  published counts the base value, and leavers drop out.
+- Q-A3 (a): a shared script's write to a decoupled field sets the base value.
+- Q-A4: eligible fields are script scalar, bool, colour and `Pos` fields, and the engine's look fields.
+- Q-A5: local values live in session memory.
+
+The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @shader-reviewer.
+
+- **Storage.**
+  - **The base value** is the field's slot in the shared row, synchronized and hashed as before.
+  - **Local values** live on their player's machine only, never in the store.
+  - **The feed** holds each member's last published value, with the frame and the agreed-order position at which
+    it was accepted. It is a world table, keyed (object, component, field, member).
+  - **Field modes** are a world table too. A component-wide row comes from a script version's declared modes; an
+    object row comes from a `SetFieldMode` edit. A schema's `#[decoupled]` is only that initial table entry, not
+    part of the version's identity: two versions that differ only in a mode attribute have the same component ids
+    (@shader-reviewer).
+- **Declared modes** (@coordinator-opus's ruling, after @fable-reviewer). A field of pe-sdk's `component!` may carry
+  `#[decoupled]` (the latest value), `#[decoupled(selector)]` (`latest`, `any`, `all`, `sum`, `average`, `min`,
+  `max`, `holder`, `owner`) or `#[desynchronized]`. A schema can't name a player, so it has no member selector.
+  - **The manifest** gets a mode section after the systems, written only when some field has a mode, so every
+    other script keeps its manifest and module bytes (`ABI_VERSION` stays 1): `u32` modes, each `u32` component and
+    `u32` field (manifest indices, ascending), `u8` mode, `u8` selector.
+  - **The commit's `Register`** carries them in a list beside the descriptions, never inside one or in an id. The
+    list has one encoding: strictly ascending by (component, field), each component the `Register`'s own, each field
+    in range, at most 64 rows, no row for synchronized (absence means it), and no member selector. At apply, each
+    row must pass `SetFieldMode`'s field checks (eligible, and a selector that reads the field's kind), or the
+    commit is refused `Invalid`.
+  - **The pending commit** keeps them, appended to its record only when present, until activation. Activation
+    writes them as the components' component-wide rows in place of the old version's.
+  - **A voter** whose build declares other modes fails it the way a description mismatch does (`Refused`); there
+    is no new reason.
+- **`SetFieldMode { id, component, field, mode }`** (pe-world `edit.rs`, tag 12) writes or removes an object row.
+  The mode is decoupled with a selector, desynchronized (locked), or `None`. `None` removes the object row, so the
+  field falls back to its component-wide row. An object can't make one field shared when its component-wide row
+  says otherwise; locking it is the way. The op is refused `Invalid` in five cases:
+  - the field isn't eligible (Q-A4);
+  - the selector doesn't read the field's kind;
+  - the object is a hand or a player body, or is under one;
+  - the version is superseded;
+  - the object already has 16 object rows.
+
+  A protected object needs its owner (`Protected`). When the field ends up not decoupled on the object, its
+  published values there go. The object needn't carry the component: a row set first applies once the component is
+  added, and a row stays when the component is removed. A row on an object without the component counts toward the
+  16, and `Publish` refuses its field, since the object has no value of it to check.
+- **A publish** is its player's signed `Input::Publish { object, component, field, value }` (pe-world `input.rs`,
+  tag 8, a value of 1-64 bytes), validated by pe-world at its frame. It is refused unless the object is live, the
+  author is a member, the field is decoupled on the object, and the value is the field's size. Spliced into the row,
+  it must also pass the row rules: finite floats, a bool of 0 or 1, a valid `Pos`. A later publish of the same field
+  by the same member replaces it, so the frame's last one stays. The feed records its frame, and its index among
+  that frame's applied inputs, which is a function of the agreed log.
+- **Re-key at a commit** (@world-model; built). When a commit re-keys a script's rows:
+  - object mode rows and feed rows of its components move to the new component id if the field still exists with
+    the same name, kind, count and unit (the fields 7.9 copies), and are dropped otherwise;
+  - the new version's declared modes replace the old components' component-wide rows;
+  - a feed row whose field is no longer decoupled on its object afterwards is dropped, so every player's value of a
+    field that became synchronized goes;
+  - the mode rows kept in tombstones are mapped in the same step, so an undelete finds them already re-keyed.
+
+  The re-key report lists every dropped row, and an old declared field the new version no longer declares. A
+  dropped row is not a 7.9 loss and never blocks a commit.
+- **The plain read** (`pe-logic/src/feed.rs`, built): when the runner copies a column in, or answers `pe.get`, each
+  decoupled field holds its selector's result. A desynchronized field holds its base value. The selectors:
+  - latest (default): the greatest (frame, order), or the base value;
+  - any and all, for bools;
+  - sum, average, min and max, for numbers: in member order, integers saturating, floats in a fixed order, and a
+    non-finite result gives the base value;
+  - a named member, the holder or the owner.
+
+  A written row whose per-player field still holds what the runner put there gets its base value back before the
+  comparison, so only a real write sets the base (Q-A3 (a)). Two consequences follow. A write of exactly the value
+  the script read can't be told from no write, so it leaves the base as it was. And the check is per field, not
+  per element: a script that changes one element of a field with a count above 1 (a colour's alpha under `sum`)
+  writes the whole field, so the other elements' gathered values become the base. Columns of components with
+  per-player fields are never skipped on copy-in. The world's tables reach the runner as `StageCtx::per_player`, a
+  read-only snapshot of the state at the stage's start. A published value whose length isn't the field's counts as
+  silence (the world never accepts one). The snapshot looks up an object's owner only when the object has a
+  published value of a field whose selector is the owner, so it never walks a column.
+- **What is sent** (2.4 of the design): the publisher on each machine sends while some active shared script binds
+  the component or names it in `reads_other`. It compares against what it last sent, never against the predicted
+  store. It sends once at a change, then at most every 100 ms while the value keeps changing, then the final value.
+  A replay sends nothing.
+- **External data** (the user): all external information becomes a feed and is read only from a
+  decoupled context. Shared logic sees outside data only through a decoupled field's published value. M2 builds no
+  local access grants (7.2), so its only feeds are players' local values.
+
 ## 8. Positions for script authors (file 17, section 7; M2, U3) [V: built on `logic/u3-pos`, @logic-eng]
 
 The user's rulings: a position cannot be turned into plain numbers except as `pos - ORIGIN`, where

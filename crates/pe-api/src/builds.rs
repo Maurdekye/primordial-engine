@@ -32,6 +32,8 @@ pub struct Built {
     pub sdk: Hash,
     /// The component types it declares, under V's ids.
     pub components: Vec<ComponentDesc>,
+    /// The per-player modes they declare (logic.md 7.4), which the commit's `Register` carries beside them.
+    pub modes: Vec<pe_world::per_player::Declared>,
     pub systems: Vec<String>,
     pub warnings: Vec<Diagnostic>,
     /// The build itself at the pinned job count (logic.md 6.2b), never the time in the queue.

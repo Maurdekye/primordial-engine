@@ -7,9 +7,13 @@
 //!   and a colour's space in the high three bits: [`crate::layout::field_byte`]), `u32 count`, `u32 offset`;
 //! - `u32` systems, each: name, `u8 stage`, `u8 flags` ([`crate::layout::FLAG_CREATES`],
 //!   [`crate::layout::FLAG_PHYSICS`]), `u32` bound, each: component name, `u8 access`; `u32` reads_other, each a
-//!   component name; `u32` emits, each: event name, `u8 once_per_player`.
+//!   component name; `u32` emits, each: event name, `u8 once_per_player`;
+//! - only when some field has a per-player mode (logic.md 7.4), so a script without any keeps its bytes: `u32`
+//!   modes (at least 1), each: `u32 component` and `u32 field` (indices into the lists above, ascending), `u8 mode`
+//!   (1 decoupled, 2 desynchronized), `u8 selector` ([`crate::component::Selector`]'s code; 0 when
+//!   desynchronized).
 
-use crate::component::ComponentInfo;
+use crate::component::{ComponentInfo, FieldMode};
 use crate::layout::{Access, FLAG_CREATES, FLAG_PHYSICS, MANIFEST_MAGIC, SDK_VERSION, Stage, field_byte};
 
 /// One system's declaration.
@@ -108,6 +112,25 @@ pub fn encode(
         for (name, per_player) in s.emits {
             w.str(name);
             w.u8(*per_player as u8);
+        }
+    }
+    let modes = || {
+        (components.iter().enumerate())
+            .flat_map(|(i, c)| c.fields.iter().enumerate().map(move |(j, f)| (i, j, f.mode)))
+            .filter_map(|(i, j, m)| m.map(|m| (i, j, m)))
+    };
+    let n = modes().count();
+    if n > 0 {
+        w.u32(n as u32);
+        for (i, j, m) in modes() {
+            w.u32(i as u32);
+            w.u32(j as u32);
+            let (mode, selector) = match m {
+                FieldMode::Decoupled(s) => (1, s as u8),
+                FieldMode::Desynchronized => (2, 0),
+            };
+            w.u8(mode);
+            w.u8(selector);
         }
     }
     if w.overflow { None } else { Some(w.len) }

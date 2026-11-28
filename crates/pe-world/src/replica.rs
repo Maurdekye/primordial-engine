@@ -213,8 +213,8 @@ impl World {
     /// The root of the current state. A STAND-IN until the BLAKE3 tree (6.2) replaces it behind this call:
     /// `BLAKE3("pe.root.v0" ‖ …)` over the store's state hash (frame, seed, objects, every column and row version)
     /// and every world table pe-world keeps (claims, members, tombstones, the rate, the depth limit, the settings,
-    /// `physics_global`, the input tables and settings of 8.1, the per-player tables), so equal roots mean equal outcomes from here (12.11).
-    /// Deterministic on every machine.
+    /// `physics_global`, the input tables and settings of 8.1, the per-player tables), so equal roots mean equal
+    /// outcomes from here (12.11). Deterministic on every machine.
     /// Its strength for the store is that of the 64-bit `state_hash` inside it: enough against accidents, not
     /// against an adversary, until the tree lands (@chunks-reviewer's Low 3).
     pub fn root(&self) -> Hash {

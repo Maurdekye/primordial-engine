@@ -253,7 +253,11 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
 fn op_object(op: &Op) -> Option<pe_core::ObjectId> {
     use pe_world::edit::Target;
     let t = match op {
-        Op::Delete { id } | Op::SetRow { id, .. } | Op::SetField { id, .. } | Op::RemoveRow { id, .. } => id,
+        Op::Delete { id }
+        | Op::SetRow { id, .. }
+        | Op::SetField { id, .. }
+        | Op::RemoveRow { id, .. }
+        | Op::SetFieldMode { id, .. } => id,
         Op::Reparent { id, .. } => id,
         Op::Copy { source, .. } => source,
         Op::Create { parent, .. } => parent,
