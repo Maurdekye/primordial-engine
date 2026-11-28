@@ -1,0 +1,473 @@
+//! Put-back (pe-world `putback`, the single-pass merge's copy of the records an entry read from O into W): rows,
+//! records, a deleted object brought back, an object O deleted taken from W, parents and places, poses, claims, the
+//! order, scans' whole ranges, and ruling A's detach of W-only objects.
+
+use std::collections::BTreeSet;
+
+use bytes::Bytes;
+use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{Class, Outcome, Reason, SignedEntry};
+use pe_sim::{Component, ComponentId, Transform};
+use pe_world::components::Name;
+use pe_world::edit::{Actor, Op, Precondition, Row, Target, Transaction};
+use pe_world::{BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, perm};
+
+fn oid(k: u128) -> ObjectId {
+    ObjectId::from_u128(k)
+}
+
+fn keys() -> TestKeys {
+    TestKeys::new(3, 2)
+}
+
+fn edit(w: &mut World, b: &mut EntryBuilder, ops: Vec<Op>) {
+    let t =
+        Transaction { inline: vec![], actor: Actor::Person, label: None, preconditions: vec![], ops, blobs: vec![] };
+    let e = b.next(Class::Edit, Frame(1), Bytes::from(t.encode()));
+    let (o, _) = w.apply_edit(Frame(1), &e);
+    assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+}
+
+/// O as it was: roots 1 (holding 2 and 3, in that order) and 5 (holding 6), each with a transform and a name.
+fn base() -> World {
+    let mut w = World::new(1, BlobStore::default());
+    w.set_member(keys().key(0), perm::EDIT);
+    w.set_member(keys().key(1), perm::EDIT);
+    let owner = MemberKey([1; 32]);
+    for (id, parent) in [(1, None), (2, Some(1)), (3, Some(1)), (5, None), (6, Some(5))] {
+        w.create(oid(id), parent.map(oid), owner, GENESIS).expect("created");
+        let at = match parent {
+            Some(_) => Transform::local([0.0, 0.5, id as f64]),
+            None => Transform::at(Pos::ORIGIN.checked_add(Offset([id as f64, 0.0, 0.0])).unwrap()),
+        };
+        w.insert(oid(id), at).expect("transform");
+        let text = w.blobs().put(format!("o{id}").as_bytes());
+        w.insert(oid(id), Name { text }).expect("name");
+    }
+    w
+}
+
+fn claim(w: &World, id: u128) -> Option<Claim> {
+    w.claims().find(|&(o, _)| o == oid(id)).map(|(_, c)| c)
+}
+
+fn rename(w: &mut World, id: u128, to: &str) {
+    let text = w.blobs().put(to.as_bytes());
+    w.insert(oid(id), Name { text }).expect("name");
+}
+
+/// Every record of `ids` either world has: what an object-wide put-back of them reads.
+fn all(o: &World, w: &World, ids: &[u128]) -> Vec<Read> {
+    let mut out = Vec::new();
+    for &k in ids {
+        let x = oid(k);
+        out.extend([Read::Exists(x), Read::Row(x, ComponentId::NODE), Read::Children(x), Read::Claim(x)]);
+        for world in [o, w] {
+            out.extend(world.store().object_rows(x).into_iter().map(|(c, ..)| Read::Row(x, c)));
+        }
+    }
+    out
+}
+
+fn objects(reads: &[Read]) -> BTreeSet<ObjectId> {
+    reads.iter().filter_map(Read::object).collect()
+}
+
+#[test]
+fn rows_and_a_deleted_object_come_back_exactly() {
+    let o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    rename(&mut w, 2, "renamed in W");
+    edit(&mut w, &mut b, vec![Op::Delete { id: Target::Existing(oid(3)) }]);
+    assert!(w.tombstone(oid(3)).is_some());
+    assert_ne!(w.root(), o.root());
+    // 1's record is read because the delete moved its structural version: the parent chain of 3.
+    let put = w.put_back(&o, &all(&o, &w, &[3, 2, 1]), &[]).expect("put back");
+    let fp = put.footprint;
+    assert_eq!(w.root(), o.root(), "W is O again");
+    assert!(w.tombstone(oid(3)).is_none());
+    assert_eq!(fp.created, [oid(3)]);
+    assert!(fp.rows.contains(&(oid(2), Name::ID)));
+    assert_eq!(w.store().children(oid(1)).collect::<Vec<_>>(), [oid(2), oid(3)], "3 back in its place");
+}
+
+#[test]
+fn an_object_o_deleted_goes_from_w_and_its_w_child_becomes_a_root() {
+    let mut o = base();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut w = o.clone();
+    edit(&mut o, &mut b, vec![Op::Delete { id: Target::Existing(oid(6)) }]);
+    w.create(oid(7), Some(oid(6)), MemberKey([1; 32]), GENESIS).expect("created");
+    w.insert(oid(7), Transform::local([0.0, 1.0, 0.0])).expect("transform");
+    let seven = w.store().world_transform(oid(7));
+    let fp = w.put_back(&o, &[Read::Exists(oid(6))], &[]).expect("put back").footprint;
+    assert!(!w.store().exists(oid(6)));
+    assert_eq!(w.tombstone(oid(6)), o.tombstone(oid(6)));
+    assert_eq!(w.store().parent(oid(7)), None, "W's child is orphaned");
+    assert_eq!(w.store().world_transform(oid(7)), seven, "where it was");
+    assert_eq!(fp.removed, [oid(6)]);
+    assert_eq!(fp.reparented, [(oid(7), true)]);
+}
+
+#[test]
+fn only_the_records_read_come_back() {
+    let o = base();
+    let mut w = o.clone();
+    w.insert(oid(1), Transform::at(Pos::ORIGIN.checked_add(Offset([9.0, 0.0, 0.0])).unwrap())).expect("moved");
+    rename(&mut w, 2, "painted in W");
+    // 2's parent link and transform were read: both equal O's already, so nothing changes, and 2 moves with 1.
+    let reads = [Read::Row(oid(2), ComponentId::NODE), Read::Row(oid(2), Transform::ID)];
+    let fp = w.put_back(&o, &reads, &[]).expect("put back").footprint;
+    assert_eq!(fp, Footprint::default());
+    assert_ne!(w.store().world_transform(oid(2)), o.store().world_transform(oid(2)));
+    assert_ne!(w.store().get::<Name>(oid(2)), o.store().get::<Name>(oid(2)), "the name wasn't read: B's stays");
+    // With 1's transform read too, 2 is where O has it, and still B's name.
+    let fp = w.put_back(&o, &[Read::Row(oid(1), Transform::ID)], &[]).expect("put back").footprint;
+    assert_eq!(fp.rows, [(oid(1), Transform::ID)]);
+    assert_eq!(w.store().world_transform(oid(2)), o.store().world_transform(oid(2)));
+    assert_ne!(w.store().get::<Name>(oid(2)), o.store().get::<Name>(oid(2)));
+}
+
+#[test]
+fn a_parent_link_read_takes_the_child_back_to_its_place() {
+    let o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let ops = vec![Op::Reparent {
+        id: Target::Existing(oid(2)),
+        parent: Target::Existing(oid(5)),
+        index: None,
+        keep_world: true,
+    }];
+    edit(&mut w, &mut b, ops);
+    let fp = w.put_back(&o, &all(&o, &w, &[1, 2, 5]), &[]).expect("put back").footprint;
+    assert_eq!(w.store().children(oid(1)).collect::<Vec<_>>(), [oid(2), oid(3)]);
+    assert_eq!(w.store().children(oid(5)).collect::<Vec<_>>(), [oid(6)]);
+    assert_eq!(fp.reparented, [(oid(2), true)]);
+    assert_eq!(w.root(), o.root());
+}
+
+#[test]
+fn a_claim_becomes_o_s() {
+    let mut o = base();
+    let mut w = o.clone();
+    let held = Claim { hand: oid(5), member: MemberKey([2; 32]), since: Frame(0), until: Frame(100) };
+    w.set_claim(oid(2), held).expect("claim");
+    let put = w.put_back(&o, &[Read::Claim(oid(2))], &[]).expect("put back");
+    assert_eq!(claim(&w, 2), None, "B's grab in W ends");
+    assert_eq!(put.released, [(oid(2), held.member)], "and B is told");
+    assert_eq!(put.footprint.grabs, []);
+    o.set_claim(oid(3), held).expect("claim");
+    let put = w.put_back(&o, &[Read::Claim(oid(3))], &[]).expect("put back");
+    assert_eq!(claim(&w, 3), Some(held));
+    assert_eq!(put.footprint.grabs, [oid(3)]);
+    assert_eq!(w.root(), o.root());
+}
+
+#[test]
+fn the_order_of_the_set_does_not_matter() {
+    let o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    rename(&mut w, 6, "renamed in W");
+    edit(&mut w, &mut b, vec![Op::Delete { id: Target::Existing(oid(1)) }]);
+    let mut a = w.clone();
+    let mut z = w.clone();
+    let mut reads = all(&o, &w, &[1, 2, 3, 6, 6]);
+    let fa = a.put_back(&o, &reads, &[]).expect("put back");
+    reads.reverse();
+    let fz = z.put_back(&o, &[], &reads).expect("put back");
+    assert_eq!(a.root(), z.root());
+    assert_eq!(fa, fz);
+    assert_eq!(fa.footprint.created, [oid(1), oid(2), oid(3)], "ancestors first");
+    assert_eq!(a.root(), o.root());
+}
+
+/// An edit by `b`'s member. Each `Name` it writes carries its text inline, as an edit must (3.4).
+fn signed(b: &mut EntryBuilder, preconditions: Vec<Precondition>, ops: Vec<(Op, Option<Vec<u8>>)>) -> SignedEntry {
+    let inline = ops.iter().filter_map(|(_, t)| t.clone()).collect();
+    let ops = ops.into_iter().map(|(op, _)| op).collect();
+    let t = Transaction { inline, actor: Actor::Person, label: None, preconditions, ops, blobs: vec![] };
+    b.next(Class::Edit, Frame(1), Bytes::from(t.encode()))
+}
+
+/// A `SetRow` naming `id` `to`, with the name's bytes for the edit's inline blobs.
+fn rename_op(w: &World, id: u128, to: &str) -> (Op, Option<Vec<u8>>) {
+    let text = w.blobs().put(to.as_bytes());
+    let row = Row { component: Name::ID, instance: 0, bytes: bytemuck::bytes_of(&Name { text }).to_vec() };
+    (Op::SetRow { id: Target::Existing(oid(id)), row }, Some(to.as_bytes().to_vec()))
+}
+
+fn plain(op: Op) -> (Op, Option<Vec<u8>>) {
+    (op, None)
+}
+
+/// One of the others' final entries in the single-pass merge: applied in O with its reads recorded (`R`), then tried
+/// on a copy of W under O's caps, with its reads recorded too (`R_W`). If W's verdict differs, `R ∪ R_W` is put back
+/// from O as it was before the entry, and the entry is applied again in W, which must give O's verdict. Returns `R`,
+/// the put-back if one happened, and O's verdict.
+fn merge_any(o: &mut World, w: &mut World, e: &SignedEntry) -> (Vec<Read>, Option<PutBack>, Outcome) {
+    let before = o.clone();
+    o.record_reads(true);
+    let (theirs, _) = o.apply_edit(Frame(1), e);
+    let reads = o.take_reads();
+    o.record_reads(false);
+    let caps = Caps::of(&theirs);
+    let mut trial = w.clone();
+    trial.record_reads(true);
+    let first = trial.apply_edit_with(Frame(1), e, caps.clone()).0;
+    let w_reads = trial.take_reads();
+    trial.record_reads(false);
+    if first == theirs {
+        *w = trial;
+        return (reads, None, theirs);
+    }
+    let put = w.put_back(&before, &reads, &w_reads).expect("put back");
+    let (again, _) = w.apply_edit_with(Frame(1), e, caps);
+    assert_eq!(again, theirs, "after the put-back W gives O's verdict");
+    (reads, Some(put), theirs)
+}
+
+/// [`merge_any`], for an entry O applies.
+fn merge(o: &mut World, w: &mut World, e: &SignedEntry) -> (Vec<Read>, Option<PutBack>) {
+    let (reads, put, theirs) = merge_any(o, w, e);
+    assert!(matches!(theirs, Outcome::Applied { .. }), "O applies the entry: {theirs:?}");
+    (reads, put)
+}
+
+#[test]
+fn a_stale_precondition_in_w_is_put_back_and_the_entry_applies() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let mine = signed(&mut b, vec![], vec![rename_op(&w, 2, "B's")]);
+    let (mine, _) = w.apply_edit(Frame(1), &mine);
+    assert!(matches!(mine, Outcome::Applied { .. }), "{mine:?}");
+    let guard = Precondition::Version { id: oid(2), component: Name::ID, instance: 0, is: GENESIS };
+    let e = signed(&mut them, vec![guard], vec![rename_op(&o, 2, "C's")]);
+    let (reads, put) = merge(&mut o, &mut w, &e);
+    assert!(put.is_some(), "B's rename made it stale in W");
+    assert!(reads.contains(&Read::Row(oid(2), Name::ID)));
+    let read = objects(&reads);
+    assert!(!read.contains(&oid(5)) && !read.contains(&oid(6)), "bounded: the other root isn't read: {reads:?}");
+    assert_eq!(w.store().get::<Name>(oid(2)), o.store().get::<Name>(oid(2)));
+}
+
+#[test]
+fn an_object_b_deleted_comes_back_for_an_entry_that_needs_it() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    edit(&mut w, &mut b, vec![Op::Delete { id: Target::Existing(oid(3)) }]);
+    let e = signed(&mut them, vec![], vec![rename_op(&o, 3, "C's")]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    assert!(put.is_some());
+    assert!(w.store().exists(oid(3)) && w.tombstone(oid(3)).is_none());
+    assert_eq!(w.store().parent(oid(3)), Some(oid(1)));
+}
+
+#[test]
+fn a_cycle_b_made_is_put_back_through_the_parent_chain() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let under = |id, parent| Op::Reparent {
+        id: Target::Existing(oid(id)),
+        parent: Target::Existing(oid(parent)),
+        index: None,
+        keep_world: true,
+    };
+    edit(&mut w, &mut b, vec![under(1, 6)]);
+    let e = signed(&mut them, vec![], vec![plain(under(5, 2))]);
+    let mut trial = w.clone();
+    assert!(matches!(trial.apply_edit(Frame(1), &e).0, Outcome::Refused { reason: Reason::Cycle, .. }));
+    let (reads, put) = merge(&mut o, &mut w, &e);
+    assert!(put.is_some());
+    let read = objects(&reads);
+    assert!(read.contains(&oid(1)) && read.contains(&oid(2)) && read.contains(&oid(5)), "{reads:?}");
+    assert_eq!(w.store().parent(oid(5)), Some(oid(2)));
+    assert_eq!(w.store().parent(oid(1)), None, "1 was on the chain the entry read, so it is O's again");
+}
+
+#[test]
+fn a_hold_b_has_in_w_is_put_back_for_a_delete() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let held = Claim { hand: oid(5), member: keys().key(0), since: Frame(0), until: Frame(100) };
+    w.set_claim(oid(6), held).expect("B holds 6");
+    let e = signed(&mut them, vec![], vec![plain(Op::Delete { id: Target::Existing(oid(6)) })]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    let put = put.expect("B's hold refused the delete in W");
+    assert_eq!(put.released, [(oid(6), held.member)]);
+    assert!(!w.store().exists(oid(6)));
+    assert_eq!(claim(&w, 6), None);
+}
+
+#[test]
+fn an_entry_with_the_same_verdict_needs_no_put_back() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    rename(&mut w, 6, "B's");
+    let e = signed(&mut them, vec![], vec![rename_op(&o, 2, "C's")]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    assert!(put.is_none());
+    assert_ne!(w.store().get::<Name>(oid(6)), o.store().get::<Name>(oid(6)), "B's own change stays");
+}
+
+/// @design-reviewer's r8 H1: B holds two objects under 1; the final delete's held-subtree scan stops at the first in
+/// W, but while recording it reads them all, so both holds end, and the delete applies. B's unrelated hold on 5,
+/// moved in W, stays as W's.
+#[test]
+fn every_hold_under_a_deleted_object_ends_not_only_the_first() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let held = Claim { hand: oid(9), member: keys().key(0), since: Frame(0), until: Frame(100) };
+    for id in [2, 3, 5] {
+        w.set_claim(oid(id), held).expect("B holds it");
+    }
+    w.insert(oid(5), Transform::at(Pos::ORIGIN.checked_add(Offset([7.0, 0.0, 0.0])).unwrap())).expect("moved");
+    let five = (w.store().get::<Transform>(oid(5)).copied(), w.store().parent(oid(5)));
+    let e = signed(&mut them, vec![], vec![plain(Op::Delete { id: Target::Existing(oid(1)) })]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    let put = put.expect("B's holds refused the delete in W");
+    assert_eq!(put.released, [(oid(2), held.member), (oid(3), held.member)]);
+    assert!(!w.store().exists(oid(1)));
+    assert_eq!(claim(&w, 5), Some(held), "the unrelated hold stays");
+    assert_eq!((w.store().get::<Transform>(oid(5)).copied(), w.store().parent(oid(5))), five, "and where B put it");
+}
+
+/// Case (b) and ruling A: B makes 7 under 1 and holds it. The final delete of 1 reaches 7 as a descendant in W, so 7
+/// is detached, a root where it was, and keeps B's hold; the delete then comes out as in O.
+#[test]
+fn a_w_only_object_under_a_deleted_one_is_detached_and_kept() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    w.create(oid(7), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("created");
+    w.insert(oid(7), Transform::local([0.0, 2.0, 0.0])).expect("transform");
+    let held = Claim { hand: oid(9), member: keys().key(0), since: Frame(0), until: Frame(100) };
+    w.set_claim(oid(7), held).expect("B holds 7");
+    let seven = w.store().world_transform(oid(7));
+    let e = signed(&mut them, vec![], vec![plain(Op::Delete { id: Target::Existing(oid(1)) })]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    let put = put.expect("B's hold on 7 refused the delete in W");
+    assert_eq!(put.detached, [oid(7)]);
+    assert_eq!(put.released, []);
+    assert!(!w.store().exists(oid(1)));
+    assert!(w.store().exists(oid(7)) && w.store().parent(oid(7)).is_none());
+    assert_eq!(w.store().world_transform(oid(7)), seven);
+    assert_eq!(claim(&w, 7), Some(held), "a detached object keeps B's hold");
+}
+
+/// Ruling A's TooDeep case: B builds a chain under 3 past the depth limit, and paints 2. The final reparent of 1
+/// under 6 applies in O; in W the chain makes it too deep, so the chain is detached; B's paint on 2 survives.
+#[test]
+fn a_w_only_chain_that_makes_a_reparent_too_deep_is_detached() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let mut parent = oid(3);
+    // The deepest object sits at the limit's last level in W (1 a root); under 6, 1 sits two levels lower.
+    for k in 0..pe_world::DEPTH_LIMIT as u128 - 2 {
+        let id = oid(1000 + k);
+        w.create(id, Some(parent), MemberKey([1; 32]), GENESIS).expect("created");
+        parent = id;
+    }
+    rename(&mut w, 2, "B's paint");
+    let e = signed(
+        &mut them,
+        vec![],
+        vec![plain(Op::Reparent {
+            id: Target::Existing(oid(1)),
+            parent: Target::Existing(oid(6)),
+            index: None,
+            keep_world: true,
+        })],
+    );
+    let mut trial = w.clone();
+    assert!(matches!(trial.apply_edit(Frame(1), &e).0, Outcome::Refused { reason: Reason::TooDeep { .. }, .. }));
+    let (_, put) = merge(&mut o, &mut w, &e);
+    let put = put.expect("the chain made it too deep in W");
+    assert_eq!(put.detached, [oid(1000)]);
+    assert_eq!(w.store().parent(oid(1)), Some(oid(6)));
+    assert_eq!(w.store().parent(oid(1000)), None);
+    assert_ne!(w.store().get::<Name>(oid(2)), o.store().get::<Name>(oid(2)), "B's paint survives");
+}
+
+/// X deleted by one delete in O and by another in W (@coordinator-opus): B deletes 3, then the others'
+/// delete of 1 takes 1, 2 and 3 in O but only 1 and 2 in W, so 3's tombstones name different deletes. Their final
+/// undelete of 1 restores 1, 2 and 3 in O and 1 and 2 in W. An undelete's verdict lists no objects (`created` is only
+/// a create op's), so the verdicts match: no merge fault and no put-back, and B's own delete of 3 stands in W.
+#[test]
+fn an_object_two_deletes_removed_is_no_merge_fault_and_b_s_delete_stands() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    edit(&mut w, &mut b, vec![Op::Delete { id: Target::Existing(oid(3)) }]);
+    // The delete applied in each copy as it stands (whether the merge itself would put back for it doesn't matter
+    // here: this is the state where the two tombstones differ).
+    let d = signed(&mut them, vec![], vec![plain(Op::Delete { id: Target::Existing(oid(1)) })]);
+    for c in [&mut o, &mut w] {
+        assert!(matches!(c.apply_edit(Frame(1), &d).0, Outcome::Applied { .. }));
+    }
+    for x in [1, 2, 3] {
+        assert!(!o.store().exists(oid(x)) && !w.store().exists(oid(x)), "{x} gone in both");
+    }
+    assert_ne!(o.tombstone(oid(3)).map(|t| t.by), w.tombstone(oid(3)).map(|t| t.by), "different deletes");
+    let u = signed(&mut them, vec![], vec![plain(Op::Undelete { id: oid(1) })]);
+    let (reads, put) = merge(&mut o, &mut w, &u);
+    assert!(reads.contains(&Read::Exists(oid(3))), "the scan read the same delete's tombstone: {reads:?}");
+    assert!(put.is_none(), "the same verdict in W");
+    for x in [1, 2] {
+        assert!(o.store().exists(oid(x)) && w.store().exists(oid(x)), "{x} back in both");
+    }
+    assert!(o.store().exists(oid(3)), "O's undelete restores the same delete's 3");
+    assert!(!w.store().exists(oid(3)) && w.tombstone(oid(3)).is_some(), "B's delete of 3 stands in W");
+}
+
+/// @design-reviewer's H1 on 2450370ac: a delete's tombstone place is a lookup of the object's index, not a walk of
+/// its parent's child list, so B's W-only object beside a deleted, held one stays where B put it. And the put-back
+/// touches nothing else of B's: the held object's own paint survives in W's tombstone, and an unrelated object B
+/// holds, renamed and moved keeps its claim, rows and pose.
+#[test]
+fn a_delete_put_back_leaves_b_s_sibling_paint_and_unrelated_holds_alone() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    // B's W-only plate 7 beside 3 under 1, paint on 3, and a hold on 3.
+    w.create(oid(7), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("created");
+    rename(&mut w, 3, "B's paint");
+    let held = Claim { hand: oid(5), member: keys().key(0), since: Frame(0), until: Frame(100) };
+    w.set_claim(oid(3), held).expect("B holds 3");
+    // Unrelated: B holds 6, renamed it and moved it.
+    rename(&mut w, 6, "B's six");
+    w.insert(oid(6), Transform::local([0.0, 2.0, 6.0])).expect("moved");
+    let six = Claim { hand: oid(5), member: keys().key(0), since: Frame(0), until: Frame(100) };
+    w.set_claim(oid(6), six).expect("B holds 6");
+    let (name6, pose6) = (w.store().get::<Name>(oid(6)).copied(), w.store().get::<Transform>(oid(6)).copied());
+    let e = signed(&mut them, vec![], vec![plain(Op::Delete { id: Target::Existing(oid(3)) })]);
+    let (reads, put) = merge(&mut o, &mut w, &e);
+    let put = put.expect("B's hold refused the delete in W");
+    assert!(!reads.contains(&Read::Children(oid(1))), "the place is a lookup: {reads:?}");
+    assert!(put.detached.is_empty(), "{put:?}");
+    assert_eq!(w.store().parent(oid(7)), Some(oid(1)), "B's plate stays on 1");
+    assert_eq!(put.released, [(oid(3), held.member)]);
+    assert!(!w.store().exists(oid(3)));
+    let name_row = |t: &pe_world::Tombstone| t.rows.iter().find(|(c, ..)| *c == Name::ID).map(|r| r.1.clone());
+    assert_ne!(
+        w.tombstone(oid(3)).and_then(name_row),
+        o.tombstone(oid(3)).and_then(name_row),
+        "B's paint survives in W's tombstone"
+    );
+    assert_eq!(claim(&w, 6), Some(six));
+    assert_eq!((w.store().get::<Name>(oid(6)).copied(), w.store().get::<Transform>(oid(6)).copied()), (name6, pose6));
+}

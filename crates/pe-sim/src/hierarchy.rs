@@ -127,7 +127,28 @@ impl SimStore {
         self.node(id).parent.some()
     }
 
+    /// `id`'s place among `parent`'s children, or `None` if it isn't one. A place lookup, not a walk of the child
+    /// list: only `id`'s own `Node` row is noted as read (the single-pass merge's ruling A detaches what a walk
+    /// reached, and an index decides no verdict; @design-reviewer).
+    pub fn index_in(&self, parent: ObjectId, id: ObjectId) -> Option<usize> {
+        self.note(crate::StoreRead::Row(ComponentId::NODE, id));
+        let quiet = |x: ObjectId| -> Node {
+            self.row_quiet(ComponentId::NODE, x).map_or(Node::ROOT, |b| *bytemuck::from_bytes(b))
+        };
+        let mut at = quiet(parent).first_child;
+        let mut i = 0;
+        while let Some(c) = at.some() {
+            if c == id {
+                return Some(i);
+            }
+            at = quiet(c).next_sibling;
+            i += 1;
+        }
+        None
+    }
+
     pub fn children(&self, id: ObjectId) -> Children<'_> {
+        self.note(crate::StoreRead::Children(id));
         Children { store: self, next: self.node(id).first_child }
     }
 

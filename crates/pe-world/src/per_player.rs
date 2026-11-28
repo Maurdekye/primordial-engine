@@ -302,6 +302,25 @@ pub(crate) fn bury(tables: &mut std::sync::Arc<Tables>, stones: &mut [(ObjectId,
     }
 }
 
+/// A put-back's copy of one object's rows of both tables (`crate::putback`): its object-scope mode rows and its feed
+/// values become `from`'s, or none. A component-wide row is the component's and stays. No copy of the tables if
+/// nothing differs.
+pub(crate) fn copy_object(tables: &mut std::sync::Arc<Tables>, from: &Tables, x: ObjectId) {
+    let modes = |t: &Tables| -> Vec<(ModeKey, ModeRow)> {
+        t.modes.iter().filter(|(k, _)| k.object == Some(x)).map(|(k, r)| (*k, *r)).collect()
+    };
+    let feed = |t: &Tables| -> Vec<(FeedKey, FeedValue)> {
+        t.feed.iter().filter(|(k, _)| k.object == x).map(|(k, v)| (*k, v.clone())).collect()
+    };
+    if modes(tables) == modes(from) && feed(tables) == feed(from) {
+        return;
+    }
+    let t = std::sync::Arc::make_mut(tables);
+    t.drop_object(x);
+    t.modes.extend(modes(from));
+    t.feed.extend(feed(from));
+}
+
 /// An undelete puts an object's mode rows back from its tombstone.
 pub(crate) fn unbury(tables: &mut std::sync::Arc<Tables>, modes: &[(ModeKey, ModeRow)]) {
     if modes.is_empty() {
