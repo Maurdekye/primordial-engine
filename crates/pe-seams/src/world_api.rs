@@ -587,7 +587,9 @@ pub enum Keep {
     LocalPose,
 }
 
-pub type ComponentValues = BTreeMap<String, BTreeMap<String, Json>>;
+/// A create's components: each one's fields, or `null` for none. Only `Body` takes `null`, which turns physics off
+/// (S6 v1.14; api.md 5.3).
+pub type ComponentValues = BTreeMap<String, Option<BTreeMap<String, Json>>>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]

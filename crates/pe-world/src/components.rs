@@ -111,6 +111,12 @@ pub struct Shape {
     pub mesh: BlobRef,
 }
 
+impl Shape {
+    /// The density of a shape whose author gives none (kg/m^3): the templates' (`preset::TEMPLATE_DENSITY`), so a
+    /// shape made through the API weighs what a spawned one does (api.md 5.3; @world-model).
+    pub const DEFAULT_DENSITY: f32 = 300.0;
+}
+
 impl Component for Shape {
     const ID: ComponentId = ids::SHAPE;
     const NAME: &'static str = "Shape";
@@ -147,6 +153,48 @@ pub struct Body {
     pub may_sleep: u8,
     pub grabbable: u8,
     pub _pad: u8,
+}
+
+impl Body {
+    /// The game's default body (user: "everything is physics enabled by default"; api.md 5.3): what a
+    /// shape made through the API or a script gets unless its author turns physics off ([`crate::default_body`]),
+    /// and what the templates carry. A body given in part is filled from it.
+    pub const DYNAMIC_DEFAULT: Body = Body {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        restitution: 0.0,
+        linear_damping: 0.1,
+        angular_damping: 0.3,
+        rolling_resistance: 0.05,
+        gravity_scale: 1.0,
+        bullet: 0,
+        may_sleep: 1,
+        grabbable: 1,
+        _pad: 0,
+    };
+
+    /// The default static body: a mesh's (a mesh has no mass, and never collides with another mesh), and the
+    /// presets' floors, walls and course. It collides and never moves, so it has no gravity or damping, and it isn't
+    /// grabbable (@coordinator-opus).
+    pub const STATIC_DEFAULT: Body = Body {
+        kind: body_kind::STATIC,
+        friction: 0.6,
+        restitution: 0.0,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        rolling_resistance: 0.0,
+        gravity_scale: 0.0,
+        bullet: 0,
+        may_sleep: 0,
+        grabbable: 0,
+        _pad: 0,
+    };
+
+    /// The default for a body of `kind`: [`Body::STATIC_DEFAULT`] for a static one, otherwise
+    /// [`Body::DYNAMIC_DEFAULT`] with that kind.
+    pub const fn default_of(kind: u32) -> Body {
+        if kind == body_kind::STATIC { Body::STATIC_DEFAULT } else { Body { kind, ..Body::DYNAMIC_DEFAULT } }
+    }
 }
 
 impl Component for Body {

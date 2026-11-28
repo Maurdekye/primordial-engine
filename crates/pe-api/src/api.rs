@@ -2777,6 +2777,12 @@ mod tests {
             // Not content at all.
             let junk = put_op("pe1c:00".into(), json!({}));
             assert_eq!(a.apply(&c, junk, &dry).unwrap().refusal.map(|r| r.code), Some(RefusalCode::Invalid));
+            // `null` turns physics off only in a create: an insert's components add or drop no rows.
+            let top = starter.tops().next().unwrap();
+            let off = put_op(starter.subtree(top, &reg).unwrap().to_text(), json!({"components": {"Body": null}}));
+            let o = a.apply(&c, off, &dry).unwrap();
+            assert_eq!(o.refusal.as_ref().map(|r| r.code), Some(RefusalCode::Invalid), "{label}: {o:?}");
+            assert!(o.refusal.unwrap().message.contains("can't be null"), "{label}");
         }
         // A folder can't go into the plane: it has no `Folder` component.
         let mut b = Builder::default();

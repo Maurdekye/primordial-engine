@@ -417,7 +417,8 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
 `$ref`s become `New(k)` targets.
 
 - **`add` never replaces by surprise** (S6 v1.10; F6 of the M1 redo, coordinator after
-  @astra-deliberator and @fable-reviewer). `add` writes a whole row: the fields given, every other field zero.
+  @astra-deliberator and @fable-reviewer). `add` writes a whole row: the fields given, every other field zero, or
+  its default for a `Body` or `Shape` (below).
   - On a component the object already has, it is refused as `invalid`, before anything is built. "Already has"
     means the row as the op would find it: a preset's or template's, one a copy brought, or one an earlier op of
     the same change added or removed.
@@ -429,10 +430,42 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
     re-send (9.4), so of two plain adds racing, the second is refused (`stale_version`, "Someone added a … component
     to this object since you read it") rather than overwriting the first. After a `remove` in the same change, the
     guard is the removed row's version, so a stale remove can't turn the `add` into an overwrite.
-  - `replace: true` replaces the component if it is there (adds it if not): the fields not given become zero. The
+  - `replace: true` replaces the component if it is there (adds it if not): the fields not given become zero (a
+    `Body`'s and a `Shape`'s, their defaults). The
     outcome's `diff.set` lists each field it changes, `before` and `after` (other edits' field diffs: not yet),
     and an undo restores the old row.
   - `attach` is unchanged.
+- **Physics on by default** (S6 v1.14; user, "everything is physics enabled by default in the game
+  (can still be turned off explicitly)"; rulings @coordinator-opus, with
+  @fable-reviewer's and @world-model's points). pe-api decides it when it maps the change, with pe-world's
+  `default_body::bodies` (the one policy, which pe-logic's command buffer also calls for a script's plain create),
+  and writes the Body rows into the entry, so no machine decides it again and pe-world applies only what it is
+  given:
+  - A `create` whose object has a `Shape`, or whose objects made in the same change under it have shapes, and that
+    gets no `Body` and has none above it, gets the default body: `Body::DYNAMIC_DEFAULT` (dynamic, friction 0.6,
+    damping 0.1 and 0.3, rolling 0.05, gravity 1, may sleep, grabbable) for a sphere, capsule, box or hull, or
+    `Body::STATIC_DEFAULT` (static, friction 0.6, not grabbable) when one of those shapes is a mesh, since a mesh
+    has no mass and never collides with another mesh.
+  - One change that makes a model of parts makes one body: the default goes on the topmost made object, and the parts
+    join its compound. Objects made by separate changes are separate bodies.
+  - A shape made under an object that has a body (made in the same change, or already there) joins that body, so
+    it gets none of its own: under a static body, the compound stays static.
+  - A `Shape` or `Body` that an `add` in the same change puts on a made object counts as if the create had given
+    it. An `add` of a `Shape` in a later change adds no body by itself: give one with it. Reparenting never adds or
+    drops a body.
+  - **Off:** `"Body": null` in a `create`'s `components` makes the object with no body (no other component takes
+    `null`). With no body above, its made children decide for themselves. If a body would still take its shape in
+    (one above it, or the one its parent gets by default), the change is refused as `invalid`, naming both: turn
+    physics off there too. `"Body": {"kind": 0}` instead makes it static: it collides, and never moves.
+  - A `create` from a template, and a `duplicate`, keep their source's rows as they are: the templates carry their
+    own bodies (`"Body": null` with a `template` is refused). Under an object inside such a copy made in the same
+    change, nothing is added by default; give a `Body`.
+  - **Defaults for the fields not given:** a `Body` given in part (in a `create` or an `add`) is filled from its
+    kind's default (dynamic when it gives no `kind`), and a `Shape` from the templates' density
+    (`Shape::DEFAULT_DENSITY`, 300 kg/m³), not from zeros: `{"Body": {"kind": 2}}` falls, rolls and can be grabbed.
+  - Raw pe-world transactions (the presets, imports below pe-api) get no default: they are exactly what their maker
+    wrote. The presets already follow it: their movable objects are dynamic, and their floors, walls and course
+    static.
 - **Blob fields and names** (S6 v1.11; the M1 recordings' `create`s copied a query's output, `"material": null` and
   `"Name": {"text": …}` included, and were refused as "not wired"):
   - a blob field (a mesh, a hull, a material) takes (W7, @xr-eng's option (a) for .obj import;
@@ -488,7 +521,7 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
   `"world_origin"`, an object or an exact `"pos"`, never `"parent"` (4.4).
 - The top starts at its parent's origin, with its stored rotation and scale. `components` are field writes on it, as
   on a template's copy, so `{"Transform": {"position": …}}` places it; they add no rows (a field of a component the
-  top lacks is refused as for `set`).
+  top lacks is refused as for `set`), and a component given as `null` is refused as `invalid`.
 - **Physics:** an insert does not apply physics-on-by-default (@coordinator-opus's ruling, with @fable-reviewer): content
   keeps its rows exactly, so a take-out round-trips, and an object without a `Body` in the content stays without one
   (physics off). Content carries no physics-off marker. To turn physics on at take-out, follow the insert with an `add`
@@ -1292,6 +1325,8 @@ advice):
   - **S6 v1.13** (My Domain's take-out, @domain-eng; @coordinator-opus, C8): `Op::Insert { as, parent, root,
     content, components }`, new objects from pe-world's content in its `pe1c:` text form (5.3.1a); exactly one of
     `parent` and `root: true`.
+  - **S6 v1.14** (physics on by default, the coordinator's rulings): `ComponentValues` is
+    `BTreeMap<String, Option<BTreeMap<String, Json>>>`, so a `create`'s `components` may give `"Body": null` (5.3).
 
 ## 12. Open points, and whose they are
 

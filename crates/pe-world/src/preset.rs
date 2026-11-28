@@ -248,7 +248,7 @@ pub const BODY_SHAPE_HALF: f32 = 0.6;
 pub const BODY_SHAPE_UP: f64 = 0.85;
 pub const BODY_SHAPE_COLOR: [f32; 4] = [0.35, 0.55, 0.85, 1.0];
 /// The templates' density, kg/m³: a 0.2 m box is 2.4 kg, light enough to throw and heavy enough to stack.
-pub const TEMPLATE_DENSITY: f32 = 300.0;
+pub const TEMPLATE_DENSITY: f32 = Shape::DEFAULT_DENSITY;
 /// The template box's half extent, in metres.
 pub const BOX_HALF: f32 = 0.1;
 /// The template sphere's radius, in metres.
@@ -327,17 +327,7 @@ fn dynamic_body() -> Row {
 }
 
 fn dynamic_body_with(friction: f32) -> Row {
-    row(Body {
-        kind: body_kind::DYNAMIC,
-        friction,
-        linear_damping: 0.1,
-        angular_damping: 0.3,
-        rolling_resistance: 0.05,
-        gravity_scale: 1.0,
-        may_sleep: 1,
-        grabbable: 1,
-        ..Body::default()
-    })
+    row(Body { friction, ..Body::DYNAMIC_DEFAULT })
 }
 
 fn template_shape(kind: u32, size: [f32; 3]) -> Row {
@@ -464,10 +454,7 @@ fn name(blobs: &BlobStore, used: &mut Vec<BlobRef>, text: &str) -> Row {
 }
 
 fn static_box(half: [f32; 3]) -> [Row; 2] {
-    [
-        row(Body { kind: body_kind::STATIC, friction: 0.6, ..Body::default() }),
-        row(Shape { kind: shape_kind::BOX, density: 1.0, size: half, ..Shape::default() }),
-    ]
+    [row(Body::STATIC_DEFAULT), row(Shape { kind: shape_kind::BOX, density: 1.0, size: half, ..Shape::default() })]
 }
 
 fn colour(base: [f32; 3]) -> Row {

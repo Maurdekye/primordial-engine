@@ -15,6 +15,7 @@ mod apply;
 pub mod branch;
 pub mod components;
 pub mod content;
+pub mod default_body;
 pub mod edit;
 mod import;
 pub mod inline;
