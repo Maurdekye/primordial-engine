@@ -31,6 +31,7 @@ fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
 }
 
 #[test]
+#[ignore = "a timing control: run alone, release, by the clean-run procedure (a loaded machine slows the unpaced A until the merge catches it)"]
 fn a_chase_against_a_flat_out_loop_never_converges() {
     // The chase's own control: an unpaced A steps as fast as the merge does, so the merged state never reaches it,
     // and the run says so at its bound instead of hanging.
