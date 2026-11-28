@@ -348,7 +348,7 @@ pub enum Fault {
     /// wasmtime's own stack check fired before the depth meter: `max_wasm_stack` is below what the depth limit
     /// allows on this machine. A local fault (a configuration bug), never world state.
     HostStack,
-    /// Any other trap, by wasmtime's description.
+    /// A host-service argument refusal or another trap reported by wasmtime.
     Other(String),
 }
 

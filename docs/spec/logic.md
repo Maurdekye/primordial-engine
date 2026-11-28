@@ -304,7 +304,8 @@ In `system!`, `reads: [Hand, Pose, MyComponent]` declares the cross-object reads
 returns the populated part of the caller's buffer. Both SDK methods fault on an undeclared component. The
 query's centre pointer names the bound object for that row. Each result is 32 bytes: a 16-byte object id, three
 `f32` offset coordinates in the centre's own space, then the world-space distance as an `f32`. The runner
-compares squared world-space distances in `f64` before converting the results.
+compares squared world-space distances in `f64` before converting the results. A zero axis in the centre's
+scale gives the corresponding local offset coordinate its IEEE division result (infinity or NaN).
 
 The runner builds a grid for each queried component on first use in a system, from the call's input snapshot.
 Buffered writes and commands from the same call are invisible to these reads. Fuel covers snapshot and index

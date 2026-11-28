@@ -457,7 +457,7 @@ pub struct EngineComponent {
 }
 
 /// The engine components a script may name (3.2): read any, write only those marked.
-pub const ENGINE_COMPONENTS: [EngineComponent; 10] = [
+pub const ENGINE_COMPONENTS: [EngineComponent; 11] = [
     EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
     EngineComponent { name: "pe.Light", id: ids::LIGHT, scripts_may_write: true },
     EngineComponent { name: "pe.Appearance", id: ids::APPEARANCE, scripts_may_write: true },
