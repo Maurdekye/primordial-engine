@@ -39,7 +39,7 @@ annotate() {  # step name, exit code, log: the failed step, with its failing tes
   # annotation (GitHub keeps 10 per workflow step, and this script is one step). Its lines are joined with %0A, the
   # escaped newline; a property's value may hold no comma or colon unescaped, so the title has neither.
   [ "${GITHUB_ACTIONS:-}" = true ] || return 0
-  local errors tests lines panics linker
+  local errors tests bins lines panics linker
   # Errors with their place, then failing tests by name, each line once: an error that many tests hit (a crate that
   # can't be built) would otherwise fill the annotation. The errors come first because each failed test binary has
   # one ("error: test failed, to rerun pass ..."), so every binary that failed is named inside what GitHub keeps,
@@ -51,6 +51,25 @@ annotate() {  # step name, exit code, log: the failed step, with its failing tes
     e && /^ +--> / { print }
     { e = 0 }' | awk '!seen[$0]++' | cut -c1-300 | head -40)
   tests=$(grep -E "^test .* FAILED$" "$3" | tr -d "$cr" | awk '!seen[$0]++' | head -40)
+  # Then, for scripts/ci_status.py's tests= lines, each test binary's own failures: "failed: <binary> <test>" for
+  # each failed test and "result: <binary> <n>" for libtest's "test result: FAILED. ... <n> failed" summary, the
+  # binary named by the stem of the file in cargo's "Running ... (<file>)" line (pe_logic, sessions), or
+  # doctest:<crate> after "Doc-tests <crate>", and "rerun: <cargo's arguments>" for each binary cargo reports as
+  # failed, with their count last ("reruns: <n>"): the errors above are capped at 40 lines, which compile_fail
+  # doctests' errors can fill (design-reviewer's M1b), and a cut list ends without its count. A binary that cargo
+  # reports as failed with no summary crashed (an abort, a stack overflow, a signal) before libtest could report:
+  # ci_status explains no run with one.
+  bins=$(tr -d "$cr" < "$3" | awk '
+    /^ *Running .*\(.*\)$/ {
+      f = $0; sub(/^.*\(/, "", f); sub(/\)$/, "", f); gsub(/\\/, "/", f); n = split(f, parts, "/"); b = parts[n]
+      sub(/\.exe$/, "", b); sub(/-[0-9a-f]+$/, "", b); next
+    }
+    /^ *Doc-tests [A-Za-z0-9_-]+$/ { b = "doctest:" $NF; next }
+    /^test .* \.\.\. FAILED$/ { t = $0; sub(/^test /, "", t); sub(/ \.\.\. FAILED$/, "", t); print "failed: " b " " t; next }
+    /^test result: FAILED\./ { if (match($0, /[0-9]+ failed/)) print "result: " b " " substr($0, RSTART, RLENGTH - 7); next }
+    /^error: test failed, to rerun pass `.*`$/ { r = $0; sub(/^[^`]*`/, "", r); sub(/`$/, "", r); print "rerun: " r; nr++ }
+    END { print "reruns: " nr + 0 }' |
+    cut -c1-300 | head -60)
   # Then each failing test's panic or error, from libtest's "failures:" section: it opens with "failures:", holds
   # a "---- <test> stdout ----" block for each failed test, and closes with a second "failures:" over their names.
   # A passing test's output (--show-output) comes under "successes:" instead, so a should_panic test's panic, which
@@ -93,7 +112,7 @@ annotate() {  # step name, exit code, log: the failed step, with its failing tes
     /^          [^ ]/ { if (!skip) print "linker: " substr($0, 11); next }
     /^ *$/ || /^  \|/ { next }
     { lk = 0 }' | awk '!seen[$0]++' | cut -c1-300 | head -10)
-  lines=$(printf '%s\n%s\n%s\n%s\n' "$linker" "$errors" "$tests" "$panics" | sed '/^$/d' | sed 's/%/%25/g' |
+  lines=$(printf '%s\n%s\n%s\n%s\n%s\n' "$linker" "$errors" "$bins" "$tests" "$panics" | sed '/^$/d' | sed 's/%/%25/g' |
     awk '{ printf "%s%%0A", $0 }')
   echo "::error title=tier 2 $where $1::the step failed (exit $2)%0A$lines"
 }

@@ -476,6 +476,88 @@ ci ci-cache-failure-without-jobs-judged no-jobs.json 1 \
 ci ci-cache-failure-without-jobs-not-kept no-jobs-gone.json 3 "^ci_status: GitHub can't be read" "$tmp/c7.json"
 ci ci-cache-startup-failure-judged no-start.json 1 "^ci_status: tier 2 RED: run 424293 \(startup_failure\) " "$tmp/c8.json"
 ci ci-cache-startup-failure-kept no-start-gone.json 1 "^ci_status: tier 2 RED: run 424293 \(startup_failure\) " "$tmp/c8.json"
+# A `tests=` line in tier2_explained.txt (`<run id> tests=<package>::<test>,... -- <reason>`) also explains a later
+# red run whose red jobs fail only the tests it names, read from the jobs' error annotations (scripts/tier2.sh's
+# "failed:" and "result:" lines per test binary), while no green run came between (pushes made before the fix
+# reached the public main). It explains nothing when a red job's failures can't all be put down to named tests:
+# a failed step naming no test binary, a binary with no summary (it crashed), a build error, a count that doesn't
+# match, an annotation that may have been cut, an annotation from before those lines; nor when a test it doesn't
+# name fails too, when a green run came between, when its run isn't in the listing, when its names lack the
+# package, or when the line names no tests.
+ann_job() {  # name, conclusion, annotations file (under $fx): one started job whose check run has those annotations
+  printf '{"name":"%s","conclusion":"%s","runner_name":"GitHub Actions 1","steps":[{"name":"Run","conclusion":"%s"}],"check_run_url":"%s/check-%s"}' \
+    "$1" "$2" "$2" "$fxu" "$3"
+}
+ann_file() {  # annotations file, then one "title|message" per failure annotation (message: \n for line breaks)
+  local f=$1 t out="" sep=""; shift
+  for t in "$@"; do
+    out="$out$sep{\"annotation_level\":\"failure\",\"title\":\"${t%%|*}\",\"message\":\"${t#*|}\"}"; sep=","
+  done
+  mkdir -p "$fx/check-$f"; printf '[%s]' "$out" > "$fx/check-$f/annotations"
+}
+runner_line="|Process completed with exit code 1."
+step_ok="tier 2 linux-x64 others-debug|the step failed (exit 101)"
+bq='`'
+rr_logic="error: test failed, to rerun pass ${bq}-p pe-logic --lib${bq}\nrerun: -p pe-logic --lib"
+rr_app="error: test failed, to rerun pass ${bq}-p pe-app --test sessions${bq}\nrerun: -p pe-app --test sessions"
+r1="reruns: 1"; r2="reruns: 2"
+ann_file lx-b "$step_ok\n$rr_logic\n$r1\nfailed: pe_logic mod::t_b\nresult: pe_logic 1\ntest mod::t_b ... FAILED\nthread panicked" "$runner_line"
+ann_file mac-a "$step_ok\n$rr_app\n$r1\nfailed: sessions t_a\nresult: sessions 1\ntest t_a ... FAILED" "$runner_line"
+ann_file mac-ac "$step_ok\n$rr_app\n$r1\nfailed: sessions t_a\nfailed: sessions t_c\nresult: sessions 2"
+ann_file lx-clippy "tier 2 linux-x64 clippy|the step failed (exit 101)\nerror: this could be written as..."
+ann_file lx-crash "$step_ok\n$rr_logic\n$rr_app\n$r2\nfailed: pe_logic mod::t_b\nresult: pe_logic 1"
+ann_file lx-build "$step_ok\n$rr_logic\n$r1\nerror[E0425]: cannot find value\nerror: could not compile ${bq}pe-net${bq} (lib) due to 1 previous error\nfailed: pe_logic mod::t_b\nresult: pe_logic 1"
+ann_file lx-old "$step_ok\nerror: test failed, to rerun pass ${bq}-p pe-logic --lib${bq}\ntest mod::t_b ... FAILED"
+ann_file lx-count "$step_ok\n$rr_logic\n$r1\nfailed: pe_logic mod::t_b\nresult: pe_logic 2"
+# M1b: a crashed binary whose rerun line the errors cap dropped still counts ("reruns: 2", one listed).
+ann_file lx-cut "$step_ok\n$rr_logic\n$r2\nfailed: pe_logic mod::t_b\nresult: pe_logic 1"
+long=$(printf 'x%.0s' $(seq 1 4000))
+ann_file mac-long "$step_ok\n$rr_app\n$r1\nfailed: sessions t_a\nresult: sessions 1\n$long"
+cover_jobs() {  # run id, then annotation files: one red job per file, and a passing windows job
+  local id=$1 out="" f n=0; shift
+  for f in "$@"; do out="$out$(ann_job "tier 2, platform-$n" failure "$f"),"; n=$((n + 1)); done
+  printf '{"total_count":%s,"jobs":[%s{"name":"tier 2, windows-x64","conclusion":"success","runner_name":"GitHub Actions 1","steps":[{"name":"Run","conclusion":"success"}]}]}' \
+    "$(($# + 1))" "$out" > "$fx/jobs-$id.json"
+}
+jobs_json 424300 "tier 2, linux-x64|failure|1"; jobs_json 424309; jobs_json 424308 "tier 2, linux-x64|success|1"
+cover_jobs 424301 lx-b mac-a; cover_jobs 424302 lx-b mac-ac; cover_jobs 424303 lx-clippy mac-a
+cover_jobs 424304 lx-b mac-long; cover_jobs 424305 lx-crash; cover_jobs 424306 lx-build; cover_jobs 424307 lx-old
+cover_jobs 424310 lx-count; cover_jobs 424311 lx-cut
+for k in 424301 424302 424303 424304 424305 424306 424307 424310 424311; do
+  printf '{"workflow_runs":[%s,%s,%s]}\n' "$(run_json $k failure)" "$(run_json 424309 cancelled)" \
+    "$(run_json 424300 failure)" > "$fx/cover-$k.json"
+done
+printf '{"workflow_runs":[%s,%s,%s]}\n' "$(run_json 424301 failure)" "$(run_json 424308 success)" \
+  "$(run_json 424300 failure)" > "$fx/cover-green-between.json"
+printf '{"workflow_runs":[%s,%s]}\n' "$(run_json 424301 failure)" "$(run_json 424309 cancelled)" > "$fx/cover-unlisted.json"
+echo "424300 tests=pe-app::t_a,pe-logic::mod::t_b -- t_a and mod::t_b fail until the fix" > "$tmp/explained-tests.txt"
+echo "424300 -- t_a and mod::t_b fail until the fix" > "$tmp/explained-plain.txt"
+echo "424300 tests=t_a,mod::t_b -- the same tests, not qualified by package" > "$tmp/explained-bare.txt"
+cx() {  # name, listing file, explained file, wanted exit, regex its last line must match
+  local name=$1 rc
+  PE_CI_RUNS_URL="$fxu/$2" "$py" -I "$tmp/ci_status.py" --check "$3" > "$tmp/$name.log" 2>&1
+  rc=$?
+  if [ "$rc" = "$4" ] && tail -1 "$tmp/$name.log" | grep -Eq -- "$5"; then
+    pass=$((pass + 1)); echo "test_gate: ok   $name (ci_status exit $rc)"
+  else
+    bad=$((bad + 1)); echo "test_gate: BAD  $name (ci_status exit $rc, wanted $4 and /$5/)"; sed 's/^/    /' "$tmp/$name.log"
+  fi
+}
+cx ci-tests-line-covers-a-later-run cover-424301.json "$tmp/explained-tests.txt" 0 \
+  "^ci_status: tier 2 failure in run 424301, explained in explained-tests\.txt by run 424300's tests line: it fails only pe-app::t_a, pe-logic::mod::t_b, and no green run came since$"
+cx ci-tests-line-not-another-test cover-424302.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424302 "
+cx ci-tests-line-not-a-step-without-tests cover-424303.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424303 "
+cx ci-tests-line-not-a-cut-annotation cover-424304.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424304 "
+cx ci-tests-line-not-a-crashed-binary cover-424305.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424305 "
+cx ci-tests-line-not-a-build-error cover-424306.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424306 "
+cx ci-tests-line-not-an-old-annotation cover-424307.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424307 "
+cx ci-tests-line-not-a-count-mismatch cover-424310.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424310 "
+cx ci-tests-line-not-a-dropped-rerun-line cover-424311.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424311 "
+cx ci-tests-line-not-past-a-green cover-green-between.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424301 "
+cx ci-tests-line-not-unlisted cover-unlisted.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424301 "
+cx ci-tests-line-names-need-the-package cover-424301.json "$tmp/explained-bare.txt" 1 "^ci_status: tier 2 RED: run 424301 "
+cx ci-plain-line-covers-only-its-run cover-424301.json "$tmp/explained-plain.txt" 1 "^ci_status: tier 2 RED: run 424301 "
+cx ci-tests-line-ignores-an-unrelated-run red.json "$tmp/explained-tests.txt" 1 "^ci_status: tier 2 RED: run 424242 "
 # The token (--token-file), first in ci_status.py's own functions: it goes to GitHub's API over https and to no other
 # address, rides in a header a redirect doesn't carry on, is read from its file with a byte-order mark and blanks
 # around it (anything else is no token, noted without its text), and is dropped when GitHub refuses it (HTTP 401 or
@@ -746,6 +828,43 @@ if [ "$(n_of ann-link.txt 'linker: rust-lld: error: out of memory')" = 1 ] \
   pass=$((pass + 1)); echo "test_gate: ok   tier2-annotation-has-what-the-linker-said"
 else
   bad=$((bad + 1)); echo "test_gate: BAD  tier2-annotation-has-what-the-linker-said"; sed 's/^/    /' "$tmp/ann-link.txt"
+fi
+# Per test binary, for ci_status's tests= lines: "failed: <binary> <test>" and "result: <binary> <n>", the binary
+# named by the file in cargo's "Running" line (a Windows path too). A binary that crashed before libtest's summary
+# gets no "result:" line, so ci_status explains no run with it (design-reviewer's M1).
+cat > "$tmp/t2-bins.log" << 'EOF'
+     Running unittests src/lib.rs (target\debug\deps\pe_logic-0123456789abcdef.exe)
+
+running 2 tests
+test build::tests::a_killed_build_takes_its_whole_process_tree ... FAILED
+test build::tests::ok_one ... ok
+
+failures:
+
+---- build::tests::a_killed_build_takes_its_whole_process_tree stdout ----
+thread 'x' panicked at crates/pe-logic/src/build.rs:988:9:
+the grandchild outlived the kill
+
+failures:
+    build::tests::a_killed_build_takes_its_whole_process_tree
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/sessions.rs (target/debug/deps/sessions-fedcba9876543210)
+
+running 1 test
+
+thread 'main' has overflowed its stack
+error: test failed, to rerun pass `-p pe-logic --lib`
+error: test failed, to rerun pass `-p pe-app --test sessions`
+EOF
+ann "$tmp/t2-bins.log" > "$tmp/ann-bins.txt"
+if [ "$(n_of ann-bins.txt 'failed: pe_logic build::tests::a_killed_build_takes_its_whole_process_tree')" = 1 ] \
+  && [ "$(n_of ann-bins.txt 'result: pe_logic 1')" = 1 ] && ! grep -q "^result: sessions" "$tmp/ann-bins.txt" \
+  && [ "$(n_of ann-bins.txt 'rerun: -p pe-app --test sessions')" = 1 ] && [ "$(n_of ann-bins.txt 'reruns: 2')" = 1 ]; then
+  pass=$((pass + 1)); echo "test_gate: ok   tier2-annotation-names-each-binarys-failures"
+else
+  bad=$((bad + 1)); echo "test_gate: BAD  tier2-annotation-names-each-binarys-failures"; sed 's/^/    /' "$tmp/ann-bins.txt"
 fi
 # A test that prints pe-logic's BuildError with {:?} has the linker's notes on one line, escaped. And the linker's
 # words come first, inside the 4096 characters GitHub keeps, however many tests failed (tier 2's macOS, 2026-11-18).

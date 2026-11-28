@@ -6,7 +6,10 @@ usage: python -I scripts/ci_status.py [--repo OWNER/NAME] [--token-file FILE]
   (no option)        the latest finished runs on main, each with its verdict.
   --check FILE       the landing gate's C7 step (scripts/gate.sh, step 5). Exit 1 if tier 2 is red: the latest
                      finished run on main that gives a verdict is red, and its id isn't listed in FILE
-                     (scripts/tier2_explained.txt as the landing has it, `<run id> -- <reason>`). Exit 0 if that run
+                     (scripts/tier2_explained.txt as the landing has it, `<run id> -- <reason>`). A line
+                     `<run id> tests=<package>::<test>,... -- <reason>` also explains each later red run whose
+                     red jobs fail only those tests (read from its jobs' error annotations), until a green run
+                     comes between. Exit 0 if that run
                      is green or explained, or there is none yet; 3 if tier 2's state is unknown: GitHub can't be
                      read, or none of the 5 newest runs it judges gives a verdict (it reads no further: chunks-
                      reviewer's L1; a stretch of runs a platform missed would cost a call each).
@@ -253,16 +256,145 @@ def cached_verdict(run, cache):
 
 
 def explained(path):
-    ids = set()
+    return set(lines_of(path))
+
+
+def lines_of(path):
+    """{run id: the tests its line names, or None}: `<run id> -- <reason>` names none; `<run id> tests=<a>,<b> --
+    <reason>` names the failing tests (as libtest prints them, `module::test` for a library's) that the line's fix
+    mends."""
+    out = {}
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith("#"):
-                    ids.add(line.split()[0])
+                    words = line.split()
+                    named = words[1][len("tests="):] if len(words) > 1 and words[1].startswith("tests=") else None
+                    out[words[0]] = frozenset(t for t in named.split(",") if t) if named is not None else None
     except FileNotFoundError:
         pass
-    return ids
+    return out
+
+
+RERUN = re.compile(r"^rerun: -p (\S+) (--lib|--doc|--(?:test|bin|bench|example) (\S+))$")
+RERUNS = re.compile(r"^reruns: ([0-9]+)$")
+FAILED_LINE = re.compile(r"^failed: (\S+) (.+)$")
+RESULT_LINE = re.compile(r"^result: (\S+) ([0-9]+)$")
+NOTE_CAP = 4000  # an annotation this long may have been cut (GitHub keeps its first 4096 characters)
+NOTES_CAP = 10  # GitHub keeps 10 annotations per step: a job with this many may have lost some
+COVER_BUDGET_S = 8  # at most this long for covered(); past it, the run stays red (the gate's whole check has 20 s)
+
+
+def stem(package, kind, name):
+    """The binary cargo's "Running" line names for `cargo test -p <package> <kind> <name>`, as scripts/tier2.sh's
+    "failed:" and "result:" lines name it: the target's name with - as _, or doctest:<crate>."""
+    if kind == "--lib":
+        return package.replace("-", "_")
+    if kind == "--doc":
+        return "doctest:" + package.replace("-", "_")
+    return name.replace("-", "_")
+
+
+def failed_tests(job):
+    """The tests a red tier-2 job names as failing, as <package>::<test>, from its error annotations, or None
+    when the job's failures can't all be put down to named tests. scripts/tier2.sh writes one annotation per
+    failed step: "rerun: -p <package> ..." (cargo's "to rerun pass" arguments) for each test binary that failed,
+    with their count ("reruns: <n>"), "failed: <binary> <test>" for each failed test and "result: <binary> <n>"
+    for libtest's summary.
+    So each failing binary must have a summary whose count matches its named tests: a binary without one crashed
+    (an abort, a stack overflow, a signal). None, too, for a failed step that names no test binary (clippy, the
+    grid, the digests), a build or link error ("could not compile", the linker's lines), an annotation from before
+    these lines, one that may have been cut, a job with as many annotations as GitHub keeps, and two failing
+    binaries with one name (design-reviewer's M1 and L1)."""
+    notes = [a for a in get(paged(job["check_run_url"] + "/annotations")) if a.get("annotation_level") == "failure"]
+    if len(notes) >= NOTES_CAP:
+        return None
+    tests = set()
+    for a in notes:
+        msg, title = a.get("message") or "", (a.get("title") or "").strip()
+        if not title and msg.strip().startswith("Process completed with exit code"):
+            continue  # the runner's own line for the failed step, which the step's annotation describes
+        if not title.startswith("tier 2 ") or len(msg) >= NOTE_CAP:
+            return None
+        lines = [l.rstrip() for l in msg.splitlines()]
+        if any(l.startswith("error: could not compile") or l.startswith("linker: ") for l in lines):
+            return None
+        binaries, results, failed, count = {}, {}, [], [int(m.group(1)) for m in map(RERUNS.match, lines) if m]
+        if len(count) != 1:
+            return None
+        for l in lines:
+            m = RERUN.match(l)
+            if m:
+                b = stem(m.group(1), m.group(2).split()[0], m.group(3))
+                if b in binaries:
+                    return None
+                binaries[b] = m.group(1)
+            m = RESULT_LINE.match(l)
+            if m:
+                if m.group(1) in results:
+                    return None
+                results[m.group(1)] = int(m.group(2))
+            m = FAILED_LINE.match(l)
+            if m:
+                failed.append((m.group(1), m.group(2)))
+        if (not binaries or len(binaries) != count[0] or set(results) != set(binaries)
+                or any(b not in binaries for b, _ in failed)):
+            return None
+        if any(sum(1 for f, _ in failed if f == b) != n for b, n in results.items()):
+            return None
+        tests |= {f"{binaries[b]}::{t}" for b, t in failed}
+    return tests or None
+
+
+def covered(rs, n, path, cache):
+    """The line that explains the red run rs[n] although it doesn't name it, or None. A `tests=` line for an older
+    run covers it while no green run came between them (the fix isn't on the public main yet) and every red job of
+    rs[n] fails only tests that line names. The listing must hold the line's run, and at most CHECK_AT_MOST runs
+    between them are judged; anything less certain covers nothing. GitHub not answering, or not within
+    COVER_BUDGET_S, covers nothing too: the run stays red rather than becoming "can't be read", which the gate
+    passes."""
+    box = {}
+
+    def work():
+        try:
+            # A copy: this thread may outlive the budget, and must not change the cache the main thread saves.
+            box["ok"] = covering(rs, n, path, dict(cache) if cache is not None else None)
+        except Unreadable:
+            box["ok"] = None
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(COVER_BUDGET_S)
+    return None if t.is_alive() else box.get("ok")
+
+
+def covering(rs, n, path, cache):
+    lines = {i: t for i, t in lines_of(path).items() if t}
+    ids = [str(r["id"]) for r in rs]
+    older = [(ids.index(i), i, t) for i, t in lines.items() if i in ids[n + 1:]]
+    if not older:
+        return None
+    jobs = jobs_of(rs[n])
+    red = [j for j in jobs if j.get("conclusion") in RED or (j.get("conclusion") == "cancelled" and started(j))]
+    if not red:
+        return None
+    failing = set()
+    for j in red:
+        t = failed_tests(j)
+        if t is None:
+            return None
+        failing |= t
+    for k, i, t in sorted(older):
+        if not failing <= t:
+            continue
+        between = rs[n + 1:k]
+        if len([r for r in between if r.get("conclusion") in JUDGED]) > CHECK_AT_MOST:
+            continue
+        if any(cached_verdict(r, cache)[0] == "green" for r in between):
+            continue
+        return i, sorted(failing)
+    return None
 
 
 def not_run(names):
@@ -295,9 +427,13 @@ def judge_newest(rs, path, cache):
         if v == "green":
             return 0, f"tier 2 green: run {r['id']} on {r['head_sha'][:10]}{past}"
         if v == "red":
+            where = os.path.basename(path)
             if str(r["id"]) in explained(path):
-                where = os.path.basename(path)
                 return 0, f"tier 2 {r.get('conclusion')} in run {r['id']}, explained in {where}{past}"
+            cover = covered(rs, n, path, cache)
+            if cover:
+                return 0, (f"tier 2 {r.get('conclusion')} in run {r['id']}, explained in {where} by run {cover[0]}'s "
+                           f"tests line: it fails only {', '.join(cover[1])}, and no green run came since{past}")
             jobs = ", ".join(names) or "(none named)"
             return 1, (f"tier 2 RED: run {r['id']} ({r.get('conclusion')}) on {r['head_sha'][:10]}, jobs {jobs}: "
                        f"{r['html_url']}{past}")

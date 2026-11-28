@@ -283,7 +283,25 @@ already landed, and a red run holds up the landings after it (decision C7).
   pe.gate.tier2` (or `PE_GATE_TIER2`) sets what the gate does with it:
   * `on`: a red run fails the gate, unless `scripts/tier2_explained.txt` lists it. The landing that fixes it, or
     explains it, adds `<run id> -- <reason>` there. It is an allow file, read from the landing, and its reviewer
-    approves the line;
+    approves the line. A line can also name the failing tests, `<run id> tests=<package>::<test>,... -- <reason>`
+    (`pe-logic::build::tests::a_killed_build_takes_its_whole_process_tree`, `pe-app::twenty_new_sessions_...`).
+    It then also explains each later red run whose every red job fails only those tests, which covers the pushes
+    made before the fix reached the public main. The tests come from each red job's error annotations:
+    `scripts/tier2.sh` writes, per failed step, cargo's "to rerun pass `-p <package> ...`" line for each failing
+    test binary, then `failed: <binary> <test>` for each of its failed tests and `result: <binary> <n>` for
+    libtest's summary. Each failing binary must have a summary whose count matches its named tests. A binary
+    without one crashed (an abort, a stack overflow, a signal), and its run stays red.
+
+    Coverage ends at the first green run between them, so a test that fails again after a green run blocks again.
+    A line explains nothing when a red job's failures can't all be put down to named tests:
+    * a failed step that names no test binary (clippy, the grid, the digests);
+    * a build or link error;
+    * an annotation from before those lines, or one that may have been cut (4,000 characters or more);
+    * a job with as many annotations as GitHub keeps (10);
+    * two failing binaries with one name.
+
+    Nor does it explain a run when the line's run isn't in the listing, when more than 5 judged runs lie between,
+    or when GitHub doesn't answer within 8 s (the run stays red);
   * `note`: the gate only reports a red run. The main clone stays here until every platform has run once and
     the red jobs of the first four-platform run are fixed and published, or explained (coordinator);
   * `off`, the default: no check. Any other value is an error.
