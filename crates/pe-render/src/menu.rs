@@ -537,7 +537,8 @@ mod tests {
         };
         let toned = render_toned(&spec, &[Tone::Bad], None, None);
         let (red, plain) = (ink(&toned, l.lines[0]), ink(&toned, l.lines[1]));
-        assert!(red[0] > 200 && red[1] < 120 && red[2] < 120, "the Bad line is red: {red:?}");
+        // The lifted red (about #F98170 here): red well above green and blue.
+        assert!(red[0] > 230 && red[1] < 160 && red[2] < 160 && red[0] > red[1] + 80, "the Bad line is red: {red:?}");
         assert!(plain[0] > 180 && plain[1] > 160, "the next line keeps the text colour: {plain:?}");
         let good = ink(&render_toned(&spec, &[Tone::Good], None, None), l.lines[0]);
         assert!(good[1] > 180 && good[0] < 140, "the Good line is green: {good:?}");
