@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pe_seams::{
-    Agreement, ChainId, Class, DomainId, Entry, EntryRef, Frame, FrameView, Hand, HandFeed, HandInput, HostTime,
-    LineId, MemberKey, MoveFeed, MoveInput, ObjectId, Offset, Pos, RigTransform, SignedEntry,
+    Agreement, ChainId, Class, DomainId, Entry, EntryRef, Frame, FrameView, Hand, HandFeed, HandInput, HandSource,
+    HostTime, LineId, MemberKey, MoveFeed, MoveInput, ObjectId, Offset, Pos, RigTransform, SignedEntry,
 };
 use pe_world::input::{HandPose, Input};
 use pe_world::{BodyHandPose, MoveSample};
@@ -513,6 +513,13 @@ fn throw_at(
         return None;
     }
     let speed = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    // A desktop hand's throw has a top speed (the user's ruling, 2026-11-28): a mouse flick moves the hand hundreds of
+    // m/s. VR hands stay uncapped (the 11-26 ruling). The cap goes into the `Throw` itself, so every member applies
+    // the same velocity. A desktop hand has no spin (pe-render's desktop hand gives none), so only the speed is capped.
+    let linear = match feed.hand_at(side, now).map(|h| h.source) {
+        Some(HandSource::Desktop) => cap_speed(linear, DESKTOP_THROW_CAP),
+        _ => linear,
+    };
     let window = i64::try_from(THROW_PEAK_WINDOW.as_nanos()).unwrap_or(i64::MAX);
     let peak = (0..=5)
         .filter_map(|k| at(HostTime(now.0 - window * k / 5)))
@@ -520,6 +527,16 @@ fn throw_at(
         .filter(|s| s.is_finite())
         .fold(0.0, f32::max);
     Some((linear, angular, peak))
+}
+
+/// The top speed of a desktop hand's throw, m/s (@coordinator-opus's value, about a strong human throw; the user's
+/// ruling 2026-11-28: desktop hands only, VR uncapped).
+pub const DESKTOP_THROW_CAP: f32 = 30.0;
+
+/// `v` with its length clamped to `cap`, in the same direction.
+fn cap_speed(v: [f32; 3], cap: f32) -> [f32; 3] {
+    let s = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if s > cap { v.map(|c| c * (cap / s)) } else { v }
 }
 
 /// Views further apart than this, s, give no rig velocity for a throw: a gap, not a frame's motion.
@@ -642,6 +659,40 @@ mod tests {
             hits_from: None,
             heads: vec![],
         }
+    }
+
+    /// A hand of `source` moving at `v` in the rig frame.
+    struct MovingFrom(HandSource, [f32; 3]);
+    impl HandFeed for MovingFrom {
+        fn hand_at(&self, hand: Hand, at: HostTime) -> Option<HandInput> {
+            let mut h = Moving(self.1).hand_at(hand, at)?;
+            h.source = self.0;
+            Some(h)
+        }
+    }
+
+    /// The user's ruling (2026-11-28): a desktop hand's throw leaves at [`DESKTOP_THROW_CAP`] at most, in the direction
+    /// it was flung; a VR hand's throw is never capped (the 11-26 ruling), tracked or on a controller; a slow desktop
+    /// throw is untouched.
+    #[test]
+    fn a_desktop_throw_is_capped_at_its_top_speed_and_a_vr_throw_is_not() {
+        let (hand, object) = (ObjectId::from_u128(1), ObjectId::from_u128(2));
+        let now = HostTime::from_millis(40);
+        let speed = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let flick = [120.0, 90.0, 0.0];
+        let feed = MovingFrom(HandSource::Desktop, flick);
+        let (linear, _, peak) = throw_at(&feed, Hand::Right, &throw_view(33, 0.0), hand, object, now, None).unwrap();
+        assert!((speed(linear) - DESKTOP_THROW_CAP).abs() < 1e-4, "capped: {linear:?}");
+        assert!((linear[0] / linear[1] - 120.0 / 90.0).abs() < 1e-5 && linear[2] == 0.0, "same direction: {linear:?}");
+        assert!((peak - 150.0).abs() < 1e-3, "the log's peak is the hand's own: {peak}");
+        for source in [HandSource::Tracked, HandSource::Controller] {
+            let feed = MovingFrom(source, [0.0, 0.0, -60.0]);
+            let (linear, _, _) = throw_at(&feed, Hand::Right, &throw_view(33, 0.0), hand, object, now, None).unwrap();
+            assert_eq!(linear, [0.0, 0.0, -60.0], "{source:?} uncapped");
+        }
+        let feed = MovingFrom(HandSource::Desktop, [0.0, 3.0, -4.0]);
+        let (linear, _, _) = throw_at(&feed, Hand::Right, &throw_view(33, 0.0), hand, object, now, None).unwrap();
+        assert_eq!(linear, [0.0, 3.0, -4.0], "under the cap: untouched");
     }
 
     /// A right hand moving at `v` in the rig frame.
