@@ -324,7 +324,7 @@ mod host {
 
     #[cfg(target_arch = "wasm32")]
     pub fn get<C: Component>(component: u32, object: ObjectId) -> Option<C> {
-        let mut storage = core::mem::MaybeUninit::<C>::zeroed();
+        let mut storage = core::mem::MaybeUninit::<C>::uninit();
         let len = core::mem::size_of::<C>();
         // SAFETY: the host is given the exact capacity and only writes to this row. Decode fields
         // from bytes so even a mismatched component descriptor cannot create an invalid Rust value.

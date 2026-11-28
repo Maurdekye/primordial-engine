@@ -817,6 +817,28 @@ fn the_sdk_engine_components_are_the_engine_layouts() {
 }
 
 #[test]
+fn sdk_two_adds_field_kinds_while_sdk_one_manifests_still_decode() {
+    use pe_logic::manifest;
+    use pe_sdk::component::{Hash as SdkHash, MemberKey, info};
+
+    pe_sdk::component! {
+        struct Keys { tag: u8, owner: MemberKey, digest: SdkHash }
+    }
+
+    let mut bytes = [0; 1024];
+    let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<Keys>()], &[]).unwrap();
+    let decoded = manifest::decode(&bytes[..len]).unwrap();
+    assert_eq!(decoded.sdk, 2);
+    assert_eq!(decoded.components[0].fields[1].offset, 1);
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(manifest::decode(&bytes[..len]).unwrap_err().to_string().contains("requires SDK 2"));
+
+    let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<pe_sdk::engine::Light>()], &[]).unwrap();
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(manifest::decode(&bytes[..len]).unwrap().sdk, 1);
+}
+
+#[test]
 fn an_engine_row_with_no_world_check_faults_the_call() {
     big_stack(|| {
         // Fail closed (shader-reviewer on 53daefdf): a world that forgot `StageCtx::validate` gets a fault, not an

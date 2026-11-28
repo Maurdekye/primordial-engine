@@ -459,7 +459,8 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
         result[64..68].copy_from_slice(&4.0f32.to_le_bytes());
         result[80..88].copy_from_slice(&99u64.to_le_bytes());
         let centre = w.object(100, &[("Nearby", result)]);
-        let origin = transform([0; 3], [0.0; 3], [0.0, 0.0, 0.0, 1.0], [2.0; 3]);
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let origin = transform([0; 3], [0.0; 3], [0.0, 0.0, h, h], [2.0; 3]);
         w.store.insert(centre, origin).unwrap();
         let target = w.id("Target");
         for (id, distance, value) in [(1, 4.0, 30u32), (3, -1.0, 20), (2, 1.0, 10), (99, 0.0, 90)] {
@@ -479,7 +480,9 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
         let first = w.row("Nearby", centre);
         let word = |offset: usize| u64::from_le_bytes(first[offset..offset + 8].try_into().unwrap());
         assert_eq!([word(8), word(24)], [2, 3]);
-        assert_eq!(f32s(&first[32..56]), [0.5, 0.0, 0.0, -0.5, 0.0, 0.0]);
+        for (actual, expected) in f32s(&first[32..56]).into_iter().zip([0.0, -0.5, 0.0, 0.0, 0.5, 0.0]) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
         let int = |offset: usize| u32::from_le_bytes(first[offset..offset + 4].try_into().unwrap());
         assert_eq!((int(56), int(60), int(68)), (2, 30, 1));
         w.store = start.clone();
@@ -496,7 +499,9 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
         let row = w.row("Nearby", centre);
         assert_eq!(u32::from_le_bytes(row[56..60].try_into().unwrap()), 1);
         assert_eq!(u64::from_le_bytes(row[8..16].try_into().unwrap()), 1);
-        assert_eq!(f32s(&row[32..44]), [2.0, 0.0, 0.0]);
+        for (actual, expected) in f32s(&row[32..44]).into_iter().zip([0.0, -2.0, 0.0]) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
     });
 }
 

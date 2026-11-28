@@ -117,6 +117,14 @@ impl FieldKind {
         }
     }
 
+    pub const fn align(self) -> u32 {
+        match self {
+            FieldKind::MemberKey | FieldKind::Hash => 1,
+            FieldKind::ObjectId | FieldKind::Pos => 8,
+            _ => self.size(),
+        }
+    }
+
     pub const fn from_code(c: u8) -> Option<FieldKind> {
         Some(match c {
             1 => FieldKind::U8,

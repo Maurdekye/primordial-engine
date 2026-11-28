@@ -206,7 +206,7 @@ fn check_layout(name: &str, size: u32, align: u32, fields: &[Field]) -> Result<(
     let mut spans: Vec<(u32, u32, &str)> = Vec::new();
     for f in fields {
         let el = f.kind.size();
-        let a = el.min(8);
+        let a = f.kind.align();
         let len = el.checked_mul(f.count).filter(|&l| l > 0);
         let Some(len) = len else { return bad(format!("{}: count {}", f.name, f.count)) };
         if f.offset % a != 0 || f.offset.checked_add(len).is_none_or(|e| e > size) {
