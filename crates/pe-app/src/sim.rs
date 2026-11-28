@@ -626,6 +626,8 @@ pub struct Sim {
     status: Option<Arc<pe_render::notices::StatusLine>>,
     /// The status this simulation put up ([`Sim::set_status`]): it takes the line over the hand-feel pair.
     status_own: Option<String>,
+    /// The lag readout's figures ([`Sim::with_lag`], [`crate::lag`]), sampled at each tick's end.
+    lag: Option<(Arc<crate::lag::LagReadout>, crate::lag::LagSampler)>,
     /// A line shown for a while when no own status is up: a player joined (the user's ruling).
     status_flash: Option<(String, Instant)>,
     /// How long it shows: [`STATUS_FLASH`], shorter in tests.
@@ -971,6 +973,7 @@ impl Sim {
             join_failed: None,
             on_join_failed: None,
             status: None,
+            lag: None,
             status_own: None,
             status_flash: None,
             status_flash_for: STATUS_FLASH,
@@ -1345,6 +1348,13 @@ impl Sim {
     /// [`crate::join::catching_up_status`] from its start until the replica first reaches the present.
     pub fn with_status(mut self, status: Arc<pe_render::notices::StatusLine>) -> Sim {
         self.status = Some(status);
+        self
+    }
+
+    /// Write the lag readout's figures to `readout` once a second ([`crate::lag`]; display only).
+    pub fn with_lag(mut self, readout: Arc<crate::lag::LagReadout>) -> Sim {
+        readout.set(None);
+        self.lag = Some((readout, crate::lag::LagSampler::default()));
         self
     }
 
@@ -2367,6 +2377,20 @@ impl Sim {
         let tick = phases::since(tick_start);
         self.stats.phases.tick_ns += tick;
         self.stats.phases.longest_tick_ns = self.stats.phases.longest_tick_ns.max(tick);
+        if let Some((readout, sampler)) = &mut self.lag {
+            let m = crate::lag::TickMeasures {
+                now,
+                rate_hz: self.clock.rate_hz(),
+                present: p.0,
+                shown: self.replica.view().frame.0,
+                tick_ns: tick,
+                lead: self.stats.lead,
+                final_frame: self.agree.final_cut().map(|fc| fc.cut.at.frame.0),
+            };
+            if let Some(f) = sampler.tick(m) {
+                readout.set(Some(f));
+            }
+        }
         let pending = if traced.is_some() { self.agree.stats().pending_entries } else { 0 };
         if let (Some(t), Some(before)) = (self.trace.as_mut(), traced) {
             let at_end = crate::trace::Tick {

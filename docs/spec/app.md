@@ -923,6 +923,22 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   (reading back the GPU timer, preparing, recording, `queue.submit`), the GPU time, the views the simulation
   published, the frames they re-simulated, and the overlay textures made and written. A line for the run comes at
   the end, beside pe-xr's frame phases (xr.md 10.4).
+- **The lag readout** (v0.1.1, crate::lag; the user's ask, @ticket:primordial-engine/v0-1-1-lag-indicator-with-mspt-tps-ticks-behind-i):
+  under the frame-rate count, one line per value, each in a traffic-light text colour (green, yellow, red; pe-render's
+  `Tone`, distinct from the inspector's purple and the agents' teal). Display only: the simulation thread samples it
+  at each tick's end and writes it once a second; the label reads it each drawn frame. On by default; the Settings
+  page's "Lag readout" button and the console's `lag on|off` switch it, and off leaves the count alone.
+
+  | Line | What it is | Green | Yellow | Red |
+  |---|---|---|---|---|
+  | `N TPS` | frames the shown world (the published view, S5) advanced in the last second; a rollback's re-steps don't count | >= 58/60 of the rate | >= 50/60 | below |
+  | `N MSPT` | the mean simulation tick's work over the last second, re-simulation included | < 0.6 of a frame period | <= one period | above |
+  | `N ticks behind` | the present + 1 less the shown frame: "Behind by" (divergence.md 4.6) in ticks | <= 6 | <= 30 | above |
+  | `input delay N ms` | stamp-ahead's lead (3.2) times the frame period | <= 50 ms | <= 150 ms | above |
+  | `unconfirmed N s` | the present less the newest final cut's frame; shown only past 2 s | | <= 10 s | above |
+
+  TPS and MSPT scale with the world's rate (@coordinator-opus); at 60 Hz the edges are 58 and 50 TPS, 10 and 16.7 ms.
+  The status line's "Behind by" is unchanged.
 
 ### 4.2 The spawn panel (friend test, S4)
 

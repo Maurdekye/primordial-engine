@@ -695,7 +695,10 @@ the buttons do and where the panels sit (app.md 4.1).
 - **A panel** (`PanelSpec`: an optional title, buttons, then text lines) is a 480 px wide image at 0.75 mm per pixel
   (0.36 m, times the rig's scale): a dark translucent box, one full-width button per row, labels centred and cut with
   an ellipsis when too long. A disabled button is dimmed and can't be pressed. `MenuPanel` rebuilds the image only
-  when its content, its hovered button or its pressed button changes.
+  when its content, its tones, its hovered button or its pressed button changes.
+- **Line colours** (v0.1.1, pe-app's lag readout, app.md 4.1): `MenuPanel::tones` gives each text line a `Tone`:
+  `Plain` (the panel's text colour, the default and what every other panel uses), or a traffic light, `Good` green,
+  `Fair` yellow, `Bad` red. They are text colours only, distinct from the inspector's purple and the agents' teal.
 - **Drawing:** each panel, ray and cursor is an `Overlay`, a textured quad posed in the world. `Scene::overlays`
   holds any number, drawn in order after the scene's items and without the depth test, so a panel is never hidden
   inside a wall. The menus come first and the notices' strip (section 8.1) last, so an open menu never hides a

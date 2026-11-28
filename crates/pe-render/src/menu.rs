@@ -87,8 +87,35 @@ const PRESSED: f32 = 0.38;
 const TEXT: [f32; 3] = CHALK;
 const DIM: [f32; 3] = [0.20, 0.19, 0.17];
 
+/// A line's text colour (pe-app's lag readout, render.md 8.2): the panel's own text colour, or a traffic light for
+/// how good a value is. Linear RGB, as the canvas takes it; distinct from the inspector's purple and the agents' teal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    #[default]
+    Plain,
+    Good,
+    Fair,
+    Bad,
+}
+
+impl Tone {
+    pub fn rgb(self) -> [f32; 3] {
+        match self {
+            Tone::Plain => TEXT,
+            Tone::Good => [0.10, 0.78, 0.16],
+            Tone::Fair => [0.95, 0.76, 0.05],
+            Tone::Bad => [0.95, 0.09, 0.06],
+        }
+    }
+}
+
 /// The panel's image with `hover` and `pressed` (button ids) shown.
 pub fn render(spec: &PanelSpec, hover: Option<u32>, pressed: Option<u32>) -> OverlayImage {
+    render_toned(spec, &[], hover, pressed)
+}
+
+/// As [`render`], each line `i` in `tones[i]`'s colour ([`Tone::Plain`] past the end).
+pub fn render_toned(spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, pressed: Option<u32>) -> OverlayImage {
     let l = layout(spec);
     let mut c = Canvas::new(l.size);
     let (w, h) = (l.size[0] as f32, l.size[1] as f32);
@@ -117,8 +144,8 @@ pub fn render(spec: &PanelSpec, hover: Option<u32>, pressed: Option<u32>) -> Ove
         c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
         c.text_centred(*r, &b.label, TEXT_PX, if b.enabled { TEXT } else { DIM });
     }
-    for (t, r) in spec.lines.iter().zip(&l.lines) {
-        c.text_centred(*r, t, TEXT_PX * 0.8, TEXT);
+    for (i, (t, r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+        c.text_centred(*r, t, TEXT_PX * 0.8, tones.get(i).copied().unwrap_or_default().rgb());
     }
     c.image()
 }
@@ -149,14 +176,16 @@ pub struct MenuPanel {
     pub pose: WorldPose,
     /// The rig's scale: the panel is `METRES_PER_PX` per pixel times this.
     pub scale: f64,
+    /// Each line's colour ([`render_toned`]); none means the panel's text colour.
+    pub tones: Vec<Tone>,
     /// The content the images were made for, and the images, newest last.
-    cached_spec: Option<PanelSpec>,
+    cached_spec: Option<(PanelSpec, Vec<Tone>)>,
     cache: Vec<Cached>,
 }
 
 impl MenuPanel {
     pub fn new(spec: PanelSpec, pose: WorldPose, scale: f64) -> MenuPanel {
-        MenuPanel { spec, pose, scale, cached_spec: None, cache: Vec::new() }
+        MenuPanel { spec, pose, scale, tones: Vec::new(), cached_spec: None, cache: Vec::new() }
     }
 
     /// Its size in metres.
@@ -167,14 +196,14 @@ impl MenuPanel {
 
     /// The overlay this frame, with `hover` and `pressed` shown.
     pub fn overlay(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Overlay {
-        if self.cached_spec.as_ref() != Some(&self.spec) {
-            self.cached_spec = Some(self.spec.clone());
+        if self.cached_spec.as_ref().is_none_or(|(s, t)| *s != self.spec || *t != self.tones) {
+            self.cached_spec = Some((self.spec.clone(), self.tones.clone()));
             self.cache.clear();
         }
         let image = match self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
             Some((_, _, img)) => img.clone(),
             None => {
-                let img = Arc::new(render(&self.spec, hover, pressed));
+                let img = Arc::new(render_toned(&self.spec, &self.tones, hover, pressed));
                 if self.cache.len() == CACHED_STATES {
                     self.cache.remove(0);
                 }
@@ -482,6 +511,39 @@ mod tests {
         let long = "pe1:0123456789abcdef/0123456789abcdef0123456789abcdef/1767225600/192.168.1.20:4433";
         let t = fit(long, 30.0, 400.0);
         assert!(t.ends_with('…') && text_width(&t, 30.0) <= 400.0 && t.chars().count() > 5, "{t}");
+    }
+
+    /// A toned line draws in its colour, the others in the panel's text colour (the lag readout, render.md 8.2); a
+    /// change of tone alone makes a new image.
+    #[test]
+    fn a_toned_line_is_drawn_in_its_colour() {
+        let spec = PanelSpec { title: None, buttons: Vec::new(), lines: vec!["60 TPS".into(), "9 ms".into()] };
+        let l = layout(&spec);
+        // The text's most saturated pixel in a line's row: its colour, against the dark veil.
+        let ink = |img: &OverlayImage, row: [u32; 4]| {
+            let w = img.width as usize;
+            let mut best = [0u8; 4];
+            for y in row[1] as usize..row[3] as usize {
+                for x in row[0] as usize..row[2] as usize {
+                    let p = &img.rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                    if u16::from(p[0]) + u16::from(p[1]) > u16::from(best[0]) + u16::from(best[1]) {
+                        best.copy_from_slice(p);
+                    }
+                }
+            }
+            best
+        };
+        let toned = render_toned(&spec, &[Tone::Bad], None, None);
+        let (red, plain) = (ink(&toned, l.lines[0]), ink(&toned, l.lines[1]));
+        assert!(red[0] > 200 && red[1] < 120 && red[2] < 120, "the Bad line is red: {red:?}");
+        assert!(plain[0] > 180 && plain[1] > 160, "the next line keeps the text colour: {plain:?}");
+        let good = ink(&render_toned(&spec, &[Tone::Good], None, None), l.lines[0]);
+        assert!(good[1] > 180 && good[0] < 140, "the Good line is green: {good:?}");
+        assert_eq!(render(&spec, None, None).rgba, render_toned(&spec, &[], None, None).rgba);
+        let mut p = MenuPanel::new(spec, WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }, 1.0);
+        let first = p.overlay(None, None).image;
+        p.tones = vec![Tone::Fair];
+        assert!(!Arc::ptr_eq(&first, &p.overlay(None, None).image), "a new tone, a new image");
     }
 
     #[test]

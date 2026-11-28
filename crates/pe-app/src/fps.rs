@@ -2,9 +2,15 @@
 //! second, as "N fps", under the wrist button in VR and at the top of the window. It wraps the menu's [`Ui`] (or stands
 //! alone without a menu), so it counts the frames the UI is asked for: every drawn frame, in the window and the
 //! headset. The label's image changes at most once a second; pe-render writes it into the same texture.
+//!
+//! Under the count, while it is on, the lag readout ([`crate::lag`]): TPS, MSPT, ticks behind, input delay and, past
+//! 2 s, the unconfirmed time, each in its traffic-light colour. Its figures also change once a second.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::DVec3;
-use pe_render::menu::{MenuPanel, PanelSpec, Ui, UiInput, UiOutput, wrist_place};
+use pe_render::menu::{MenuPanel, PanelSpec, Tone, Ui, UiInput, UiOutput, wrist_place};
 use pe_render::pose::WorldPose;
 use pe_seams::HostTime;
 
@@ -44,16 +50,28 @@ impl FpsCounter {
     }
 }
 
-/// The menu with the counter's label.
+/// The menu with the counter's label and the lag readout under it.
 pub struct FpsUi {
     inner: Option<Box<dyn Ui>>,
     counter: FpsCounter,
     label: Option<MenuPanel>,
+    /// The readout's figures, and whether it is on.
+    lag: Arc<crate::lag::LagReadout>,
+    lag_shown: &'static AtomicBool,
 }
 
 impl FpsUi {
+    /// With the process's lag readout ([`crate::lag::readout`], [`crate::lag::shown`]).
     pub fn new(inner: Option<Box<dyn Ui>>) -> FpsUi {
-        FpsUi { inner, counter: FpsCounter::default(), label: None }
+        FpsUi::with_lag(inner, crate::lag::readout(), crate::lag::shown())
+    }
+
+    pub fn with_lag(
+        inner: Option<Box<dyn Ui>>,
+        lag: Arc<crate::lag::LagReadout>,
+        lag_shown: &'static AtomicBool,
+    ) -> FpsUi {
+        FpsUi { inner, counter: FpsCounter::default(), label: None, lag, lag_shown }
     }
 
     /// Where the label goes this frame: under the wrist button while the left wrist is tracked, at the top of the
@@ -80,9 +98,19 @@ impl Ui for FpsUi {
         let fps = self.counter.frame(input.now);
         match (fps, Self::place(input)) {
             (Some(n), Some((pose, scale))) => {
-                let spec = PanelSpec { title: None, buttons: Vec::new(), lines: vec![format!("{n} fps")] };
+                let mut lines = vec![format!("{n} fps")];
+                let mut tones = vec![Tone::Plain];
+                if self.lag_shown.load(Ordering::Relaxed)
+                    && let Some(f) = self.lag.get()
+                {
+                    for (text, tone) in f.lines() {
+                        lines.push(text);
+                        tones.push(tone);
+                    }
+                }
+                let spec = PanelSpec { title: None, buttons: Vec::new(), lines };
                 let p = self.label.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
-                (p.spec, p.pose, p.scale) = (spec, pose, scale);
+                (p.spec, p.tones, p.pose, p.scale) = (spec, tones, pose, scale);
                 out.overlays.push(p.overlay(None, None));
             }
             _ => self.label = None,
@@ -135,7 +163,9 @@ mod tests {
 
     #[test]
     fn the_label_shows_in_the_window_and_on_the_wrist_and_keeps_its_image() {
-        let mut ui = FpsUi::new(None);
+        // A readout of its own: the process's is written by any session test running alongside.
+        static OFF: AtomicBool = AtomicBool::new(false);
+        let mut ui = FpsUi::with_lag(None, Arc::default(), &OFF);
         // The window, 60 Hz: a label after the first second, ahead of the camera and above the centre.
         let mut out = UiOutput::default();
         for i in 0..=61 {
@@ -157,5 +187,40 @@ mod tests {
         let gap = (out.overlays[0].pose.pos - wrist_place(&grip, 1.0).pos).0;
         let len = (gap[0] * gap[0] + gap[1] * gap[1] + gap[2] * gap[2]).sqrt();
         assert!((len - BELOW_WRIST).abs() < 1e-9, "just below the button: {gap:?}");
+    }
+
+    /// The lag readout under the count (crate::lag): its lines while it is on and figures have come, coloured; off,
+    /// only the count. The label's image stays the same while the figures do.
+    #[test]
+    fn the_lag_readout_shows_under_the_count_while_it_is_on() {
+        static ON: AtomicBool = AtomicBool::new(true);
+        let readout = Arc::new(crate::lag::LagReadout::default());
+        let mut ui = FpsUi::with_lag(None, readout.clone(), &ON);
+        let frame = |ui: &mut FpsUi, i: i64| ui.frame(&input(None, false, HostTime(i * 1_000_000_000 / 60)));
+        let mut out = UiOutput::default();
+        for i in 0..=61 {
+            out = frame(&mut ui, i);
+        }
+        let lines = |ui: &FpsUi| ui.label.as_ref().map(|p| (p.spec.lines.clone(), p.tones.clone())).unwrap();
+        assert_eq!(lines(&ui).0, vec!["60 fps".to_string()], "no figures yet: the count alone");
+        let f = crate::lag::LagFigures {
+            rate_hz: 60,
+            tps: 45.0,
+            mspt: 12.0,
+            behind: 3,
+            input_delay_ms: 200.0,
+            unconfirmed_s: 4.0,
+        };
+        readout.set(Some(f));
+        let with = frame(&mut ui, 62);
+        let (text, tones) = lines(&ui);
+        assert_eq!(text.len(), 6, "{text:?}");
+        assert_eq!(tones, vec![Tone::Plain, Tone::Bad, Tone::Fair, Tone::Good, Tone::Bad, Tone::Fair]);
+        assert!(!Arc::ptr_eq(&out.overlays[0].image, &with.overlays[0].image), "the readout redraws the label");
+        let same = frame(&mut ui, 63);
+        assert!(Arc::ptr_eq(&with.overlays[0].image, &same.overlays[0].image), "same figures, same image");
+        ON.store(false, Ordering::Relaxed);
+        frame(&mut ui, 64);
+        assert_eq!(lines(&ui).0, vec!["60 fps".to_string()], "off: the count alone");
     }
 }
