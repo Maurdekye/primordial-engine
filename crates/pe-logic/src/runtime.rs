@@ -136,7 +136,7 @@ impl std::fmt::Display for HostFault {
 impl std::error::Error for HostFault {}
 
 pub(crate) fn charge(fuel: &mut i64, cost: u64, operation: &'static str) -> Result<(), Fault> {
-    if cost > fuel.max(0) as u64 {
+    if cost > (*fuel).max(0) as u64 {
         return Err(Fault::HostFuel { budget: 0, cost, operation });
     }
     *fuel -= cost as i64;
