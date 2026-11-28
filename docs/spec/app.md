@@ -518,8 +518,8 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
 - **A world with scripts: an M1 limit** (@coordinator-opus, option (a) of). At B's
   hello, and again in the tick that writes the `Admit`, A refuses the join while its world holds any script version
   or pending commit, and says so to both players ("this world has scripts; joining it comes after M1"). A joiner's
-  import carries no script archive [V, pe-world tree.rs `export_blobs`: inline-class blobs of objects and tombstones
-  only], and a joiner that builds every active version first isn't built (logic.md 6.2b), so B would step without
+  import carried no script archive (it does now: world-model.md 6.5's script archives, joiner archives piece 1; the
+  refusal stays until piece 2, the joiner's build before the `Admit`), and a joiner that builds every active version first isn't built (logic.md 6.2b), so B would step without
   the scripts and split from A at each cut where they act [I]. Both checks are built [V: crate::join's
   `a_world_with_scripts_refuses_the_join_at_the_hello_and_at_the_admit`, a red for each]; the refusal's detail
   reaches B, and A's console says "<player> couldn't join: this world has scripts; joining it comes after M1."

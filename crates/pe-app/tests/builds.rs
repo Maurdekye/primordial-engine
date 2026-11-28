@@ -139,6 +139,33 @@ fn a_voter_builds_checks_loads_and_attests_once() {
     });
 }
 
+/// A committed version this machine built once loads from disk in a later run, with nothing built (joiner archives,
+/// piece 3): a new builder over the same folder answers the commit's build from its saved module. A damaged saved
+/// module never loads: its bytes no longer hash to the commit's module, so the version is built again.
+#[test]
+fn a_committed_version_built_once_loads_from_disk_in_a_later_run() {
+    big_stack(|| {
+        let (first, _) = builder("saved");
+        let built = first.build(archive()).expect("the lamp builds");
+        let w = committed(&built, first.ids(), built.described.module);
+        let p = &w.pending()[&lamp()];
+        first.build_for_row(archive(), p, true).expect("the commit's build");
+        let later = || Builder::new(config("saved"), LogicRunner::with_defaults().expect("a runner").inbox()).unwrap();
+        let b = later().build_for_row(archive(), p, true).expect("the saved module");
+        assert_eq!((b.build_ms, b.described.module), (0, built.described.module), "nothing was built");
+        let dir = config("saved").dir.join("modules");
+        let saved: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(saved.len(), 1, "one module kept: {saved:?}");
+        let mut bytes = std::fs::read(&saved[0]).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&saved[0], &bytes).unwrap();
+        let rebuilt = later().build_for_row(archive(), p, true).expect("built again");
+        assert!(rebuilt.build_ms > 0, "the damaged module wasn't loaded");
+        assert_eq!(rebuilt.described.module, built.described.module);
+    });
+}
+
 /// The author loads its own module, since it too must hold it at F, but gives no attestation: its commit counts as
 /// one, and pe-world refuses a second as `Invalid`.
 #[test]

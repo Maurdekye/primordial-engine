@@ -486,7 +486,14 @@ impl World {
         // pe-diverge's fetch carries the donor's `export_blobs`).
         let ids: Vec<ObjectId> = objects.iter().map(|(_, o)| o.id).collect();
         let tombstones = tables_imported.contains(&table::TOMBSTONES);
-        let refs = crate::inline::state_refs(&w, &ids, tombstones);
+        let mut refs = crate::inline::state_refs(&w, &ids, tombstones);
+        // The source archives, when the modules table is imported (logic.md 4.1a): this machine builds every version
+        // itself (D11), so it must hold each one's archive, as an inline blob must be held.
+        if tables_imported.contains(&table::MODULES) {
+            for r in crate::inline::archive_refs(&w) {
+                refs.entry(r).or_default();
+            }
+        }
         let mut given = std::collections::BTreeSet::new();
         for (i, b) in import.blobs.iter().enumerate() {
             let r = crate::components::BlobRef::of(b);
