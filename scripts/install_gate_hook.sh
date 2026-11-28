@@ -87,11 +87,12 @@ else
   [ "$tip" != "$new" ] || exit 0                      # main stays where it is: nothing lands
   case "$new" in *[!0]*) ;; *)
     # A deletion, unless pack-refs (git gc) is dropping main's loose file after writing main to packed-refs: then
-    # main keeps its tip, git gives that tip as the old value, and nothing holds packed-refs.lock (git takes it for
-    # every deletion before this hook runs).
+    # main keeps its tip and git gives that tip as the old value. A real deletion of main packed at its tip can't
+    # pass as one: git first deletes main from packed-refs, which this hook sees with zeros as the old value, and
+    # refuses. Whether packed-refs.lock is there says nothing: another git process (a branch deletion, another
+    # worktree's gc) may hold it while this pack-refs prunes (2026-11-28, a worktree's auto gc refused this way).
     common=$(git rev-parse --path-format=absolute --git-common-dir) && [ "$old" = "$tip" ] &&
-      [ ! -e "$common/packed-refs.lock" ] && grep -qx "$tip refs/heads/main" "$common/packed-refs" 2> /dev/null &&
-      exit 0
+      grep -qx "$tip refs/heads/main" "$common/packed-refs" 2> /dev/null && exit 0
     refuse "deleting main" ;;
   esac
   old=$tip from=$tip

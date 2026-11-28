@@ -1001,7 +1001,8 @@ unset PE_GATE_TIER2 PE_CI_RUNS_URL PE_CI_REPO
 #     when it comes as a forced update (git gives the hook zeros as the old value). An update that leaves main
 #     where it is, or moves only HEAD, returns at once, even while the audit's wrapper stalls (as a build-slot
 #     wrapper does while the slots are busy): it runs no gate, so it can't hold main's lock behind one. Deleting
-#     main is refused (PE_GATE=off lets it through), pack-refs still packs main, and a move that git gives an old
+#     main is refused (PE_GATE=off lets it through), pack-refs still packs main (also while another git process
+#     holds packed-refs.lock), and a move that git gives an old
 #     value for, while main's tip can't be read, is refused.
 new_case
 # The installer waits for the gate: while main's tip has no hook (here the repository's first commit), it refuses,
@@ -1151,6 +1152,42 @@ if [ $rc = 0 ] && [ "$(git -C "$R" rev-parse main)" = "$landed" ] && grep -qx "$
   pass=$((pass + 1)); echo "test_gate: ok   hook-lets-pack-refs-pack-main (as git gc does: main's loose file goes, its tip stays)"
 else
   bad=$((bad + 1)); echo "test_gate: BAD  hook-lets-pack-refs-pack-main (exit $rc)"; sed 's/^/    /' "$tmp/hook-pack.log"
+fi
+# Main packed at its tip with a loose file at the same tip (as before a gc): pack-refs' prune of main's loose
+# file passes while another git process holds packed-refs.lock (2026-11-28: a worktree's auto gc was refused
+# "deleting main" this way). Git can't pack while the lock is held, so the prune's line goes to the trampoline and
+# the hook directly. A real deletion of main packed at its tip is still refused: git deletes main from packed-refs
+# first, and the hook sees that with zeros as the old value.
+printf '%s\n' "$landed" > "$R/.git/refs/heads/main"   # git writes no loose file for an update to the same value
+prune_bad=
+if [ ! -e "$R/.git/refs/heads/main" ] || ! grep -qx "$landed refs/heads/main" "$R/.git/packed-refs"; then
+  prune_bad="
+    setup: main isn't both loose and packed at $landed"
+fi
+zeros=$(printf '0%.0s' $(seq 1 ${#landed}))
+: > "$R/.git/packed-refs.lock"
+for h in "$(git -C "$R" config --get core.hooksPath)/reference-transaction" "$R/scripts/hooks/reference-transaction"; do
+  (cd "$R" && printf '%s %s refs/heads/main\n' "$landed" "$zeros" | sh "$h" prepared) > "$tmp/hook-prune.log" 2>&1; rc=$?
+  if [ $rc != 0 ]; then
+    prune_bad="$prune_bad
+    prune with packed-refs.lock held, $h: exit $rc: $(tr '\n' ' ' < "$tmp/hook-prune.log" | cut -c1-200)"
+  fi
+done
+rm -f "$R/.git/packed-refs.lock"
+for c in "update-ref -d refs/heads/main" "update-ref -d refs/heads/main $landed" "branch -m main renamed"; do
+  printf '%s\n' "$landed" > "$R/.git/refs/heads/main"; g symbolic-ref HEAD refs/heads/main
+  hk $c < /dev/null > "$tmp/hook-del2.log" 2>&1; rc=$?
+  if [ $rc = 0 ] || [ "$(git -C "$R" rev-parse -q --verify refs/heads/main)" != "$landed" ] ||
+     ! grep -q "REFUSED: deleting main" "$tmp/hook-del2.log"; then
+    prune_bad="$prune_bad
+    main packed at its tip, git $c: exit $rc: $(tr '\n' ' ' < "$tmp/hook-del2.log" | cut -c1-200)"
+    g update-ref refs/heads/main "$landed"; g symbolic-ref HEAD refs/heads/main; g branch -q -D renamed 2> /dev/null
+  fi
+done
+if [ -z "$prune_bad" ]; then
+  pass=$((pass + 1)); echo "test_gate: ok   hook-lets-a-prune-pass-while-packed-refs-is-locked (the trampoline and the hook; deleting main packed at its tip still refused: update-ref -d with and without an old value, branch -m)"
+else
+  bad=$((bad + 1)); echo "test_gate: BAD  hook-lets-a-prune-pass-while-packed-refs-is-locked:$prune_bad"
 fi
 # The trampoline and the hook, run as git runs them but with a git that can't read main (which is there, packed):
 # a move that git gives an old value for, and a forced update (zeros), are refused rather than judged as main's
