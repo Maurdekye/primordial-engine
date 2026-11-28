@@ -20,7 +20,7 @@
 # --docs-only: steps 1-3 and 7, and the diff must trigger no tier-1 check (no Rust, manifest or toolchain change);
 # a diff that does is refused, since it isn't docs-only.
 # It runs no secret scan unless step 4 runs the gate: the gate runs it at landing.
-# It can't check the docket: before posting, add all five integrators as participants on the item, and attach the
+# It can't check the docket: before posting, add every integrator integration-queue.md step 2 names as participants on the item, and attach the
 # red run's log as evidence (integration-queue.md). Exit 0 if every step passes, 1 if one fails, 2 on an error.
 set -u
 die() { echo "preflight: ERROR: $*" >&2; exit 2; }
@@ -116,7 +116,7 @@ case $? in
 esac
 
 if [ $fails = 0 ]; then
-  echo "preflight: PASS for ${tip:0:10} on $base ${bsha:0:10} ($([ $docs = 1 ] && echo docs-only || echo code)). Before posting: all five integrators on the docket item, and the red log attached as evidence."
+  echo "preflight: PASS for ${tip:0:10} on $base ${bsha:0:10} ($([ $docs = 1 ] && echo docs-only || echo code)). Before posting: every integrator (integration-queue.md step 2) on the docket item, and the red log attached as evidence."
   exit 0
 fi
 echo "preflight: FAIL for ${tip:0:10}: $fails step(s) failed; fix them before posting"
