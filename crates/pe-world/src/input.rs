@@ -380,6 +380,10 @@ pub(crate) struct InputTables {
     pub(crate) body_packs: BTreeMap<ObjectId, Pending<BodyHandPose>>,
     /// Pending `Move` packs of more than one sample, by body (8.2).
     pub(crate) moves: BTreeMap<ObjectId, Pending<MoveSample>>,
+    /// The dynamic body each player body last stood on, and the last frame it still counts as that body's ground
+    /// (8.1's `Supports`; [`crate::player::GROUND_MS`]): only while one is unexpired, so a world where nobody stands on
+    /// a dynamic body has the table it always had.
+    pub(crate) grounds: BTreeMap<ObjectId, (ObjectId, Frame)>,
 }
 
 /// A put-back's copy of one object's input-table entries (`crate::putback`): its cooldowns, its pending hand,
@@ -709,10 +713,28 @@ impl World {
                 }
             }
         }
+        // What the author's player body stands on (the 2026-11-28 live test; @coordinator-opus's ruling after
+        // @fable-reviewer): a player's move ignores what it holds, so a claim of its own ground would drop it through.
+        // TODO(@world-model): read through `note_table(Read::Pack(body, KEY_GROUND))` once put-back lands.
+        if self.supports(author, object) {
+            return Err(Reason::Supports);
+        }
         if let Some(h) = hand {
             self.in_reach(h, object, from)?;
         }
         Ok(Grabbed::Takes)
+    }
+
+    /// Whether `object` is, or is an ancestor of, a ground one of `author`'s player bodies stood on recently enough to
+    /// still count (8.1's `Supports`, [`crate::player::GROUND_MS`]). Walks up from each ground, never down a subtree.
+    fn supports(&self, author: MemberKey, object: ObjectId) -> bool {
+        if self.inputs.grounds.is_empty() {
+            return false;
+        }
+        self.inputs.grounds.iter().any(|(&body, &(ground, _))| {
+            self.store.get::<crate::components::Player>(body).is_some_and(|p| p.owner == author)
+                && (ground == object || self.is_ancestor(object, ground))
+        })
     }
 
     /// The object a close of `author`'s `hand` would grab, with the hand's target at `target` in a `Grab` stamped

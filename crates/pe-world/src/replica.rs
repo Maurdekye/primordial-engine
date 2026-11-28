@@ -70,6 +70,28 @@ impl World {
         self.store.maintain_transforms()
     }
 
+    /// After the frame's player moves (8.2): each player body with the dynamic body its move stood on, `None` for none
+    /// (pe-physics `player_ground`). A ground counts until [`crate::player::GROUND_MS`] after the frame it was last
+    /// stood on, so `grab_check` refuses a claim of it ([`pe_seams::Reason::Supports`], 8.1) through a jump or a wobble;
+    /// one on a newer ground replaces it. A body without a `Player` row is skipped. A trusted write, in the hand-packs
+    /// table only while some ground counts.
+    pub fn write_grounds(&mut self, grounds: &[(ObjectId, Option<ObjectId>)]) {
+        let set: Vec<(ObjectId, ObjectId)> = grounds
+            .iter()
+            .filter_map(|&(body, ground)| Some((body, ground?)))
+            .filter(|&(body, _)| self.store.has::<crate::components::Player>(body))
+            .collect();
+        if set.is_empty() {
+            return;
+        }
+        let now = self.frame();
+        let until = pe_core::Frame(now.0.saturating_add(crate::input::frames(crate::player::GROUND_MS, self.rate.hz())));
+        let t = std::sync::Arc::make_mut(&mut self.inputs);
+        for (body, ground) in set {
+            t.grounds.insert(body, (ground, until));
+        }
+    }
+
     /// The replica's write-back (replica.md 3, step 7): each body's new world pose. Each is converted to a local
     /// transform against its frame's final world pose, parents first, so the result does not depend on the order
     /// of `poses`; local scale is kept exactly. A trusted write: row versions do not move (7.3). Returns, in id

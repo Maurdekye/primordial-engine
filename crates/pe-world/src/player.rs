@@ -272,6 +272,10 @@ impl World {
     /// leaves the stick at zero. Only rows that change are written.
     pub(crate) fn end_frame_players(&mut self, f: Frame) {
         let g = f.next();
+        // A ground that no longer counts at `g` leaves the table (8.1's `Supports`).
+        if self.inputs.grounds.values().any(|&(_, until)| until < g) {
+            Arc::make_mut(&mut self.inputs).grounds.retain(|_, &mut (_, until)| until >= g);
+        }
         if !self.inputs.body_packs.is_empty() {
             let mut writes = Vec::new();
             let mut done = Vec::new();
@@ -347,6 +351,26 @@ impl World {
 pub(crate) const KEY_BODY_HAND: u8 = 1;
 /// The key suffix of a `Move` pack: the body's id then this byte.
 pub(crate) const KEY_MOVE: u8 = 2;
+/// The key suffix of a player body's ground (8.1's `Supports`): the body's id then this byte; its value is the ground's
+/// id (`u128`, little-endian) then the last frame it counts (`u64`).
+pub(crate) const KEY_GROUND: u8 = 3;
+
+/// How long a player body's ground still counts after its move last stood on it, ms (@coordinator-opus's ruling of
+/// 2026-11-28, after @fable-reviewer): long enough that a jump or a wobble doesn't open a gap in which a grip could
+/// claim what the player stands on.
+pub const GROUND_MS: u32 = 250;
+
+pub(crate) fn encode_ground(ground: ObjectId, until: Frame) -> Vec<u8> {
+    let mut v = ground.to_u128().to_le_bytes().to_vec();
+    v.extend_from_slice(&until.0.to_le_bytes());
+    v
+}
+
+pub(crate) fn decode_ground(v: &[u8]) -> Option<(ObjectId, Frame)> {
+    let (g, rest) = v.split_first_chunk::<16>()?;
+    let (u, rest) = rest.split_first_chunk::<8>()?;
+    rest.is_empty().then(|| (ObjectId::from_u128(u128::from_le_bytes(*g)), Frame(u64::from_le_bytes(*u))))
+}
 
 fn head(stamp: Frame, hold: u8, n: usize) -> Vec<u8> {
     let mut v = stamp.0.to_le_bytes().to_vec();

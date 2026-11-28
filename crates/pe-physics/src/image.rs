@@ -572,6 +572,8 @@ impl PhysicsWorld {
         self.players = players;
         // A setting, not state: the caller sets it again.
         self.contact_caps.clear();
+        // The latest moves' grounds were of the replaced state.
+        self.grounds.clear();
         Ok(())
     }
 }

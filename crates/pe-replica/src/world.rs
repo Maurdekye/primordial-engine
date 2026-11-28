@@ -537,6 +537,11 @@ pub trait WorldModel: Send {
     /// the order (@world-model). Returns the bodies whose pose is out of range (world-model.md 4.3), in
     /// id order: nothing is written for them, and the rest apply.
     fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId>;
+    /// After the frame's moves, once per frame: each player body, in id order, with the dynamic body its move stood on
+    /// (pe-physics `player_ground`), `None` for none. The world model remembers it for a short while, so its claim
+    /// rule never lets a player claim what it stands on (world-model.md 8.1; the 2026-11-28 live test). A world
+    /// without that rule (the mock) ignores it.
+    fn write_grounds(&mut self, _grounds: &[(ObjectId, Option<ObjectId>)]) {}
     /// Repairs out-of-limit transforms that trusted code wrote, and returns how many: nonzero is a fault (3.1).
     fn maintain_transforms(&mut self) -> u32;
     /// At a cut frame, before the root: every bound body's `BodyState`, and the domain's `physics_global`. It replaces

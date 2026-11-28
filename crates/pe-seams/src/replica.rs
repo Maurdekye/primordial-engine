@@ -166,6 +166,8 @@ pub enum Reason {
     /// or protected by another owner): the first 16 such objects in id order, and how many more (world-model.md 7.9;
     /// @coordinator-opus, @world-model; S2 v1.6).
     RekeyBlocked { objects: Vec<ObjectId>, more: u32 },
+    /// A grab of the body the author's player body stands on, or of an ancestor of it (world-model.md 8.1).
+    Supports,
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------

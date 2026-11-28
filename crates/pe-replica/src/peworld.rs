@@ -659,6 +659,10 @@ impl WorldModel for PeWorld {
         self.world.write_poses(poses)
     }
 
+    fn write_grounds(&mut self, grounds: &[(ObjectId, Option<ObjectId>)]) {
+        self.world.write_grounds(grounds);
+    }
+
     fn maintain_transforms(&mut self) -> u32 {
         u32::try_from(self.world.maintain_transforms()).unwrap_or(u32::MAX)
     }
