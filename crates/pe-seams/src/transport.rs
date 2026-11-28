@@ -102,10 +102,13 @@ pub enum NetEvent {
         peer: PeerId,
     },
     /// A connecting peer asks to be admitted; the app decides from the agreed governance (transport.md 6.3). The
-    /// hello's bytes are pe-net's.
+    /// hello's bytes are pe-net's. `from` is the connection's remote address, which the handshake validated (QUIC
+    /// address validation), so the app can judge a join by address by where it comes from (transport.md 6.8; M2's
+    /// visibility); `None` from a transport with no addresses.
     JoinRequest {
         peer: PeerId,
         hello: Bytes,
+        from: Option<std::net::SocketAddr>,
     },
     /// A local queue was full: a local fault, reported, never a stall.
     QueueFull {

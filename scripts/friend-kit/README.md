@@ -43,7 +43,8 @@ left controller opens the menu; **Quit** asks once more before it quits. While t
 `quit` and Ctrl-C end it too (it then ends with code 130, which isn't a failure).
 
 If you open a session yourself and the other player's join times out, your firewall may be blocking it: run
-`sudo firewall-cmd --add-port=4433/udp` and try again.
+`sudo firewall-cmd --add-port=24642/udp` and try again. (Since M2 the default port is 24642, the game's own; the
+friend tests used 4433, so a firewall or router rule opened for 4433 needs adding again for 24642.)
 
 ## Sending the logs back
 

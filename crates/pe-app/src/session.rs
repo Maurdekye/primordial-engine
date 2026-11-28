@@ -135,6 +135,8 @@ pub struct Running {
     attester: Option<AttesterThread>,
     builder: Option<Arc<Builder>>,
     spawner: Option<Arc<crate::spawn::Spawner>>,
+    /// Who may join (M2): the console's `visibility` and the Sessions page change it through this.
+    access: Option<Arc<crate::address::AccessEdit>>,
 }
 
 /// How a session's stop went: each thread left behind past its bound, and the leave's outcome.
@@ -360,6 +362,7 @@ pub fn start_with(
         attester: None,
         builder: None,
         spawner: None,
+        access: None,
     };
     let Some(ports) = ports else { return Ok(running) };
     let builds = me.and_then(|me| start_builds(inbox, &ports, me, &spec.identity));
@@ -377,6 +380,7 @@ pub fn start_with(
     };
     if let Some(me) = me {
         running.spawner = crate::spawn::install(ports.api(), me);
+        running.access = Some(crate::address::install_access(ports.api(), me));
     }
     if let (Some(opts), Some(me)) = (&spec.mcp, me) {
         match api::spawn_mcp(ports.api(), opts(me)) {
@@ -499,6 +503,9 @@ impl Running {
         if let Some(p) = &self.ports {
             p.close();
         }
+        if let Some(a) = self.access.take() {
+            crate::address::uninstall_access_if(&a);
+        }
         if let Some(s) = self.spawner.take() {
             // Only this session's own: in tests an opener and a joiner share one process, and each stops its own.
             let _ = crate::spawn::uninstall_if(&s);
@@ -571,6 +578,10 @@ pub enum Want {
     New,
     /// Leave this session and join the one this invite names.
     Join(Invite),
+    /// Join the domain at this address (M2, `crate::address`): its status card is asked first, from the running session,
+    /// so an address that doesn't answer, or can't be joined, leaves this machine where it is. With a favourite's
+    /// saved key, the card must carry it.
+    JoinAddress(std::net::SocketAddr, Option<MemberKey>),
     /// Stop a swap under way: a join's waits until it says it is ready, or a leave's wait.
     Cancel,
     /// End the run: leave the session, or stop a join, and end the manager.
@@ -748,6 +759,30 @@ fn manage(
             Want::Quit => break,
             Want::New => Start::Open,
             Want::Join(invite) => Start::Join(invite),
+            Want::JoinAddress(addr, pinned) => {
+                let mine = current.as_ref().and_then(|r| r.me);
+                match crate::address::resolve(addr, pinned) {
+                    Ok((invite, _)) if mine == Some(MemberKey(invite.key)) => {
+                        set_view(view, |v| v.failure = Some(format!("{addr} is this machine's own domain")));
+                        continue;
+                    }
+                    Ok((invite, found)) => {
+                        crate::out!(
+                            "address: {addr} answered in {} ms: {} ({} of {} players)",
+                            found.rtt.as_millis(),
+                            found.card.label,
+                            found.card.players,
+                            found.card.max_players
+                        );
+                        Start::Join(invite)
+                    }
+                    Err(why) => {
+                        crate::out!("address: couldn't join {addr}: {why}");
+                        set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                        continue;
+                    }
+                }
+            }
             Want::JoinFailed(why) => {
                 set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
                 Start::Open
@@ -1007,6 +1042,68 @@ mod tests {
             "B joined A's session"
         );
         assert_eq!(kept_b.slot.world(), 2, "A's world is B's world 2");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// Join by address (M2, `crate::address`), two managers in one process over loopback: while A's plane is
+    /// Invite-only nothing answers at its address, and B stays in its own session, told so. Once A's admin edit opens
+    /// it to the LAN (loopback is LAN-class), the status card answers and B joins A's session by the address alone.
+    #[test]
+    fn a_manager_joins_a_visible_opener_by_its_address_alone() {
+        use pe_world::components::Visibility;
+        let port_a = free_port();
+        let (mut spec_a, kept_a) = (spec(61, port_a), kept());
+        spec_a.preset = pe_world::preset::Preset::Plane;
+        let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
+        let a_key = a.me.expect("A's member");
+        let at_a = SocketAddr::from(([127, 0, 0, 1], port_a));
+        let (spec_b, kept_b) = (spec(62, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        assert!(crate::address::query(at_a, Duration::from_millis(500)).is_err(), "Invite-only answers nothing");
+        assert!(ask.ask(Want::JoinAddress(at_a, None)));
+        assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
+        let v = ask.view();
+        assert!(v.failure.as_deref().is_some_and(|f| f.contains("nothing answered")), "{:?}", v.failure);
+        assert!(matches!(v.role, Some(Role::Opener { .. })), "B is still in its own session");
+        assert_eq!(kept_b.slot.world(), 1, "no swap");
+        ask.dismiss();
+
+        // A's admin opens it to the LAN. Under load pe-api may answer "still catching up" for longer than the change's
+        // own retries; a player would press again, and so does the test.
+        let access = a.access.as_ref().expect("A's access handle");
+        access.set(Visibility::Lan);
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Lan);
+                }
+                crate::address::query(at_a, Duration::from_millis(300)).is_ok()
+            }),
+            "A's card answers once its world is open to the LAN: {:?}",
+            access.status()
+        );
+        let found = crate::address::query(at_a, Duration::from_secs(1)).expect("A's card");
+        assert_eq!((found.card.key, found.card.players, found.card.not_joinable.clone()), (a_key.0, 1, None));
+        assert!(ask.ask(Want::JoinAddress(at_a, Some(a_key))));
+        assert!(
+            until(Duration::from_secs(60), || {
+                let v = ask.view();
+                v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+            }),
+            "B's join ended: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "B joined A by its address");
+        assert_eq!(kept_b.slot.world(), 2, "A's world is B's world 2");
+        // Two players now: the card says full (B5).
+        assert!(until(Duration::from_secs(5), || {
+            crate::address::query(at_a, Duration::from_millis(300))
+                .is_ok_and(|f| f.card.not_joinable.as_deref() == Some(crate::address::FULL))
+        }));
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }

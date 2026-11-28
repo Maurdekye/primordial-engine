@@ -26,7 +26,7 @@ $ts = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $logs = Join-Path $root $ts
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
-# The firewall (S5): pe-app binds UDP 4433 before VR starts, so Windows' allow prompt shows on the desktop. This PC
+# The firewall (S5): pe-app binds UDP 24642 before VR starts, so Windows' allow prompt shows on the desktop. This PC
 # opens the session, so its inbound rules matter. Read only, every run: the enabled inbound rules for this exe, and
 # the active networks' categories (@design-reviewer's M1 on S7: a refused prompt leaves BLOCK rules, and "private"
 # doesn't cover a network Windows calls Public).

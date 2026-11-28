@@ -187,6 +187,11 @@ impl WorldSnapshot {
         self.world.members.iter().map(|(k, p)| (*k, *p))
     }
 
+    /// Who may join by address at this frame (M2, [`crate::components::Access`]).
+    pub fn visibility(&self) -> crate::components::Visibility {
+        self.world.visibility()
+    }
+
     /// A member's permission bits, or `None` if `who` is not a member.
     pub fn perms(&self, who: pe_core::MemberKey) -> Option<u32> {
         self.world.members.get(&who).copied()

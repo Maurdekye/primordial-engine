@@ -531,7 +531,7 @@ pub fn in_front(head: [f64; 3], forward: [f64; 3], k: Kind, hands: &[[f64; 3]]) 
 }
 
 /// This machine's member as a person at the controls (the producer a hand, as the editor's would be).
-fn person(member: MemberKey) -> Caller {
+pub(crate) fn person(member: MemberKey) -> Caller {
     Caller {
         connection: CONNECTION,
         principal: "person".into(),

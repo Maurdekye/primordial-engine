@@ -41,6 +41,7 @@ use bytes::{Bytes, BytesMut};
 use pe_net_crypto::Random;
 use pe_net_crypto::identity::{AnyPeerKey, Identity, Invite, PinnedKey, Reply, peer_id_of};
 use pe_net_crypto::quinn::{Cids, QuicClientConfig, QuicServerConfig, ResetKey, TokenKey};
+use pe_net_crypto::status::Visibility;
 use pe_seams::{HostTime, Lane, LinkState, LinkStats, MemberKey, NetEvent, PeerId, Received, SimRate, Transport};
 use quinn_proto::{
     ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event,
@@ -219,6 +220,12 @@ struct Conn {
     member: bool,
     /// When the handshake was confirmed (`T_welcome` runs from here), until the link is first Up.
     confirmed_at: Option<HostTime>,
+    /// The peer's address when the handshake completed, which QUIC validated (the peer answered there). quinn takes
+    /// a migration to a new address before validating it, so later reads of `remote_address` may name an address
+    /// nobody proved (6.8; @design-reviewer's M1 on 387d0ab1). This holds while pe-net never enables 0-RTT: 0-RTT
+    /// packets share the data packet-number space, so if it ever comes on, re-check that no migration can happen
+    /// before `on_connected` (@design-reviewer's N2 on 74a13fa0).
+    validated: Option<SocketAddr>,
     /// I admitted the peer (sent a welcome).
     admitted: bool,
     /// I was welcomed.
@@ -291,6 +298,23 @@ pub struct Core {
     /// A joiner's frame 0 and rate, from the welcome, for when its clock is ready.
     pending_start: Option<(i64, SimRate)>,
     next_ping: HostTime,
+    /// The status card a query is answered with (6.8), and whose queries it answers, while the session is visible;
+    /// `None` answers nothing.
+    status: Option<(Vec<u8>, Visibility)>,
+    limiter: crate::status::Limiter,
+    status_counts: StatusCounts,
+}
+
+/// The status queries this endpoint took (6.8), for the app's log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusCounts {
+    /// Queries answered.
+    pub answered: u64,
+    /// Queries dropped by the rate limit.
+    pub limited: u64,
+    /// Status datagrams dropped otherwise: no card set (Invite-only), a source the visibility doesn't admit, a short
+    /// or malformed query, or a reply.
+    pub dropped: u64,
 }
 
 #[derive(Debug)]
@@ -326,6 +350,9 @@ impl Core {
         let rng = cfg.random;
         let mut ecfg = EndpointConfig::new(Arc::new(ResetKey::new(rng).map_err(tls)?));
         ecfg.cid_generator(move || Box::new(Cids::new(rng)));
+        // No fixed-bit greasing (RFC 9287), so a datagram with QUIC's fixed bit clear is never QUIC: the status
+        // query's prefix relies on it (6.8). Every peer is pe-net, so nothing is lost.
+        ecfg.grease_quic_bit(false);
         let mut t = TransportConfig::default();
         t.max_concurrent_uni_streams(VarInt::from_u32(cfg.n_streams_in))
             .max_concurrent_bidi_streams(VarInt::from_u32(0))
@@ -377,7 +404,49 @@ impl Core {
             clock,
             pending_start: None,
             next_ping: HostTime(i64::MIN),
+            status: None,
+            limiter: crate::status::Limiter::new(crate::status::LimitParams::default()),
+            status_counts: StatusCounts::default(),
         })
+    }
+
+    /// The status card queries are answered with (6.8), and the visibility whose sources it answers (a LAN session
+    /// answers only queries from LAN and VPN addresses, `Visibility::admits`), or `None` to answer none (an
+    /// Invite-only session). `false`, and nothing changes, if the card is over `status::MAX_CARD`.
+    pub fn set_status(&mut self, card: Option<(Vec<u8>, Visibility)>) -> bool {
+        if card.as_ref().is_some_and(|(c, _)| c.len() > crate::status::MAX_CARD) {
+            return false;
+        }
+        self.status = card;
+        true
+    }
+
+    /// The status queries taken so far.
+    pub fn status_counts(&self) -> StatusCounts {
+        self.status_counts
+    }
+
+    /// A status datagram (6.8): a query from a source the visibility admits is answered with the card, while one is
+    /// set and the limit allows; anything else is dropped. Never handed to quinn. A spoofed LAN source gains nothing:
+    /// the reply goes to that source, not to the sender.
+    fn on_status(&mut self, now: HostTime, from: SocketAddr, data: &[u8]) {
+        let reply = match (&self.status, crate::status::decode_query(data)) {
+            (Some((card, vis)), Some(nonce)) if vis.admits(from.ip()) => {
+                if !self.limiter.allow(now, from) {
+                    self.status_counts.limited += 1;
+                    return;
+                }
+                crate::status::encode_reply(nonce, card)
+            }
+            _ => None,
+        };
+        match reply {
+            Some(bytes) => {
+                self.status_counts.answered += 1;
+                self.out.push_back(Transmit { to: from, bytes });
+            }
+            None => self.status_counts.dropped += 1,
+        }
     }
 
     /// The server config, for a harness that sets a fixed token time source (transport.md 8).
@@ -495,6 +564,9 @@ impl Core {
 
     /// A UDP datagram arrived.
     pub fn handle_datagram(&mut self, now: HostTime, from: SocketAddr, data: &[u8]) {
+        if crate::status::is_status(data) {
+            return self.on_status(now, from, data);
+        }
         let t = self.inst(now);
         let mut buf = Vec::new();
         match self.endpoint.handle(t, from, None, None, BytesMut::from(data), &mut buf) {
@@ -955,6 +1027,7 @@ impl Core {
         c.state = LinkState::Confirmed;
         c.member = member;
         c.confirmed_at = Some(now);
+        c.validated = Some(c.q.remote_address());
         let client = |c: &Conn| if c.q.side().is_client() { key(&me) } else { key(&peer) };
         let mine = client(c);
         let my_tag = dup_tag(&c.q);
@@ -1008,7 +1081,9 @@ impl Core {
                 }
                 c.theirs = Some(theirs);
                 if member {
-                    self.events.push(NetEvent::JoinRequest { peer, hello: Bytes::copy_from_slice(body) });
+                    // Only the handshake's address, while the connection is still on it (6.8).
+                    let from = c.validated.filter(|a| *a == c.q.remote_address());
+                    self.events.push(NetEvent::JoinRequest { peer, hello: Bytes::copy_from_slice(body), from });
                 }
                 if let Some(w) = c.early_welcome.take() {
                     self.on_stream(now, t, h, w);
@@ -1248,6 +1323,7 @@ impl Conn {
             theirs: None,
             member: false,
             confirmed_at: None,
+            validated: None,
             admitted: false,
             welcomed: false,
             got_up: false,

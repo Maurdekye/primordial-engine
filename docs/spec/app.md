@@ -960,6 +960,101 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
   shown, and `spawn` says that spawning needs the plane. [V, headless on the plane: four spawns, `Cleared 2`, then
   `Nothing to clear`; in the pit, the refusal.]
 
+### 4.3 Join by address (M2)
+
+The user's M2 menu ("a minecraft style server browser, where you can enter an ip address and see a
+joinable server. no more join codes"), with U4 (manual IP, favourites and LAN only), C12-C14 and
+@coordinator-opus's B1-B7, on @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib
+(`crate::address`; transport.md 6.8). Players see "domain".
+- **Who may join** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), Invite only,
+  LAN and VPN, or Internet. Default Invite only. Any admin changes it with an ordinary edit, and every member takes it
+  at that edit's frame; pe-world refuses a Guest's change, a value no level names, and a second Access row. The
+  console's `visibility` says it, and `visibility invite|lan|internet` changes it (`address::AccessEdit`, through
+  pe-api as this machine's member, off the console's thread). A world without the row (the ball pit) is Invite only.
+- **The opener's card** (`address::Opener`, inside the inviter): once a second the hook reads the present world's
+  visibility and admins. While the world is visible, it sets pe-net's status card (transport.md 6.8), signed with this
+  machine's key: the label, the admins, the players and the most it takes, the build, the visibility, whether a join is
+  taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any of that
+  changes, and at least every 30 s. Invite only clears it, so nothing answers. pe-net answers only sources the
+  visibility takes.
+- **The ticket** (B6): 8 random bytes, replaced every 60 s, each taken for 2 minutes (the newest two). A join by address
+  carries it as its hello's token, as an invite's id: the card is an invite you fetch instead of paste.
+- **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while no join is in flight,
+  starts the join at once, before any of the invite's checks: it is welcomed if the visibility takes the address the
+  hello's connection completed its handshake from (`JoinRequest.from`, transport.md 6.8; none after a migration counts
+  as no address), the world holds no script, and fewer than two players are in. Until S1's joins at n >= 3, two
+  players make the card say "full" and refuse the hello. The join then runs as an invite's (4, "Joining from a
+  cut"), against the pin of the session as it was when it started, and its `Admit` makes the joiner a **Guest**: EDIT
+  only, no ADMIN, no AGENT (an admin may grant more). A refusal says why to both players: "this domain takes joins from
+  its LAN and VPN only", "full: more players come in a later version", "this domain no longer takes joins by address".
+  Invites keep working beside it, and their joiners are admins as before.
+- **Joining by address** (`Want::JoinAddress`; the console's `join <address>`, the Sessions page later): the manager asks
+  the address for its card first, from a socket of its own, while the running session goes on: three queries 0.6 s
+  apart within 2 s. Then it checks the card's signature (pe-net-crypto `StatusCard::verify`), the build against this
+  one's, "not joinable", the ticket's expiry, a favourite's saved key if one was given, and that the card isn't this
+  machine's own. Only then does it leave the session and join, dialling the address it asked (not the reply's source)
+  with the card's invite. A failure leaves this machine where it was, with the reason on the menu ("Couldn't join:
+  nothing answered at 192.168.1.20:24642: the domain may be closed, Invite-only, or behind a firewall"). An address
+  is `host`, `host:port`, `[v6]` or `[v6]:port`; the port is 24642 when none is given, and a name is looked up.
+- **`status <address>`** on the console says what a card holds: the label, the visibility, the players, the admins,
+  the round trip, and whether it can be joined.
+- **The port** (C13): 24642 by default (`--listen` still names another). No UPnP or NAT traversal: a LAN, Tailscale
+  (100.64/10 counts as LAN and VPN) or a forwarded port. The friend kit's firewall lines name 24642.
+- **Trust on first use** (@design-reviewer's L4 on f4ac4171): the first card from an address is taken on trust, as an
+  invite pasted from a stranger is, so an attacker on the path could answer with its own key the first time. The
+  card is signed by the key the join then pins in TLS, so a forged reply can't pair one session's key with another's
+  pin or ticket. Favourites pin the key: the first verified answer to a favourite saves its key (4.4), and a later
+  card with another key is flagged on the Sessions page.
+- **Judged on the agreed world** (@design-reviewer's M1 on f4ac4171): the card's visibility and admins, and the
+  visibility a join by address is judged on, come from the agreed world (the state at Cv), never the predicted one,
+  so a predicted change that agreement later voids opens nothing even for a moment. The join is judged on the
+  visibility read when its hello arrives, not on the card's last tick. At Internet a connection whose address moved
+  since its handshake is still taken (the address doesn't matter there); at LAN and VPN it is refused.
+
+### 4.4 The Sessions page: favourites and the LAN (M2)
+
+The Gnomon's Sessions section (@gnosarium-ux's dash, the user's pick D) becomes the server browser
+(U4: manual IP, favourites and LAN; @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib). The
+page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, in the dash's gold-line look), fed by
+`crate::browse` and `crate::sessions_page`; gnomon.rs is untouched.
+- **This domain:** who may join (Invite only · LAN · Internet, the current one marked; a press is an admin's edit,
+  4.3, and its result shows under it, "only an admin can change it" for a Guest), then the plain page's own buttons
+  and lines (Invite a friend with its minutes left, Join with a pasted invite, New session, Cancel during a swap),
+  three to a row.
+- **Favourites:** each saved domain with its live status: label, players of the most it takes, ping (in buckets: under
+  10, 10-50, 50-150, over 150 ms, so a round whose pings moved a little draws nothing new), and why it can't be joined
+  if so ("no answer", "full: …", "it runs another build"). Join and Forget. A favourite added by address is pinned on
+  first use: its first verified answer's key is saved. A favourite whose card carries
+  another key than the saved one says "(its key changed)", and its Join reads "Join anyway": the second press saves
+  the new key and joins with it pinned.
+- **On this network:** the domains that answered the LAN broadcast within the last 10 s (not this machine's own, not
+  ones already in Favourites), sorted by label. Join and Save.
+- **Join by address:** a field with a keypad below it (digits, `.`, `:`, `[`, `]`, backspace, Paste; VR has no
+  keyboard, and the window gives the menu no typed text yet, so the desktop uses the keypad with the mouse, or the
+  console's `join <address>`), then Join, Save and Clear. Paste takes the first word on the clipboard (or in
+  `friend-test/paste.txt`) that reads as an address.
+- **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
+  a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
+  under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per
+  list and address for the page's life), not their place in the list, so a second press after the list moved joins
+  the domain the first named, or nothing if it left (@shader-reviewer's M2 on f4ac4171).
+- **The poller** (`browse::Browser`, a thread of its own, from the menu's start): only while the Sessions page is open,
+  every 3 s it asks each favourite's address (a name is looked up each round) and broadcasts the query on UDP 24642,
+  to 255.255.255.255 and to each private IPv4 address's /24, from one socket of its own; replies are matched by nonce
+  (transport.md 6.8). A favourite with no answer for two rounds says "no answer". It finds no session on another port
+  (add it by address), nothing over a VPN (no broadcast: add a Tailscale address by hand), and no IPv6 LAN in M2. The
+  directed broadcast assumes a /24: on a wider subnet only the limited broadcast (255.255.255.255) finds domains. LAN
+  rows list joinable domains first, then by label.
+- **favourites.toml** in the data folder, beside the identity file: one `[[favourite]]` table each with `address` (as
+  typed), `label`, and `key` (64 hex, the card's key when it was saved). Written whole to a temporary file and renamed;
+  read back leniently (a line or table it doesn't know is skipped). At most 64.
+- **Cost on the frame thread** (@shader-reviewer's M1 on f4ac4171): the page's image is made once per content, hover and
+  press (pe-render's cache, kept across frames since the page is shared with the Gnomon), and only the first is drawn
+  on the frame thread: any other is drawn on a thread of its own while the page keeps showing the image it showed, with
+  that image's layout for hits and size, so what is hit is what is drawn. Pings in buckets keep a 3 s round from
+  changing the content. Who may join is read from pe-api at most every 0.5 s. Saving favourites writes a small file on
+  the frame thread (a press) or the poller's (a first-use pin).
+
 ## 5. What pe-app needs from each crate
 
 | Crate | Needs |
@@ -1047,7 +1142,7 @@ In VR or in a window, `--open` is the default (option D, 4.1): `pe-app --vr` ope
 run stays alone, and `--alone` keeps any run alone; `--alone` excludes `--open` and `--join`. A second pe-app on the
 same machine finds UDP 4433 taken and stops at once, saying so and naming `--listen`.
 
-`--listen` is the UDP address to bind (default `0.0.0.0:4433`). `--advertise`, which may be repeated, is the address
+`--listen` is the UDP address to bind (default `0.0.0.0:24642` since M2, 4.3; `0.0.0.0:4433` before). `--advertise`, which may be repeated, is the address
 the invite or the reply names. Without it, a socket bound to a specific address names that address. A socket bound to
 every interface (the default `0.0.0.0`, or `[::]`) names this machine's reachable addresses, found by asking the OS
 which local address routes to two probes, with no packet sent (`net::route_addresses`, friend-test S2,

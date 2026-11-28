@@ -147,6 +147,20 @@ pub trait MenuHost: Send {
     fn link_note(&self) -> Option<crate::leave::LinkNote> {
         None
     }
+    /// The server browser (M2, crate::browse): `None` shows the plain Sessions page.
+    fn browser(&self) -> Option<std::sync::Arc<crate::browse::Browser>> {
+        None
+    }
+    /// Join the domain at `addr` (crate::address), its card carrying `pinned` if given; `false` with no manager.
+    fn join_address(&mut self, _addr: std::net::SocketAddr, _pinned: Option<pe_seams::MemberKey>) -> bool {
+        false
+    }
+    /// Who may join this session's world now, and the last change's result; `None` without an Access row.
+    fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
+        None
+    }
+    /// Change it (an admin's edit, crate::address::AccessEdit).
+    fn set_visibility(&mut self, _v: pe_world::components::Visibility) {}
 }
 
 /// Button ids.
@@ -202,6 +216,8 @@ pub struct Menu {
     /// belongs to the menu, or not, from its start to its release, so a held grab sweeping across a panel isn't
     /// dropped, and a press dragged off a panel doesn't start one.
     latch: [Option<bool>; 3],
+    /// The Sessions page with the server browser (M2 F2, crate::sessions_page).
+    sessions_page: crate::sessions_page::SessionsPage,
 }
 
 /// The wrist button's size against a main panel's (about 12 cm wide).
@@ -271,6 +287,7 @@ impl Menu {
             head: None,
             hands: Vec::new(),
             latch: [None; 3],
+            sessions_page: Default::default(),
         }
     }
 
@@ -299,6 +316,98 @@ impl Menu {
     /// The open section's page now.
     pub fn page(&self, now_unix: u64) -> PanelSpec {
         self.page_of(self.section, now_unix)
+    }
+
+    /// The open section's own page (`PageView`), if it draws one: Sessions with the server browser (M2 F2). My
+    /// Domain's map takes its own arm here.
+    fn sync_custom(&mut self, now_unix: u64, scale: f64) -> Option<Box<dyn pe_render::gnomon::PageView>> {
+        let browser = self.host.browser();
+        if let Some(b) = &browser {
+            b.set_open(self.open && self.section == Section::Sessions);
+        }
+        match self.section {
+            Section::Sessions => {
+                let b = browser?;
+                let plain = self.spec(now_unix);
+                let listing = b.listing();
+                let view = self.host.sessions();
+                let (visibility, visibility_status) =
+                    self.host.visibility().map_or((None, None), |(v, s)| (Some(v), s));
+                let ctx = crate::sessions_page::Ctx {
+                    listing: Some(&listing),
+                    visibility,
+                    visibility_status,
+                    busy: self.leaving || view.as_ref().is_some_and(|v| v.step.is_some()),
+                    failure: view.and_then(|v| v.failure),
+                    session_buttons: plain.buttons,
+                    session_lines: plain.lines,
+                    now_unix,
+                };
+                Some(self.sessions_page.view(&ctx, scale))
+            }
+            _ => None,
+        }
+    }
+
+    /// A press of one of the Sessions page's own buttons (crate::sessions_page).
+    fn press_sessions(&mut self, b: u32) {
+        use crate::sessions_page::Action;
+        let now = self.host.unix_now();
+        self.host.log(&format!("menu: sessions page {b:#x}"));
+        self.host.dismiss();
+        let Some(action) = self.sessions_page.press(b, now) else { return };
+        let browser = self.host.browser();
+        let said = match action {
+            Action::Join(addr, pinned) => {
+                if self.host.join_address(addr, pinned) {
+                    format!("Asking {addr}…")
+                } else {
+                    "Joining by address needs the in-game sessions".into()
+                }
+            }
+            Action::SetVisibility(v) => {
+                self.host.set_visibility(v);
+                format!("Who may join: setting {}…", v.label())
+            }
+            Action::Favourite(row) => match browser.map(|br| br.favourite(&row)) {
+                Some(Ok(())) => format!("Saved {}", row.label),
+                Some(Err(e)) => format!("Couldn't save the favourites: {e}"),
+                None => String::new(),
+            },
+            Action::AddFavourite(a) => match browser.map(|br| br.add(&a)) {
+                Some(Ok(())) => format!("Saved {a}"),
+                Some(Err(e)) => e,
+                None => String::new(),
+            },
+            Action::Forget(a) => match browser.map(|br| br.unfavourite(&a)) {
+                Some(Ok(())) => format!("Forgot {a}"),
+                Some(Err(e)) => format!("Couldn't save the favourites: {e}"),
+                None => String::new(),
+            },
+            Action::TrustKey(a, k) => {
+                if let Some(br) = &browser
+                    && let Err(e) = br.trust_new_key(&a, k)
+                {
+                    crate::err!("menu: couldn't save the favourites: {e}");
+                }
+                match crate::address::parse_address(&a) {
+                    Ok(addr) if self.host.join_address(addr, Some(k)) => format!("Asking {addr}…"),
+                    Ok(_) => "Joining by address needs the in-game sessions".into(),
+                    Err(e) => e,
+                }
+            }
+            Action::Paste => match self.host.paste_in("") {
+                Ok(t) => {
+                    self.sessions_page.paste(&t);
+                    String::new()
+                }
+                Err(e) => format!("Couldn't paste: {e}"),
+            },
+        };
+        if !said.is_empty() {
+            self.host.log(&format!("menu: {said}"));
+            self.sessions_page.say(said);
+        }
     }
 
     /// A section's page now: its title, its buttons, then its lines and the last message.
@@ -448,6 +557,9 @@ impl Menu {
 
     /// Press button `b`.
     pub fn press(&mut self, b: u32) {
+        if crate::sessions_page::owns(b) {
+            return self.press_sessions(b);
+        }
         let now = self.host.unix_now();
         // The second press of a button that asked first; any other press takes the question back.
         let confirmed = self.confirm.take().is_some_and(|(c, until)| c == b && now <= until);
@@ -634,6 +746,7 @@ impl Ui for Menu {
                 self.dash = None;
             }
             let (dial, page) = (self.dial(), self.page(now));
+            let custom = self.sync_custom(now, scale);
             match self.dash.as_mut() {
                 Some(d) if d.arrangement == arrangement => {
                     d.dial = dial;
@@ -649,6 +762,9 @@ impl Ui for Menu {
                     self.dash = Some(Gnomon::new(dial, page, anchor, scale, arrangement));
                     self.placed_at = Some(head.pos);
                 }
+            }
+            if let Some(d) = self.dash.as_mut() {
+                d.set_custom(custom);
             }
         }
         self.head = Some(head);
@@ -795,11 +911,13 @@ impl Ui for Menu {
         }
         // A press may have changed the page or the dial.
         let (dial, page) = (self.dial(), self.page(now));
+        let custom = if self.open { self.sync_custom(now, scale) } else { None };
         if self.open
             && let Some(d) = self.dash.as_mut()
         {
             d.dial = dial;
             d.set_page(page);
+            d.set_custom(custom);
             out.overlays.extend(d.overlays(
                 (dial_hover, dial_hover.filter(|_| dial_held)),
                 (page_hover, page_held),
@@ -836,6 +954,8 @@ pub struct AppHost {
     sessions: Option<(crate::session::Asker, crate::session::Replies)>,
     /// The simulation's note about members' links ([`crate::sim::Sim::with_link_notes`]).
     notes: Option<crate::leave::LinkNotes>,
+    /// The server browser (M2 F1), for the Sessions page.
+    browser: Option<std::sync::Arc<crate::browse::Browser>>,
 }
 
 impl AppHost {
@@ -844,10 +964,16 @@ impl AppHost {
         replies: Option<std::sync::mpsc::Sender<pe_net_crypto::identity::Reply>>,
         quit: std::sync::Arc<crate::console::Quit>,
     ) -> AppHost {
-        AppHost { dir, replies, quit, sessions: None, notes: None }
+        AppHost { dir, replies, quit, sessions: None, notes: None, browser: None }
     }
 
     /// Show the simulation's note about members' links: the same `notes` as [`crate::sim::Sim::with_link_notes`].
+    /// The Sessions page lists favourites and the LAN's domains through `browser` (M2 F1).
+    pub fn with_browser(mut self, browser: std::sync::Arc<crate::browse::Browser>) -> AppHost {
+        self.browser = Some(browser);
+        self
+    }
+
     pub fn with_link_notes(mut self, notes: crate::leave::LinkNotes) -> AppHost {
         self.notes = Some(notes);
         self
@@ -969,6 +1095,25 @@ impl MenuHost for AppHost {
 
     fn sessions(&self) -> Option<crate::session::View> {
         self.sessions.as_ref().map(|(a, _)| a.view())
+    }
+
+    fn browser(&self) -> Option<std::sync::Arc<crate::browse::Browser>> {
+        self.browser.clone()
+    }
+
+    fn join_address(&mut self, addr: std::net::SocketAddr, pinned: Option<pe_seams::MemberKey>) -> bool {
+        self.sessions.as_ref().is_some_and(|(a, _)| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
+    }
+
+    fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
+        let a = crate::address::access()?;
+        a.cached().map(|v| (v, a.status()))
+    }
+
+    fn set_visibility(&mut self, v: pe_world::components::Visibility) {
+        if let Some(a) = crate::address::access() {
+            a.set(v);
+        }
     }
 
     fn cancel(&mut self) -> bool {

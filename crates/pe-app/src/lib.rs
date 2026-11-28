@@ -18,10 +18,12 @@
 //! The binary (`src/main.rs`) runs a world alone on the desktop. The network, VR, MCP, configuration and invites join
 //! as their crates land.
 
+pub mod address;
 #[cfg(test)]
 mod agent_demo;
 pub mod api;
 pub mod blobs;
+pub mod browse;
 pub mod builds;
 pub mod capture;
 pub mod clock;
@@ -45,6 +47,7 @@ pub mod replay;
 pub mod scripted;
 pub mod scripts;
 pub mod session;
+pub mod sessions_page;
 pub mod shown;
 pub mod sim;
 pub mod slow;

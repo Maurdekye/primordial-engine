@@ -1,6 +1,7 @@
 # pe-net: the transport
 
-Status: draft 1.14, 2026-11-25, by @shader-lang (WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
+Status: draft 1.15, 2026-11-27 (1.15 by @browser-eng: the status query, 6.8, for M2's join by address; 1.14 and
+before by @shader-lang, WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
 clock and lanes are in progress on branch `net/pe-net`. Draft 1.3 limits redundant rides to spare space on a link
 with room (3.3, 4.2, 9, 10), found while building the lanes; 1.4 gates them on the delay guard as well as the
 budget, and 1.5 fixes the cell that tests them (@design-reviewer's reviews of 1.3 and 1.4). Draft 1.6 records
@@ -849,6 +850,48 @@ These are the application error codes on a QUIC close. The joiner's app shows th
 - **Each of these connections** has its own hello, guards and welcome, judged from the agreed governance (2.3).
 - **M3** adds relaying through members, and hole punching through NATs.
 
+### 6.8 The status query (M2: join by address)
+
+A Minecraft-style ping (M2, @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib): a session
+that is visible to others (app.md, LAN or Internet) answers a small UDP query with its **status card**, so a player
+can see a domain and join it by its address alone. The card is pe-net-crypto's, signed by the opener, and opaque to
+pe-net; what it says and who may join are the app's. Built in `pe_net::status` and the Core [V
+`pe-net/tests/status.rs`].
+- **The same socket as QUIC** (@coordinator-opus's B1): one port to type and one firewall rule, and a
+  LAN broadcast reaches the session's own port. A status datagram starts with an 8-byte prefix, ` PEstat?` for a
+  query and ` PEstat!` for a reply, then a version byte (1) and an 8-byte nonce.
+  - Its first byte is 0, so QUIC's fixed bit (0x40) is clear. pe-net turns quinn's fixed-bit greasing off
+    (`EndpointConfig::grease_quic_bit(false)`; on by default in quinn-proto 0.11 [S]), so no QUIC packet to or from
+    a pe-net endpoint has that bit clear, and the prefix's other 7 bytes make a stray match negligible anyway.
+  - The Core reads every datagram with the prefix itself and never hands one to quinn, which could read it as a
+    short-header packet and answer with a stateless reset.
+- **No amplification:** a query is padded to at least `L_status_query` (1,200 B, as a QUIC Initial) and a shorter one
+  is dropped; a reply is the prefix, the version, the nonce and a card of at most `L_card` (1,100 B), so it is always
+  smaller than the query. Replies are limited to `R_status_src` per window to one source prefix (an IPv4 /24, an IPv6
+  /48; IPv4-mapped counted as IPv4) and `R_status` in all, per `T_status`, the total counted apart for LAN and VPN
+  sources and for the rest, so a scanner on the Internet can't use up a LAN's (@design-reviewer's L3 on 387d0ab1). The
+  Core's `StatusCounts` count what was answered, limited and dropped.
+- **Only the sources the visibility takes** (@design-reviewer's H1 on 387d0ab1): the app sets the card with its
+  visibility, and a LAN session answers only queries from LAN and VPN addresses (`Visibility::admits`: RFC 1918,
+  link-local, loopback, RFC 6598's CGNAT block (Tailscale's), fe80::/10, fc00::/7, IPv4-mapped as IPv4); any other is dropped. Otherwise a
+  LAN session reachable from outside (a forwarded port, a global IPv6 address) would hand any scanner its card, ticket
+  included. A spoofed LAN source gains nothing: the reply goes to that source, not to the sender.
+- **The joiner's address** (@design-reviewer's M1 on 387d0ab1): `NetEvent::JoinRequest` names `from`, the address the
+  connection's handshake completed from, which QUIC validated (the peer answered there), while the connection is still
+  on it; `None` once it has moved. quinn takes a migration to a new address before it validates it [S quinn-proto
+  0.11.19 connection/mod.rs], so the current remote address could name a LAN address nobody proved. The app judges a
+  join by address's visibility by `from`, and `None` as no address at all.
+- **The nonce** is the asker's, from the OS's randomness, and the reply echoes it: the asker matches a reply to its
+  query and times it (the ping), and an off-path sender can't answer a query it didn't see. `status::Asker` keeps the
+  queries waiting (`T_status_wait`): one reply to a query sent to one address, one from each host to a broadcast.
+- **Unset, nothing answers** (@coordinator-opus's B7): with no card set (an Invite-only session), every query is
+  dropped without a reply. A QUIC Initial still draws a handshake from any listening endpoint, so this hides a
+  session from the status scan only, not the port.
+- **The card changes** whenever the app sets another (`Core::set_status`, the thread's `Command::SetStatus`); a card
+  over `L_card` is refused and the previous one stays.
+- **The asker's socket** is the app's choice: pe-app's browser asks from a socket of its own, so it needs no session
+  (app.md).
+
 ## 7. Threads and the sans-IO core
 
 - **`pe_net::Core`** holds everything above the socket: quinn-proto's endpoint and connections, the lanes, the
@@ -1075,6 +1118,9 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_redial` | 90 s | How long after a member's link closed for silence pe-net dials it again; with `T_idle`, 2 min dark in all (6.5) |
 | `T_redial_first` / `T_redial_max` | 0.5 s / 4 s | First gap between redial attempts, doubling up to the last (6.5) |
 | `T_queue` | 1 s | Outgoing queue capacity, in traffic time |
+| `L_status_query` / `L_card` | 1,200 B / 1,100 B | A status query's least size / a status card's most (6.8) |
+| `R_status_src` / `R_status` / `T_status` | 8 / 64 / 1 s | Status replies to one source prefix / in all, per window (6.8) |
+| `T_status_wait` | 2 s (pe-app's) | How long an asker takes replies to a query (6.8) |
 
 ## 11. Open questions
 
