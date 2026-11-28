@@ -108,7 +108,7 @@ impl Ui for FpsUi {
                         tones.push(tone);
                     }
                 }
-                let spec = PanelSpec { title: None, buttons: Vec::new(), lines };
+                let spec = PanelSpec { lines, ..Default::default() };
                 let p = self.label.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
                 (p.spec, p.tones, p.pose, p.scale) = (spec, tones, pose, scale);
                 out.overlays.push(p.overlay(None, None));

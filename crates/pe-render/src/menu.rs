@@ -517,7 +517,7 @@ mod tests {
     /// change of tone alone makes a new image.
     #[test]
     fn a_toned_line_is_drawn_in_its_colour() {
-        let spec = PanelSpec { title: None, buttons: Vec::new(), lines: vec!["60 TPS".into(), "9 ms".into()] };
+        let spec = PanelSpec { lines: vec!["60 TPS".into(), "9 ms".into()], ..Default::default() };
         let l = layout(&spec);
         // The text's most saturated pixel in a line's row: its colour, against the dark veil.
         let ink = |img: &OverlayImage, row: [u32; 4]| {
@@ -547,7 +547,9 @@ mod tests {
     }
 
     /// The lag readout's look (pe-app's crate::lag lines, written out here), all good and all bad, as PNGs for a
-    /// legibility check over the scene's dark backdrop. Run by hand with PE_MENU_PREVIEW set to a folder.
+    /// legibility check over the scene's dark backdrop. Run by hand with PE_MENU_PREVIEW set to a folder. The PNGs
+    /// blend straight alpha in sRGB values, not linear, so glyph edges come out a little darker than the GPU draws them
+    /// (@ballpit-viz's Low 1).
     #[test]
     #[ignore = "writes files; run by hand with PE_MENU_PREVIEW set"]
     fn lag_readout_preview() {
@@ -566,8 +568,7 @@ mod tests {
             e.write_header().unwrap().write_image_data(&rgb).unwrap();
         };
         let panel = |lines: &[&str], tones: &[Tone]| {
-            let spec =
-                PanelSpec { title: None, buttons: Vec::new(), lines: lines.iter().map(|l| l.to_string()).collect() };
+            let spec = PanelSpec { lines: lines.iter().map(|l| l.to_string()).collect(), ..Default::default() };
             render_toned(&spec, tones, None, None)
         };
         let good = ["90 fps", "60 TPS", "4.1 MSPT", "sim busy 24%", "2 ticks behind", "input delay 33 ms"];
