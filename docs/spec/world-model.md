@@ -2821,9 +2821,9 @@ New seam reason: `Reason::Cooldown { until: Frame }` (@engine-architect, docked 
   mesh or hull, times the largest axis of its world scale.
 - **Order of checks.** `Grab`: decode, the object (`Unknown`, or `Deleted` with a tombstone), the hand
   (`NotYourHand`), a `Body` (`Invalid`), the author's cooldown, then a renewal of the author's own claim stops
-  there; otherwise `Held` (the first claim in id order names the holder), then `Supports`, then reach. `Push`: finite values, the
-  object, a `Body`, `Held`, `at`, the budget. A hand input: the poses' values, then the hand. A `Pos` that does not
-  decode canonically is `Malformed`: a decoded `Pos` is in range by construction.
+  there; otherwise `Held` (the first claim in id order names the holder), then `Supports`, then reach. `Push`:
+  finite values, the object, a `Body`, `Held`, `at`, the budget. A hand input: the poses' values, then the hand. A
+  `Pos` that does not decode canonically is `Malformed`: a decoded `Pos` is in range by construction.
 - **You can't pick up what you're standing on** (the 2026-11-28 live test, "if im standing on fop of a heavy object
   and hold down grip, i call thrpugh it"; @coordinator-opus's ruling after @fable-reviewer). A player's move treats
   what its owner holds as absent (8.2), so a claim of its own ground would drop it through. A `Grab` of the body one

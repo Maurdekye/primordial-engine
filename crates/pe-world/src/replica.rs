@@ -324,5 +324,13 @@ impl World {
                 h.write_u128(body.to_u128()).write(&crate::player::encode_move_pack(p));
             }
         }
+        // Player bodies' grounds (8.1's `Supports`), in a block of their own and only when there are any, so every
+        // world without one keeps its hash (@world-model's M1).
+        if !t.grounds.is_empty() {
+            h.write_u64(t.grounds.len() as u64);
+            for (body, &(ground, until)) in t.grounds.iter() {
+                h.write_u128(body.to_u128()).write(&crate::player::encode_ground(ground, until));
+            }
+        }
     }
 }

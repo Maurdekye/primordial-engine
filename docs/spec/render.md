@@ -645,6 +645,7 @@ player", the local member "you"):
 | `Cooldown { until }` | "You can grab it again in {n} s.", or "… now." if it already ended |
 | `TooFast { .. }` | "Your push was refused: too fast." |
 | `OutOfReach` | "Out of reach." |
+| `Supports` | "You can't pick up what you're standing on." |
 | `TooManyClaims { limit }` | "You can hold {limit} things at once." |
 | another reason pe-render knows | "Your action was refused: {a plain phrase}." (e.g. `Unknown`: "it no longer exists"; `NotYourHand`: "that isn't your hand") |
 | a reason added later | "Your action was refused." |

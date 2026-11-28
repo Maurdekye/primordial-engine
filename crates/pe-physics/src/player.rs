@@ -518,6 +518,9 @@ impl PhysicsWorld {
         params: &PlayerParams,
         dt: f32,
     ) -> Result<Pose, PhysicsError> {
+        // A refused move stands on nothing: no earlier move's ground outlives it (@design-reviewer's L1, so a live run
+        // and its replay after a restore report the same).
+        self.grounds.remove(&id);
         self.usable()?;
         params.validate()?;
         input.validate()?;
