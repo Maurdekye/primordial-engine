@@ -1637,6 +1637,97 @@ mod lamp {
         });
     }
 
+    #[test]
+    fn nearby_queries_replay_to_the_same_roots_at_one_and_eight_physics_workers() {
+        big_stack(|| {
+            const CENTRE: u128 = 80;
+            const FIXED: u128 = 81;
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/positions");
+            let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+            let wasm = pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target_dir, true)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let settings = Settings::default();
+            let script = Script::load(&runtime::engine(&settings).unwrap(), settings, &wasm).unwrap();
+            let module = script.module_hash();
+            let manifest = run::read_manifest(&script).unwrap();
+            let mut components = vec![tag_desc(&v())];
+            for component in manifest.components.iter().filter(|c| !c.name.starts_with("pe.")) {
+                let fields = run::component_desc(component, ComponentId(0)).unwrap().fields().to_vec();
+                let id = script_component_id(&v(), &component.name, fields).unwrap();
+                components.push(run::component_desc(component, id).unwrap());
+            }
+            let id_of = |name: &str| components.iter().find(|d| d.name() == name).unwrap().id();
+            let (nearby, target) = (id_of("Nearby"), id_of("Target"));
+
+            let mut world = floor_and_ball();
+            let keys = keys();
+            let mut author = EntryBuilder::new(&keys, 0);
+            let commit = tx(vec![
+                Op::Register { components },
+                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), module, 0),
+            ]);
+            applied(&world.apply_edit(Frame(0), &author.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
+            assert_eq!(world.end_frame(Frame(0)).activated.len(), 1);
+            for (id, x) in [(CENTRE, 0.0), (FIXED, 2.0)] {
+                world.create(oid(id), None, MemberKey([1; 32]), GENESIS).unwrap();
+                world.insert(oid(id), Transform::at(pos(x, 1.0, 0.0))).unwrap();
+            }
+            let set = |id, component, bytes| Op::SetRow {
+                id: Target::Existing(oid(id)),
+                row: Row { component, instance: 0, bytes },
+            };
+            let mut request = vec![0; 88];
+            request[64..68].copy_from_slice(&4.0f32.to_le_bytes());
+            let rows = vec![
+                set(CENTRE, nearby, request),
+                set(CENTRE, tag_desc(&v()).id(), vec![]),
+                set(FIXED, target, 10u32.to_le_bytes().to_vec()),
+                set(BALL, target, 20u32.to_le_bytes().to_vec()),
+            ];
+            applied(&world.apply_edit(Frame(0), &edit(&mut author, 0, rows)).0);
+            let late = edit(&mut author, 3, vec![Op::Delete { id: Target::Existing(oid(BALL)) }]);
+            let make = |workers| {
+                let mut config =
+                    ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+                config.cut_every = K;
+                config.physics = config.physics.with_workers(workers);
+                let mut runner = runner(false);
+                assert_eq!(runner.insert(&wasm).unwrap(), module);
+                ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+                    .unwrap()
+                    .with_runner(Box::new(runner))
+            };
+            let count_sum = |replica: &ReplicaImpl<PeWorld>| {
+                let row = replica.world().world().store().get_raw(nearby, oid(CENTRE)).unwrap();
+                (
+                    u32::from_le_bytes(row[56..60].try_into().unwrap()),
+                    u32::from_le_bytes(row[60..64].try_into().unwrap()),
+                )
+            };
+            let mut expected = make(1);
+            let mut ordered = Source::default();
+            ordered.add(late.clone());
+            expected.advance(Frame(16), &mut ordered);
+            assert_eq!(count_sum(&expected), (1, 10));
+            assert_eq!(expected.world().world().modules()[&asset()].faulted, None);
+            let expected_roots = roots(&mut expected, 16);
+            assert_eq!(expected_roots.len(), 3);
+
+            for workers in [1, 8] {
+                let mut replica = make(workers);
+                let mut source = Source::default();
+                replica.advance(Frame(7), &mut source);
+                assert_eq!(count_sum(&replica), (2, 30));
+                source.add(late.clone());
+                let advanced = replica.advance(Frame(16), &mut source);
+                assert!(advanced.rolled_back_to.is_some_and(|f| f.0 <= 3), "{advanced:?}");
+                assert_eq!(count_sum(&replica), (1, 10));
+                assert_eq!(replica.world().world().modules()[&asset()].faulted, None);
+                assert_eq!(roots(&mut replica, 16), expected_roots, "{workers} physics workers");
+            }
+        });
+    }
+
     /// pe-logic's tally script (its batch runner's test script) through the replica. Its `spawn` system creates a child
     /// and emits `spawned` with the count made so far: the event becomes an S5 effect under its declared name's kind,
     /// and the child is in the world. Its `trouble` system panics after the physics: the fault is world state (the

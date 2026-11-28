@@ -122,8 +122,13 @@ pe_sdk::component! {
 pe_sdk::system! {
     fn nearby(stage: PrePhysics, read: [], write: [result: Nearby, transform: Transform],
               reads: [Target, Pose]) |ctx, me| {
-        me.transform.translate(Offset::new(200.0, 0.0, 0.0)).unwrap();
+        if me.result.without_transform != ObjectId::default() {
+            me.transform.translate(Offset::new(200.0, 0.0, 0.0)).unwrap();
+        }
         let mut out = [Near::default(); 2];
+        if me.result.radius == 0.0 {
+            let _ = ctx.get::<Hand>(ctx.me());
+        }
         let hits = ctx.near::<Target>(me.result.radius, &mut out);
         me.result.count = hits.len() as u32;
         me.result.sum = 0;

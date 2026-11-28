@@ -75,12 +75,16 @@ fn registry_for(m: &Manifest) -> (Registry, Vec<String>, Vec<ComponentId>) {
 
 impl World {
     fn new() -> World {
+        Self::with_settings(RunSettings::default())
+    }
+
+    fn with_settings(settings: RunSettings) -> World {
         let (script, m) = load();
         let (registry, names, ids) = registry_for(&m);
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let loaded =
             Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, store.registry()).unwrap_or_else(|e| panic!("{e}"));
-        let mut logic = Logic::new(RunSettings::default());
+        let mut logic = Logic::new(settings);
         logic.insert(loaded);
         World { store, logic, names, ids }
     }
@@ -458,7 +462,7 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
         let origin = transform([0; 3], [0.0; 3], [0.0, 0.0, 0.0, 1.0], [2.0; 3]);
         w.store.insert(centre, origin).unwrap();
         let target = w.id("Target");
-        for (id, distance, value) in [(3, 4.0, 30u32), (2, -1.0, 20), (1, 1.0, 10), (99, 0.0, 90)] {
+        for (id, distance, value) in [(1, 4.0, 30u32), (3, -1.0, 20), (2, 1.0, 10), (99, 0.0, 90)] {
             let object = ObjectId::from_u128(id);
             w.store.create(object).unwrap();
             w.store.insert_raw(target, object, &value.to_le_bytes()).unwrap();
@@ -474,14 +478,25 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
         assert!(pre.faults.is_empty(), "{:?}", pre.faults);
         let first = w.row("Nearby", centre);
         let word = |offset: usize| u64::from_le_bytes(first[offset..offset + 8].try_into().unwrap());
-        assert_eq!([word(8), word(24)], [1, 2]);
+        assert_eq!([word(8), word(24)], [2, 3]);
         assert_eq!(f32s(&first[32..56]), [0.5, 0.0, 0.0, -0.5, 0.0, 0.0]);
         let int = |offset: usize| u32::from_le_bytes(first[offset..offset + 4].try_into().unwrap());
         assert_eq!((int(56), int(60), int(68)), (2, 30, 1));
-        w.store = start;
+        w.store = start.clone();
         let (replay, _) = w.frame(1);
         assert!(replay.faults.is_empty(), "{:?}", replay.faults);
         assert_eq!(w.row("Nearby", centre), first);
+
+        w.store = start;
+        for id in [2, 3] {
+            assert!(w.store.remove_raw(target, ObjectId::from_u128(id)).unwrap());
+        }
+        let (boundary, _) = w.frame(1);
+        assert!(boundary.faults.is_empty(), "{:?}", boundary.faults);
+        let row = w.row("Nearby", centre);
+        assert_eq!(u32::from_le_bytes(row[56..60].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(row[8..16].try_into().unwrap()), 1);
+        assert_eq!(f32s(&row[32..44]), [2.0, 0.0, 0.0]);
     });
 }
 
@@ -507,5 +522,56 @@ fn a_script_reads_a_player_and_the_players_hand() {
         let row = w.row("HandRead", reader);
         assert_eq!(f32s(&row[32..36]), [0.75]);
         assert_eq!(u32::from_le_bytes(row[36..40].try_into().unwrap()), 1);
+    });
+}
+
+#[test]
+fn proximity_index_build_charges_the_shared_fuel_budget() {
+    big_stack(|| {
+        let budget = 150_000;
+        let mut w = World::with_settings(RunSettings { fuel_per_call: budget, ..RunSettings::default() });
+        let mut request = vec![0; 88];
+        request[64..68].copy_from_slice(&4.0f32.to_le_bytes());
+        let centre = w.object(1, &[("Nearby", request.clone())]);
+        w.store.insert(centre, Transform::at(Pos::ORIGIN)).unwrap();
+        let target = w.id("Target");
+        for id in 2..=2049 {
+            let o = ObjectId::from_u128(id);
+            w.store.create(o).unwrap();
+            w.store.insert_raw(target, o, &1u32.to_le_bytes()).unwrap();
+            w.store.insert(o, Transform::at(pos([9, 0, 0], [0.0; 3]))).unwrap();
+        }
+        let snapshot = w.store.clone();
+        for _ in 0..2 {
+            let (pre, _) = w.frame(1);
+            assert_eq!(pre.faults.len(), 1, "the index must charge fuel");
+            assert_eq!(
+                pre.faults[0].fault,
+                Fault::HostFuel { budget, cost: 64 * 2048, operation: "query_near index build" },
+            );
+            assert_eq!(w.row("Nearby", centre), request, "a fuel fault discards the write");
+            w.store = snapshot.clone();
+        }
+    });
+}
+
+#[test]
+fn proximity_rejects_an_invalid_radius_and_an_undeclared_read() {
+    big_stack(|| {
+        for (radius, fault) in [
+            (65.0f32, Fault::Other("query_near: radius must be in 0..=64 m".into())),
+            (-1.0, Fault::Other("query_near: radius must be in 0..=64 m".into())),
+            (0.0, Fault::Unreachable),
+        ] {
+            let mut w = World::new();
+            let mut request = vec![0; 88];
+            request[64..68].copy_from_slice(&radius.to_le_bytes());
+            let centre = w.object(1, &[("Nearby", request.clone())]);
+            w.store.insert(centre, Transform::at(Pos::ORIGIN)).unwrap();
+            let (pre, _) = w.frame(1);
+            assert_eq!(pre.faults.len(), 1, "radius {radius}");
+            assert_eq!(pre.faults[0].fault, fault);
+            assert_eq!(w.row("Nearby", centre), request);
+        }
     });
 }
