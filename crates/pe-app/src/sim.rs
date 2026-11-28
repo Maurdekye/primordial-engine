@@ -3921,8 +3921,10 @@ pub(crate) mod tests {
     #[test]
     fn a_ball_held_through_a_desktop_flick_leaves_at_the_desktop_cap() {
         /// The right hand, from the desktop: its rig position, whether it's closed, and its velocity.
+        /// Its rig position, whether it's closed, and its velocity.
+        type Pose = ([f32; 3], bool, [f32; 3]);
         #[derive(Clone, Default)]
-        struct Desk(Arc<std::sync::Mutex<Option<([f32; 3], bool, [f32; 3])>>>);
+        struct Desk(Arc<std::sync::Mutex<Option<Pose>>>);
         impl pe_seams::HandFeed for Desk {
             fn hand_at(&self, hand: pe_seams::Hand, at: HostTime) -> Option<pe_seams::HandInput> {
                 let (position, closed, v) =
@@ -3958,38 +3960,43 @@ pub(crate) mod tests {
         set(at, true, [0.0; 3]);
         run_frames(&mut s, &clock, &mut f, 20);
         assert_eq!(s.stats().hands[1].grabs_applied, 1, "held: {:?}", s.stats().hands[1]);
-        let across = |v: &FrameView| {
+        // Speeds from the ball's displacement between published frames (a held ball is driven by its grip, so its
+        // published velocity isn't the measure). The flick goes straight up, so no pit wall stops the ball.
+        let place = |v: &FrameView| {
             let b = v.objects.iter().find(|o| o.id == ball).expect("the ball");
-            let [vx, _, vz] = b.linear_velocity;
-            ((vx * vx + vz * vz).sqrt(), b.held_by.is_some())
+            (rig_at(v, ball), b.held_by.is_some())
         };
-        // The flick: 150 m/s along +x for 10 frames, still closed, then open while still moving.
-        const FLICK: f32 = 150.0;
         let hz = RATE.hz() as f32;
+        let speed = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (b[i] - a[i]).powi(2)).sum::<f32>().sqrt() * hz;
+        // The flick: 150 m/s upwards for 10 frames, still closed, then open while still moving.
+        const FLICK: f32 = 150.0;
         let mut held_max = 0.0f32;
+        let mut last = at;
         for k in 1..=11u32 {
-            let p = [at[0] + FLICK * k as f32 / hz, at[1], at[2]];
-            set(p, k <= 10, [FLICK, 0.0, 0.0]);
+            set([at[0], at[1] + FLICK * k as f32 / hz, at[2]], k <= 10, [0.0, FLICK, 0.0]);
             run_frames(&mut s, &clock, &mut f, 1);
-            let (speed, held) = across(&slot.newest().expect("published"));
+            let (p, held) = place(&slot.newest().expect("published"));
             if held {
-                held_max = held_max.max(speed);
+                held_max = held_max.max(speed(last, p));
             }
+            last = p;
         }
-        let mut left = None;
-        for _ in 0..30 {
-            let (speed, held) = across(&slot.newest().expect("published"));
-            if !held && left.is_none() {
-                left = Some(speed);
-            }
+        // Once let go, the fastest it flies over the next frames (gravity only slows it).
+        let mut left = 0.0f32;
+        for _ in 0..10 {
             run_frames(&mut s, &clock, &mut f, 1);
+            let (p, held) = place(&slot.newest().expect("published"));
+            assert!(!held, "let go");
+            left = left.max(speed(last, p));
+            last = p;
         }
         let h = &s.stats().hands[1];
         assert_eq!((h.opens, h.throws), (1, 1), "{h:?}");
-        let left = left.expect("let go");
         let cap = local::DESKTOP_THROW_CAP;
-        assert!(left <= cap + 0.5, "the ball left at {left} m/s across (held at up to {held_max})");
-        assert!(held_max <= cap * 1.25, "held, the ball moved at up to {held_max} m/s across");
+        assert!(held_max > cap * 0.5, "the flick moved the held ball: up to {held_max} m/s");
+        assert!(left > cap * 0.5, "the throw sent it off: {left} m/s");
+        assert!(left <= cap + 1.0, "the ball left at {left} m/s (held at up to {held_max})");
+        assert!(held_max <= cap * 1.25, "held, the ball moved at up to {held_max} m/s");
     }
 
     #[test]

@@ -45,6 +45,11 @@ const PACE_GAP_S: f64 = 0.25;
 /// follows the hand at its speed (the hold's force is the grip's, with no speed cap), so capping only the `Throw`
 /// would still launch it. The hand catches the cursor up at the cap. A gap of [`PACE_GAP_S`] or a new discontinuity
 /// (a jump that isn't motion, such as a scripted hand's return) starts over at the sample.
+///
+/// The gap rule is deliberate (@vdw-physics, L1): after a hitch over [`PACE_GAP_S`] the hand snaps to the cursor in
+/// one frame. That's a teleport, and a hold carries its object along placed, not flung, so it launches nothing.
+/// Only position is paced (L2): a desktop hand's rotation isn't, but a desktop `Throw` carries no spin, and
+/// pe-replica's `hands::throw` keeps a throw's spin under Box3D's limit of an eighth of a turn a frame.
 fn pace_desktop(paced: &mut Option<(HostTime, [f32; 3], u32)>, at: HostTime, h: &HandInput) -> [f32; 3] {
     let p = h.pose.position;
     let out = match *paced {
