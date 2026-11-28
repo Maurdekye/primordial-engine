@@ -19,11 +19,19 @@
 //!   every one of which must be among the row's ids, and under the engine components of 3.2's table. A script stays
 //!   bound while its row names the same module, version and ids. A row whose module would not bind for a reason of the
 //!   module's own is not tried again until the runner is given another module.
+//! - **One module set, several runners** (joiner archives piece 4; divergence.md row 4b): every inbox and every
+//!   runner made from one runner ([`LogicRunner::fork`], [`ModuleInbox::runner`]) share one library of loaded modules,
+//!   in arrival order. Each runner takes what is new at its next frame start, so the merge's off-loop copies O and W
+//!   each get every module the build service loads, with their own per-frame state. A copy about to step into a frame
+//!   whose version it lacks waits for it ([`ScriptRunner::wait_loaded`]): until the module arrives, the build service
+//!   reports that it failed ([`ModuleInbox::fail`]), or the merge is cancelled.
 //! - **The thread** that steps a replica with this runner needs [`LogicRunner::thread_stack`] of native stack:
 //!   wasmtime checks its own stack limit against the stack it entered on (pe-logic `Settings::thread_stack`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use pe_core::Hash;
@@ -35,9 +43,12 @@ use pe_seams::Stage;
 use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore};
 use pe_world::script::{AssetId, ENGINE_COMPONENTS, ScriptTouch, script_component_id, tag_desc};
 
-use super::{ScriptEvent, ScriptRow, ScriptRunner, StageOutcome, StageWorld};
+use super::{ScriptEvent, ScriptRow, ScriptRunner, StageOutcome, StageWorld, Waited};
 
-/// A module the runner holds.
+/// A module the runner holds. A clone shares the compiled code ([`Script`]'s clone) but copies the metered bytes, so
+/// each runner of a module set and the shelf keep one copy each (@shader-reviewer's L1: make them shared if modules get
+/// large).
+#[derive(Clone)]
 struct Held {
     metered: Bytes,
     manifest: Manifest,
@@ -74,13 +85,39 @@ fn refused(message: String) -> LoadError {
     LoadError::Refused(pe_logic::meter::Refusal { kind: pe_logic::meter::RefusalKind::Abi, message })
 }
 
-/// Modules loaded through a [`ModuleInbox`], in their order of arrival, until the runner takes them.
-type Arrived = Arc<Mutex<Vec<(Hash, Held)>>>;
-
-fn lock(arrived: &Arrived) -> MutexGuard<'_, Vec<(Hash, Held)>> {
-    // A thread that panicked while holding the lock left the list whole: every change to it is one push or one take.
-    arrived.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The modules loaded through any [`ModuleInbox`] of one module set, in their order of arrival, and the builds the build
+/// service reported failed (module doc). Append-only: each runner of the set remembers how far it has taken.
+#[derive(Default)]
+struct Shelf {
+    modules: Vec<(Hash, Held)>,
+    failed: BTreeMap<Hash, String>,
 }
+
+/// One module set: its shelf, and the signal a waiting runner sleeps on.
+#[derive(Default)]
+struct Library {
+    shelf: Mutex<Shelf>,
+    arrived: Condvar,
+}
+
+type Arrived = Arc<Library>;
+
+fn lock(arrived: &Arrived) -> MutexGuard<'_, Shelf> {
+    // A thread that panicked while holding the lock left the shelf whole: every change to it is one push or insert.
+    arrived.shelf.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Puts a loaded module on the shelf, and wakes every runner waiting for one.
+fn shelve(arrived: &Arrived, hash: Hash, held: Held) {
+    let mut shelf = lock(arrived);
+    shelf.failed.remove(&hash);
+    shelf.modules.push((hash, held));
+    drop(shelf);
+    arrived.arrived.notify_all();
+}
+
+/// How often a waiting runner looks at its cancel flag.
+const WAIT_SLICE: Duration = Duration::from_millis(20);
 
 /// Loads modules for a [`LogicRunner`] on another thread, such as pe-app's build thread (module doc). Clone it for
 /// each thread that loads; every clone feeds the same runner.
@@ -88,6 +125,7 @@ fn lock(arrived: &Arrived) -> MutexGuard<'_, Vec<(Hash, Held)>> {
 pub struct ModuleInbox {
     engine: wasmtime::Engine,
     settings: Settings,
+    run: RunSettings,
     arrived: Arrived,
 }
 
@@ -97,8 +135,25 @@ impl ModuleInbox {
     /// hash of its metered bytes, the `author_module` a row names it by. A module that won't load leaves nothing.
     pub fn load(&self, wasm: &[u8]) -> Result<Hash, LoadError> {
         let (hash, held) = Held::load(&self.engine, self.settings, wasm)?;
-        lock(&self.arrived).push((hash, held));
+        shelve(&self.arrived, hash, held);
         Ok(hash)
+    }
+
+    /// The build service couldn't give `module` (its build failed here, or it didn't match): a runner waiting for it
+    /// ([`ScriptRunner::wait_loaded`]) stops waiting, with `why`. A module that arrives later still counts. The report
+    /// stays until then, so a later wait for it in the same session fails at once: the build service doesn't retry a
+    /// failed build within a session.
+    pub fn fail(&self, module: Hash, why: String) {
+        lock(&self.arrived).failed.insert(module, why);
+        self.arrived.arrived.notify_all();
+    }
+
+    /// A new runner over this inbox's module set, with every module loaded so far and the same settings: its own
+    /// per-frame state, nothing bound yet (module doc; divergence.md row 4b's off-loop copies).
+    pub fn runner(&self) -> LogicRunner {
+        let mut r = LogicRunner::over(self.engine.clone(), self.settings, self.run, Arc::clone(&self.arrived));
+        r.take_arrived();
+        r
     }
 
     /// Describes a module as a `CommitScript` of version `v` registers it, without holding it, on the calling thread
@@ -115,7 +170,7 @@ impl ModuleInbox {
     /// without loading it again. A module loaded with another engine must not come here.
     pub fn load_script(&self, script: Script) -> Result<Hash, LoadError> {
         let (hash, held) = Held::of(script)?;
-        lock(&self.arrived).push((hash, held));
+        shelve(&self.arrived, hash, held);
         Ok(hash)
     }
 
@@ -225,8 +280,11 @@ pub struct LogicRunner {
     settings: Settings,
     run: RunSettings,
     held: BTreeMap<Hash, Held>,
-    /// What its [`ModuleInbox`]es have loaded since the last frame's start.
+    /// Its module set's shelf, and how much of it this runner has taken.
     arrived: Arrived,
+    taken: usize,
+    /// How long [`ScriptRunner::wait_loaded`] has waited, in all: this machine's, for a progress line.
+    waited: Duration,
     logic: Logic,
     /// The binding of each script in `logic`.
     bound: BTreeMap<AssetId, Binding>,
@@ -245,24 +303,46 @@ impl LogicRunner {
     /// A runner with these settings, which are part of its identity.
     pub fn new(settings: Settings, run: RunSettings) -> Result<LogicRunner, String> {
         let engine = runtime::engine(&settings).map_err(|e| e.to_string())?;
-        Ok(LogicRunner {
+        Ok(LogicRunner::over(engine, settings, run, Arrived::default()))
+    }
+
+    fn over(engine: wasmtime::Engine, settings: Settings, run: RunSettings, arrived: Arrived) -> LogicRunner {
+        LogicRunner {
             engine,
             settings,
             run,
             held: BTreeMap::new(),
-            arrived: Arrived::default(),
+            arrived,
+            taken: 0,
+            waited: Duration::ZERO,
             logic: Logic::new(run),
             bound: BTreeMap::new(),
             refused: BTreeMap::new(),
             why: BTreeMap::new(),
             faults: BTreeMap::new(),
-        })
+        }
+    }
+
+    /// A runner over this one's module set (module doc): every module it holds or its inboxes loaded, its settings, and
+    /// none of its per-frame state. For the merge's off-loop copies O and W (divergence.md row 4b), one each.
+    pub fn fork(&self) -> LogicRunner {
+        let mut r = LogicRunner::over(self.engine.clone(), self.settings, self.run, Arc::clone(&self.arrived));
+        for (hash, held) in &self.held {
+            r.held.insert(*hash, held.clone());
+        }
+        r.take_arrived();
+        r
     }
 
     /// A handle that loads modules for this runner on another thread (module doc). Take it before the replica owns the
     /// runner.
     pub fn inbox(&self) -> ModuleInbox {
-        ModuleInbox { engine: self.engine.clone(), settings: self.settings, arrived: Arc::clone(&self.arrived) }
+        ModuleInbox {
+            engine: self.engine.clone(),
+            settings: self.settings,
+            run: self.run,
+            arrived: Arc::clone(&self.arrived),
+        }
     }
 
     /// A runner with pe-logic's default settings (`Settings::default()`, `RunSettings::default()`).
@@ -276,9 +356,21 @@ impl LogicRunner {
     }
 
     /// Takes a module as the build service gives it: validated, metered and compiled. Returns the hash of its metered
-    /// bytes, the `author_module` a row names it by.
+    /// bytes, the `author_module` a row names it by. It goes on the module set's shelf too, so every runner of the set
+    /// gets it (module doc); this one holds it at once.
     pub fn insert(&mut self, wasm: &[u8]) -> Result<Hash, LoadError> {
         let (hash, held) = Held::load(&self.engine, self.settings, wasm)?;
+        {
+            let mut shelf = lock(&self.arrived);
+            shelf.failed.remove(&hash);
+            // Taken up to here already: then this one counts as taken too, and isn't held again at the next take.
+            let level = shelf.modules.len() == self.taken;
+            shelf.modules.push((hash, held.clone()));
+            if level {
+                self.taken = shelf.modules.len();
+            }
+        }
+        self.arrived.arrived.notify_all();
         self.hold(hash, held);
         Ok(hash)
     }
@@ -288,10 +380,15 @@ impl LogicRunner {
         self.refused.clear();
     }
 
-    /// Holds what the inboxes have loaded since the last take.
+    /// Holds what the module set's inboxes have loaded since this runner's last take.
     fn take_arrived(&mut self) {
-        let arrived = std::mem::take(&mut *lock(&self.arrived));
-        for (hash, held) in arrived {
+        let new: Vec<(Hash, Held)> = {
+            let shelf = lock(&self.arrived);
+            let new = shelf.modules[self.taken.min(shelf.modules.len())..].to_vec();
+            self.taken = shelf.modules.len();
+            new
+        };
+        for (hash, held) in new {
             self.hold(hash, held);
         }
     }
@@ -391,6 +488,37 @@ impl ScriptRunner for LogicRunner {
 
     fn faults(&self) -> BTreeMap<AssetId, String> {
         self.faults.clone()
+    }
+
+    /// Waits until the module set holds `module` and takes it, the build service reports it failed, or `cancel` is set
+    /// (checked every [`WAIT_SLICE`]). Only between frames: what it takes counts from the frame it is called before.
+    fn wait_loaded(&mut self, module: &Hash, cancel: &AtomicBool) -> Result<(), Waited> {
+        if self.held.contains_key(module) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let out = loop {
+            self.take_arrived();
+            if self.held.contains_key(module) {
+                break Ok(());
+            }
+            if cancel.load(Ordering::Acquire) {
+                break Err(Waited::Cancelled);
+            }
+            let shelf = lock(&self.arrived);
+            if let Some(why) = shelf.failed.get(module) {
+                break Err(Waited::Failed(why.clone()));
+            }
+            if shelf.modules.len() == self.taken {
+                let _ = self.arrived.arrived.wait_timeout(shelf, WAIT_SLICE);
+            }
+        };
+        self.waited += started.elapsed();
+        out
+    }
+
+    fn waited(&self) -> Duration {
+        self.waited
     }
 
     fn run_stage(

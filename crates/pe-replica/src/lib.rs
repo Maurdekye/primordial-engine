@@ -33,7 +33,7 @@ pub mod world;
 
 pub use costs::{CostProbe, ReplayCostSummary, ReplayCosts};
 pub use drive::{DriveReport, Driver};
-pub use logic::{ScriptRunner, event_kind};
+pub use logic::{ScriptRunner, Waited, event_kind};
 pub use peworld::PeWorld;
 pub use replica::{AbsentBlobs, CorrectedInteraction, InteractionChecks, ReplicaConfig, ReplicaImpl};
 pub use world::{Phase, WorldModel, apply_order};

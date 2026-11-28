@@ -129,6 +129,29 @@ pub trait ScriptRunner: Send {
     fn faults(&self) -> std::collections::BTreeMap<AssetId, String> {
         std::collections::BTreeMap::new()
     }
+    /// Blocks until it holds `module`, for a replica about to step into a frame whose version it lacks: the merge's
+    /// off-loop copies (divergence.md row 4b), on the merge's own thread, never the simulation's. Ends with
+    /// [`Waited::Failed`] when the build service reports this machine can't give it, and [`Waited::Cancelled`] once
+    /// `cancel` is set. The default doesn't wait: it holds the module or fails at once.
+    fn wait_loaded(&mut self, module: &Hash, cancel: &std::sync::atomic::AtomicBool) -> Result<(), Waited> {
+        let _ = cancel;
+        if self.holds(module) { Ok(()) } else { Err(Waited::Failed(MODULE_NOT_HELD.to_string())) }
+    }
+    /// How long [`ScriptRunner::wait_loaded`] has waited in all: this machine's, for a progress line. The default never
+    /// waits.
+    fn waited(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
+/// Why [`ScriptRunner::wait_loaded`] stopped without the module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// The caller's cancel flag was set.
+    Cancelled,
+    /// This machine can't give the module: why (a failed build, a module that didn't match). An error of this
+    /// machine's, never a verdict on the world.
+    Failed(String),
 }
 
 /// S5's number for a script event's kind (`EffectKind::Script`): the first 8 bytes, little-endian, of

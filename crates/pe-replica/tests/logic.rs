@@ -1784,6 +1784,60 @@ mod lamp {
         });
     }
 
+    /// Joiner archives piece 4 (divergence.md row 4b): runners forked from one, and those its inbox makes, share one
+    /// module set. A module loaded once reaches each of them, and each keeps its own per-frame state, so forks run the
+    /// lamp exactly as one runner does (the conformance check). `wait_loaded` returns once the module arrives, stops
+    /// when the build service reports it can't give it or the caller cancels, and counts the time it waited.
+    #[test]
+    fn forked_runners_share_one_module_set_and_wait_for_a_module() {
+        use pe_replica::Waited;
+        use std::sync::atomic::AtomicBool;
+        big_stack(|| {
+            let live = runner(false);
+            let inbox = live.inbox();
+            let (mut o, mut w) = (live.fork(), inbox.runner());
+            let module = parts().0;
+            let never = AtomicBool::new(false);
+            // Loaded on another thread while O waits: O wakes with it, W takes it at once, the live runner holds it
+            // from its next frame start.
+            let loader = {
+                let inbox = inbox.clone();
+                let build = std::thread::Builder::new().stack_size(inbox.thread_stack());
+                build
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(150));
+                        inbox.load(wasm())
+                    })
+                    .unwrap()
+            };
+            assert_eq!(o.wait_loaded(&module, &never), Ok(()));
+            assert!(o.holds(&module) && o.waited() >= Duration::from_millis(100), "waited {:?}", o.waited());
+            assert_eq!(loader.join().unwrap().expect("the lamp loads"), module);
+            assert_eq!(w.wait_loaded(&module, &never), Ok(()));
+            assert!(w.waited() < Duration::from_millis(100), "W found it on the shelf");
+            assert!(!live.holds(&module), "the live runner takes it at its next frame start");
+            assert!(live.fork().holds(&module), "a fork made now holds it from the start");
+            // A module the build service can't give, and a cancelled wait: each ends at once, and says which.
+            let mut other = module;
+            other.0[0] ^= 1;
+            inbox.fail(other, "its build failed here".into());
+            assert_eq!(o.wait_loaded(&other, &never), Err(Waited::Failed("its build failed here".into())));
+            assert_eq!(w.wait_loaded(&other, &never), Err(Waited::Failed("its build failed here".into())));
+            let mut third = module;
+            third.0[1] ^= 1;
+            assert_eq!(w.wait_loaded(&third, &AtomicBool::new(true)), Err(Waited::Cancelled));
+            // A module inserted into one runner of the set reaches the rest: a fork made before, and an inbox's runner.
+            let mut first = runner(false);
+            let mut early = first.fork();
+            assert_eq!(first.insert(wasm()).expect("the lamp loads"), module);
+            assert!(first.inbox().runner().holds(&module), "an inbox's runner holds what was inserted");
+            assert_eq!(early.wait_loaded(&module, &never), Ok(()), "an earlier fork takes it from the shelf");
+            // Forks of a runner with the lamp run it as that runner does, replay included.
+            let base = runner(true);
+            pe_replica::logic::conformance(&|| Box::new(base.fork()), &fixture_of(&lit())).expect("forks agree");
+        });
+    }
+
     /// A script bound again after its row left (as on a rollback across its activation) runs as it did the first
     /// time: the runner binds a clone of the module it holds.
     #[test]
