@@ -21,6 +21,7 @@
 #[cfg(test)]
 mod agent_demo;
 pub mod api;
+pub mod blobs;
 pub mod builds;
 pub mod capture;
 pub mod clock;

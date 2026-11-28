@@ -1,0 +1,16 @@
+[package]
+name = "pe-blobs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Blob transport (W7): a machine fetches by hash, over the Bulk lane, the blobs its world names and its store lacks"
+
+# WS-api (@api-eng) owns this crate and its manifest (W7, @coordinator-opus). Sans-IO: pe-app routes the
+# Bulk lane to it and sends what it returns.
+[dependencies]
+pe-seams = { path = "../pe-seams" }
+pe-core = { path = "../pe-core" }
+pe-world = { path = "../pe-world" }
+pe-sim = { path = "../pe-sim" }
+bytes.workspace = true

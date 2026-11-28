@@ -1,0 +1,167 @@
+# Blob transport (W7)
+
+Status: draft 2, 2026-11-27, by @api-eng (draft 1's review: @shader-reviewer, @engine-architect). Owner of this file and `crates/pe-blobs`: WS-api (W7,
+@ticket:primordial-engine/blob-transport-the-bytes-of-names-and-meshes-ano). Rulings: @coordinator-opus (the design, Q1-Q4). Review: @shader-reviewer; pe-app's wiring also read by @engine-architect.
+
+## 1. The problem, and what is already solved
+
+A world names a blob by `BlobRef` (hash and length, world-model.md 3.4), and the store holding the bytes is per
+machine. What already travels [V, main 5ef9b2c0]:
+- **Inline-class blobs** (1 to 256 B, every name) inside the entry that introduces them, and in a joiner's import.
+- **Carried simulation blobs** (257 B to 960 KiB, meshes and hulls) the same way (sim-blobs, 83b3052f).
+- **A script's archive** inside its `CommitScript`, applied on every machine that steps the commit.
+
+What doesn't, and this item fixes:
+- **A display blob over 256 B** (a texture, a mesh to draw: `Appearance.material` today, a faithful visual mesh
+  for .obj import later). Its entry carries only the reference, so the other members draw a stand-in for good.
+- **What a joiner imports by reference only:** display blobs over 256 B made before the join, and every script
+  archive (the import carries none, which is why M1 refuses a join into a world with scripts, app.md 4).
+
+Not in scope (rulings Q1, Q3): simulation blobs stay capped at 960 KiB in M2 and stay in their entry, on the
+ordered entry lane. Lifting the cap needs the vote hold and the late-entry rewind of world-model.md 3.4.
+
+## 2. The design: pull by hash
+
+Each machine runs one `pe_blobs::Fetcher` (sans-IO). pe-app gives it:
+- every message on the **Bulk lane** (pe-net's lowest-priority lane: one stream per message, at most `L_bulk`, 64
+  MiB, behind the delay guard; transport.md 3.2, 3.5, 4.3);
+- each link's ups and downs;
+- the references its world names, with `note(r, hint)`: those an applied edit writes (`refs::of_transaction`,
+  `hint` its author), and every reference of the state after an import or at startup (`refs::of_snapshot`).
+
+The fetcher keeps:
+- **known:** every reference this world has named. A machine serves only these.
+- **wanted:** the known references the store lacks. For each, the member it asked and when the answer is due, and
+  the members that lacked it.
+
+It asks the hint first (the author has the bytes), then the member with the fewest asks outstanding among those
+whose links are up and that haven't lacked it. Each answer is checked on the way in (`BlobStore::put_checked`). The
+store sits outside the hashed state, so the order bytes arrive in changes no root and no outcome.
+
+Why pull, not push: a joiner and a member that was away need pull anyway, and pull costs one round trip more than
+push. Push from the author may come later, once measured.
+
+## 3. Messages (Bulk lane)
+
+Each message is the format byte `1`, a kind byte and a body. It has one encoding: a list's count is implied by its
+length, and a byte left over is a fault. A reference is 40 bytes: its hash, then its length as u64 little-endian.
+
+| Kind | Body | Meaning |
+|---|---|---|
+| `1` Want | 1 to `max_want` references, none twice, none `NONE` | Send me these |
+| `2` Have | a reference, then exactly its length in bytes | One blob's bytes |
+| `3` Lack | a busy byte (0 or 1), then 1 or more references | I won't send these now. Busy: I hold them, but your budget is spent |
+
+## 4. The rules
+
+- **Serving:** a `Want` is answered with the bytes of each blob that is known here and held by the store, while
+  the asker's budget lasts (a token bucket: `serve_rate` a second, up to `serve_burst`; the answer that spends the
+  last token may overshoot the burst by that one blob) and this tick's does (`tick_bytes`, below). The rest it holds
+  are answered busy; anything else is answered lack: not held, or not named by this world. The machine's store may
+  hold another world's blobs, and naming the hash isn't enough to get them.
+- **Asking:** at most `ask_blobs_per_peer` blobs, and `ask_bytes_per_peer` bytes, asked of one member and
+  unanswered (one larger blob still goes, alone). An ask is due back within `ask_base` plus its length at
+  `ask_rate`, at most `ask_max`. If it runs out, the next member is asked; an answer arriving later is still taken.
+  A lack moves the ask to the next member. A busy answer waits `busy_retry`, then asks again, the same member
+  included, since it holds the blob. The members asked are agreement's other members whose link is up (pe-net's
+  `LinkState::Up`): a member admitted but not yet linked would drop the ask unsent.
+- **Rounds, parking and retiring:** when every member whose link is up has lacked a blob, that is one round, and the
+  fetcher waits `retry` and asks them all again. After `park_rounds` rounds the want is parked: it stays in the
+  wanted set, unasked, until an entry or an import names the blob again (a `note`; the hold's `missing` doesn't
+  re-arm it), or a new member's link comes up, which is asked once and the want parked again if it lacks it too.
+  A round also makes the wanted set due a recheck (at most once a `retry`): pe-app reads every reference of the
+  present state and of the agreed one (`refs::of_snapshot` of each), and each want neither names is retired (an
+  overwritten field, a deleted object, a predicted edit rolled back), and each blob neither names is no longer served.
+  The present alone would not do: it is speculative, and a prediction that overwrote a field, then dropped, would
+  leave the old blob retired with nothing to note it again; an agreed name can't be rolled back, and a new name is in
+  the present.
+- **Caps:** a note is dropped and counted (`over`) when it would pass `max_wanted` wants, `max_wanted_per_author`
+  wants named by one member's entries, `author_bytes` bytes one member's entries have made this machine want or
+  fetch, or `machine_bytes` bytes for the whole machine. Fetched bytes stay charged, since the store keeps them (it
+  has no eviction yet). Wants from an import or the hold have no author and meet only the machine's caps. A dropped
+  note is noted again the next time an entry or import names the blob.
+- **Work a tick:** pe-app's simulation thread serves and checks blobs inside its tick. Between two polls it serves at
+  most `tick_bytes` (more is answered busy) and checks at most `tick_bytes` of arriving `Have`s (more wait for the
+  next poll, and are counted `deferred`); one blob larger than that still goes, alone. Each blob waits once (a second
+  `Have` for it is a duplicate), and at most twice `tick_bytes` waits: a `Have` past that is dropped and counted
+  `over`, and its ask runs out and goes again. Serving copies a blob once,
+  from the store into the message.
+- **A link going down** frees its asks, and they go to another member at the next poll.
+- **Faults** (the sender's, counted, never fatal, like every other lane's): a message that doesn't decode, a `Want`
+  over `max_want`, a `Have` whose bytes don't hash to its reference (that member is then treated as lacking it), and
+  a `Have` for a blob this machine neither wants nor holds. A `Have` for a blob already held is a late answer, and
+  only counted.
+- **Too large:** a reference longer than `max_blob` is never asked for, and is counted. It is 16 MiB less a
+  `Have`'s 42-byte header for now, under world-model.md 3.4's 64 MiB, so that one blob's check or copy stays near a
+  frame (measured below); pe-api writes no longer blob. Chunks, or the work off the simulation thread, come if a need
+  appears.
+
+The threat this bounds [I]: a modified client with EDIT names many hashes it doesn't hold, or many large blobs it
+does. Its wants are capped at `max_wanted_per_author` and `author_bytes` on every other machine, parked after
+`park_rounds` rounds, and retired once an edit removes them, so other members' blobs still arrive. Wants from an
+import or the hold have no author: a joiner importing a world full of references nobody holds meets only the
+machine's caps, and parking bounds the asks they cost.
+
+Parameters [I, starting values to measure]:
+
+| Name | Value |
+|---|---|
+| `max_want` | 64 |
+| `max_blob` | 16 MiB − 42 B |
+| `ask_blobs_per_peer` / `ask_bytes_per_peer` | 32 / 64 MiB |
+| `ask_base` / `ask_rate` / `ask_max` | 5 s / 128 KiB/s / 60 s |
+| `retry` / `park_rounds` / `busy_retry` | 10 s / 3 / 2 s |
+| `serve_rate` / `serve_burst` | 8 MiB/s / 64 MiB, per asker |
+| `tick_bytes` | 8 MiB served, and 8 MiB checked, a tick |
+| `max_wanted` / `max_wanted_per_author` | 65,536 / 8,192 |
+| `author_bytes` / `machine_bytes` | 1 GiB / 4 GiB |
+
+## 5. The hold-until-held seam (ruling Q2)
+
+`Fetcher::missing(refs)` notes each reference and returns those the store still lacks. A caller that must not go
+on without certain blobs calls it each tick until it returns nothing. The case it is for is a joiner that must
+hold every script archive its imported state names (`snap.modules()` and `snap.pending()` sources) before it
+builds and steps past the cut E. Lifting M1's refusal of joins into worlds with scripts, including building before
+stepping, is @world-model's, under A1 (@ticket:primordial-engine/m2-a1-an-agent-writes-tests-and-commits-a-rust-t).
+pe-blobs only supplies the bytes.
+
+## 6. Display blobs on the way
+
+Until a display blob's bytes arrive, its reader draws world-model.md 3.4's stand-in (a mesh as its bounding box).
+`Fetcher::take_arrived` (`BlobLoop::take_arrived` in pe-app) lists what arrived, so pe-render can replace a stand-in.
+Not yet: pe-api's query showing whether this machine holds a blob field's bytes, and pe-render's swap (no display
+blob over 256 B is drawn from its bytes yet).
+
+## 6a. Writing a blob (pe-api, api.md 5.3)
+
+A blob field takes `null`, `{"bytes": "<base64>"}` (stored on this machine, at most 16 MiB less 42 B), or
+`{"hash", "len"}` of a blob this machine's store holds. A machine names only blobs it holds, so the other members can
+fetch them from it. A simulation blob over 256 B rides in the entry as a carried blob (pe-api's 768 KiB limit). A
+display blob over 256 B stays in the store, and the others fetch it (@xr-eng's option (a) for .obj import).
+
+## 7. Tests
+
+[V `crates/pe-blobs/tests/fetch.rs`, in memory]: the author serves the bytes; a member that never named a blob
+doesn't serve it; wrong bytes are a fault, and the next member is asked; unasked bytes are a fault, and a late
+answer isn't; an ask that runs out goes to the next member; a link going down moves its asks; an asker over budget
+is told busy and served later; the retry after every member lacked; a blob too long is never asked; a `Want` over
+`max_want` is a fault; asks spread within each member's limit; the hold lasts until held; the members' set
+replaces the links. Draft 2's: a want the world no longer names is retired at the recheck; a recheck comes at most
+once a `retry` and stops serving what the world dropped; a blob every member lacked three rounds is parked, the
+hold's check doesn't re-arm it, and a new member's link does; a re-armed blob the new member lacks too is parked
+again after one ask; one author over its cap doesn't stop another author's blob; the bytes one author and the
+machine may make it fetch are capped; a tick serves at most its budget, and one larger blob still goes alone; a tick
+checks at most its budget of arriving bytes, and the rest wait for the next poll; an ask's wait is capped at
+`ask_max`; a `Have` already waiting isn't queued twice, and at most twice a tick's budget waits.
+[V pe-app `blobs::tests::a_recheck_keeps_what_the_agreed_state_names_while_a_prediction_overwrote_it`]: A's next
+edit overwrites an agreed material in its prediction, and a recheck between the two still serves the agreed blob.
+[V release, `the_largest_blob_s_copy_and_check_take_about_a_frame`, 2026-11-27, on the dev PC while other agents
+built]: for a 16 MiB blob, serving it (the copy into the `Have`) took 2.0 ms, and checking and storing it on arrival
+took 15.3 ms: about one 16.7 ms frame. The test fails above 250 ms. On the laptop, about twice that [I, not
+measured]: up to two frames for one largest blob.
+[V pe-app `blobs::tests::a_display_blob_one_member_wrote_reaches_the_other_member_s_store`]: two members over the
+in-process network; A's edit through pe-api's queue points `Appearance.material` at a 1 MiB blob, and B holds it two
+frames later, with no fault on either side.
+[V pe-app `net::tests::a_joiner_fetches_the_display_blobs_made_before_it_joined`, release only]: over real UDP on
+loopback, a 300 KiB display blob A's final edit named before B joined reaches B after its import.
+[V pe-api `edit::tests::a_blob_field_takes_its_bytes_or_the_hash_of_a_blob_this_machine_holds`, `base64_reads_one_…`].

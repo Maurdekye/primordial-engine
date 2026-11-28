@@ -435,8 +435,17 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
   - `attach` is unchanged.
 - **Blob fields and names** (S6 v1.11; the M1 recordings' `create`s copied a query's output, `"material": null` and
   `"Name": {"text": …}` included, and were refused as "not wired"):
-  - a blob field (a mesh, a material) takes `null`, for none, its default, so a query's output can be given back as
-    it is. Any other value is refused as `invalid`: the API can't set an asset's content yet;
+  - a blob field (a mesh, a hull, a material) takes (W7, @xr-eng's option (a) for .obj import;
+    blobs.md):
+    - `null`, for none, its default;
+    - `{"bytes": "<base64>"}`, standard and padded: the bytes go into this machine's store, at most `BLOB_MAX` (16
+      MiB less 42 B, the longest blob the other members fetch, blobs.md 4);
+    - `{"hash": "<hex>", "len": n}`, as a query shows it, so a query's output can be given back as it is. The store
+      must hold it: one it lacks is refused `invalid` ("This machine doesn't hold blob …"), since a member names only
+      blobs it can serve, or no other member could fetch them.
+    A simulation blob (`SimBlobRef`) over 256 B rides in the entry as a carried blob (9.3's 768 KiB limit). A display
+    blob over 256 B stays in this machine's store, and the other members fetch it over the Bulk lane (blobs.md). Any
+    other value, and any non-null value for a field of more than one blob, is refused `invalid`;
   - `Name.text` takes the name as a string: `set` renames (its bytes carried inline, at most 255 bytes of UTF-8,
     5.3), and gives a Name to an object without one; a `create`'s `components` may carry `Name` only with the same
     text as its `name`. A name, given either way, is never empty and has no `/`, since paths are made of names (5.1).
@@ -1019,8 +1028,8 @@ parts". There is no split undo.
 counts against its own limit, never the names': pe-api refuses a change that carries more than 768 KiB of them
 `too_large` ("… bytes of meshes or hulls … split this change", details `limit` and `bytes`), and one whose undo would
 (details `undo_bytes`). A `revert` may carry up to pe-world's cap of 960 KiB; past it, "undo this in parts". pe-api
-can't write a blob field yet (5.3: `null` only), so in M1 its carried bytes come only from the inverses pe-world
-records. Display blobs over 256 B still don't travel; they wait for fetch (M1's known gaps). A 960 KiB entry holds a
+writes blob fields from W7 on (5.3): a mesh or hull given as bytes or by hash is carried. A display blob over 256 B
+isn't: the other members fetch it (blobs.md). A 960 KiB entry holds a
 thin link's entry lane for seconds (world-model.md 3.4).
 
 ### 9.4 The re-send backstop

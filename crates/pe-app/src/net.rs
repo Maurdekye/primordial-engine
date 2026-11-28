@@ -1922,6 +1922,16 @@ mod tests {
 
     /// [`cut_pair`] on any preset.
     fn cut_pair_on(t_join: Duration, preset: pe_world::preset::Preset) -> CutPair {
+        cut_pair_with(t_join, preset, |sim, _, _, _, _| sim)
+    }
+
+    /// [`cut_pair_on`], with `before` run on A once it finalizes alone and before B replies: A's simulation, the host
+    /// clock, A's console, the line and A's member.
+    fn cut_pair_with(
+        t_join: Duration,
+        preset: pe_world::preset::Preset,
+        before: impl FnOnce(Sim, &crate::clock::HostClock, &mut Vec<String>, pe_seams::LineId, MemberKey) -> Sim,
+    ) -> CutPair {
         use crate::join::{T_JOIN, joining};
         let host = crate::clock::shared();
         let a = Endpoint::bind([21; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
@@ -1943,6 +1953,7 @@ mod tests {
         let mut notices = Vec::new();
         let alone = run_until(&mut sim, &host, &mut notices, Duration::from_secs(10), |s| s.stats().finalized > 0);
         assert!(alone, "A alone finalizes by itself: {:?}", sim.stats());
+        let mut sim = before(sim, &host, &mut notices, line, me_a);
         let reply = b.reply(&invite);
         b.dial(&invite).unwrap();
         let theirs = invite.clone();
@@ -2015,6 +2026,79 @@ mod tests {
     fn both_past(a: &Sim, b: &Sim, e: pe_seams::agree::CutRef) -> bool {
         let past = |s: &Sim| s.final_cut().is_some_and(|c| c.at.frame > e.frame);
         past(a) && past(b) && a.final_cut() == b.final_cut()
+    }
+
+    /// W7 (blobs.md 2): a display blob over 256 B that A's edit named before B joined reaches B after its import.
+    /// The import carries only the inline and carried classes, so B's scan of the imported state wants the blob,
+    /// and B fetches it from A over the Bulk lane.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only, as a two-machine run (@coordinator-opus): run with --release")]
+    fn a_joiner_fetches_the_display_blobs_made_before_it_joined() {
+        use crate::join::T_JOIN;
+        use pe_api::queue::Submission;
+        use pe_world::edit::{Actor, Op, Target, Transaction};
+        let picture: Vec<u8> = (0..300 * 1024usize).map(|i| (i * 13 + i / 509) as u8).collect();
+        let mut named = None;
+        let preset = pe_world::preset::Preset::BallPit { balls: 8 };
+        let CutPair { host, mut sim, mut notices, cj, me_a, .. } =
+            cut_pair_with(T_JOIN, preset, |sim, host, notices, line, me| {
+                let snap = crate::api::snapshot_of(sim.replica_for_tests()).expect("A's world");
+                let r = snap.blob_store().put(&picture);
+                let facts = crate::api::Facts { world_name: "Pit".into(), line, rate: RATE, me: Some(me) };
+                let ports = crate::api::Ports::new(snap.clone(), facts, || {});
+                let mut sim = sim.with_api(ports.clone());
+                let desc = snap.component("Appearance").expect("Appearance").clone();
+                let field = desc.fields().iter().position(|f| f.name == "material").expect("material") as u16;
+                let ball = *snap.all().iter().find(|&&o| snap.components_on(o).contains(&desc.id())).expect("a ball");
+                let mut value = r.hash.to_vec();
+                value.extend_from_slice(&r.len.to_le_bytes());
+                let set = Op::SetField { id: Target::Existing(ball), component: desc.id(), instance: 0, field, value };
+                let tx = Transaction {
+                    inline: vec![],
+                    actor: Actor::Person,
+                    label: None,
+                    preconditions: vec![],
+                    ops: vec![set],
+                    blobs: vec![],
+                };
+                ports.queue.submit(Submission { tx, base: 0 }).expect("room in the queue");
+                let names = |s: &Sim| {
+                    crate::api::agreed_of(s.replica_for_tests()).is_some_and(|w| {
+                        w.fields_of(ball, desc.id()).is_some_and(|fs| {
+                            fs.iter().any(|(n, v)| n == "material" && *v == pe_world::Value::Blob(Some(r)))
+                        })
+                    })
+                };
+                let done = run_until(&mut sim, host, notices, Duration::from_secs(10), names);
+                assert!(done, "A's edit is final before the join: {:?}", sim.stats());
+                named = Some(r);
+                sim
+            });
+        let r = named.expect("A named the blob");
+        let (mut sim_b, _slot_b, _status_b) = joining_sim(cj, me_a, &host);
+        let mut notices_b = Vec::new();
+        let held = |b: &Sim| {
+            !b.joining() && crate::api::snapshot_of(b.replica_for_tests()).is_some_and(|w| w.blob(&r).is_some())
+        };
+        let done = run_both(
+            &host,
+            [(&mut sim, &mut notices), (&mut sim_b, &mut notices_b)],
+            Duration::from_secs(40),
+            |_, b, _| held(b),
+        );
+        let (sa, sb) = (sim.stats(), sim_b.stats());
+        println!(
+            "A: {:?}
+B: {:?}
+B's console {notices_b:?}",
+            sa.blobs, sb.blobs
+        );
+        assert_eq!(sim_b.join_failed(), None, "B's import failed");
+        assert!(done, "B never held A's blob");
+        let w = crate::api::snapshot_of(sim_b.replica_for_tests()).expect("B's world");
+        assert_eq!(w.blob(&r).as_deref(), Some(&picture[..]));
+        assert_eq!((sb.blobs.fetched, sb.blobs.fetched_bytes, sb.blobs.faults), (1, r.len, 0));
+        assert_eq!((sa.blobs.served, sa.blobs.faults, sa.bulk_refused, sb.bulk_refused), (1, 0, 0, 0));
     }
 
     /// Joining from a cut over real UDP on loopback (app.md 4, 7): [`cut_pair`], then B imports E's state from A

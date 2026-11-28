@@ -31,6 +31,8 @@ pe-net = { path = "../pe-net" }
 pe-net-crypto = { path = "../pe-net-crypto" }
 pe-logic = { path = "../pe-logic" }
 pe-api = { path = "../pe-api" }
+# The blob transport (W7, docs/spec/blobs.md): the Bulk lane's fetcher (src/blobs.rs).
+pe-blobs = { path = "../pe-blobs" }
 pe-mcp = { path = "../pe-mcp" }
 pe-render = { path = "../pe-render" }
 pe-xr = { path = "../pe-xr" }

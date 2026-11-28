@@ -2313,6 +2313,7 @@ dependencies = [
  "libc",
  "pe-agree",
  "pe-api",
+ "pe-blobs",
  "pe-diverge",
  "pe-log",
  "pe-logic",
@@ -2327,6 +2328,17 @@ dependencies = [
  "pe-xr",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "pe-blobs"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "pe-core",
+ "pe-seams",
+ "pe-sim",
+ "pe-world",
 ]
 
 [[package]]

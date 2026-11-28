@@ -429,7 +429,8 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
   each way and 40-120 ms with jitter], and Wi-Fi-like jitter swings `srtt - base_rtt` past `D_guard` on and off
   (4.2). The cost: a large repair or join import (the join's state goes on Repair too) can add queueing delay to
   actions while it streams; pe-diverge's serving budget per peer (`B_serve`, `R_serve`, divergence.md 4.2) bounds
-  its rate. Nothing outside tests sends Bulk yet, so for now the guard holds no app traffic. A guard rebuilt for
+  its rate. Bulk carries the blob transport's fetches (W7, blobs.md), so the guard holds them, the lowest of the
+  app's traffic, behind every other lane. A guard rebuilt for
   `n > 2` (a short-window RTT minimum, a rise counted only with low-lane bytes in flight, small messages always
   passing) is a backlogged follow-up.
 - **`base_rtt`** is pe-net's own minimum of the RTT samples over the last `W_base`. Without a window, a route

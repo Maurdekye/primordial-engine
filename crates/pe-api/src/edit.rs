@@ -154,13 +154,121 @@ impl On<'_> {
     }
 }
 
+/// A blob field's value (see [`set_field`]): its reference and bytes, or why not.
+fn blob_value(snap: &WorldSnapshot, key: &str, v: &Json) -> Result<(BlobRef, std::sync::Arc<[u8]>), String> {
+    let shapes = || {
+        format!(
+            "{key} takes {{\"bytes\": base64}}, {{\"hash\": hex, \"len\": n}} for a blob this machine holds, or null."
+        )
+    };
+    let Some(o) = v.as_object() else { return Err(shapes()) };
+    let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    match keys.as_slice() {
+        ["bytes"] => {
+            let s = o["bytes"].as_str().ok_or_else(shapes)?;
+            let bytes =
+                base64(s).ok_or_else(|| format!("{key}'s bytes aren't base64 (the standard alphabet, padded)."))?;
+            if bytes.len() > BLOB_MAX {
+                return Err(format!("A blob is at most {BLOB_MAX} bytes; this one is {}.", bytes.len()));
+            }
+            Ok((BlobRef::of(&bytes), std::sync::Arc::from(bytes)))
+        }
+        ["hash", "len"] => {
+            let hash = o["hash"].as_str().and_then(hex32).ok_or_else(shapes)?;
+            let len = o["len"].as_u64().ok_or_else(shapes)?;
+            let r = BlobRef { hash, len };
+            match snap.blob(&r) {
+                Some(b) if !r.is_none() => Ok((r, b)),
+                _ => Err(format!(
+                    "This machine doesn't hold blob {} ({len} B), so no other member could fetch it; give its bytes instead.",
+                    o["hash"].as_str().unwrap_or_default()
+                )),
+            }
+        }
+        _ => Err(shapes()),
+    }
+}
+
+/// Standard base64 (RFC 4648 4), padded, with no whitespace, and the bits padding drops zero, so each byte string
+/// has one encoding: `None` for anything else.
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        Some(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    };
+    let quads = b.len() / 4;
+    let mut out = Vec::with_capacity(quads * 3);
+    for (k, q) in b.chunks(4).enumerate() {
+        let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && k + 1 != quads) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &q[..4 - pad] {
+            n = (n << 6) | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let three = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        if (pad == 1 && three[2] != 0) || (pad == 2 && three[1] != 0) {
+            return None;
+        }
+        out.extend_from_slice(&three[..3 - pad]);
+    }
+    Some(out)
+}
+
 /// Whether `name` is written as the engine's Transform (bare or qualified): for [`Dirty`], which only needs to know
 /// that a placement may change (a bare name a script also declares is refused when it maps).
 fn transform_name(name: &str) -> bool {
     name == "Transform" || name == "Transform@engine"
 }
 
-fn set_field(snap: &WorldSnapshot, on: &On, i: usize, id: Target, key: &str, v: &Json) -> Result<Op, Unmapped> {
+/// The blobs one change writes (W7, blobs.md; api.md 5.3): every reference with its bytes, which go into this
+/// machine's store before the entry is submitted, and which of them a simulation field holds, so those over 256 B ride
+/// in the entry as carried blobs ([`inline_with`]).
+#[derive(Debug, Default)]
+struct Carry {
+    refs: Vec<BlobRef>,
+    bytes: Vec<Vec<u8>>,
+    sim: std::collections::BTreeSet<BlobRef>,
+}
+
+impl Carry {
+    fn add(&mut self, r: BlobRef, bytes: &[u8], sim: bool) {
+        if !self.refs.contains(&r) {
+            self.refs.push(r);
+            self.bytes.push(bytes.to_vec());
+        }
+        if sim {
+            self.sim.insert(r);
+        }
+    }
+}
+
+/// The longest blob the API writes (W7, blobs.md 4): the longest the other members fetch (`pe_blobs::MAX_BLOB`), 16
+/// MiB less a `Have`'s 42-byte header, so every blob a change names can be fetched.
+pub const BLOB_MAX: usize = 16 * 1024 * 1024 - 42;
+
+fn set_field(
+    snap: &WorldSnapshot,
+    on: &On,
+    i: usize,
+    id: Target,
+    key: &str,
+    v: &Json,
+    carry: &mut Carry,
+) -> Result<Op, Unmapped> {
     let bad = |message: String| {
         let mut f = refusal(RefusalCode::Invalid, message);
         f.op = Some(i as u32);
@@ -190,7 +298,7 @@ fn set_field(snap: &WorldSnapshot, on: &On, i: usize, id: Target, key: &str, v: 
             ("rotation_deg", _) => return Err(bad(format!("{key} takes [x, y, z] in degrees."))),
             _ => return Err(bad(format!("{key} takes [x, y, z, w]."))),
         };
-        return set_field(snap, on, i, id, "Transform@engine.rot", &serde_json::json!(q));
+        return set_field(snap, on, i, id, "Transform@engine.rot", &serde_json::json!(q), carry);
     }
     if transform && (field == "pos" || field == "chunk") {
         return Err(bad("Set Transform.position, in a named frame, rather than the stored pos and chunk.".into()));
@@ -201,16 +309,24 @@ fn set_field(snap: &WorldSnapshot, on: &On, i: usize, id: Target, key: &str, v: 
         .enumerate()
         .find(|(_, f)| f.name == field && !f.name.starts_with('_'))
         .ok_or_else(|| bad(format!("{comp} has no field {field:?}.")))?;
-    // A blob field (an asset's content: a mesh, a material) takes only `null`, for none, its default: what a query
-    // shows for an unset one, so its output can be given back as it is (api.md 5.3; the M1 recordings' `create`s).
+    // A blob field (an asset's content: a mesh, a hull, a material; api.md 5.3, W7) takes `null` for none, its
+    // default; `{"bytes": base64}`, whose bytes go into this machine's store; or `{"hash", "len"}`, a blob the store
+    // already holds, as a query shows it, so a query's output can be given back as it is. A machine names only blobs
+    // it holds, so the other members can fetch them from it (blobs.md 2).
     if matches!(f.kind, FieldKind::BlobRef | FieldKind::SimBlobRef) {
-        if v.is_null() {
-            let value = vec![0u8; f.kind.size() as usize * f.count as usize];
-            return Ok(Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value });
-        }
-        return Err(bad(format!(
-            "{key} is a blob (an asset's content), which the API can't set yet; leave it out, or give null for none."
-        )));
+        let value = if v.is_null() {
+            vec![0u8; f.kind.size() as usize * f.count as usize]
+        } else if f.count != 1 {
+            return Err(bad(format!("{key} is a list of blobs, which the API can't set yet; give null for none.")));
+        } else {
+            let sim = f.kind == FieldKind::SimBlobRef;
+            let (r, bytes) = blob_value(snap, key, v).map_err(bad)?;
+            carry.add(r, &bytes, sim);
+            let mut value = r.hash.to_vec();
+            value.extend_from_slice(&r.len.to_le_bytes());
+            value
+        };
+        return Ok(Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value });
     }
     // A colour field takes a colour, never a bare list (api.md 4.4; ruling).
     if f.color.is_some() {
@@ -498,6 +614,7 @@ fn whole_row(
     t: Target,
     component: &str,
     fields: &BTreeMap<String, Json>,
+    carry: &mut Carry,
 ) -> Result<Row, Unmapped> {
     let desc = on.desc(snap, component).map_err(|m| {
         let mut f = refusal(RefusalCode::Invalid, m);
@@ -509,7 +626,7 @@ fn whole_row(
     }
     let mut bytes = vec![0u8; desc.size()];
     for (k, v) in fields {
-        if let Op::SetField { field, value, .. } = set_field(snap, on, i, t, &format!("{component}.{k}"), v)? {
+        if let Op::SetField { field, value, .. } = set_field(snap, on, i, t, &format!("{component}.{k}"), v, carry)? {
             let at = desc.fields()[field as usize].offset as usize;
             bytes[at..at + value.len()].copy_from_slice(&value);
         }
@@ -526,6 +643,23 @@ pub const INLINE_MAX: usize = 1024;
 /// undo's included (@coordinator-opus): pe-world's own cap is 960 KiB (`MAX_CARRIED_BYTES`), so an undo
 /// whose old values grew through a race still fits.
 pub const CARRIED_MAX: usize = 768 * 1024;
+
+/// The bytes among `blobs` that travel in the entry (world-model.md 3.4, `pe_world::inline::is_carried`): the
+/// inline-class ones, and those over 256 B a simulation field holds (`sim`), each once, in ascending order of hash. A
+/// display blob over 256 B stays in this machine's store, and the other members fetch it (W7, blobs.md).
+pub fn inline_with(blobs: &[Vec<u8>], sim: &std::collections::BTreeSet<BlobRef>) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = blobs
+        .iter()
+        .filter(|b| {
+            let r = BlobRef::of(b);
+            pe_world::inline::is_carried(&r, sim.contains(&r))
+        })
+        .cloned()
+        .collect();
+    out.sort_by_key(|b| BlobRef::of(b).hash);
+    out.dedup_by_key(|b| BlobRef::of(b).hash);
+    out
+}
 
 /// The bytes of the inline-class blobs among `blobs` (names), each once, in ascending order of hash: the one
 /// encoding pe-world takes for `Transaction::inline` (world-model.md 3.4).
@@ -716,8 +850,7 @@ pub fn to_world_built(
         Target::Root => Some(Place { frame: None, parent: None }),
         Target::New(_) => None,
     };
-    let mut blob_refs: Vec<BlobRef> = vec![];
-    let mut blobs: Vec<Vec<u8>> = vec![];
+    let mut carry = Carry::default();
     let mut preconditions = Vec::with_capacity(r.preconditions.len());
     for (id, v) in &r.preconditions {
         preconditions
@@ -803,7 +936,7 @@ pub fn to_world_built(
                                 format!("{k} takes the name as a string."),
                             ));
                         };
-                        let row = named(snap, i, prev, text, &mut blob_refs, &mut blobs)?;
+                        let row = named(snap, i, prev, text, &mut carry.refs, &mut carry.bytes)?;
                         ops.push(Op::SetRow { id: target(*t), row });
                         continue;
                     }
@@ -816,7 +949,7 @@ pub fn to_world_built(
                         };
                         ops.extend(set_position(&view, snap, i, target(*t), place, v, &dirty)?);
                     } else {
-                        ops.push(set_field(snap, &on, i, target(*t), k, v)?);
+                        ops.push(set_field(snap, &on, i, target(*t), k, v, &mut carry)?);
                     }
                 }
                 continue;
@@ -825,7 +958,7 @@ pub fn to_world_built(
                 if let Some(p) = place_under(target(*parent)) {
                     new_place.insert(*new, p);
                 }
-                let name_row = named(snap, i, prev, name, &mut blob_refs, &mut blobs)?;
+                let name_row = named(snap, i, prev, name, &mut carry.refs, &mut carry.bytes)?;
                 let me = Target::New(*new);
                 let on = on_for(me, &tagged);
                 // A `Name` among the components (as a query shows one) may only repeat `name`: the name is given once.
@@ -856,7 +989,7 @@ pub fn to_world_built(
                                 rows.push(Row { component: pe_sim::ComponentId::TRANSFORM, instance: 0, bytes });
                                 writes.push((c, fields));
                             } else {
-                                rows.push(whole_row(snap, &on, i, me, c, fields)?);
+                                rows.push(whole_row(snap, &on, i, me, c, fields, &mut carry)?);
                             }
                         }
                         for r in &rows {
@@ -884,7 +1017,7 @@ pub fn to_world_built(
                             };
                             ops.extend(set_position(&view, snap, i, me, place, v, &dirty)?);
                         } else {
-                            ops.push(set_field(snap, &on, i, me, &key, v)?);
+                            ops.push(set_field(snap, &on, i, me, &key, v, &mut carry)?);
                         }
                     }
                 }
@@ -1035,7 +1168,7 @@ pub fn to_world_built(
                     }
                     return Err(Unmapped::Refused(already_has(&view, prev, &hit, component, c)));
                 }
-                let row = whole_row(snap, &on, i, target(*t), component, fields)?;
+                let row = whole_row(snap, &on, i, target(*t), component, fields, &mut carry)?;
                 if let Obj::Existing(o) = t
                     && !replace
                 {
@@ -1167,8 +1300,9 @@ pub fn to_world_built(
         });
     }
     op_of.resize(ops.len(), prev);
-    let inline = inline_of(&blobs);
-    let tx = Transaction { inline, actor, label: Some(r.label.clone()), preconditions, ops, blobs: blob_refs };
+    let inline = inline_with(&carry.bytes, &carry.sim);
+    let Carry { refs, bytes: blobs, .. } = carry;
+    let tx = Transaction { inline, actor, label: Some(r.label.clone()), preconditions, ops, blobs: refs };
     Ok(WorldEdit { tx, blobs, op_of, undo: false, replaced })
 }
 
@@ -1919,7 +2053,7 @@ mod tests {
         // Any other blob value: invalid, never an internal error.
         let r = resolved(&v, json!([{"op": "set", "id": "/Table/Ball", "field": "Shape.mesh", "value": "b:00"}]));
         match to_world(&r, Actor::Person, &s, None) {
-            Err(Unmapped::Refused(f)) => assert!(f.message.contains("null for none"), "{}", f.message),
+            Err(Unmapped::Refused(f)) => assert!(f.message.contains("or null"), "{}", f.message),
             Err(Unmapped::Failed(e)) if e.code == ErrorCode::Internal => panic!("still not wired: {}", e.message),
             other => panic!("{other:?}"),
         }
@@ -2029,5 +2163,80 @@ mod tests {
         assert!(
             matches!(to_world(&r, Actor::Person, &s, None), Err(Unmapped::Refused(f)) if f.code == RefusalCode::Invalid)
         );
+    }
+
+    fn hx(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Standard padded base64, for the blob tests.
+    fn b64(bytes: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = c.iter().enumerate().fold(0u32, |n, (k, b)| n | u32::from(*b) << (16 - 8 * k));
+            for k in 0..4 {
+                out.push(if k <= c.len() { A[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn base64_reads_one_encoding_of_each_byte_string() {
+        for n in 0..8 {
+            let bytes: Vec<u8> = (0..n).map(|i| (i * 89 + 7) as u8).collect();
+            assert_eq!(base64(&b64(&bytes)).as_deref(), Some(&bytes[..]), "{n} bytes");
+        }
+        for bad in ["A", "AB=", "A===", "AA=A", "AB==AAAA", "AB c", "AB==", "AAB="] {
+            // "AB==" and "AAB=" leave padded bits set: B is 000001, so "AB==" isn't "AA==".
+            assert_eq!(base64(bad), None, "{bad:?}");
+        }
+        assert_eq!(base64("AA==").as_deref(), Some(&[0u8][..]));
+    }
+
+    /// W7 (api.md 5.3, blobs.md): a simulation blob over 256 B given as bytes rides in the entry (carried); a display
+    /// blob over 256 B goes into the store but not the entry, for the other members to fetch; a blob the store holds
+    /// can be named by hash, and one it lacks can't.
+    #[test]
+    fn a_blob_field_takes_its_bytes_or_the_hash_of_a_blob_this_machine_holds() {
+        let held: Vec<u8> = (0..700u32).map(|i| (i % 253) as u8).collect();
+        let (s, v) = world_with(|w| {
+            w.blobs().put(&held);
+        });
+        let hull: Vec<u8> = (0..776u32).map(|i| (i * 3 % 251) as u8).collect();
+        let picture: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 241) as u8).collect();
+        let ops = json!([
+            {"op": "add", "id": "/Table/Ball", "component": "Shape", "fields": {"mesh": {"bytes": b64(&hull)}}},
+            {"op": "add", "id": "/Table/Lamp", "component": "Appearance", "fields": {"material": {"bytes": b64(&picture)}}},
+            {"op": "add", "id": "/Shelf", "component": "Appearance",
+             "fields": {"material": {"hash": hx(&BlobRef::of(&held).hash), "len": 700}}}
+        ]);
+        let e = to_world(&resolved(&v, ops), Actor::Person, &s, None).unwrap();
+        assert_eq!(e.tx.inline, vec![hull.clone()], "only the simulation blob rides in the entry");
+        let refs: Vec<BlobRef> = [&hull, &picture, &held].iter().map(|b| BlobRef::of(b)).collect();
+        assert_eq!(e.tx.blobs, refs);
+        assert_eq!(e.blobs, vec![hull, picture, held.clone()], "every blob's bytes go into the store");
+        let mesh_at = s.component("Shape").unwrap().fields().iter().find(|f| f.name == "mesh").unwrap().offset as usize;
+        let Op::SetRow { row, .. } = &e.tx.ops[0] else { panic!("{:?}", e.tx.ops[0]) };
+        assert_eq!(&row.bytes[mesh_at..mesh_at + 32], &refs[0].hash);
+        // A blob this machine doesn't hold can't be named by hash.
+        let missing = json!([{"op": "add", "id": "/Shelf", "component": "Appearance",
+            "fields": {"material": {"hash": hx(&[9; 32]), "len": 10}}}]);
+        let f = refused_by(&s, &v, missing);
+        assert_eq!(f.code, RefusalCode::Invalid);
+        assert!(f.message.contains("doesn't hold blob"), "{}", f.message);
+        // Nor anything else: bytes that aren't base64, other keys, a bare string.
+        for value in [json!({"bytes": "not base64!"}), json!({"bytes": "AA==", "len": 1}), json!("AA==")] {
+            let f = refused_by(
+                &s,
+                &v,
+                json!([{"op": "add", "id": "/Shelf", "component": "Appearance", "fields": {"material": value}}]),
+            );
+            assert_eq!(f.code, RefusalCode::Invalid, "{value}");
+        }
+        // `null` is still none.
+        let none = json!([{"op": "add", "id": "/Shelf", "component": "Appearance", "fields": {"material": null}}]);
+        assert!(to_world(&resolved(&v, none), Actor::Person, &s, None).unwrap().tx.blobs.is_empty());
     }
 }

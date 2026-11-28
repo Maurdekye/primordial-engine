@@ -70,7 +70,8 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
    stall the tick. The rest wait in the network handle for the next tick: in pe-net's queue, or in the handle's own
    once `events()` has taken them (transport.md 7). So the cap bounds a tick's work, not memory; the peers' link
    budgets and QUIC's flow control bound that. Protocol and Action go to `Agreement::receive`; Repair goes to
-   pe-diverge; Bulk goes to the blob store (not yet wired: the Bulk lane). A `Fault` is counted and
+   pe-diverge; Bulk goes to the blob transport (W7, `crate::blobs`, blobs.md), which answers and asks at the
+   tick's end. A `Fault` is counted and
    traced, never fatal. Each transport event goes to the `NetHook` (`on_event`), which also runs once a tick
    (`on_tick`) for what reaches it other than as an event. The hook owns pe-net's control end: in the M1 interim
    (section 4) @shader-lang's `MemberHook` admits a known member's new connection, refuses anyone else's, and counts
@@ -314,8 +315,11 @@ the MCP thread's handlers read them (@coordinator-opus).
   revoked when the agent exits or pe-app stops. The world's history names the agent (its producer's harness) by
   `--agent-name`, given before `--agent`, or else by the command's first word, so an agent started through
   `cmd /c start` needs the name.
-- **Not yet:** an edit's blobs reaching another machine's store. pe-world stores none from an applied transaction,
-  and the Bulk lane isn't wired.
+- **An edit's blobs on another machine** (W7, blobs.md): those that travel in the entry (names, carried meshes and
+  hulls, script archives) are stored when it is applied. The rest (a display blob over 256 B) are fetched: after
+  each publication, `crate::blobs::BlobLoop` notes the references its applied edits write, with the author as the
+  member to ask first, and every reference of the state at the first view and after an import. What the store
+  lacks it asks for on the Bulk lane. `Sim::blobs_missing` is the hold-until-held seam (blobs.md 5).
 
 ### 3.2 Stamp-ahead: a slow member's entries
 
@@ -533,8 +537,9 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   one stamped after E reaches B as an ordinary entry. A commit made before B's ready goes ahead, and the `Admit`'s
   check then refuses the join: it counts A's own script commit stamped ahead and not yet stepped [V:
   `the_admit_s_check_counts_a_script_commit_stamped_ahead_and_not_yet_stepped`; @engine-architect's M1 on 1.6]. At
-  n = 1 → 2 only A can commit; another member's commit in flight, at n > 2, is not counted. Carrying the archives
-  and building them before stepping past E come after M1
+  n = 1 → 2 only A can commit; another member's commit in flight, at n > 2, is not counted. The archives now reach B
+  by fetch (W7, `Sim::blobs_missing`, blobs.md 5); building them before stepping past E, and lifting this refusal,
+  are @world-model's under A1
   (@item:primordial-engine/build-asymmetry-after-m1-a-member-that-can-t-bui,
   @item:primordial-engine/blob-transport-the-bytes-of-names-and-meshes-ano).
 - **The `Admit`'s world side** (S2): every replica applies an effective `Admit` at its entry's frame with
@@ -643,8 +648,8 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   saying the players changed since the invite was made. Joins at n >= 3 also need every member to take the joiner's
   dial (transport.md 6.7): today a member other than the inviter admits only current members and refuses it
   (`not_admitted`), so the joiner's clock couldn't converge (@shader-lang).
-  Names and meshes another member made before the join reach B as stand-ins
-  (@item:primordial-engine/blob-transport-the-bytes-of-names-and-meshes-ano).
+  Display blobs over 256 B another member made before the join reach B by fetch, after B's import (W7, blobs.md;
+  [V `net::tests::a_joiner_fetches_the_display_blobs_made_before_it_joined`]); until then B draws stand-ins.
 
 **Shutdown**, in reverse (draft 6: the graceful quit,
 @item:primordial-engine/pe-app-m1-leave-a-graceful-quit-submits-leave-ke; rulings @coordinator-opus,

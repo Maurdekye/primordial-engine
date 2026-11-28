@@ -225,9 +225,14 @@ pub struct SimStats {
     pub received: u64,
     /// Messages agreement refused as a peer's fault (step 1): counted, never fatal.
     pub refused: u64,
-    /// Messages on lanes this loop does not route: Bulk (the blob store, not yet wired), Pose (the display), and
-    /// Repair when no pe-diverge runs ([`Sim::with_diverge`]).
+    /// Messages on lanes this loop does not route: Pose (the display), and Repair when no pe-diverge runs
+    /// ([`Sim::with_diverge`]).
     pub unrouted: u64,
+    /// Bulk-lane messages the blob transport took, and those it refused as a peer's fault (step 1; blobs.md 4):
+    /// counted, never fatal. `blobs` is its own count, read at each tick's end.
+    pub bulk_in: u64,
+    pub bulk_refused: u64,
+    pub blobs: pe_blobs::Stats,
     /// Protocol-lane messages the network hook took as pe-app's own, the join's (step 1; [`NetHook::claim`]).
     pub app_in: u64,
     /// The hook's entries (the inviter's `Admit`) agreement took into this member's chain, and those it refused
@@ -576,6 +581,8 @@ pub struct Sim {
     event_log: Option<Arc<std::sync::Mutex<Vec<AgreeEvent>>>>,
     /// pe-api's ports (app.md 3.1), with what this loop keeps for them.
     api: Option<ApiLoop>,
+    /// The blob transport (W7, blobs.md): fetches by hash the blobs the world names and the store lacks.
+    blobs: crate::blobs::BlobLoop,
     /// The graceful quit (app.md 4, [`crate::leave`]).
     leaving: Leaving,
     /// The stamp of this member's newest script commit step 2 submitted: until the replica has stepped it, the
@@ -947,6 +954,7 @@ impl Sim {
             linked: Vec::new(),
             event_log: None,
             api: None,
+            blobs: crate::blobs::BlobLoop::new(pe_blobs::Params::default()),
             leaving: Leaving::Staying,
             script_stamp: None,
             view_time: ViewTime::default(),
@@ -1506,6 +1514,29 @@ impl Sim {
         self.joining.is_some() || self.join_failed.is_some() || self.resyncing
     }
 
+    /// The hold-until-held seam (blobs.md 5): of `refs`, the blobs this machine's store still lacks, each of them
+    /// now wanted from the other members. A caller that must not go on without them (a joiner, with the script
+    /// archives its imported state names) asks each tick until this is empty.
+    pub fn blobs_missing(&mut self, refs: &[pe_world::BlobRef]) -> Vec<pe_world::BlobRef> {
+        self.blobs.missing(refs, &*self.replica)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replica_for_tests(&self) -> &dyn Replica {
+        &*self.replica
+    }
+
+    /// A recheck of the blob transport's wanted set now, due or not (blobs.md 4).
+    #[cfg(test)]
+    pub(crate) fn recheck_blobs(&mut self, now: HostTime) {
+        self.blobs.recheck(&*self.replica, now);
+    }
+
+    /// The blob transport (W7): its counts, what is wanted, what arrived.
+    pub fn blobs(&mut self) -> &mut crate::blobs::BlobLoop {
+        &mut self.blobs
+    }
+
     /// Whether a resync's import is under way (divergence.md 4.6): the member is frozen.
     pub fn resyncing(&self) -> bool {
         self.resyncing
@@ -1794,7 +1825,7 @@ impl Sim {
         // The tick trace's counters at the start (crate::trace); nothing at all without one.
         let traced = self.trace.as_ref().map(|_| crate::trace::Before::take(&self.stats.phases, self.stats.received));
         // 1. Messages in. Protocol and Action go to agreement, Repair to pe-diverge; a refusal is a peer's fault,
-        // counted and never fatal. TODO(blob store): Bulk; Pose is display-only.
+        // counted and never fatal. Bulk goes to the blob transport (blobs.md); Pose is display-only.
         let mut links = Vec::new();
         let mut lost = Vec::new();
         if let Some(net) = &mut self.net {
@@ -1821,6 +1852,10 @@ impl Sim {
                             Err(_) => self.stats.repair_refused += 1,
                         }
                     }
+                    Lane::Bulk => match self.blobs.receive(r.from, &r.bytes, &*self.replica, now) {
+                        true => self.stats.bulk_in += 1,
+                        false => self.stats.bulk_refused += 1,
+                    },
                     _ => self.stats.unrouted += 1,
                 }
             }
@@ -2273,6 +2308,7 @@ impl Sim {
         // Its rollbacks since the view before it: the run's deepest (G9).
         self.stats.deepest_rollback = self.stats.deepest_rollback.max(view.counters.deepest_rollback);
         // A joiner's empty replica has nothing to show until its import ends (app.md 4).
+        self.blobs.importing(self.importing());
         if !self.importing() && (!same_view || self.published.as_ref().is_some_and(|v| v.health != health)) {
             let mut out = if same_view {
                 Arc::new(health_only(&view, health))
@@ -2283,6 +2319,9 @@ impl Sim {
             };
             if let Some(api) = &self.api {
                 self.feed_api(api, &out);
+            }
+            if self.net.is_some() {
+                self.blobs.on_view(&out, &*self.replica, &*self.agree);
             }
             if let Some(l) = &mut self.local {
                 l.grab_fates(&out.changes, &mut self.stats.hands);
@@ -2301,6 +2340,22 @@ impl Sim {
             self.source_view = Some(view);
             self.stats.published += 1;
         }
+        if let Some(net) = &mut self.net {
+            let me = self.local.as_ref().map(|l| l.chain.me());
+            // A member with no link up yet (admitted, not yet dialed) would drop an ask unsent (@engine-architect L2).
+            let up = |m: &pe_seams::PeerId| net.link(*m).state == pe_seams::LinkState::Up;
+            let peers = self
+                .agree
+                .members()
+                .into_iter()
+                .filter(|m| Some(*m) != me && !self.down.contains(m) && up(m))
+                .collect();
+            self.blobs.peers(peers);
+            for (to, bytes) in self.blobs.poll(now, &*self.replica) {
+                net.send(to, Lane::Bulk, bytes);
+            }
+        }
+        self.stats.blobs = self.blobs.stats();
         self.stats.phases.publish_ns += lap(&mut mark);
         // How far finality trails the present at the end of this tick (G9): about how long an action taken now takes
         // to become final. Not while a joiner imports: it has no history to finalize yet.
@@ -4918,8 +4973,9 @@ pub(crate) mod tests {
             let q = boxes.get_mut(&self.me)?;
             if q.front()?.at.0 <= now { q.pop_front() } else { None }
         }
+        /// Every link is up: the hub delivers to any member (its dark windows only delay).
         fn link(&self, _: MemberKey) -> LinkStats {
-            LinkStats::default()
+            LinkStats { state: pe_seams::LinkState::Up, ..LinkStats::default() }
         }
         fn events(&mut self) -> Vec<NetEvent> {
             std::mem::take(&mut *self.events.lock().expect("the events"))

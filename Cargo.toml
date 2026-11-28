@@ -21,6 +21,7 @@ members = [
     "crates/pe-sdk",        # WS-logic
     "crates/pe-api",        # WS-api
     "crates/pe-mcp",        # WS-api
+    "crates/pe-blobs",      # WS-api (W7, blob transport)
     "crates/pe-render",     # WS-render
     "crates/pe-xr",         # WS-xr
     "crates/pe-diverge",    # WS-diverge

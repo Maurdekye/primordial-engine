@@ -783,8 +783,10 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   any kept root, world record or open edit refers to it. Nothing is deleted while the world record keeps an entry
   that names it (the user, 19:09Z).
 - **How they travel:** an edit that introduces a blob names its hash and length. An inline-class blob's bytes travel
-  inside the edit (below), and so do a carried simulation blob's (below, up to 960 KiB). A larger one's travel
-  alongside on the bulk lane (S4), or are fetched by hash from any member that has them.
+  inside the edit (below), and so do a carried simulation blob's (below, up to 960 KiB). Any other a member's world
+  names (a display blob over 256 B, or bytes a joiner's import left out) is fetched by hash over the Bulk lane from a
+  member that holds it (W7, blobs.md). A simulation blob over 960 KiB is still refused (@coordinator-opus,
+  Q1).
 - **Inline blobs** (@coordinator-opus's ruling, on @fable-reviewer's advice; @engine-architect's S1/S2
   shapes). The inline class is defined by size alone: a blob of 1 to 256 bytes (`MAX_INLINE_BLOB`),
   display and simulation alike, which covers every name (pe-api caps a name below 256 bytes). "None" and the empty
@@ -830,9 +832,9 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - **Kept:** the store deletes nothing today [V, `BlobStore`]. When pruning comes, an inline-class blob is kept
     while any live or tombstoned row references it, even after its entry has left the log's retention, since a joiner's
     import is then the only way it travels.
-  - **Known gap (M1):** display blobs over 256 bytes (meshes to draw, textures) still travel by reference only, and
-    nothing fetches them yet (@item:primordial-engine/blob-transport-the-bytes-of-names-and-meshes-ano). A simulation
-    blob over 960 KiB is refused (carried blobs, below) until that item lifts it.
+  - **Display blobs over 256 bytes** (meshes to draw, textures) travel by reference only in the entry, and each
+    machine fetches their bytes (W7, @item:primordial-engine/blob-transport-the-bytes-of-names-and-meshes-ano,
+    blobs.md). A simulation blob over 960 KiB stays refused in M2 (carried blobs, below; ruling Q1).
 - **Carried simulation blobs** (@coordinator-opus Q1; the CCD part 2 dependency,
   @item:primordial-engine/simulation-blobs-travel-in-their-entry-mesh-and-h). A blob a `SimBlobRef` field references,
   of 257 bytes to 960 KiB (`MAX_CARRIED_BLOB`), travels inside the entry that introduces it, like the inline class.

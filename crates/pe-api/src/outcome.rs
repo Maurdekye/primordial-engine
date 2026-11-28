@@ -320,7 +320,7 @@ fn undo_in_parts() -> Refusal {
         RefusalCode::TooLarge,
         None,
         format!(
-            "Undoing this would carry more than {} bytes of names; undo this in parts.",
+            "Undoing this would carry more than {} bytes of names and small blobs (256 B or less, such as a small hull); undo this in parts.",
             pe_world::inline::MAX_INLINE_BYTES
         ),
     );
@@ -346,7 +346,7 @@ fn inline_refusal(e: &WorldEdit) -> Option<Refusal> {
         let mut f = refusal(
             RefusalCode::TooLarge,
             None,
-            format!("The change carries {n} bytes of names, more than {}; split this change.", crate::edit::INLINE_MAX),
+            format!("The change carries {n} bytes of names and small blobs (256 B or less, such as a small hull), more than {}; split this change.", crate::edit::INLINE_MAX),
         );
         f.details = Some(json!({ "limit": crate::edit::INLINE_MAX, "bytes": n }));
         f
@@ -369,7 +369,7 @@ fn undo_refusal(e: &WorldEdit, inverse: Option<&[u8]>) -> Option<Refusal> {
             RefusalCode::TooLarge,
             None,
             format!(
-                "Undoing this change would carry {n} bytes of names, more than {}; split this change.",
+                "Undoing this change would carry {n} bytes of names and small blobs (256 B or less, such as a small hull), more than {}; split this change.",
                 crate::edit::INLINE_MAX
             ),
         );
