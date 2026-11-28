@@ -104,7 +104,9 @@ impl Tone {
             Tone::Plain => TEXT,
             Tone::Good => [0.10, 0.78, 0.16],
             Tone::Fair => [0.95, 0.76, 0.05],
-            Tone::Bad => [0.95, 0.09, 0.06],
+            // Lifted from 0.09/0.06 for contrast on the veil, about 7:1: small saturated red smears in a headset's
+            // lenses (@gnosarium-ux's L1).
+            Tone::Bad => [0.95, 0.22, 0.16],
         }
     }
 }

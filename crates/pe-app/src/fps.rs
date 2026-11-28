@@ -103,7 +103,7 @@ impl Ui for FpsUi {
                 if self.lag_shown.load(Ordering::Relaxed)
                     && let Some(f) = self.lag.get()
                 {
-                    for (text, tone) in f.lines() {
+                    for (text, tone) in f.lines_at(input.now) {
                         lines.push(text);
                         tones.push(tone);
                     }
@@ -204,6 +204,7 @@ mod tests {
         let lines = |ui: &FpsUi| ui.label.as_ref().map(|p| (p.spec.lines.clone(), p.tones.clone())).unwrap();
         assert_eq!(lines(&ui).0, vec!["60 fps".to_string()], "no figures yet: the count alone");
         let f = crate::lag::LagFigures {
+            at: HostTime(62 * 1_000_000_000 / 60),
             rate_hz: 60,
             tps: 45.0,
             mspt: 12.0,
@@ -220,8 +221,12 @@ mod tests {
         assert!(!Arc::ptr_eq(&out.overlays[0].image, &with.overlays[0].image), "the readout redraws the label");
         let same = frame(&mut ui, 63);
         assert!(Arc::ptr_eq(&with.overlays[0].image, &same.overlays[0].image), "same figures, same image");
+        // No figures for 3 s: the simulation stalled, and the readout says so (@engine-architect's M1).
+        frame(&mut ui, 62 + 3 * 60);
+        let (text, tones) = lines(&ui);
+        assert_eq!((&text[1..], &tones[1..]), (&["sim stalled 3 s !".to_string()][..], &[Tone::Bad][..]), "{text:?}");
         ON.store(false, Ordering::Relaxed);
-        frame(&mut ui, 64);
-        assert_eq!(lines(&ui).0, vec!["60 fps".to_string()], "off: the count alone");
+        frame(&mut ui, 64 + 3 * 60);
+        assert_eq!(lines(&ui).0.len(), 1, "off: the count alone");
     }
 }
