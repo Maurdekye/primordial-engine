@@ -26,13 +26,42 @@ pub trait Grasps {
 }
 
 /// Each hand's grasp as step 2 last sent it, left then right.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Grasp {
     /// The `engaged` last sent. A grasp's edges are changes of what was sent, never of the raw sample.
     pub sent: [bool; 2],
     /// The object the hand's last close named in a `Grab`, until it opens: released at the open even when no view
     /// shows the claim yet.
     pub grabbed: [Option<ObjectId>; 2],
+    /// A desktop hand's last paced pose ([`pace_desktop`]): its time, its rig-frame position and its discontinuity.
+    pub paced: [Option<(HostTime, [f32; 3], u32)>; 2],
+}
+
+/// How long a desktop hand may go unsampled before its pacing starts over, s: a gap, not a frame's motion.
+const PACE_GAP_S: f64 = 0.25;
+
+/// A desktop hand's rig-frame position moved from its last paced one by at most [`DESKTOP_THROW_CAP`] × the time
+/// since (@vdw-physics's review of dacec91e5): a mouse flick moves the hand hundreds of m/s, and a held light object
+/// follows the hand at its speed (the hold's force is the grip's, with no speed cap), so capping only the `Throw`
+/// would still launch it. The hand catches the cursor up at the cap. A gap of [`PACE_GAP_S`] or a new discontinuity
+/// (a jump that isn't motion, such as a scripted hand's return) starts over at the sample.
+fn pace_desktop(paced: &mut Option<(HostTime, [f32; 3], u32)>, at: HostTime, h: &HandInput) -> [f32; 3] {
+    let p = h.pose.position;
+    let out = match *paced {
+        Some((t0, p0, d0)) if d0 == h.discontinuity => {
+            let dt = at.secs_since(t0);
+            if !(0.0..=PACE_GAP_S).contains(&dt) {
+                p
+            } else {
+                let d = [p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]];
+                let step = cap_speed(d, DESKTOP_THROW_CAP * dt as f32);
+                [p0[0] + step[0], p0[1] + step[1], p0[2] + step[2]]
+            }
+        }
+        _ => p,
+    };
+    *paced = Some((at, out, h.discontinuity));
+    out
 }
 
 /// What step 2 sent for the hands at one tick.
@@ -325,6 +354,11 @@ pub fn submit_hands(
         let Some(hand) = view.objects.iter().find(|o| o.hand_of == Some((chain.me(), side))).map(|o| o.id) else {
             continue;
         };
+        // A desktop hand moves at its top speed at most (pace_desktop); VR hands as tracked.
+        let mut h = h;
+        if h.source == HandSource::Desktop {
+            h.pose.position = pace_desktop(&mut grasp.paced[i], at, &h);
+        }
         // The world pose through the newest view's rig: what a grab's pick measures its reach from.
         let Some(pose) = world_pose(&view.local_rig, &h) else { continue };
         // With a body, the hand goes in the body's frame, from the heading and head of this frame's Move, so it never
@@ -693,6 +727,35 @@ mod tests {
         let feed = MovingFrom(HandSource::Desktop, [0.0, 3.0, -4.0]);
         let (linear, _, _) = throw_at(&feed, Hand::Right, &throw_view(33, 0.0), hand, object, now, None).unwrap();
         assert_eq!(linear, [0.0, 3.0, -4.0], "under the cap: untouched");
+    }
+
+    /// A desktop hand's pose moves at [`DESKTOP_THROW_CAP`] at most towards its sample, and starts over at the sample
+    /// after a gap or a new discontinuity (a jump that isn't motion).
+    #[test]
+    fn a_desktop_hand_is_paced_at_its_top_speed_and_starts_over_after_a_gap_or_a_jump() {
+        let ms = HostTime::from_millis;
+        let at = |p: [f32; 3], discontinuity: u32| {
+            let mut h = sample(p, [0.0, 0.0, 0.0, 1.0]);
+            (h.source, h.discontinuity) = (HandSource::Desktop, discontinuity);
+            h
+        };
+        let mut paced = None;
+        assert_eq!(pace_desktop(&mut paced, ms(0), &at([0.0; 3], 0)), [0.0; 3], "the first sample as it is");
+        // 100 ms later the cursor is 15 m on (150 m/s): the hand goes 3 m (30 m/s).
+        let p = pace_desktop(&mut paced, ms(100), &at([15.0, 0.0, 0.0], 0));
+        assert!((p[0] - 3.0).abs() < 1e-4 && p[1] == 0.0 && p[2] == 0.0, "{p:?}");
+        // It catches the cursor up at the cap, and then follows it exactly.
+        let p = pace_desktop(&mut paced, ms(300), &at([15.0, 0.0, 0.0], 0));
+        assert!((p[0] - 9.0).abs() < 1e-4, "6 m more in 200 ms: {p:?}");
+        let p = pace_desktop(&mut paced, ms(500), &at([15.0, 0.0, 0.0], 0));
+        assert!((p[0] - 15.0).abs() < 1e-4, "caught up: {p:?}");
+        let p = pace_desktop(&mut paced, ms(516), &at([15.2, 0.0, 0.0], 0));
+        assert!((p[0] - 15.2).abs() < 1e-4, "slower than the cap: followed: {p:?}");
+        // A jump flagged as one (a new discontinuity), or after a gap: taken at once.
+        let p = pace_desktop(&mut paced, ms(532), &at([-40.0, 0.0, 0.0], 1));
+        assert_eq!(p, [-40.0, 0.0, 0.0], "a discontinuity");
+        let p = pace_desktop(&mut paced, ms(1_000), &at([40.0, 0.0, 0.0], 1));
+        assert_eq!(p, [40.0, 0.0, 0.0], "a gap of 468 ms");
     }
 
     /// A right hand moving at `v` in the rig frame.

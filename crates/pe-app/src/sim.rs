@@ -3913,6 +3913,85 @@ pub(crate) mod tests {
         assert!(l.grabs_refused.is_empty() && r.grabs_refused.is_empty(), "{l:?} {r:?}");
     }
 
+    /// @vdw-physics's review of the desktop throw cap (dacec91e5): a `Throw` is a velocity the grip reaches towards
+    /// (pe-replica hands.rs), and a held light ball moves at its hand's speed, so capping only the throw still lets a
+    /// mouse flick launch a pit ball at about 200 m/s. With the desktop hand paced at [`local::DESKTOP_THROW_CAP`]
+    /// (local.rs `pace_desktop`), a ball held through a 150 m/s flick of 10 frames, then thrown, leaves at the cap
+    /// across, and never moves much faster while held.
+    #[test]
+    fn a_ball_held_through_a_desktop_flick_leaves_at_the_desktop_cap() {
+        /// The right hand, from the desktop: its rig position, whether it's closed, and its velocity.
+        #[derive(Clone, Default)]
+        struct Desk(Arc<std::sync::Mutex<Option<([f32; 3], bool, [f32; 3])>>>);
+        impl pe_seams::HandFeed for Desk {
+            fn hand_at(&self, hand: pe_seams::Hand, at: HostTime) -> Option<pe_seams::HandInput> {
+                let (position, closed, v) =
+                    (*self.0.lock().expect("the hand")).filter(|_| hand == pe_seams::Hand::Right)?;
+                Some(pe_seams::HandInput {
+                    hand,
+                    source: pe_seams::HandSource::Desktop,
+                    sampled_at: at,
+                    tracked: true,
+                    pose: pe_seams::RigPose { position, orientation: [0.0, 0.0, 0.0, 1.0] },
+                    linear_velocity: Some(v),
+                    angular_velocity: None,
+                    grip: if closed { 1.0 } else { 0.0 },
+                    closed,
+                    discontinuity: 0,
+                })
+            }
+        }
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (s, slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
+        let desk = Desk::default();
+        let set = |p: [f32; 3], closed: bool, v: [f32; 3]| *desk.0.lock().expect("the hand") = Some((p, closed, v));
+        let me = crate::world::DEV_MEMBER;
+        let mut s = s.with_local(me, [7; 32], Arc::new(desk.clone()));
+        let mut f = 0;
+        set([0.0, 3.0, 0.0], false, [0.0; 3]);
+        run_frames(&mut s, &clock, &mut f, 120);
+        let ball = top_ball(&slot.newest().expect("published"));
+        let at = rig_at(&slot.newest().expect("published"), ball);
+        // Brought to the ball from where it was (a discontinuity-free move, so paced: give it time), closed, held.
+        set(at, false, [0.0; 3]);
+        run_frames(&mut s, &clock, &mut f, 30);
+        set(at, true, [0.0; 3]);
+        run_frames(&mut s, &clock, &mut f, 20);
+        assert_eq!(s.stats().hands[1].grabs_applied, 1, "held: {:?}", s.stats().hands[1]);
+        let across = |v: &FrameView| {
+            let b = v.objects.iter().find(|o| o.id == ball).expect("the ball");
+            let [vx, _, vz] = b.linear_velocity;
+            ((vx * vx + vz * vz).sqrt(), b.held_by.is_some())
+        };
+        // The flick: 150 m/s along +x for 10 frames, still closed, then open while still moving.
+        const FLICK: f32 = 150.0;
+        let hz = RATE.hz() as f32;
+        let mut held_max = 0.0f32;
+        for k in 1..=11u32 {
+            let p = [at[0] + FLICK * k as f32 / hz, at[1], at[2]];
+            set(p, k <= 10, [FLICK, 0.0, 0.0]);
+            run_frames(&mut s, &clock, &mut f, 1);
+            let (speed, held) = across(&slot.newest().expect("published"));
+            if held {
+                held_max = held_max.max(speed);
+            }
+        }
+        let mut left = None;
+        for _ in 0..30 {
+            let (speed, held) = across(&slot.newest().expect("published"));
+            if !held && left.is_none() {
+                left = Some(speed);
+            }
+            run_frames(&mut s, &clock, &mut f, 1);
+        }
+        let h = &s.stats().hands[1];
+        assert_eq!((h.opens, h.throws), (1, 1), "{h:?}");
+        let left = left.expect("let go");
+        let cap = local::DESKTOP_THROW_CAP;
+        assert!(left <= cap + 0.5, "the ball left at {left} m/s across (held at up to {held_max})");
+        assert!(held_max <= cap * 1.25, "held, the ball moved at up to {held_max} m/s across");
+    }
+
     #[test]
     fn the_scripted_routines_grab_lift_and_throw_a_ball() {
         struct NoDesktop;
