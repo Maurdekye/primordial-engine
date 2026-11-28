@@ -763,7 +763,10 @@ fn binding_checks_the_engine_table_and_the_layout() {
     assert_eq!(try_bind(ENGINE, real.clone()), None);
     let none = try_bind(&[], real.clone()).unwrap();
     assert!(none.contains("not an engine component"), "{none}");
-    let ro = [EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: false }];
+    let ro = [
+        EngineComponent { name: "pe.Light", id: LIGHT, scripts_may_write: false },
+        EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
+    ];
     let ro = try_bind(&ro, real).unwrap();
     assert!(ro.contains("may not write pe.Light"), "{ro}");
     let other = ComponentDesc::new(LIGHT, "Light", vec![FieldDesc::new("kind", FieldKind::U32, 0, 8)]).unwrap();
