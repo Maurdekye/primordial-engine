@@ -7959,6 +7959,8 @@ pub(crate) mod tests {
         voids: usize,
         /// Frames between each member's final frame and the present at the end.
         final_behind: [u64; 2],
+        backlog_final: Option<[bool; 2]>,
+        faults_or_pauses: usize,
     }
 
     /// Two members of a small ball pit over the test Hub on scripted host time, so the machine's load can't move what
@@ -7980,9 +7982,12 @@ pub(crate) mod tests {
         outage_silence_s: Option<f64>,
     ) -> OutageSeen {
         use pe_agree::{Node, NodeConfig};
+        use pe_api::queue::{Receipt, Submission};
         use pe_seams::Pos;
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
+        use pe_seams::world_api::{Status, Wait};
+        use pe_world::edit::{Actor, Op, Target, Transaction};
         const LINK_NS: i64 = 25_000_000;
         let ns = |s: f64| (s * 1e9) as i64;
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -7997,7 +8002,9 @@ pub(crate) mod tests {
             let w = (ns(from), ns(until));
             hub.dark.lock().expect("the dark windows").extend([((a, b), w), ((b, a), w)]);
         }
+        let edit_at = dark.and_then(|(from, until)| (until > from + 3.0).then_some(ns(from + 3.0)));
         let mut sims = Vec::new();
+        let mut ports = Vec::new();
         for i in 0..2 {
             let me = keys.key(i);
             let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
@@ -8013,17 +8020,46 @@ pub(crate) mod tests {
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             // The adaptive controller the world's fixed input delay replaced (app.md 3.2), set explicitly: these
             // runs measure its rises and drains, and its code stays until v0.1.3.
-            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
                 .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_event_log(log.clone())
                 .with_stamp_lead(Some(crate::stamp::StampLead::new(crate::stamp::LeadConfig::m1(RATE))));
+            if edit_at.is_some() {
+                let port = sim.ports("Pit", || {}).expect("the local API");
+                sim = sim.with_api(port.clone());
+                ports.push(port);
+            }
             sims.push((sim, slot, log));
         }
         let mut last_over_12 = [None; 2];
+        let mut tickets = Vec::new();
+        let mut edits = Vec::new();
+        let mut blackout_heads = None;
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
+            if let Some((_, until)) = dark
+                && now.0 >= ns(until)
+                && blackout_heads.is_none()
+            {
+                blackout_heads = Some(
+                    sims.iter().map(|(sim, _, _)| sim.local_head().expect("an outage chain head")).collect::<Vec<_>>(),
+                );
+            }
+            if edit_at.is_some_and(|at| now.0 >= at) && tickets.is_empty() {
+                for port in &ports {
+                    let tx = Transaction {
+                        inline: vec![],
+                        actor: Actor::Person,
+                        label: None,
+                        preconditions: vec![],
+                        ops: vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }],
+                        blobs: vec![],
+                    };
+                    tickets.push(port.queue.submit(Submission { tx, base: f }).expect("room in the API queue"));
+                }
+            }
             if let Some((from, until, ms)) = slow {
                 let d = if (ns(from)..ns(until)).contains(&now.0) { LINK_NS + ms * 1_000_000 } else { LINK_NS };
                 hub.delay.lock().expect("the delays").insert((b, a), d);
@@ -8033,6 +8069,27 @@ pub(crate) mod tests {
                 if sim.stats().lead > 12 {
                     last_over_12[i] = Some(f);
                 }
+            }
+            if !tickets.is_empty() && edits.is_empty() {
+                for (i, (port, ticket)) in ports.iter().zip(&tickets).enumerate() {
+                    let receipt = port.queue.receipt(*ticket, Instant::now());
+                    let Some(Receipt::Submitted { change, .. }) = receipt else {
+                        panic!("member {i}'s blackout edit was not submitted: {receipt:?}");
+                    };
+                    edits.push(change);
+                }
+            }
+        }
+        for (i, port) in ports.iter().enumerate() {
+            for (j, change) in edits.iter().enumerate() {
+                let fate = port.log.wait(*change, Wait::Final, Instant::now());
+                let status = if i == j { Status::Final } else { Status::Accepted };
+                assert!(
+                    fate.as_ref().is_some_and(|f| {
+                        f.status == status && matches!(f.outcome, Some(pe_seams::Outcome::Applied { .. }))
+                    }),
+                    "member {i}: member {j}'s blackout edit was not applied with status {status:?}: {fate:?}"
+                );
             }
         }
         let voids = |log: &Arc<std::sync::Mutex<Vec<AgreeEvent>>>| {
@@ -8047,6 +8104,21 @@ pub(crate) mod tests {
             last_over_12,
             voids: sims.iter().map(|(_, _, log)| voids(log)).max().unwrap_or(0),
             final_behind: [behind(0), behind(1)],
+            backlog_final: blackout_heads.map(|heads| {
+                std::array::from_fn(|i| {
+                    sims[i].0.final_cut().is_some_and(|cut| heads.iter().all(|(chain, seq)| cut.includes(chain, *seq)))
+                })
+            }),
+            faults_or_pauses: sims
+                .iter()
+                .map(|(_, _, log)| {
+                    log.lock()
+                        .expect("the log")
+                        .iter()
+                        .filter(|e| matches!(e, AgreeEvent::Fault(_) | AgreeEvent::Paused { .. }))
+                        .count()
+                })
+                .sum(),
         }
     }
 
@@ -8066,6 +8138,8 @@ pub(crate) mod tests {
                 assert!(seen.final_behind[i] <= 120, "dark {dark_s} s, member {i}'s finality didn't return: {seen:?}");
             }
             assert_eq!(seen.voids, 0, "dark {dark_s} s: {seen:?}");
+            assert_eq!(seen.faults_or_pauses, 0, "dark {dark_s} s: {seen:?}");
+            assert_eq!(seen.backlog_final, Some([true; 2]), "dark {dark_s} s: {seen:?}");
         }
     }
 
