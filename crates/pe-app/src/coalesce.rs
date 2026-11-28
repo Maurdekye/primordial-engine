@@ -7,9 +7,11 @@
 //! A change agreement reports ([`EntrySource::take_changed_from`]) is held when every entry in the re-stepped span is
 //! a pose that changes no grip and no jump. A change at or past the replica's frame is no rollback and is dropped.
 //! This member's own entries count like anyone's, so its own edits (a spawn) still roll back at once. Held changes are let go together, from the earliest
-//! frame any of them changed, at the [`WINDOW_TICKS`]th tick counted from the FIRST held one, so a steady stream of
-//! poses can't put the correction off. Anything else rolls back at once, from the earliest of its frame and every held
-//! one, the held poses included:
+//! frame any of them changed, at the last tick within [`WINDOW`] of host time from the FIRST held one
+//! (@ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-hand-poses-o: three ticks, ~22 ms, still left the
+//! host of the 11-28 live test re-simulating 82 % of its stepping, at ~36 rollbacks a second). So a steady stream of
+//! poses can't put the correction off, and the other player's hand pushes land at most [`WINDOW`] later here. Anything
+//! else rolls back at once, from the earliest of its frame and every held one, the held poses included:
 //! - an entry of another class (an edit, governance, protocol);
 //! - an `Input` that is no pose (grab, release, throw, push, hand mode);
 //! - a hand pose whose engaged flag differs from that hand's pose before it, or one with no pose before it in reach;
@@ -26,10 +28,11 @@
 
 use pe_seams::{Class, Cut, EntryRef, EntrySource, FinalCut, Frame, HostTime, MemberKey, ObjectId, SignedEntry};
 use pe_world::input::Input;
+use std::time::Duration;
 
-/// Held changes are let go at the tick this many ticks after the first, that tick included: at most one coalesced
-/// rollback every three ticks.
-pub const WINDOW_TICKS: u64 = 3;
+/// The longest a change is held, in host time from the first held one: at most one coalesced pose rollback in that
+/// time, unless something urgent comes.
+pub const WINDOW: Duration = Duration::from_millis(100);
 
 /// How far before a changed span a pose's predecessor is looked for, in frames. Poses come every frame while a hand
 /// is tracked; none in reach counts as a grip edge, and rolls back at once.
@@ -53,11 +56,13 @@ pub struct CoalesceStats {
 /// The coalescer's state across ticks.
 #[derive(Clone, Debug)]
 pub struct Coalesce {
-    /// Ticks in the window; 1 or less turns coalescing off.
-    window: u64,
-    ticks: u64,
-    /// The earliest held frame and the tick of the first held change.
-    held: Option<(Frame, u64)>,
+    /// The window; zero turns coalescing off.
+    window: Duration,
+    /// This tick's host time ([`Coalesce::set_now`]) and the gap from the tick before it, the next tick's estimate.
+    now: Option<HostTime>,
+    gap: u64,
+    /// The earliest held frame and the host time of the first held change.
+    held: Option<(Frame, HostTime)>,
     /// Let the held go at the next filter ([`Coalesce::flush`]).
     flush: bool,
     pub stats: CoalesceStats,
@@ -65,20 +70,32 @@ pub struct Coalesce {
 
 impl Default for Coalesce {
     fn default() -> Coalesce {
-        Coalesce::new(WINDOW_TICKS)
+        Coalesce::new(WINDOW)
     }
 }
 
 impl Coalesce {
-    /// A coalescer letting held changes go every `window` ticks; `window` <= 1 passes every change through.
-    pub fn new(window: u64) -> Coalesce {
-        Coalesce { window, ticks: 0, held: None, flush: false, stats: CoalesceStats::default() }
+    /// A coalescer holding changes for at most `window`; zero passes every change through.
+    pub fn new(window: Duration) -> Coalesce {
+        Coalesce { window, now: None, gap: 0, held: None, flush: false, stats: CoalesceStats::default() }
     }
 
-    /// Ticks in the window (1 or less: off). The budget's keep-up floor covers this many calls' needs
-    /// ([`crate::sim::Budget::set_need_window`]).
-    pub fn window(&self) -> u64 {
+    /// The window (zero: off). The budget's keep-up floor covers the needs of this much time's calls
+    /// ([`crate::sim::Budget::set_need_span`]).
+    pub fn window(&self) -> Duration {
         self.window
+    }
+
+    /// The host time of the tick whose advance comes next. A tick at the same time as the last, or before it, keeps
+    /// the last as the reference.
+    pub fn set_now(&mut self, now: HostTime) {
+        if let Some(last) = self.now {
+            if now.0 <= last.0 {
+                return;
+            }
+            self.gap = u64::try_from(now.0 - last.0).unwrap_or(u64::MAX);
+        }
+        self.now = Some(now);
     }
 
     /// The frame held, if any.
@@ -92,28 +109,33 @@ impl Coalesce {
     }
 
     /// One advance's change: `changed`, what the source reported; `stepped`, the replica's frame before the advance
-    /// (frames below it were stepped). Returns the change for the replica to act on now.
+    /// (frames below it were stepped). Returns the change for the replica to act on now. Call [`Coalesce::set_now`]
+    /// first, each tick: without a time a hold never comes due, and only an urgent change or a flush lets it go.
     pub fn filter(&mut self, changed: Option<Frame>, stepped: Frame, source: &dyn EntrySource) -> Option<Frame> {
-        self.ticks += 1;
-        let tick = self.ticks;
-        if self.window <= 1 {
+        if self.window.is_zero() {
             return changed;
         }
+        let now = self.now.unwrap_or(HostTime(0));
         // At or past the stepped frame, a change is no rollback: the replica will step those frames with it anyway.
-        let mut now = None;
+        let mut urgent = None;
         if let Some(f) = changed.filter(|f| *f < stepped) {
             if poses_only(source, f, stepped) {
-                self.held = Some(self.held.map_or((f, tick), |(h, t)| (h.min(f), t)));
+                self.held = Some(self.held.map_or((f, now), |(h, t)| (h.min(f), t)));
                 self.stats.held += 1;
             } else {
                 self.stats.urgent += 1;
-                now = Some(f);
+                urgent = Some(f);
             }
         }
         let flush = std::mem::take(&mut self.flush);
-        let due = self.held.is_some_and(|(_, t)| tick + 1 >= t + self.window);
-        let held = if now.is_some() || due || flush { self.held.take().map(|(f, _)| f) } else { None };
-        if held.is_some() && now.is_none() {
+        // Due at the last tick within the window: the next tick, a gap later, would hold past it.
+        let window = u64::try_from(self.window.as_nanos()).unwrap_or(u64::MAX);
+        let due = self.held.is_some_and(|(_, t)| {
+            let held_for = u64::try_from(now.0.saturating_sub(t.0)).unwrap_or(0);
+            held_for.saturating_add(self.gap) > window
+        });
+        let held = if urgent.is_some() || due || flush { self.held.take().map(|(f, _)| f) } else { None };
+        if held.is_some() && urgent.is_none() {
             if due {
                 self.stats.released += 1;
             } else {
@@ -127,7 +149,7 @@ impl Coalesce {
             }
             _ => f,
         });
-        match (now, held) {
+        match (urgent, held) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -294,26 +316,57 @@ mod tests {
         FinalCut { cut: Cut { at, heads: Vec::new() }, root: Hash::of("pe-app.test", b"final"), voters: Vec::new() }
     }
 
+    /// One tick at `ms` milliseconds of host time.
+    fn at(c: &mut Coalesce, ms: i64, changed: Option<u64>, stepped: u64, src: &Src) -> Option<Frame> {
+        c.set_now(HostTime::from_millis(ms));
+        c.filter(changed.map(Frame), Frame(stepped), src)
+    }
+
     #[test]
-    fn poses_are_held_and_let_go_together_at_the_third_tick_from_the_first() {
+    fn poses_are_held_and_let_go_together_at_the_last_tick_inside_the_window() {
         let keys = TestKeys::new(5, 2);
-        let src = poses(&keys, 0..100, u64::MAX);
+        let src = poses(&keys, 0..200, u64::MAX);
         let mut c = Coalesce::default();
-        // Tick 1 holds frame 50, tick 2 holds 48 (the earliest), tick 3 lets 48 go though nothing changed in it.
-        assert_eq!(c.filter(Some(Frame(50)), Frame(55), &src), None);
-        assert_eq!(c.filter(Some(Frame(48)), Frame(56), &src), None);
+        // Ticks every 10 ms. 0 ms holds frame 50, 10 ms holds 48 (the earliest); nothing goes while the next tick still
+        // falls within 100 ms of the first hold. At 100 ms the next tick (110 ms) would not: 48 goes, though nothing
+        // changed in that tick.
+        assert_eq!(at(&mut c, 0, Some(50), 55, &src), None);
+        assert_eq!(at(&mut c, 10, Some(48), 56, &src), None);
         assert_eq!(c.held(), Some(Frame(48)));
-        assert_eq!(c.filter(None, Frame(57), &src), Some(Frame(48)));
+        for ms in (20..100).step_by(10) {
+            assert_eq!(at(&mut c, ms, None, 57, &src), None, "{ms} ms");
+        }
+        assert_eq!(at(&mut c, 100, None, 57, &src), Some(Frame(48)));
         assert_eq!(c.held(), None);
-        // A steady stream can't put it off: held at tick 4, let go at tick 6 whatever comes in between.
-        assert_eq!(c.filter(Some(Frame(53)), Frame(58), &src), None);
-        assert_eq!(c.filter(Some(Frame(54)), Frame(59), &src), None);
-        assert_eq!(c.filter(Some(Frame(55)), Frame(60), &src), Some(Frame(53)));
-        assert_eq!(c.stats, CoalesceStats { held: 5, released: 2, urgent: 0, clamped: 0, flushed: 0 });
+        // A steady stream can't put it off: held from 110 ms, let go at 210 ms whatever comes in between.
+        for ms in (110..210).step_by(10) {
+            assert_eq!(at(&mut c, ms, Some(53 + (ms as u64 - 110) / 10), 70, &src), None, "{ms} ms");
+        }
+        assert_eq!(at(&mut c, 210, Some(60), 70, &src), Some(Frame(53)));
+        assert_eq!(c.stats, CoalesceStats { held: 13, released: 2, urgent: 0, clamped: 0, flushed: 0 });
         // A change at or past the stepped frame is no rollback: dropped, and it lets nothing held go.
-        assert_eq!(c.filter(Some(Frame(58)), Frame(61), &src), None);
-        assert_eq!(c.filter(Some(Frame(61)), Frame(61), &src), None);
-        assert_eq!(c.held(), Some(Frame(58)));
+        assert_eq!(at(&mut c, 220, Some(68), 71, &src), None);
+        assert_eq!(at(&mut c, 230, Some(71), 71, &src), None);
+        assert_eq!(c.held(), Some(Frame(68)));
+    }
+
+    #[test]
+    fn the_window_follows_the_tick_gap_and_a_long_tick_lets_the_held_go_at_the_next() {
+        let keys = TestKeys::new(5, 2);
+        let src = poses(&keys, 0..200, u64::MAX);
+        let mut c = Coalesce::default();
+        // 60 Hz ticks (16.67 ms): held at the first, let go at the seventh (100 ms, the last one inside the window).
+        let tick = |k: i64| HostTime(k * 1_000_000_000 / 60);
+        let mut out = Vec::new();
+        for k in 0..8 {
+            c.set_now(tick(k));
+            out.push(c.filter((k == 0).then_some(Frame(50)), Frame(60 + k as u64), &src));
+        }
+        assert_eq!(out, [None, None, None, None, None, None, Some(Frame(50)), None]);
+        // A 150 ms tick: the next tick is expected as far away, past the window, so what is held now goes at once.
+        c.set_now(HostTime(tick(7).0 + 150_000_000));
+        assert_eq!(c.filter(Some(Frame(70)), Frame(80), &src), Some(Frame(70)));
+        assert_eq!(c.stats.released, 2);
     }
 
     #[test]
@@ -353,10 +406,10 @@ mod tests {
         let keys = TestKeys::new(5, 2);
         let mut src = poses(&keys, 0..100, u64::MAX);
         let mut c = Coalesce::default();
-        assert_eq!(c.filter(Some(Frame(40)), Frame(46), &src), None);
+        assert_eq!(at(&mut c, 0, Some(40), 46, &src), None);
         src.fin = Some(final_at(43));
-        assert_eq!(c.filter(None, Frame(47), &src), None);
-        assert_eq!(c.filter(None, Frame(48), &src), Some(Frame(43)));
+        assert_eq!(at(&mut c, 50, None, 47, &src), None);
+        assert_eq!(at(&mut c, 100, None, 48, &src), Some(Frame(43)), "the next tick (150 ms) is past the window");
         assert_eq!(c.stats.clamped, 1);
         // A source's own urgent change below the final cut passes as it is: the replica judges that one.
         let edge = Src { fin: Some(final_at(43)), ..poses(&keys, 0..100, 42) };
@@ -364,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn an_own_grasp_edge_lets_the_held_go_and_a_window_of_one_holds_nothing() {
+    fn an_own_grasp_edge_lets_the_held_go_and_a_zero_window_holds_nothing() {
         let keys = TestKeys::new(5, 2);
         let src = poses(&keys, 0..100, u64::MAX);
         let mut c = Coalesce::default();
@@ -373,7 +426,7 @@ mod tests {
         assert_eq!(c.filter(None, Frame(56), &src), Some(Frame(50)));
         assert_eq!(c.filter(None, Frame(57), &src), None, "a flush is for one filter");
         assert_eq!(c.stats.flushed, 1);
-        let mut off = Coalesce::new(1);
+        let mut off = Coalesce::new(Duration::ZERO);
         assert_eq!(off.filter(Some(Frame(50)), Frame(55), &src), Some(Frame(50)));
         assert_eq!(off.stats, CoalesceStats::default());
     }

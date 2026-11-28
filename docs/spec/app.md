@@ -198,19 +198,24 @@ VR-to-VR run] The other player's hand poses reached each machine about a frame b
 replica four frames ahead of it. So 56 times a second a pose rolled the replica back 5-9 frames, and re-simulation ran at
 5.6 times real time on both machines. Agreement's change report is now held while every entry in the span to re-step
 is a pose that changes no grip (engaged flag) and no jump. Held changes are let go together, from the earliest frame
-held, at the third tick counted from the first held one. Anything else rolls back at once, with whatever is held: an
-edit (this member's own included), a grab, release, throw, push or hand mode, a grip or jump edge, a pose with none
-before it within 8 frames, and this member's own close or open in the tick. Only re-simulation waits: frames stepped for
-the first time have every entry, and a vote or finalize re-steps the cut's exact entries from a keyframe wherever the
-live history differs, so batching changes no root and machines may batch differently. A held frame below the final
-cut's is let go at the cut's frame, where finalize rebased the live history, never below the replica's floor.
-`PE_COALESCE_TICKS=<n>` sets the window (1 turns it off); `SimStats::coalesce` counts what it did. The budget's
-keep-up floor covers the window: it takes the largest of the last `n` calls' needs, each plus the frames the present
-advanced since its tick. A tick's need is a frame or two and then, at the release, the whole held span, so the last
-call's need alone left the release tick short of the present (`late_entries_on_every_frame_no_longer_hold_a_two_member_view`,
-135 of 180 ticks at the present). *Residual*
+held, at the last tick within 100 ms of host time from the first held one (the next tick is expected a tick's gap
+later; v0.1.1, @ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-hand-poses-o: the earlier window of three
+ticks, ~22 ms, left the 11-28 live test's host re-simulating 82 % of its stepping at ~36 rollbacks a second). So the
+other player's hand pushes land at most 100 ms later on this machine. Anything else rolls back at once, with whatever
+is held: an edit (this member's own included), a grab, release, throw, push or hand mode, a grip or jump edge, a pose
+with none before it within 8 frames, and this member's own close or open in the tick. Only re-simulation waits:
+frames stepped for the first time have every entry, and a vote or finalize re-steps the cut's exact entries from a
+keyframe wherever the live history differs, so batching changes no root and machines may batch differently. A held
+frame below the final cut's is let go at the cut's frame, where finalize rebased the live history, never below the
+replica's floor.
+`PE_COALESCE_MS=<ms>` sets the window (0 turns it off; `PE_COALESCE_TICKS=1`, the friend kit's older switch, still
+turns it off); `SimStats::coalesce` counts what it did. The budget's keep-up floor covers the window: it takes the
+largest need of the calls whose present lies within the window's frames (rounded up, plus one) of the newest, each
+plus the frames the present advanced since its tick. A tick's need is a frame or two and then, at the release, the whole held
+span, so the last call's need alone left the release tick short of the present
+(`late_entries_on_every_frame_no_longer_hold_a_two_member_view`, 135 of 180 ticks at the present). *Residual*
 (@design-reviewer's L2 on daf1e85f): a throw's spin term takes the object's offset from the previous view, which with
-poses held can be up to two ticks staler than without; a throw whose spin looks wrong in a test points here.
+poses held can be up to the window (100 ms) staler than without; a throw whose spin looks wrong in a test points here.
 
 **Replay costs** (the re-solve cost recommendation's E1, for the 11-27 friend test; @coordinator-opus).
 pe-app arms a probe (`pe_replica::costs`) before it opens a replica, unless `PE_REPLAY_COSTS=0`, and the end line's

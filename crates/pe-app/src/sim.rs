@@ -31,6 +31,16 @@ use crate::leave::{LeaveStatus, Leaving, ViewTime};
 use crate::local::{self, Chain};
 use crate::phases::{self, PhaseTimes, Timed};
 
+/// The budget's need span ([`Budget::set_need_span`]) for the coalescer's window at `rate_hz`: the window in frames,
+/// rounded up, plus a frame of slack for a tick that lands a frame late (@engine-architect's L1). Zero for no window.
+fn need_span(window: Duration, rate_hz: u32) -> u64 {
+    if window.is_zero() {
+        return 0;
+    }
+    let ns = window.as_nanos().saturating_mul(u128::from(rate_hz));
+    u64::try_from(ns.div_ceil(1_000_000_000)).unwrap_or(u64::MAX).saturating_add(1)
+}
+
 /// The replica's per-call budget (app.md 3; S2 v1.1), in simulated time. It is a local setting: it changes how fast the
 /// replica catches up, never what it computes. It is the largest of:
 /// - two frames at the world's rate (S2's floor): real time adds a frame per tick, and a budget of one frame never
@@ -48,9 +58,10 @@ use crate::phases::{self, PhaseTimes, Timed};
 ///   [`Budget::KEEP_UP_CAP`] of stepping at the measured cost of a frame, and at [`Budget::MAX`]: a machine that
 ///   steps slower than real time, one back from a long stall, or one re-stepping more than that every tick, holds
 ///   and reports it, rather than making each tick longer than the last. With coalesced pose rollbacks
-///   ([`crate::coalesce`]) the need is the largest of the last window's calls ([`Budget::set_need_window`]): held
-///   changes go together every `window` ticks, so a tick's need is a frame or two and then the whole held span, and
-///   the last call's alone would leave the release tick short of the present (`late_entries_on_every_frame_...`);
+///   ([`crate::coalesce`]) the need is the largest of the calls whose present lies within the window's frames
+///   ([`Budget::set_need_span`]): held changes go together once a window, so a tick's need is a frame or two and then
+///   the whole held span, and the last call's alone would leave the release tick short of the present
+///   (`late_entries_on_every_frame_...`);
 /// - what the measured cost of a frame fits into a share of a frame period ([`Budget::observe`]), up to `MAX`.
 #[derive(Clone, Debug)]
 pub struct Budget {
@@ -68,9 +79,10 @@ pub struct Budget {
     /// What the last call needed to reach its present, rollback included: the frames it stepped and re-stepped plus
     /// those it left short ([`Budget::called`]); 0 before any call.
     need: u64,
-    /// The last `need_window` calls' needs, newest last, each with the present of its tick.
+    /// The needs of the calls whose present lies within `need_span` frames of the newest, newest last, each with the
+    /// present of its tick; at most [`Budget::NEEDS_KEPT`].
     needs: std::collections::VecDeque<(u64, Option<Frame>)>,
-    need_window: usize,
+    need_span: u64,
     frames: u64,
 }
 
@@ -83,6 +95,8 @@ impl Budget {
     pub const MAX: Duration = Duration::from_secs(4);
     /// The most stepping the keep-up floor asks of one call, at the measured cost of a frame (@coordinator-opus): uncapped, a 10 s stall would become one 600-frame tick that sends no votes or timeouts.
     pub const KEEP_UP_CAP: Duration = Duration::from_millis(100);
+    /// The most calls' needs kept for the need span, whatever the tick rate.
+    pub const NEEDS_KEPT: usize = 256;
 
     pub fn new(rate: SimRate) -> Budget {
         Budget::with_share(rate, Budget::DEFAULT_SHARE)
@@ -100,16 +114,25 @@ impl Budget {
             keep_up: 0,
             need: 0,
             needs: std::collections::VecDeque::new(),
-            need_window: 1,
+            need_span: 0,
             frames: floor,
         }
     }
 
-    /// The keep-up floor takes the largest need of the last `calls` calls (at least 1, the last call's alone): the
-    /// coalescer's window ([`crate::coalesce`]), whose held rollbacks come due together every `calls` ticks.
-    pub fn set_need_window(&mut self, calls: u64) {
-        self.need_window = usize::try_from(calls.max(1)).unwrap_or(usize::MAX);
-        while self.needs.len() > self.need_window {
+    /// The keep-up floor takes the largest need of the calls whose tick's present lies within `frames` of the newest
+    /// (0: the calls at the newest present, the last call's alone at one tick a frame): the coalescer's window in
+    /// frames ([`crate::coalesce`]), whose held rollbacks come due together once a window.
+    pub fn set_need_span(&mut self, frames: u64) {
+        self.need_span = frames;
+        self.trim_needs();
+    }
+
+    fn trim_needs(&mut self) {
+        let newest = self.present.map_or(0, |p| p.0);
+        let low = newest.saturating_sub(self.need_span);
+        while self.needs.len() > Budget::NEEDS_KEPT
+            || self.needs.front().is_some_and(|&(_, at)| at.is_some_and(|f| f.0 < low))
+        {
             self.needs.pop_front();
         }
     }
@@ -171,9 +194,7 @@ impl Budget {
     pub fn called(&mut self, frames: u64, short: u64) {
         self.need = frames.saturating_add(short);
         self.needs.push_back((self.need, self.present));
-        while self.needs.len() > self.need_window {
-            self.needs.pop_front();
-        }
+        self.trim_needs();
     }
 
     /// The keep-up floor's cap in frames: [`Budget::KEEP_UP_CAP`] of stepping at the measured cost, between S2's floor
@@ -940,6 +961,7 @@ impl Sim {
         // Stamp-ahead on by default (app.md 3.2): with no reports, or reports within the target, the lead stays 0.
         let lead = SimRate::new(clock.rate_hz()).map(|r| crate::stamp::StampLead::new(crate::stamp::LeadConfig::m1(r)));
         let motion = crate::stamp::Motion::new(crate::stamp::MotionConfig::m1(clock.rate_hz()));
+        let span = need_span(crate::coalesce::WINDOW, clock.rate_hz());
         Sim {
             agree,
             replica,
@@ -950,7 +972,7 @@ impl Sim {
             cost_probe: crate::world::cost_probe(),
             budget: {
                 let mut budget = budget;
-                budget.set_need_window(crate::coalesce::Coalesce::default().window());
+                budget.set_need_span(span);
                 budget
             },
             self_test: SelfTest::NotRun,
@@ -1278,11 +1300,11 @@ impl Sim {
         self
     }
 
-    /// The coalesced pose rollbacks' window in ticks ([`crate::coalesce`]; default [`crate::coalesce::WINDOW_TICKS`]):
-    /// 1 rolls back for every change at once, as before.
-    pub fn with_coalesce_window(mut self, ticks: u64) -> Sim {
-        self.coalesce = crate::coalesce::Coalesce::new(ticks);
-        self.budget.set_need_window(ticks);
+    /// The coalesced pose rollbacks' window in host time ([`crate::coalesce`]; default [`crate::coalesce::WINDOW`]):
+    /// zero rolls back for every change at once.
+    pub fn with_coalesce_window(mut self, window: Duration) -> Sim {
+        self.coalesce = crate::coalesce::Coalesce::new(window);
+        self.budget.set_need_span(need_span(window, self.clock.rate_hz()));
         self
     }
 
@@ -2234,6 +2256,7 @@ impl Sim {
         // The trace's `others_*`, before drive: its finalize lets agreement trim the frames below the agreed cut.
         let (others, others_late_max_ns) =
             if traced.is_some() && !self.importing() { self.others_due(p) } else { ([0; 4], None) };
+        self.coalesce.set_now(now);
         let report = if self.importing() { DriveReport::default() } else { self.drive(ps) };
         // A join's line comes down on time even while nothing else touches the status line (catching up, frozen;
         // @design-reviewer's L1 on e7dff1eb).
@@ -4660,17 +4683,24 @@ pub(crate) mod tests {
         type Run = (Vec<SimStats>, BTreeMap<u64, pe_seams::Hash>);
         type Events = Arc<std::sync::Mutex<Vec<AgreeEvent>>>;
         type Member = (Sim, Arc<FrameSlot>, Puppet, Arc<crate::shown::DisplayLead>, Events);
-        let run = |window: u64| -> Run {
+        // `jitter`: each way's one-way delay drawn from the range (ms), links kept in order as pe-net's reliable
+        // streams are; else 90 ms each way.
+        let run = |window: Duration, jitter: Option<(i64, i64)>| -> Run {
             let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
             let keys = TestKeys::new(11, 2);
             let members = keys.sorted_keys();
             let line = pe_world::preset::m1_line();
             let hub = Hub::default();
-            {
-                let mut d = hub.delay.lock().expect("the delays");
-                d.insert((keys.key(0), keys.key(1)), 90_000_000);
-                d.insert((keys.key(1), keys.key(0)), 90_000_000);
+            let (k0, k1) = (keys.key(0), keys.key(1));
+            match jitter {
+                Some((lo, hi)) => {
+                    let range = (lo * 1_000_000, hi * 1_000_000);
+                    hub.jitter.lock().expect("the jitter").extend([((k0, k1), range), ((k1, k0), range)]);
+                    hub.in_order.lock().expect("the in-order links").extend([((k0, k1), 0), ((k1, k0), 0)]);
+                }
+                None => hub.delay.lock().expect("the delays").extend([((k0, k1), 90_000_000), ((k1, k0), 90_000_000)]),
             }
+            let window_ms = window.as_millis();
             let mut sims: Vec<Member> = Vec::new();
             for i in 0..2 {
                 let me = keys.key(i);
@@ -4680,7 +4710,7 @@ pub(crate) mod tests {
                 let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
                 let replica = crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner())
                     .expect("a replica");
-                let probe = (window > 1).then(pe_replica::costs::probe);
+                let probe = (!window.is_zero() && jitter.is_none()).then(pe_replica::costs::probe);
                 let replica: Box<dyn Replica> = match &probe {
                     Some(p) => Box::new(replica.with_cost_probe(p.clone())),
                     None => Box::new(replica),
@@ -4744,18 +4774,22 @@ pub(crate) mod tests {
                 for e in events.lock().expect("the events").iter() {
                     if let AgreeEvent::CutFinal { cut, root, .. } = e {
                         let was = roots.insert(cut.height, *root);
-                        assert!(was.is_none_or(|r| r == *root), "window {window}: member {i}'s root at {}", cut.height);
+                        assert!(
+                            was.is_none_or(|r| r == *root),
+                            "window {window_ms} ms: member {i}'s root at {}",
+                            cut.height
+                        );
                     }
                 }
             }
             for (i, st) in stats.iter().enumerate() {
-                assert!(st.finalized > 30 && st.root_splits == 0, "window {window}, member {i}: {st:?}");
-                assert_eq!(st.diverge.diverged, 0, "window {window}, member {i}");
+                assert!(st.finalized > 30 && st.root_splits == 0, "window {window_ms} ms, member {i}: {st:?}");
+                assert_eq!(st.diverge.diverged, 0, "window {window_ms} ms, member {i}");
                 assert!(st.hands[1].throws + st.hands[1].releases >= u64::from(i == 0), "member {i}: {:?}", st.hands);
             }
             for (i, st) in stats.iter().enumerate() {
                 let Some(c) = st.replay_costs else {
-                    assert_eq!(window, 1, "member {i}: a probe gives costs");
+                    assert!(window.is_zero() || jitter.is_some(), "member {i}: a probe gives costs");
                     continue;
                 };
                 assert!(c.replays > 0 && c.replays <= st.phases.rollbacks, "member {i}: {c:?}; {:?}", st.phases);
@@ -4780,8 +4814,8 @@ pub(crate) mod tests {
             }
             (stats, roots)
         };
-        let (off, off_roots) = run(1);
-        let (on, on_roots) = run(3);
+        let (off, off_roots) = run(Duration::ZERO, None);
+        let (on, on_roots) = run(crate::coalesce::WINDOW, None);
         let shared: Vec<u64> = off_roots.keys().filter(|h| on_roots.contains_key(h)).copied().collect();
         assert!(shared.len() > 30, "{} heights in common", shared.len());
         for h in &shared {
@@ -4811,6 +4845,40 @@ pub(crate) mod tests {
         // poses were held, and let them go in that tick's advance. After the ratio, so a run without the coalescer
         // fails on the saving.
         assert!(on[0].coalesce.flushed >= 1, "member 0's grasp edges found nothing held: {:?}", on[0].coalesce);
+
+        // The v0.1.1 window (@ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-hand-poses-o): a partner
+        // 55-150 ms late, with the window off, at three ticks' worth (34 ms at these 60 Hz ticks, the window before
+        // v0.1.1) and at 100 ms. Batching changes no root, and the 100 ms window rolls back at most half as often as
+        // three ticks did.
+        let late = Some((55, 150));
+        let runs = [Duration::ZERO, Duration::from_millis(34), crate::coalesce::WINDOW].map(|w| (w, run(w, late)));
+        let secs = 604.0 / 60.0; // the run's frames at 60 Hz
+        for (w, (st, roots)) in &runs {
+            let shared = runs[0].1.1.keys().filter(|h| roots.contains_key(h)).count();
+            assert!(shared > 30, "window {} ms: {shared} heights in common with the window off", w.as_millis());
+            for (h, r) in roots {
+                if let Some(off) = runs[0].1.1.get(h) {
+                    assert_eq!(off, r, "window {} ms: the root at height {h}", w.as_millis());
+                }
+            }
+            for (i, s) in st.iter().enumerate() {
+                println!(
+                    "late 55-150 ms, window {} ms, member {i}: {:.1} rollbacks/s, {:.0} re-simulated frames/s, \
+                     deepest {}; coalesce {:?}",
+                    w.as_millis(),
+                    s.phases.rollbacks as f64 / secs,
+                    s.phases.resimulated as f64 / secs,
+                    s.deepest_rollback,
+                    s.coalesce
+                );
+            }
+        }
+        // [V, b472147b + this assert, debug build]: 29 rollbacks/s off, 16 at three ticks, 8.4 at 100 ms; re-simulated
+        // frames 238/s, 164/s and 114/s; the deepest rollback 12, 14 and 17 frames.
+        let rollbacks = |st: &[SimStats]| st.iter().map(|s| s.phases.rollbacks).sum::<u64>();
+        let (off, ticks3, wide) = (rollbacks(&runs[0].1.0), rollbacks(&runs[1].1.0), rollbacks(&runs[2].1.0));
+        assert!(5 * wide <= 3 * ticks3, "rollbacks at 100 ms {wide}, at three ticks {ticks3}: not 40 % fewer");
+        assert!(3 * wide <= off, "rollbacks at 100 ms {wide}, off {off}: not a third");
     }
 
     /// The re-solve ladder's E2 trial, no headset (@coordinator-opus; fable-reviewer's resolve-cost-joint
@@ -7019,12 +7087,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_need_span_is_the_coalescing_window_in_frames_rounded_up_plus_one() {
+        assert_eq!(need_span(crate::coalesce::WINDOW, 60), 7);
+        assert_eq!(need_span(Duration::from_millis(34), 60), 4);
+        assert_eq!(need_span(Duration::from_millis(100), 90), 10);
+        assert_eq!(need_span(Duration::ZERO, 60), 0);
+    }
+
+    #[test]
     fn the_keep_up_floor_covers_the_largest_need_of_the_coalescing_window() {
         // Cheap frames and no share: the keep-up floor alone sizes the budget.
         let mut b = Budget::with_share(RATE, 0.0);
         b.observe(100, Duration::from_micros(10));
         b.at_present(Frame(0));
-        // Held pose rollbacks come due every third tick: needs of 2, 2 and then the whole held span, 21.
+        // Held pose rollbacks come due once a window: needs of 2, 2 and then the whole held span, 21.
         let needs = [2, 2, 21, 2, 2, 21, 2];
         let mut floors = Vec::new();
         for (i, n) in needs.into_iter().enumerate() {
@@ -7035,7 +7111,7 @@ pub(crate) mod tests {
         assert_eq!(floors, [4, 4, 23, 4, 4, 23, 4], "the last call's need alone: the release tick gets 4");
         let mut b3 = Budget::with_share(RATE, 0.0);
         b3.observe(100, Duration::from_micros(10));
-        b3.set_need_window(3);
+        b3.set_need_span(2);
         b3.at_present(Frame(0));
         let mut floors = Vec::new();
         for (i, n) in needs.into_iter().enumerate() {
@@ -7043,7 +7119,8 @@ pub(crate) mod tests {
             b3.at_present(Frame(i as u64 + 1));
             floors.push(b3.frames());
         }
-        // 21 at the third call, then 21 plus the frames since, until the next release: the release ticks get 24.
+        // A tick a frame and a span of 2 frames: the last three calls. 21 at the third call, then 21 plus the frames
+        // since, until the next release: the release ticks get 24.
         assert_eq!(floors, [4, 5, 23, 24, 25, 23, 24], "every tick, the release tick included, covers 21");
     }
 

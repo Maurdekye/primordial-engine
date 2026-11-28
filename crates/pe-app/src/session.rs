@@ -430,13 +430,23 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_moves(kept.moves.clone())
         .with_link_notes(kept.link_notes.clone(), opener)
         .with_slow_frame(crate::slowframe::armed());
-    // `PE_COALESCE_TICKS=<n>`: the coalesced pose rollbacks' window (crate::coalesce), 1 for none; default 3.
-    let sim = match std::env::var("PE_COALESCE_TICKS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(n) => {
-            crate::out!("coalesced pose rollbacks: every {n} ticks (PE_COALESCE_TICKS)");
-            sim.with_coalesce_window(n)
+    // `PE_COALESCE_MS=<ms>`: the coalesced pose rollbacks' window (crate::coalesce), 0 for none; default 100 ms.
+    // `PE_COALESCE_TICKS=1`, the friend kit's off switch from when the window was in ticks, still turns it off.
+    let var = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let sim = match (var("PE_COALESCE_MS"), var("PE_COALESCE_TICKS")) {
+        (Some(ms), _) => {
+            crate::out!("coalesced pose rollbacks: window {ms} ms (PE_COALESCE_MS)");
+            sim.with_coalesce_window(std::time::Duration::from_millis(ms))
         }
-        None => sim,
+        (None, Some(n)) if n <= 1 => {
+            crate::out!("coalesced pose rollbacks: off (PE_COALESCE_TICKS={n})");
+            sim.with_coalesce_window(std::time::Duration::ZERO)
+        }
+        (None, Some(n)) => {
+            crate::out!("PE_COALESCE_TICKS={n} ignored: the window is now in host time (PE_COALESCE_MS)");
+            sim
+        }
+        (None, None) => sim,
     };
     let env = |var: &str| std::env::var(var).ok().filter(|p| !p.is_empty()).map(|p| session_path(&p, ordinal));
     let sim = match env("PE_TICK_TRACE") {
