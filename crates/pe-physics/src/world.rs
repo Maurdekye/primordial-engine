@@ -244,6 +244,9 @@ pub struct PhysicsWorld {
     pub(crate) grounds: BTreeMap<ObjectId, ObjectId>,
     pub(crate) images: crate::image::ImageRegistry,
     pub(crate) poisoned: bool,
+    /// The coupling log when on ([`PhysicsWorld::set_couplings`]): what changed since it was last read. Not in any
+    /// image.
+    pub(crate) couplings: Option<crate::coupling::Couplings>,
     /// A new generation ([`fresh_gen`]) whenever the bound bodies or the players may have changed
     /// ([`PhysicsWorld::bodies_gen`]).
     pub(crate) bodies_gen: u64,
@@ -496,6 +499,7 @@ impl PhysicsWorld {
             grounds: BTreeMap::new(),
             images: crate::image::ImageRegistry::default(),
             poisoned: false,
+            couplings: None,
             bodies_gen: fresh_gen(),
         })
     }
@@ -642,14 +646,39 @@ impl PhysicsWorld {
         let body = self.bodies.remove(&id).ok_or(PhysicsError::NotBound(id))?;
         self.bodies_gen = fresh_gen();
         self.contact_caps.remove(&id);
-        self.objects.remove(&body.index1);
         self.players.remove(&id);
         self.grounds.remove(&id);
         destroy_body(&mut self.world, body);
+        // Its couplings' ends are named while it still has its object.
+        self.drain_couplings();
+        self.objects.remove(&body.index1);
         // Box3D destroyed the attached joints; forget their keys.
         let world = &self.world;
         self.joints.retain(|_, joint| joint_is_valid(world, joint.id));
         Ok(())
+    }
+
+    /// Re-solve spike: gives every shape a canonical key from its body's object id and its place on the body, for
+    /// Box3D's `canonical_contact_order`. Not in the image; call it after every build, add or restore.
+    pub fn set_canonical_keys(&mut self) {
+        for (&id, &body) in &self.bodies {
+            let mut shape = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
+            let mut n: u128 = 1;
+            while shape != -1 {
+                self.world.shapes[shape as usize].canonical_key = (id.to_u128() << 8) | n;
+                shape = self.world.shapes[shape as usize].next_shape_id;
+                n += 1;
+            }
+        }
+    }
+
+    /// Re-solve spike: Box3D's canonical rules (`canonical_contact_order`) on or off, with every shape keyed when on
+    /// ([`Self::set_canonical_keys`]). For track R's observer check (pe-replica's reach_probe); changes every result.
+    pub fn set_canonical_rules(&mut self, on: bool) {
+        self.world.canonical_contact_order = on;
+        if on {
+            self.set_canonical_keys();
+        }
     }
 
     pub fn has_body(&self, id: ObjectId) -> bool {
@@ -988,6 +1017,7 @@ impl PhysicsWorld {
             }
         };
         self.joints.insert(key, JointEntry { id, kind });
+        self.drain_couplings();
         Ok(())
     }
 
@@ -1038,6 +1068,7 @@ impl PhysicsWorld {
         self.usable()?;
         let joint = self.joints.remove(&key).ok_or(PhysicsError::UnknownJoint(key.0))?;
         destroy_joint(&mut self.world, joint.id, true);
+        self.drain_couplings();
         Ok(())
     }
 
@@ -1133,6 +1164,7 @@ impl PhysicsWorld {
         for &(id, home, _) in &moved {
             joint_set_local_frame_a(&mut self.world, id, home);
         }
+        self.drain_couplings();
         Ok(())
     }
 

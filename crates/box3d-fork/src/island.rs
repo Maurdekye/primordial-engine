@@ -146,7 +146,7 @@ pub fn destroy_island(world: &mut World, island_id: i32) {
 
 /// Merge two islands, keeping the larger. Either id may be NULL_INDEX (static).
 /// (b3MergeIslands)
-fn merge_islands(world: &mut World, island_id_a: i32, island_id_b: i32) -> i32 {
+pub(crate) fn merge_islands(world: &mut World, island_id_a: i32, island_id_b: i32) -> i32 {
     if island_id_a == island_id_b {
         return island_id_a;
     }
@@ -632,6 +632,7 @@ pub fn split_island(world: &mut World, base_id: i32) {
 
     // Destroy the base island
     destroy_island(world, base_id);
+    crate::coupling::coupling_islands_changed(world);
 }
 
 /// Validate island connectivity and bookkeeping. (b3ValidateIsland)

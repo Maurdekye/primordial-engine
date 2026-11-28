@@ -62,6 +62,61 @@ pub fn sync(physics: &mut PhysicsWorld, rows: &[PlayerRow], origin: Pos) -> u64 
     faults
 }
 
+/// What [`move_all`] did in one frame.
+pub(crate) struct Moved {
+    /// Refused physics calls and poses out of range.
+    pub faults: u64,
+    /// Each moved body's new world pose, for the world model to write.
+    pub poses: Vec<(ObjectId, Pos, [f32; 4])>,
+    /// Each player body, in id order, with the dynamic body its move stood on (pe-physics `player_ground`), for
+    /// the world model's `write_grounds`.
+    pub grounds: Vec<(ObjectId, Option<ObjectId>)>,
+}
+
+/// The frame's move of every player in `rows` (id order), after [`sync`]: each walked by the mover, or put back at
+/// `respawn()` when its feet fell more than [`VOID_DEPTH`] below the origin. `hands` and `claims` are the world model's
+/// before the move. Returns the faults, the moved poses and each player's ground ([`Moved`]). The replica's step runs
+/// it, and track R's shadow group replay (crate::reach_probe) runs it on a scratch world from the rows the step
+/// recorded.
+pub(crate) fn move_all(
+    physics: &mut PhysicsWorld,
+    rows: &[PlayerRow],
+    hands: &[HandRow],
+    claims: &[ClaimRow],
+    origin: Pos,
+    dt: f32,
+    respawn_point: &dyn Fn() -> Option<Pos>,
+) -> Moved {
+    let mut faults = 0u64;
+    let mut poses = Vec::with_capacity(rows.len());
+    let mut grounds = Vec::with_capacity(rows.len());
+    for row in rows {
+        let input = MoverInput { hands: own_hands(row, hands, origin), ..input(row, &PLAYER) };
+        let ignore = ignored(row, hands, claims);
+        let moved = physics.move_player(row.body, &input, &ignore, &PLAYER, dt);
+        grounds.push((row.body, physics.player_ground(row.body)));
+        let back = match &moved {
+            Ok(pose) if pose.position[1] < -VOID_DEPTH => respawn_point(),
+            _ => None,
+        };
+        if let Some(at) = back {
+            match respawn(physics, row.body, (at - origin).0) {
+                Ok(()) => poses.push((row.body, at, [0.0, 0.0, 0.0, 1.0])),
+                Err(_) => faults += 1,
+            }
+            continue;
+        }
+        match moved {
+            Ok(pose) => match origin.checked_add(Offset(pose.position)) {
+                Ok(pos) => poses.push((row.body, pos, pose.rotation)),
+                Err(_) => faults += 1,
+            },
+            Err(_) => faults += 1,
+        }
+    }
+    Moved { faults, poses, grounds }
+}
+
 /// One frame's move for `row` (world-model.md 8.2): the stick in world axes at up to `params.max_walk`, the head's
 /// room-scale step over the floor (none past [`ROOM_JUMP`]), both turned by the fork's trig, and the one-shot jump.
 pub fn input(row: &PlayerRow, params: &PlayerParams) -> MoverInput {

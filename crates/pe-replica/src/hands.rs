@@ -256,14 +256,7 @@ pub fn sync<W: WorldModel + ?Sized>(
     passes: &mut Passes,
 ) -> (u64, Vec<(JointKey, HoldReach)>) {
     let claims = world.claims();
-    let holding: Vec<ObjectId> = {
-        let mut ids: Vec<ObjectId> = claims.iter().map(|c| c.hand).filter(|&h| h != ObjectId::NONE).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    };
-    let physical_hands: Vec<&HandRow> =
-        hands.iter().filter(|h| is_physical(h, holding.binary_search(&h.hand).is_ok())).collect();
+    let physical_hands = physical_hands(hands, &claims);
     // A body the world model lists neither as a physical object nor as a physical hand: a hand that opened, changed
     // mode or is gone. Players are crate::players's, synced before the hands.
     let Some(key) = passes.active.then(|| world.physical_key()).flatten() else {
@@ -271,7 +264,7 @@ pub fn sync<W: WorldModel + ?Sized>(
         let mut bodies = world.physical();
         bodies.sort_unstable();
         return sync_with(
-            world,
+            world.settings().gravity,
             physics,
             hands,
             &claims,
@@ -301,7 +294,7 @@ pub fn sync<W: WorldModel + ?Sized>(
     }
     let bodies = std::mem::take(&mut passes.physical.as_mut().expect("kept above").1);
     let out = sync_with(
-        world,
+        world.settings().gravity,
         physics,
         hands,
         &claims,
@@ -320,10 +313,45 @@ pub fn sync<W: WorldModel + ?Sized>(
     out
 }
 
-/// [`sync`] on `bodies`, the world model's physical objects, sorted, read at `key` (`None`: no key, no reuse).
+/// Of `hands`, those whose bodies are physical this frame ([`is_physical`]), with what `claims` holds.
+fn physical_hands<'a>(hands: &'a [HandRow], claims: &[ClaimRow]) -> Vec<&'a HandRow> {
+    let mut holding: Vec<ObjectId> = claims.iter().map(|c| c.hand).filter(|&h| h != ObjectId::NONE).collect();
+    holding.sort_unstable();
+    holding.dedup();
+    hands.iter().filter(|h| is_physical(h, holding.binary_search(&h.hand).is_ok())).collect()
+}
+
+/// What [`sync`] reads from the world model besides its hands: its claims, its physical objects and gravity. Track R's
+/// shadow group replay (crate::reach_probe) records them per frame, to drive a scratch world's hands as [`sync`] would.
+#[derive(Clone, Debug)]
+pub(crate) struct SyncInputs {
+    pub claims: Vec<ClaimRow>,
+    pub physical: Vec<ObjectId>,
+    pub gravity: [f32; 3],
+}
+
+/// [`sync`] from recorded world model inputs, with the full passes (the shadow's scratch world: crate::reach_probe).
+pub(crate) fn sync_recorded(
+    inputs: &SyncInputs,
+    physics: &mut PhysicsWorld,
+    hands: &[HandRow],
+    origin: Pos,
+    rate: SimRate,
+    frame: Frame,
+) -> (u64, Vec<(JointKey, HoldReach)>) {
+    let physical_hands = physical_hands(hands, &inputs.claims);
+    let mut bodies = inputs.physical.clone();
+    bodies.sort_unstable();
+    let mut passes = Passes::full();
+    let (claims, gravity) = (&inputs.claims, inputs.gravity);
+    sync_with(gravity, physics, hands, claims, &physical_hands, &bodies, None, origin, rate, frame, None, &mut passes)
+}
+
+/// [`sync`] on `bodies`, the world model's physical objects, sorted, read at `key` (`None`: no key, no reuse), under
+/// the world model's `gravity`.
 #[allow(clippy::too_many_arguments)]
-fn sync_with<W: WorldModel + ?Sized>(
-    world: &W,
+fn sync_with(
+    gravity: [f32; 3],
     physics: &mut PhysicsWorld,
     hands: &[HandRow],
     claims: &[ClaimRow],
@@ -365,7 +393,6 @@ fn sync_with<W: WorldModel + ?Sized>(
         // be retried next step, as the full pass would.
         passes.clean = if removed || faults > 0 { None } else { inputs };
     }
-    let gravity = world.settings().gravity;
     let g = (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt();
     for &hand in physical_hands {
         let held: Vec<ObjectId> =

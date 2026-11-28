@@ -76,6 +76,16 @@ pub fn create_contact(world: &mut World, shape_id_a: i32, shape_id_b: i32, child
         return;
     };
 
+    // Re-solve spike: two shapes of one type meet in their canonical order, not in shape-id order (the manifold is
+    // not bit-symmetric in its two shapes, and ids come from a shared pool).
+    if world.canonical_contact_order && type_a == type_b {
+        let key = |s| crate::contact::collide::canonical_shape_key(world, s);
+        if key(shape_id_a) > key(shape_id_b) {
+            create_contact(world, shape_id_b, shape_id_a, child_index);
+            return;
+        }
+    }
+
     if !primary {
         create_contact(world, shape_id_b, shape_id_a, child_index);
         return;
@@ -238,6 +248,8 @@ pub fn create_contact(world: &mut World, shape_id_a: i32, shape_id_b: i32, child
     {
         world.contacts[contact_id as usize].flags |= contact_flags::SIM_ENABLE_PRE_SOLVE_EVENTS;
     }
+
+    crate::coupling::coupling_begin(world, body_id_a, body_id_b);
 }
 
 /// (b3DestroyContact)
@@ -263,6 +275,7 @@ pub fn destroy_contact(world: &mut World, contact_id: i32, wake_bodies: bool) {
     let body_id_a = edge_a.body_id;
     let body_id_b = edge_b.body_id;
     let touching = (flags & contact_flags::TOUCHING) != 0;
+    crate::coupling::coupling_end(world, body_id_a, body_id_b);
 
     if touching && (flags & contact_flags::ENABLE_CONTACT_EVENTS) != 0 {
         let world_id = world.world_id;

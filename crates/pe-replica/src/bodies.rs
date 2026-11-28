@@ -108,8 +108,31 @@ pub struct Reconciled {
     pub absent: Vec<(ObjectId, Hash)>,
 }
 
+/// Where [`reconcile`] reads each changed object's body row: the world model ([`WorldModel::body`]), or rows recorded
+/// from it ([`RecordedRows`], track R's shadow group replay).
+pub trait BodyRows {
+    fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable>;
+}
+
+impl<W: WorldModel + ?Sized> BodyRows for W {
+    fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
+        WorldModel::body(self, id)
+    }
+}
+
+/// Body rows as the world model gave them when a reconcile read them (crate::reach_probe's shadow): an object not
+/// recorded has none.
+#[derive(Clone, Debug, Default)]
+pub struct RecordedRows(pub std::collections::BTreeMap<ObjectId, Result<Option<BodyRow>, Unbuildable>>);
+
+impl BodyRows for RecordedRows {
+    fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
+        self.0.get(&id).cloned().unwrap_or(Ok(None))
+    }
+}
+
 /// Bring the physics in line with what an entry or a logic stage changed (3.2), in the given order (id order).
-pub fn reconcile<W: WorldModel + ?Sized>(
+pub fn reconcile<W: BodyRows + ?Sized>(
     world: &W,
     physics: &mut PhysicsWorld,
     origin: Pos,
@@ -137,12 +160,7 @@ pub fn reconcile<W: WorldModel + ?Sized>(
 }
 
 /// Created, or became physical: a body at its world transform, at rest. One the world model cannot build gets none.
-fn create<W: WorldModel + ?Sized>(
-    world: &W,
-    physics: &mut PhysicsWorld,
-    origin: Pos,
-    id: ObjectId,
-) -> Result<(), Fault> {
+fn create<W: BodyRows + ?Sized>(world: &W, physics: &mut PhysicsWorld, origin: Pos, id: ObjectId) -> Result<(), Fault> {
     remove(physics, id)?;
     match world.body(id)? {
         Some(row) => Ok(physics.add_body(id, &desc(&row, origin))?),
@@ -152,7 +170,7 @@ fn create<W: WorldModel + ?Sized>(
 
 /// `id`'s row, if it is physical and can be built. One that is not physical loses any body it has; so does one the
 /// world model cannot build, which is a fault (2.1).
-fn row_or_remove<W: WorldModel + ?Sized>(
+fn row_or_remove<W: BodyRows + ?Sized>(
     world: &W,
     physics: &mut PhysicsWorld,
     id: ObjectId,
@@ -170,7 +188,7 @@ fn remove(physics: &mut PhysicsWorld, id: ObjectId) -> Result<(), PhysicsError> 
 
 /// Its shapes, body fields or scale changed: rebuilt, keeping the pose and velocities a moving body has in the
 /// physics. A static body takes its row's pose, which is how an ancestor's move reaches it.
-fn rebuild<W: WorldModel + ?Sized>(
+fn rebuild<W: BodyRows + ?Sized>(
     world: &W,
     physics: &mut PhysicsWorld,
     origin: Pos,
@@ -196,7 +214,7 @@ fn rebuild<W: WorldModel + ?Sized>(
 
 /// An edit set its transform: exactly the new pose, velocities kept, awake, contact history reset (`set_state`). A
 /// static body cannot be moved in place, so it is rebuilt at the new pose.
-fn teleport<W: WorldModel + ?Sized>(
+fn teleport<W: BodyRows + ?Sized>(
     world: &W,
     physics: &mut PhysicsWorld,
     origin: Pos,

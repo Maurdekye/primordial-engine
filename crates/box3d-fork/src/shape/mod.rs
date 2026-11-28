@@ -102,6 +102,9 @@ pub struct Shape {
     pub materials: Vec<SurfaceMaterial>,
 
     pub filter: Filter,
+    /// Re-solve spike (not in the image; its owner sets it after every build or restore): a key for this shape that
+    /// doesn't depend on id pools, which `World::canonical_contact_order` orders contacts by. 0: use the shape id.
+    pub canonical_key: u128,
     pub user_data: u64,
     /// Application user shape pointer (C: `void* userShape`).
     pub user_shape: u64,
@@ -228,6 +231,7 @@ impl Default for Shape {
             material: SurfaceMaterial::default(),
             materials: Vec::new(),
             filter: Filter::default(),
+            canonical_key: 0,
             user_data: 0,
             user_shape: 0,
             name_id: 0,

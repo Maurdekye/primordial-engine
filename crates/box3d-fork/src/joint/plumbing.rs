@@ -116,6 +116,7 @@ pub fn destroy_joint_internal(world: &mut World, joint_id: i32, wake_bodies: boo
 
     let id_a = edge_a.body_id;
     let id_b = edge_b.body_id;
+    crate::coupling::coupling_end(world, id_a, id_b);
 
     // Remove from body A
     if edge_a.prev_key != NULL_INDEX {

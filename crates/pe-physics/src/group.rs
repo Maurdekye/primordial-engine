@@ -1,0 +1,136 @@
+//! Re-solve step 4, route (b): a group of bodies saved out of a physics world and put into another, or back into the
+//! same one once removed (box3d-fork's `group` module, through the object and joint tables).
+//!
+//! Exact only under Box3D's canonical rules (`World::canonical_contact_order`) with every shape keyed
+//! ([`PhysicsWorld::set_canonical_keys`]): then a group's step depends on the group alone, and the world after a
+//! write-back equals a full replay's up to Box3D's ids and slots (the step-4 groundwork's comparison, on its docket
+//! item).
+
+use box3d_rust::body::make_body_id;
+use box3d_rust::group::{GroupImage, group_closure, insert_group, save_group};
+use box3d_rust::id::JointId;
+use pe_core::ids::ObjectId;
+
+use crate::error::PhysicsError;
+use crate::world::{JointEntry, JointKey, JointKind, PhysicsWorld};
+
+/// One group's solver state, by object ids.
+#[derive(Clone, Debug)]
+pub struct BodyGroup {
+    /// The members, in the image's order.
+    pub objects: Vec<ObjectId>,
+    /// The static bodies the group touches or nearly touches.
+    pub statics: Vec<ObjectId>,
+    /// Each of the image's joints: its key and kind.
+    joints: Vec<(JointKey, JointKind)>,
+    image: GroupImage,
+}
+
+impl BodyGroup {
+    /// How many contacts (touching or not) and joints the group holds.
+    pub fn sizes(&self) -> (usize, usize) {
+        (self.image.contacts.len(), self.image.joints.len())
+    }
+}
+
+impl PhysicsWorld {
+    fn index(&self, id: ObjectId) -> Result<i32, PhysicsError> {
+        self.bodies.get(&id).map(|b| b.index1 - 1).ok_or(PhysicsError::NotBound(id))
+    }
+
+    fn object(&self, index: i32) -> Option<ObjectId> {
+        self.objects.get(&(index + 1)).copied()
+    }
+
+    /// The group around `seeds` (its members, then the static bodies it touches), each by object id in id order:
+    /// every non-static body reachable through contacts, touching or not, and joints. With `touching_only`, through
+    /// touching contacts and joints only, for measuring reach.
+    pub fn group_of(
+        &self,
+        seeds: &[ObjectId],
+        touching_only: bool,
+    ) -> Result<(Vec<ObjectId>, Vec<ObjectId>), PhysicsError> {
+        let seeds: Vec<i32> = seeds.iter().map(|&s| self.index(s)).collect::<Result<_, _>>()?;
+        let (members, statics) = if touching_only {
+            box3d_rust::group::touching_closure(&self.world, &seeds)
+        } else {
+            group_closure(&self.world, &seeds)
+        };
+        let ids = |v: Vec<i32>| {
+            let mut v: Vec<ObjectId> = v.into_iter().filter_map(|i| self.object(i)).collect();
+            v.sort();
+            v
+        };
+        Ok((ids(members), ids(statics)))
+    }
+
+    /// Saves the group `members`, which must be closed: [`Self::group_of`] of any of them gives them all.
+    pub fn save_group(&self, members: &[ObjectId]) -> Result<BodyGroup, PhysicsError> {
+        self.usable()?;
+        let mut objects = members.to_vec();
+        objects.sort();
+        let indices: Vec<i32> = objects.iter().map(|&m| self.index(m)).collect::<Result<_, _>>()?;
+        let (closure, static_indices) = group_closure(&self.world, &indices);
+        let mut sorted = indices.clone();
+        sorted.sort_unstable();
+        if closure != sorted {
+            return Err(PhysicsError::InvalidValue("the group isn't closed"));
+        }
+        let statics: Vec<ObjectId> = static_indices
+            .iter()
+            .map(|&i| self.object(i).ok_or(PhysicsError::InvalidValue("an unbound static body")))
+            .collect::<Result<_, _>>()?;
+        let image = save_group(&self.world, &indices, &static_indices)
+            .map_err(|_| PhysicsError::InvalidValue("the group can't be saved"))?;
+        let joints = image
+            .joints
+            .iter()
+            .map(|gj| {
+                self.joints
+                    .iter()
+                    .find(|(_, e)| e.id.index1 - 1 == gj.joint.joint_id)
+                    .map(|(k, e)| (*k, e.kind))
+                    .ok_or(PhysicsError::InvalidValue("a joint outside the table"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(BodyGroup { objects, statics, joints, image })
+    }
+
+    /// Removes the group's members, their contacts and their joints.
+    pub fn remove_group(&mut self, members: &[ObjectId]) -> Result<(), PhysicsError> {
+        for &m in members {
+            self.remove_body(m)?;
+        }
+        Ok(())
+    }
+
+    /// Puts `group` into this world, which must not hold any of its members but must hold its static bodies; then
+    /// keys every shape again.
+    pub fn insert_group(&mut self, group: &BodyGroup) -> Result<(), PhysicsError> {
+        self.usable()?;
+        if let Some(&m) = group.objects.iter().find(|m| self.bodies.contains_key(m)) {
+            return Err(PhysicsError::AlreadyBound(m));
+        }
+        let statics: Vec<i32> = group.statics.iter().map(|&s| self.index(s)).collect::<Result<_, _>>()?;
+        let (bodies, joints) = insert_group(&mut self.world, &group.image, &statics);
+        for (&id, &b) in group.objects.iter().zip(&bodies) {
+            let body = make_body_id(&self.world, b);
+            self.bodies.insert(id, body);
+            self.objects.insert(body.index1, id);
+        }
+        // New bound bodies: the hand sync's stale-body pass may not reuse an earlier clean pass (`bodies_gen`).
+        self.bodies_gen = crate::world::fresh_gen();
+        for (&(key, kind), &j) in group.joints.iter().zip(&joints) {
+            let id = JointId {
+                index1: j + 1,
+                world0: self.world.world_id,
+                generation: self.world.joints[j as usize].generation,
+            };
+            self.joints.insert(key, JointEntry { id, kind });
+        }
+        self.set_canonical_keys();
+        // Box3D registered the inserted group's links; name them now that the bodies have their objects.
+        self.drain_couplings();
+        Ok(())
+    }
+}

@@ -243,7 +243,7 @@ pub(crate) struct CollideEnv<'a> {
     pub world_id: u16,
 }
 
-mod collide;
+pub(crate) mod collide;
 mod lifecycle;
 mod mesh_cache;
 mod mesh_contact;

@@ -96,6 +96,7 @@ use crate::costs::{self, CostProbe, PhysicsReads, StepCost};
 use crate::hands;
 use crate::logic::{ScriptCounts, ScriptEvent, ScriptRunner, event_kind};
 use crate::players;
+use crate::reach_probe::{self, ReachProbe};
 use crate::ring::{Policy, Ring};
 use crate::world::{BodyStateRow, HandRow, PhysicsSettings, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order};
 
@@ -386,6 +387,12 @@ pub struct ReplicaImpl<W: WorldModel> {
     runner: Option<Box<dyn ScriptRunner>>,
     /// The replay costs it measures for its driver, if given a probe (crate::costs); without one no step is timed.
     costs: Option<Box<costs::Probe>>,
+    /// Track R's observer (crate::reach_probe): the reach each replay would need, beside the full replay it runs.
+    reach: Option<Box<reach_probe::Observer>>,
+    /// The frame's script touches, for the observer (both logic stages; filled only while observing).
+    stage_scripts: Vec<crate::world::ScriptTouch>,
+    /// The frame's logic stages' reconciles, for the observer's shadow (filled only while it shadows).
+    shadow_logic: Vec<reach_probe::ShadowOp>,
     /// What the hand sync's active passes keep from step to step (`ReplicaConfig::active_passes`).
     passes: hands::Passes,
     /// The frame the live history stopped at for want of a runner, so that each stop counts one fault; cleared once a
@@ -595,6 +602,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             repairing_since: None,
             runner: None,
             costs: None,
+            reach: None,
+            stage_scripts: Vec::new(),
+            shadow_logic: Vec::new(),
             passes,
             refused_at: None,
             scratch_refused_at: None,
@@ -662,6 +672,74 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn with_cost_probe(mut self, probe: CostProbe) -> Self {
         self.costs = Some(Box::new(costs::Probe::new(probe)));
         self
+    }
+
+    /// Observe what each replay's reach would be (crate::reach_probe, re-solve step 4's G1), into `probe`. With
+    /// `check`, the fork's canonical rules (L0) go on, and every re-stepped body outside the reach is compared with
+    /// the replaced history's (an escape if it differs). Changes nothing the replica computes without `check`; with
+    /// it, the canonical rules change every physics result, so it is for tests and the harness only.
+    pub fn with_reach_probe(mut self, probe: ReachProbe, check: bool) -> Self {
+        if check {
+            self.physics.set_canonical_rules(true);
+        }
+        self.physics.set_couplings(true);
+        let active = self.physics.couplings_active();
+        let mut observer = reach_probe::Observer::new(probe, check, self.frame, active);
+        if check {
+            let setup = reach_probe::ShadowSetup {
+                config: *self.physics.config(),
+                dt: self.dt,
+                origin: self.origin,
+                rate: self.rate,
+            };
+            observer.set_shadow(setup);
+        }
+        self.reach = Some(Box::new(observer));
+        self
+    }
+
+    /// Where the observer's re-step growth comes from (crate::reach_probe::Growth): the full replay's couplings, or
+    /// the box test a group replay can run.
+    pub fn set_reach_growth(&mut self, growth: reach_probe::Growth) {
+        if let Some(o) = self.reach.as_deref_mut() {
+            o.set_growth(growth);
+        }
+    }
+
+    /// The observer's red controls (crate::reach_probe::Red), for its tests.
+    #[doc(hidden)]
+    pub fn set_reach_red(&mut self, red: reach_probe::Red) {
+        if let Some(o) = self.reach.as_deref_mut() {
+            o.set_red(red);
+        }
+    }
+
+    /// The live world before a rollback restores, and the frame it is at, when the shadow's graft check wants it (a
+    /// check-only cost; only for the rollback that opens a replay).
+    fn replaced_end(&self) -> Option<(Frame, Arc<pe_physics::Transfer>)> {
+        if !self.reach.as_ref().is_some_and(|o| o.wants_replaced_end()) {
+            return None;
+        }
+        self.physics.save_transfer().ok().map(|t| (self.frame, Arc::new(t)))
+    }
+
+    /// The physics just restored, as a transfer, when the observer runs the shadow group replay (a check-only cost).
+    fn shadow_start(&self) -> Option<Arc<pe_physics::Transfer>> {
+        if !self.reach.as_ref().is_some_and(|o| o.shadowing()) {
+            return None;
+        }
+        self.physics.save_transfer().ok().map(Arc::new)
+    }
+
+    /// After any physics restore: the coupling log starts over from the world as it is (pe-physics keeps none in its
+    /// image), and under the check the canonical keys are set again. The couplings now, or none without the observer.
+    fn reach_restore(&mut self) -> Option<Vec<(ObjectId, ObjectId)>> {
+        let check = self.reach.as_ref()?.check();
+        if check {
+            self.physics.set_canonical_rules(true);
+        }
+        self.physics.set_couplings(true);
+        Some(self.physics.couplings_active())
     }
 
     /// The script counts of its live steps: this machine's, never world state.
@@ -846,10 +924,32 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.counters.fp_resets += 1;
         }
         let mut ids = Vec::with_capacity(entries.len());
+        // Track R's observer: each entry's identity, outcome and touched bodies (the authors' hands and players are
+        // added once the frame's hand rows are read).
+        let observe = self.reach.is_some() && live;
+        let mut seen: Vec<(reach_probe::Seen, Option<MemberKey>)> = Vec::new();
+        let mut shadow_ops: Vec<reach_probe::ShadowOp> = Vec::new();
+        let shadow_skip: Option<reach_probe::ShadowSkip> = None;
+        let shadowing = observe && self.reach.as_ref().is_some_and(|o| o.shadowing());
         // The bodies the local member's own entries interacted with in this frame (3.4).
         let mut mine: Vec<ObjectId> = Vec::new();
         for e in apply_order(entries.iter().copied(), W::phase) {
             let (outcome, fx) = self.world.apply(f, e);
+            if observe {
+                let mut touched: BTreeSet<ObjectId> = fx.changed.iter().map(|c| c.0).collect();
+                touched.extend(fx.pushes.iter().map(|p| p.object));
+                touched.extend(fx.throws.iter().map(|t| t.object));
+                touched.extend(fx.grabs.iter().copied());
+                let hands_of = (e.entry.class == pe_seams::Class::Input).then_some(e.entry.author);
+                let o = reach_probe::hash_of(&(&outcome, &fx));
+                seen.push((reach_probe::Seen { entry: e.id(), outcome: o, touched }, hands_of));
+                // As the physics takes them below: the entry's body changes, then its pushes, then its throws.
+                if shadowing && !fx.changed.is_empty() {
+                    shadow_ops.push(self.shadow_reconcile(&fx.changed));
+                }
+                shadow_ops.extend(fx.pushes.iter().copied().map(reach_probe::ShadowOp::Push));
+                shadow_ops.extend(fx.throws.iter().copied().map(reach_probe::ShadowOp::Throw));
+            }
             if self.config.local == Some(e.entry.author) {
                 mine.extend(fx.pushes.iter().map(|p| p.object));
                 mine.extend(fx.throws.iter().map(|t| t.object));
@@ -891,7 +991,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.stale_rows.is_some() && self.world.scripted() {
             self.catch_up_rows();
         }
+        self.stage_scripts.clear();
+        self.shadow_logic.clear();
         self.logic(f, Stage::LogicPrePhysics, live, &mut events);
+        shadow_ops.append(&mut self.shadow_logic);
         stage.logic = t_logic.map_or(0, costs::since);
         let (t_movers, d_movers) = (at(), digest_ns);
         // The player bodies (world-model.md 8.2): each walked by the mover before the hands are driven, so a hand's
@@ -903,16 +1006,38 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             digest_ns += costs::since(t);
         }
+        // The shadow's record of what the move reads (step 3a of the L4 build).
+        let shadow_before = shadowing.then(|| (self.world.players(), self.world.hands(), self.world.respawn_point()));
         self.faults += self.move_players();
         stage.movers = t_movers.map_or(0, costs::since).saturating_sub(digest_ns - d_movers);
         let (t_hands, d_hands, s_hands) = (at(), digest_ns, scan_ns);
         // The hand bodies for this frame, rebuilt from the world model's hands and the physics state (3.3).
         let hands = self.world.hands();
+        if observe {
+            let players = self.world.players();
+            for (s, author) in seen.iter_mut() {
+                let Some(author) = author else { continue };
+                s.touched.extend(hands.iter().filter(|h| h.owner == *author).map(|h| h.hand));
+                s.touched.extend(players.iter().filter(|p| p.owner == *author).map(|p| p.body));
+            }
+        }
         if let Some(r) = reads.as_mut() {
             let t = std::time::Instant::now();
             self.physics_reads(r, &hands);
             digest_ns += costs::since(t);
         }
+        // And of what the hands' sync reads.
+        let shadow_scene = shadow_before.map(|(players, hands_before, respawn)| reach_probe::ShadowScene {
+            players,
+            hands_before,
+            respawn,
+            hands: hands.clone(),
+            inputs: hands::SyncInputs {
+                claims: self.world.claims(),
+                physical: self.world.physical(),
+                gravity: self.world.settings().gravity,
+            },
+        });
         let grab_ns = probe.then_some(&mut scan_ns);
         let (faults, reaches) =
             hands::sync(&self.world, &mut self.physics, &hands, self.origin, self.rate, f, grab_ns, &mut self.passes);
@@ -921,8 +1046,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         stage.hands = t_hands.map_or(0, costs::since).saturating_sub(inner);
         let t = probe.then(std::time::Instant::now);
         let awake_before = self.awake(&hands);
+        let awake_seen = observe.then(|| awake_before.clone());
+        // Growth by boxes: every body's box before the step (the boxes a step's first pairs are found from).
+        let boxes_before = self.reach.as_ref().filter(|o| o.wants_boxes()).map(|_| self.physics.body_boxes());
         scan_ns += t.map_or(0, costs::since);
         let t = probe.then(std::time::Instant::now);
+        // The observer's check runs under the canonical rules, whose keys every shape added this frame needs too.
+        if self.reach.as_ref().is_some_and(|o| o.check()) {
+            self.physics.set_canonical_keys();
+        }
         self.faults += u64::from(self.physics.step_holding(self.dt, &reaches).is_err());
         physics_ns += t.map_or(0, costs::since);
         let t_hits = at();
@@ -933,6 +1065,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         scan_ns += t.map_or(0, costs::since);
         let t_post = at();
         self.logic(f, Stage::LogicPostPhysics, live, &mut events);
+        let shadow_post = std::mem::take(&mut self.shadow_logic);
         stage.logic += t_post.map_or(0, costs::since);
         let t_end = at();
         self.faults += u64::from(self.world.maintain_transforms());
@@ -943,6 +1076,53 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let acts = self.world.end_frame(f);
         stage.end = t_end.map_or(0, costs::since);
+        if self.reach.is_some() {
+            let ch = self.physics.couplings_changed();
+            if let Some(awake) = awake_seen {
+                let both = ch.began.iter().any(|p| ch.ended.contains(p));
+                let active_after = both.then(|| self.physics.couplings_active());
+                let states = self.reach.as_ref().is_some_and(|o| o.check()).then(|| {
+                    let p = &self.physics;
+                    p.objects().map(|id| (id, reach_probe::hash_of(&(p.pose(id).ok(), p.velocity(id).ok())))).collect()
+                });
+                let boxes = boxes_before.map(|mut before| {
+                    for (id, after) in self.physics.body_boxes() {
+                        before.entry(id).and_modify(|b| *b = b.union(after)).or_insert(after);
+                    }
+                    for &(player, area) in &ch.areas {
+                        before.entry(player).and_modify(|b| *b = b.union(area)).or_insert(area);
+                    }
+                    (before, self.physics.islands())
+                });
+                let step = reach_probe::Step {
+                    frame: f,
+                    resimulated,
+                    entries: seen.into_iter().map(|(s, _)| s).collect(),
+                    began: ch.began,
+                    ended: ch.ended,
+                    reads: ch.read,
+                    active_after,
+                    awake,
+                    scripts: std::mem::take(&mut self.stage_scripts),
+                    states,
+                    boxes,
+                    shadow: reach_probe::ShadowFrame {
+                        ops: shadow_ops,
+                        post: shadow_post,
+                        scene: shadow_scene,
+                        skip: shadow_skip,
+                    },
+                    world_parts: self
+                        .reach
+                        .as_ref()
+                        .is_some_and(|o| o.wants_world_at(f))
+                        .then(|| self.physics.id_free_parts()),
+                };
+                if let Some(o) = self.reach.as_deref_mut() {
+                    o.stepped(step);
+                }
+            }
+        }
         let next = Frame(f.0 + 1);
         self.frame = next;
         // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step of an unscripted world takes no root on the
@@ -1029,6 +1209,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// One logic stage (crate::logic): the runner over the world's scripts, then the physics effects of what they
     /// changed, acted on as an entry's are. Only a live step adds to the script counts.
+    /// A reconcile of `changed` as the shadow replays it: the changes and the world model's body rows now.
+    fn shadow_reconcile(&self, changed: &[(ObjectId, crate::world::Change)]) -> reach_probe::ShadowOp {
+        let rows = changed.iter().map(|&(id, _)| (id, self.world.body(id))).collect();
+        reach_probe::ShadowOp::Reconcile(Arc::new(reach_probe::ShadowReconcile {
+            changed: changed.to_vec(),
+            rows: bodies::RecordedRows(rows),
+        }))
+    }
+
     fn logic(&mut self, f: Frame, stage: Stage, live: bool, events: &mut Vec<(ScriptEvent, Pos)>) {
         let Some(runner) = self.runner.as_deref_mut() else { return };
         if !self.world.scripted() {
@@ -1037,7 +1226,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             return;
         }
-        let out = self.world.logic_stage(f, stage, runner);
+        let mut out = self.world.logic_stage(f, stage, runner);
+        if self.reach.is_some() {
+            self.stage_scripts.append(&mut out.scripts);
+        }
         if live {
             if stage == Stage::LogicPrePhysics {
                 self.not_run.clear();
@@ -1050,6 +1242,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         if !out.effects.is_empty() {
             let changed = &out.effects.changed;
+            if self.reach.as_ref().is_some_and(|o| o.shadowing()) && !changed.is_empty() {
+                let op = self.shadow_reconcile(changed);
+                self.shadow_logic.push(op);
+            }
             let done = bodies::reconcile(&self.world, &mut self.physics, self.origin, changed);
             self.reconciled(f, live, done);
         }
@@ -1208,36 +1404,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return faults;
         }
         let (hands, claims) = (self.world.hands(), self.world.claims());
-        let mut poses = Vec::with_capacity(rows.len());
-        let mut grounds = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let input = pe_physics::MoverInput {
-                hands: players::own_hands(row, &hands, self.origin),
-                ..players::input(row, &pe_physics::PLAYER)
-            };
-            let ignore = players::ignored(row, &hands, &claims);
-            let moved = self.physics.move_player(row.body, &input, &ignore, &pe_physics::PLAYER, self.dt);
-            grounds.push((row.body, self.physics.player_ground(row.body)));
-            let back = match &moved {
-                Ok(pose) if pose.position[1] < -players::VOID_DEPTH => self.world.respawn_point(),
-                _ => None,
-            };
-            if let Some(at) = back {
-                match players::respawn(&mut self.physics, row.body, (at - self.origin).0) {
-                    Ok(()) => poses.push((row.body, at, [0.0, 0.0, 0.0, 1.0])),
-                    Err(_) => faults += 1,
-                }
-                continue;
-            }
-            match moved {
-                Ok(pose) => match self.origin.checked_add(Offset(pose.position)) {
-                    Ok(pos) => poses.push((row.body, pos, pose.rotation)),
-                    Err(_) => faults += 1,
-                },
-                Err(_) => faults += 1,
-            }
-        }
-        self.world.write_grounds(&grounds);
+        let world = &self.world;
+        let respawn = || world.respawn_point();
+        let moved = players::move_all(&mut self.physics, &rows, &hands, &claims, self.origin, self.dt, &respawn);
+        faults += moved.faults;
+        self.world.write_grounds(&moved.grounds);
+        let poses = moved.poses;
         faults + self.world.write_poses(&poses).len() as u64
     }
 
@@ -1395,6 +1567,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Restore the newest keyframe at or before `to` as the live state, dropping what the live history held after it.
     fn roll_back(&mut self, to: Frame) -> Option<Frame> {
+        let replaced_end = self.replaced_end();
         let ReplicaImpl { ring, world, physics, .. } = self;
         let (k, key) = ring.at_or_before(to)?;
         // Physics first: it refuses a bad image before writing anything, so a refusal leaves the world and the
@@ -1409,6 +1582,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.stale_rows = stale;
         self.ring.truncate_after(k);
         self.forget_after(k);
+        if let Some(active) = self.reach_restore() {
+            let reached = self.reached;
+            let start = self.shadow_start();
+            if let Some(o) = self.reach.as_deref_mut() {
+                o.rolled_back(k, reached, active, start, replaced_end);
+            }
+        }
         Some(k)
     }
 
@@ -1776,6 +1956,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.frame = live.2;
         self.stale_rows = stale;
+        if let Some(active) = self.reach_restore() {
+            let k = self.frame;
+            if let Some(o) = self.reach.as_deref_mut() {
+                o.restarted(k, active);
+            }
+        }
         result
     }
 
@@ -2354,6 +2540,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
             p.trim(floor);
         }
+        if let Some(o) = self.reach.as_deref_mut() {
+            if back {
+                o.caught_up();
+            }
+            o.trim(floor);
+        }
         self.counters.frames_resimulated += out.resimulated;
         self.counters.corrections += u32::from(out.resimulated > 0);
         out.caught_up = self.frame >= present && self.replay.is_none();
@@ -2495,6 +2687,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             return Err(RootError::NotKept);
         }
         // Check `Cv` from its records and from the restored physics itself, keeping the live state until it passes.
+        let replaced_end = self.replaced_end();
         let live = (self.world.save(), self.physics.save_image().map_err(|_| RootError::Damaged)?);
         let held = &self.held[&cv_root];
         let (held_world, held_image) = (held.world.clone(), held.image.clone());
@@ -2507,12 +2700,25 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if !sound {
             self.world.restore(&live.0);
             self.faults += u64::from(self.physics.restore_image(&live.1).is_err());
+            if let Some(active) = self.reach_restore() {
+                let k = self.frame;
+                if let Some(o) = self.reach.as_deref_mut() {
+                    o.restarted(k, active);
+                }
+            }
             return Err(RootError::Damaged);
         }
         // The live history starts again at `Cv`, with exactly the cut's entries below the cut's frame. Everything the
         // ring held after `Cv` belongs to the history being replaced, the floor's keyframe included.
         self.frame = cv_frame;
         self.ring.rewind_to(cv_frame);
+        if let Some(active) = self.reach_restore() {
+            let reached = self.reached;
+            let start = self.shadow_start();
+            if let Some(o) = self.reach.as_deref_mut() {
+                o.rolled_back(cv_frame, reached, active, start, replaced_end);
+            }
+        }
         // `Cv`'s keyframe is its held snapshot, the state just restored: under my own prediction it could be the live
         // preview's (C4's (c), `move_floor`), which a replay with exactly the cut's entries never starts from.
         let key = Key { world: held_world, image: held_image, stale: None };
@@ -2641,6 +2847,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let floor = self.floor_frame();
         self.frame = c;
         self.reached = self.reached.max(c);
+        if let Some(active) = self.reach_restore()
+            && let Some(o) = self.reach.as_deref_mut()
+        {
+            o.imported(c, active);
+        }
         self.ring = Ring::new();
         let image = Arc::new(image);
         self.ring.insert(c, Key { world: self.world.save(), image: image.clone(), stale: None });

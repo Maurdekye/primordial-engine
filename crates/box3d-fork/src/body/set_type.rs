@@ -204,6 +204,7 @@ pub fn body_set_type(world: &mut World, body_id: BodyId, type_: BodyType) {
     let island_id = world.bodies[body_index as usize].island_id;
     validate_island(world, island_id);
 
+    crate::coupling::coupling_type_changed(world, body_index);
     world.locked = false;
 }
 
@@ -265,6 +266,7 @@ pub fn body_disable(world: &mut World, body_id: BodyId) {
     }
 
     remove_body_from_island(world, body_index);
+    crate::coupling::coupling_islands_changed(world);
     transfer_body(world, DISABLED_SET, set_index, body_index);
 
     // C calls b3ValidateConnectivity here; that helper is not ported yet.

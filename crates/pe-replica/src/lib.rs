@@ -24,6 +24,8 @@ pub mod logic;
 pub mod mock;
 pub mod peworld;
 pub mod players;
+pub mod reach;
+pub mod reach_probe;
 pub mod replica;
 pub mod ring;
 pub mod world;

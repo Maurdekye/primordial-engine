@@ -499,8 +499,12 @@ impl SweptPass {
         }
         self.reach = reach;
 
-        for i in 0..world.swept_bodies.len() {
-            let body_id = world.swept_bodies[i];
+        // Re-solve spike: under the canonical rules the bullets are searched in their keys' order, not body-id order.
+        let mut order = world.swept_bodies.clone();
+        if world.canonical_contact_order {
+            order.sort_by_key(|&b| body_key(world, b));
+        }
+        for body_id in order {
             if let Some(m) = self.mover(world, states, body_id) {
                 if self.movers[m].swept {
                     self.search(world, states, m, None);
@@ -672,6 +676,9 @@ impl SweptPass {
         }
         found.sort_unstable();
         found.dedup();
+        if world.canonical_contact_order {
+            found.sort_by_key(|&s| crate::contact::collide::canonical_shape_key(world, s));
+        }
 
         let body_id = self.movers[m].body_id;
         let mut shape_id = world.bodies[body_id as usize].head_shape_id;
@@ -736,7 +743,12 @@ impl SweptPass {
             return;
         }
         // One pair per shape pair, whichever of its bodies found it.
-        let (sa, sb) = if body_id < other_body { (shape_id, other) } else { (other, shape_id) };
+        let first = if world.canonical_contact_order {
+            body_key(world, body_id) < body_key(world, other_body)
+        } else {
+            body_id < other_body
+        };
+        let (sa, sb) = if first { (shape_id, other) } else { (other, shape_id) };
         if self.pairs.iter().any(|p| p.tri.is_none() && p.shape_a == sa && p.shape_b == sb) {
             return;
         }
@@ -748,7 +760,7 @@ impl SweptPass {
             }
             return;
         }
-        let (a, b) = if body_id < other_body { (m, n) } else { (n, m) };
+        let (a, b) = if first { (m, n) } else { (n, m) };
         let (shape_a, shape_b) = (&world.shapes[sa as usize], &world.shapes[sb as usize]);
         let (proxy_a, proxy_b) = (make_shape_proxy(shape_a), make_shape_proxy(shape_b));
         let (ma, mb) = (&self.movers[a], &self.movers[b]);
@@ -1835,4 +1847,10 @@ fn proxy_radius(proxy: &ShapeProxy, center: Vec3) -> f32 {
         r = max_float(r, length(sub(*p, center)));
     }
     r + proxy.radius
+}
+
+/// Re-solve spike: a body's place in the canonical order (its first shape's key, else its id).
+fn body_key(world: &World, body_id: i32) -> u128 {
+    let s = world.bodies[body_id as usize].head_shape_id;
+    if s == NULL_INDEX { body_id as u128 } else { crate::contact::collide::canonical_shape_key(world, s) }
 }

@@ -33,19 +33,25 @@ mod config;
 mod desc;
 mod digest;
 mod error;
+mod group;
+mod idfree;
 mod image;
 mod mesh;
 mod player;
 mod selftest;
 mod world;
 
+pub mod coupling;
 pub use config::{
     PhysicsConfig, SUBSTEPS, SWEPT_BUDGET, TICK_HZ_DEFAULT, TICK_HZ_MAX, TICK_HZ_MIN, engine_world_def,
     sub_steps_for_rate,
 };
+pub use coupling::{Bounds, Couplings};
 pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
 pub use digest::BodyDigest;
 pub use error::PhysicsError;
+pub use group::BodyGroup;
+pub use idfree::id_free_differences;
 pub use image::{CheckHash, Transfer, WorldImage};
 pub use mesh::{Mesh, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;

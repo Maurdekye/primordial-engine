@@ -32,7 +32,8 @@
 //!   player slides off anything that moves underneath it. A light plank or stack is not ground, so a player sinks
 //!   through it (a known limit).
 //! * **Deterministic:** serial, in the fork's arithmetic and IEEE square roots only, with every choice among the
-//!   world's shapes made by shape id or object id, never by the order a query meets them. Each player's state is in
+//!   world's shapes made by shape id or object id, never by the order a query meets them (under the re-solve
+//!   rules, `World::canonical_contact_order`, by canonical shape key instead of shape id: `box3d_rust::group::shape_order`). Each player's state is in
 //!   the image, so the check hash covers it through the image's bytes, and [`PhysicsWorld::state_hash`] hashes it
 //!   directly.
 
@@ -44,8 +45,10 @@ use box3d_rust::body::{
 };
 use box3d_rust::distance::make_proxy;
 use box3d_rust::geometry::{Capsule, CollisionPlane, ShapeType};
+use box3d_rust::group::shape_order;
 use box3d_rust::hull::get_hull_planes;
 use box3d_rust::id::{BodyId, ShapeId};
+use box3d_rust::math_functions::{Aabb, offset_aabb};
 use box3d_rust::math_functions::{
     PI, Plane, Pos, QUAT_IDENTITY, VEC3_ZERO, Vec3, WorldTransform as BoxWorldTransform, add, clamp_float,
     compute_cos_sin, dot, inv_rotate_vector, length_squared, max_float, min_float, mul_sv, neg, offset_pos,
@@ -436,7 +439,7 @@ fn push_out(world: &World, shape: ShapeId, at: Pos, capsule: &Capsule) -> Option
 }
 
 /// A probe's candidate hit: its fraction, its tie key (shape id, child, triangle), normal, point and body.
-type ProbeHit = (f32, (i32, i32, i32), Vec3, Pos, BodyId);
+type ProbeHit = (f32, (u128, i32, i32), Vec3, Pos, BodyId);
 
 /// What a probe found: the ground, the world point it touched, and the body it belongs to.
 #[derive(Clone, Copy, Debug)]
@@ -552,7 +555,8 @@ impl PhysicsWorld {
 
         let level_steep = want.grounded || v.y > 0.0;
         let (mut end, mut planes) = self.slide(start, delta, params, &solid, level_steep);
-        let apart = self.apart(id, start, end, params);
+        let (apart, near) = self.apart(id, start, end, params);
+        let reads = self.couplings_on().then(|| move_area(start, delta, end, apart, params, params.snap + fall));
         if apart != VEC3_ZERO {
             (end, planes) = self.slide(end, apart, params, &solid, level_steep);
         }
@@ -578,6 +582,9 @@ impl PhysicsWorld {
             None => self.grounds.remove(&id),
         };
 
+        if let Some(area) = reads {
+            self.note_move_reads(id, area, &near);
+        }
         let next = PlayerState { velocity: [velocity.x, velocity.y, velocity.z], ..want.state };
         self.players.insert(id, next);
         Ok(Pose { position: from_pos(end), rotation: [0.0, 0.0, 0.0, 1.0] })
@@ -598,7 +605,8 @@ impl PhysicsWorld {
     /// step out along the line between their feet (on the same spot, along +x for the lower id and -x for the higher).
     /// Each other player is
     /// where it stood at the frame's start: its body's pose, which the step hasn't moved yet.
-    fn apart(&self, me: ObjectId, start: Pos, feet: Pos, params: &PlayerParams) -> Vec3 {
+    /// Also returns the players it found overlapping in any pass (its reads, for [`PhysicsWorld::couplings_changed`]).
+    fn apart(&self, me: ObjectId, start: Pos, feet: Pos, params: &PlayerParams) -> (Vec3, Vec<ObjectId>) {
         let reach = 2.0 * params.radius;
         // Whether capsules with feet at `a` and `b` overlap, and if so the across-floor offset and its length.
         let overlap = |a: Pos, b: Pos| {
@@ -608,6 +616,7 @@ impl PhysicsWorld {
             (d.y.abs() < params.height - params.ride && across < reach * reach).then(|| (d, across.sqrt()))
         };
         let mut out = VEC3_ZERO;
+        let mut met = Vec::new();
         // Up to three passes, so a step out of one player that lands in another is looked at again
         // (@vdw-physics's Low 4 on a306b59c); a crowd still settles over frames, never all at once.
         for _ in 0..3 {
@@ -619,6 +628,7 @@ impl PhysicsWorld {
                 let Some(&body) = self.bodies.get(&other) else { continue };
                 let there = body_get_transform(&self.world, body).p;
                 let Some((d, len)) = overlap(offset_pos(feet, out), there) else { continue };
+                met.push(other);
                 // An overlap already there at the frame's start is one both players see, and each takes half of it:
                 // this player aims to stand half that overlap further off, measured from the other's frame-start pose,
                 // the same on every pass (@vdw-physics's M2; @chunks-reviewer on 3bd6f768: a share applied per pass
@@ -642,7 +652,7 @@ impl PhysicsWorld {
                 break;
             }
         }
-        out
+        (out, met)
     }
 
     /// The ground under feet at `feet`, at most `below` under them: a sphere of [`PlayerParams::probe_radius`] cast
@@ -667,7 +677,7 @@ impl PhysicsWorld {
             &player_query_filter(),
             |shape, point, normal, t, _, triangle, child| {
                 if t > 0.0 && normal.y >= params.min_ground_normal && solid.shape(world, shape) {
-                    let key = (shape.index1, child, triangle);
+                    let key = (shape_order(world, shape.index1 - 1), child, triangle);
                     let closer = best.is_none_or(|(bt, bk, ..)| t < bt || (t == bt && key < bk));
                     if closer {
                         best = Some((t, key, normal, point, shape_get_body(world, shape)));
@@ -697,13 +707,13 @@ impl PhysicsWorld {
         };
         let filter = player_query_filter();
         // Sorted with the static planes last, so that in each of the plane solver's passes they have the last word.
-        let mut found: Vec<(bool, i32, i32, CollisionPlane)> = Vec::new();
+        let mut found: Vec<(bool, u128, i32, CollisionPlane)> = Vec::new();
         let fixed = |shape: ShapeId| body_get_type(world, shape_get_body(world, shape)) == BodyType::Static;
         world_collide_mover(world, at, capsule, &filter, |shape, results| {
             if solid.shape(world, shape) {
                 for (k, r) in results.iter().enumerate() {
                     let plane = mover_plane(r.plane, limit(shape), min_ground_normal, level_steep);
-                    found.push((fixed(shape), shape.index1, k as i32, plane));
+                    found.push((fixed(shape), shape_order(world, shape.index1 - 1), k as i32, plane));
                 }
             }
             true
@@ -714,7 +724,7 @@ impl PhysicsWorld {
                 && let Some(plane) = push_out(world, shape, at, capsule)
             {
                 let plane = mover_plane(plane, limit(shape), min_ground_normal, level_steep);
-                found.push((fixed(shape), shape.index1, -1, plane));
+                found.push((fixed(shape), shape_order(world, shape.index1 - 1), -1, plane));
             }
             true
         });
@@ -787,7 +797,7 @@ impl PhysicsWorld {
         let clear = params.hand_clear * params.hand_clear;
         let by_hand = |p: Pos| hands.iter().any(|&h| length_squared(sub_pos(p, h)) <= clear);
         // Per object: depth, shape, plane order, push direction and point; the deepest plane wins, ties by shape.
-        let mut touched: BTreeMap<ObjectId, (f32, i32, i32, Vec3, Pos)> = BTreeMap::new();
+        let mut touched: BTreeMap<ObjectId, (f32, u128, i32, Vec3, Pos)> = BTreeMap::new();
         for capsule in [params.capsule(), params.push_capsule()] {
             world_collide_mover(world, feet, &capsule, &filter, |shape, results| {
                 let body = shape_get_body(world, shape);
@@ -804,7 +814,7 @@ impl PhysicsWorld {
                     return true;
                 }
                 for (k, r) in results.iter().enumerate() {
-                    let key = (r.plane.offset, shape.index1, k as i32);
+                    let key = (r.plane.offset, shape_order(world, shape.index1 - 1), k as i32);
                     let deeper = touched
                         .get(&object)
                         .is_none_or(|&(d, s, o, ..)| key.0 > d || (key.0 == d && (key.1, key.2) < (s, o)));
@@ -825,4 +835,44 @@ impl PhysicsWorld {
             }
         }
     }
+}
+
+/// How far past a move's own volumes its read box reaches, m: Box3D's queries look at fat boxes, which this box
+/// covers with room to spare [I].
+const MOVE_READ_MARGIN: f32 = 0.25;
+
+/// A box around every query a move makes [I, by construction]: the capsule and push capsule at the start, at the
+/// slide's end, and anywhere on the slides (each slide's positions stay within its length of its target: a plane
+/// solve only shortens the way to it), and the probe's column, `below` under the feet.
+fn move_area(start: Pos, delta: Vec3, end: Pos, apart: Vec3, params: &PlayerParams, below: f32) -> Aabb {
+    let len = |v: Vec3| length_squared(v).sqrt();
+    // Offsets from the start, single precision (a move is short).
+    let mut lo = VEC3_ZERO;
+    let mut hi = VEC3_ZERO;
+    let mut take = |p: Vec3, r: f32| {
+        lo = Vec3 { x: lo.x.min(p.x - r), y: lo.y.min(p.y - r), z: lo.z.min(p.z - r) };
+        hi = Vec3 { x: hi.x.max(p.x + r), y: hi.y.max(p.y + r), z: hi.z.max(p.z + r) };
+    };
+    let to_end = sub_pos(end, start);
+    take(delta, len(delta));
+    take(to_end, 0.0);
+    take(add(to_end, apart), len(apart));
+    take(Vec3 { x: 0.0, y: -below, z: 0.0 }, params.probe_radius);
+    // The capsules' reach about the feet.
+    let mut down = 0.0f32;
+    let mut up = 0.0f32;
+    let mut side = 0.0f32;
+    for c in [params.capsule(), params.push_capsule()] {
+        for p in [c.center1, c.center2] {
+            down = down.max(c.radius - p.y);
+            up = up.max(p.y + c.radius);
+            side = side.max(p.x.abs().max(p.z.abs()) + c.radius);
+        }
+    }
+    let m = MOVE_READ_MARGIN;
+    let rel = Aabb {
+        lower_bound: Vec3 { x: lo.x - side - m, y: lo.y - down - m, z: lo.z - side - m },
+        upper_bound: Vec3 { x: hi.x + side + m, y: hi.y + up + m, z: hi.z + side + m },
+    };
+    offset_aabb(rel, start)
 }

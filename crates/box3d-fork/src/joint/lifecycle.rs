@@ -284,6 +284,9 @@ pub(crate) fn create_joint(world: &mut World, def: &JointDef, joint_type: JointT
         link_joint(world, joint_id);
     }
 
+    let (a, b) = (world.joints[joint_id as usize].edges[0].body_id, world.joints[joint_id as usize].edges[1].body_id);
+    crate::coupling::coupling_begin(world, a, b);
+
     world.validate_solver_sets();
 
     joint_id

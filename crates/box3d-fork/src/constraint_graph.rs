@@ -73,7 +73,6 @@ impl ConstraintGraph {
 /// Contacts are created non-touching; once touching they enter the graph.
 /// (b3AddContactToGraph)
 pub fn add_contact_to_graph(world: &mut crate::world::World, contact_id: i32) {
-    use crate::body::encode_body_sim_index;
     use crate::contact::contact_flags;
     use crate::types::BodyType;
 
@@ -135,6 +134,16 @@ pub fn add_contact_to_graph(world: &mut crate::world::World, contact_id: i32) {
         }
     }
 
+    place_contact_in_color(world, contact_id, color_index);
+}
+
+/// Puts a touching contact into colour `color_index` of the graph, its bodies' bits already set there (or the overflow
+/// colour). The second half of [`add_contact_to_graph`]; `crate::group` uses it to restore a saved colour.
+pub(crate) fn place_contact_in_color(world: &mut crate::world::World, contact_id: i32, color_index: i32) {
+    use crate::body::encode_body_sim_index;
+    use crate::contact::contact_flags;
+    let body_id_a = world.contacts[contact_id as usize].edges[0].body_id;
+    let body_id_b = world.contacts[contact_id as usize].edges[1].body_id;
     let is_mesh =
         (world.contacts[contact_id as usize].flags & contact_flags::SIM_MESH_CONTACT) != 0;
     let is_scalar = is_mesh || color_index == OVERFLOW_INDEX;
@@ -258,6 +267,32 @@ pub fn create_joint_in_graph(world: &mut crate::world::World, joint_id: i32) -> 
     joint.color_index = color_index;
     joint.local_index = local_index;
     (color_index, local_index)
+}
+
+/// Puts a joint into colour `color_index` of the graph with `joint_sim`, setting its bodies' bits there as
+/// [`assign_joint_color`] would have: `crate::group` uses it to restore a saved colour.
+pub(crate) fn place_joint_in_color(
+    world: &mut crate::world::World,
+    joint_sim: crate::joint::JointSim,
+    joint_id: i32,
+    color_index: i32,
+) {
+    use crate::types::BodyType;
+    let body_id_a = world.joints[joint_id as usize].edges[0].body_id;
+    let body_id_b = world.joints[joint_id as usize].edges[1].body_id;
+    if color_index != OVERFLOW_INDEX {
+        for b in [body_id_a, body_id_b] {
+            if world.bodies[b as usize].type_ == BodyType::Dynamic {
+                world.constraint_graph.colors[color_index as usize].body_set.set_bit_grow(b as u32);
+            }
+        }
+    }
+    let color = &mut world.constraint_graph.colors[color_index as usize];
+    let local_index = color.joint_sims.len() as i32;
+    color.joint_sims.push(joint_sim);
+    let joint = &mut world.joints[joint_id as usize];
+    joint.color_index = color_index;
+    joint.local_index = local_index;
 }
 
 /// (b3AddJointToGraph)

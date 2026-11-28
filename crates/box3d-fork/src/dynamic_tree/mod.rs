@@ -397,6 +397,11 @@ impl DynamicTree {
         self.nodes[self.proxies[proxy_id as usize].node as usize].aabb
     }
 
+    /// Re-solve spike: does a proxy's leaf carry the moved mark?
+    pub fn is_proxy_moved(&self, proxy_id: i32) -> bool {
+        self.nodes[self.proxies[proxy_id as usize].node as usize].is_moved()
+    }
+
     /// Does the root carry the moved mark? (b3HasTreeMoved)
     #[inline]
     pub fn has_tree_moved(&self) -> bool {

@@ -495,11 +495,29 @@ pub fn collide(world: &mut World, dt: f32) {
     let end_event_array_index = world.end_event_array_index;
     let world_id = world.world_id;
 
+    let mut order: Vec<i32> = Vec::new();
     for k in 0..bit_set.block_count() {
         let mut bits = bit_set.block(k);
         while bits != 0 {
-            let ctz = ctz64(bits);
-            let contact_id = (64 * k + ctz) as i32;
+            order.push((64 * k + ctz64(bits)) as i32);
+            bits &= bits - 1;
+        }
+    }
+    if world.canonical_contact_order {
+        // Re-solve spike: stops and destroys first, in id order (they only clear colour bits); then starts by shape
+        // pair, so the greedy colouring sees a group's new contacts in an order of its own.
+        order.sort_by_key(|&id| {
+            let c = &world.contacts[id as usize];
+            if (c.flags & contact_flags::SIM_STARTED_TOUCHING) != 0 && (c.flags & contact_flags::SIM_DISJOINT) == 0 {
+                let (x, y) = (canonical_shape_key(world, c.shape_id_a), canonical_shape_key(world, c.shape_id_b));
+                (1, x.min(y), x.max(y), c.child_index)
+            } else {
+                (0, id as u128, 0, 0)
+            }
+        });
+    }
+    for contact_id in order {
+        {
 
             let (shape_id_a, shape_id_b, flags, generation) = {
                 let contact = &world.contacts[contact_id as usize];
@@ -595,9 +613,16 @@ pub fn collide(world: &mut World, dt: f32) {
                 );
             }
 
-            bits &= bits - 1;
         }
     }
 
     world.validate_solver_sets();
+}
+
+/// Re-solve spike: a shape's place in the canonical contact order (its owner's key, else its id).
+pub(crate) fn canonical_shape_key(world: &World, shape_id: i32) -> u128 {
+    match world.shapes[shape_id as usize].canonical_key {
+        0 => shape_id as u128,
+        k => k,
+    }
 }

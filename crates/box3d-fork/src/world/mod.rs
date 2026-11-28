@@ -281,6 +281,13 @@ pub struct World {
     /// Identify islands for splitting.
     pub split_island_id: i32,
 
+    /// Re-solve spike (not in the image): contacts enter the constraint graph in an order that depends only on their
+    /// shapes, never on contact ids, so a contact's colour doesn't depend on unrelated contacts' history.
+    pub canonical_contact_order: bool,
+
+    /// Re-solve step 4 (not in the image): the coupling log, when on ([`crate::coupling`]).
+    pub couplings: Option<Box<crate::coupling::CouplingLog>>,
+
     pub gravity: Vec3,
     pub hit_event_threshold: f32,
     pub restitution_threshold: f32,
@@ -503,6 +510,8 @@ impl World {
             debug_island_set: BitSet::new(256),
             step_index: 0,
             split_island_id: NULL_INDEX,
+            canonical_contact_order: false,
+            couplings: None,
             gravity: def.gravity,
             hit_event_threshold: def.hit_event_threshold,
             restitution_threshold: def.restitution_threshold,
