@@ -1081,7 +1081,11 @@ pub fn to_world_built(
                         }
                         for (b, sim) in pe_world::inline::row_blobs(desc, &bytes).unwrap_or_default() {
                             // The empty blob, like none, is on every machine and travels with nothing.
-                            if b.is_none() || b.len == 0 || blob_refs.contains(&b) {
+                            if b.is_none() || b.len == 0 {
+                                continue;
+                            }
+                            if carry.refs.contains(&b) {
+                                carry.add(b, &[], sim);
                                 continue;
                             }
                             let Some(data) = content.blobs.get(&b.hash) else {
@@ -1099,8 +1103,7 @@ pub fn to_world_built(
                             } else {
                                 names_bytes += data.len();
                             }
-                            blob_refs.push(b);
-                            blobs.push(data.clone());
+                            carry.add(b, data, sim);
                         }
                         rows_now.insert(((true, u128::from(at)), *c), true);
                         rows.push(Row { component: *c, instance: 0, bytes });
@@ -1133,7 +1136,7 @@ pub fn to_world_built(
                             };
                             ops.extend(set_position(&view, snap, i, me, place, v, &dirty)?);
                         } else {
-                            ops.push(set_field(snap, &on, i, me, &key, v)?);
+                            ops.push(set_field(snap, &on, i, me, &key, v, &mut carry)?);
                         }
                     }
                 }
