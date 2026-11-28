@@ -85,13 +85,25 @@ pub trait Line: Send + Sized + 'static {
     ///    it (the delete came second): destroyed, except hands and bodies, which are detached. Joined at or after it
     ///    (the delete came first), or no tombstone (expired) or joined frame found: kept, and the topmost object of
     ///    each kept part becomes a root at its world pose, whole. Destroying needs proof the delete came second.
+    ///    The mirror case comes first: an object merge 1 moved under an object this copy deleted (the returner's
+    ///    delete, which `S_A1` doesn't share) is decided by that tombstone's frame against the object's nest frame.
+    ///    The nest frame is the latest of `prior_joined`'s frames along the object's chain from itself up to the
+    ///    deleted object, which is excluded. The delete second, witnessed or not: the object is destroyed like the
+    ///    rest, hands and bodies detached. The delete first and witnessed (`O` lacks the deleted object too): the
+    ///    object becomes a root at its world pose. The delete first and unwitnessed (only `W` lacks it): the deleted
+    ///    object comes back as `S_A1` has it, and the returner is told its delete was undone
+    ///    ([`LandingOutcome::restored`]). No nest frame on the chain, or no tombstone: a root.
     /// 3. An object pushed past the depth limit by merge 1's moves: its topmost object under the moved one is detached,
     ///    as a put-back does.
     ///
-    /// A landing is never refused. Witnessed or not, a returner's entry counts the same.
+    /// `prior_joined` is merge 1's own record ([`PriorMerge::joined`]): every object its `W` pass created or
+    /// reparented, by any entry or a put-back's detach, with the last frame that took effect. It isn't limited to
+    /// objects under a deleted parent, since merge 1 can't know which a later merge finds. A landing is never refused.
+    /// Witnessed or not, a returner's entry counts the same.
     fn land_prior(
         &mut self,
         prior: &Diff<Self>,
+        prior_joined: &BTreeMap<ObjectId, Frame>,
         joined: &BTreeMap<ObjectId, Frame>,
     ) -> Result<(Self::PutBack, LandingOutcome), Stop>;
     /// Takes a `Branch` main took inside the gap: the switch and the record, at the top of its frame (r8).
@@ -192,10 +204,14 @@ pub struct Input<L: Line> {
 }
 
 /// Merge 1's record, kept when it lands so merge 2 never rebuilds main's pre-`A1` state. It is merge 1's report's
-/// [`Diff`] at `A1`: `changed`, `S_A1` (`ours`), main's pre-`A1` values (`theirs`), `branch_pre` and `used_up`.
+/// [`Diff`] at `A1`: `changed`, `S_A1` (`ours`), main's pre-`A1` values (`theirs`), `branch_pre` and `used_up`; and its
+/// `W` pass's joined frames ([`MergeReport::joined_w`]). The job keeps both, beside `S_A1`, for as long as it keeps
+/// `S_A1`. A record without the frames reads as none found: the mirror case then roots the object.
 pub struct PriorMerge<L: Line> {
     pub a1: Frame,
     pub diff: Diff<L>,
+    /// [`Carry::joined_w`] at merge 1's `A`, which merge 1's Ready digest covers.
+    pub joined: BTreeMap<ObjectId, Frame>,
 }
 
 /// `D` in frames (9.3a): `ceil((t + rho * l) / (rho - 1))`, with `t = F_M - fb`, `l` the finality lag in frames and
@@ -395,22 +411,30 @@ pub struct LandingRecord {
 pub struct LandingOutcome {
     /// The objects whose rows this copy held differently from main's pre-`A1` values: merge 1's version stands.
     pub clobbered: Vec<ObjectId>,
-    /// Returner objects whose parent merge 1 deleted first (or whose tombstone expired): now roots at their pose.
+    /// Returner objects whose parent merge 1 deleted first (or whose tombstone expired), and in the mirror case an
+    /// object merge 1 moved under the returner's earlier witnessed delete (or with no nest frame): now roots at their
+    /// pose.
     pub orphaned: Vec<ObjectId>,
-    /// Returner objects whose parent merge 1 deleted after they were created: gone, with their subtrees.
+    /// Returner objects whose parent merge 1 deleted after they joined it, and in the mirror case an object merge 1
+    /// moved under an object the returner deleted later: gone, with their subtrees.
     pub destroyed: Vec<ObjectId>,
     /// Hands and bodies taken out of a destroyed subtree, and objects detached for the depth limit: roots at their
     /// pose.
     pub detached: Vec<ObjectId>,
     /// Objects merge 1 deleted that carried components the returner had attached: those went with them (a notice).
     pub components_dropped: Vec<ObjectId>,
+    /// The mirror case: objects the returner deleted (unwitnessed, the delete first) that merge 1 moved an object
+    /// under, back as `S_A1` has them. The returner is told its delete was undone.
+    pub restored: Vec<ObjectId>,
 }
 
 /// The merge's result.
 pub struct MergeReport<L: Line> {
     /// `W` against the live replica at `A`: `diff.ours` is `S_A`, installed by the staged switch at the start of `A`.
-    /// On landing, the job keeps `PriorMerge { a1: A, diff }`.
+    /// On landing, the job keeps `PriorMerge { a1: A, diff, joined: joined_w }`.
     pub diff: Diff<L>,
+    /// `W`'s joined frames at `A` ([`Carry::joined_w`]): a later merge's landing reads its nest frames from them.
+    pub joined_w: BTreeMap<ObjectId, Frame>,
     pub root: Hash,
     /// The first frame `returning`, `put_backs` and `stats` cover: `fb`, or `X` for a member that caught up. Such a
     /// report is partial: never send it to the returner as the whole one.
