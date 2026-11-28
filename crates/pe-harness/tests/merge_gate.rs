@@ -3,6 +3,7 @@
 //! coordinator's clean-run procedure for figures.
 
 use pe_harness::gate::{self, Gate};
+use std::time::Duration;
 
 #[test]
 fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
@@ -30,6 +31,7 @@ fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
 }
 
 #[test]
+#[ignore = "a timing control: run alone, release, by the clean-run procedure (a loaded machine slows the unpaced A until the merge catches it)"]
 fn a_chase_against_a_flat_out_loop_never_converges() {
     // The chase's own control: an unpaced A steps as fast as the merge does, so the merged state never reaches it,
     // and the run says so at its bound instead of hanging.
@@ -53,7 +55,9 @@ fn a_tiny_lagging_voter_measures_two_simulations() {
     let v = gate::lagging_voter(5, 12, 30, 30).expect("a lagging-voter run");
     println!("{}", v.line());
     assert_eq!(v.frames, 30);
-    assert!(v.k() > 1.0, "two simulations cost more than one: {v:?}");
+    // No timing comparison here: at 12 balls and 30 frames a loaded or hosted machine's noise decides it (tier 2 went
+    // red with one 46.6 ms, two 44.7 ms). The ignored trial below measures k.
+    assert!(v.one > Duration::ZERO && v.two > Duration::ZERO, "both runs are timed: {v:?}");
 }
 
 /// The gate's figures. `PE_GATE_BALLS` (default "200,500"), `PE_GATE_SPANS` (seconds, default "3,10,60,120") and
