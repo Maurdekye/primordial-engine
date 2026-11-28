@@ -583,17 +583,18 @@ fn a_ground_is_in_the_root_reaches_a_joiner_refuses_its_owner_s_grab_and_expires
     let mut b = EntryBuilder::new(&keys, 0);
     assert_eq!(reason(&input(&mut w, 2, &mut b.clone(), &grab).0), Reason::Supports);
     assert_eq!(reason(&input(&mut got, 2, &mut b, &grab).0), Reason::Supports);
-    // It counts through frame 1 + 15 and is gone after: the roots are then the twin's.
-    for f in 2..=16 {
+    // It counts through frame 1 + 15 (a grab at 16 is still refused); the end of frame 16 drops it, as it no longer
+    // counts at 17, and the roots are then the twin's.
+    for f in 2..=15 {
         w.end_frame(Frame(f));
         twin.end_frame(Frame(f));
         assert_eq!(w.table_entries(table::HAND_PACKS).iter().filter(|(k, _)| k.len() == 17).count(), 1, "{f}");
     }
-    w.end_frame(Frame(17));
-    twin.end_frame(Frame(17));
+    w.end_frame(Frame(16));
+    twin.end_frame(Frame(16));
     assert!(w.table_entries(table::HAND_PACKS).iter().all(|(k, _)| k.len() != 17 || k[16] != 3), "expired");
     assert_eq!((w.root_hash(D), w.root()), (twin.root_hash(D), twin.root()), "the roots of a world that never had it");
     // Another member's grab of it is never refused for it.
     let mut b1 = EntryBuilder::new(&keys, 1);
-    assert!(applied(&input(&mut w, 18, &mut b1, &grab).0), "another member's grab takes it");
+    assert!(applied(&input(&mut w, 17, &mut b1, &grab).0), "another member's grab takes it");
 }
