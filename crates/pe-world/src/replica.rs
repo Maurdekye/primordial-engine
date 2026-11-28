@@ -85,7 +85,8 @@ impl World {
             return;
         }
         let now = self.frame();
-        let until = pe_core::Frame(now.0.saturating_add(crate::input::frames(crate::player::GROUND_MS, self.rate.hz())));
+        let until =
+            pe_core::Frame(now.0.saturating_add(crate::input::frames(crate::player::GROUND_MS, self.rate.hz())));
         let t = std::sync::Arc::make_mut(&mut self.inputs);
         for (body, ground) in set {
             t.grounds.insert(body, (ground, until));

@@ -472,7 +472,9 @@ impl World {
                 }
                 // Player bodies' packs (8.2), under 17-byte keys: none in a world without bodies, so its table is
                 // the one it always had. Then the whole table in key order.
-                if !self.inputs.body_packs.is_empty() || !self.inputs.moves.is_empty() || !self.inputs.grounds.is_empty()
+                if !self.inputs.body_packs.is_empty()
+                    || !self.inputs.moves.is_empty()
+                    || !self.inputs.grounds.is_empty()
                 {
                     let key = |id: ObjectId, tag: u8| {
                         let mut k = id_be(id).to_vec();
