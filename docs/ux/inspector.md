@@ -23,9 +23,11 @@ Marks: **[R]** a user ruling, cited; **[P]** my proposal; **[A]** to agree with 
   player's change is refused with the winner's name and a Re-apply button. Nothing is silently overwritten [R:
   file 11, 3.2; file 14, P4].
 - **Live.** The panes follow `world_watch`. A field someone else is changing shows who, as it changes [P].
-- **Unsynced fields carry a shape, not a colour** [R: Q12 a]. **Protected objects say so in their header** [R:
-  V1]. **Agents' changes are marked in violet,** the colour reserved for agents [R: gnosarium palette, ruled
-  2026-10-30 19:21Z].
+- **Per-player fields and local scripts are tinted purple,** like Resonite's driven fields: decoupled fields
+  purple, desynchronized ones a slightly darker purple, and the `⊚` mark stays so the tint is never colour alone
+  [R: 2026-11-28, superseding Q12 a's "not a colour"; 4.4]. **Protected objects say so in their header** [R: V1].
+  **Agents' changes are marked in teal,** as a bar, never a tint [R: 2026-11-28, "sure, teal is fine"; it replaces
+  the violet of the gnosarium palette, 2026-10-30 19:21Z, in the inspector, so purple means per-player only].
 - **Positions are shown relative to the parent by default.** Absolute world coordinates appear only when the
   player picks "from world origin" on purpose [R: file 17 section 7].
 
@@ -50,7 +52,7 @@ Marks: **[R]** a user ruling, cited; **[P]** my proposal; **[A]** to agree with 
 └──────────────────────────┘└───────────────────────────────────────────────────────┘
 ```
 
-- `◆` (violet) marks an object an agent changed in the last few minutes. `⊚` is the per-player mark on an unsynced
+- `◆` (teal) marks an object an agent changed in the last few minutes. `⊚` is the per-player mark on an unsynced
   field (section 4.2).
 - The panes are resizable and dockable, and as large as their content [R: file 08, A1]. Text is at least the UI
   lab's measured legible size in VR.
@@ -66,7 +68,7 @@ Marks: **[R]** a user ruling, cited; **[P]** my proposal; **[A]** to agree with 
   pose. **Drag with Ctrl** duplicates.
 - **Context menu:** Duplicate, Delete, Rename, Add child, Protect / Remove protection (owner only), Copy id, Show
   history.
-- **Marks on rows:** the violet agent mark `◆`; `⛨` for protected; a dimmed row for an object outside the
+- **Marks on rows:** the teal agent mark `◆`; `⛨` for protected; a dimmed row for an object outside the
   player's view distance (M4, regions); a faint hand icon while someone holds it.
 - **Selection is shared with the world.** Picking a row highlights the object in the world, and picking an object
   in the world (the desktop hand, or a laser in VR) selects its row [P].
@@ -144,15 +146,15 @@ Marks: **[R]** a user ruling, cited; **[P]** my proposal; **[A]** to agree with 
 
 ### 4.1 Agents
 
-- An object an agent changed shows the violet `◆` in the hierarchy, and the inspector's last-change line names the
-  agent, for a few minutes after the change. Fields the agent set show a thin violet bar at their left edge for the
-  same time [P].
+- An object an agent changed shows the teal `◆` in the hierarchy, and the inspector's last-change line names the
+  agent, for a few minutes after the change. Fields the agent set show a teal bar at their left edge for the
+  same time [P; teal R: 2026-11-28], full opacity and about 3 px wide at panel scale (4.4).
 - Hovering the bar: "Set by Alice's agent (Claude Code) · 'Put a red cube on the table' · 2 min ago · Revert".
 
-### 4.2 Unsynced fields [R: Q12 a; design from world-state-sync.md 4.6, settled]
+### 4.2 Unsynced fields [R: Q12 a, its colour rule superseded by 4.4; design from world-state-sync.md 4.6, settled]
 
-- Unsynced fields carry the **per-player mark** `⊚` (a split ring, two offset rings) beside the field and a broken
-  underline, in the skin's gold. Synced fields carry no mark.
+- Unsynced fields carry the **per-player mark** `⊚` (a split ring, two offset rings) beside the field, and the
+  purple tint of 4.4 (which replaces Q12 a's broken gold underline). Synced fields carry neither.
 - The hover names the field's driver and what it reads, or says "Your own value · remembered" for a remembered
   per-player field (Q11 a).
 - **Make per-player** is a field-menu item for builders.
@@ -196,6 +198,40 @@ Marks: **[R]** a user ruling, cited; **[P]** my proposal; **[A]** to agree with 
 
 - `⛨` on the hierarchy row and the header line (3.1). Non-owners see Duplicate, Export and "Wear" disabled in
   menus, each with the reason on hover: "Protected by Alice" [R: V1].
+
+### 4.4 The purple highlight [R: 2026-11-28; design, not built]
+
+The user's words: "also visually represent in inspector / index uis, desynced / decoupled fields & local scripts with
+a purple highlight (similar color to how resonite represents driven fields, which are locally computed)", and
+"desynchronized fields get a slightly darker hue of purple to distinguish them". The same rules hold in the
+inspector and in the Index (the hand-held inspector).
+
+- **Two shades.** A decoupled field's row is tinted purple; a desynchronized field's row a slightly darker purple [R]:
+  the same hue, at least about 15 L* darker, so the two stay apart at low opacity on the small VR panel and read as
+  one family [P]. A synchronized field has no tint. The tint sits behind the whole row (name and value) at a low
+  opacity over the panel's ink, so the text keeps its contrast [P].
+- **Never colour alone.** The `⊚` mark stays on both, and a desynchronized field also shows a lock, its lock setting
+  (4.2) [coordinator, 2026-11-28: keep the glyph and the lock]. Seen on a small VR panel, the two shades may be hard
+  to tell apart; the lock tells them apart.
+- **Local scripts.** A local script's header row only (its component's header in the inspector, its group's heading in
+  the Index) gets the decoupled tint and the word "local" [P: the shade]. The fields it writes are per-player through
+  their own mode and are tinted on their own account; nothing is tinted twice.
+- **"written by <script>" stays a text mark,** independent of the tint: the tint says whether the value may differ
+  between players, the mark says what wrote it. Written by a local script, it reads "written by <script> (local)"
+  [coordinator, 2026-11-28].
+- **Field hooks get their own marker, not purple.** A script driving a field
+  (@ticket:primordial-engine/field-hooks-a-script-that-drives-a-field-interce) doesn't make it per-player: a hooked
+  synchronized field is still the same for everyone, so it isn't tinted. Here purple means "may differ between
+  players", not Resonite's "driven". The hook marker is a small glyph before the name, with "driven by <script>" on
+  hover [coordinator, 2026-11-28; P: the glyph].
+- **Agents' changes are teal, as the bar of 4.1,** never as a row tint [R: 2026-11-28, "sure, teal is fine",
+  replacing violet so it can't be mistaken for the purple]: a full-opacity bar at the row's left edge, about 3 px
+  wide at panel scale, set apart from the low-opacity tint behind the row, so an agent's change on a per-player field
+  shows both [P: the bar's form].
+- **The shades** are picked against the panel's ink (#17283C) and the skin's gold and chalk, and checked in a frame
+  the engine renders; the target is close to Resonite's by eye [P]. No exact Resonite value is claimed here.
+- **Build:** when field modes (@logic-eng's U3 feed) and local scripts reach the UI. pe-render's panels then need a
+  per-line mark (tint and glyph); today a panel's lines are plain text.
 
 ## 5. The history tab
 
