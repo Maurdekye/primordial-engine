@@ -546,6 +546,57 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &p.overlay(None, None).image), "a new tone, a new image");
     }
 
+    /// The lag readout's look (pe-app's crate::lag lines, written out here), all good and all bad, as PNGs for a
+    /// legibility check over the scene's dark backdrop. Run by hand with PE_MENU_PREVIEW set to a folder.
+    #[test]
+    #[ignore = "writes files; run by hand with PE_MENU_PREVIEW set"]
+    fn lag_readout_preview() {
+        let Ok(dir) = std::env::var("PE_MENU_PREVIEW") else { return };
+        let save = |name: &str, img: &OverlayImage| {
+            let mut rgb = Vec::with_capacity(img.rgba.len());
+            for px in img.rgba.chunks(4) {
+                let a = px[3] as f32 / 255.0;
+                let bg = [13.0, 23.0, 36.0];
+                rgb.extend((0..3).map(|k| (px[k] as f32 * a + bg[k] * (1.0 - a)).round() as u8));
+                rgb.push(255);
+            }
+            let f = std::fs::File::create(format!("{dir}/{name}.png")).unwrap();
+            let mut e = png::Encoder::new(std::io::BufWriter::new(f), img.width, img.height);
+            e.set_color(png::ColorType::Rgba);
+            e.write_header().unwrap().write_image_data(&rgb).unwrap();
+        };
+        let panel = |lines: &[&str], tones: &[Tone]| {
+            let spec =
+                PanelSpec { title: None, buttons: Vec::new(), lines: lines.iter().map(|l| l.to_string()).collect() };
+            render_toned(&spec, tones, None, None)
+        };
+        let good = ["90 fps", "60 TPS", "4.1 MSPT", "sim busy 24%", "2 ticks behind", "input delay 33 ms"];
+        save("lag-good", &panel(&good, &[Tone::Plain, Tone::Good, Tone::Good, Tone::Good, Tone::Good, Tone::Good]));
+        let bad = [
+            "45 fps",
+            "45 TPS",
+            "26.0 MSPT",
+            "sim busy 97%",
+            "41 ticks behind",
+            "input delay 230 ms",
+            "unconfirmed 12.5 s",
+        ];
+        save("lag-bad", &panel(&bad, &[Tone::Plain, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad]));
+        let mixed = [
+            "72 fps",
+            "57 TPS",
+            "12.3 MSPT",
+            "sim busy 71%",
+            "8 ticks behind",
+            "input delay 117 ms",
+            "unconfirmed 3.4 s",
+        ];
+        save(
+            "lag-fair",
+            &panel(&mixed, &[Tone::Plain, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair]),
+        );
+    }
+
     #[test]
     fn the_layout_stacks_title_buttons_and_lines() {
         let l = layout(&spec());
