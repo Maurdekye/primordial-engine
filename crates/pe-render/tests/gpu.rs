@@ -11,19 +11,12 @@ use pe_render::gpu::{AdapterChoice, ContextError, GpuContext};
 use pe_render::labels::place_labels;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, HIGHLIGHT_COLOR, RenderSettings, Renderer, Scene};
+use pe_render::testing::TestRenderer;
 use pe_seams::{Appearance, ObjectId, Offset, Pos, Shape};
 
-fn renderer() -> Option<Renderer> {
-    match GpuContext::headless(AdapterChoice::SoftwareOnly) {
-        Ok(ctx) => {
-            eprintln!("adapter: {}", ctx.describe());
-            Some(Renderer::new(ctx, RenderSettings::default()))
-        }
-        Err(e) => {
-            eprintln!("SKIPPED: no software adapter ({e})");
-            None
-        }
-    }
+/// One test's device at a time (pe_render::testing: WARP crashes with two at once).
+fn renderer() -> Option<TestRenderer> {
+    TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())
 }
 
 fn at(base: Pos, d: [f64; 3]) -> Pos {
@@ -245,15 +238,17 @@ fn gpu_time_arrives_from_timestamps() {
     };
     let first = r.render_views(&s, &[eye()]);
     assert_eq!(first.gpu_ms, None, "a reading before any timed frame finished");
+    // Bounded by time, not frames: on WARP with the machine loaded, 200 frames at 5 ms apart weren't always enough
+    // (one failure in 160 runs with four copies of this binary at once, 2026-11-28).
     let mut got = None;
-    for _ in 0..200 {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while got.is_none() && std::time::Instant::now() < until {
         got = r.render_views(&s, &[eye()]).gpu_ms;
-        if got.is_some() {
-            break;
+        if got.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
-    let ms = got.expect("no GPU time within 200 frames");
+    let ms = got.expect("no GPU time within 10 s of frames");
     assert!(ms > 0.0 && ms < 2000.0, "implausible GPU time {ms} ms");
     eprintln!("gpu time {ms:.3} ms");
 }

@@ -181,6 +181,9 @@ mod tests {
     /// itself skipped and passes, as pe-render's GPU tests do.
     #[test]
     fn the_ball_pit_is_captured_headless_through_a_software_adapter() {
+        // The probe's device, then the capture thread's: one at a time with any other headless test's (WARP crashes
+        // with two at once, pe_render::testing).
+        let _one = pe_render::testing::one_device_at_a_time();
         if let Err(e) = GpuContext::headless(AdapterChoice::SoftwareOnly) {
             eprintln!("skipped: no software adapter ({e:?})");
             return;

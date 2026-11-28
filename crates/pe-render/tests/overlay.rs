@@ -11,26 +11,19 @@ use std::time::Duration;
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
-use pe_render::gpu::{AdapterChoice, GpuContext};
+use pe_render::gpu::AdapterChoice;
 use pe_render::notices::{Line, Panel, PanelSettings, head_of, strip, window_overlay, window_text_px};
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene, StereoTarget};
+use pe_render::testing::TestRenderer;
 use pe_render::wgpu;
 use pe_seams::{Appearance, HostTime, ObjectId, Offset, Pos, Shape};
 
 const SIZE: [u32; 2] = [320, 180];
 
-fn renderer(settings: RenderSettings) -> Option<Renderer> {
-    match GpuContext::headless(AdapterChoice::SoftwareOnly) {
-        Ok(ctx) => {
-            eprintln!("adapter: {}", ctx.describe());
-            Some(Renderer::new(ctx, settings))
-        }
-        Err(e) => {
-            eprintln!("SKIPPED: no software adapter ({e})");
-            None
-        }
-    }
+/// One test's device at a time (pe_render::testing: WARP crashes with two at once).
+fn renderer(settings: RenderSettings) -> Option<TestRenderer> {
+    TestRenderer::new(AdapterChoice::SoftwareOnly, settings)
 }
 
 fn at(d: [f64; 3]) -> Pos {

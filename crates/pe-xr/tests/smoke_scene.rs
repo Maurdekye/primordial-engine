@@ -7,8 +7,9 @@
 
 use std::time::Duration;
 
-use pe_render::gpu::{AdapterChoice, GpuContext};
+use pe_render::gpu::AdapterChoice;
 use pe_render::scene::{RenderSettings, Renderer, Scene, StereoTarget};
+use pe_render::testing::TestRenderer;
 use pe_render::wgpu;
 use pe_seams::{Pos, RigPose, RigTransform};
 use pe_xr::backend::{EyePose, Fov};
@@ -16,17 +17,9 @@ use pe_xr::binding;
 
 const SIZE: [u32; 2] = [160, 176];
 
-fn renderer() -> Option<Renderer> {
-    match GpuContext::headless(AdapterChoice::SoftwareOnly) {
-        Ok(ctx) => {
-            eprintln!("adapter: {}", ctx.describe());
-            Some(Renderer::new(ctx, RenderSettings { multiview: false, ..Default::default() }))
-        }
-        Err(e) => {
-            eprintln!("SKIPPED: no software adapter ({e})");
-            None
-        }
-    }
+/// One test's device at a time (pe_render::testing: WARP crashes with two at once).
+fn renderer() -> Option<TestRenderer> {
+    TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings { multiview: false, ..Default::default() })
 }
 
 fn texture(r: &Renderer, format: wgpu::TextureFormat) -> wgpu::Texture {

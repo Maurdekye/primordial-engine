@@ -11,31 +11,24 @@ use std::time::Duration;
 use glam::{DQuat, DVec3};
 use pe_render::DisplayHand;
 use pe_render::camera::{Camera, DepthRange, Fov};
-use pe_render::gpu::{AdapterChoice, GpuContext};
+use pe_render::gpu::AdapterChoice;
 use pe_render::hands::markers;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene, StereoTarget};
+use pe_render::testing::TestRenderer;
 use pe_render::wgpu;
 use pe_seams::{Appearance, ObjectId, Offset, Pos, RigPose, RigTransform, Shape};
 
 const SIZE: [u32; 2] = [192, 160];
 
-fn renderer(settings: RenderSettings) -> Option<Renderer> {
+fn renderer(settings: RenderSettings) -> Option<TestRenderer> {
     let choice = if std::env::var("PE_RENDER_TEST_HARDWARE").as_deref() == Ok("1") {
         AdapterChoice::Any
     } else {
         AdapterChoice::SoftwareOnly
     };
-    match GpuContext::headless(choice) {
-        Ok(ctx) => {
-            eprintln!("adapter: {}", ctx.describe());
-            Some(Renderer::new(ctx, settings))
-        }
-        Err(e) => {
-            eprintln!("SKIPPED: no software adapter ({e})");
-            None
-        }
-    }
+    // One test's device at a time (pe_render::testing: WARP crashes with two at once).
+    TestRenderer::new(choice, settings)
 }
 
 fn at(d: [f64; 3]) -> Pos {
@@ -202,23 +195,23 @@ fn only_the_extent_is_drawn() {
 /// adapter). WARP under FXC has none, so it skips there.
 #[test]
 fn multiview_draws_what_two_passes_draw() {
-    let Some(mut one) = renderer(RenderSettings::default()) else { return };
-    if !one.multiview_available(one.settings().msaa) {
-        eprintln!("SKIPPED: the software adapter has no multiview (with MSAA)");
-        return;
-    }
-    let Some(mut two) = renderer(RenderSettings { multiview: false, ..Default::default() }) else { return };
     let (s, eyes) = scene();
-    let a = texture(&one, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
+    // One renderer after the other: a test holds one headless device at a time (pe_render::testing).
+    let multiview = {
+        let Some(mut one) = renderer(RenderSettings::default()) else { return };
+        if !one.multiview_available(one.settings().msaa) {
+            eprintln!("SKIPPED: the software adapter has no multiview (with MSAA)");
+            return;
+        }
+        let a = texture(&one, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
+        one.render_stereo(&s, eyes, &StereoTarget { color: &a, depth: None, extent: SIZE });
+        [0, 1].map(|l| read_layer(&one, &a, l, wgpu::TextureAspect::All))
+    };
+    let Some(mut two) = renderer(RenderSettings { multiview: false, ..Default::default() }) else { return };
     let b = texture(&two, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
-    one.render_stereo(&s, eyes, &StereoTarget { color: &a, depth: None, extent: SIZE });
     two.render_stereo(&s, eyes, &StereoTarget { color: &b, depth: None, extent: SIZE });
-    for l in 0..2 {
-        assert_eq!(
-            read_layer(&one, &a, l, wgpu::TextureAspect::All),
-            read_layer(&two, &b, l, wgpu::TextureAspect::All),
-            "layer {l} differs"
-        );
+    for (l, layer) in multiview.iter().enumerate() {
+        assert_eq!(layer, &read_layer(&two, &b, l as u32, wgpu::TextureAspect::All), "layer {l} differs");
     }
 }
 

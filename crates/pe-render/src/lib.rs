@@ -40,6 +40,8 @@ pub mod pose;
 pub mod present;
 pub mod rig;
 pub mod scene;
+#[doc(hidden)]
+pub mod testing;
 pub mod window;
 
 pub use pe_seams;
