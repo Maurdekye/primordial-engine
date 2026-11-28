@@ -15,8 +15,9 @@ The Windows side of the friend test: this PC opens the session in VR, and the fr
    Private); a "blocked" Public network beside it is fine.
 3. **The network:** both machines on the same Tailscale network (or LAN).
 4. **Sound:** collisions play spatial sound through Valve's Steam Audio (`phonon.dll`, with its licence and
-   notices, is in this folder), on Windows' default output device. Without one the program runs silent;
-   `steam-audio.txt` in the logs says why.
+   notices, is in this folder), on Windows' default output device, in the headset and `-Window` runs; a
+   `-Headless` run is silent. Without an output device the program runs silent; `steam-audio.txt` in the logs
+   says why. `$env:PE_STEAM_AUDIO_AUDIBLE = '0'` before the launcher turns sound off.
 
 ## Starting
 

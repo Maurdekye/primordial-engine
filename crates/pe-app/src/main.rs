@@ -619,7 +619,7 @@ fn main() {
     let host = clock::shared();
     let slot = Arc::new(FrameSlot::new());
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let audio_trial = steam_audio::AudioTrial::from_env();
+    let audio_trial = steam_audio::AudioTrial::from_env(headless);
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let audio = audio_trial.as_ref().map(steam_audio::AudioTrial::publisher);
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.

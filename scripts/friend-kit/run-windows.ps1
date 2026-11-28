@@ -112,10 +112,9 @@ Remove-Item Env:CARGO -ErrorAction SilentlyContinue
 $argv = @()
 if (-not $Headless -and -not $Window) {
     $argv += '--vr'
-    # Steam Audio writes silence unless asked: audible only for the headset run, not for -Headless or -Window checks
-    # (@audio-eval's kit contract).
-    if (-not $env:PE_STEAM_AUDIO_AUDIBLE) { $env:PE_STEAM_AUDIO_AUDIBLE = '1' }
 }
+# Sound: pe-app plays it in the headset and -Window runs and writes silence in a -Headless one, saying so (user
+# ruling for v0.1.1, replacing the headset-only kit contract). $env:PE_STEAM_AUDIO_AUDIBLE = '0' turns it off.
 if ($Headless) { $argv += '--headless' }
 # The friend test's plane, also when joining (pe-app ignores it there), so the menu's relaunches keep it.
 if (-not ($Rest -contains '--preset')) { $argv += @('--preset', 'plane') }

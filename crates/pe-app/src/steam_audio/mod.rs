@@ -59,7 +59,9 @@ pub(crate) struct AudioTrial {
 }
 
 impl AudioTrial {
-    pub(crate) fn from_env() -> Option<Self> {
+    /// `headless` sets the default loudness: a desktop or headset run plays sound, a headless run writes silence
+    /// (user ruling, v0.1.1). `PE_STEAM_AUDIO_AUDIBLE=1` or `=0` overrides it either way.
+    pub(crate) fn from_env(headless: bool) -> Option<Self> {
         let lib = std::env::var_os("PE_STEAM_AUDIO_LIB")?;
         let mut log = std::env::var_os("PE_STEAM_AUDIO_LOG").and_then(|path| match File::create(path) {
             Ok(file) => Some(file),
@@ -68,7 +70,7 @@ impl AudioTrial {
                 None
             }
         });
-        match Self::start(&PathBuf::from(lib), &mut log) {
+        match Self::start(&PathBuf::from(lib), headless, &mut log) {
             Ok(mut trial) => {
                 trial.log = log;
                 Some(trial)
@@ -84,7 +86,7 @@ impl AudioTrial {
         self.publish.clone()
     }
 
-    fn start(path: &Path, log: &mut Option<File>) -> Result<Self, Box<dyn Error>> {
+    fn start(path: &Path, headless: bool, log: &mut Option<File>) -> Result<Self, Box<dyn Error>> {
         let path = verified_library(path)?;
         let fixture = std::env::var("PE_STEAM_AUDIO_FIXTURE").ok();
         let synthetic_count = fixture.as_deref().unwrap_or("0").parse::<usize>()?;
@@ -92,7 +94,7 @@ impl AudioTrial {
             return Err("PE_STEAM_AUDIO_FIXTURE must be between 0 and 512".into());
         }
         let voice_cap = DEFAULT_VOICE_CAP.max(synthetic_count);
-        let audible = std::env::var_os("PE_STEAM_AUDIO_AUDIBLE").is_some_and(|s| s == "1");
+        let (audible, silent_why) = loudness(std::env::var_os("PE_STEAM_AUDIO_AUDIBLE").as_deref(), headless);
         let host = cpal::default_host();
         let device = output_device(&host)?;
         let description = device.description()?;
@@ -151,7 +153,26 @@ impl AudioTrial {
                 host.id()
             ),
         );
+        if let Some(why) = silent_why {
+            // Say why a run is quiet, so a tester doesn't take it for a broken output (v0.1.0's "no sound" report).
+            emit(log, &format!("steam audio: silent for this run: {why}"));
+        }
         Ok(Self { stream: Some(stream), publish, metrics, log: None })
+    }
+}
+
+/// Whether the stream plays, and if not, why: `PE_STEAM_AUDIO_AUDIBLE=1` or `=0` decides; otherwise only a headless run
+/// is silent. Any other value is ignored.
+fn loudness(var: Option<&std::ffi::OsStr>, headless: bool) -> (bool, Option<&'static str>) {
+    match var.and_then(|v| v.to_str()) {
+        Some("1") => (true, None),
+        Some("0") => (false, Some("PE_STEAM_AUDIO_AUDIBLE=0")),
+        Some(_) if headless => {
+            (false, Some("a --headless run (PE_STEAM_AUDIO_AUDIBLE is not 0 or 1, so it is ignored)"))
+        }
+        Some(_) => (true, None),
+        None if headless => (false, Some("a --headless run (PE_STEAM_AUDIO_AUDIBLE=1 turns sound on)")),
+        None => (true, None),
     }
 }
 
@@ -426,4 +447,22 @@ fn frame_period(frames: usize) -> Duration {
 
 fn micros(t: Duration) -> f64 {
     t.as_secs_f64() * 1e6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loudness;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn desktop_runs_play_and_headless_runs_are_silent_unless_the_variable_says_otherwise() {
+        assert!(loudness(None, false).0, "a desktop or headset run plays by default");
+        assert!(!loudness(None, true).0, "a headless run is silent by default");
+        assert!(loudness(None, true).1.is_some(), "and says why");
+        assert!(loudness(Some(OsStr::new("1")), true).0, "=1 turns a headless run on");
+        let off = loudness(Some(OsStr::new("0")), false);
+        assert!(!off.0 && off.1.is_some(), "=0 turns a desktop run off and says why");
+        assert!(loudness(Some(OsStr::new("yes")), false).0, "another value keeps the default");
+        assert!(!loudness(Some(OsStr::new("yes")), true).0);
+    }
 }
