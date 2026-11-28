@@ -483,6 +483,62 @@ pub struct LogicReport {
     pub written: Vec<(ComponentId, ObjectId)>,
     /// Faulting assets with their fault's code, in order.
     pub faults: Vec<(AssetId, u8)>,
+    /// What each script of the stage touched and read, for re-solve step 4's reach: in the order the scripts ran,
+    /// one per script that is bound to some object (faulted and skipped ones included).
+    pub scripts: Vec<ScriptTouch>,
+}
+
+/// Adds to each of `report.scripts`' reads what [`World::after_logic`] reads for the script's commands, from the
+/// stage-start store `start` and the store after the stage `end`: the ancestors of each spawner of an object it
+/// created (the new object's `SimSize`), and the stage-start parent of each object it removed, with that parent's
+/// children (the tombstone's place). Then each script's reads are sorted, deduplicated and kept apart from its
+/// touched objects.
+pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
+    for t in &mut report.scripts {
+        let mut reads: BTreeSet<ObjectId> = t.reads.iter().copied().collect();
+        let has = |o: &ObjectId| t.touched.binary_search(o).is_ok();
+        for (id, spawner) in &report.created {
+            if has(id) {
+                let mut at = end.parent(*spawner);
+                while let Some(p) = at {
+                    reads.insert(p);
+                    at = end.parent(p);
+                }
+            }
+        }
+        for d in &report.removed {
+            if has(d)
+                && let Some(p) = start.parent(*d)
+            {
+                reads.insert(p);
+                reads.extend(start.children(p));
+            }
+        }
+        t.reads = reads.into_iter().filter(|o| !has(o)).collect();
+    }
+}
+
+/// What one script touched and read in one logic stage, for re-solve step 4's reach (logic.md 3.5a).
+/// Not world state, never hashed.
+///
+/// The reach's rule (pe-replica's): a script with `reads_other` and a non-empty `touched` makes the replay full.
+/// Otherwise, if `touched` or `reads` meets the reach in either history, `touched` joins the reach; `reads` never
+/// joins it itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptTouch {
+    pub script: AssetId,
+    /// Some system of the script that has bound objects this stage declares a non-empty `reads_other`
+    /// (`pe.get`, `pe.query_near`, other objects' `pe.Pose`): it may read any object.
+    pub reads_other: bool,
+    /// Sorted, deduplicated: the bound objects of every system of the stage, including systems that were skipped
+    /// (the script is faulted, or faulted earlier this frame), and every object its commands named or changed:
+    /// creates, destroy targets, and what a destroy removed or orphaned.
+    pub touched: Vec<ObjectId>,
+    /// Sorted, deduplicated, disjoint from `touched`: objects whose state the stage read without binding or
+    /// changing them: the ancestors of objects whose `pe.Pose` was read, of destroy targets (an orphan keeps its
+    /// world pose) and of spawners (a created object's `SimSize`); a removed root's parent and its children (the
+    /// tombstone's place); and the whole subtree of a refused destroy.
+    pub reads: Vec<ObjectId>,
 }
 
 /// What a re-key does or would do (7.9): the objects it moves rows on, the row count, the losses and the objects
@@ -841,6 +897,40 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `stage_reads` adds what `after_logic` reads for a script's commands: the spawner's ancestors (the created
+    /// object's `SimSize`) and the removed object's stage-start parent and siblings (the tombstone's place), keeps them
+    /// apart from the touched objects, and adds nothing to a script that neither created nor removed.
+    #[test]
+    fn stage_reads_add_the_spawners_ancestors_and_the_tombstones_neighbours() {
+        let o = ObjectId::from_u128;
+        let mut start = SimStore::new(Arc::new(pe_sim::Registry::new()), 1);
+        for k in 1..=6 {
+            start.create(o(k)).unwrap();
+        }
+        // 1 > 2 > 3, the spawner; 4 > {5, 6}, and 5 is removed.
+        for (child, parent) in [(2, 1), (3, 2), (5, 4), (6, 4)] {
+            start.set_parent(o(child), Some(o(parent)), None).unwrap();
+        }
+        let mut end = start.clone();
+        end.create(o(7)).unwrap();
+        end.destroy(o(5)).unwrap();
+        let script = |k: u8, touched: Vec<ObjectId>, reads: Vec<ObjectId>| ScriptTouch {
+            script: [k; 32],
+            reads_other: false,
+            touched,
+            reads,
+        };
+        let mut report = LogicReport {
+            created: vec![(o(7), o(3))],
+            removed: vec![o(5)],
+            scripts: vec![script(1, vec![o(3), o(5), o(7)], vec![o(9)]), script(2, vec![o(6)], vec![])],
+            ..LogicReport::default()
+        };
+        stage_reads(&start, &end, &mut report);
+        assert_eq!(report.scripts[0].reads, [o(1), o(2), o(4), o(6), o(9)]);
+        assert_eq!(report.scripts[1].reads, []);
+    }
 
     fn pending() -> PendingCommit {
         let (a, b, c) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));

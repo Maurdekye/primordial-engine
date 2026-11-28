@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use pe_core::{Frame, Hash, LineId, ObjectId, Offset, Pos};
 use pe_logic::manifest::Manifest;
 use pe_logic::pose;
-use pe_logic::run::{self, EngineComponent, Loaded, Logic, RunSettings, StageCtx, StageReport};
+use pe_logic::run::{self, EngineComponent, Loaded, Logic, RunSettings, StageCtx, StageReport, Touch};
 use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::{Access, Stage};
 use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore, Transform};
@@ -414,4 +414,35 @@ fn the_sdk_pose_is_the_runners_layout_and_its_id_is_free() {
     // No component of the world's registry uses the id the runner reserves for it.
     let world = pe_world::components::engine_registry();
     assert!(world.get(pose::ID).is_none());
+}
+
+/// A system that binds `pe.Pose` reads its objects' ancestors' Transforms, which needn't be bound: re-solve step 4's
+/// report lists them as reads (not touched), and a system that doesn't bind it lists none. Red control: without the
+/// ancestor walk the post-physics reads are empty, and this fails.
+#[test]
+fn a_pose_reader_reports_its_objects_ancestors_as_reads() {
+    big_stack(|| {
+        let mut w = World::new();
+        let at = |p: [f64; 3]| transform([0; 3], p, [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+        // An untagged grandparent and parent: the script isn't attached to them.
+        let (g, p) = (ObjectId::from_u128(50), ObjectId::from_u128(51));
+        for (o, x) in [(g, 1.0), (p, 2.0)] {
+            w.store.create(o).unwrap();
+            w.store.insert(o, at([x, 0.0, 0.0])).unwrap();
+        }
+        w.store.set_parent(p, Some(g), None).unwrap();
+        let a = w.object(2, &[("Where", where_row([0.0; 3], [0.0; 3]))]);
+        w.store.insert(a, at([0.0, 1.0, 0.0])).unwrap();
+        w.store.set_parent(a, Some(p), None).unwrap();
+        let lone = w.object(3, &[("Where", where_row([0.0; 3], [0.0; 3]))]);
+        w.store.insert(lone, at([5.0, 0.0, 0.0])).unwrap();
+
+        let (pre, post) = w.frame(1);
+        assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+        let touch =
+            |reads: Vec<ObjectId>| vec![Touch { script: KEY, reads_other: false, touched: vec![a, lone], reads }];
+        // `walk` binds Where and Transform; `locate` binds pe.Pose too.
+        assert_eq!(pre.touches, touch(vec![]));
+        assert_eq!(post.touches, touch(vec![g, p]));
+    });
 }

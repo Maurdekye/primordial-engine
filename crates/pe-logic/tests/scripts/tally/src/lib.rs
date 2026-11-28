@@ -210,7 +210,44 @@ pe_sdk::system! {
     }
 }
 
+pe_sdk::component! {
+    /// Bound by `nosy`, which declares Counter in `reads_other`.
+    pub struct Nosy { n: u32 }
+}
+
+/// Declares Counter in `reads_other` (it may read other objects' counters) and does nothing: re-solve step 4's flag
+/// for a script that reads beyond its bound objects (logic.md 3.5a). `system!` declares no `reads_other` yet.
+pub mod nosy {
+    use super::{Counter, Nosy};
+    use pe_sdk::component::Component;
+    use pe_sdk::guest::{Batch, BatchArea, System};
+    use pe_sdk::layout::{Access, Stage, status};
+    use pe_sdk::manifest::SystemInfo;
+
+    const DECLARED: SystemInfo = SystemInfo {
+        name: "nosy",
+        stage: Stage::PostPhysics,
+        bound: &[(<Nosy as Component>::NAME, Access::Read)],
+        reads_other: &[<Counter as Component>::NAME],
+        emits: &[],
+        creates: false,
+    };
+
+    pub const SYSTEM: System = System { info: DECLARED, run };
+
+    fn run(area: BatchArea<'_>) -> i32 {
+        let declared = DECLARED;
+        match Batch::new(area, &declared, &[<Nosy as Component>::SIZE]) {
+            Ok(mut b) => b.finish(),
+            Err(s) => return s,
+        }
+        status::OK
+    }
+}
+
 pe_sdk::script!(
-    components: [Counter, Doubled, Spawner, Child, Dice, Trouble, Sneak, Peeked, Wide, pe_sdk::engine::Light, Beacon],
-    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon],
+    components: [
+        Counter, Doubled, Spawner, Child, Dice, Trouble, Sneak, Peeked, Wide, pe_sdk::engine::Light, Beacon, Nosy
+    ],
+    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy],
 );

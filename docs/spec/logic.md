@@ -295,6 +295,30 @@ into the module, so they are the same bytes on every machine [I; to check with t
   that the result equals the sequential order exactly, which a dependency graph built from the manifests gives
   [I].
 
+### 3.5a What a stage reports for re-solve step 4
+
+Re-solve step 4 replays only the objects a change reaches (step 4's design d2, L2). A script call's outputs depend only
+on its bound rows, the frame, the seed, and the objects listed below. So each stage reports, per script bound to some
+object, in run order (pe-logic `StageReport::touches`, pe-world `ScriptTouch`, pe-replica `LogicFx::scripts`). It is not
+world state.
+
+- **`touched`**: every system's bound objects. This includes systems that didn't run because the script is faulted,
+  or faulted earlier in the frame, since whether a script is faulted can differ between two histories. It also
+  includes every object the commands named or changed: creates, destroy targets (also one already gone, or one whose
+  tag check faulted the call), and what a destroy removed or orphaned. A faulted call's targets stay in it.
+- **`reads`**: what was read without being bound or changed:
+  - the ancestors of objects whose `pe.Pose` a system bound (the pose composes every ancestor's `Transform`);
+  - the ancestors of destroy targets (an orphan keeps its world pose);
+  - the whole subtree of every destroy, refused ones included (the tag and the guard);
+  - the spawner's ancestors (the new object's `SimSize`, pe-world);
+  - a removed root's stage-start parent and its children (the tombstone's place, pe-world).
+- **`reads_other`**: some system with bound objects declares a non-empty `reads_other`. Every host path that reads
+  another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list
+  reads no other object.
+- **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
+  built: per-player fields read by a shared script (7.1), and a shared script's reads of a player's tracking. When
+  they land, they set the flag, or are listed in `reads`.
+
 ### 3.6 Faults
 
 Every trap is deterministic under section 5: fuel, call depth, `unreachable`, an out-of-bounds access, an integer
