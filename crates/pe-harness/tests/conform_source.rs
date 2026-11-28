@@ -23,7 +23,7 @@ use pe_harness::kvrep::{KvSeamReplica, payload};
 use pe_harness::lockstep::LockstepAgreement;
 use pe_harness::net::{LinkCfg, Loss, NodeId};
 use pe_harness::props::{self, Prop, Violation};
-use pe_harness::seamnode::{SeamNode, agree_config};
+use pe_harness::seamnode::{SeamNode, agree_config, trace_seq};
 use pe_harness::sim::{NodeFault, Run, Scenario, reference_log, replay, run};
 use pe_harness::trace::Ev;
 use pe_seams::test_util::{EntryBuilder, TestKeys};
@@ -301,4 +301,36 @@ fn p15_bites_on_a_frame_dropped_above_kept_from() {
     let r = run(&sc, nodes);
     let vs = props::p15_source_contract(&r.trace);
     assert!(vs.iter().any(|v| v.detail.contains("frame 20 is at or above kept_from")), "{vs:#?}");
+}
+
+#[test]
+fn pe_agree_reports_the_reason_for_a_kept_void() {
+    let keys = TestKeys::new(43, 4);
+    let author = keys.sorted_keys()[3];
+    let member = (0..4).find(|&i| keys.key(i) == author).expect("member 4's key");
+    let mut chain = EntryBuilder::new(&keys, member);
+    // Send both entries before the first cut. The second is below the first's stamp,
+    // but its own frame is still retained when the cut voids it.
+    let edit = |value| payload(&[Op::Set { obj: OBJ, field: 0, value }]);
+    let first = chain.next(Class::Edit, Frame(2), edit(1));
+    let back_stamped = chain.next(Class::Edit, Frame(1), edit(2));
+    let mut sc = Scenario::new(43, 2 * SEC);
+    for to in 1..=4 {
+        for entry in [&first, &back_stamped] {
+            sc = sc.fault(NodeFault::Send { from: 4, to, at: frame_at(1), bytes: agree_frame(entry) });
+        }
+    }
+    sc.faulty.insert(4);
+    let r = run(&sc, agree_nodes(&keys, 4, true));
+    let voided = trace_seq(&back_stamped.id());
+    for node in 1..=3 {
+        assert!(
+            r.trace
+                .of(node)
+                .any(|x| matches!(x.ev, Ev::Voided { entry, .. } if entry.author == 4 && entry.seq == voided)),
+            "member {node} saw no void for the back-stamped entry"
+        );
+    }
+    let violations = props::p15_source_contract(&r.trace);
+    assert!(violations.is_empty(), "{violations:#?}");
 }

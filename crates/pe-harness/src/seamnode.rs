@@ -148,7 +148,7 @@ pub struct SeamNode<A: Agreement, R: NodeReplica = KvSeamReplica> {
     /// its own and every valid one delivered to it. `None` turns the hold checks of P15 off.
     decode: Option<EntryDecoder>,
     held: BTreeSet<(ChainId, u64)>,
-    held_ids: BTreeSet<pe_seams::EntryRef>,
+    held_stamps: BTreeMap<pe_seams::EntryRef, Frame>,
     voided: BTreeSet<pe_seams::EntryRef>,
     /// Frames below the final frame whose `entries_at` P15 has checked.
     checked_to: u64,
@@ -173,8 +173,6 @@ pub struct SeamNode<A: Agreement, R: NodeReplica = KvSeamReplica> {
     /// Cuts reported final whose entries this member doesn't hold yet (`final_entries` answers `None`), in order,
     /// with their roots. pe-agree reports a cut final before its entries arrive; the lockstep mock never does.
     pending_final: std::collections::VecDeque<(CutRef, pe_seams::Hash)>,
-    /// Whether `void_reason` may answer `None` for a voided entry: pe-agree, until it implements S2 v1.5's method.
-    void_reason_missing_ok: bool,
     /// S3's `entries_for_cut` answers for each cut handed over in `wants_roots`, frame by frame from the last absorbed
     /// final cut up to the cut's frame, as entry ids in order: P15 holds them to the final log if the cut goes final.
     answers: BTreeMap<CutRef, Vec<(u64, Vec<pe_seams::EntryRef>)>>,
@@ -245,8 +243,6 @@ impl<R: NodeReplica> SeamNode<pe_agree::Node, R> {
         let genesis = cfg.genesis.at;
         let agree = pe_agree::Node::new(cfg, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
         let mut node = SeamNode::over(agree, keys, i, genesis, replica, rate, agree_entries);
-        // TODO(harness-eng): drop once pe-agree implements `void_reason` (world-chunks).
-        node.void_reason_missing_ok = true;
         node.counter = Some(("shared_cuts", |a| a.core().shared_cuts()));
         node
     }
@@ -283,7 +279,7 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
             self_test: SelfTest::NotRun,
             decode: Some(decode),
             held: BTreeSet::new(),
-            held_ids: BTreeSet::new(),
+            held_stamps: BTreeMap::new(),
             voided: BTreeSet::new(),
             checked_to: 0,
             kept_seen: 0,
@@ -297,7 +293,6 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
             last_view: None,
             finals: None,
             pending_final: std::collections::VecDeque::new(),
-            void_reason_missing_ok: false,
             answers: BTreeMap::new(),
             final_ids: BTreeMap::new(),
             counter: None,
@@ -354,7 +349,7 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
         let entry = b.next_unsigned(class, stamp, payload);
         if let Ok(signed) = self.agree.submit(entry) {
             self.held.insert((signed.entry.chain, signed.entry.seq));
-            self.held_ids.insert(signed.id());
+            self.held_stamps.insert(signed.id(), signed.entry.stamp);
             self.builder = b;
         }
     }
@@ -595,7 +590,8 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
                 }
                 AgreeEvent::Voided { entry, author, reason, cut } => {
                     self.voided.insert(entry);
-                    if self.decode.is_some() && !self.held_ids.contains(&entry) {
+                    let stamp = self.held_stamps.get(&entry);
+                    if self.decode.is_some() && stamp.is_none() {
                         // A verdict on an entry this member does not hold (S3 v1.1, per member).
                         let detail = format!("void of an entry not held, under cut {}", cut.height);
                         self.events.push(Ev::Breach { rule: "verdict", detail });
@@ -606,11 +602,10 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
                         let detail = format!("void under cut {} after that cut was reported final", cut.height);
                         self.events.push(Ev::Breach { rule: "void_order", detail });
                     }
-                    // S2 v1.5: `void_reason` answers the reason the void was reported with. pe-agree doesn't implement
-                    // it yet (`void_reason_missing_ok`, world-chunks): it may answer `None`, never
-                    // another reason.
+                    // The source must return the reported reason while it keeps the entry's frame (S2 v1.6).
                     let said = self.agree.void_reason(&entry);
-                    if said != Some(reason) && !(said.is_none() && self.void_reason_missing_ok) {
+                    let frame_trimmed = stamp.is_some_and(|&frame| frame < self.agree.kept_from());
+                    if said != Some(reason) && !(said.is_none() && frame_trimmed) {
                         let detail = format!("void_reason answers {said:?} for an entry voided {reason:?}");
                         self.events.push(Ev::Breach { rule: "void_reason", detail });
                     }
@@ -692,7 +687,7 @@ impl<A: Agreement, R: NodeReplica> NodeUnderTest for SeamNode<A, R> {
         {
             for e in d(bytes) {
                 self.held.insert((e.entry.chain, e.entry.seq));
-                self.held_ids.insert(e.id());
+                self.held_stamps.insert(e.id(), e.entry.stamp);
             }
         }
         r
