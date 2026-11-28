@@ -573,31 +573,32 @@ mod tests {
             let spec = PanelSpec { lines: lines.iter().map(|l| l.to_string()).collect(), ..Default::default() };
             render_toned(&spec, tones, None, None)
         };
-        let good = ["90 fps", "60 TPS", "4.1 MSPT", "sim busy 24%", "2 ticks behind", "input delay 33 ms"];
+        let good = ["90 fps", "60 TPS", "4.1 MSPT", "24% sim busy", "2 ticks behind", "33 ms input delay"];
         save("lag-good", &panel(&good, &[Tone::Plain, Tone::Good, Tone::Good, Tone::Good, Tone::Good, Tone::Good]));
         let bad = [
             "45 fps",
-            "45 TPS",
-            "26.0 MSPT",
-            "sim busy 97%",
-            "41 ticks behind",
-            "input delay 230 ms",
-            "unconfirmed 12.5 s",
+            "45 TPS !",
+            "26.0 MSPT !",
+            "97% sim busy !",
+            "41 ticks behind !",
+            "230 ms input delay !",
+            "12.5 s unconfirmed !",
         ];
         save("lag-bad", &panel(&bad, &[Tone::Plain, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad]));
         let mixed = [
             "72 fps",
             "57 TPS",
             "12.3 MSPT",
-            "sim busy 71%",
+            "71% sim busy",
             "8 ticks behind",
-            "input delay 117 ms",
-            "unconfirmed 3.4 s",
+            "117 ms input delay",
+            "3.4 s unconfirmed",
         ];
         save(
             "lag-fair",
             &panel(&mixed, &[Tone::Plain, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair]),
         );
+        save("lag-stalled", &panel(&["90 fps", "sim stalled 3 s !"], &[Tone::Plain, Tone::Bad]));
     }
 
     #[test]
