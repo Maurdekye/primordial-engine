@@ -25,7 +25,7 @@ use pe_replica::reach::FullBecause;
 use pe_replica::reach_probe::{self, ReachStats, Red, ShadowSkip};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, ObjectId, Pos, SignedEntry};
+use pe_seams::{Class, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, ObjectId, Pos, Replica, SignedEntry};
 use pe_sim::{ComponentDesc, ComponentId};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::script::{script_component_id, tag_desc};
