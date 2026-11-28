@@ -73,6 +73,9 @@ pub struct Timed<'a> {
     /// The coalesced pose rollbacks ([`crate::coalesce`]): `advance` reads its source through them. The one place
     /// `Timed` changes what the replica sees: when it re-simulates, never what it steps.
     pub coalesce: Option<&'a mut crate::coalesce::Coalesce>,
+    /// A test's copy of the final log ([`crate::replay::FinalEntries`]), taken where `log` is.
+    #[cfg(test)]
+    pub(crate) entries: Option<&'a std::sync::Mutex<crate::replay::FinalEntries>>,
 }
 
 impl Replica for Timed<'_> {
@@ -120,6 +123,10 @@ impl Replica for Timed<'_> {
     fn finalize(&mut self, cut: &FinalCut, source: &mut dyn EntrySource) -> Finalized {
         if let Some(log) = &mut self.log {
             log.record(cut, &*source);
+        }
+        #[cfg(test)]
+        if let Some(entries) = self.entries {
+            entries.lock().expect("the final entries").record(cut, &*source);
         }
         let start = Instant::now();
         let f = self.inner.finalize(cut, source);
@@ -197,7 +204,7 @@ mod tests {
         let mut inner = ReplicaImpl::new(MockWorld::new(DomainId(0), rate), config).expect("a replica");
         let mut times = PhaseTimes::default();
         let served = [Hash::of("pe-app.test", b"served")];
-        Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None }.set_served(&served);
+        Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None }.set_served(&served);
         assert_eq!(inner.served(), served);
         assert_eq!(times, PhaseTimes::default(), "nothing to time");
     }

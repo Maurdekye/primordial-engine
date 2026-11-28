@@ -57,6 +57,39 @@ pub(crate) fn take_request() -> bool {
     REQUESTED.swap(false, Ordering::AcqRel)
 }
 
+/// A test's copy of one member's final log since frame 0, taken as [`ReplayLog::record`] takes it, at each finalize
+/// before the replica's `Cv` moves (agreement keeps its log only from `Cv`): `physics_workers_trial` checks that its
+/// runs sent the same entries.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct FinalEntries {
+    /// The newest final cut's frame taken.
+    pub(crate) last: Frame,
+    /// The final log before `last`, in agreed order, void entries left out.
+    pub(crate) entries: Vec<SignedEntry>,
+    /// The first frame agreement no longer kept when it was taken; nothing after it is taken.
+    pub(crate) gap: Option<Frame>,
+}
+
+#[cfg(test)]
+impl FinalEntries {
+    pub(crate) fn record(&mut self, fc: &FinalCut, source: &dyn EntrySource) {
+        if self.gap.is_some() || fc.cut.at.frame <= self.last {
+            return;
+        }
+        for f in self.last.0..fc.cut.at.frame.0 {
+            match source.entries_for_cut(&fc.cut, Frame(f)) {
+                Some(v) => self.entries.extend(v),
+                None => {
+                    self.gap = Some(Frame(f));
+                    return;
+                }
+            }
+        }
+        self.last = fc.cut.at.frame;
+    }
+}
+
 /// The opener's final log, kept as the session runs ([`ReplayLog::record`]).
 pub struct ReplayLog {
     genesis: Genesis,

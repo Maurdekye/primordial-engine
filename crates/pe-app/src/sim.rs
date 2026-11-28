@@ -476,15 +476,78 @@ pub struct HandStats {
 }
 
 /// Step 2's grasp questions (app.md 3.1), answered from the replica's present world: pe-world's pick and claims.
-struct WorldGrasps<'a>(&'a dyn Replica);
+struct WorldGrasps<'a> {
+    replica: &'a dyn Replica,
+    /// A test's pinned picks ([`PickPins`]).
+    #[cfg(test)]
+    pins: Option<&'a PickPins>,
+    /// A test's skewed picks ([`Sim::with_pick_skew`]).
+    #[cfg(test)]
+    skew: bool,
+}
 
 impl local::Grasps for WorldGrasps<'_> {
     fn pick(&self, author: MemberKey, hand: ObjectId, target: Pos, now: Frame) -> Option<ObjectId> {
-        crate::api::snapshot_of(self.0)?.pick_grab(now, author, hand, target)
+        let pick = || {
+            let world = crate::api::snapshot_of(self.replica)?;
+            let pick = world.pick_grab(now, author, hand, target);
+            // A skewed pick chooses another object in reach (5 cm aside), or nothing: the slower run of a contended
+            // machine, made the same every time (`physics_workers_trial`'s red control).
+            #[cfg(test)]
+            if self.skew {
+                let aside =
+                    [[0.05, 0.0, 0.0], [-0.05, 0.0, 0.0], [0.0, 0.0, 0.05], [0.0, 0.0, -0.05], [0.0, -0.05, 0.0]];
+                let other = (aside.iter())
+                    .filter_map(|d| target.checked_add(pe_seams::Offset(*d)).ok())
+                    .filter_map(|t| world.pick_grab(now, author, hand, t))
+                    .find(|o| Some(*o) != pick);
+                println!("SKEW pick at frame {}: {pick:?} -> {other:?}", now.0);
+                return other;
+            }
+            pick
+        };
+        #[cfg(test)]
+        if let Some(pins) = self.pins {
+            return pins.pick(author, hand, now, pick);
+        }
+        pick()
     }
 
     fn held(&self, hand: ObjectId, now: Frame) -> Vec<ObjectId> {
-        crate::api::snapshot_of(self.0).map_or_else(Vec::new, |s| s.held_by_hand(hand, now))
+        crate::api::snapshot_of(self.replica).map_or_else(Vec::new, |s| s.held_by_hand(hand, now))
+    }
+}
+
+/// A test's picks, recorded on a first run and repeated on the next ones (`physics_workers_trial`). A pick reads the
+/// replica's present world, how far it has stepped, so a slower run can pick from another prediction. In a session
+/// that is fine: the pick becomes a `Grab` entry that every member applies. A test that compares runs needs every run
+/// to send the same entries, so it pins the first run's picks.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct PickPins {
+    /// Set after the first run: picks repeat what it recorded.
+    pub(crate) repeat: AtomicBool,
+    /// Each pick by (author, hand, frame).
+    pub(crate) picks: std::sync::Mutex<BTreeMap<(MemberKey, ObjectId, u64), Option<ObjectId>>>,
+}
+
+#[cfg(test)]
+impl PickPins {
+    fn pick(
+        &self,
+        author: MemberKey,
+        hand: ObjectId,
+        now: Frame,
+        pick: impl FnOnce() -> Option<ObjectId>,
+    ) -> Option<ObjectId> {
+        let key = (author, hand, now.0);
+        let mut picks = self.picks.lock().expect("the pinned picks");
+        if self.repeat.load(Ordering::SeqCst) {
+            // A pick the first run never made (its close came at another frame) grabs nothing here either.
+            picks.get(&key).copied().flatten()
+        } else {
+            *picks.entry(key).or_insert_with(pick)
+        }
     }
 }
 
@@ -608,6 +671,15 @@ pub struct Sim {
     linked: Vec<MemberKey>,
     /// S3's events, kept for a test or a diagnostic (`with_event_log`); otherwise only counted.
     event_log: Option<Arc<std::sync::Mutex<Vec<AgreeEvent>>>>,
+    /// A test's pinned picks ([`Sim::with_pick_pins`]).
+    #[cfg(test)]
+    pick_pins: Option<Arc<PickPins>>,
+    /// A test's skewed picks ([`Sim::with_pick_skew`]).
+    #[cfg(test)]
+    pick_skew: bool,
+    /// A test's copy of the final log ([`Sim::with_final_entries`]).
+    #[cfg(test)]
+    final_entries: Option<Arc<std::sync::Mutex<crate::replay::FinalEntries>>>,
     /// pe-api's ports (app.md 3.1), with what this loop keeps for them.
     api: Option<ApiLoop>,
     /// The blob transport (W7, blobs.md): fetches by hash the blobs the world names and the store lacks.
@@ -1012,6 +1084,12 @@ impl Sim {
             expecting: Vec::new(),
             linked: Vec::new(),
             event_log: None,
+            #[cfg(test)]
+            pick_pins: None,
+            #[cfg(test)]
+            pick_skew: false,
+            #[cfg(test)]
+            final_entries: None,
             api: None,
             blobs: crate::blobs::BlobLoop::new(pe_blobs::Params::default()),
             leaving: Leaving::Staying,
@@ -1339,6 +1417,28 @@ impl Sim {
     /// Keep S3's events in `log` as well as counting them (a test's, or a diagnostic's: it grows without a bound).
     pub fn with_event_log(mut self, log: Arc<std::sync::Mutex<Vec<AgreeEvent>>>) -> Sim {
         self.event_log = Some(log);
+        self
+    }
+
+    /// A test's picks: recorded, or repeated ([`PickPins`]).
+    #[cfg(test)]
+    pub(crate) fn with_pick_pins(mut self, pins: Arc<PickPins>) -> Sim {
+        self.pick_pins = Some(pins);
+        self
+    }
+
+    /// A test's skewed picks: each pick this member makes chooses another object in reach, or nothing
+    /// (`physics_workers_trial`'s red control: pinned picks repeat the first run's, so they don't skew).
+    #[cfg(test)]
+    pub(crate) fn with_pick_skew(mut self) -> Sim {
+        self.pick_skew = true;
+        self
+    }
+
+    /// A test's copy of the final log, taken at each finalize ([`crate::replay::FinalEntries`]).
+    #[cfg(test)]
+    pub(crate) fn with_final_entries(mut self, entries: Arc<std::sync::Mutex<crate::replay::FinalEntries>>) -> Sim {
+        self.final_entries = Some(entries);
         self
     }
 
@@ -2179,7 +2279,13 @@ impl Sim {
                     &mut l.chain,
                     &mut l.grasp,
                     &*l.hands,
-                    &WorldGrasps(&*self.replica),
+                    &WorldGrasps {
+                        replica: &*self.replica,
+                        #[cfg(test)]
+                        pins: self.pick_pins.as_deref(),
+                        #[cfg(test)]
+                        skew: self.pick_skew,
+                    },
                     view,
                     at,
                     now,
@@ -2537,7 +2643,14 @@ impl Sim {
             // Times the replica's calls into `phases`, and passes each through unchanged.
             let log = self.replay.as_mut();
             let coalesce = Some(&mut self.coalesce);
-            let mut timed = Timed { inner: &mut *self.replica, times: &mut self.stats.phases, log, coalesce };
+            let mut timed = Timed {
+                inner: &mut *self.replica,
+                times: &mut self.stats.phases,
+                log,
+                coalesce,
+                #[cfg(test)]
+                entries: self.final_entries.as_deref(),
+            };
             self.driver.drive(&mut timed, &mut *self.agree, Frame(p.0 + 1), self.self_test)
         };
         self.stats.coalesce = self.coalesce.stats;
@@ -5060,7 +5173,25 @@ pub(crate) mod tests {
         // runs of the same build: a root is compared only at a frame both runs cut, and every run grabs the point the
         // first run read.
         let mut all_roots: Vec<(String, BTreeMap<u64, pe_seams::Hash>)> = Vec::new();
+        // Each run's final log as (stamp, entry), member 0's: the runs must feed the world the same entries, or their
+        // roots may rightly differ.
+        // An entry as the trial compares it: its stamp, its author's index, its class and its id.
+        type Logged = (u64, usize, String, EntryRef);
+        let mut all_inputs: Vec<(u64, Vec<Logged>)> = Vec::new();
         let mut first_held: Option<[f32; 3]> = None;
+        // The first run's picks, repeated by every later run ([`PickPins`]): a pick reads the replica's present, which a
+        // slower run has stepped less far.
+        let pins = Arc::new(PickPins::default());
+        // PE_TRIAL_SLOW: the worker counts whose runs keep the replay budget at its floor, as on a slow machine but the
+        // same every time (a diagnostic: in measurements the replica still kept up with the present, so picks matched).
+        let slow: Vec<i32> =
+            var("PE_TRIAL_SLOW").unwrap_or_default().split(',').filter_map(|c| c.trim().parse().ok()).collect();
+        // PE_TRIAL_SKEW: the worker counts whose runs skew member 0's picks (another ball, [`Sim::with_pick_skew`]), as a
+        // slower run's pick from another prediction would: the red control. The entries check fails on it without the
+        // pins and passes with them (the pins repeat the first run's picks). Never the first run's count.
+        let skew: Vec<i32> =
+            var("PE_TRIAL_SKEW").unwrap_or_default().split(',').filter_map(|c| c.trim().parse().ok()).collect();
+        assert!(!skew.contains(&runs[0].1), "PE_TRIAL_SKEW can't skew the first run, whose picks are pinned");
         for &(e3, workers) in &runs {
             crate::genesis::set_skip_replay_roots(e3);
             let e3_name = if e3 { "on" } else { "off" };
@@ -5075,6 +5206,7 @@ pub(crate) mod tests {
                 d.insert((keys.key(0), keys.key(1)), 90_000_000);
                 d.insert((keys.key(1), keys.key(0)), 90_000_000);
             }
+            let log = Arc::new(std::sync::Mutex::new(crate::replay::FinalEntries::default()));
             let mut sims: Vec<Member> = Vec::new();
             for i in 0..2 {
                 let me = keys.key(i);
@@ -5092,12 +5224,17 @@ pub(crate) mod tests {
                 let feed: Arc<dyn pe_seams::HandFeed> = Arc::new(Moving(puppet.clone(), [0.0; 3]));
                 let lead = Arc::new(crate::shown::DisplayLead::default());
                 let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot.clone(), Budget::new(RATE))
+                let budget = if slow.contains(&workers) { Budget::with_share(RATE, 0.0) } else { Budget::new(RATE) };
+                let sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot.clone(), budget)
                     .with_local(me, keys.nonce(i, 0), feed)
                     .with_transport(Box::new(Port::new(me, hub.clone())), None)
                     .with_shown(lead.clone())
                     .with_event_log(events.clone())
-                    .with_cost_probe(probe);
+                    .with_cost_probe(probe)
+                    .with_pick_pins(pins.clone());
+                // Member 0's final log: the runs must send the same entries.
+                let sim = if i == 0 { sim.with_final_entries(log.clone()) } else { sim };
+                let sim = if i == 0 && skew.contains(&workers) { sim.with_pick_skew() } else { sim };
                 sims.push((sim, slot, puppet, lead, events));
             }
             let mut ticks: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
@@ -5133,6 +5270,7 @@ pub(crate) mod tests {
                     }
                 }
             }
+            pins.repeat.store(true, Ordering::SeqCst);
             let wall = started.elapsed();
             let mut roots = BTreeMap::new();
             for (i, (.., events)) in sims.iter().enumerate() {
@@ -5173,14 +5311,41 @@ pub(crate) mod tests {
             let w = wall.as_secs_f64();
             println!("trial balls {balls} e3 {e3_name} workers {workers}: {frames} frames in {w:.1} s wall");
             all_roots.push((format!("e3 {e3_name}, {workers} workers"), roots));
+            let log = log.lock().expect("the final entries");
+            assert!(
+                log.gap.is_none() && log.last.0 > 100,
+                "e3 {e3_name}, workers {workers}: member 0's final log was taken only to frame {} (gap {:?})",
+                log.last.0,
+                log.gap
+            );
+            let inputs = (log.entries.iter())
+                .map(|e| {
+                    let author = members.iter().position(|m| *m == e.entry.author).unwrap_or(usize::MAX);
+                    (e.entry.stamp.0, author, format!("{:?}", e.entry.class), e.id())
+                })
+                .collect();
+            all_inputs.push((log.last.0, inputs));
         }
         crate::genesis::set_physics_workers(1);
         crate::genesis::set_skip_replay_roots(true);
         let (w0, first) = &all_roots[0];
-        for (w, roots) in &all_roots[1..] {
+        for ((w, roots), inputs) in all_roots[1..].iter().zip(&all_inputs[1..]) {
             let shared: Vec<&u64> = first.keys().filter(|f| roots.contains_key(f)).collect();
             assert!(shared.len() as u64 > secs, "{w0} and {w}: {} cut frames in common", shared.len());
             for f in shared {
+                let upto = |log: &[Logged]| log.iter().filter(|(stamp, ..)| stamp <= f).cloned().collect::<Vec<_>>();
+                let (a, b) = (upto(&all_inputs[0].1), upto(&inputs.1));
+                // The logs cover the entries stamped before each run's last read cut.
+                if *f < all_inputs[0].0.min(inputs.0) && a != b {
+                    let i = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+                    panic!(
+                        "the entries stamped up to frame {f} with {w0} and {w} differ (every run must send the same): {} and {} entries, first difference at {i}: {:?} and {:?}",
+                        a.len(),
+                        b.len(),
+                        a.get(i),
+                        b.get(i)
+                    );
+                }
                 assert_eq!(first[f], roots[f], "the root at frame {f} with {w0} and {w}");
             }
         }
