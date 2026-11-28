@@ -789,6 +789,12 @@ fn the_sdk_engine_components_are_the_engine_layouts() {
     fn sdk_code(k: FieldKind) -> u8 {
         use pe_sdk::layout::FieldKind as S;
         (match k {
+            FieldKind::U8 => S::U8,
+            FieldKind::I8 => S::I8,
+            FieldKind::U64 => S::U64,
+            FieldKind::Bool => S::Bool,
+            FieldKind::MemberKey => S::MemberKey,
+            FieldKind::Hash => S::Hash,
             FieldKind::U32 => S::U32,
             FieldKind::I64 => S::I64,
             FieldKind::F32 => S::F32,
@@ -796,12 +802,18 @@ fn the_sdk_engine_components_are_the_engine_layouts() {
             other => panic!("no SDK kind for {other:?} in these components"),
         }) as u8
     }
-    let light = <pe_world::components::Light as pe_sim::Component>::desc();
-    assert_eq!(layout::<pe_sdk::engine::Light>(), engine(&light));
-    assert_eq!(std::mem::size_of::<pe_sdk::engine::Light>(), light.size());
-    let transform = <pe_sim::Transform as pe_sim::Component>::desc();
-    assert_eq!(layout::<pe_sdk::engine::Transform>(), engine(&transform));
-    assert_eq!(std::mem::size_of::<pe_sdk::engine::Transform>(), transform.size());
+    fn check<S: SdkComponent, E: pe_sim::Component>() {
+        let desc = E::desc();
+        assert_eq!(layout::<S>(), engine(&desc));
+        assert_eq!(std::mem::size_of::<S>(), desc.size());
+    }
+    use pe_sdk::engine as sdk;
+    use pe_world::components as world;
+    check::<sdk::Light, world::Light>();
+    check::<sdk::Transform, pe_sim::Transform>();
+    check::<sdk::Hand, world::Hand>();
+    check::<sdk::Player, world::Player>();
+    check::<sdk::BodyState, world::BodyState>();
 }
 
 #[test]

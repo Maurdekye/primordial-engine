@@ -43,7 +43,7 @@ pub const ABI_VERSION: i32 = 1;
 
 pub mod prelude {
     pub use crate::component::{Component, LinearRgb, LinearRgba, ObjectId};
-    pub use crate::guest::{Ctx, Full};
+    pub use crate::guest::{Ctx, Full, Near};
     pub use crate::space::{CellKey, ORIGIN, Offset, OffsetFrom, OutOfRange, Own, Parent, Pos, World};
 }
 

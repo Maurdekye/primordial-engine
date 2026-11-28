@@ -8,7 +8,7 @@
 //! [`Pose`], which the host computes, hands out a [`Pos`] and conversions between spaces, never plain numbers of a
 //! place.
 
-use crate::component::{Component, FieldDesc, LinearRgb};
+use crate::component::{Component, FieldDesc, Hash, LinearRgb, MemberKey};
 use crate::layout::FieldKind;
 use crate::space::{Offset, OutOfRange, Own, Parent, Pos, Space, World};
 
@@ -20,6 +20,11 @@ macro_rules! engine_component {
         pub struct $name { $($(#[$fm])* $fv $f: $t),* }
 
         impl Component for $name {
+            fn decode_row(bytes: &[u8]) -> Option<Self> {
+                Some(Self {
+                    $($f: crate::component::decode_field::<$t>(bytes, ::core::mem::offset_of!($name, $f))?,)*
+                })
+            }
             const NAME: &'static str = $manifest;
             const FIELDS: &'static [FieldDesc] = &[
                 $(FieldDesc {
@@ -77,6 +82,59 @@ engine_component! {
         scale: [f32; 3],
         /// 1 if the object has no frame (no ancestor with a `Transform`), so its `Transform` holds a `Pos`.
         root: u32,
+    }
+}
+
+engine_component! {
+    /// A player's shared hand input and grip state.
+    Hand = "pe.Hand" {
+        pub owner: MemberKey,
+        pub stamp: u64,
+        pub prev_stamp: u64,
+        pub span: u32,
+        pub prev_span: u32,
+        /// 0 left, 1 right.
+        pub side: u32,
+        pub grip: f32,
+        pub strength: f32,
+        pub engaged: bool,
+        pub has_prev: bool,
+        pub mode: u8,
+        _pad: u8,
+    }
+}
+
+engine_component! {
+    /// A player's shared movement state, including the head pose relative to the rig.
+    Player = "pe.Player" {
+        pub owner: MemberKey,
+        pub stamp: u64,
+        pub span: u32,
+        pub heading: u32,
+        pub stick_yaw: u32,
+        pub jumps: u32,
+        pub prev_heading: u32,
+        pub stick: [i8; 2],
+        pub tracked: bool,
+        pub jump: u8,
+        pub head_pos: [f32; 3],
+        pub head_rot: [f32; 4],
+        pub prev_head: [f32; 3],
+        pub moved: f32,
+        _pad: u32,
+        prev_feet: [f64; 3],
+    }
+}
+
+engine_component! {
+    /// A body's shared physics state.
+    BodyState = "pe.BodyState" {
+        pub linear: [f32; 3],
+        pub angular: [f32; 3],
+        pub sleep_time: f32,
+        pub awake: bool,
+        _pad: [u8; 3],
+        pub digest: Hash,
     }
 }
 

@@ -89,6 +89,7 @@ impl Saved for Own {}
 impl Saved for Parent {}
 
 /// A vector in space `S`, in metres. Ordinary `f32` maths; no `==` (use [`Offset::within`]).
+#[repr(C)]
 pub struct Offset<S: Space> {
     pub x: f32,
     pub y: f32,

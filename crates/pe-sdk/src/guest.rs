@@ -175,6 +175,18 @@ pub struct Ctx<'c, 'a> {
     row: u32,
 }
 
+/// One nearby object, in order of world-space distance, with ties broken by object id.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Near {
+    pub id: ObjectId,
+    pub offset: crate::space::Offset<crate::space::Own>,
+    /// World-space distance in metres.
+    pub dist: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<Near>() == crate::layout::NEAR_BYTES);
+
 /// The status a command that did not fit leaves; the call faults with it (3.6).
 pub struct Full;
 
@@ -202,6 +214,27 @@ impl Ctx<'_, '_> {
     /// gives the same bits within a frame, so take each draw from its own stream number.
     pub fn rand(&mut self, stream: u32) -> u64 {
         host::rand(&self.me.0, stream)
+    }
+
+    fn other_index<C: Component>(&self) -> u32 {
+        self.batch
+            .info
+            .reads_other
+            .iter()
+            .position(|&name| name == C::NAME)
+            .expect("component must be declared in reads") as u32
+    }
+
+    /// Read a declared component from an object in the system's input snapshot.
+    pub fn get<C: Component>(&self, object: ObjectId) -> Option<C> {
+        host::get(self.other_index::<C>(), object)
+    }
+
+    /// Find nearby objects with a declared component, excluding this row's object.
+    /// Offsets are in this object's space. The host writes at most 256 results.
+    pub fn near<'r, C: Component>(&self, radius: f32, out: &'r mut [Near]) -> &'r [Near] {
+        let n = host::near(self.other_index::<C>(), self.me, radius, out);
+        &out[..n]
     }
 
     /// Create an object from a template component's row (3.3 step 3, the `creates` command; 3.3a (a)).
@@ -287,9 +320,46 @@ fn put_f32s(dst: &mut [u8], v: &[f32]) {
 
 /// The host functions (ABI v0, pe-logic `abi`). Off wasm32 they are stand-ins, for the SDK's own tests.
 mod host {
+    use super::{Component, Near, ObjectId};
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn get<C: Component>(component: u32, object: ObjectId) -> Option<C> {
+        let mut storage = core::mem::MaybeUninit::<C>::zeroed();
+        let len = core::mem::size_of::<C>();
+        // SAFETY: the host is given the exact capacity and only writes to this row. Decode fields
+        // from bytes so even a mismatched component descriptor cannot create an invalid Rust value.
+        unsafe {
+            let ptr = storage.as_mut_ptr().cast::<u8>();
+            ptr.write_bytes(0, len);
+            let rc = pe_get(component, &object, ptr, len);
+            (rc == 1).then(|| C::decode_row(core::slice::from_raw_parts(ptr, len))).flatten()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn get<C: Component>(_: u32, _: ObjectId) -> Option<C> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn near(component: u32, centre: ObjectId, radius: f32, out: &mut [Near]) -> usize {
+        let cap = out.len().min(crate::layout::MAX_NEAR);
+        // SAFETY: the host checks the capacity and writes at most that many plain-data Near records.
+        unsafe { pe_query_near(component, &centre, radius, out.as_mut_ptr(), cap) as usize }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn near(_: u32, _: ObjectId, _: f32, _: &mut [Near]) -> usize {
+        0
+    }
+
     #[cfg(target_arch = "wasm32")]
     #[link(wasm_import_module = "pe")]
     unsafe extern "C" {
+        #[link_name = "get_sized"]
+        fn pe_get(component: u32, object: *const ObjectId, dst: *mut u8, cap: usize) -> i32;
+        #[link_name = "query_near"]
+        fn pe_query_near(component: u32, centre: *const ObjectId, radius: f32, dst: *mut Near, cap: usize) -> i32;
         #[link_name = "rand"]
         fn pe_rand(object: i32, stream: i32) -> i64;
     }
@@ -354,6 +424,7 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// once per bound object with `ctx` ([`Ctx`]) and `me` (a row with a shared reference per read component and a
 /// mutable one per written component).
 ///
+/// The optional reads list declares cross-object reads. Place it after `write`.
 /// Optional, in this order after `write`: `creates: true` lets the body create, destroy and copy objects; `physics:
 /// true` lets it set velocities and place players; `emits: ["name", ...]` lists the event types it may emit (once for
 /// the world), which `ctx.emit` names by index.
@@ -367,7 +438,7 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($rn:ident : $rt:ty),* $(,)?], write: [$($wn:ident : $wt:ty),* $(,)?] $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($rn:ident : $rt:ty),* $(,)?], write: [$($wn:ident : $wt:ty),* $(,)?] $(, reads: [$($other:ty),* $(,)?])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -389,7 +460,7 @@ macro_rules! system {
                         $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                         $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
                     ],
-                    reads_other: &[],
+                    reads_other: &[$($(<$other as $crate::component::Component>::NAME,)*)?],
                     emits: &[$($(($ev, false),)*)?],
                     creates: false $(|| $creates)?,
                     physics: false $(|| $physics)?,

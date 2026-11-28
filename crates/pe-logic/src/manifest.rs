@@ -109,6 +109,9 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     }
     let abi = r.u32()?;
     let sdk = r.u32()?;
+    if !matches!(sdk, 1 | 2) {
+        return Err(ManifestError(format!("unsupported SDK version {sdk}")));
+    }
     let batch_addr = r.u32()?;
     let batch_cap = r.u32()?;
     if !(batch_addr as usize).is_multiple_of(BATCH_ALIGN) {
@@ -124,6 +127,9 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             let fname = r.str()?;
             let (kind, color) = split_field_byte(r.u8()?)
                 .ok_or_else(|| ManifestError(format!("{name}.{fname}: unknown kind or colour space")))?;
+            if sdk == 1 && matches!(kind, FieldKind::MemberKey | FieldKind::Hash) {
+                return Err(ManifestError(format!("{name}.{fname}: field kind requires SDK 2")));
+            }
             let count = r.u32()?;
             let offset = r.u32()?;
             fields.push(Field { name: fname, kind, count, offset, color });

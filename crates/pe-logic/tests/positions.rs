@@ -3,7 +3,7 @@
 //!   cases and the range's edges;
 //! - `pe.Pose` is the store's composed world transform, a root's `Transform` place is a `Pos` and a child's an
 //!   offset, and `translate` moves both;
-//! - the trapping `+` faults the call deterministically; `pe.Pose` can't be written or read from other objects.
+//! - the trapping `+` faults the call deterministically; `pe.Pose` can be read from another object and can't be written.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,8 +19,11 @@ use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore, Transform};
 
 const KEY: Hash = Hash([9; 32]);
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
-const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+const ENGINE: &[EngineComponent<'static>] = &[
+    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
+    EngineComponent { name: "pe.Hand", id: pe_world::components::ids::HAND, scripts_may_write: false },
+    EngineComponent { name: "pe.Player", id: pe_world::components::ids::PLAYER, scripts_may_write: false },
+];
 
 fn big_stack(f: impl FnOnce() + Send + 'static) {
     let s = Settings::default();
@@ -62,7 +65,7 @@ fn registry_for(m: &Manifest) -> (Registry, Vec<String>, Vec<ComponentId>) {
     let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
     let ids: Vec<ComponentId> =
         (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
-    let mut registry = Registry::new();
+    let mut registry = pe_world::components::engine_registry();
     registry.register(ComponentDesc::new(TAG, "pe.tag", Vec::new()).unwrap()).unwrap();
     for (c, &id) in own.iter().zip(&ids) {
         registry.register(run::component_desc(c, id).unwrap()).unwrap();
@@ -370,7 +373,7 @@ fn the_trapping_add_faults_the_call_the_same_way_every_time() {
 }
 
 #[test]
-fn pose_is_read_only_and_only_of_the_bound_object() {
+fn pose_is_read_only_and_layout_checked() {
     let try_bind = |edit: &dyn Fn(&mut Manifest)| {
         let (script, mut m) = load();
         edit(&mut m);
@@ -384,8 +387,6 @@ fn pose_is_read_only_and_only_of_the_bound_object() {
     })
     .unwrap();
     assert!(write.contains("may not write pe.Pose"), "{write}");
-    let other = try_bind(&|m| m.systems[0].reads_other.push("pe.Pose".into())).unwrap();
-    assert!(other.contains("only the bound object"), "{other}");
     let layout = try_bind(&|m| {
         let c = m.components.iter_mut().find(|c| c.name == "pe.Pose").unwrap();
         c.fields.iter_mut().find(|f| f.name == "root").unwrap().kind = pe_sdk::layout::FieldKind::I32;
@@ -444,5 +445,67 @@ fn a_pose_reader_reports_its_objects_ancestors_as_reads() {
         // `walk` binds Where and Transform; `locate` binds pe.Pose too.
         assert_eq!(pre.touches, touch(vec![]));
         assert_eq!(post.touches, touch(vec![g, p]));
+}
+
+#[test]
+fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
+    big_stack(|| {
+        let mut w = World::new();
+        let mut result = vec![0; 88];
+        result[64..68].copy_from_slice(&4.0f32.to_le_bytes());
+        result[80..88].copy_from_slice(&99u64.to_le_bytes());
+        let centre = w.object(100, &[("Nearby", result)]);
+        let origin = transform([0; 3], [0.0; 3], [0.0, 0.0, 0.0, 1.0], [2.0; 3]);
+        w.store.insert(centre, origin).unwrap();
+        let target = w.id("Target");
+        for (id, distance, value) in [(3, 4.0, 30u32), (2, -1.0, 20), (1, 1.0, 10), (99, 0.0, 90)] {
+            let object = ObjectId::from_u128(id);
+            w.store.create(object).unwrap();
+            w.store.insert_raw(target, object, &value.to_le_bytes()).unwrap();
+            if id != 99 {
+                let (chunk, local) = if distance < 0.0 { (-1, 1024.0 + distance) } else { (0, distance) };
+                let row = transform([chunk, 0, 0], [local, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
+                w.store.insert(object, row).unwrap();
+            }
+        }
+        w.store.insert_raw(target, centre, &100u32.to_le_bytes()).unwrap();
+        let start = w.store.clone();
+        let (pre, _) = w.frame(1);
+        assert!(pre.faults.is_empty(), "{:?}", pre.faults);
+        let first = w.row("Nearby", centre);
+        let word = |offset: usize| u64::from_le_bytes(first[offset..offset + 8].try_into().unwrap());
+        assert_eq!([word(8), word(24)], [1, 2]);
+        assert_eq!(f32s(&first[32..56]), [0.5, 0.0, 0.0, -0.5, 0.0, 0.0]);
+        let int = |offset: usize| u32::from_le_bytes(first[offset..offset + 4].try_into().unwrap());
+        assert_eq!((int(56), int(60), int(68)), (2, 30, 1));
+        w.store = start;
+        let (replay, _) = w.frame(1);
+        assert!(replay.faults.is_empty(), "{:?}", replay.faults);
+        assert_eq!(w.row("Nearby", centre), first);
+    });
+}
+
+#[test]
+fn a_script_reads_a_player_and_the_players_hand() {
+    big_stack(|| {
+        use pe_world::components::{Hand, Player};
+
+        let mut w = World::new();
+        let owner = pe_core::MemberKey([42; 32]);
+        let player = ObjectId::from_u128(10);
+        let hand = ObjectId::from_u128(20);
+        w.store.create(player).unwrap();
+        w.store.create(hand).unwrap();
+        w.store.insert(player, Player { owner, ..Player::default() }).unwrap();
+        w.store.insert(hand, Hand { owner, grip: 0.75, ..Hand::default() }).unwrap();
+        let mut request = vec![0; 40];
+        request[8..16].copy_from_slice(&10u64.to_le_bytes());
+        request[24..32].copy_from_slice(&20u64.to_le_bytes());
+        let reader = w.object(30, &[("HandRead", request)]);
+        let (pre, _) = w.frame(1);
+        assert!(pre.faults.is_empty(), "{:?}", pre.faults);
+        let row = w.row("HandRead", reader);
+        assert_eq!(f32s(&row[32..36]), [0.75]);
+        assert_eq!(u32::from_le_bytes(row[36..40].try_into().unwrap()), 1);
     });
 }

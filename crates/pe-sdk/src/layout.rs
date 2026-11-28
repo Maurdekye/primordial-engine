@@ -11,6 +11,10 @@ pub const SDK_VERSION: u32 = 2;
 /// The most components one system may bind.
 pub const MAX_BOUND: usize = 8;
 
+/// Size and maximum count of query records in one host call.
+pub const NEAR_BYTES: usize = 32;
+pub const MAX_NEAR: usize = 256;
+
 /// Alignment of the batch area and of every column in it.
 pub const BATCH_ALIGN: usize = 16;
 
@@ -96,6 +100,8 @@ pub enum FieldKind {
     ObjectId = 12,
     /// A position: three `i64` chunk indices and three `f64` offsets, 48 bytes (logic.md 8).
     Pos = 13,
+    MemberKey = 14,
+    Hash = 15,
 }
 
 impl FieldKind {
@@ -107,6 +113,7 @@ impl FieldKind {
             FieldKind::U64 | FieldKind::I64 | FieldKind::F64 => 8,
             FieldKind::ObjectId => 16,
             FieldKind::Pos => 48,
+            FieldKind::MemberKey | FieldKind::Hash => 32,
         }
     }
 
@@ -125,6 +132,8 @@ impl FieldKind {
             11 => FieldKind::Bool,
             12 => FieldKind::ObjectId,
             13 => FieldKind::Pos,
+            14 => FieldKind::MemberKey,
+            15 => FieldKind::Hash,
             _ => return None,
         })
     }

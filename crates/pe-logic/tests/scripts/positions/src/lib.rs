@@ -3,7 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use pe_sdk::engine::{Place, Pose, Transform};
+use pe_sdk::engine::{Hand, Place, Player, Pose, Transform};
 use pe_sdk::prelude::*;
 
 pe_sdk::component! {
@@ -103,4 +103,59 @@ pe_sdk::system! {
     }
 }
 
-pe_sdk::script!(components: [PosCase, More, Where, Far, Pose, Transform], systems: [cases, more, walk, locate, overflow]);
+pe_sdk::component! {
+    pub struct Target { value: u32 }
+}
+
+pe_sdk::component! {
+    pub struct Nearby {
+        ids: [ObjectId; 2],
+        offsets: [f32; 6],
+        count: u32,
+        sum: u32,
+        radius: f32,
+        missing_pose: u32,
+        without_transform: ObjectId,
+    }
+}
+
+pe_sdk::system! {
+    fn nearby(stage: PrePhysics, read: [], write: [result: Nearby, transform: Transform],
+              reads: [Target, Pose]) |ctx, me| {
+        me.transform.translate(Offset::new(200.0, 0.0, 0.0)).unwrap();
+        let mut out = [Near::default(); 2];
+        let hits = ctx.near::<Target>(me.result.radius, &mut out);
+        me.result.count = hits.len() as u32;
+        me.result.sum = 0;
+        me.result.missing_pose = ctx.get::<Pose>(me.result.without_transform).is_none() as u32;
+        for (i, hit) in hits.iter().enumerate() {
+            me.result.ids[i] = hit.id;
+            me.result.offsets[3*i..3*i+3].copy_from_slice(&hit.offset.to_array());
+            me.result.sum += ctx.get::<Target>(hit.id).unwrap().value;
+            assert!(ctx.get::<Pose>(hit.id).is_some());
+        }
+    }
+}
+
+pe_sdk::component! {
+    pub struct HandRead {
+        player: ObjectId,
+        hand: ObjectId,
+        grip: f32,
+        same_owner: u32,
+    }
+}
+
+pe_sdk::system! {
+    fn read_hand(stage: PrePhysics, read: [], write: [result: HandRead], reads: [Hand, Player]) |ctx, me| {
+        let player = ctx.get::<Player>(me.result.player).unwrap();
+        let hand = ctx.get::<Hand>(me.result.hand).unwrap();
+        me.result.grip = hand.grip;
+        me.result.same_owner = (hand.owner == player.owner) as u32;
+    }
+}
+
+pe_sdk::script!(
+    components: [PosCase, More, Where, Far, Pose, Transform, Target, Nearby, Hand, Player, HandRead],
+    systems: [cases, more, walk, locate, overflow, nearby, read_hand]
+);

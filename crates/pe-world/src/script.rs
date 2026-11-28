@@ -465,6 +465,7 @@ pub const ENGINE_COMPONENTS: [EngineComponent; 10] = [
     EngineComponent { name: "pe.Shape", id: ids::SHAPE, scripts_may_write: false },
     EngineComponent { name: "pe.Body", id: ids::BODY, scripts_may_write: false },
     EngineComponent { name: "pe.BodyState", id: ids::BODY_STATE, scripts_may_write: false },
+    EngineComponent { name: "pe.Player", id: ids::PLAYER, scripts_may_write: false },
     EngineComponent { name: "pe.Hand", id: ids::HAND, scripts_may_write: false },
     EngineComponent { name: "pe.SimSize", id: ids::SIM_SIZE, scripts_may_write: false },
     EngineComponent { name: "pe.Protection", id: ids::PROTECTION, scripts_may_write: false },

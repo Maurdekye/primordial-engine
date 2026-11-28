@@ -57,11 +57,22 @@ pub fn engine(s: &Settings) -> wasmtime::Result<Engine> {
 /// What a running system may ask of the world (3.4). Every answer is a pure function of the state at the start of
 /// the system call and the arguments. The batch runner implements it over the store.
 pub trait Services: Send {
+    /// Size of the declared component, if the index is valid.
+    fn row_size(&self, _: u32) -> Option<usize> {
+        None
+    }
     /// One row of `component` on `object`, into `dst`; `false` when the object has no such row.
-    fn get(&mut self, component: u32, object: [u8; 16], dst: &mut [u8]) -> bool;
+    fn get(&mut self, component: u32, object: [u8; 16], dst: &mut [u8], fuel: &mut i64) -> Result<bool, Fault>;
     /// Objects near the bound object with `component`, nearest first then by id, as records written into `dst`;
     /// returns how many (at most `cap`).
-    fn query_near(&mut self, component: u32, radius: f32, dst: &mut [u8], cap: u32) -> u32;
+    fn query_near(
+        &mut self,
+        component: u32,
+        centre: [u8; 16],
+        radius: f32,
+        dst: &mut [u8],
+        fuel: &mut i64,
+    ) -> Result<u32, Fault>;
     /// 64 bits of the domain's counter-based stream for (frame, system, `object`, `stream`).
     fn rand(&mut self, object: [u8; 16], stream: u32) -> u64;
 }
@@ -70,11 +81,11 @@ pub trait Services: Send {
 pub struct NoServices;
 
 impl Services for NoServices {
-    fn get(&mut self, _: u32, _: [u8; 16], _: &mut [u8]) -> bool {
-        false
+    fn get(&mut self, _: u32, _: [u8; 16], _: &mut [u8], _: &mut i64) -> Result<bool, Fault> {
+        Ok(false)
     }
-    fn query_near(&mut self, _: u32, _: f32, _: &mut [u8], _: u32) -> u32 {
-        0
+    fn query_near(&mut self, _: u32, _: [u8; 16], _: f32, _: &mut [u8], _: &mut i64) -> Result<u32, Fault> {
+        Ok(0)
     }
     fn rand(&mut self, _: [u8; 16], _: u32) -> u64 {
         0
@@ -113,27 +124,77 @@ fn range(len_mem: usize, ptr: u32, len: usize) -> wasmtime::Result<std::ops::Ran
     if b > len_mem { Err(BadPointer.into()) } else { Ok(a..b) }
 }
 
-/// The host functions of ABI v0.
+#[derive(Debug)]
+struct HostFault(Fault);
+
+impl std::fmt::Display for HostFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl std::error::Error for HostFault {}
+
+pub(crate) fn charge(fuel: &mut i64, cost: u64, operation: &'static str) -> Result<(), Fault> {
+    if cost > fuel.max(0) as u64 {
+        return Err(Fault::HostFuel { budget: 0, cost, operation });
+    }
+    *fuel -= cost as i64;
+    Ok(())
+}
+
+fn host_fuel(c: &mut Caller<'_, HostState>) -> (Global, i64) {
+    let global = c.get_export(FUEL_GLOBAL).and_then(Extern::into_global).expect("added by the pass");
+    (global, global.get(c).unwrap_i64())
+}
+
+fn get_row(
+    mut caller: Caller<'_, HostState>,
+    component: i32,
+    object: i32,
+    dst: i32,
+    cap: Option<i32>,
+) -> wasmtime::Result<i32> {
+    let (global, mut fuel) = host_fuel(&mut caller);
+    let m = memory(&mut caller)?;
+    let (data, st) = m.data_and_store_mut(&mut caller);
+    let id = data[range(data.len(), object as u32, 16)?].try_into().expect("16 bytes");
+    let size = st.services.row_size(component as u32);
+    let len = cap.map_or(size.unwrap_or(0), |cap| cap as u32 as usize);
+    let out = range(data.len(), dst as u32, len)?;
+    charge(&mut fuel, 16 + len as u64, "get row").map_err(HostFault)?;
+    let found =
+        size == Some(len) && st.services.get(component as u32, id, &mut data[out], &mut fuel).map_err(HostFault)?;
+    global.set(&mut caller, Val::I64(fuel))?;
+    Ok(found as i32)
+}
+
+/// The host functions of ABI v1.
 fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     let mut l = Linker::<HostState>::new(e);
-    l.func_wrap(abi::IMPORT_MODULE, "get", |mut c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32| {
-        let m = memory(&mut c)?;
-        let (data, st) = m.data_and_store_mut(&mut c);
-        let r = range(data.len(), obj as u32, 16)?;
-        let id: [u8; 16] = data[r].try_into().expect("16 bytes");
-        // The row size comes from the component's description; the services check `dst` against it.
-        let rest = range(data.len(), dst as u32, 0)?.start;
-        let found = st.services.get(comp as u32, id, &mut data[rest..]);
-        Ok(found as i32)
+    l.func_wrap(abi::IMPORT_MODULE, "get", |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32| {
+        get_row(c, comp, obj, dst, None)
     })?;
     l.func_wrap(
         abi::IMPORT_MODULE,
+        "get_sized",
+        |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, cap: i32| get_row(c, comp, obj, dst, Some(cap)),
+    )?;
+    l.func_wrap(
+        abi::IMPORT_MODULE,
         "query_near",
-        |mut c: Caller<'_, HostState>, comp: i32, radius: f32, dst: i32, cap: i32| {
+        |mut c: Caller<'_, HostState>, comp: i32, centre: i32, radius: f32, dst: i32, cap: i32| {
+            use pe_sdk::layout::{MAX_NEAR, NEAR_BYTES};
+
+            let (global, mut fuel) = host_fuel(&mut c);
             let m = memory(&mut c)?;
             let (data, st) = m.data_and_store_mut(&mut c);
-            let start = range(data.len(), dst as u32, 0)?.start;
-            Ok(st.services.query_near(comp as u32, radius, &mut data[start..], cap.max(0) as u32) as i32)
+            let id = data[range(data.len(), centre as u32, 16)?].try_into().expect("16 bytes");
+            let cap = usize::try_from(cap).map_err(|_| BadPointer)?.min(MAX_NEAR);
+            let out = range(data.len(), dst as u32, cap * NEAR_BYTES)?;
+            let n = st.services.query_near(comp as u32, id, radius, &mut data[out], &mut fuel).map_err(HostFault)?;
+            global.set(&mut c, Val::I64(fuel))?;
+            Ok(n as i32)
         },
     )?;
     l.func_wrap(abi::IMPORT_MODULE, "rand", |mut c: Caller<'_, HostState>, obj: i32, stream: i32| {
@@ -257,6 +318,12 @@ pub enum Fault {
     Fuel {
         budget: u64,
     },
+    /// Fuel ran out in a host service, while charging for the named operation.
+    HostFuel {
+        budget: u64,
+        cost: u64,
+        operation: &'static str,
+    },
     /// The call depth passed the limit.
     Depth {
         limit: u32,
@@ -295,7 +362,7 @@ impl Fault {
     /// table). Stable: a code is never reused or renumbered. None for [`Fault::HostStack`], which is never world state.
     pub fn code(&self) -> Option<u8> {
         Some(match self {
-            Fault::Fuel { .. } => 1,
+            Fault::Fuel { .. } | Fault::HostFuel { .. } => 1,
             Fault::Depth { .. } => 2,
             Fault::Unreachable => 3,
             Fault::OutOfBounds => 4,
@@ -438,6 +505,12 @@ impl Instance {
     fn classify(&mut self, e: &wasmtime::Error, budget: u64, fuel_left: i64) -> Fault {
         if e.downcast_ref::<BadPointer>().is_some() {
             return Fault::BadPointer;
+        }
+        if let Some(HostFault(fault)) = e.downcast_ref::<HostFault>() {
+            return match fault {
+                Fault::HostFuel { cost, operation, .. } => Fault::HostFuel { budget, cost: *cost, operation },
+                fault => fault.clone(),
+            };
         }
         let Some(t) = e.downcast_ref::<Trap>() else { return Fault::Other(e.to_string()) };
         match t {

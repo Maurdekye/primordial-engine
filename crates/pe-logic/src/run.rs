@@ -18,19 +18,20 @@
 //! rollback runs exactly as it did the first time, provided the caller runs both stages of every frame, in order.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use pe_core::rng::{Rng, mix64};
-use pe_core::{Frame, Hash, LineId, ObjectId};
+use pe_core::{Frame, Hash, LineId, ObjectId, Pos};
 use pe_sdk::layout::{
     Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, FieldKind,
-    HEADER_BYTES, PLACE_LEN, Stage, VELOCITY_LEN,
+    HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VELOCITY_LEN,
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::acts::{ActError, Launch, StageActs, pos_from_row};
 
 use crate::manifest::{self, Manifest};
 use crate::pose;
-use crate::runtime::{Fault, Instance, NoServices, Script, Services};
+use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
 
 /// A script asset's key: its stable asset id, the same for every version (the `modules` table's row, 6.1), never a
 /// version's hash. Scripts run in key order within a stage (3.5), a fault names the script by it, and the spawn mark
@@ -145,6 +146,8 @@ fn sim_kind(k: FieldKind) -> pe_sim::FieldKind {
         FieldKind::Bool => S::Bool,
         FieldKind::ObjectId => S::ObjectRef,
         FieldKind::Pos => S::Pos,
+        FieldKind::MemberKey => S::MemberKey,
+        FieldKind::Hash => S::Hash,
     }
 }
 
@@ -364,13 +367,6 @@ impl Loaded {
                 return Err(BindError(format!("system {} binds no component", s.name)));
             }
             let reads_other = s.reads_other.iter().map(|n| resolve(&s.name, n)).collect::<Result<Vec<_>, _>>()?;
-            if reads_other.iter().any(|&(id, _)| id == pose::ID) {
-                return Err(BindError(format!(
-                    "system {}: {} describes only the bound object, so it can't be read from others",
-                    s.name,
-                    pose::NAME
-                )));
-            }
             let columns = bound.iter().map(|b| column_of(b.id)).collect();
             plans.push(Plan {
                 index: index as u32,
@@ -630,10 +626,31 @@ impl<'a> StageCtx<'a> {
     }
 }
 
+/// The radius limit in metres for both script stages, and the grid's cell width.
+const NEAR_RADIUS: f32 = 64.0;
+
+#[derive(Default)]
+struct NearGrid(BTreeMap<[i128; 3], Vec<(ObjectId, Pos)>>);
+
+#[derive(Default)]
+struct NearSnapshot {
+    transforms: Option<BTreeMap<ObjectId, pe_sim::transform::WorldTransform>>,
+    grids: BTreeMap<ComponentId, NearGrid>,
+}
+
+fn near_cell(pos: Pos) -> [i128; 3] {
+    let chunk = pos.chunk_index();
+    let local = (pos - Pos::at_chunk(chunk).expect("a valid position's chunk is valid")).0;
+    let cells_per_chunk = (pe_core::coords::CHUNK / f64::from(NEAR_RADIUS)) as i128;
+    std::array::from_fn(|a| i128::from(chunk[a]) * cells_per_chunk + (local[a] / f64::from(NEAR_RADIUS)) as i128)
+}
+
 /// The host functions over the store as it was at the start of a system call (3.4).
 struct StoreServices {
     store: SimStore,
     reads: Vec<(ComponentId, usize)>,
+    bound: Vec<ObjectId>,
+    near: Arc<Mutex<NearSnapshot>>,
     seed: u64,
     frame: u64,
     /// The script's key and the system's index, folded.
@@ -656,21 +673,122 @@ fn bytes_of(id: ObjectId) -> [u8; 16] {
 }
 
 impl Services for StoreServices {
-    fn get(&mut self, component: u32, object: [u8; 16], dst: &mut [u8]) -> bool {
-        let Some(&(c, size)) = self.reads.get(component as usize) else { return false };
-        match self.store.get_raw(c, object_of(object)) {
-            Some(row) if dst.len() >= size => {
-                dst[..size].copy_from_slice(row);
-                true
-            }
-            _ => false,
-        }
+    fn row_size(&self, component: u32) -> Option<usize> {
+        self.reads.get(component as usize).map(|&(_, size)| size)
     }
 
-    fn query_near(&mut self, _: u32, _: f32, _: &mut [u8], _: u32) -> u32 {
-        // Needs positions (Transform), which v0 scripts cannot bind yet: none found. When it is written, it must
-        // check `cap * record size <= dst.len()` first, as `get` checks the row size (shader-reviewer).
-        0
+    fn get(&mut self, component: u32, object: [u8; 16], dst: &mut [u8], fuel: &mut i64) -> Result<bool, Fault> {
+        let Some(&(c, size)) = self.reads.get(component as usize) else { return Ok(false) };
+        let object = object_of(object);
+        if dst.len() != size {
+            return Ok(false);
+        }
+        if c == pose::ID {
+            if self.store.get_raw(ComponentId::TRANSFORM, object).is_none() {
+                return Ok(false);
+            }
+            let mut ancestor = self.store.parent(object);
+            while let Some(id) = ancestor {
+                charge(fuel, 32, "get pose ancestor")?;
+                ancestor = self.store.parent(id);
+            }
+            dst.copy_from_slice(&pose::row(&self.store, object)?);
+            return Ok(true);
+        }
+        let Some(row) = self.store.get_raw(c, object) else { return Ok(false) };
+        dst.copy_from_slice(row);
+        Ok(true)
+    }
+
+    fn query_near(
+        &mut self,
+        component: u32,
+        centre: [u8; 16],
+        radius: f32,
+        dst: &mut [u8],
+        fuel: &mut i64,
+    ) -> Result<u32, Fault> {
+        charge(fuel, 64, "query_near call")?;
+        let Some(&(id, _)) = self.reads.get(component as usize) else {
+            return Err(Fault::Other("query_near: undeclared component".into()));
+        };
+        let centre = object_of(centre);
+        if self.bound.binary_search(&centre).is_err() {
+            return Err(Fault::Other("query_near: centre is outside the batch".into()));
+        }
+        if !(0.0..=NEAR_RADIUS).contains(&radius) {
+            return Err(Fault::Other("query_near: radius must be in 0..=64 m".into()));
+        }
+        let cap = dst.len() / NEAR_BYTES;
+        if cap == 0 {
+            return Ok(0);
+        }
+        if self.store.get_raw(ComponentId::TRANSFORM, centre).is_none() {
+            return Ok(0);
+        }
+        let mut snapshot = self.near.lock().expect("script stage runs on one thread");
+        let NearSnapshot { transforms, grids } = &mut *snapshot;
+        if transforms.is_none() {
+            charge(fuel, 64 * self.store.objects().len() as u64, "query_near world transforms")?;
+            *transforms = Some(self.store.world_transforms().into_iter().collect());
+        }
+        let transforms = transforms.as_ref().expect("initialised above");
+        let Some(origin) = transforms.get(&centre) else { return Ok(0) };
+        let column = if id == pose::ID { ComponentId::TRANSFORM } else { id };
+        let grid = match grids.entry(column) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let (objects, _) = self.store.column_raw(column);
+                charge(fuel, 64 * objects.len() as u64, "query_near index build")?;
+                let mut grid = NearGrid::default();
+                for &object in objects {
+                    if let Some(world) = transforms.get(&object) {
+                        grid.0.entry(near_cell(world.pos)).or_default().push((object, world.pos));
+                    }
+                }
+                e.insert(grid)
+            }
+        };
+        let [cx, cy, cz] = near_cell(origin.pos);
+        let radius_sq = f64::from(radius) * f64::from(radius);
+        let mut hits = Vec::new();
+        for x in cx - 1..=cx + 1 {
+            for y in cy - 1..=cy + 1 {
+                for z in cz - 1..=cz + 1 {
+                    let Some(cell) = grid.0.get(&[x, y, z]) else { continue };
+                    charge(fuel, 16 * cell.len() as u64, "query_near candidates")?;
+                    for &(object, pos) in cell {
+                        let [dx, dy, dz] = (pos - origin.pos).0;
+                        let distance_sq = dx * dx + dy * dy + dz * dz;
+                        if object != centre && distance_sq <= radius_sq {
+                            hits.push((distance_sq, object, [dx, dy, dz]));
+                        }
+                    }
+                }
+            }
+        }
+        let order = |a: &(f64, ObjectId, [f64; 3]), b: &(f64, ObjectId, [f64; 3])| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        };
+        if hits.len() > cap {
+            hits.select_nth_unstable_by(cap, order);
+            hits.truncate(cap);
+        }
+        charge(fuel, 32 * hits.len() as u64, "query_near results")?;
+        hits.sort_unstable_by(order);
+        let [x, y, z, w] = origin.rot;
+        for ((distance_sq, object, delta), record) in hits.iter().zip(dst.chunks_exact_mut(NEAR_BYTES)) {
+            let id = object.to_u128();
+            record[..8].copy_from_slice(&((id >> 64) as u64).to_le_bytes());
+            record[8..16].copy_from_slice(&(id as u64).to_le_bytes());
+            let local = pe_sim::transform::rotate([-x, -y, -z, w], *delta);
+            for (a, &v) in local.iter().enumerate() {
+                let offset = (v / f64::from(origin.scale[a])) as f32;
+                record[16 + 4 * a..20 + 4 * a].copy_from_slice(&offset.to_le_bytes());
+            }
+            record[28..32].copy_from_slice(&(distance_sq.sqrt() as f32).to_le_bytes());
+        }
+        Ok(hits.len() as u32)
     }
 
     fn rand(&mut self, object: [u8; 16], stream: u32) -> u64 {
@@ -869,9 +987,12 @@ fn call_system(
     let base = script.manifest.batch_addr as usize;
     let frame = store.frame();
     let system_key = fold_key(&script.key, plan.index);
-    let services = || StoreServices {
+    let near = Arc::new(Mutex::new(NearSnapshot::default()));
+    let services = |chunk: &[ObjectId]| StoreServices {
         store: store.clone(),
         reads: plan.reads_other.clone(),
+        bound: chunk.to_vec(),
+        near: Arc::clone(&near),
         seed: store.seed(),
         frame: frame.0,
         system_key,
@@ -940,13 +1061,13 @@ fn call_system(
         if !pe_core::fpenv::check_and_reset() {
             report.fp_resets += 1;
         }
-        script.inst.set_services(Box::new(services()));
+        script.inst.set_services(Box::new(services(chunk)));
         let ran = script.inst.run_system(plan.index, batch_no as u32, settings.fuel_per_call);
         script.inst.set_services(Box::new(NoServices));
         report.calls += 1;
         report.fuel += match ran {
             Ok(used) => used,
-            Err(Fault::Fuel { budget }) => budget,
+            Err(Fault::Fuel { budget } | Fault::HostFuel { budget, .. }) => budget,
             Err(_) => 0,
         };
         ran?;

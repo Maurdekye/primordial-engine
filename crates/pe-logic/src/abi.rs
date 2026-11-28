@@ -19,8 +19,10 @@ pub struct Sig {
 pub const IMPORTS: &[Sig] = &[
     // get(component, object_id_ptr, dst) -> rows copied (0 or 1): one row of a component declared in `reads_other`.
     Sig { name: "get", params: &[I32, I32, I32], results: &[I32] },
-    // query_near(component, radius, dst, cap) -> count: objects near the bound one, nearest first, then by id.
-    Sig { name: "query_near", params: &[I32, F32, I32, I32], results: &[I32] },
+    // The SDK uses this variant to supply the destination's exact row size.
+    Sig { name: "get_sized", params: &[I32, I32, I32, I32], results: &[I32] },
+    // query_near(component, centre, radius, dst, cap) -> count: objects near the bound one, nearest first, then by id.
+    Sig { name: "query_near", params: &[I32, I32, F32, I32, I32], results: &[I32] },
     // rand(object_id_ptr, stream) -> 64 random bits from the domain's counter-based stream for (frame, system, object,
     // stream). The guest names the object; the host keys the stream.
     Sig { name: "rand", params: &[I32, I32], results: &[I64] },

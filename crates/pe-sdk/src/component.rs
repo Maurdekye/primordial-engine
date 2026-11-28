@@ -10,6 +10,10 @@ use crate::space::{OffsetFrom, Pos, Saved};
 pub trait Field: Copy {
     const KIND: FieldKind;
     const COUNT: u32;
+    #[doc(hidden)]
+    fn decode(_: &[u8]) -> Option<Self> {
+        None
+    }
     /// The colour space, for a type that holds a colour ([`LinearRgb`], [`LinearRgba`]).
     const COLOR: Option<ColorSpace> = None;
 }
@@ -20,9 +24,15 @@ impl Field for LinearRgb {
     const KIND: FieldKind = FieldKind::F32;
     const COUNT: u32 = 3;
     const COLOR: Option<ColorSpace> = Some(ColorSpace::LinearSrgb);
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        Some(Self(<[f32; 3]>::decode(bytes)?))
+    }
 }
 
 impl Field for LinearRgba {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        Some(Self(<[f32; 4]>::decode(bytes)?))
+    }
     const KIND: FieldKind = FieldKind::F32;
     const COUNT: u32 = 4;
     const COLOR: Option<ColorSpace> = Some(ColorSpace::LinearSrgb);
@@ -31,6 +41,10 @@ impl Field for LinearRgba {
 /// Three `f32` in the store. The space it is relative to is in the type, so a script reads it back as the
 /// `Offset<Own>` or `Offset<Parent>` it saved.
 impl<S: Saved> Field for OffsetFrom<S> {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let [x, y, z] = <[f32; 3]>::decode(bytes)?;
+        Some(crate::space::Offset::new(x, y, z).into())
+    }
     const KIND: FieldKind = FieldKind::F32;
     const COUNT: u32 = 3;
 }
@@ -40,25 +54,65 @@ impl<S: Saved> Field for OffsetFrom<S> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ObjectId(pub [u8; 16]);
 
+/// A member's public key.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberKey(pub [u8; 32]);
+
+/// A 256-bit digest.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hash(pub [u8; 32]);
+
 macro_rules! scalar {
-    ($($t:ty => $k:ident),* $(,)?) => {
+    ($($t:ty => $k:ident : $decode:expr),* $(,)?) => {
         $(
             impl Field for $t {
                 const KIND: FieldKind = FieldKind::$k;
                 const COUNT: u32 = 1;
+                fn decode(bytes: &[u8]) -> Option<Self> { ($decode)(bytes) }
             }
             impl<const N: usize> Field for [$t; N] {
                 const KIND: FieldKind = FieldKind::$k;
                 const COUNT: u32 = N as u32;
+                fn decode(bytes: &[u8]) -> Option<Self> {
+                    let mut values = [<$t>::decode(&[0; <$t as Field>::KIND.size() as usize])?; N];
+                    let size = Self::KIND.size() as usize;
+                    for (i, value) in values.iter_mut().enumerate() {
+                        *value = <$t>::decode(bytes.get(i * size..)?.get(..size)?)?;
+                    }
+                    Some(values)
+                }
             }
         )*
     };
 }
 
 scalar!(
-    u8 => U8, u16 => U16, u32 => U32, u64 => U64,
-    i8 => I8, i16 => I16, i32 => I32, i64 => I64,
-    f32 => F32, f64 => F64, bool => Bool, ObjectId => ObjectId, Pos => Pos,
+    u8 => U8: |b: &[u8]| Some(u8::from_le_bytes(b.try_into().ok()?)),
+    u16 => U16: |b: &[u8]| Some(u16::from_le_bytes(b.try_into().ok()?)),
+    u32 => U32: |b: &[u8]| Some(u32::from_le_bytes(b.try_into().ok()?)),
+    u64 => U64: |b: &[u8]| Some(u64::from_le_bytes(b.try_into().ok()?)),
+    i8 => I8: |b: &[u8]| Some(i8::from_le_bytes(b.try_into().ok()?)),
+    i16 => I16: |b: &[u8]| Some(i16::from_le_bytes(b.try_into().ok()?)),
+    i32 => I32: |b: &[u8]| Some(i32::from_le_bytes(b.try_into().ok()?)),
+    i64 => I64: |b: &[u8]| Some(i64::from_le_bytes(b.try_into().ok()?)),
+    f32 => F32: |b: &[u8]| {
+        let v = f32::from_le_bytes(b.try_into().ok()?);
+        v.is_finite().then_some(v)
+    },
+    f64 => F64: |b: &[u8]| {
+        let v = f64::from_le_bytes(b.try_into().ok()?);
+        v.is_finite().then_some(v)
+    },
+    bool => Bool: |b: &[u8]| match b { [0] => Some(false), [1] => Some(true), _ => None },
+    ObjectId => ObjectId: |b: &[u8]| Some(ObjectId(b.try_into().ok()?)),
+    Pos => Pos: |b: &[u8]| Pos::from_root_row(
+        <[i64; 3]>::decode(b.get(..24)?)?,
+        <[f64; 3]>::decode(b.get(24..)?)?,
+    ).ok(),
+    MemberKey => MemberKey: |b: &[u8]| Some(MemberKey(b.try_into().ok()?)),
+    Hash => Hash: |b: &[u8]| Some(Hash(b.try_into().ok()?)),
 );
 
 /// One field of a component, for the manifest.
@@ -72,10 +126,20 @@ pub struct FieldDesc {
     pub color: Option<ColorSpace>,
 }
 
+#[doc(hidden)]
+pub fn decode_field<F: Field>(bytes: &[u8], offset: usize) -> Option<F> {
+    let len = (F::KIND.size() as usize).checked_mul(F::COUNT as usize)?;
+    F::decode(bytes.get(offset..)?.get(..len)?)
+}
+
 /// A component type.
 pub trait Component: Copy + 'static {
     const NAME: &'static str;
     const FIELDS: &'static [FieldDesc];
+    #[doc(hidden)]
+    fn decode_row(_: &[u8]) -> Option<Self> {
+        None
+    }
     const SIZE: u32 = core::mem::size_of::<Self>() as u32;
     const ALIGN: u32 = core::mem::align_of::<Self>() as u32;
 }
@@ -121,6 +185,13 @@ macro_rules! component {
         $vis struct $name { $($(#[$fm])* pub $f: $t),* }
 
         impl $crate::component::Component for $name {
+            fn decode_row(bytes: &[u8]) -> Option<Self> {
+                Some(Self {
+                    $($f: $crate::component::decode_field::<$t>(
+                        bytes, ::core::mem::offset_of!($name, $f),
+                    )?,)*
+                })
+            }
             const NAME: &'static str = stringify!($name);
             const FIELDS: &'static [$crate::component::FieldDesc] = &[
                 $($crate::component::FieldDesc {

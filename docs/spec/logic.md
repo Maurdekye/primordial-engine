@@ -286,7 +286,7 @@ split with the world left in guest memory (`resident`).
   differs from `resident`'s (the allocator starts from its post-init state each frame, so the grid reallocates)
   but is the same in every run [V], so it is deterministic.
 
-### 3.4 Host functions, v0
+### 3.4 Host functions
 
 All are pure functions of the state at the start of the system call and their arguments. None reads time, the
 machine, or anything outside the domain.
@@ -294,9 +294,24 @@ machine, or anything outside the domain.
 | Function | What it does | Limits |
 |---|---|---|
 | `pe.get(component, object, dst) -> i32` | Copies one row of a component declared in `reads_other` | Only declared components; a missing row returns 0 |
-| `pe.query_near(component, radius, dst, cap) -> i32` | Objects within a radius of the bound object that have the component, with their offsets in the bound object's own space, sorted by distance then id | Radius capped per stage; results capped by `cap` |
+| `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
+| `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
 | `pe.rand(object, stream) -> i64` | 64 bits for (frame, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
 | `pe.log(ptr, len)` | A diagnostic line for the author's tools only; never affects state | Dropped outside `code.test` and the author's machine |
+
+In `system!`, `reads: [Hand, Pose, MyComponent]` declares the cross-object reads. List those types in
+`script!` too. `ctx.get::<C>(id)` returns the row or `None` if it is absent. `ctx.near::<C>(radius, &mut records)`
+returns the populated part of the caller's buffer. Both SDK methods fault on an undeclared component. The
+query's centre pointer names the bound object for that row. Each result is 32 bytes: a 16-byte object id, three
+`f32` offset coordinates in the centre's own space, then the world-space distance as an `f32`. The runner
+compares squared world-space distances in `f64` before converting the results.
+
+The runner builds a grid for each queried component on first use in a system, from the call's input snapshot.
+Buffered writes and commands from the same call are invisible to these reads. Fuel covers snapshot and index
+construction, candidates examined and results written. A read also pays for the row copied and any ancestors
+visited to compose a Pose. The ABI version stays at 1. The unused four-argument query is replaced by the
+five-argument signature with an explicit centre. SDK manifests at version 2 add the MemberKey and Hash field
+kinds; the host continues to decode version 1.
 
 There is deliberately no host function for maths. Transcendental functions come from Rust's own library compiled
 into the module, so they are the same bytes on every machine [I; to check with the measurements of section 11].
@@ -1358,20 +1373,22 @@ coordinator 20:17Z). In M2 because the user put them there before the region sys
   determined author can recover numbers either way, as `- ORIGIN` already allows (@shader-reviewer).
 
 **What a system is handed** (`pe-sdk/src/engine.rs`, `pe-logic/src/pose.rs`):
-- **`pe.Transform`** keeps the engine's 80-byte layout, but its position fields are private.
+- **`pe.Transform`** keeps the engine's 80-byte layout, but its position fields are private. The SDK also keeps
+  `pe.Player.prev_feet` private. The row bytes for both components still reach guest memory.
   - `place(&pose)` gives `Place::Root(Pos)` for a root, or `Place::Child(Offset<Parent>)` for a child.
     `set_place(&pose, place)` writes one; a kind that doesn't match the object is `PlaceError::Mismatch`. The row
     alone can't tell a root at chunk 0 from a child, so the pose says which.
   - `translate(Offset<Parent>)` moves either kind; past the store's 2^50 m local limit it writes nothing.
   - `rot`, `scale`, `to_parent(Offset<Own>)` and `to_own(Offset<Parent>)` give plain numbers, because rotation
     and scale are not positions.
-- **`pe.Pose`** is read-only, and the runner computes it for each bound row. It holds the object's world `Pos`, its
+- **`pe.Pose`** is read-only, and the runner computes it for a bound row or a declared cross-object read. It holds the object's world `Pos`, its
   world rotation and scale, and `root`, set when the object has no frame.
   - The values are pe-sim's `SimStore::world_transform`, ancestors included, which is plain IEEE arithmetic in a
     fixed order (pe-sim `transform.rs`), so every machine gets the same bits. A world position out of range faults
     the call.
   - It offers `pos()`, `to_world(Offset<Own>)`, `to_own(Offset<World>)` and `at(Offset<Own>) -> Pos`.
-  - Binding it joins `Transform`. It may not be written, and it may not be named in `reads_other`.
+  - Binding it joins `Transform`. A system can also list it in `reads_other` and look it up by id. An object without
+    `Transform` has no Pose.'"
   - It is never stored or hashed. Its id is reserved below `FIRST_USER`, and no registry holds it.
   - **For skipping unchanged systems (M2):** a Pose row depends on the object's own `Transform` and every
     ancestor's, not only on the system's bound rows. A system that binds it must count those as its inputs, or never
