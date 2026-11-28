@@ -3208,18 +3208,16 @@ B's console {notices_b:?}",
         impl pe_seams::MoveFeed for Walk {
             fn move_at(&self, at: HostTime) -> Option<pe_seams::MoveInput> {
                 let mut state = self.0.lock().unwrap();
-                let next = state.as_mut()?;
-                let sample = *next;
-                if sample > JUMP {
-                    return None;
+                let sample = state.map(|sample| sample.min(JUMP));
+                if let Some(next) = state.as_mut() {
+                    *next = (*next + 1).min(JUMP + 1);
                 }
-                *next += 1;
                 Some(pe_seams::MoveInput {
                     sampled_at: at,
-                    stick: [0.0, if sample < FORWARD { 1.0 } else { 0.0 }],
+                    stick: [0.0, if sample.is_some_and(|s| s < FORWARD) { 1.0 } else { 0.0 }],
                     stick_yaw: 0.0,
                     heading: 0,
-                    jumps: u32::from(sample == JUMP),
+                    jumps: u32::from(sample == Some(JUMP)),
                     head: pe_seams::RigPose { position: [0.0, 1.6, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] },
                     tracked: true,
                 })
@@ -3242,9 +3240,13 @@ B's console {notices_b:?}",
         *walk.0.lock().unwrap() = Some(0);
         let mut last = None;
         let mut sent = sim.stats().moves_sent;
+        let start_sent = sent;
+        let start_sampled = sim.stats().moves_sampled;
         progress_both(&host, [(&mut sim, &mut notices), (&mut sim_b, &mut notices_b)], |a, b, _| {
             if *walk.0.lock().unwrap() == Some(JUMP + 1) && last.is_none() {
+                assert_eq!(a.stats().moves_sampled - start_sampled, JUMP + 1, "A finished the scripted samples");
                 assert_eq!(a.stats().moves_sent, sent + 1, "A sent the jump: {:?}", a.stats());
+                assert!(a.stats().moves_sent - start_sent > 60, "A's scripted Moves: {:?}", a.stats());
                 last = Some(a.local_head().expect("A's chain head after the jump"));
             }
             sent = a.stats().moves_sent;
@@ -3253,7 +3255,7 @@ B's console {notices_b:?}",
         });
         println!("A: {:?}; B: {:?}", sim.stats(), sim_b.stats());
         let st = sim.stats();
-        assert!(st.moves_sampled == JUMP + 1 && st.moves_sent > 60 && st.moves_refused == 0, "A's Moves: {st:?}");
+        assert_eq!(st.moves_refused, 0, "A's Moves: {st:?}");
         for (who, s) in [("A", &sim), ("B", &sim_b)] {
             let c = s.diverge_counters().expect("pe-diverge");
             assert!(c.cuts_compared > 0 && c.cuts_matched == c.cuts_compared && c.diverged == 0, "{who}: {c:?}");
@@ -3643,6 +3645,7 @@ B's console {notices_b:?}",
             })
             .collect();
         run(&mut sims, &mut |_| false, blackout_for.saturating_sub(dark_since.elapsed()));
+        let lag_ms = sims.iter().map(|(sim, _)| sim.stats().stepping_lag_max_ms).max().expect("two simulations");
         dark.store(false, Ordering::Relaxed);
         let back = Instant::now();
         // Counted from the path's return, not from before the blackout: a cut voted just before it went dark can
@@ -3726,7 +3729,6 @@ B's console {notices_b:?}",
         // lag: every machine's stepping lag reaches the outage's own length when the backlog lands (12.5 s and more),
         // so `stepping_lag_max_ms` would put both bounds at the clamp in every run (@fable-reviewer).
         let bounds = lead_bounds(&sims, "blackout", |st| st.stepping_slow_ms);
-        let lag_ms = sims.iter().map(|(sim, _)| sim.stats().stepping_lag_max_ms).max().expect("two simulations");
         for (i, (sim, me)) in sims.iter().enumerate() {
             let them = sims[1 - i].1;
             let log = logs[i].lock().unwrap();
@@ -3754,8 +3756,10 @@ B's console {notices_b:?}",
             );
             assert!(blamed.is_empty(), "machine {i} blamed the other: {} events, first {:?}", blamed.len(), blamed[0]);
             assert_eq!(sim.stats().refused, 0, "machine {i} refused messages");
-            // The scripted-time outage test gates this rule. The ten-second UDP smoke can only diagnose it
-            // if both simulations kept within the outage horizon. Keep the other smoke assertions active.
+            // The scripted sim test and these pe-agree tests gate this rule:
+            // a_ten_second_outages_backlog_is_admitted_at_once_not_at_the_token_rate and
+            // a_25_second_outage_at_the_hand_floor_voids_nothing_and_blames_no_one.
+            // Use only lag measured before the return: re-stepping the backlog afterwards is expected.
             if late > 0 && !redialled && Duration::from_millis(lag_ms) > blackout_for {
                 println!(
                     "inconclusive: {late} late voids on machine {i}, stepping lag {lag_ms} ms over {blackout_for:?}"
@@ -3763,7 +3767,7 @@ B's console {notices_b:?}",
             } else {
                 assert_eq!(
                     late, 0,
-                    "machine {i} voided {late} of the other's entries as late (pe-agree's outage rule)"
+                    "machine {i} voided {late} of the other's entries as late (pe-agree's outage rule; stepping lag before return {lag_ms} ms)"
                 );
             }
             // pe-agree's outage mark keeps the outage's backlog out of the lateness reports, so stamp-ahead's lead

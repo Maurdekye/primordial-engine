@@ -7986,7 +7986,7 @@ pub(crate) mod tests {
         use pe_seams::Pos;
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
-        use pe_seams::world_api::{Status, Wait};
+        use pe_seams::world_api::Status;
         use pe_world::edit::{Actor, Op, Target, Transaction};
         const LINK_NS: i64 = 25_000_000;
         let ns = |s: f64| (s * 1e9) as i64;
@@ -8019,7 +8019,8 @@ pub(crate) mod tests {
             let slot = Arc::new(FrameSlot::new());
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             // The adaptive controller the world's fixed input delay replaced (app.md 3.2), set explicitly: these
-            // runs measure its rises and drains, and its code stays until v0.1.3.
+            // runs measure its rises and drains, and its code stays until v0.1.3. Model the frame cost as well as the
+            // clock, so replay gets the same keep-up cap in every run.
             let budget = Budget::new(RATE).with_fixed_cost(Duration::from_millis(1));
             let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
                 .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
@@ -8035,7 +8036,7 @@ pub(crate) mod tests {
         }
         let mut last_over_12 = [None; 2];
         let mut tickets = Vec::new();
-        let mut edits = Vec::new();
+        let mut edits = [None; 2];
         let mut blackout_heads = None;
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
@@ -8058,7 +8059,7 @@ pub(crate) mod tests {
                         ops: vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }],
                         blobs: vec![],
                     };
-                    tickets.push(port.queue.submit(Submission { tx, base: f }).expect("room in the API queue"));
+                    tickets.push(Some(port.queue.submit(Submission { tx, base: f }).expect("room in the API queue")));
                 }
             }
             if let Some((from, until, ms)) = slow {
@@ -8071,25 +8072,33 @@ pub(crate) mod tests {
                     last_over_12[i] = Some(f);
                 }
             }
-            if !tickets.is_empty() && edits.is_empty() {
-                for (i, (port, ticket)) in ports.iter().zip(&tickets).enumerate() {
-                    let receipt = port.queue.receipt(*ticket, Instant::now());
-                    let Some(Receipt::Submitted { change, .. }) = receipt else {
-                        panic!("member {i}'s blackout edit was not submitted: {receipt:?}");
-                    };
-                    edits.push(change);
+            for (i, (port, pending)) in ports.iter().zip(&mut tickets).enumerate() {
+                let Some(ticket) = *pending else { continue };
+                match port.queue.receipt(ticket, Instant::now()) {
+                    Some(Receipt::Submitted { change, .. }) => {
+                        edits[i] = Some(change);
+                        *pending = None;
+                    }
+                    Some(other) => panic!("member {i}'s blackout edit was not submitted: {other:?}"),
+                    None => assert!(
+                        edit_at.is_some_and(|at| now.0 < at + ns(1.0)),
+                        "member {i}'s blackout edit was still pending after one simulated second"
+                    ),
                 }
             }
         }
         for (i, port) in ports.iter().enumerate() {
             for (j, change) in edits.iter().enumerate() {
-                let fate = port.log.wait(*change, Wait::Final, Instant::now());
-                let status = if i == j { Status::Final } else { Status::Accepted };
+                let change = change.expect("the edit was submitted during the blackout");
+                let fate = port.log.get(change);
+                // The member's own log confirms its edit. The remote log can still show Accepted after both
+                // final cuts cover the blackout-end heads, which include these submitted edits.
+                let applied = |status| status == Status::Final || (i != j && status == Status::Accepted);
                 assert!(
                     fate.as_ref().is_some_and(|f| {
-                        f.status == status && matches!(f.outcome, Some(pe_seams::Outcome::Applied { .. }))
+                        applied(f.status) && matches!(f.outcome, Some(pe_seams::Outcome::Applied { .. }))
                     }),
-                    "member {i}: member {j}'s blackout edit was not applied with status {status:?}: {fate:?}"
+                    "member {i}: member {j}'s blackout edit was not applied: {fate:?}"
                 );
             }
         }
@@ -8126,8 +8135,8 @@ pub(crate) mod tests {
     /// A 0.5 s dropout and a 10 s blackout, both ways, on scripted time: neither member's stamp-ahead lead rises past
     /// 12 frames (the net tests' bound), finality comes back to the present, and nothing is voided. The deterministic
     /// form of net.rs's outage tests, which machine load moves (@item:primordial-engine/pe-app-s-outage-tests-the-
-    /// stamp-ahead-lead-bound). [V, release] Both leads 0 for both outages; each final frame 19 frames behind at the
-    /// end, the cut lag.
+    /// stamp-ahead-lead-bound). For the 10 s blackout, both API edits and the remaining blackout backlog must
+    /// also become final on both sides.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "seconds of two members in the ball pit: release (--include-ignored)")]
     fn an_outage_on_scripted_time_leaves_both_stamp_leads_at_or_near_0() {
