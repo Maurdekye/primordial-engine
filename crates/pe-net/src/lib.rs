@@ -9,6 +9,7 @@
 //! - [`clock`]: the session clock (5) and the published `FrameClock` model (5.7).
 //! - [`lanes`]: one link's lanes (3): framing, reliability, the pose slot, the stream path.
 //! - [`lifecycle`]: the hello, the welcome and the close reasons (6.3-6.6).
+//! - [`status`]: the status query and its reply on the session's socket (6.8).
 //! - [`thread`]: the network thread and the simulation thread's handle (7).
 
 #![forbid(unsafe_code)]
@@ -21,4 +22,5 @@ pub mod core;
 pub mod lanes;
 pub mod lifecycle;
 pub mod outage;
+pub mod status;
 pub mod thread;

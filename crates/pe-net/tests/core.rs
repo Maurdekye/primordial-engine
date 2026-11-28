@@ -221,6 +221,29 @@ fn joined_with(tweak: impl Fn(&mut Config)) -> (Net, usize, usize) {
     (net, a, b)
 }
 
+/// A join request names the address the joiner's handshake came from (transport.md 6.8): what pe-app judges a join
+/// by address's visibility by.
+#[test]
+fn a_join_request_names_the_joiner_s_handshake_address() {
+    let mut net = Net::new();
+    let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", |_: &mut Config| {});
+    let b = net.add_with(2, "192.168.7.9:4433", false, "pe 0.1", |_: &mut Config| {});
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    let kb = net.nodes[b].key;
+    let from: Vec<_> = net.nodes[a]
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            NetEvent::JoinRequest { peer, from, .. } if *peer == kb => Some(*from),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(from, vec![Some("192.168.7.9:4433".parse().unwrap())]);
+}
+
 #[test]
 fn a_joiner_is_welcomed_and_every_lane_works_both_ways() {
     let (mut net, a, b) = joined();

@@ -564,7 +564,7 @@ impl Endpoint {
         self.me
     }
 
-    /// The address the socket is bound to (with `--listen 0.0.0.0:4433`, that one, not an advertised one).
+    /// The address the socket is bound to (with `--listen 0.0.0.0:24642`, that one, not an advertised one).
     pub fn local_addr(&self) -> SocketAddr {
         self.local
     }
@@ -752,9 +752,11 @@ impl Endpoint {
             agree: genesis.encode(),
         });
         let (replies, taken) = mpsc::channel();
-        let me = self.me;
+        let (me, seed) = (self.me, self.seed);
         let mut session = self.into_session(members, replica, cfg, frames, genesis.agree)?;
-        session.hook.inviter = Some(Inviter::new(me, line, invite.clone(), taken, t_join));
+        // Join by address (M2): the card names the domain; @domain-eng's session label replaces this default.
+        let label = format!("{}'s domain", crate::leave::capitalized(crate::leave::player(me)));
+        session.hook.inviter = Some(Inviter::new(me, line, invite.clone(), taken, t_join).with_address(seed, label));
         Ok(Opened { session, invite, replies, genesis })
     }
 
@@ -1259,7 +1261,7 @@ impl MemberHook {
 impl NetHook for MemberHook {
     fn on_event(&mut self, event: &NetEvent, agree: &mut dyn Agreement, world: &dyn WorldFacts) {
         match event {
-            NetEvent::JoinRequest { peer, hello } => {
+            NetEvent::JoinRequest { peer, hello, from } => {
                 let (peer, members, now) = (*peer, agree.members(), self.now);
                 // Its token: pe-net's dial puts the invite's id there (invite-only). Its addresses, for the welcome's
                 // members once it is one: a join by invite has no reply to take them from. pe-net raised this
@@ -1273,7 +1275,12 @@ impl NetHook for MemberHook {
                     let welcome = self.welcome_for(&members);
                     self.command(Command::Admit { peer, welcome });
                 } else if self.inviter.as_mut().is_some_and(|i| {
-                    i.on_join_request(peer, token, &members, agree.epoch(), world.holds_scripts(), now)
+                    // Join by address is judged on the agreed visibility now, not the card's last tick (M2;
+                    // @design-reviewer's M1 and L2 on f4ac4171). Read only when the hello carries a live ticket.
+                    if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now())) {
+                        i.note_visibility(world.access().0);
+                    }
+                    i.on_join_request(peer, token, *from, &members, agree.epoch(), world.holds_scripts(), now)
                 }) {
                     // Only for a join that started (by invite), not for a hello refused or held: a held one's
                     // addresses come with its reply (@engine-architect's L2 on e7dff1eb).
@@ -1314,6 +1321,14 @@ impl NetHook for MemberHook {
             i.on_tick(&*agree, world.verified_cut(), now);
             let members = agree.members();
             self.act(&members);
+        }
+        // Join by address (M2, crate::address): once a second, the world's visibility and admins, and pe-net's card.
+        if let Some(i) = self.inviter.as_mut().filter(|i| i.address_due(now)) {
+            let (visibility, admins) = world.access();
+            if let Some(card) = i.address_tick(now, visibility, admins, agree.members(), agree.epoch()) {
+                let lan = crate::address::card_visibility(visibility);
+                self.command(Command::SetStatus(card.zip(lan)));
+            }
         }
     }
 

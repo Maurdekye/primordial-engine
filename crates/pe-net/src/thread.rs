@@ -42,14 +42,30 @@ const MAX_WAIT: Duration = Duration::from_millis(100);
 /// What the simulation thread asks of the network thread.
 #[derive(Debug)]
 pub enum Command {
-    Send { to: PeerId, lane: Lane, bytes: Bytes },
+    Send {
+        to: PeerId,
+        lane: Lane,
+        bytes: Bytes,
+    },
     Dial(Invite),
     TakeReply(Reply),
-    Admit { peer: PeerId, welcome: Welcome },
-    Refuse { peer: PeerId, refusal: Refusal },
+    Admit {
+        peer: PeerId,
+        welcome: Welcome,
+    },
+    Refuse {
+        peer: PeerId,
+        refusal: Refusal,
+    },
     SetMember(bool),
-    StartFirstMember { epoch_ns: i64, rate: pe_seams::SimRate },
+    StartFirstMember {
+        epoch_ns: i64,
+        rate: pe_seams::SimRate,
+    },
     SetClockMembers(Vec<PeerId>),
+    /// The status card queries are answered with, and the visibility whose sources it answers, or `None` for none
+    /// (transport.md 6.8). A card over `status::MAX_CARD` is ignored: the app's encoder keeps within it.
+    SetStatus(Option<(Vec<u8>, pe_net_crypto::status::Visibility)>),
     Stop,
 }
 
@@ -318,6 +334,9 @@ fn run(
                 Command::SetMember(m) => core.set_member(m),
                 Command::StartFirstMember { epoch_ns, rate } => core.start_first_member(now, epoch_ns, rate),
                 Command::SetClockMembers(m) => core.set_clock_members(m),
+                Command::SetStatus(card) => {
+                    let _ = core.set_status(card);
+                }
                 Command::Stop => return shut(&mut core, &socket, now),
             }
         }

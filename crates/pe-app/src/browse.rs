@@ -1,0 +1,603 @@
+//! The server browser's data (M2 F1; app.md 4.4): favourites, LAN discovery and each domain's live status, for the
+//! Gnomon's Sessions page. Players see "domain".
+//!
+//! - **Favourites** ([`Favourites`]): `favourites.toml` in the data folder beside the identity file, one
+//!   `[[favourite]]` table each with its `address` (as typed: a name or an IP, with or without a port), its `label` and
+//!   the `key` its card carried when it was saved (64 hex). Written whole to a temporary file and renamed, so a crash
+//!   never leaves half a file. Only this subset of TOML is written or read; a line it doesn't know is skipped.
+//! - **The poller** ([`Browser`]): a thread of its own, running only while the page is open
+//!   ([`Browser::set_open`]): every [`ROUND`] it asks each favourite's address for its card and broadcasts the query
+//!   on the LAN (the limited broadcast and each private IPv4 address's /24, on [`crate::address::PORT`]), from one
+//!   socket of its own, and takes the replies until the next round. Each row says the domain's label, players, ping,
+//!   whether it can be joined, and for a favourite whether its key changed.
+//! - **What it can't find:** a session on another port than 24642 is found only as a favourite; Tailscale and other
+//!   VPNs carry no broadcast, so a VPN domain is added by address. IPv6 LANs are not searched in M2.
+//! - **Off the render thread:** the page reads [`Browser::listing`], a copy, and redraws only when its `version` moved.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pe_net::status::Asker;
+use pe_net_crypto::status::StatusCard;
+use pe_seams::{HostTime, MemberKey};
+
+use crate::address::{PORT, not_joinable, parse_address};
+
+/// How often the poller asks again while the page is open.
+pub const ROUND: Duration = Duration::from_secs(3);
+/// A LAN domain not heard for this long leaves the list.
+pub const LAN_GONE: Duration = Duration::from_secs(10);
+/// The most LAN domains listed.
+pub const MAX_LAN: usize = 32;
+/// The most favourites kept.
+pub const MAX_FAVOURITES: usize = 64;
+/// The file's name in the data folder.
+pub const FILE: &str = "favourites.toml";
+
+/// One saved domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Favourite {
+    /// As the player typed it: `192.168.1.20`, `sam-pc:24642`, `[fd7a::1]:24642`.
+    pub address: String,
+    pub label: String,
+    /// The key its card carried when it was saved: a card with another is flagged ([`Row::key_changed`]).
+    pub key: Option<MemberKey>,
+}
+
+/// The favourites file (module doc).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Favourites {
+    pub list: Vec<Favourite>,
+}
+
+fn hex32(k: &[u8; 32]) -> String {
+    k.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(std::str::from_utf8(&b[2 * i..2 * i + 2]).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// A TOML basic string.
+fn quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A TOML basic string's text, if `s` is exactly one.
+fn unquoted(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut it = inner.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => match it.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'u' => {
+                    let h: String = (0..4).map(|_| it.next()).collect::<Option<String>>()?;
+                    out.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                }
+                _ => return None,
+            },
+            '"' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+impl Favourites {
+    /// The file's text.
+    pub fn to_text(&self) -> String {
+        let mut t = String::from("# Primordial Engine: favourite domains (the Sessions page writes this file).\n");
+        for f in &self.list {
+            t.push_str("\n[[favourite]]\n");
+            t.push_str(&format!("address = {}\n", quoted(&f.address)));
+            t.push_str(&format!("label = {}\n", quoted(&f.label)));
+            if let Some(k) = f.key {
+                t.push_str(&format!("key = {}\n", quoted(&hex32(&k.0))));
+            }
+        }
+        t
+    }
+
+    /// The favourites a file's text holds. Lines it doesn't know are skipped; a table without an address is dropped.
+    pub fn from_text(text: &str) -> Favourites {
+        let mut list = Vec::new();
+        let mut cur: Option<Favourite> = None;
+        let finish = |cur: &mut Option<Favourite>, list: &mut Vec<Favourite>| {
+            if let Some(f) = cur.take().filter(|f| !f.address.is_empty()) {
+                list.push(f);
+            }
+        };
+        for line in text.lines().map(str::trim) {
+            if line == "[[favourite]]" {
+                finish(&mut cur, &mut list);
+                cur = Some(Favourite { address: String::new(), label: String::new(), key: None });
+                continue;
+            }
+            // Any other table ends the favourite: its keys aren't a favourite's.
+            if line.starts_with('[') {
+                finish(&mut cur, &mut list);
+                continue;
+            }
+            let (Some(f), Some((k, v))) = (cur.as_mut(), line.split_once('=')) else { continue };
+            let Some(v) = unquoted(v.trim()) else { continue };
+            match k.trim() {
+                "address" => f.address = v,
+                "label" => f.label = v,
+                "key" => f.key = unhex32(&v).map(MemberKey),
+                _ => {}
+            }
+        }
+        finish(&mut cur, &mut list);
+        list.truncate(MAX_FAVOURITES);
+        Favourites { list }
+    }
+
+    /// The favourites in `dir`'s file; none if there is no file.
+    pub fn load(dir: &Path) -> io::Result<Favourites> {
+        match std::fs::read_to_string(dir.join(FILE)) {
+            Ok(t) => Ok(Favourites::from_text(&t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Favourites::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write them to `dir`'s file: a temporary file, then a rename over the old one.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(&tmp, dir.join(FILE))
+    }
+
+    /// Add or update the favourite at `address` (the same text), keeping at most [`MAX_FAVOURITES`].
+    pub fn put(&mut self, f: Favourite) {
+        if let Some(x) = self.list.iter_mut().find(|x| x.address == f.address) {
+            *x = f;
+        } else if self.list.len() < MAX_FAVOURITES {
+            self.list.push(f);
+        }
+    }
+
+    /// Remove the favourite at `address`; whether there was one.
+    pub fn remove(&mut self, address: &str) -> bool {
+        let n = self.list.len();
+        self.list.retain(|f| f.address != address);
+        self.list.len() != n
+    }
+}
+
+/// One domain on the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// What the player saved or typed, or the LAN address that answered.
+    pub address: String,
+    /// Where its card came from (`None` before any answer).
+    pub at: Option<SocketAddr>,
+    pub label: String,
+    pub players: Option<(u16, u16)>,
+    pub ping_ms: Option<u32>,
+    /// `None` when it can be joined now; otherwise why not ("no answer", "full: …", "another build").
+    pub not_joinable: Option<String>,
+    pub key: Option<MemberKey>,
+    /// A favourite whose card carries another key than the saved one.
+    pub key_changed: bool,
+    pub favourite: bool,
+}
+
+/// What the page shows. `version` moves whenever anything in it changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub favourites: Vec<Row>,
+    pub lan: Vec<Row>,
+    pub version: u64,
+}
+
+/// The browser (module doc).
+pub struct Browser {
+    dir: PathBuf,
+    favourites: Arc<Mutex<Favourites>>,
+    listing: Arc<Mutex<Listing>>,
+    open: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Browser {
+    /// The browser over the favourites in `dir` (the data folder), its poller started but idle until the page opens.
+    /// `me`: this machine's key, whose own domain isn't listed on the LAN.
+    pub fn start(dir: PathBuf, me: Option<MemberKey>) -> io::Result<Browser> {
+        let favs = Favourites::load(&dir).unwrap_or_else(|e| {
+            crate::err!("browse: couldn't read {}: {e}; starting with no favourites", dir.join(FILE).display());
+            Favourites::default()
+        });
+        let favourites = Arc::new(Mutex::new(favs));
+        let listing = Arc::new(Mutex::new(Listing::default()));
+        let (open, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (f, l, o, s) = (favourites.clone(), listing.clone(), open.clone(), stop.clone());
+        let d = dir.clone();
+        let thread =
+            std::thread::Builder::new().name("pe-browse".into()).spawn(move || poll(&f, &l, &o, &s, me, &d))?;
+        Ok(Browser { dir, favourites, listing, open, stop, thread: Some(thread) })
+    }
+
+    /// The page opened or closed: the poller runs only while it is open.
+    pub fn set_open(&self, open: bool) {
+        self.open.store(open, Ordering::Release);
+    }
+
+    /// The page's copy of what the poller found.
+    pub fn listing(&self) -> Listing {
+        self.listing.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The favourites as saved.
+    pub fn favourites(&self) -> Favourites {
+        self.favourites.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Save `row`'s domain as a favourite (its label and key as its card said), or update it; written at once.
+    pub fn favourite(&self, row: &Row) -> io::Result<()> {
+        let mut f = self.favourites.lock().unwrap_or_else(|e| e.into_inner());
+        f.put(Favourite { address: row.address.clone(), label: row.label.clone(), key: row.key });
+        f.save(&self.dir)
+    }
+
+    /// Add an address the player typed as a favourite, before any answer (its label is the address until one comes).
+    pub fn add(&self, address: &str) -> Result<(), String> {
+        parse_address(address)?;
+        let mut f = self.favourites.lock().unwrap_or_else(|e| e.into_inner());
+        if !f.list.iter().any(|x| x.address == address.trim()) {
+            f.put(Favourite { address: address.trim().into(), label: address.trim().into(), key: None });
+        }
+        f.save(&self.dir).map_err(|e| format!("couldn't save the favourites: {e}"))
+    }
+
+    /// Forget a favourite; written at once.
+    pub fn unfavourite(&self, address: &str) -> io::Result<()> {
+        let mut f = self.favourites.lock().unwrap_or_else(|e| e.into_inner());
+        if f.remove(address) {
+            f.save(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    /// Take a favourite's new key (the player chose Join anyway after the key-changed warning).
+    pub fn trust_new_key(&self, address: &str, key: MemberKey) -> io::Result<()> {
+        let mut f = self.favourites.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = f.list.iter_mut().find(|x| x.address == address) {
+            x.key = Some(key);
+            f.save(&self.dir)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The LAN broadcast addresses on the PE port: the limited broadcast and each private IPv4 route address's /24.
+pub fn broadcasts() -> Vec<SocketAddr> {
+    let mut out = vec![SocketAddr::new(Ipv4Addr::BROADCAST.into(), PORT)];
+    for ip in crate::net::route_addresses(false) {
+        if let IpAddr::V4(v4) = ip
+            && v4.is_private()
+        {
+            let o = v4.octets();
+            let b = SocketAddr::new(Ipv4Addr::new(o[0], o[1], o[2], 255).into(), PORT);
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+/// What one card says, as a row's fields.
+fn fill(row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_unix_s: u64) {
+    row.at = Some(at);
+    row.label = card.label.clone();
+    row.players = Some((card.players, card.max_players));
+    row.ping_ms = Some(u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX));
+    row.not_joinable = not_joinable(card, now_unix_s);
+    row.key = Some(MemberKey(card.key));
+}
+
+fn random8() -> [u8; 8] {
+    let mut b = [0u8; 8];
+    let _ = pe_net_crypto::random::os().fill(&mut b);
+    b
+}
+
+/// The poller's thread (module doc).
+fn poll(
+    favourites: &Mutex<Favourites>,
+    listing: &Mutex<Listing>,
+    open: &AtomicBool,
+    stop: &AtomicBool,
+    me: Option<MemberKey>,
+    dir: &Path,
+) {
+    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| s.set_broadcast(true).map(|()| s)) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::err!("browse: the server browser's socket didn't open ({e}); the Sessions page lists nothing");
+            return;
+        }
+    };
+    let start = Instant::now();
+    let host = || HostTime(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX));
+    let mut asker = Asker::new(ROUND, 256);
+    let mut buf = [0u8; 2048];
+    // LAN domains by the address that answered, with when they last did.
+    let mut lan: BTreeMap<SocketAddr, (Row, Instant)> = BTreeMap::new();
+    // Favourites' latest answers by their address text, with the round they came in.
+    let mut fav: BTreeMap<String, (Row, u64)> = BTreeMap::new();
+    let mut round = 0u64;
+    // Which favourite each unicast query asked for.
+    let mut asked_for: BTreeMap<SocketAddr, String> = BTreeMap::new();
+    while !stop.load(Ordering::Acquire) {
+        if !open.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        round += 1;
+        let saved = favourites.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        asked_for.clear();
+        for f in &saved.list {
+            if let Ok(a) = parse_address(&f.address) {
+                let q = asker.ask(host(), a, random8(), false);
+                let _ = socket.send_to(&q, a);
+                asked_for.insert(a, f.address.clone());
+            }
+        }
+        for b in broadcasts() {
+            let q = asker.ask(host(), b, random8(), true);
+            let _ = socket.send_to(&q, b);
+        }
+        let until = Instant::now() + ROUND;
+        while Instant::now() < until && !stop.load(Ordering::Acquire) {
+            let left = until.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
+            let _ = socket.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+            let Some(answer) = asker.answer(host(), from, &buf[..n]) else { continue };
+            let Ok(card) = StatusCard::verify(&answer.card) else { continue };
+            let now_unix = crate::net::unix_now();
+            if let Some(address) = asked_for.get(&answer.asked) {
+                let mut row = Row {
+                    address: address.clone(),
+                    at: None,
+                    label: String::new(),
+                    players: None,
+                    ping_ms: None,
+                    not_joinable: None,
+                    key: None,
+                    key_changed: false,
+                    favourite: true,
+                };
+                fill(&mut row, &card, answer.asked, answer.rtt, now_unix);
+                // Pinned on first use (@shader-reviewer's M3 on f4ac4171): a favourite saved by address has no key until
+                // its first verified answer, which then becomes the key a later change is flagged against.
+                pin_first(favourites, dir, address, MemberKey(card.key));
+                fav.insert(address.clone(), (row, round));
+            } else if me != Some(MemberKey(card.key)) && (lan.len() < MAX_LAN || lan.contains_key(&from)) {
+                let mut row = Row {
+                    address: from.to_string(),
+                    at: None,
+                    label: String::new(),
+                    players: None,
+                    ping_ms: None,
+                    not_joinable: None,
+                    key: None,
+                    key_changed: false,
+                    favourite: false,
+                };
+                fill(&mut row, &card, from, answer.rtt, now_unix);
+                lan.insert(from, (row, Instant::now()));
+            }
+            publish(listing, &saved, &fav, &mut lan, round);
+        }
+        publish(listing, &saved, &fav, &mut lan, round);
+    }
+}
+
+/// Save `key` as the favourite at `address`'s key if it has none yet (pinned on first use); written at once.
+fn pin_first(favourites: &Mutex<Favourites>, dir: &Path, address: &str, key: MemberKey) {
+    let mut f = favourites.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(x) = f.list.iter_mut().find(|x| x.address == address && x.key.is_none()) else { return };
+    x.key = Some(key);
+    if let Err(e) = f.save(dir) {
+        crate::err!("browse: couldn't save the favourites: {e}");
+    }
+}
+
+/// The listing from the latest answers: each favourite in its saved order (no answer for two rounds says so), then the
+/// LAN's domains heard within [`LAN_GONE`] that aren't favourites. Bumps the version only on a change.
+fn publish(
+    listing: &Mutex<Listing>,
+    saved: &Favourites,
+    fav: &BTreeMap<String, (Row, u64)>,
+    lan: &mut BTreeMap<SocketAddr, (Row, Instant)>,
+    round: u64,
+) {
+    lan.retain(|_, (_, at)| at.elapsed() < LAN_GONE);
+    let favourites: Vec<Row> = saved.list.iter().map(|f| favourite_row(f, fav.get(&f.address), round)).collect();
+    let mut lan_rows: Vec<Row> = lan
+        .values()
+        .map(|(r, _)| r.clone())
+        .filter(|r| !favourites.iter().any(|f| f.at == r.at || (f.key.is_some() && f.key == r.key)))
+        .collect();
+    // Joinable first, then by label: a host answering from many ports with "AAAA" labels can't push the real domains off
+    // the page as easily (@shader-reviewer's Low on f4ac4171).
+    lan_rows.sort_by(|a, b| {
+        (a.not_joinable.is_some(), &a.label, &a.address).cmp(&(b.not_joinable.is_some(), &b.label, &b.address))
+    });
+    let mut l = listing.lock().unwrap_or_else(|e| e.into_inner());
+    if l.favourites != favourites || l.lan != lan_rows {
+        l.favourites = favourites;
+        l.lan = lan_rows;
+        l.version += 1;
+    }
+}
+
+/// A favourite's row: its latest answer if it came within the last two rounds, else "no answer".
+fn favourite_row(f: &Favourite, answer: Option<&(Row, u64)>, round: u64) -> Row {
+    match answer.filter(|(_, r)| round.saturating_sub(*r) < 2) {
+        Some((row, _)) => {
+            let mut row = row.clone();
+            row.key_changed = f.key.is_some() && row.key.is_some() && f.key != row.key;
+            if row.key_changed {
+                row.not_joinable.get_or_insert_with(|| "it answers with another key than the saved one".into());
+            }
+            row
+        }
+        None => Row {
+            address: f.address.clone(),
+            at: None,
+            label: f.label.clone(),
+            players: None,
+            ping_ms: None,
+            not_joinable: Some("no answer".into()),
+            key: f.key,
+            key_changed: false,
+            favourite: true,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn favourites_round_trip_through_their_file_text() {
+        let f = Favourites {
+            list: vec![
+                Favourite {
+                    address: "192.168.1.20".into(),
+                    label: "Sam's \"big\" domain\\".into(),
+                    key: Some(MemberKey([7; 32])),
+                },
+                Favourite { address: "[fd7a::1]:24642".into(), label: "é ☃".into(), key: None },
+            ],
+        };
+        let text = f.to_text();
+        assert_eq!(Favourites::from_text(&text), f);
+        assert!(text.contains("[[favourite]]\naddress = \"192.168.1.20\""), "{text}");
+    }
+
+    #[test]
+    fn a_file_with_strange_lines_keeps_what_it_can() {
+        let text = "junk\n[[favourite]]\nlabel = \"no address\"\n[[favourite]]\naddress = \"10.0.0.1\"\nkey = \"zz\"\n\
+                    colour = \"red\"\nlabel = unquoted\n[other]\naddress = \"x\"\n";
+        let f = Favourites::from_text(text);
+        assert_eq!(f.list.len(), 1, "{f:?}");
+        assert_eq!((f.list[0].address.as_str(), f.list[0].key), ("10.0.0.1", None));
+    }
+
+    #[test]
+    fn favourites_save_and_load_and_change() {
+        let dir = std::env::temp_dir().join(format!("pe-app-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Favourites::load(&dir).unwrap(), Favourites::default(), "no file yet");
+        let mut f = Favourites::default();
+        f.put(Favourite { address: "10.0.0.1".into(), label: "A".into(), key: None });
+        f.put(Favourite { address: "10.0.0.1".into(), label: "A2".into(), key: Some(MemberKey([1; 32])) });
+        f.save(&dir).unwrap();
+        let back = Favourites::load(&dir).unwrap();
+        assert_eq!(back.list.len(), 1);
+        assert_eq!(back.list[0].label, "A2");
+        assert!(!dir.join(format!("{FILE}.tmp")).exists(), "the temporary file was renamed");
+        let mut back = back;
+        assert!(back.remove("10.0.0.1") && !back.remove("10.0.0.1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_favourite_with_no_answer_for_two_rounds_says_so_and_a_new_key_is_flagged() {
+        let f = Favourite { address: "10.0.0.1".into(), label: "A".into(), key: Some(MemberKey([1; 32])) };
+        assert_eq!(favourite_row(&f, None, 5).not_joinable.as_deref(), Some("no answer"));
+        let answered = Row {
+            address: "10.0.0.1".into(),
+            at: Some("10.0.0.1:24642".parse().unwrap()),
+            label: "A".into(),
+            players: Some((1, 2)),
+            ping_ms: Some(3),
+            not_joinable: None,
+            key: Some(MemberKey([2; 32])),
+            key_changed: false,
+            favourite: true,
+        };
+        let r = favourite_row(&f, Some(&(answered.clone(), 4)), 5);
+        assert!(r.key_changed);
+        assert!(r.not_joinable.is_some());
+        assert_eq!(favourite_row(&f, Some(&(answered, 3)), 5).not_joinable.as_deref(), Some("no answer"));
+    }
+
+    /// A favourite added by address is pinned to the key of its first verified answer; a later answer with another
+    /// key is then flagged (@shader-reviewer's M3 on f4ac4171).
+    #[test]
+    fn a_favourite_added_by_address_is_pinned_on_first_use() {
+        let dir = std::env::temp_dir().join(format!("pe-app-browse-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let favs = Mutex::new(Favourites::default());
+        favs.lock().unwrap().put(Favourite { address: "10.0.0.9".into(), label: "10.0.0.9".into(), key: None });
+        pin_first(&favs, &dir, "10.0.0.9", MemberKey([1; 32]));
+        pin_first(&favs, &dir, "10.0.0.9", MemberKey([2; 32]));
+        let saved = favs.lock().unwrap().list[0].clone();
+        assert_eq!(saved.key, Some(MemberKey([1; 32])), "the first answer's key, kept");
+        assert_eq!(Favourites::load(&dir).unwrap().list[0].key, Some(MemberKey([1; 32])), "and saved");
+        let answered_b = Row {
+            address: "10.0.0.9".into(),
+            at: Some("10.0.0.9:24642".parse().unwrap()),
+            label: "X".into(),
+            players: Some((1, 2)),
+            ping_ms: Some(1),
+            not_joinable: None,
+            key: Some(MemberKey([2; 32])),
+            key_changed: false,
+            favourite: true,
+        };
+        assert!(favourite_row(&saved, Some(&(answered_b, 1)), 1).key_changed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_broadcasts_start_with_the_limited_one_on_the_pe_port() {
+        let b = broadcasts();
+        assert_eq!(b[0], SocketAddr::new(Ipv4Addr::BROADCAST.into(), PORT));
+        assert!(b.iter().all(|a| a.port() == PORT));
+    }
+}

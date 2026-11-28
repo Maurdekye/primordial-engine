@@ -65,6 +65,13 @@ impl Identity {
         spki_of(&self.public())
     }
 
+    /// An Ed25519 signature over exactly `msg`. Crate-internal: each use adds its own prefix first (the status
+    /// card's `status::SIGNING_PREFIX`), so no two uses' signatures can stand for each other (2.2).
+    pub(crate) fn sign_raw(&self, msg: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        self.signing.sign(msg).to_bytes()
+    }
+
     /// rustls's signing key, loaded through `provider`.
     pub fn certified_key(&self, provider: &CryptoProvider) -> Result<Arc<CertifiedKey>, Error> {
         let pkcs8 = self.signing.to_pkcs8_der().map_err(|_| Error::General("pkcs8".into()))?;

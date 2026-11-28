@@ -30,7 +30,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use pe_net::lifecycle::{CloseCode, Refusal};
-use pe_net_crypto::identity::{Invite, Reply};
+use pe_net_crypto::identity::{Invite, Pin, Reply};
 use pe_seams::agree::CutRef;
 use pe_seams::{Admit, Agreement, HostTime, LineId, MemberKey, SubmitError};
 
@@ -160,6 +160,9 @@ pub enum Act {
 pub struct JoinStats {
     /// Joins started by a hello carrying this invite's id (invite-only, the user's ruling).
     pub by_invite: u64,
+    /// Joins by address started (a live ticket from a visible address), and those refused (M2).
+    pub by_address: u64,
+    pub by_address_refused: u64,
     /// Replies taken, and replies refused (another invite's, expired, a member's, or a join already in flight).
     pub replies: u64,
     pub replies_refused: u64,
@@ -183,6 +186,12 @@ struct Join {
     e_height: Option<u64>,
     /// It failed after its `Admit` was written: the new epoch's first final cut may still come, and ends it.
     failed: bool,
+    /// The permission bits its `Admit` gives: an invite's joiner is an admin ([`Role::Joiner`]), a join by address a
+    /// Guest, EDIT only (B4; `crate::address`).
+    perms: u32,
+    /// The epoch and members its welcome must match: the invite's, or for a join by address the session's when it
+    /// started (the card the joiner read named the same, or its own check of the welcome fails).
+    pin: Option<Pin>,
 }
 
 /// The inviter's side of joins (module doc): its invite, the replies a person pastes, and the one join in flight.
@@ -205,6 +214,8 @@ pub struct Inviter {
     acts: Vec<Act>,
     notices: Vec<String>,
     pub stats: JoinStats,
+    /// Join by address (M2, `crate::address`): the card and its tickets, while the session's world is visible.
+    pub(crate) address: Option<crate::address::Opener>,
 }
 
 impl Inviter {
@@ -229,7 +240,46 @@ impl Inviter {
             acts: Vec::new(),
             notices: Vec::new(),
             stats: JoinStats::default(),
+            address: None,
         }
+    }
+
+    /// Answer status queries and take joins by address (M2), signing the card with this machine's identity `seed`
+    /// and naming the domain `label`.
+    pub fn with_address(mut self, seed: [u8; 32], label: String) -> Inviter {
+        self.address = Some(crate::address::Opener::new(seed, self.me, self.line, label));
+        self
+    }
+
+    /// Who may join by address now, as the hook just read it from the agreed world (judged at request time).
+    pub(crate) fn note_visibility(&mut self, v: pe_world::components::Visibility) {
+        if let Some(a) = self.address.as_mut() {
+            a.note_visibility(v);
+        }
+    }
+
+    /// The join by address side, if this session has one.
+    pub fn address(&self) -> Option<&crate::address::Opener> {
+        self.address.as_ref()
+    }
+
+    /// Once a second, the status card pe-net is to answer with, if it changed (`crate::address::Opener::tick`).
+    pub(crate) fn address_tick(
+        &mut self,
+        now: HostTime,
+        visibility: pe_world::components::Visibility,
+        admins: Vec<MemberKey>,
+        members: Vec<MemberKey>,
+        epoch: u64,
+    ) -> Option<Option<Vec<u8>>> {
+        let joining = self.join.is_some();
+        let a = self.address.as_mut()?;
+        a.tick(now, crate::net::unix_now(), crate::address::Facts { visibility, members, admins, epoch, joining })
+    }
+
+    /// Whether the address side's once-a-second tick is due.
+    pub(crate) fn address_due(&self, now: HostTime) -> bool {
+        self.address.as_ref().is_some_and(|a| a.due(now))
     }
 
     /// The join in flight: its key, its step, and whether it failed after its `Admit`.
@@ -288,9 +338,17 @@ impl Inviter {
     /// Whether the session is still in the epoch the invite pins, with the members it pins: only then can a joiner's
     /// check of the welcome's members pass, and pe-agree's start verify against the pinned epoch.
     fn pin_holds(&self, members: &[MemberKey], epoch: u64) -> bool {
-        self.invite
-            .pin
-            .is_some_and(|p| p.epoch == epoch && pe_agree::core::members_hash(self.line, epoch, members).0 == p.members)
+        self.holds(self.invite.pin, members, epoch)
+    }
+
+    /// Whether `pin` names this epoch and these members.
+    fn holds(&self, pin: Option<Pin>, members: &[MemberKey], epoch: u64) -> bool {
+        pin.is_some_and(|p| p.epoch == epoch && pe_agree::core::members_hash(self.line, epoch, members).0 == p.members)
+    }
+
+    /// The join in flight's pin still holds (its own: an invite's, or a join by address's).
+    fn join_pin_holds(&self, members: &[MemberKey], epoch: u64) -> bool {
+        self.join.as_ref().is_some_and(|j| self.holds(j.pin, members, epoch))
     }
 
     fn expired(&self) -> bool {
@@ -321,7 +379,15 @@ impl Inviter {
         }
         self.stats.replies += 1;
         self.acts.push(Act::TakeReply(reply));
-        self.join = Some(Join { key, step: Step::Dialing, since: now, e_height: None, failed: false });
+        self.join = Some(Join {
+            key,
+            step: Step::Dialing,
+            since: now,
+            e_height: None,
+            failed: false,
+            perms: Role::Joiner.perms(),
+            pin: self.invite.pin,
+        });
         // The joiner dialled when it printed its reply code, so its hello may be here already.
         if self.held.remove(&key).is_some() {
             self.welcome(key, now);
@@ -352,16 +418,28 @@ impl Inviter {
     /// members changed since the invite (its pin no longer holds), with [`PLAYERS_CHANGED`], at once rather than
     /// held until pe-net's `T_welcome` closes it, since no reply could start its join (@shader-lang's Low on
     /// d27af1c1: a third player couldn't join anyway, as a member other than the inviter refuses its mesh dial).
+    ///
+    /// A hello whose token is a live ticket of this session's status card (M2, `crate::address`) is a join by address
+    /// ([`Inviter::on_address_join`]), decided before any of this.
     #[allow(clippy::too_many_arguments)]
     pub fn on_join_request(
         &mut self,
         peer: MemberKey,
         token: &[u8],
+        from: Option<std::net::SocketAddr>,
         members: &[MemberKey],
         epoch: u64,
         holds_scripts: bool,
         now: HostTime,
     ) -> bool {
+        if self.join.is_none()
+            && peer != DEV_MEMBER
+            && peer != self.me
+            && !members.contains(&peer)
+            && self.address.as_ref().is_some_and(|a| a.takes(token, crate::net::unix_now()))
+        {
+            return self.on_address_join(peer, from, members, epoch, holds_scripts, now);
+        }
         let ours = match &self.join {
             Some(j) => j.key == peer && !j.failed,
             None => !self.expired() && peer != DEV_MEMBER,
@@ -377,7 +455,7 @@ impl Inviter {
         }
         match &self.join {
             Some(j) if j.key == peer && !j.failed => {
-                if j.step <= Step::Welcomed && !self.pin_holds(members, epoch) {
+                if j.step <= Step::Welcomed && !self.join_pin_holds(members, epoch) {
                     self.fail(PLAYERS_CHANGED, members, now);
                 } else {
                     self.welcome(peer, now);
@@ -412,8 +490,15 @@ impl Inviter {
                 if self.pin_holds(members, epoch) && token == self.invite.id {
                     self.stats.by_invite += 1;
                     self.notices.push(joining_by_invite(peer));
-                    self.join =
-                        Some(Join { key: peer, step: Step::Dialing, since: now, e_height: None, failed: false });
+                    self.join = Some(Join {
+                        key: peer,
+                        step: Step::Dialing,
+                        since: now,
+                        e_height: None,
+                        failed: false,
+                        perms: Role::Joiner.perms(),
+                        pin: self.invite.pin,
+                    });
                     self.welcome(peer, now);
                 } else if self.pin_holds(members, epoch) {
                     self.held.insert(peer, now);
@@ -427,6 +512,52 @@ impl Inviter {
         }
     }
 
+    /// A join by address (M2, C14): a hello with a live ticket, admitted at once as a Guest while the world is
+    /// visible to `from`; refused, saying why, when it isn't, the world holds scripts, or the session is full (B5).
+    fn on_address_join(
+        &mut self,
+        peer: MemberKey,
+        from: Option<std::net::SocketAddr>,
+        members: &[MemberKey],
+        epoch: u64,
+        holds_scripts: bool,
+        now: HostTime,
+    ) -> bool {
+        let Some(a) = &self.address else { return false };
+        let visibility = a.visibility();
+        let pin = a.pin(epoch, members);
+        let why = if visibility == pe_world::components::Visibility::InviteOnly {
+            Some(crate::address::NOT_OPEN)
+        } else if !crate::address::admits(visibility, from) {
+            Some(crate::address::LAN_ONLY)
+        } else if holds_scripts {
+            Some(SCRIPTS)
+        } else if members.len() >= crate::address::MAX_PLAYERS {
+            Some(crate::address::FULL)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.stats.by_address_refused += 1;
+            self.acts.push(Act::Refuse(peer, refusal(why)));
+            self.notices.push(couldnt_join(peer, why));
+            return true;
+        }
+        self.stats.by_address += 1;
+        self.notices.push(joining_by_address(peer));
+        self.join = Some(Join {
+            key: peer,
+            step: Step::Dialing,
+            since: now,
+            e_height: None,
+            failed: false,
+            perms: pe_world::perm::EDIT,
+            pin: Some(pin),
+        });
+        self.welcome(peer, now);
+        true
+    }
+
     /// One of pe-app's messages from `from`.
     pub fn on_message(&mut self, from: MemberKey, msg: AppMsg, members: &[MemberKey], now: HostTime) {
         let me = self.me;
@@ -438,7 +569,7 @@ impl Inviter {
             (AppMsg::JoinReady, Step::Welcomed) => {
                 j.step = Step::Ready;
                 j.since = now;
-                self.entry = Some(Admit::new(from, Role::Joiner.perms()).encode().to_vec());
+                self.entry = Some(Admit::new(from, j.perms).encode().to_vec());
                 // The joiner's clock is ready, and the members it converged on are running: only now does it count
                 // among this machine's clock members (transport.md 5.4, @design-reviewer's Low 3).
                 let mut clock: Vec<MemberKey> = members.iter().copied().filter(|m| *m != me).collect();
@@ -612,7 +743,14 @@ pub fn stale_invite(inviter: MemberKey) -> String {
 
 /// Whether a console line is the inviter's news of a join (for the status line).
 pub fn is_join_news(line: &str) -> bool {
-    line.ends_with(" is joining with your invite…") || line.ends_with(" joined the session.")
+    line.ends_with(" is joining with your invite…")
+        || line.ends_with(" is joining by your address…")
+        || line.ends_with(" joined the session.")
+}
+
+/// The inviter's console when a join by address starts (M2).
+pub fn joining_by_address(m: MemberKey) -> String {
+    format!("{} is joining by your address…", capitalized(player(m)))
 }
 
 /// The inviter's console when a hello with the invite starts a join.
@@ -697,7 +835,7 @@ mod tests {
     #[test]
     fn a_hello_with_the_invite_s_id_starts_the_join_without_a_reply() {
         let (mut inv, _) = inviter();
-        assert!(inv.on_join_request(B, &[4; 8], &[A], 0, false, T0));
+        assert!(inv.on_join_request(B, &[4; 8], None, &[A], 0, false, T0));
         assert_eq!(inv.join(), Some((B, Step::Welcomed, false)), "welcomed at once");
         assert_eq!((inv.stats.by_invite, inv.stats.replies), (1, 0));
         assert_eq!(inv.take_acts(), vec![Act::Welcome(B)], "no dial of B's address: A needn't reach B");
@@ -706,12 +844,12 @@ mod tests {
 
         // No token: held for a reply, the fallback.
         let (mut held, _) = inviter();
-        assert!(held.on_join_request(B, &[], &[A], 0, false, T0), "held");
+        assert!(held.on_join_request(B, &[], None, &[A], 0, false, T0), "held");
         assert_eq!((held.join(), held.stats.by_invite), (None, 0), "it waits for a reply");
         assert!(held.take_acts().is_empty());
         // Another invite's id (an earlier session of A's): refused at once, saying why (@design-reviewer's M1).
         let (mut stale, _) = inviter();
-        assert!(stale.on_join_request(B, &[5; 8], &[A], 0, false, T0), "answered by the inviter itself");
+        assert!(stale.on_join_request(B, &[5; 8], None, &[A], 0, false, T0), "answered by the inviter itself");
         let why = stale_invite(A);
         assert_eq!(stale.take_acts(), vec![Act::Refuse(B, refusal(&why))]);
         assert_eq!(stale.take_notices(), vec![couldnt_join(B, &why)]);
@@ -719,22 +857,89 @@ mod tests {
         // Expired by the time the hello comes: refused saying so (@engine-architect's L1).
         let (mut late, _) = inviter();
         late.invite.expiry_unix_s = crate::net::unix_now() - 1;
-        assert!(late.on_join_request(B, &[4; 8], &[A], 0, false, T0));
+        assert!(late.on_join_request(B, &[4; 8], None, &[A], 0, false, T0));
         assert_eq!(late.take_acts(), vec![Act::Refuse(B, refusal(INVITE_EXPIRED))]);
 
         // Once B is in (the members are A and B, a new epoch), the invite's pin no longer holds.
         let (mut spent, _) = inviter();
         let c = MemberKey([0x0c; 32]);
-        assert!(spent.on_join_request(c, &[4; 8], &[A, B], 1, false, T0), "answered by the inviter itself");
+        assert!(spent.on_join_request(c, &[4; 8], None, &[A, B], 1, false, T0), "answered by the inviter itself");
         assert_eq!(spent.take_acts(), vec![Act::Refuse(c, refusal(PLAYERS_CHANGED))]);
         assert_eq!(spent.stats.by_invite, 0);
+    }
+
+    /// Join by address (M2, `crate::address`): a hello carrying a live ticket of a visible session's card starts the
+    /// join at once (C14), and its `Admit` makes B a Guest, EDIT only (B4). It is refused, saying why, from an address
+    /// the visibility doesn't take, once two players are in (B5), or while Invite-only; a ticket from no card of this
+    /// session's is the old path's (another invite's id).
+    #[test]
+    fn a_hello_with_a_live_ticket_joins_by_address_as_a_guest() {
+        use pe_world::components::Visibility;
+        let lan: Option<std::net::SocketAddr> = Some("192.168.1.20:24642".parse().unwrap());
+        let seed = [7; 32];
+        let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
+        let with_card = |v: Visibility, members: &[MemberKey]| {
+            let (inv, _) = inviter();
+            let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
+            let card = inv.address_tick(T0, v, vec![me], members.to_vec(), 0).flatten();
+            let ticket = card.map(|c| pe_net_crypto::status::StatusCard::verify(&c).unwrap().ticket);
+            (inv, ticket)
+        };
+        let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
+        let ticket = ticket.expect("a LAN session's card");
+        assert!(inv.on_join_request(B, &ticket, lan, &[me], 0, false, T0));
+        assert_eq!(inv.join(), Some((B, Step::Welcomed, false)), "welcomed at once");
+        assert_eq!((inv.stats.by_address, inv.stats.by_invite), (1, 0));
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(B)]);
+        assert_eq!(inv.take_notices(), vec![joining_by_address(B)]);
+        assert!(is_join_news(&joining_by_address(B)));
+        inv.on_message(B, AppMsg::JoinReady, &[me], T0);
+        let entry = inv.take_entry(false, &[me], T0).expect("the Admit");
+        assert_eq!(
+            Admit::decode(&entry),
+            Some(Some(Admit::new(B, pe_world::perm::EDIT))),
+            "a Guest: no ADMIN, no AGENT"
+        );
+        // From the Internet at LAN and VPN: refused.
+        let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
+        let public = Some("203.0.113.9:4000".parse().unwrap());
+        assert!(inv.on_join_request(B, &ticket.unwrap(), public, &[me], 0, false, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::LAN_ONLY))]);
+        assert_eq!((inv.join(), inv.stats.by_address_refused), (None, 1));
+        // No address (a connection that moved since its handshake): refused at LAN, taken at Internet (L1).
+        let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
+        assert!(inv.on_join_request(B, &ticket.unwrap(), None, &[me], 0, false, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::LAN_ONLY))]);
+        let (mut inv, ticket) = with_card(Visibility::Internet, &[me]);
+        assert!(inv.on_join_request(B, &ticket.unwrap(), None, &[me], 0, false, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(B)]);
+        // The admin turned it Invite-only since the last card: judged on the visibility read at the request (L2).
+        let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
+        inv.note_visibility(Visibility::InviteOnly);
+        assert!(inv.on_join_request(B, &ticket.unwrap(), lan, &[me], 0, false, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(&stale_invite(me)))], "no ticket is taken then");
+        // Two players already: full (B5).
+        let c = MemberKey([0x0c; 32]);
+        let (mut inv, ticket) = with_card(Visibility::Internet, &[me, c]);
+        assert!(inv.on_join_request(B, &ticket.unwrap(), lan, &[me, c], 1, false, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::FULL))]);
+        // A world with scripts: refused as by invite.
+        let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
+        assert!(inv.on_join_request(B, &ticket.unwrap(), lan, &[me], 0, true, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(SCRIPTS))]);
+        // Invite-only: no card, no ticket taken; a token nobody issued is another invite's id, refused as before.
+        let (mut inv, ticket) = with_card(Visibility::InviteOnly, &[me]);
+        assert_eq!(ticket, None);
+        assert!(inv.on_join_request(B, &[9; 8], lan, &[me], 0, false, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(&stale_invite(me)))]);
+        assert_eq!(inv.stats.by_address, 0);
     }
 
     /// The inviter, B's reply taken, B welcomed and ready: the `Admit` waits to be written.
     fn ready() -> Inviter {
         let (mut inv, reply) = inviter();
         inv.on_reply(reply.clone(), &[A], 0, T0);
-        assert!(inv.on_join_request(B, &[], &[A], 0, false, T0), "B's hello is the join's");
+        assert!(inv.on_join_request(B, &[], None, &[A], 0, false, T0), "B's hello is the join's");
         inv.on_message(B, AppMsg::JoinReady, &[A], T0);
         assert_eq!(inv.join(), Some((B, Step::Ready, false)));
         assert_eq!(
@@ -804,7 +1009,7 @@ mod tests {
             |acts: &[Act]| acts.iter().any(|a| matches!(a, Act::Refuse(k, r) if *k == B && r.detail.contains(SCRIPTS)));
         // At the hello, before any reply: B learns why, and so does A's console.
         let (mut inv, _) = inviter();
-        assert!(inv.on_join_request(B, &[], &[A], 0, true, T0));
+        assert!(inv.on_join_request(B, &[], None, &[A], 0, true, T0));
         assert!(refused(&inv.take_acts()), "B is told why");
         assert_eq!(inv.take_notices(), vec![couldnt_join(B, SCRIPTS)]);
         assert_eq!(inv.join(), None);
@@ -832,7 +1037,7 @@ mod tests {
         let c = MemberKey([0xcc; 32]);
         inv.on_reply(Reply { key: c.0, ..reply }, &[A], 0, T0);
         assert_eq!(inv.join(), Some((B, Step::Dialing, false)), "a second join waits");
-        assert!(!inv.on_join_request(c, &[], &[A], 0, false, T0), "C's hello is refused while B joins");
+        assert!(!inv.on_join_request(c, &[], None, &[A], 0, false, T0), "C's hello is refused while B joins");
         assert_eq!(inv.stats.replies_refused, 4);
     }
 
@@ -843,14 +1048,14 @@ mod tests {
     fn a_member_back_after_a_drop_is_told_to_ask_for_a_new_invite() {
         for token in [[4u8; 8], [5u8; 8]] {
             let (mut inv, _) = inviter();
-            assert!(inv.on_join_request(B, &token, &[A, B], 1, false, T0), "the inviter answers it itself");
+            assert!(inv.on_join_request(B, &token, None, &[A, B], 1, false, T0), "the inviter answers it itself");
             assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(BACK_AFTER_DROP))], "token {token:?}");
             assert_eq!(inv.take_notices(), vec![couldnt_join(B, BACK_AFTER_DROP)]);
             assert_eq!(inv.join(), None);
         }
         let (mut inv, _) = inviter();
         let c = MemberKey([0xcc; 32]);
-        assert!(inv.on_join_request(c, &[4; 8], &[A, B], 1, false, T0));
+        assert!(inv.on_join_request(c, &[4; 8], None, &[A, B], 1, false, T0));
         assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(PLAYERS_CHANGED))], "a third player");
     }
 
@@ -861,14 +1066,14 @@ mod tests {
     fn once_the_players_changed_a_third_player_s_hello_is_refused_saying_why() {
         let (mut inv, reply) = inviter();
         let c = MemberKey([0xcc; 32]);
-        assert!(inv.on_join_request(c, &[], &[A, B], 1, false, T0), "the inviter answers it itself");
+        assert!(inv.on_join_request(c, &[], None, &[A, B], 1, false, T0), "the inviter answers it itself");
         assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(PLAYERS_CHANGED))], "C is told why");
         assert_eq!(inv.take_notices(), vec![couldnt_join(c, PLAYERS_CHANGED)], "and so is A's console");
         inv.on_reply(Reply { key: c.0, ..reply }, &[A, B], 1, T0);
         assert_eq!((inv.join(), inv.stats.replies_refused), (None, 1), "its reply starts no join");
         // While the pin holds, an early hello is held for the reply that names it.
         let (mut inv, _) = inviter();
-        assert!(inv.on_join_request(c, &[], &[A], 0, false, T0));
+        assert!(inv.on_join_request(c, &[], None, &[A], 0, false, T0));
         assert_eq!((inv.take_acts(), inv.take_notices()), (vec![], vec![]), "held, undecided");
     }
 }

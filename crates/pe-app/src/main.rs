@@ -15,7 +15,7 @@
 //! share one world (app.md 4, "Joining from a cut"; `pe_app::net`): `--open` opens the world alone at once and prints
 //! an invite, and each line on standard input (or the menu's Paste reply) is a joiner's reply code; `--join <invite>` prints this machine's reply code for the
 //! opener, joins at the cut that admits it and imports the world's state there. `--listen` is the UDP address to bind
-//! (default 0.0.0.0:4433), `--advertise` an address the invite or reply names (default: the bound one when it is
+//! (default 0.0.0.0:24642, M2's dedicated port), `--advertise` an address the invite or reply names (default: the bound one when it is
 //! specific; bound to every interface, this machine's tailnet and default-route addresses, `pe_app::net::route_addresses`), and `--identity` this machine's identity file (default: `identity.seed` in the per-user data
 //! folder, `%LOCALAPPDATA%\Primordial Engine` on Windows; made on first use).
 //!
@@ -91,6 +91,10 @@ struct MenuSeed {
     asker: session::Asker,
     replies: session::Replies,
     link_notes: pe_app::leave::LinkNotes,
+    /// The server browser (M2 F1): favourites.toml in the data folder; this machine's key, whose own domain isn't
+    /// listed on the LAN.
+    data_dir: std::path::PathBuf,
+    me: pe_seams::MemberKey,
 }
 
 impl MenuSeed {
@@ -98,6 +102,13 @@ impl MenuSeed {
         let host = pe_app::menu::AppHost::new(self.files, None, console.clone())
             .with_sessions(self.asker, self.replies)
             .with_link_notes(self.link_notes);
+        let host = match pe_app::browse::Browser::start(self.data_dir, Some(self.me)) {
+            Ok(b) => host.with_browser(Arc::new(b)),
+            Err(e) => {
+                pe_app::err!("pe-app: the server browser didn't start ({e}); the Sessions page shows no list");
+                host
+            }
+        };
         Box::new(pe_app::menu::Menu::new(self.role, Box::new(host)))
     }
 }
@@ -208,7 +219,7 @@ fn options() -> Options {
         run_for: None,
         shared: None,
         alone: false,
-        listen: "0.0.0.0:4433".parse().unwrap_or_else(|_| usage()),
+        listen: std::net::SocketAddr::from(([0, 0, 0, 0], pe_app::address::PORT)),
         advertise: Vec::new(),
         identity: None,
         mcp_pipe: false,
@@ -351,7 +362,19 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                         pe_app::err!("pe-app: they've let this machine in: the join can't be cancelled now");
                     }
                 } else {
-                    match Invite::decode(line["join".len()..].trim()) {
+                    let arg = line["join".len()..].trim();
+                    if !arg.starts_with("pe1:") {
+                        // Join by address (M2): `join <address>[:port]`, the port 24642 when none is given.
+                        match pe_app::address::parse_address(arg) {
+                            Ok(a) => {
+                                pe_app::out!("address: asking {a}…");
+                                asker.ask(Want::JoinAddress(a, None));
+                            }
+                            Err(e) => pe_app::err!("pe-app: `join` takes an invite (pe1:…) or an address: {e}"),
+                        }
+                        continue;
+                    }
+                    match Invite::decode(arg) {
                         Ok(i) if i.expiry_unix_s <= unix_now() => {
                             pe_app::err!("pe-app: that invite has expired: ask for a new one");
                         }
@@ -360,6 +383,44 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                         }
                         Err(e) => pe_app::err!("pe-app: `join` takes an invite (pe1:…): {e:?}"),
                     }
+                }
+                continue;
+            }
+            // Join by address (M2): `status <address>` asks a domain for its status card and says what it holds.
+            if let Some(arg) = line.strip_prefix("status ") {
+                match pe_app::address::parse_address(arg) {
+                    Ok(a) => match pe_app::address::query(a, pe_app::address::T_STATUS_WAIT) {
+                        Ok(f) => {
+                            let c = &f.card;
+                            let why = pe_app::address::not_joinable(c, unix_now());
+                            pe_app::out!(
+                                "status {a}: {} ({}), {} of {} players, admins {}, {} ms; {}",
+                                c.label,
+                                match c.visibility {
+                                    pe_net_crypto::status::Visibility::Lan => "LAN and VPN",
+                                    pe_net_crypto::status::Visibility::Internet => "Internet",
+                                },
+                                c.players,
+                                c.max_players,
+                                c.admins.join(", "),
+                                f.rtt.as_millis(),
+                                why.map_or("joinable".to_string(), |w| format!("not joinable: {w}"))
+                            );
+                        }
+                        Err(e) => pe_app::err!("status {a}: {e}"),
+                    },
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
+            // Who may join by address (M2, C12): `visibility`, or `visibility invite|lan|internet` (an admin's edit).
+            if line == "visibility" || line.starts_with("visibility ") {
+                match pe_app::address::access() {
+                    Some(a) => match a.on_command(&line["visibility".len()..]) {
+                        Ok(said) => pe_app::out!("{said}"),
+                        Err(e) => pe_app::err!("pe-app: {e}"),
+                    },
+                    None => pe_app::err!("pe-app: `visibility` needs a session with a member"),
                 }
                 continue;
             }
@@ -679,6 +740,8 @@ fn main() {
         asker: asker.clone(),
         replies: replies.clone(),
         link_notes: link_notes.clone(),
+        data_dir: identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf),
+        me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
     });
 
     // The quit (app.md 4), run once: by the main thread at the end of the run, or by the console's request. The

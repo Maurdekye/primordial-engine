@@ -1015,3 +1015,46 @@ fn an_admin_changes_the_shape_limit_with_an_edit_and_no_one_else_may() {
         Reason::TooManyShapes { limit: 10, count: LIMIT as u32 + 2 }
     );
 }
+
+/// Who may join by address (M2, the user's C12): an admin's edit changes the world's `Access` row and every member
+/// reads the new level; a non-admin's change is refused, and so is a value no level names. Without a row, and in a
+/// new plane, Invite-only.
+#[test]
+fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
+    use pe_world::components::{Access, Visibility};
+    let mut f = fx();
+    assert_eq!(f.w.visibility(), Visibility::InviteOnly, "no row");
+    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    let id = ObjectId::from_u128(9_998);
+    f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
+    f.w.set_access(id, Access::default()).expect("its access row");
+    assert_eq!(f.w.visibility(), Visibility::InviteOnly);
+    let set = |v: u32| Op::SetRow { id: Target::Existing(id), row: row(Access { visibility: v }) };
+    let theirs = apply(&mut f.w, &entry(&mut f.b, &tx(vec![set(Visibility::Internet.code())]))).0;
+    assert_eq!(refused(&theirs), (None, Reason::NoPermission), "a guest can't open the world");
+    assert_eq!(
+        refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(3)]))).0),
+        (None, Reason::Invalid { field: None })
+    );
+    assert_eq!(f.w.visibility(), Visibility::InviteOnly, "nothing changed");
+    let lan = apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(Visibility::Lan.code())]))).0;
+    assert!(matches!(lan, Outcome::Applied { .. }), "{lan:?}");
+    assert_eq!(f.w.visibility(), Visibility::Lan);
+    // A second Access row, even an admin's, is refused: the settings root's is the world's only one.
+    let second = Op::Create {
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        rows: vec![row(Transform::at(at(1.0))), row(Access { visibility: Visibility::InviteOnly.code() })],
+    };
+    assert_eq!(
+        refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![second]))).0),
+        (None, Reason::Invalid { field: None })
+    );
+    assert_eq!(f.w.visibility(), Visibility::Lan);
+    for v in [Visibility::InviteOnly, Visibility::Lan, Visibility::Internet] {
+        assert_eq!((Visibility::of_code(v.code()), Visibility::parse(v.as_str())), (Some(v), Some(v)));
+    }
+    assert_eq!(Visibility::parse(" LAN "), Some(Visibility::Lan));
+    assert_eq!(Visibility::parse("friends"), None);
+}
