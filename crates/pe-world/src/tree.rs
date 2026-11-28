@@ -713,17 +713,20 @@ impl Tree for WorldTree<'_> {
         self.world.verify_tree_cache(self.domain)
     }
 
-    /// The inline-class blobs these leaves reference (3.4; S2 v1.8): an object's rows, and every tombstone's kept
-    /// rows when the tombstones table is among the keys, as far as this machine has the bytes.
+    /// The blobs these leaves need (3.4; S2 v1.8), as far as this machine has the bytes, in ascending order of hash:
+    /// the inline-class blobs an object's rows reference, and every tombstone's kept rows when the tombstones table is
+    /// among the keys; and the source archives the modules table names when it is among them (logic.md 4.1a), so a
+    /// joiner can build the world's scripts.
     fn export_blobs(&self, keys: &[LeafKey]) -> Vec<bytes::Bytes> {
         let ids: Vec<ObjectId> =
             keys.iter().filter_map(|k| if let LeafKey::Object(id) = k { Some(*id) } else { None }).collect();
         let tombstones = keys.contains(&LeafKey::Table(table::TOMBSTONES));
-        crate::inline::state_refs(self.world, &ids, tombstones)
-            .keys()
-            .filter_map(|r| self.world.blobs().get(r))
-            .map(|b| bytes::Bytes::copy_from_slice(&b))
-            .collect()
+        let mut refs: std::collections::BTreeSet<_> =
+            crate::inline::state_refs(self.world, &ids, tombstones).into_keys().collect();
+        if keys.contains(&LeafKey::Table(table::MODULES)) {
+            refs.extend(crate::inline::archive_refs(self.world));
+        }
+        (refs.iter()).filter_map(|r| self.world.blobs().get(r)).map(|b| bytes::Bytes::copy_from_slice(&b)).collect()
     }
 }
 

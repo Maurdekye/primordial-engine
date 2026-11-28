@@ -62,6 +62,16 @@ pub fn row_blobs(desc: &ComponentDesc, row: &[u8]) -> Option<Vec<(BlobRef, bool)
     Some(out)
 }
 
+/// The source archives (logic.md 4.1a) the modules table names: each asset's current row's, and each pending
+/// commit's that is not voided. They travel in a state import that carries the modules table, whatever their size,
+/// so a joiner can build every version itself (D11), the active ones and the ones it may vote on. A voided commit's
+/// archive is not needed: it never activates.
+pub(crate) fn archive_refs(w: &World) -> BTreeSet<BlobRef> {
+    let current = w.modules.values().map(|m| m.source);
+    let pending = w.pending.values().filter(|p| p.void.is_none()).map(|p| p.source);
+    current.chain(pending).filter(|r| !r.is_none()).collect()
+}
+
 /// The references the state holds for these objects whose bytes travel with it ([`is_carried`]), and for every
 /// tombstone if `tombstones` (their kept rows, which `Undelete` restores; @engine-architect), each with
 /// whether any field holding it is a simulation blob (3.4).

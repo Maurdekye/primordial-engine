@@ -405,9 +405,9 @@ mod tests {
     use pe_core::{Frame, Hash, ObjectId};
     use pe_sim::{ComponentDesc, ComponentId, FieldDesc, FieldKind};
 
-    use crate::Value;
     use crate::script::script_component_id;
     use crate::test_util::five_kinds;
+    use crate::{BlobRef, Value};
 
     /// After a second version of a script, its row lives under the new version's component while the old one,
     /// same name, stays registered: the name-keyed reads find the old one, the id-keyed ones the row
@@ -418,7 +418,8 @@ mod tests {
         let lamp = ObjectId::from_u128(100);
         let fields =
             vec![FieldDesc::new("period", FieldKind::F32, 0, 1), FieldDesc::new("phase", FieldKind::F32, 4, 1)];
-        let v1 = script_component_id(&Hash([7; 32]), "Blink", fields.clone()).expect("valid");
+        // five_kinds' V is its archive's hash (the archive is the 64 bytes of 7s).
+        let v1 = script_component_id(&Hash(BlobRef::of(&[7; 64]).hash), "Blink", fields.clone()).expect("valid");
         let v2 = script_component_id(&Hash([8; 32]), "Blink", fields.clone()).expect("valid");
         w.store.register(ComponentDesc::new(v2, "Blink", fields).expect("valid")).expect("a new id");
         let row = w.store.get_raw(v1, lamp).expect("v1's row").to_vec();

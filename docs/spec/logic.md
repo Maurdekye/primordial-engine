@@ -503,6 +503,12 @@ never deleted].
   a member whose build fails splits off (6.2 step 3, the user's ruling), so 6.2b's prevention keeps
   a build a function of the source and the build identity alone. Shown so far for six dependency-free modules on two
   x86-64 machines only [V file 03]. The M2 acceptance (same bytes on all four hosted platforms) is the test.
+- **Saved modules** (joiner archives, piece 3): pe-app's build service keeps the metered module of each committed
+  version it built (an active row's or a pending commit's, never a `code_check` build) on disk, keyed by the version,
+  this machine's toolchain and SDK, and the agreed module, at most 64 of them, the least recently used dropped. A
+  rejoin, a restart or a merge's replay loads it instead of building again. It is still this machine's own build
+  (D11), and it loads only if its bytes hash to the agreed module; a damaged file is deleted and built again [V pe-app
+  `tests/builds.rs`].
 
 ### 4.3 The sandbox
 

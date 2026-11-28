@@ -87,6 +87,11 @@ impl BuildConfig {
     fn bugs(&self) -> PathBuf {
         self.dir.join("bugs")
     }
+
+    /// Where committed versions' modules are kept between runs ([`Builder`]'s saved modules).
+    fn saved(&self) -> PathBuf {
+        self.dir.join("modules")
+    }
 }
 
 /// The build folder of the machine whose identity seed is the file `identity`: `<its name>.b` beside it, so two
@@ -366,6 +371,17 @@ pub struct Builder {
 /// How many versions the build cache keeps.
 const CACHED: usize = 16;
 
+/// Marks a saved module used now, so pruning drops the least recently used first. Best effort.
+fn touch(path: &std::path::Path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// How many committed versions' modules the service keeps on disk ([`Builder`]'s saved modules): the least recently
+/// used go first.
+const SAVED: usize = 64;
+
 /// The versions built, by V: at most [`CACHED`], the least recently used dropped first. Each holds a compiled module,
 /// and an agent iterating with `code_check` builds a new V each time, so the cache can't keep every one; a dropped
 /// version is built again when asked (@engine-architect's Low 2 on 6700586b).
@@ -469,12 +485,18 @@ impl Builder {
         let v = version_of(archive);
         let theirs = |b: &Built| b.described.module == author_module;
         if let Some(b) = self.cached(&v).filter(theirs).filter(|b| matches(b)) {
+            self.save(&v, &b);
             return Ok(b);
         }
         let _turn = self.gate.attester();
         // From here to the return, this turn holds the build's output, so a bug bundle sees the failed build's.
         let fail = |failed: Failed| self.failed(failed, archive, author_module, attested_by_another);
         if let Some(b) = self.cached(&v).filter(theirs) {
+            self.save(&v, &b);
+            return if matches(&b) { Ok(b) } else { Err(fail(components_differ(true))) };
+        }
+        if let Some(b) = self.load_saved(&v, author_module) {
+            self.keep(v, &b);
             return if matches(&b) { Ok(b) } else { Err(fail(components_differ(true))) };
         }
         let (c, inbox) = (&self.config, &self.inbox);
@@ -504,7 +526,65 @@ impl Builder {
         })?;
         let b = Built { script, described, build_ms, warnings: Vec::new() };
         self.keep(v, &b);
+        if theirs(&b) {
+            self.save(&v, &b);
+        }
         if matches(&b) { Ok(b) } else { Err(fail(components_differ(false))) }
+    }
+
+    /// The file that keeps version `v`'s module `module`, built with this machine's toolchain and SDK. Saved modules
+    /// (joiner archives, piece 3): a committed version this machine built once loads from disk on a later run, so a
+    /// rejoin, a restart or a merge's replay doesn't build it again. Only committed versions are saved (a pending
+    /// commit's or an active row's module), never an API build's, so an agent iterating with `code_check` adds nothing.
+    /// A saved module is still this machine's own build (D11), and it loads only if its bytes hash to the version's
+    /// agreed module (`Script::load_metered`), so a damaged file is built again.
+    fn saved_path(&self, v: &Hash, module: &Hash) -> PathBuf {
+        let key = [v.0, self.ids.0.0, self.ids.1.0, module.0].concat();
+        self.config.saved().join(format!("{}.metered", Hash::of("pe.app.saved-module", &key)))
+    }
+
+    /// Version `v`'s saved module, if this machine kept one that is `module` ([`Builder::saved_path`]).
+    fn load_saved(&self, v: &Hash, module: Hash) -> Option<Built> {
+        let path = self.saved_path(v, &module);
+        let bytes = std::fs::read(&path).ok()?;
+        let Ok(script) = Script::load_metered(self.inbox.engine(), self.inbox.settings(), &bytes, module) else {
+            // Damaged, or not this module: dropped, so the build that follows saves its own.
+            let _ = std::fs::remove_file(&path);
+            return None;
+        };
+        let described = self.inbox.describe_script(&script, v).ok()?;
+        touch(&path);
+        Some(Built { script, described, build_ms: 0, warnings: Vec::new() })
+    }
+
+    /// Keeps `b`'s module on disk ([`Builder::saved_path`]), at most [`SAVED`] of them, the least recently used
+    /// dropped first (a load or a save of one already kept marks it used). Best effort: a module that can't be
+    /// written is built again next time.
+    fn save(&self, v: &Hash, b: &Built) {
+        let path = self.saved_path(v, &b.described.module);
+        if path.exists() {
+            touch(&path);
+            return;
+        }
+        let dir = self.config.saved();
+        // Per process, so two apps sharing a build folder never write one temporary file (@shader-reviewer).
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&tmp, &b.script.metered))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let mut saved: Vec<(std::time::SystemTime, PathBuf)> = (entries.flatten())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "metered"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        saved.sort();
+        for (_, old) in saved.iter().take(saved.len().saturating_sub(SAVED)) {
+            let _ = std::fs::remove_file(old);
+        }
     }
 
     /// `failed` as [`RowFail::Failed`], with a bug bundle when it wants one (6.2b). Call it in the attester's turn,

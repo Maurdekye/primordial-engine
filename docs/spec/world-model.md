@@ -825,6 +825,11 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     fetches an inline blob later, so the name would stay blank for good (phase 3b; @design-reviewer's Low).
     pe-diverge's repair carries each donor's `export_blobs` with its records, and treats `MissingBlob` as the donor's
     fault, so the ladder asks the next donor (divergence.md 4.2 step 3)
+  - **Script archives in an import** (logic.md 4.1a; joiner archives, piece 1): when the modules table is imported,
+    `CutImport.blobs` also carries every source archive its rows name, active versions' and pending commits', since
+    the importer builds each script itself (D11) and fetches nothing later. The rules are the inline ones: each must be
+    one the import needs (`BadBlob(i)`), and an archive missing on both sides refuses the import (`MissingBlob`)
+    [V pe-world `tests/archives.rs`]
     [V `a_joiner_gets_the_names_of_the_state_it_imports`]. If no donor holds a display blob, the repair can't
     complete, where before it converged with a blank name. That can't happen within builds from phase 3a on, since
     every machine that applied a reference received its bytes; it can with state from an earlier build

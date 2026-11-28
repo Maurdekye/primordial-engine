@@ -14,7 +14,7 @@ use crate::components::{BodyState, Hand};
 use crate::input::{HandPose, Pack};
 use crate::script::{ModuleRow, PendingCommit, script_component_id, tag_desc};
 use crate::tree::table;
-use crate::{BlobRef, BlobStore, Claim, GENESIS, World, perm};
+use crate::{BlobStore, Claim, GENESIS, World, perm};
 
 /// The five kinds of hashed state M1's test injects into (docs/refound-plan.md M1, "What the hash covers").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +117,11 @@ pub fn five_kinds() -> World {
     };
     w.insert(lamp, body).expect("live object");
     w.set_claim(lamp, Claim { hand, member: a, since: Frame(0), until: Frame(600) }).expect("live object");
-    let v = Hash([7; 32]);
+    // The archives are real blobs in the world's store, so an import that carries the modules table carries them
+    // (logic.md 4.1a): V is the current row's archive hash.
+    let source = w.blobs().put(&[7; 64]);
+    let pending_source = w.blobs().put(&[8; 64]);
+    let v = Hash(source.hash);
     let fields = vec![FieldDesc::new("period", FieldKind::F32, 0, 1), FieldDesc::new("phase", FieldKind::F32, 4, 1)];
     let id = script_component_id(&v, "Blink", fields.clone()).expect("a valid description");
     let blink = ComponentDesc::new(id, "Blink", fields).expect("a valid description");
@@ -133,7 +137,7 @@ pub fn five_kinds() -> World {
     w.store.insert_raw(id, lamp, &row).expect("registered");
     let module = ModuleRow {
         version: Version { entry: EntryRef(Hash([9; 32])), op: 1 },
-        source: BlobRef { hash: v.0, len: 64 },
+        source,
         toolchain: Hash([1; 32]),
         sdk: Hash([2; 32]),
         author_module: Hash([3; 32]),
@@ -144,7 +148,7 @@ pub fn five_kinds() -> World {
     let pending = PendingCommit {
         version: Version { entry: EntryRef(Hash([10; 32])), op: 1 },
         author: a,
-        source: BlobRef { hash: [8; 32], len: 64 },
+        source: pending_source,
         toolchain: module.toolchain,
         sdk: module.sdk,
         author_module: module.author_module,
