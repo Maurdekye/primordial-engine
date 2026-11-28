@@ -377,12 +377,12 @@ impl Epochs {
         }
     }
 
-    fn stamp_of(&self, s: &EState, e: usize) -> u8 {
+    pub(crate) fn stamp_of(&self, s: &EState, e: usize) -> u8 {
         if self.entries[e].stamp == NONE { s.stamp[e] } else { self.entries[e].stamp }
     }
 
     /// The chain analysis with the run's own stamps (entries stamped when authored).
-    fn chain(&self, s: &EState, b: &Blk) -> Chain {
+    pub(crate) fn chain(&self, s: &EState, b: &Blk) -> Chain {
         if self.entries.iter().all(|d| d.stamp != NONE) {
             return self.analyze(b);
         }
@@ -409,7 +409,7 @@ impl Epochs {
         self.chain(s, b).members[b.epoch() as usize]
     }
 
-    fn certified(&self, s: &EState, b: &Blk) -> bool {
+    pub(crate) fn certified(&self, s: &EState, b: &Blk) -> bool {
         if b.h == 0 {
             return true;
         }
@@ -459,7 +459,7 @@ impl Epochs {
     }
 
     /// The members of a member's current epoch, as its own final log says.
-    fn my_members(&self, s: &EState, mm: &Mem) -> u8 {
+    pub(crate) fn my_members(&self, s: &EState, mm: &Mem) -> u8 {
         if mm.ep == NONE {
             return 0;
         }
@@ -479,7 +479,7 @@ impl Epochs {
 
     /// The entries an honest proposer at parent p (epoch ep) covers: those it holds that may take effect, chain order
     /// kept, stamped at or above p's frame and below the cut's.
-    fn build(&self, s: &EState, me: u8, p: &Blk, ep: u8, frame: u8) -> u16 {
+    pub(crate) fn build(&self, s: &EState, me: u8, p: &Blk, ep: u8, frame: u8) -> u16 {
         let mut inc = p.inc();
         let mut c = self.chain(s, p);
         let members = c.members[ep as usize];

@@ -1,0 +1,339 @@
+# models/cuts --branch, Part I suite (the S7 row 4a gate): one run per row, 2 threads, at 3dd493867, 2026-11-28.
+# Reproduce: cd models/cuts; cargo run --release -- --branch --threads 2 =<row>  (or no filter for the whole suite). Progress lines dropped.
+
+    Finished `release` profile [optimized] target(s) in 12.71s
+BUILD EXIT 0
+### 10:07:47Z row: =br-n2
+== br-n2
+br-n2                  22642547     131098551     20     417.4  OK   (every behaviour of up to 20 steps) all properties hold; examples found
+    n = 2, both may branch and crash once
+all 1 branch check(s) met their expectation
+### 10:23:51Z exit 0
+### 10:24:11Z row: =br-n2-admit
+== br-n2-admit
+br-n2-admit            14390635      67851826     26     299.4  OK   (every behaviour of up to 26 steps) all properties hold; examples found
+    n = 2 with Admit{2} in flight (T1e)
+all 1 branch check(s) met their expectation
+### 10:45:52Z exit 0
+### 10:46:12Z row: =ctl-heads
+== ctl-heads
+ctl-heads                  5960         29306     30       1.0  OK   (every behaviour of up to 30 steps) counterexample as expected: "every final cut of the fork's epoch is in the base"
+    v3's heads rule: the newest final cut plus every held entry stamped below f
+    example "a branch published": reached (2 steps)
+    example "an L cut final after the fork, above P": reached (27 steps)
+    example "a base with a doubly voted parent above P": NOT reached
+    example "an entry re-issued on L'": reached (1 steps)
+    counterexample to "every final cut of the fork's epoch is in the base" (27 steps as found, 16 after shrinking):
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v1m1@2[1] }))
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      L(Deliver(0, Propose { b: e0v1m1@2[1] }))
+      L(Observe(0, e0v1m1@2[1]))
+      L(Propose(0))
+      L(Deliver(0, Propose { b: e0v1m1@2[1]>e0v2m0@4[1] }))
+      L(Observe(1, e0v1m1@2[1]))
+      L(Deliver(1, Propose { b: e0v1m1@2[1]>e0v2m0@4[1] }))
+      L(Observe(0, e0v1m1@2[1]>e0v2m0@4[1]))
+      L(Observe(1, e0v1m1@2[1]>e0v2m0@4[1]))
+      L(Propose(1))
+      L(Deliver(0, Propose { b: e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1] }))
+      L(Deliver(1, Propose { b: e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1] }))
+      L(Observe(1, e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1]))
+      Fence(0)
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P e0v1m1@2[1], top e0v1m1@2[1], base e0v1m1@2[1]>e0v15m0@4[11], f 4}), published: None, second: false, sent_after: false, crashed: false }
+      end: member 0: epoch 0 final e0v1m1@2[1] high e0v1m1@2[1]>e0v2m0@4[1]
+      end: member 1: epoch 0 final e0v1m1@2[1]>e0v2m0@4[1] high e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1]
+all 1 branch check(s) met their expectation
+### 11:06:58Z exit 0
+### 11:07:20Z row: =ctl-novoted
+== ctl-novoted
+ctl-novoted                5953         29288     30       1.0  OK   (every behaviour of up to 30 steps) counterexample as expected: "every final cut of the fork's epoch is in the base"
+    v5's control: a base that omits the doubly voted cut
+    example "a branch published": reached (2 steps)
+    example "an L cut final after the fork, above P": reached (27 steps)
+    example "a base with a doubly voted parent above P": NOT reached
+    example "an entry re-issued on L'": reached (1 steps)
+    counterexample to "every final cut of the fork's epoch is in the base" (27 steps as found, 16 after shrinking):
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v1m1@2[1] }))
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      L(Deliver(0, Propose { b: e0v1m1@2[1] }))
+      L(Observe(0, e0v1m1@2[1]))
+      L(Propose(0))
+      L(Deliver(0, Propose { b: e0v1m1@2[1]>e0v2m0@4[1] }))
+      L(Observe(1, e0v1m1@2[1]))
+      L(Deliver(1, Propose { b: e0v1m1@2[1]>e0v2m0@4[1] }))
+      L(Observe(0, e0v1m1@2[1]>e0v2m0@4[1]))
+      L(Observe(1, e0v1m1@2[1]>e0v2m0@4[1]))
+      L(Propose(1))
+      L(Deliver(0, Propose { b: e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1] }))
+      L(Deliver(1, Propose { b: e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1] }))
+      L(Observe(1, e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1]))
+      Fence(0)
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P e0v1m1@2[1], top e0v1m1@2[1], base e0v1m1@2[1]>e0v15m0@4[1], f 4}), published: None, second: false, sent_after: false, crashed: false }
+      end: member 0: epoch 0 final e0v1m1@2[1] high e0v1m1@2[1]>e0v2m0@4[1]
+      end: member 1: epoch 0 final e0v1m1@2[1]>e0v2m0@4[1] high e0v1m1@2[1]>e0v2m0@4[1]>e0v3m1@6[1]
+all 1 branch check(s) met their expectation
+### 11:16:43Z exit 0
+### 11:17:04Z row: =find-highvote
+== find-highvote
+find-highvote          16183107     119023448     30     615.6  OK   (every behaviour of up to 30 steps) all properties hold; examples found
+    FINDING (not a control): v4's highest vote taken as agreed gives no split at n = 2: every cut that can still become final in the fork's epoch is an ancestor of the brancher's highest vote, so the harm is a wrong label
+all 1 branch check(s) met their expectation
+### 12:00:21Z exit 0
+### 12:00:42Z row: =ctl-afterfence
+== ctl-afterfence
+ctl-afterfence              716          1608     29       1.0  OK   (every behaviour of up to 30 steps) counterexample as expected: "every final cut of the fork's epoch is in the base", "the base gives L's verdicts"
+    the fence does not stop votes, timeouts and proposals on L
+    example "a branch published": reached (2 steps)
+    example "an L cut final after the fork, above P": reached (25 steps)
+    example "a base with a doubly voted parent above P": NOT reached
+    example "an entry re-issued on L'": reached (1 steps)
+    counterexample to "every final cut of the fork's epoch is in the base" (25 steps as found, 16 after shrinking):
+      Fence(0)
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      L(Deliver(1, Entry { to: 1, e: 1 }))
+      L(Timeout(0))
+      L(Timeout(1))
+      L(AdvanceTc(0))
+      L(Propose(0))
+      L(Deliver(0, Propose { b: e0v2m0@2[11] }))
+      L(AdvanceTc(1))
+      L(Deliver(1, Propose { b: e0v2m0@2[11] }))
+      L(Observe(0, e0v2m0@2[11]))
+      L(Observe(1, e0v2m0@2[11]))
+      L(Propose(1))
+      L(Deliver(0, Propose { b: e0v2m0@2[11]>e0v3m1@4[11] }))
+      L(Deliver(1, Propose { b: e0v2m0@2[11]>e0v3m1@4[11] }))
+      L(Observe(0, e0v2m0@2[11]>e0v3m1@4[11]))
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P genesis, top genesis, base e0v15m0@2[10], f 2}), published: None, second: false, sent_after: true, crashed: false }
+      end: member 0: epoch 0 final e0v2m0@2[11] high e0v2m0@2[11]>e0v3m1@4[11]
+      end: member 1: epoch 0 final genesis high e0v2m0@2[11]
+    counterexample to "the base gives L's verdicts" (25 steps as found, 16 after shrinking):
+      Fence(0)
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      L(Deliver(1, Entry { to: 1, e: 1 }))
+      L(Timeout(0))
+      L(Timeout(1))
+      L(AdvanceTc(0))
+      L(Propose(0))
+      L(Deliver(0, Propose { b: e0v2m0@2[11] }))
+      L(AdvanceTc(1))
+      L(Deliver(1, Propose { b: e0v2m0@2[11] }))
+      L(Observe(0, e0v2m0@2[11]))
+      L(Observe(1, e0v2m0@2[11]))
+      L(Propose(1))
+      L(Deliver(0, Propose { b: e0v2m0@2[11]>e0v3m1@4[11] }))
+      L(Deliver(1, Propose { b: e0v2m0@2[11]>e0v3m1@4[11] }))
+      L(Observe(0, e0v2m0@2[11]>e0v3m1@4[11]))
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P genesis, top genesis, base e0v15m0@2[10], f 2}), published: None, second: false, sent_after: true, crashed: false }
+      end: member 0: epoch 0 final e0v2m0@2[11] high e0v2m0@2[11]>e0v3m1@4[11]
+      end: member 1: epoch 0 final genesis high e0v2m0@2[11]
+    counterexample to "nothing sent on L after the fence" (2 steps as found, 2 after shrinking):
+      Fence(0)
+      L(Timeout(0))
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P genesis, top genesis, base e0v15m0@2[10], f 2}), published: None, second: false, sent_after: true, crashed: false }
+      end: member 0: epoch 0 final genesis high genesis
+      end: member 1: epoch 0 final genesis high genesis
+all 1 branch check(s) met their expectation
+### 14:09:09Z exit 0
+### 14:09:30Z row: =ctl-beforefence
+== ctl-beforefence
+ctl-beforefence             113           198      2       1.0  OK   (every behaviour of up to 30 steps) counterexample as expected: "nothing sent on L after the fence"
+    Branch signed before the fence is durable, then a crash
+    example "a branch published": reached (1 steps)
+    example "an L cut final after the fork, above P": NOT reached
+    example "a base with a doubly voted parent above P": NOT reached
+    example "an entry re-issued on L'": reached (1 steps)
+    example "a crash after the fence, the branch kept": NOT reached
+    counterexample to "nothing sent on L after the fence" (2 steps as found, 2 after shrinking):
+      Publish(0)
+      L(Timeout(0))
+      end: member 0: Br { fence: false, pending: Some(Rec{ep 0, P genesis, top genesis, base e0v15m0@2[10], f 2}), published: Some(Rec{ep 0, P genesis, top genesis, base e0v15m0@2[10], f 2}), second: false, sent_after: true, crashed: false }
+      end: member 0: epoch 0 final genesis high genesis
+      end: member 1: epoch 0 final genesis high genesis
+all 1 branch check(s) met their expectation
+### 14:46:24Z exit 0
+### 14:46:45Z row: =ctl-recompute
+== ctl-recompute
+ctl-recompute               476          1135     15       1.0  OK   (every behaviour of up to 30 steps) counterexample as expected: "one branch per member"
+    recovery recomputes the base instead of republishing the pending data
+    example "a branch published": reached (2 steps)
+    example "an L cut final after the fork, above P": NOT reached
+    example "a base with a doubly voted parent above P": NOT reached
+    example "an entry re-issued on L'": reached (1 steps)
+    example "a crash after the fence, the branch kept": reached (3 steps)
+    counterexample to "one branch per member" (14 steps as found, 5 after shrinking):
+      Fence(0)
+      Publish(0)
+      Crash(0)
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      Publish(0)
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P genesis, top genesis, base e0v15m0@2[11], f 2}), published: Some(Rec{ep 0, P genesis, top genesis, base e0v15m0@2[10], f 2}), second: true, sent_after: false, crashed: true }
+      end: member 0: epoch 0 final genesis high genesis
+      end: member 1: epoch 0 final genesis high genesis
+all 1 branch check(s) met their expectation
+### 15:13:17Z exit 0
+### 15:13:37Z row: =ctl-nonarrow
+== ctl-nonarrow
+ctl-nonarrow              91208        242278     30       2.0  OK   (every behaviour of up to 30 steps) counterexample as expected: "every final cut of the fork's epoch is in the base"
+    the property not narrowed to the fork's epoch, with Admit{2} in flight
+    example "a branch published": reached (2 steps)
+    example "an L cut final after the fork, above P": reached (30 steps)
+    example "a base with a doubly voted parent above P": reached (30 steps)
+    example "an entry re-issued on L'": reached (1 steps)
+    example "L went on without the brancher": reached (30 steps)
+    counterexample to "every final cut of the fork's epoch is in the base" (30 steps as found, 23 after shrinking):
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v1m1@2[1] }))
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      L(Deliver(1, Entry { to: 1, e: 1 }))
+      L(Deliver(2, Entry { to: 2, e: 1 }))
+      L(Deliver(0, Propose { b: e0v1m1@2[1] }))
+      L(Observe(0, e0v1m1@2[1]))
+      L(Propose(0))
+      L(Deliver(0, Propose { b: e0v1m1@2[1]>e0v2m0@2[1] }))
+      L(Observe(1, e0v1m1@2[1]))
+      L(Deliver(1, Propose { b: e0v1m1@2[1]>e0v2m0@2[1] }))
+      L(Observe(1, e0v1m1@2[1]>e0v2m0@2[1]))
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v1m1@2[1]>e1v1m1@4[1] }))
+      L(Observe(2, e0v1m1@2[1]>e0v2m0@2[1]))
+      L(Deliver(2, Propose { b: e0v1m1@2[1]>e1v1m1@4[1] }))
+      L(Observe(1, e0v1m1@2[1]>e1v1m1@4[1]))
+      L(Observe(2, e0v1m1@2[1]>e1v1m1@4[1]))
+      L(Propose(2))
+      L(Deliver(1, Propose { b: e0v1m1@2[1]>e1v1m1@4[1]>e1v2m2@6[11] }))
+      L(Deliver(2, Propose { b: e0v1m1@2[1]>e1v1m1@4[1]>e1v2m2@6[11] }))
+      L(Observe(1, e0v1m1@2[1]>e1v1m1@4[1]>e1v2m2@6[11]))
+      Fence(0)
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P genesis, top e0v1m1@2[1], base e0v1m1@2[1]>e0v15m0@4[1], f 4}), published: None, second: false, sent_after: false, crashed: false }
+      end: member 0: epoch 0 final genesis high e0v1m1@2[1]
+      end: member 1: epoch 1 final e0v1m1@2[1]>e1v1m1@4[1] high e0v1m1@2[1]>e1v1m1@4[1]>e1v2m2@6[11]
+      end: member 2: epoch 1 final e0v1m1@2[1] high e0v1m1@2[1]>e1v1m1@4[1]
+all 1 branch check(s) met their expectation
+### 15:39:51Z exit 0
+### 15:40:12Z row: =br-n2-admit-deep
+== br-n2-admit-deep
+br-n2-admit-deep       26799729      26799729     70     150.8  OK   (seeded random walks: all 2000000, no bite; then from the end of the 25-step staging trace, every behaviour of up to 24 steps (155911 states)) all properties hold; examples found
+    n = 2 with Admit{2}, 5 views: L goes on without the brancher and takes its re-issued entry
+all 1 branch check(s) met their expectation
+### 16:07:14Z exit 0
+### 16:07:35Z row: =ctl-p5-old
+== ctl-p5-old
+ctl-p5-old             26799729      26799729     70     139.4  OK   (seeded random walks: all 2000000, no bite; then from the end of the 25-step staging trace, every behaviour of up to 24 steps (7067 states)) counterexample as expected: "no entry takes effect on both lines"
+    the old property 5: no entry takes effect both on L after the base and on L'
+    example "a branch published": reached (11 steps)
+    example "an L cut final after the fork, above P": reached (22 steps)
+    example "a base with a doubly voted parent above P": reached (16 steps)
+    example "an entry re-issued on L'": reached (10 steps)
+    example "probe: the brancher has an entry to re-issue": reached (10 steps)
+    example "probe: L went on without the brancher, two members holding a re-issued entry": reached (25 steps)
+    example "probe: L took an entry beyond the base": reached (49 steps)
+    example "L went on without the brancher": reached (54 steps)
+    counterexample to "no entry takes effect on both lines" (49 steps as found, 40 after shrinking):
+      L(Deliver(1, Entry { to: 1, e: 1 }))
+      L(Timeout(1))
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      L(Timeout(0))
+      L(AdvanceTc(1))
+      L(AdvanceTc(0))
+      L(Propose(0))
+      L(Deliver(0, Propose { b: e0v2m0@2[1] }))
+      L(Deliver(2, Entry { to: 2, e: 1 }))
+      L(Deliver(1, Propose { b: e0v2m0@2[1] }))
+      L(Observe(1, e0v2m0@2[1]))
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e0v3m1@2[1] }))
+      L(Observe(0, e0v2m0@2[1]))
+      L(Deliver(0, Propose { b: e0v2m0@2[1]>e0v3m1@2[1] }))
+      Fence(0)
+      L(Observe(2, e0v2m0@2[1]>e0v3m1@2[1]))
+      L(Observe(1, e0v2m0@2[1]>e0v3m1@2[1]))
+      L(Timeout(1))
+      L(Timeout(2))
+      L(AdvanceTc(1))
+      L(AdvanceTc(2))
+      L(Propose(2))
+      L(Deliver(2, Propose { b: e0v2m0@2[1]>e1v2m2@4[1] }))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e1v2m2@4[1] }))
+      L(Observe(1, e0v2m0@2[1]>e1v2m2@4[1]))
+      L(Timeout(1))
+      L(Observe(2, e0v2m0@2[1]>e1v2m2@4[1]))
+      L(Timeout(2))
+      L(AdvanceTc(1))
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11] }))
+      L(AdvanceTc(2))
+      L(Deliver(2, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11] }))
+      L(Observe(1, e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]))
+      L(Observe(2, e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]))
+      L(Propose(2))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11] }))
+      L(Deliver(2, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11] }))
+      L(Observe(0, e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11]))
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P genesis, top e0v2m0@2[1], base e0v2m0@2[1]>e0v15m0@4[1], f 4}), published: None, second: false, sent_after: false, crashed: false }
+      end: member 0: epoch 1 final e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11] high e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11]
+      end: member 1: epoch 1 final e0v2m0@2[1] high e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]
+      end: member 2: epoch 1 final e0v2m0@2[1] high e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]
+all 1 branch check(s) met their expectation
+### 16:28:20Z exit 0
+### 16:28:41Z row: =ctl-unlinked
+== ctl-unlinked
+ctl-unlinked           26799729      26799729     70     150.3  OK   (seeded random walks: all 2000000, no bite; then from the end of the 25-step staging trace, every behaviour of up to 24 steps (7111 states)) counterexample as expected: "an entry and its re-issue count once in a merge"
+    a re-issue without its link to the original: the merge applies the entry twice
+    example "a branch published": reached (11 steps)
+    example "an L cut final after the fork, above P": reached (22 steps)
+    example "a base with a doubly voted parent above P": reached (16 steps)
+    example "an entry re-issued on L'": reached (10 steps)
+    example "probe: the brancher has an entry to re-issue": reached (10 steps)
+    example "probe: L went on without the brancher, two members holding a re-issued entry": reached (25 steps)
+    example "probe: L took an entry beyond the base": reached (49 steps)
+    example "L went on without the brancher": reached (54 steps)
+    counterexample to "an entry and its re-issue count once in a merge" (49 steps as found, 40 after shrinking):
+      L(Deliver(1, Entry { to: 1, e: 1 }))
+      L(Timeout(1))
+      L(Deliver(0, Entry { to: 0, e: 0 }))
+      L(Timeout(0))
+      L(AdvanceTc(1))
+      L(AdvanceTc(0))
+      L(Propose(0))
+      L(Deliver(0, Propose { b: e0v2m0@2[1] }))
+      L(Deliver(2, Entry { to: 2, e: 1 }))
+      L(Deliver(1, Propose { b: e0v2m0@2[1] }))
+      L(Observe(1, e0v2m0@2[1]))
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e0v3m1@2[1] }))
+      L(Observe(0, e0v2m0@2[1]))
+      L(Deliver(0, Propose { b: e0v2m0@2[1]>e0v3m1@2[1] }))
+      Fence(0)
+      L(Observe(2, e0v2m0@2[1]>e0v3m1@2[1]))
+      L(Observe(1, e0v2m0@2[1]>e0v3m1@2[1]))
+      L(Timeout(1))
+      L(Timeout(2))
+      L(AdvanceTc(1))
+      L(AdvanceTc(2))
+      L(Propose(2))
+      L(Deliver(2, Propose { b: e0v2m0@2[1]>e1v2m2@4[1] }))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e1v2m2@4[1] }))
+      L(Observe(1, e0v2m0@2[1]>e1v2m2@4[1]))
+      L(Timeout(1))
+      L(Observe(2, e0v2m0@2[1]>e1v2m2@4[1]))
+      L(Timeout(2))
+      L(AdvanceTc(1))
+      L(Propose(1))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11] }))
+      L(AdvanceTc(2))
+      L(Deliver(2, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11] }))
+      L(Observe(1, e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]))
+      L(Observe(2, e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]))
+      L(Propose(2))
+      L(Deliver(1, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11] }))
+      L(Deliver(2, Propose { b: e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11] }))
+      L(Observe(0, e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11]))
+      end: member 0: Br { fence: true, pending: Some(Rec{ep 0, P genesis, top e0v2m0@2[1], base e0v2m0@2[1]>e0v15m0@4[1], f 4}), published: None, second: false, sent_after: false, crashed: false }
+      end: member 0: epoch 1 final e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11] high e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]>e1v5m2@8[11]
+      end: member 1: epoch 1 final e0v2m0@2[1] high e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]
+      end: member 2: epoch 1 final e0v2m0@2[1] high e0v2m0@2[1]>e1v2m2@4[1]>e1v4m1@6[11]
+all 1 branch check(s) met their expectation
+### 16:49:20Z exit 0

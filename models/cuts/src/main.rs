@@ -403,6 +403,196 @@ fn run_epochs(args: &[String], threads: usize) {
     println!("all {ran} epoch check(s) met their expectation{}", if partial > 0 { format!("; {partial} of them UNFINISHED at a time budget") } else { String::new() });
 }
 
+/// The L1 Branch slice: `cuts-model --branch [--depth D] [--threads N] [filter...]`. Every row is a bounded search
+/// (every behaviour of up to its depth); a control stops at its first counterexample, which is printed shrunk.
+fn run_branch(args: &[String], threads: usize) {
+    use cuts_model::branch::{self, BAction, Branching};
+    let mut depth: Option<usize> = None;
+    let mut filters = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--branch" => i += 1,
+            "--depth" => {
+                depth = Some(args[i + 1].parse().expect("--depth D"));
+                i += 2;
+            }
+            "--threads" => i += 2,
+            a => {
+                filters.push(a.to_string());
+                i += 1;
+            }
+        }
+    }
+    fn shrink_b(m: &Branching, prop: &str, mut acts: Vec<BAction>) -> Vec<BAction> {
+        let cond = m.properties().into_iter().find(|p| p.name == prop).expect("property").condition;
+        let breaks = |t: &[BAction]| {
+            let mut s = m.init_states().remove(0);
+            for a in t {
+                let mut en = Vec::new();
+                m.actions(&s, &mut en);
+                if !en.contains(a) {
+                    return false;
+                }
+                match m.next_state(&s, a.clone()) {
+                    Some(n) => s = n,
+                    None => return false,
+                }
+            }
+            !cond(m, &s)
+        };
+        if !breaks(&acts) {
+            return acts;
+        }
+        loop {
+            let mut changed = false;
+            let mut i = 0;
+            while i < acts.len() {
+                let mut t = acts.clone();
+                t.remove(i);
+                if breaks(&t) {
+                    acts = t;
+                    changed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !changed {
+                return acts;
+            }
+        }
+    }
+    let (mut bad, mut ran) = (0, 0);
+    for row in branch::suite() {
+        let m = &row.model;
+        // A filter matches a row whose name contains it; "=name" matches that name only.
+        let hit = |f: &String| f.strip_prefix('=').map_or(m.name.contains(f.as_str()), |x| m.name == x);
+        if !filters.is_empty() && !filters.iter().any(hit) {
+            continue;
+        }
+        ran += 1;
+        let d = depth.unwrap_or(row.depth);
+        let t0 = Instant::now();
+        eprintln!("== {}", m.name);
+        let tick = |u: usize, v: usize| eprintln!("Checking (bounded). unique={u}, visits={v}");
+        let mut scope = format!("every behaviour of up to {d} steps");
+        let r = if let Some(n) = row.walks {
+            let mut walk = m.clone();
+            walk.productive_only = true;
+            let wtick = |w: u64, s: usize| eprintln!("Walking. walks={w}, states={s}");
+            let w = bounded::walks(&walk, n, threads, 20261128, row.expect_fail, None, &wtick);
+            scope = match w.bit_at {
+                Some(k) => format!("seeded random walks: bit at walk {k} of {n}"),
+                None => format!("seeded random walks: all {n}, no bite"),
+            };
+            let mut b = bounded::Bounded { unique: w.states, visits: w.states, depth: w.depth, found: w.found, unfinished: w.unfinished };
+            // P5 probe, second stage: from the end of the staging example's trace, every behaviour up to `stage` steps.
+            if m.probe && !row.expect_fail.iter().any(|p| b.found.contains_key(p)) {
+                if let Some(path) = b.found.get(branch::STAGE).cloned() {
+                    let mut st = m.init_states().remove(0);
+                    for a in &path {
+                        st = m.next_state(&st, a.clone()).expect("the staging trace replays");
+                    }
+                    let mut from = m.clone();
+                    from.start = Some(st);
+                    let stage = 24;
+                    let r2 = bounded::check(&from, stage, threads, row.expect_fail, None, &tick);
+                    scope = format!("{scope}; then from the end of the {}-step staging trace, every behaviour of up to {stage} steps ({} states{})", path.len(), r2.unique, if r2.unfinished { ", UNFINISHED" } else { "" });
+                    for (k, p2) in r2.found {
+                        let always = m.properties().iter().any(|p| p.name == k && matches!(p.expectation, stateright::Expectation::Always));
+                        if always || row.expect_fail.contains(&k) || k == "probe: L took an entry beyond the base" {
+                            let mut full = path.clone();
+                            full.extend(p2);
+                            b.found.insert(k, full);
+                        }
+                    }
+                } else {
+                    scope = format!("{scope}; staging example NOT reached, no second stage");
+                }
+            }
+            b
+        } else {
+            bounded::check(m, d, threads, row.expect_fail, None, &tick)
+        };
+        let secs = t0.elapsed().as_secs_f64();
+        let props = m.properties();
+        let mut verdict = Vec::new();
+        let ok = if row.expect_fail.is_empty() {
+            let mut ok = true;
+            for p in &props {
+                let found = r.found.contains_key(p.name);
+                let sometimes = matches!(p.expectation, stateright::Expectation::Sometimes);
+                if sometimes && !found {
+                    verdict.push(format!("MISSING example \"{}\"", p.name));
+                    ok = false;
+                } else if !sometimes && found {
+                    verdict.push(format!("COUNTEREXAMPLE \"{}\"", p.name));
+                    ok = false;
+                }
+            }
+            if ok {
+                verdict.push("all properties hold; examples found".into());
+            }
+            ok
+        } else {
+            let hit: Vec<&&str> = row.expect_fail.iter().filter(|p| r.found.contains_key(**p)).collect();
+            if hit.is_empty() {
+                verdict.push("NO COUNTEREXAMPLE (the control does not bite)".into());
+                false
+            } else {
+                verdict.push(format!("counterexample as expected: {}", hit.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ")));
+                true
+            }
+        };
+        println!("{:<18} {:>12} {:>13} {:>6} {:>9.1}  {} ({scope}) {}", m.name, r.unique, r.visits, r.depth, secs, if ok { "OK  " } else { "FAIL" }, verdict.join("; "));
+        println!("    {}", row.what);
+        if !row.expect_fail.is_empty() {
+            // A control's or probe's examples: shows what its search reached.
+            for p in &props {
+                if matches!(p.expectation, stateright::Expectation::Sometimes) {
+                    let at = r.found.get(p.name).map(|t| format!("reached ({} steps)", t.len())).unwrap_or_else(|| "NOT reached".into());
+                    println!("    example \"{}\": {at}", p.name);
+                }
+            }
+        }
+        for p in &props {
+            let sometimes = matches!(p.expectation, stateright::Expectation::Sometimes);
+            if sometimes {
+                continue;
+            }
+            if let Some(path) = r.found.get(p.name) {
+                let short = shrink_b(m, p.name, path.clone());
+                println!("    counterexample to \"{}\" ({} steps as found, {} after shrinking):", p.name, path.len(), short.len());
+                let mut s = m.init_states().remove(0);
+                for a in &short {
+                    println!("      {a:?}");
+                    if let Some(n) = m.next_state(&s, a.clone()) {
+                        s = n;
+                    }
+                }
+                for (k, b) in s.br.iter().enumerate() {
+                    if b.pending.is_some() || b.published.is_some() {
+                        println!("      end: member {k}: {:?}", b);
+                    }
+                }
+                for (k, mm) in s.s.m.iter().enumerate() {
+                    if mm.ep != cuts_model::epochs::NONE {
+                        println!("      end: member {k}: epoch {} final {:?} high {:?}", mm.ep, mm.fin, mm.high);
+                    }
+                }
+            }
+        }
+        if !ok {
+            bad += 1;
+        }
+    }
+    if bad > 0 {
+        println!("{bad} check(s) did not meet their expectation");
+        std::process::exit(1);
+    }
+    println!("all {ran} branch check(s) met their expectation");
+}
+
 /// Model v1, a lemma control's state run forward to see whether the broken lemma forks the line (@design-reviewer): the control's shortest counterexample to its lemma is replayed as a fixed prefix, then a bounded
 /// search from the state it reaches checks agreement only. The same prefix replayed on the model without the mutation
 /// (each step matched by kind, sender and target, since a message's content can differ) must hold.
@@ -710,6 +900,10 @@ fn main() {
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     if let Some(i) = args.iter().position(|a| a == "--threads") {
         threads = args[i + 1].parse().expect("--threads N");
+    }
+    if args.iter().any(|a| a == "--branch") {
+        run_branch(&args, threads);
+        return;
     }
     if args.iter().any(|a| a == "--epochs") {
         run_epochs(&args, threads);

@@ -587,6 +587,87 @@ So **(e) bites**: the rule's argument above is now also checked, on every run.
 - **Regression:** every liveness row (the ones with reputation on) gives its last recorded state count exactly; the
   safety rows keep plain rotation, and `NMAX` changes no behaviour.
 
+## The L1 Branch slice (2026-11-28; S7 row 4a, Part 4's landing gate; @item:primordial-engine/s7-row-4a-gate-models-cuts-l1-branch-slice-writt)
+
+`cuts-model --branch [--depth D] [--threads N] [filter...]`, in `src/branch.rs`. Written from the F3 design text alone
+(v4 L1 as amended by v5), as an independent reading of the rule, not from pe-agree's code. It gates Part 4's landing
+only (coordinator ruling).
+
+**What it models.** At n = 2 a member that keeps up may found a new line L' alone when the other is slow or silent.
+A mistake there gives two final histories from one parent, and nothing repairs that afterwards. The slice runs model
+v1's epochs unchanged for the parent line L (two-chain voting with the lock, timeouts, Admit, and a network that
+delays, reorders, duplicates and drops), and adds per member:
+- **the fence:** a durable record written with the pending branch data before `Branch` is signed. After it the member
+  sends nothing on L: no vote, timeout, proposal or entry. It may still receive and learn;
+- **the pending branch data** (P, the tail and f) and **`Branch`,** published from it;
+- **a crash,** once per member. Volatile data is lost, and the fence and pending data stay. L's own vote state is
+  persisted already (agreement.md 8) and is not touched.
+
+A member may fence only while its epoch on L has two members. Both may, so the partition where both branch is in.
+
+**The base (v5's rule).**
+- P is the highest cut the member holds a finality proof for.
+- The tail starts at the exact parent of any block the member voted for in the very next view of the same epoch. That
+  parent becomes final if the block is certified, which needs no further vote of the member's (the doubly voted
+  parent). The highest such parent above P is taken.
+- Then one cut the member forms itself by L's own rules: on L's grid, covering the entries it holds stamped at or
+  above its parent's frame and below its own. Its frame is f. The member's own entries stamped at or above f are
+  re-issued on L'.
+
+**Properties,** checked in every state after a fence:
+
+| Property | Statement |
+|---|---|
+| every final cut of the fork's epoch is in the base | v5's property: every cut final on L in the fork's epoch, at any member at any later time, is an ancestor of the base |
+| the base gives L's verdicts | every entry stamped below such a cut's frame has the same verdict in the base as on L ("below f, void or unseen stays so") |
+| nothing sent on L after the fence | after its fence or its `Branch`, a member sends nothing on L |
+| one branch per member | one `Branch` per member per line, across a crash |
+| no entry takes effect twice on L' | the base and the re-issued tail share no entry ("stamp exactly f") |
+| an entry and its re-issue count once in a merge | merging L' with any member's final log on L counts an entry in both once (divergence.md 9.2), and skips a re-issue whose link names an entry already counted |
+| the candidates lie on one chain | at a member that could branch, the cuts that could still become final are on one chain |
+
+**Property 5, restated per line (coordinator ruling).** The design first had "no entry takes effect both on L after
+the base and on L'", on the premise that L has ended at the branch, so its entries above f are void. With an `Admit`
+in flight that premise fails: the other member and the newcomer finalize E without the brancher and go on in the next
+epoch. This slice found the trace (row `ctl-p5-old`): the brancher fences after voting E; in epoch 1 a cut covering
+its entry stamped at or above f becomes final on L, and the brancher re-issues the same entry on L'. Ruling: a
+re-issued entry carries a link to its original, and a merge counts the two once. The old property stays as that red,
+and `ctl-unlinked` (diverge-eng's control: a re-issue without its link) shows the link is needed.
+
+**A finding, not a control.** v4's "the highest vote taken as agreed" gives no split at n = 2 (row `find-highvote`):
+every cut that can still become final in the fork's epoch is an ancestor of the brancher's highest vote, so the harm
+is a wrong label, not two histories.
+
+**Deep rows.** The Admit case past E needs 5 views, too deep for the bounded search. Those rows (`br-n2-admit-deep`,
+`ctl-p5-old`, `ctl-unlinked`) first run seeded random walks to a staging state (L past the fork's epoch without the
+brancher, two of its members holding a re-issued entry), then search every behaviour of up to 24 steps from its end.
+That second stage is exhaustive from one state, not from every staging state.
+
+**Left out:** v4's control "a slow member branching". The model has no clock, so no agreement property separates a
+slow brancher from a healthy one. The rule protects the faster player's experience (U3), not agreement (coordinator
+ruling).
+
+**Results** (`results/branch-part1.txt`, all 12 rows as expected; 2 threads):
+
+| Row | What | Result | States | Bound | Time |
+|---|---|---|---|---|---|
+| `br-n2` | n = 2, both may branch and crash once | all hold, every example | 22.64 M | 20 | 417 s |
+| `br-n2-admit` | n = 2 with Admit{2} in flight (T1e) | all hold, every example | 14.39 M | 26 | 299 s |
+| `ctl-heads` | v3's heads rule (the required red) | breaks "every final cut ... in the base" | 5,960 | 30 | 1 s |
+| `ctl-novoted` | v5's control: a base without the doubly voted cut | breaks "every final cut ... in the base" | 5,953 | 30 | 1 s |
+| `find-highvote` | v4's highest vote taken as agreed (a finding) | all hold | 16.18 M | 30 | 616 s |
+| `ctl-afterfence` | the fence does not stop sending on L | breaks "every final cut ... in the base" and "the base gives L's verdicts" | 716 | 30 | 1 s |
+| `ctl-beforefence` | `Branch` signed before the fence is durable, then a crash | breaks "nothing sent on L after the fence" | 113 | 30 | 1 s |
+| `ctl-recompute` | recovery recomputes the base | breaks "one branch per member" | 476 | 30 | 1 s |
+| `ctl-nonarrow` | the base property not narrowed to the fork's epoch, Admit in flight | breaks the unnarrowed property | 91,208 | 30 | 2 s |
+| `br-n2-admit-deep` | Admit{2}, 5 views: L takes the re-issued entry | all hold, every example | 2 M walks + 155,911 | 25 + 24 | 151 s |
+| `ctl-p5-old` | the old property 5 | breaks it | 2 M walks + 7,067 | 25 + 24 | 139 s |
+| `ctl-unlinked` | a re-issue without its link | breaks "an entry and its re-issue count once in a merge" | 2 M walks + 7,111 | 25 + 24 | 150 s |
+
+The bounded rows search every behaviour up to their bound. The three deep rows give the walks' count, then the states
+searched exhaustively from the 25-step staging state. A control meets its expectation when at least one of the
+properties it targets has a counterexample; the log gives each shrunk trace.
+
 ## Not in v0
 
 - **Bounded progress** (coordinator, still to add): an entry an honest member holds is covered within a
