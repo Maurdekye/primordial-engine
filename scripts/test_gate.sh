@@ -9,7 +9,11 @@
 #
 # Needs gitleaks (bash scripts/install_gitleaks.sh, or PE_GITLEAKS) and cargo with the crates of <rev>'s
 # lockfiles already downloaded: it resolves the planted crates offline. Honours PE_GATE_WRAP like the gate
-# (its cargo calls run under it too). The planted secrets are made up at run time, so this file holds none.
+# (its cargo calls run under it too). Its cargo calls are metadata and tree only and build nothing, so run it
+# with the hook's idle-priority wrapper, not a build slot (coordinator, 2026-11-28; a slot wrapper queues every
+# case behind the build queue: 6 cases in 85 min):
+#   PE_GATE_WRAP="$(git config --get pe.gate.wrap)" bash scripts/test_gate.sh
+# The planted secrets are made up at run time, so this file holds none.
 # Exit 0 if every case behaves, 1 if one doesn't (its gate output is printed), 2 on an error.
 set -u
 die() { echo "test_gate: ERROR: $*" >&2; exit 2; }
