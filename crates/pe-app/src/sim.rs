@@ -85,6 +85,9 @@ pub struct Budget {
     needs: std::collections::VecDeque<(u64, Option<Frame>)>,
     need_span: u64,
     frames: u64,
+    /// A test's fixed cost of one frame, which [`Budget::observe`] records in place of the wall time it is given
+    /// ([`Budget::with_fixed_cost`]); `None` measures.
+    fixed_cost: Option<Duration>,
 }
 
 impl Budget {
@@ -117,7 +120,15 @@ impl Budget {
             needs: std::collections::VecDeque::new(),
             need_span: 0,
             frames: floor,
+            fixed_cost: None,
         }
+    }
+
+    /// Use a fixed cost per frame so a test can exercise the budget independently of machine load.
+    #[cfg(test)]
+    pub fn with_fixed_cost(mut self, per_frame: Duration) -> Budget {
+        self.fixed_cost = Some(per_frame);
+        self
     }
 
     /// The keep-up floor takes the largest need of the calls whose tick's present lies within `frames` of the newest
@@ -161,6 +172,7 @@ impl Budget {
         if frames == 0 {
             return None;
         }
+        let spent = self.fixed_cost.map_or(spent, |c| c * u32::try_from(frames).unwrap_or(u32::MAX));
         let per = spent.as_nanos() as f64 / frames as f64;
         let cost = self.cost_ns.map_or(per, |c| c + (per - c) / 8.0);
         self.cost_ns = Some(cost);
@@ -7070,7 +7082,10 @@ pub(crate) mod tests {
             let hands: Arc<dyn pe_seams::HandFeed> =
                 if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { Arc::new(SweepHands::until(still)) };
             // No stamp-ahead: this test is the receivers' side, every frame bringing A an entry 18 frames late.
-            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::with_share(RATE, 0.0))
+            // A fixed 1 ms a frame: the keep-up cap is then 100 frames on any machine. Measured, a loaded machine's
+            // dearer frames cap the floor below the 19 frames re-stepped each tick, and the view holds by load alone.
+            let budget = Budget::with_share(RATE, 0.0).with_fixed_cost(Duration::from_millis(1));
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
                 .with_local(me, keys.nonce(i, 0), hands)
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_stamp_lead(None);
@@ -7652,12 +7667,14 @@ pub(crate) mod tests {
     /// Test 4: the keep-up floor changes how fast a replica catches up, never what it computes. A pe-world replica
     /// that comes back from a quarter-second stall in larger steps publishes the same objects at the same frame as one
     /// ticked every frame. Kept short: a ball-pit frame costs about 20 ms in a debug build, so the cap allows a few
-    /// frames a tick there, and the replica then gains about one frame a tick.
+    /// frames a tick there, and the replica then gains about one frame a tick. The budgets count that 20 ms a frame
+    /// whatever the machine measures, so a loaded machine's dearer frames don't shrink the cap to S2's floor.
     #[test]
     fn the_keep_up_floor_gives_the_same_state_as_stepping_every_frame() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
-        let (mut steady, steady_slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
-        let (mut stalled, stalled_slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
+        let budget = || Budget::new(RATE).with_fixed_cost(Duration::from_millis(20));
+        let (mut steady, steady_slot) = in_the_ball_pit(clock.clone(), budget());
+        let (mut stalled, stalled_slot) = in_the_ball_pit(clock.clone(), budget());
         let end = 70u64;
         for f in 1..=end {
             steady.tick(clock.host_time_of(Frame(f)));
@@ -7904,10 +7921,20 @@ pub(crate) mod tests {
         let (s, slot) = sim(frames, Budget::new(rate));
         let t = spawn(s, host, 1 << 20).expect("spawned");
         t.waker().wake();
-        thread::sleep(Duration::from_millis(250));
+        // Watched, not timed: a fixed 250 ms gave a thread on a loaded machine too few ticks. `newest` is an atomic
+        // load, which neither draws nor takes a view, so the slot still has no reader. Until 3 views have been seen,
+        // each a publish of its own tick, or the hang guard: a thread that waits for a draw never gets there.
+        let (guard, mut seen) = (Instant::now() + Duration::from_secs(30), Vec::new());
+        while seen.len() < 3 && Instant::now() < guard {
+            if let Some(f) = slot.newest().map(|v| v.frame) {
+                if seen.last() != Some(&f) {
+                    seen.push(f);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         let stats = t.stop().expect("joined");
-        // Loose bounds: the tests may run at low priority on a busy machine.
-        assert!(stats.ticks >= 3 && stats.published >= 3, "{stats:?}");
+        assert!(stats.ticks >= 3 && stats.published >= 3, "views seen {seen:?}: {stats:?}");
         assert!(slot.newest().is_some_and(|v| v.frame.0 >= 3));
     }
 

@@ -58,13 +58,19 @@ fn broken() -> Vec<u8> {
     pe_world::script::pack_source(&[("src/lib.rs", b"pub fn broken( {}\n".as_slice())]).expect("an archive")
 }
 
-/// A build folder of the test's own: tests run at once, and a build rewrites its work folder.
+/// A build folder of the test's own: tests run at once, and a build rewrites its work folder. The author's time margin
+/// is 10 min, not `AUTHOR_MAX_BUILD`'s 15 s: these tests build rustc for real, and on a loaded machine a build took
+/// 39.6 s and was refused as `Margin`. The margin itself is the strict builder's case in
+/// `the_build_port_answers_as_the_authors_build`.
 fn config(test: &str) -> BuildConfig {
-    BuildConfig::new(
-        Toolchain::current().unwrap_or_else(|e| panic!("{e}")),
-        pe_logic::build::engine_sdk(),
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("b").join(test),
-    )
+    BuildConfig {
+        margin: Duration::from_secs(600),
+        ..BuildConfig::new(
+            Toolchain::current().unwrap_or_else(|e| panic!("{e}")),
+            pe_logic::build::engine_sdk(),
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("b").join(test),
+        )
+    }
 }
 
 /// A builder over a fresh runner's inbox, and that inbox.
@@ -524,7 +530,8 @@ fn the_author_s_build_refuses_a_script_that_would_never_bind() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp-m1/src/lib.rs");
         let recorded = std::fs::read_to_string(dir).expect("the recorded lamp");
         let archive = pe_api::builds::archive_of(&recorded).expect("an archive");
-        let Err(BuildRefused::Failed(d)) = port.build(&archive, deadline) else { panic!("a refusal") };
+        let refused = port.build(&archive, deadline);
+        let Err(BuildRefused::Failed(d)) = refused else { panic!("a refusal as Failed: {refused:?}") };
         let want = "it won't bind: system blink uses pe.Light, which the script doesn't declare, so it would never \
                     run: a script lists every component its systems use, the engine's too. Write \
                     `pe_sdk::script!(components: [Blink, Light], systems: [blink]);` (Light is pe_sdk::engine::Light)";
