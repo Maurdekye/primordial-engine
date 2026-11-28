@@ -7926,10 +7926,10 @@ pub(crate) mod tests {
         // each a publish of its own tick, or the hang guard: a thread that waits for a draw never gets there.
         let (guard, mut seen) = (Instant::now() + Duration::from_secs(30), Vec::new());
         while seen.len() < 3 && Instant::now() < guard {
-            if let Some(f) = slot.newest().map(|v| v.frame) {
-                if seen.last() != Some(&f) {
-                    seen.push(f);
-                }
+            if let Some(f) = slot.newest().map(|v| v.frame)
+                && seen.last() != Some(&f)
+            {
+                seen.push(f);
             }
             thread::sleep(Duration::from_millis(5));
         }
