@@ -2608,6 +2608,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "pe-agree",
+ "pe-diverge",
  "pe-replica",
  "pe-seams",
  "pe-sim",
