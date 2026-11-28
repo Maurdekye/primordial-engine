@@ -843,6 +843,65 @@ engine's rules. A machine's own simulation, under whatever code it ran, is never
 entries, so a replay takes up new code at its activation's stamp. That is how the returning player's actions are
 "resimulated using the new rules" (Q3b).
 
+**One exception: a merge's landing.** With put-backs, the merged state at `A` (9.3a) is not a replay of any set of
+entries at their stamps [@harness-eng, model v3]. So a line's state at a final merge entry's `A` is that merge's
+`W` at `A`, `S_A`, and never the merged-in entries replayed at their stamps. `S_A` is still derived, never read
+from a machine's simulation: the pass is a pure function of `S_b`, the final log, `M` and the package `M` names.
+It has two phases [I; design-reviewer]:
+- **Provisional, until a cut at or past `A` is final.** Main's entries in `[F_M, A)` are still being stepped as
+  predicted (9.3a), so `S_A` can change. A member keeps the pair, `O`'s and `W`'s keyframes back to `F_M`, and a
+  rollback or rung-1 replay below `A` re-steps both copies from there. M2's history bound (9.3a) covers the pair's
+  inputs over `[F_M, A)`.
+- **Fixed, once the first final cut at or past `A` matches.** The pair is dropped. From then on a replay that
+  crosses `A` (rung 1, 4.1; a later merge's `O` and `S_b`; an offline replay of a bundle, 6) **loads `S_A` and
+  never runs the pass again**. `M` carries only its signed commitment, and a package's intents are kept only while
+  a merge is pending or within `merge_window_s` [@world-chunks, row 4a], so a second pass could lack its inputs.
+  - The replica keeps `S_A` as a keyframe for as long as it keeps a cut below `A` to replay from.
+  - An `S_A` whose proving cut's root differs is discarded, never kept: reloading it would repeat the fault at
+    every rung-1 replay. That member repairs only by importing a snapshot of a final cut at or past `A` (rung 2,
+    4.2; 4.5).
+  - A join or a catch-up never starts below a landed `A`: it is served a final cut at or past it (4.5).
+  - A fault bundle whose replay crosses `A` carries `S_A`.
+
+**A merge across an earlier landing** [R 11-28, @coordinator-opus, @fable-reviewer's design]. A second returner
+`B2`'s base may lie below `A1`, an earlier merge `M1`'s landing (two players back from long compiles at once). The
+landing counts as one final entry in the pass (9.3), the first at `A1`, before the entries stamped there (9.3a):
+- in `O2`, `S_A1` is loaded at `A1`, as above;
+- in `W2`, the landing's **change set** is put back: every record (9.3: a row with its version, existence or a
+  tombstone, a parent link, a body's pose, velocities and sleep) that differs between `O2` just before `A1` and
+  `S_A1`. Exactly those are copied into `W2` by the put-back primitive (9.3), with the change set as the read set.
+  **The source is `S_A1`,** `O2` after the load: the one exception to "as it was just before the entry", which
+  would copy main's pre-landing values and undo `M1` in `W2` [design-reviewer]. The rest of `W2`, `B2`'s work
+  included, is left alone: where `B2` changed an object's paint and `M1` its position, `B2`'s paint stays. The
+  put-back rules apply as for any entry: parents first, a partial undo of a delete, count caps;
+- where `B2` and `M1` changed the same record, `M1`'s version stands, and `B2`'s report names the put-back with
+  `M1` as its cause. The report says: "when two players return, the one whose merge lands first keeps its version
+  of anything both changed";
+- the change set comes from the hash tree, so it costs what `M1` changed, at most the world's size (in a ball pit,
+  contact can move most bodies), once per landing crossed: the pass stays linear. It needs only the `S_A1`
+  keyframe, not `M1`'s entries or package;
+- **one merge in flight at a time,** decided from the final log so that every member decides alike
+  [R 11-28, @coordinator-opus]: a merge entry that becomes final while an earlier accepted merge's `S_A` is still
+  provisional (9.2, "One exception") is accepted but **deferred**. Its pass starts once a cut at or past the
+  earlier `A` is final, and its `D` (9.3a) is counted from that cut, not from its own `F_M`. The admins and the
+  returner are told "waiting for an earlier merge to land". A submit-side wait alone would not do: two returners
+  can each see no pending merge and submit at once [design-reviewer].
+  - **Held until it lands** [@world-chunks, row 4a]. Deferral moves the landing later by up to the earlier merge's
+    `L + D`. So pe-app holds the deferred merge (S3 `hold_merge(id, base)`) from its deferral until its own `S_A`
+    is fixed (`release_merge(id)`). While held, its package stays in the store and its base stays pinned past
+    `merge_window_s`. A third package from that author is refused as `Busy`.
+  - **The hold's bound:** it lapses at `2 × merge_window_s` after acceptance, counted in frames of the final log so that every member
+    decides alike, and the lapse is counted. With `k`
+    returners queued, the last waits for the `k - 1` before it and then runs its own pass, so it lands within
+    `k (D_max + 2L)` of acceptance, where `D_max = (T_max + ρ L) / (ρ - 1)` and `T_max = merge_window_s`, M2's
+    history bound. [V arithmetic, `L` = 0.5 s [I]] At `merge_window_s` = 600 s, the bound covers `k` <= 7 at
+    `R_merge` 5 (`D_max` = 151 s) and `k` <= 27 at 15 (`D_max` = 43 s). At most `n - 1` members can return at
+    once, so sessions of up to 8 players at `R_merge` 5 always fit.
+  - **Past the bound** [R 11-28, @coordinator-opus]: a deferred merge whose hold lapses is refused with
+    `MergeLapsed`, as a merge fault is. B's line is kept as a branch (9.6) for a consented merge, and B and the
+    admins are told it waited too long behind other merges and their work is kept. The lapse is counted. Silent
+    loss is ruled out, as for a merge fault.
+
 **`replay(S, E, f)`:** step state `S` from its frame up to frame `f`, applying the entries of `E` in the agreed
 order (stamp, then the tie rank, author, chain, seq; D37, agreement.md 3). Each entry comes with a **disposition**,
 which says whether it is applied [design-reviewer, r2 Medium 2]:
@@ -910,10 +969,11 @@ entries. The returning player's actions during the merge are kept: no player wai
 name, as for a cut. Let `F_M` be the frame of the final cut that first includes `M`.
 - **`ours`:** `E_o`, main's final log stamped in `[fb, F_M)`, in the agreed order, fixed when `M` becomes final.
   `E_o2` is main's entries stamped in `[F_M, A)` (9.3a). Entries an earlier final merge entry merged in count as
-  members of the final log at their stamps, so that no entry takes effect twice (P-M7).
+  main's, by id, so that no entry takes effect twice (P-M7). They are not applied again at their stamps: the line
+  takes that merge's `S_A` at its `A` (above).
 - **The returning entries:** `E_r = E_t \ E_o` by entry id. An entry in both lines counts once, as main's. So does
   an entry and its re-issue on a branch, paired by the `Branch` entry's re-issue list (9.6): the merged-into line
-  keeps its copy, and the report names each skipped re-issue [C 11-28]. A
+  keeps its copy, and the report names the one skipped as `Reissued(<the copy kept>)` [C 11-28]. A
   returning entry stamped at or above `F_M` (in v2, a line's entries made after `M` was submitted) is refused with
   `AfterMergePoint`. `W_r` is the witnessed returning entries (9.3) and `U_r = E_r \ W_r` the unwitnessed ones.
 - **A returning entry keeps the verdict main gave it** (`Late`, or none if never included) for ever: final verdicts
@@ -936,10 +996,11 @@ stamped at it are taken once, in the agreed order, before the frame's step:
 - **an entry in both copies** (a final entry, or a witnessed returning one) is applied to `O`, giving its outcome
   `o` and its read set `R`. Then it is applied to `W`, giving `w`:
   - if `w` is the same as `o` (9.2), nothing more happens;
-  - otherwise W's attempt is discarded, `R` is **put back** from `O` into `W`, and the entry is applied to `W`
-    again, taking any count it consults from `O` (below). Its outcome must now be `o`: the rules are a function of
-    what they consulted, and that is now `O`'s. If it is not, `R` missed a read: a **merge fault**, the same on every
-    member (P-M2), handled as below;
+  - otherwise W's attempt is discarded, `R` is **put back** into `W` from `O` as it was just before the entry,
+    after the frame's earlier entries in `O` [@harness-eng, model v3]. Each copy applies its own earlier entries,
+    and `W`'s include B's. Then the entry is applied to `W` again, taking any count it consults from `O` (below).
+    Its outcome must now be `o`: the rules are a function of what they consulted, and that is now `O`'s. If it is
+    not, `R` missed a read: a **merge fault**, the same on every member (P-M2), handled as below;
 - **an unwitnessed returning entry** is applied to `W` only, by the ordinary rules. Its outcome is its merge outcome.
 
 **A merge fault** can only come from a recorder that missed a read, a bug. Its outcome is deterministic and visible
@@ -1014,9 +1075,9 @@ would need the runner's recorded reads for that call; none is known.
 
 **`Merged` and the report.** `M`'s outcome, the merge report, lists:
 - for each returning entry, `MergedIn` with its outcome in `W`, or `Refused { reason }` by the ordinary rules;
-- for each put-back, one line: the final entry, the objects put back, and a hint. The hint is the newest returning
-  entry, stamped before the final one, whose write set holds one of those objects, or "through physics" if none
-  does. It is a likely cause, not a proven one;
+- for each put-back, one line: the final entry, the objects put back, and a hint. The hint is the newest unwitnessed
+  returning entry, stamped before the final one, whose write set holds one of those objects, or "through physics"
+  if none does. It is a likely cause, not a proven one;
 - each `Overridden { hint }` from a witnessed entry;
 - the counters `merge_putbacks`, `merge_putback_objects` and `merge_replay_frames`.
 
@@ -1095,6 +1156,8 @@ the single pass's result (P-M1).
 - **`M` takes effect at the start of frame `A`,** before the entries stamped `A`: the state at `A` is `W`'s, and
   main's line continues from it. Every frame below `A` keeps its state and root. Every verdict at or below
   `final_frame` stands [C]. Since `A > F_M`, no frame that was final when `M` became final is touched.
+- **A line through `A` takes `S_A`** (9.2, "One exception"): until a cut at or past `A` is final, a replay below
+  `A` re-steps the pair; after it, every replay across `A` loads `S_A`, whose root that cut proved.
 - **From `F_M` to `A` the pair keeps stepping** with `E_o2`, main's entries in `[F_M, A)` [@fable-reviewer]. They
   are in both copies, so they are protected by put-backs exactly as `E_o` is: no merged change alters their
   outcomes. r5's stage-2 overrides by unwitnessed entries are gone. A member steps them as predicted until they are
@@ -1331,7 +1394,12 @@ the single pass (9.3), and the model with them [@harness-eng].
   put-back;
 - a returning write to an object main never touched is kept;
 - a returning write that a later final write overwrites is kept and then overwritten, with no put-back;
-- an entry both lines hold is applied once, and so is an entry and its re-issue.
+- an entry both lines hold is applied once, and so is an entry and its re-issue;
+- two returners, the second's base below the first's landing `A1` (9.2, "A merge across an earlier landing"): the
+  first's changes stand in `W2`, the second's work elsewhere is kept, and where both changed one object the first's
+  version stands and the second is told. Controls: `LandingWhole` (load `S_A1` into `W2` whole, which drops the
+  second's work, P-M6) and `LandingIgnored` (leave the landing out of `W2`, which loses the first merge's changes,
+  P-M1) [@harness-eng, the two-merge case].
 
 A Q3b long compile is a special case: a connected machine's entries are on time, so they are in `E_o` and the merge
 has little to do. Its earlier delete orphans main's later add-on by the ordinary rule, and the harness test of
@@ -1690,6 +1758,11 @@ mid-session never moves a bound that is already running [design-reviewer].
   stepped once, with put-backs from exact recorded read sets, replace r4 and r5's admission tests, `N_unw`,
   `MergeBudget`, `D1` and `D2`. Outcomes compared strictly; count caps imposed both ways; a put-back may partly undo
   a delete; scripts like physics; `D` in its two-thread form; an entry and its re-issue count once.
+- **Section 9 r7, settled** [R 11-28]: a line through a merge's landing takes `S_A` (provisional until a cut at or
+  past `A` is final); a merge across an earlier landing puts back that landing's change set, the first to land
+  keeping its version (@fable-reviewer's design); one merge in flight at a time, a later one deferred and held
+  until it lands, within `2 × merge_window_s`; a lapsed hold refuses the merge as `MergeLapsed`, its line kept
+  as a branch.
 - **Superseded by r6: settled by the coordinator for r4 and r5**: runs of one chain,
   decided by an exact procedure; no locality skip; a budget of `N_unw` tests per chain, with `MergeBudget` past it;
   a combined test first, applied at `A1`, and the per-run procedure at `A2` only if it fails; a failing entry is
