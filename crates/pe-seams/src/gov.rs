@@ -27,6 +27,11 @@
 //!   the tally, its members sign a `Remove{k, Departed}`, which S3 makes effective only while k awaits departure
 //!   (removed by the tally, no `Departed{k}` effective since; never for a current member), and pe-replica applies as
 //!   k's leave; duplicates are harmless.
+//! - **A `Voter`** (S3 v1.16; agreement.md 8, "Non-voters") changes whether a member votes at the next epoch: a
+//!   Protocol entry whose payload is [`Voter::encode`], the key and whether it votes. A non-voter stays a member: its
+//!   entries are cut and judged as any member's, and it receives every cut, but q, the proposer rotation and timeouts
+//!   count voters only. Who may sign one is S3's rule (`VoterRule`), not the fold's: [`GovState::step`] passes every
+//!   well-formed one through.
 
 use std::collections::BTreeMap;
 
@@ -48,6 +53,50 @@ pub const ROLE_ADMIN: u32 = 1 << 31;
 pub const REMOVE: &[u8] = b"pe.agree.remove/";
 /// The `Remove` payload's format version.
 pub const REMOVE_VERSION: u8 = 1;
+
+/// The tag a `Voter` payload starts with, then its version ([`VOTER_VERSION`]); ends in `/` as [`ADMIT`] does.
+pub const VOTER: &[u8] = b"pe.agree.voter/";
+/// The `Voter` payload's format version.
+pub const VOTER_VERSION: u8 = 1;
+
+/// A `Voter` entry's payload (module doc): `key` votes from the next epoch on, or (`votes: false`) doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Voter {
+    pub key: MemberKey,
+    pub votes: bool,
+}
+
+impl Voter {
+    /// The payload: tag, version, key, then 1 if it votes and 0 if not.
+    pub fn encode(&self) -> Bytes {
+        let mut p = Vec::with_capacity(VOTER.len() + 1 + 32 + 1);
+        p.extend_from_slice(VOTER);
+        p.push(VOTER_VERSION);
+        p.extend_from_slice(&self.key.0);
+        p.push(u8::from(self.votes));
+        Bytes::from(p)
+    }
+
+    /// The `Voter` in `payload`: `None` unless it starts with [`VOTER`]; `Some(None)` when it does but isn't a
+    /// well-formed `Voter` of this version.
+    pub fn decode(payload: &[u8]) -> Option<Option<Voter>> {
+        let rest = payload.strip_prefix(VOTER)?;
+        Some(match rest {
+            [VOTER_VERSION, key @ .., b @ (0 | 1)] if key.len() == 32 => {
+                Some(Voter { key: MemberKey(key.try_into().expect("32 bytes")), votes: *b == 1 })
+            }
+            _ => None,
+        })
+    }
+
+    /// The `Voter` `e` carries: `None` if `e` isn't one; `Some(None)` if it is a malformed one.
+    pub fn of(e: &SignedEntry) -> Option<Option<Voter>> {
+        if e.entry.class != Class::Protocol {
+            return None;
+        }
+        Voter::decode(&e.entry.payload)
+    }
+}
 
 /// Why a member is removed (module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +250,8 @@ pub enum GovVerdict {
     Silent { key: MemberKey },
     /// `key`'s departure, for the world (S3 v1.14): S3 makes it effective only while `key` awaits departure.
     Departed { key: MemberKey },
+    /// (S3 v1.16) `key` votes, or doesn't, from the next epoch: S3 decides who may sign it (`VoterRule`).
+    Voter { key: MemberKey, votes: bool },
 }
 
 /// One epoch's governance state (module doc): each member's role bits (pe-world's permission bits); only
@@ -237,7 +288,15 @@ impl GovState {
     /// silence vote ([`RemoveReason::Silent`]) or departure ([`RemoveReason::Departed`]) about another key; S3 checks
     /// that the signer is a member, and for a departure that the key is a former one. One about the signer's own key,
     /// an admin removal by a non-admin, or a malformed one is denied.
+    ///
+    /// A well-formed `Voter` is passed through as [`GovVerdict::Voter`], whoever signed it; a malformed one is denied.
     pub fn step(&self, e: &SignedEntry) -> Option<GovVerdict> {
+        if let Some(v) = Voter::of(e) {
+            return Some(match v {
+                Some(Voter { key, votes }) => GovVerdict::Voter { key, votes },
+                None => GovVerdict::Deny,
+            });
+        }
         if let Some(remove) = Remove::of(e) {
             return Some(match remove {
                 Some(Remove { key, .. }) if key == e.entry.author => GovVerdict::Deny,

@@ -8,7 +8,7 @@
 //! voter's present plus a tolerance: never a bound relative to the parent (@design-reviewer).
 
 use pe_log::{ChainKey, ChainLog, CutError, SegmentError};
-use pe_seams::{ChainHead, Cut, CutRef, EntryRef, Frame, MemberKey};
+use pe_seams::{ChainHead, Cut, CutRef, EntryRef, Frame, MemberKey, SignedEntry};
 
 /// Why a member does not vote for a proposed cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +53,18 @@ fn key(h: &ChainHead) -> ChainKey {
 /// chain while the next entry is held, unforked and stamped below `frame`. A chain stops at a hole or a fork. Only
 /// `members`' chains advance; any other chain of the parent keeps its head.
 pub fn build(log: &ChainLog, parent: &Cut, frame: Frame, members: &[MemberKey]) -> Cut {
+    build_until(log, parent, frame, members, &|_| false)
+}
+
+/// [`build`], but each chain stops before its first entry `stop` names (S3 v1.17: a merge entry whose package isn't
+/// held by q voters yet; agreement.md 8a). Only that chain waits.
+pub fn build_until(
+    log: &ChainLog,
+    parent: &Cut,
+    frame: Frame,
+    members: &[MemberKey],
+    stop: &dyn Fn(&SignedEntry) -> bool,
+) -> Cut {
     let mut heads: Vec<ChainHead> = Vec::new();
     for k in log.keys() {
         let from = parent.heads.binary_search_by(|h| h.chain.cmp(&k.chain)).ok().map(|i| parent.heads[i]);
@@ -63,7 +75,7 @@ pub fn build(log: &ChainLog, parent: &Cut, frame: Frame, members: &[MemberKey]) 
         let mut head = from;
         while members.contains(&k.author) {
             let next = log.next_of(&k, head.map(|h| h.entry));
-            if next.len() != 1 || next[0].entry.stamp >= frame {
+            if next.len() != 1 || next[0].entry.stamp >= frame || stop(next[0]) {
                 break;
             }
             let e = next[0];

@@ -9,8 +9,10 @@
 //!   invite pins ([`EpochStart::verify`]).
 //! - **Not covered by the certificate, trusted from the inviter** as the world import at E is (M1): the next epoch's
 //!   members and governance state, the head entries of E's chains (each is checked against the head E names) and each
-//!   chain's highest final stamp. A joiner checks it is among the members. Deriving the members from E's own changes
-//!   would need E's entries, which a joiner doesn't hold.
+//!   chain's highest final stamp. (S3 v1.17, start v4) Also the merge records at E: the window's checkpoint rows, the
+//!   running byte count at E, and the packages accepted within the window (agreement.md 8a; the coordinator's ruling
+//!   (e)). A joiner checks it is among the members. Deriving the members from E's own changes would need E's entries,
+//!   which a joiner doesn't hold. A digest over the rows waits with the rest of this list.
 //! - **One epoch only:** a joiner whose invite pins an epoch before the one that ended at E can't start yet (it would
 //!   need the chain of certificates from the pinned epoch to E and each epoch's entries).
 
@@ -39,7 +41,21 @@ pub struct EpochStart {
     pub final_high: Vec<(ChainKey, Frame)>,
     /// (S3 v1.14) The keys the silence tally removed whose `Remove{k, Departed}` isn't final at E, sorted.
     pub awaiting: Vec<MemberKey>,
+    /// (S3 v1.16, start v3.) The next epoch's members that don't vote, sorted, distinct, all among `members`.
+    pub non_voters: Vec<MemberKey>,
+    /// (S3 v1.17, start v4.) The checkpoint cuts within the merge window at E, E's own included: each one's height,
+    /// frame and running byte count, by height, at most [`MAX_CHECKPOINTS`].
+    pub checkpoints: Vec<(u64, Frame, u64)>,
+    /// (S3 v1.17.) The running byte count at E.
+    pub total: u64,
+    /// (S3 v1.17.) The packages accepted within the window at E: each id, its segment's hash and `F_M`, by id.
+    pub merged: Vec<(pe_seams::package::PackageId, Hash, Frame)>,
 }
+
+/// Most checkpoint rows in a start record: one per second of a 10-minute window, plus the reconfiguring cuts in it.
+pub const MAX_CHECKPOINTS: usize = 4096;
+/// Most accepted packages in a start record.
+pub const MAX_MERGED: usize = 1024;
 
 /// Why a start is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]

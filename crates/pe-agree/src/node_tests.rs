@@ -339,7 +339,8 @@ impl Sim {
                 continue;
             }
             let within = |w: Option<(usize, i64, i64)>, k: usize| {
-                w.is_some_and(|(m, a, b)| m == k && self.now >= a * MS && self.now < b * MS)
+                // Saturating: a window open to i64::MAX (ms) would wrap negative and never apply.
+                w.is_some_and(|(m, a, b)| m == k && self.now >= a.saturating_mul(MS) && self.now < b.saturating_mul(MS))
             };
             if within(self.mute, i) || within(self.deaf, j) {
                 continue;
@@ -1414,6 +1415,9 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("defer_bytes", Box::new(|c| c.defer_bytes += 1)),
         ("cut_interval_s", Box::new(|c| c.cut_interval_s = 0.2)),
         ("silence_s", Box::new(|c| c.silence_s = 20.0)),
+        ("voter_rule", Box::new(|c| c.voter_rule = crate::node::VoterRule::SelfOnly)),
+        ("merge_window_s", Box::new(|c| c.merge_window_s = 60.0)),
+        ("history_budget_bytes", Box::new(|c| c.history_budget_bytes += 1)),
         ("cadence", Box::new(|c| c.timing.cadence_ns += 1)),
         ("min timeout", Box::new(|c| c.timing.min_timeout_ns += 1)),
         ("max timeout", Box::new(|c| c.timing.max_timeout_ns += 1)),
@@ -1432,6 +1436,7 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         // Carried by the genesis record itself, not the hash (@engine-architect).
         ("line", Box::new(|c| c.line = LineId(Hash::of("l", b"other")))),
         ("members", Box::new(|c| c.members.truncate(1))),
+        ("non_voters", Box::new(|c| c.non_voters = vec![c.members[0]])),
         ("genesis frame", Box::new(|c| c.genesis.at.frame = Frame(5))),
         ("genesis_gov", Box::new(|c| c.genesis_gov = pe_seams::GovState::default())),
     ];
@@ -4216,7 +4221,11 @@ fn receive_cost_by_finality_lag() {
 /// Agreement at 3 to 8 members (M2 S1/S3).
 mod scale;
 
+/// Packages and `M` (S3 v1.17).
+mod merges;
 /// `Remove` (S3 v1.13).
 mod remove;
 /// Silent members (S3 v1.14).
 mod silence;
+/// Non-voters (S3 v1.16).
+mod voters;

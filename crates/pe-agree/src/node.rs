@@ -33,8 +33,11 @@ use pe_seams::{
     MemberKey, PeerId, SelfTest, SignedEntry, Signer, Verifier, VoteResult,
 };
 
-use crate::codec::{self, MAX_FETCH, Wire};
+use crate::codec::{self, MAX_FETCH, MAX_HOLDS, Wire};
 use crate::core::{self, Block, BlockId, Config as CoreConfig, Core, CoreEvent, CoreFault, Mutation, Qc, Timing, To};
+use pe_seams::package::{
+    MergeOutcome, MergePayload, MergeRefusal, OfferError, PackageId, SegmentId, SignedCommitment, SignedIntent,
+};
 
 /// The NoSignatureCheck mutation's verifier.
 struct AcceptAll;
@@ -111,12 +114,46 @@ pub struct NodeConfig {
     /// How long a member hears nothing new signed by another before it votes to remove it (agreement.md 8, "Silent
     /// members"; the user's ruling), seconds. A world setting: every member must match.
     pub silence_s: f64,
+    /// (S3 v1.16; agreement.md 8, "Non-voters".) The members that don't vote, sorted, distinct, all among `members`:
+    /// q, the proposer rotation and timeouts count the others only. Empty at genesis but for a line that starts with
+    /// one (a `Branch`'s L', row 4a Part 4); carried like the members.
+    pub non_voters: Vec<MemberKey>,
+    /// Who may sign a `Voter` entry (a world setting): the seam the coordinator's ruling A plugs into.
+    pub voter_rule: VoterRule,
+    /// (S3 v1.17; agreement.md 8a; the coordinator's ruling on the merge window.) How far back a merge's base may lie,
+    /// seconds: an `M` whose final cut is more than this past its base is refused (`BaseNotKept`), and an `M` never
+    /// included stops holding its author's chain this long after the base (L2). A world setting, fixed at genesis.
+    pub merge_window_s: f64,
+    /// (S3 v1.17; the coordinator's ruling C.) The most bytes of final entries from a merge's base to its final cut
+    /// (each entry counts its payload plus 200): over it, `M` is refused (`HistoryBudget`). Must match.
+    pub history_budget_bytes: u64,
     /// A planted defect for the harness's mutation tests (feature `mutants` only).
     #[cfg(feature = "mutants")]
     pub mutation: Option<core::Mutation>,
 }
 
+/// Who may sign a `Voter` entry (S3 v1.16; agreement.md 8, "Non-voters"). A promotion (`Voter{k, true}`) is any
+/// current voter's under every rule; the rules differ on demotions (`Voter{k, false}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoterRule {
+    /// k's own demotion takes effect at once. Another voter's counts in the epoch's tally, and the one that brings
+    /// it to q(n) of the epoch's n voters, none of them k, takes k out of the voters (the coordinator's ruling A;
+    /// @design-reviewer's M1 on row 4a plan r1: q of the old voters, so the demotion is decided by as many voters
+    /// as any certificate of the epoch).
+    #[default]
+    SelfOrTally,
+    /// Only k's own.
+    SelfOnly,
+    /// Any voter's, at once (a control: one faulty voter can then demote an honest one).
+    AnyVoter,
+}
+
 impl NodeConfig {
+    /// The members that vote, sorted.
+    pub fn voters(&self) -> Vec<MemberKey> {
+        self.members.iter().filter(|m| !self.non_voters.contains(m)).copied().collect()
+    }
+
     pub fn new(line: LineId, members: Vec<MemberKey>, genesis: Cut) -> NodeConfig {
         NodeConfig {
             line,
@@ -148,6 +185,12 @@ impl NodeConfig {
             defer_bytes: 2 << 20,
             cut_interval_s: 0.1,
             silence_s: 30.0,
+            non_voters: Vec::new(),
+            voter_rule: VoterRule::default(),
+            merge_window_s: 600.0,
+            // [I] Above 8 members x 255 entries a second at 60 Hz x (600 s + the checkpoint's 1 s of rounding) x about
+            // 264 bytes each (a 64-byte payload plus 200): about 324 MB.
+            history_budget_bytes: 512 << 20,
             #[cfg(feature = "mutants")]
             mutation: None,
         }
@@ -179,6 +222,7 @@ impl NodeConfig {
             // Carried by the genesis record itself; the line derives from it.
             line: _,
             members: _,
+            non_voters: _,
             genesis: _,
             genesis_gov: _,
             // Must match.
@@ -198,6 +242,11 @@ impl NodeConfig {
             cut_interval_s,
             // Members with different silence times vote at different times; the tally itself is the final log's.
             silence_s,
+            // Members with different rules make different demotions effective.
+            voter_rule,
+            // Members with different windows or budgets reach different merge verdicts.
+            merge_window_s,
+            history_budget_bytes,
             // Local.
             cut_lag_s: _,
             cut_lag_floor_s: _,
@@ -224,13 +273,18 @@ impl NodeConfig {
         // v11: membership by epochs (Remove, S3 v1.13): an admin's Remove takes a member out; its NotAuthorized,
         // NoChange and LastMember voids.
         // v12: silence_s joined the set; silent members (S3 v1.14): the silence tally, Remove{k, Departed}.
-        let mut h = Hasher::new("pe.agree.consensus.v12");
+        // v13: voter_rule joined the set; non-voters (S3 v1.16): the voter bit, `Voter` entries, start v3.
+        // v14: merge_window_s and history_budget_bytes joined the set; packages and `M` (S3 v1.17): the merge
+        // verdicts, checkpoint cuts, Wire::FetchPackage and Wire::Package, holder hints on Progress, start v4.
+        let mut h = Hasher::new("pe.agree.consensus.v14");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(pending_s.to_bits());
         h.write_u64(*min_rate_per_s as u64).write_u64(*min_burst as u64).write_u64(*min_pending as u64);
         h.write_u64(*defer_bytes as u64).write_u64(cut_interval_s.to_bits());
         h.write_u64(silence_s.to_bits());
+        h.write_u64(*voter_rule as u64);
+        h.write_u64(merge_window_s.to_bits()).write_u64(*history_budget_bytes);
         h.write_u64(timing.cadence_ns as u64)
             .write_u64(timing.min_timeout_ns as u64)
             .write_u64(timing.max_timeout_ns as u64);
@@ -387,6 +441,43 @@ pub struct Node {
     progress: BTreeMap<MemberKey, Frame>,
     /// When this member last sent its own `Progress` (ns).
     progress_sent: Option<i64>,
+    /// (S3 v1.17; agreement.md 8a) The packages this member holds or is fetching.
+    packages: crate::packages::Packages,
+    /// Each other member's latest holder hint (ruling B): counted only while that member votes.
+    holder_hints: BTreeMap<MemberKey, Vec<PackageId>>,
+    /// Merge entries in the log that aren't final yet, by chain and seq.
+    pending_m: BTreeMap<(ChainKey, u64), PendingM>,
+    /// Packages accepted within the merge window: each id's segment hash and `F_M`.
+    merged: BTreeMap<PackageId, (Hash, Frame)>,
+    /// The accepted package of each segment within the window.
+    merged_segments: BTreeMap<Hash, PackageId>,
+    /// Checkpoint cuts within the window, by height: each one's frame and the running byte count through it.
+    checkpoints: BTreeMap<u64, (Frame, u64)>,
+    /// The running byte count of effective final entries through the final cut (each its payload plus 200).
+    final_total: u64,
+    /// (S3 v1.17, Part 3) The driver's history pins: each key's first kept frame.
+    pins: BTreeMap<Hash, Frame>,
+    /// Trim passes (one per tick) that a pin stopped while the kept bytes were over `keep_bytes` (the coordinator's
+    /// ruling C: kept, reported): how long a pin held over the cap, in ticks, not how many entries it kept.
+    pinned_over_cap: u64,
+    /// (9.2, a deferred merge) The driver's held merges: each package's base, and the final frame past which the hold
+    /// lapses (twice the window past the merge's final cut).
+    held_merges: BTreeMap<PackageId, (Frame, Frame)>,
+    /// Holds that lapsed before the driver released them.
+    merges_lapsed: u64,
+    /// The packages whose `M` this member's own proposal included, and the view it proposed in (ruling B).
+    led_m: BTreeMap<PackageId, u64>,
+    /// Voters whose hint for a package this member ignores, until when (ns): they hinted it, but offered no root for
+    /// this member's cut that included its `M` (ruling B).
+    distrust: BTreeMap<(PackageId, MemberKey), i64>,
+    /// (S3 v1.17) This member's own packages offered by the driver, each with when `take_protocol` last offered its
+    /// `M` (None: not yet): `M` is offered only once q voters hold the package, and again a second later while no `M`
+    /// of it is in the log (the driver may not have signed it), until one is.
+    own_offers: BTreeMap<PackageId, Option<i64>>,
+    /// Own offered packages with an `M` in the log that is neither decided nor void: not offered again meanwhile (M1).
+    own_in_log: std::collections::BTreeSet<PackageId>,
+    /// When each own offered package's first chunk last went to the voters: again every second until q hold it.
+    offer_pushed: BTreeMap<PackageId, i64>,
     /// Votes cast again on a pinned re-proposal.
     recasts: u64,
     /// Per author: the rate budget's tokens (thousandths of an entry) and when they were last topped up, and how many
@@ -522,6 +613,16 @@ struct Changes {
     admits: BTreeMap<MemberKey, (Place, u32)>,
     /// The keys among `leaves` that the silence tally removed: the world follows them by `Remove{k, Departed}`.
     silent: std::collections::BTreeSet<MemberKey>,
+    /// (S3 v1.16) Members whose vote changes at the next epoch: each key's place and whether it then votes.
+    voters: BTreeMap<MemberKey, (Place, bool)>,
+}
+
+/// A merge entry in the log, not final yet.
+#[derive(Clone, Copy, Debug)]
+struct PendingM {
+    id: PackageId,
+    /// Its segment's base frame: the merge window counts from it (L2).
+    base: Frame,
 }
 
 /// One epoch's silence tally (agreement.md 8, "Silent members"), folded from the final log alone, so every member
@@ -537,6 +638,10 @@ struct Tally {
     /// Keys the tally removed whose `Remove{k, Departed}` isn't final yet ("awaiting departure"; coordinator): an `Admit` of one is void as `NoChange`, and a `Departed` is effective only for one. Unlike the
     /// rest it carries over epochs, and a joiner takes it from its `EpochStart`.
     awaiting: std::collections::BTreeSet<MemberKey>,
+    /// (S3 v1.16) Each voter with counted demotions of it by other voters, this epoch: each voter that signed one and
+    /// its newest such vote's stamp, always above `newest`. Like `votes`, a vote goes stale once k has a final entry
+    /// stamped at or after it (k caught up; @design-reviewer's M1 on Part 1).
+    demote: BTreeMap<MemberKey, BTreeMap<MemberKey, Frame>>,
 }
 
 impl Tally {
@@ -555,14 +660,16 @@ impl Tally {
     /// heard then).
     fn heard(&mut self, k: MemberKey, stamp: Frame) {
         let n = self.newest.entry(k).or_insert(stamp);
-        if stamp <= *n && !self.votes.contains_key(&k) {
+        if stamp <= *n && !self.votes.contains_key(&k) && !self.demote.contains_key(&k) {
             return;
         }
         *n = (*n).max(stamp);
-        if let Some(v) = self.votes.get_mut(&k) {
-            v.retain(|_, f| *f > stamp);
-            if v.is_empty() {
-                self.votes.remove(&k);
+        for map in [&mut self.votes, &mut self.demote] {
+            if let Some(v) = map.get_mut(&k) {
+                v.retain(|_, f| *f > stamp);
+                if v.is_empty() {
+                    map.remove(&k);
+                }
             }
         }
     }
@@ -580,11 +687,32 @@ impl Tally {
         *f = (*f).max(stamp);
         v.len()
     }
+
+    /// Count `voter`'s silence vote against `k`, a non-voter, keeping only the votes stamped within `window` frames of
+    /// the newest counted one; the distinct voters now counted (S3 v1.17, the coordinator's ruling on case 1). A
+    /// non-voter in package mode has no final entries to make votes stale, so without the window votes from separate
+    /// link blips, minutes apart, would add up to q (@design-reviewer's (a)).
+    fn count_within(&mut self, k: MemberKey, voter: MemberKey, stamp: Frame, window: u64) -> usize {
+        let v = self.votes.entry(k).or_default();
+        let f = v.entry(voter).or_insert(stamp);
+        *f = (*f).max(stamp);
+        let newest = v.values().copied().max().unwrap_or(stamp);
+        v.retain(|_, f| f.0.saturating_add(window) >= newest.0);
+        v.len()
+    }
+
+    /// Count `voter`'s demotion of `k` (S3 v1.16); the distinct voters now counted. The caller checks `stale` first.
+    fn count_demote(&mut self, k: MemberKey, voter: MemberKey, stamp: Frame) -> usize {
+        let v = self.demote.entry(k).or_default();
+        let f = v.entry(voter).or_insert(stamp);
+        *f = (*f).max(stamp);
+        v.len()
+    }
 }
 
 impl Changes {
     fn len(&self) -> usize {
-        self.leaves.len() + self.admits.len()
+        self.leaves.len() + self.admits.len() + self.voters.len()
     }
 
     fn is_empty(&self) -> bool {
@@ -766,6 +894,7 @@ impl Node {
         let e = start.verify(cfg.line, pinned, pinned_members, signer.key(), verifier.as_ref())?.clone();
         let (_, eqc) = start.chain[0].clone();
         cfg.members = start.members.clone();
+        cfg.non_voters = start.non_voters.clone();
         cfg.genesis = e.clone();
         cfg.genesis_gov = start.gov.clone();
         let mut node = Node::build(cfg, signer, verifier, now, pinned + 1);
@@ -775,6 +904,15 @@ impl Node {
         }
         node.final_high = start.final_high.into_iter().collect();
         node.tally.awaiting = start.awaiting.into_iter().collect();
+        // The merge records at E (start v4): E's own row is the record's, with its running byte count.
+        node.checkpoints = start.checkpoints.iter().map(|(h, f, t)| (*h, (*f, *t))).collect();
+        node.checkpoints.insert(node.final_heads.at.height, (node.final_heads.at.frame, start.total));
+        node.final_total = start.total;
+        for (id, seg, f) in start.merged {
+            node.merged.insert(id, (seg, f));
+            node.merged_segments.insert(seg, id);
+        }
+        node.sync_kept();
         node.final_cut = Some(FinalCut { cut: e, root: eqc.root, voters: eqc.votes });
         node.start_root = Some(eqc.root);
         node.importing = true;
@@ -789,7 +927,8 @@ impl Node {
         let core = Core::new(
             CoreConfig {
                 line: cfg.line,
-                members: cfg.members.clone(),
+                // The core runs over the voters only: q, the rotation and timeouts count them (agreement.md 8).
+                members: cfg.voters(),
                 genesis: cfg.genesis.clone(),
                 timing: cfg.timing,
                 epoch,
@@ -797,6 +936,8 @@ impl Node {
             me,
             now,
         );
+        let mut core = core;
+        core.set_followers(cfg.non_voters.clone());
         #[cfg(feature = "mutants")]
         let core = {
             let mut core = core;
@@ -804,6 +945,7 @@ impl Node {
             core
         };
         let start = cfg.genesis.at.frame;
+        let start_height = cfg.genesis.at.height;
         let final_block = core.committed().0;
         Node {
             me,
@@ -858,6 +1000,23 @@ impl Node {
             importing: false,
             progress: BTreeMap::new(),
             progress_sent: None,
+            packages: crate::packages::Packages::default(),
+            holder_hints: BTreeMap::new(),
+            pending_m: BTreeMap::new(),
+            merged: BTreeMap::new(),
+            merged_segments: BTreeMap::new(),
+            // Genesis (or a joiner's E) is a checkpoint (@fable-reviewer's fix 1).
+            checkpoints: BTreeMap::from([(start_height, (start, 0))]),
+            final_total: 0,
+            pins: BTreeMap::new(),
+            pinned_over_cap: 0,
+            held_merges: BTreeMap::new(),
+            merges_lapsed: 0,
+            led_m: BTreeMap::new(),
+            distrust: BTreeMap::new(),
+            own_offers: BTreeMap::new(),
+            own_in_log: std::collections::BTreeSet::new(),
+            offer_pushed: BTreeMap::new(),
             recasts: 0,
             budget: BTreeMap::new(),
             pending_by_author: BTreeMap::new(),
@@ -1414,6 +1573,7 @@ impl Node {
                 }
                 self.by_ref.insert(id, key);
                 self.by_seq.entry(key).or_default().entry(e_seq).or_insert(id);
+                self.note_merge(&key, &id);
                 self.inserted += 1;
                 self.arrived.entry(id).or_insert(at);
                 self.wanted.remove(&id);
@@ -1667,8 +1827,9 @@ impl Node {
             // The epoch's final log has no earlier change: the epoch ends at the first cut with one.
             let mut changes = Changes::default();
             let mut tally = std::mem::take(&mut self.tally);
-            let (effective, after) = self.membership_rules(effective, &mut changes, &mut tally);
+            let (effective, mut after) = self.membership_rules(effective, &mut changes, &mut tally);
             self.tally = tally;
+            let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
             for e in effective {
                 if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
                     pe_seams::Remove::of(&e)
@@ -1755,7 +1916,12 @@ impl Node {
         tally: &mut Tally,
     ) -> (Vec<SignedEntry>, Vec<(SignedEntry, pe_seams::agree::VoidReason)>) {
         if changes.leaves.is_empty()
-            && !es.iter().any(|e| is_leave(e) || Admit::of(e).is_some() || pe_seams::Remove::of(e).is_some())
+            && !es.iter().any(|e| {
+                is_leave(e)
+                    || Admit::of(e).is_some()
+                    || pe_seams::Remove::of(e).is_some()
+                    || pe_seams::Voter::of(e).is_some()
+            })
         {
             for e in &es {
                 tally.heard(e.entry.author, e.entry.stamp);
@@ -1782,7 +1948,9 @@ impl Node {
                 continue;
             }
             if is_leave(&e) && self.cfg.members.contains(&author) && !changes.leaves.contains_key(&author) {
-                if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len() {
+                if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len()
+                    || self.voters_after(changes, Some(author)) == 0
+                {
                     after.push((e, pe_seams::agree::VoidReason::LastMember));
                     continue;
                 }
@@ -1806,13 +1974,20 @@ impl Node {
                         after.push((e, pe_seams::agree::VoidReason::NoChange));
                         continue;
                     }
-                    if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len() {
+                    if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len()
+                        || self.voters_after(changes, Some(key)) == 0
+                    {
                         after.push((e, pe_seams::agree::VoidReason::LastMember));
                         continue;
                     }
                     changes.leaves.insert(key, place);
                 }
                 Some(GovVerdict::Silent { key }) if self.cfg.members.contains(&author) => {
+                    // Only voters count (S3 v1.16): the quorum is the epoch's, over its voters.
+                    if self.cfg.non_voters.contains(&author) {
+                        after.push((e, pe_seams::agree::VoidReason::NotAuthorized));
+                        continue;
+                    }
                     if !self.cfg.members.contains(&key)
                         || changes.leaves.contains_key(&key)
                         || tally.stale(&key, e.entry.stamp)
@@ -1820,9 +1995,15 @@ impl Node {
                         after.push((e, pe_seams::agree::VoidReason::NoChange));
                         continue;
                     }
-                    let voters = tally.count(key, author, e.entry.stamp);
-                    if voters >= pe_seams::agree::quorum(self.cfg.members.len()) {
-                        if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len() {
+                    let voters = if self.cfg.non_voters.contains(&key) {
+                        tally.count_within(key, author, e.entry.stamp, self.silence_frames())
+                    } else {
+                        tally.count(key, author, e.entry.stamp)
+                    };
+                    if voters >= pe_seams::agree::quorum(self.cfg.voters().len()) {
+                        if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len()
+                            || self.voters_after(changes, Some(key)) == 0
+                        {
                             after.push((e, pe_seams::agree::VoidReason::LastMember));
                             continue;
                         }
@@ -1842,6 +2023,18 @@ impl Node {
                         continue;
                     }
                 }
+                Some(GovVerdict::Voter { key, votes }) if self.cfg.members.contains(&author) => {
+                    match self.voter_change(&e, key, votes, changes, tally) {
+                        Ok(true) => {
+                            changes.voters.insert(key, (place, votes));
+                        }
+                        Ok(false) => {}
+                        Err(reason) => {
+                            after.push((e, reason));
+                            continue;
+                        }
+                    }
+                }
                 Some(_) => {
                     after.push((e, pe_seams::agree::VoidReason::NotAuthorized));
                     continue;
@@ -1850,6 +2043,476 @@ impl Node {
             eff.push(e);
         }
         (eff, after)
+    }
+
+    // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
+
+    /// The merge window in frames at the world's rate.
+    fn merge_window_frames(&self) -> u64 {
+        (self.cfg.merge_window_s.max(0.0) * self.rate_hz.max(1) as f64).ceil() as u64
+    }
+
+    /// An entry just inserted: a well-formed merge entry waits in `pending_m` until a cut passes it, and its package
+    /// is fetched unless held (rule 7's pre-fetch), from its author and from the members that hint they hold it.
+    fn note_merge(&mut self, key: &ChainKey, id: &EntryRef) {
+        let Some(e) = self.log.get(key, id) else { return };
+        let Some(Some(m)) = MergePayload::of(e) else { return };
+        let c = m.commitment;
+        let (author, seq) = (e.entry.author, e.entry.seq);
+        if c.p.segment.author != author {
+            return;
+        }
+        let pid = c.id();
+        if author == self.me && self.own_offers.contains_key(&pid) {
+            // Not offered again while this `M` is pending; again if it goes void (M1).
+            self.own_in_log.insert(pid);
+        }
+        self.pending_m.insert((*key, seq), PendingM { id: pid, base: c.p.segment.base.frame });
+        self.want_pending(pid, author);
+        self.sync_kept();
+    }
+
+    /// Fetch `pid`, which a pending `M` by `author` names, unless held: from the author, then from the members that
+    /// hint they hold it.
+    fn want_pending(&mut self, pid: PackageId, author: MemberKey) {
+        if !self.packages.holds(&pid) {
+            let holders: Vec<MemberKey> =
+                self.holder_hints.iter().filter(|(_, ids)| ids.contains(&pid)).map(|(k, _)| *k).collect();
+            self.packages.want(pid, author, &holders);
+            self.packages.needed(&pid);
+        }
+    }
+
+    /// The packages a pending `M`, or an accepted one within the window, needs: the store never evicts them (H1).
+    fn sync_kept(&mut self) {
+        let kept = self
+            .pending_m
+            .values()
+            .map(|m| m.id)
+            .chain(self.merged.keys().copied())
+            .chain(self.held_merges.keys().copied())
+            .collect();
+        self.packages.set_kept(kept);
+    }
+
+    /// Past the merge window from its base, an `M` no longer holds its author's chain, nor a voter's root (L2): it is
+    /// then included, and refused as `BaseNotKept`.
+    fn merge_expired(&self, m: &PendingM) -> bool {
+        self.present.is_some_and(|p| p.0 > m.base.0.saturating_add(self.merge_window_frames()))
+    }
+
+    /// Whether q voters hold `id`, this member included (ruling B: only current voters' hints count).
+    fn quorum_holds(&self, id: &PackageId) -> bool {
+        let voters = self.cfg.voters();
+        let n = voters
+            .iter()
+            .filter(|v| {
+                if **v == self.me {
+                    self.packages.holds(id)
+                } else {
+                    self.holder_hints.get(v).is_some_and(|h| h.contains(id))
+                        && self.distrust.get(&(*id, **v)).is_none_or(|until| *until <= self.now.0)
+                }
+            })
+            .count();
+        n >= pe_seams::agree::quorum(voters.len())
+    }
+
+    /// Push the first chunk of each own offered package that q voters don't hold yet to the voters that don't hint
+    /// it, at most once a second (a push lost to a dark link goes again).
+    fn push_offers(&mut self, now: HostTime) {
+        self.offer_pushed.retain(|id, _| self.own_offers.contains_key(id));
+        let due: Vec<PackageId> = self
+            .own_offers
+            .keys()
+            .copied()
+            .filter(|id| {
+                !self.quorum_holds(id)
+                    && self.offer_pushed.get(id).is_none_or(|t| now.0.saturating_sub(*t) >= SILENCE_RETRY_NS)
+            })
+            .collect();
+        for id in due {
+            self.offer_pushed.insert(id, now.0);
+            let Some((p, chunk)) = self.packages.chunk(&id, 0, MAX_FETCH) else { continue };
+            let b = Bytes::from(codec::encode(&Wire::Package { p, from: 0, intents: chunk }));
+            for v in self.cfg.voters() {
+                if v != self.me && !self.holder_hints.get(&v).is_some_and(|h| h.contains(&id)) {
+                    self.out.push(Outgoing { to: v, lane: Lane::Action, bytes: b.clone() });
+                }
+            }
+        }
+    }
+
+    /// The `M` due now for one of this member's own offered packages, if any: once q voters hold it (so a leader
+    /// includes `M` at the next cut, and it never waits past one and goes late), at most once a second, until an `M`
+    /// of it is in the log. Packages no longer held are dropped.
+    fn merge_due(&mut self) -> Option<Bytes> {
+        let now = self.now.0;
+        let held: Vec<PackageId> = self.own_offers.keys().copied().filter(|id| self.packages.holds(id)).collect();
+        self.own_offers.retain(|id, _| held.contains(id));
+        self.own_in_log.retain(|id| held.contains(id));
+        let id = held.into_iter().filter(|id| !self.own_in_log.contains(id)).find(|id| {
+            self.quorum_holds(id) && self.own_offers[id].is_none_or(|t| now.saturating_sub(t) >= SILENCE_RETRY_NS)
+        })?;
+        self.own_offers.insert(id, Some(now));
+        let (commitment, _) = self.packages.get(&id)?;
+        Some(MergePayload { commitment }.encode())
+    }
+
+    /// The merge entries a leader's cut stops before (rule 7, amendment 1): unexpired, and not yet known to be held by
+    /// q voters. Only their authors' chains wait.
+    fn merges_waiting(&self) -> std::collections::BTreeSet<(ChainKey, u64)> {
+        self.pending_m
+            .iter()
+            .filter(|(_, m)| !self.merge_expired(m) && !self.quorum_holds(&m.id))
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    /// Whether `cut` includes an unexpired merge entry whose package this member doesn't hold: a voter then offers no
+    /// root for it (the vote gate, rule 7; L5), so a final cut with `M` means q voters hold its package (rule 8).
+    fn lacks_package(&self, cut: &Cut) -> bool {
+        if self.pending_m.is_empty() {
+            return false;
+        }
+        self.pending_m.iter().any(|((key, seq), m)| {
+            !self.packages.holds(&m.id)
+                && !self.merge_expired(m)
+                && cut
+                    .heads
+                    .binary_search_by(|h| h.chain.cmp(&key.chain))
+                    .ok()
+                    .map(|i| cut.heads[i])
+                    .is_some_and(|h| h.author == key.author && h.seq >= *seq)
+        })
+    }
+
+    /// A member's holder hint on `Progress` (ruling B): unsigned, link-authenticated, at most [`MAX_HOLDS`] ids. Kept
+    /// for any member, counted only while it votes; a wanted package is also fetched from it.
+    fn take_hint(&mut self, from: MemberKey, mut holds: Vec<PackageId>) {
+        if from == self.me || !self.cfg.members.contains(&from) {
+            return;
+        }
+        holds.truncate(MAX_HOLDS);
+        for id in &holds {
+            if self.packages.is_wanted(id) {
+                self.packages.want(*id, from, &[from]);
+            }
+        }
+        self.holder_hints.insert(from, holds);
+    }
+
+    /// A cut this member proposes: note the pending merge entries it includes, with the view (ruling B).
+    fn note_led(&mut self, cut: &Cut) {
+        if self.pending_m.is_empty() {
+            return;
+        }
+        let view = self.core.view();
+        for ((key, seq), m) in &self.pending_m {
+            let i = cut.heads.binary_search_by(|h| h.chain.cmp(&key.chain)).ok();
+            if i.map(|i| cut.heads[i]).is_some_and(|h| h.author == key.author && h.seq >= *seq) {
+                self.led_m.insert(m.id, view);
+            }
+        }
+    }
+
+    /// Once the view of this member's cut with `M` has passed while `M` is still pending (the cut timed out), the
+    /// voters that hinted its package but offered no root in that view are ignored for that package for the longest
+    /// timeout (the coordinator's ruling B; how long is this build's choice [I]).
+    fn judge_led(&mut self) {
+        if self.led_m.is_empty() {
+            return;
+        }
+        let view = self.core.view();
+        let pending: std::collections::BTreeSet<PackageId> = self.pending_m.values().map(|m| m.id).collect();
+        let until = self.now.0.saturating_add(self.cfg.timing.max_timeout_ns);
+        let mut out = Vec::new();
+        self.led_m.retain(|id, v| {
+            if !pending.contains(id) {
+                return false;
+            }
+            if *v >= view {
+                return true;
+            }
+            out.push((*id, *v));
+            false
+        });
+        for (id, v) in out {
+            let silent: Vec<MemberKey> = self
+                .holder_hints
+                .iter()
+                .filter(|(k, ids)| ids.contains(&id) && !self.core.voted_in(v, k))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in silent {
+                self.distrust.insert((id, k), until);
+            }
+        }
+        let now = self.now.0;
+        self.distrust.retain(|_, until| *until > now);
+    }
+
+    /// The first frame the history pins keep (S3 v1.17, Part 3; agreement.md 8a.2), if any: the lowest of the
+    /// driver's pins, and the merge window's start while a member doesn't vote or a merge entry is pending (the
+    /// oldest base a later `M` can name and still be accepted, @design-reviewer's M2), never below the window's start.
+    /// Pins that fell out of the window are dropped.
+    fn pin_floor(&mut self) -> Option<Frame> {
+        let start = Frame(self.final_frame().0.saturating_sub(self.merge_window_frames()));
+        self.pins.retain(|_, f| *f >= start);
+        let auto = (!self.cfg.non_voters.is_empty() || !self.pending_m.is_empty()).then_some(start);
+        let windowed = self.pins.values().copied().chain(auto).min().map(|f| f.max(start));
+        // A held merge keeps from its base past the window, until released or its bound passes (counted).
+        let ff = self.final_frame();
+        let lapsed: Vec<(PackageId, Frame)> =
+            self.held_merges.iter().filter(|(_, (_, until))| *until < ff).map(|(id, (_, u))| (*id, *u)).collect();
+        if !lapsed.is_empty() {
+            for (package, at) in lapsed {
+                self.held_merges.remove(&package);
+                self.merges_lapsed += 1;
+                self.events.push(AgreeEvent::MergeLapsed { package, at });
+            }
+            self.sync_kept();
+        }
+        let held = self.held_merges.values().map(|(base, _)| *base).min();
+        match (windowed, held) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Holds on deferred merges that lapsed at their bound before the driver released them (9.2).
+    pub fn merges_lapsed(&self) -> u64 {
+        self.merges_lapsed
+    }
+
+    /// How many trims a history pin stopped while the kept bytes were over the cap (ruling C's report).
+    pub fn pinned_over_cap(&self) -> u64 {
+        self.pinned_over_cap
+    }
+
+    /// The package fetches due now. A pending `M`'s package that is neither held nor wanted (its fetch lapsed, or it
+    /// was forgotten) is wanted again first, so a gap heals on its own (H1).
+    fn ask_packages(&mut self, now: HostTime) {
+        let lost: Vec<(PackageId, MemberKey)> = self
+            .pending_m
+            .iter()
+            .filter(|(_, m)| !self.merge_expired(m) && !self.packages.holds(&m.id) && !self.packages.is_wanted(&m.id))
+            .map(|((key, _), m)| (m.id, key.author))
+            .collect();
+        for (id, author) in lost {
+            self.want_pending(id, author);
+        }
+        for (to, id, from) in self.packages.due(now) {
+            if to == self.me {
+                continue;
+            }
+            let b = Bytes::from(codec::encode(&Wire::FetchPackage { id, from }));
+            self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: b });
+        }
+    }
+
+    /// The merge rules over one final cut's effective entries, after the membership rules (agreement.md 8a):
+    /// - a malformed merge entry is void as `NotAuthorized`;
+    /// - the running byte count takes the cut's entries, and the cut becomes a checkpoint if it is the first final cut
+    ///   in its 1 s bucket of frames or a reconfiguring cut (the ruling, with @fable-reviewer's fixes 1 and 2);
+    /// - each well-formed `M`, in the final log's order, gets its verdict ([`Node::merge_verdict`]) as
+    ///   [`AgreeEvent::Merged`], and stays effective whatever the verdict.
+    ///
+    /// Returns the entries that stay effective.
+    fn merge_rules(
+        &mut self,
+        effective: Vec<SignedEntry>,
+        after: &mut Vec<(SignedEntry, pe_seams::agree::VoidReason)>,
+        cut: &Cut,
+        old_ff: Frame,
+        reconfig: bool,
+    ) -> Vec<SignedEntry> {
+        let line = self.cfg.line;
+        let mut keep = Vec::with_capacity(effective.len());
+        let mut ms: Vec<(Place, SignedEntry, MergePayload)> = Vec::new();
+        for e in effective {
+            match MergePayload::of(&e) {
+                None => keep.push(e),
+                Some(None) => after.push((e, pe_seams::agree::VoidReason::NotAuthorized)),
+                Some(Some(m)) => {
+                    let a = e.entry.author;
+                    let place = (e.entry.stamp, tie_rank(line, e.entry.stamp, &a), a, e.entry.chain, e.entry.seq);
+                    ms.push((place, e.clone(), m));
+                    keep.push(e);
+                }
+            }
+        }
+        self.final_total =
+            self.final_total.saturating_add(keep.iter().map(|e| e.entry.payload.len() as u64 + 200).sum::<u64>());
+        let rate = self.rate_hz.max(1) as u64;
+        if reconfig || cut.at.frame.0 / rate > old_ff.0 / rate {
+            self.checkpoints.insert(cut.at.height, (cut.at.frame, self.final_total));
+        }
+        ms.sort_by_key(|a| a.0);
+        for (_, e, m) in ms {
+            let outcome = self.merge_verdict(&e, &m, cut);
+            let package = m.commitment.id();
+            if outcome != MergeOutcome::Accepted && !self.packages.holds(&package) {
+                // Nothing will apply it: stop fetching.
+                self.packages.forget(&package);
+            }
+            let segment: SegmentId = m.commitment.p.segment;
+            if segment.author == self.me {
+                self.own_offers.remove(&package);
+                self.own_in_log.remove(&package);
+            }
+            self.events.push(AgreeEvent::Merged {
+                entry: e.id(),
+                package,
+                segment,
+                final_frame: cut.at.frame,
+                outcome,
+            });
+        }
+        let heads = &cut.heads;
+        self.pending_m.retain(|(key, seq), _| {
+            heads
+                .binary_search_by(|h| h.chain.cmp(&key.chain))
+                .ok()
+                .map(|i| heads[i])
+                .is_none_or(|h| h.author != key.author || h.seq < *seq)
+        });
+        // The window: no later `M` can name a base, or retry a package, older than this (age is judged first).
+        let floor = Frame(cut.at.frame.0.saturating_sub(self.merge_window_frames()));
+        self.merged.retain(|_, (_, f)| *f >= floor);
+        let merged = &self.merged;
+        self.merged_segments.retain(|_, id| merged.contains_key(id));
+        self.checkpoints.retain(|_, (f, _)| *f >= floor);
+        self.sync_kept();
+        keep
+    }
+
+    /// S3's verdict on a well-formed merge entry `e` at its final cut (rules 1-5; agreement.md 8a), decided from the
+    /// final log, the window's records and `M` alone, so every member reaches the same one. In order:
+    /// `NotAuthorized`, `AlreadyMerged`, `MBelowIntents`, `SecondPackage`, `PredecessorNotMerged`, `BaseNotKept`
+    /// (age first, then: the base is a checkpoint of this line), `HistoryBudget`, else `Accepted`.
+    fn merge_verdict(&mut self, e: &SignedEntry, m: &MergePayload, cut: &Cut) -> MergeOutcome {
+        use MergeRefusal::*;
+        let c = &m.commitment;
+        let seg = &c.p.segment;
+        let id = c.id();
+        // The id doesn't cover the signature, so the signature is checked here (@design-reviewer's L1 on Part 0).
+        if seg.author != e.entry.author
+            || c.p.head.is_some_and(|h| h.author != seg.author)
+            || !self.cfg.members.contains(&e.entry.author)
+            || !c.verify(self.verifier.as_ref())
+        {
+            return MergeOutcome::Refused(NotAuthorized);
+        }
+        if self.merged.contains_key(&id) {
+            return MergeOutcome::AlreadyMerged;
+        }
+        if e.entry.stamp <= c.p.top {
+            return MergeOutcome::Refused(MBelowIntents);
+        }
+        let sh = seg.hash();
+        if self.merged_segments.contains_key(&sh) {
+            return MergeOutcome::Refused(SecondPackage);
+        }
+        if seg.pred.is_some_and(|p| !self.merged.contains_key(&p)) {
+            return MergeOutcome::Refused(PredecessorNotMerged);
+        }
+        let window = self.merge_window_frames();
+        if seg.line != self.cfg.line
+            || seg.base.line != self.cfg.line
+            || seg.base.frame > cut.at.frame
+            || cut.at.frame.0 - seg.base.frame.0 > window
+        {
+            return MergeOutcome::Refused(BaseNotKept);
+        }
+        let total = match self.checkpoints.get(&seg.base.height) {
+            Some(&(frame, total)) if frame == seg.base.frame => total,
+            _ => return MergeOutcome::Refused(BaseNotKept),
+        };
+        if self.final_total.saturating_sub(total) > self.cfg.history_budget_bytes {
+            return MergeOutcome::Refused(HistoryBudget);
+        }
+        self.merged.insert(id, (sh, cut.at.frame));
+        self.merged_segments.insert(sh, id);
+        MergeOutcome::Accepted
+    }
+
+    /// The voters the next epoch would have with `changes`, and without `less` too if given.
+    fn voters_after(&self, changes: &Changes, less: Option<MemberKey>) -> usize {
+        let votes = |k: &MemberKey| match changes.voters.get(k) {
+            Some((_, v)) => *v,
+            None => !self.cfg.non_voters.contains(k),
+        };
+        let kept = self
+            .cfg
+            .members
+            .iter()
+            .filter(|k| !changes.leaves.contains_key(k) && Some(**k) != less && votes(k))
+            .count();
+        kept + changes.admits.keys().filter(|k| Some(**k) != less).count()
+    }
+
+    /// A `Voter{key, votes}` by `e`'s author, a member (S3 v1.16; agreement.md 8, "Non-voters"): `Ok(true)` if it
+    /// takes effect at this epoch's end, `Ok(false)` if it is counted in the demotion tally without deciding yet, or
+    /// the void's reason.
+    /// - A promotion is k's own only (@design-reviewer's H1 on Part 1): a voter's promotion of another would turn that
+    ///   member's crash into a voter fault, so one faulty voter could stall a session within t. k signing it is the
+    ///   evidence that k is alive; pe-app's dwell decides when k asks. A demotion follows `voter_rule` (ruling A).
+    /// - A demotion by the tally is stale (`NoChange`) when stamped at or below k's newest final entry, and drops from
+    ///   the tally once k has a final entry stamped at or after it (M1 on Part 1).
+    /// - `NoChange`: `key` isn't a member, is leaving, or already votes as asked; or this epoch's end already changes
+    ///   its vote (a second valid one is a no-op).
+    /// - `LastMember`: the demotion would leave the next epoch with no voter.
+    fn voter_change(
+        &self,
+        e: &SignedEntry,
+        key: MemberKey,
+        votes: bool,
+        changes: &Changes,
+        tally: &mut Tally,
+    ) -> Result<bool, pe_seams::agree::VoidReason> {
+        use pe_seams::agree::VoidReason;
+        let author = e.entry.author;
+        let author_votes = !self.cfg.non_voters.contains(&author);
+        if votes && author != key {
+            return Err(VoidReason::NotAuthorized);
+        }
+        if !self.cfg.members.contains(&key)
+            || changes.leaves.contains_key(&key)
+            || changes.voters.contains_key(&key)
+            || self.cfg.non_voters.contains(&key) != votes
+        {
+            return Err(VoidReason::NoChange);
+        }
+        if votes {
+            return Ok(true);
+        }
+        if self.voters_after(changes, Some(key)) == 0 {
+            return Err(VoidReason::LastMember);
+        }
+        match self.cfg.voter_rule {
+            _ if author == key => Ok(true),
+            VoterRule::SelfOnly => Err(VoidReason::NotAuthorized),
+            VoterRule::AnyVoter => {
+                if author_votes {
+                    Ok(true)
+                } else {
+                    Err(VoidReason::NotAuthorized)
+                }
+            }
+            VoterRule::SelfOrTally => {
+                if !author_votes {
+                    return Err(VoidReason::NotAuthorized);
+                }
+                if tally.stale(&key, e.entry.stamp) {
+                    return Err(VoidReason::NoChange);
+                }
+                // q of the epoch's voters, none of them k (@design-reviewer's M1 on the plan); stamped, so a vote from
+                // k's old lag goes once k catches up (M1 on Part 1).
+                let signed = tally.count_demote(key, author, e.entry.stamp);
+                Ok(signed >= pe_seams::agree::quorum(self.cfg.voters().len()))
+            }
+        }
     }
 
     /// E, the reconfiguring cut, became final with `changes`: the epoch ends at it, and the next starts from it with the
@@ -1871,6 +2534,17 @@ impl Node {
         self.cfg.members.retain(|m| !leavers.contains(m));
         self.cfg.members.extend(admitted.iter().copied());
         self.cfg.members.sort();
+        // The voter bit (S3 v1.16): a leaver's goes with it; an admitted key votes.
+        for (k, (_, votes)) in &changes.voters {
+            if *votes {
+                self.cfg.non_voters.retain(|m| m != k);
+            } else if !self.cfg.non_voters.contains(k) {
+                self.cfg.non_voters.push(*k);
+            }
+        }
+        let members = self.cfg.members.clone();
+        self.cfg.non_voters.retain(|m| members.contains(m));
+        self.cfg.non_voters.sort();
         self.former.extend(leavers.iter().copied());
         self.former.retain(|m| !admitted.contains(m));
         self.start = self.core.certified_chain(e.id()).map(|chain| {
@@ -1895,6 +2569,10 @@ impl Node {
                 heads,
                 final_high,
                 awaiting: self.tally.awaiting.iter().copied().collect(),
+                non_voters: self.cfg.non_voters.clone(),
+                checkpoints: self.checkpoints.iter().map(|(h, (f, t))| (*h, *f, *t)).collect(),
+                total: self.final_total,
+                merged: self.merged.iter().map(|(id, (seg, f))| (*id, *seg, *f)).collect(),
             })
         });
         // Kept to serve a member that misses E once the old core is gone (agreement.md 8).
@@ -1913,7 +2591,7 @@ impl Node {
         let mut core = Core::new(
             CoreConfig {
                 line: self.cfg.line,
-                members: self.cfg.members.clone(),
+                members: self.cfg.voters(),
                 genesis: e.cut.clone(),
                 timing: self.cfg.timing,
                 epoch: self.core.epoch() + 1,
@@ -1921,6 +2599,7 @@ impl Node {
             self.me,
             self.now,
         );
+        core.set_followers(self.cfg.non_voters.clone());
         #[cfg(feature = "mutants")]
         core.set_mutation(self.cfg.mutation);
         let old = std::mem::replace(&mut self.core, core);
@@ -2127,6 +2806,17 @@ impl Node {
 
     /// A final cut at `cut` voided `e`: report it, and keep the reason for `void_reason`.
     fn voided(&mut self, e: &SignedEntry, reason: pe_seams::agree::VoidReason, cut: CutRef) {
+        if e.entry.author == self.me
+            && reason == pe_seams::agree::VoidReason::Late
+            && let Some(Some(m)) = MergePayload::of(e)
+        {
+            // B's own `M` went late (a leader's hints lagged, a voter blipped): offer it again (M1). A second `M`
+            // that is final is `AlreadyMerged`, a no-op.
+            let id = m.commitment.id();
+            if self.own_in_log.remove(&id) {
+                self.own_offers.insert(id, None);
+            }
+        }
         self.void_reasons.insert(e.id(), (e.entry.stamp, reason));
         self.events.push(AgreeEvent::Voided { entry: e.id(), author: e.entry.author, reason, cut });
     }
@@ -2134,12 +2824,23 @@ impl Node {
     fn trim(&mut self) {
         let window = (self.cfg.keep_s * self.rate_hz as f64).ceil() as u64;
         let cap = Frame(self.final_frame().0.saturating_sub(window));
+        let pin = self.pin_floor();
         let mut to = self.keep_cv.max(cap).min(self.final_frame());
+        if let Some(p) = pin {
+            to = to.min(p);
+        }
         loop {
             let first = self.final_by_frame.keys().next().copied();
             match first {
                 Some(f) if f < to => {}
-                Some(f) if self.final_bytes > self.cfg.keep_bytes && f < self.keep_floor => to = Frame(f.0 + 1),
+                Some(f) if self.final_bytes > self.cfg.keep_bytes && f < self.keep_floor => {
+                    if pin.is_some_and(|p| f >= p) {
+                        // Kept over the cap (ruling C): the merge window bounds how long.
+                        self.pinned_over_cap += 1;
+                        break;
+                    }
+                    to = Frame(f.0 + 1)
+                }
                 _ => break,
             }
             let f = first.expect("matched above");
@@ -2435,7 +3136,8 @@ impl Node {
         let Some(stepped) = self.own_stepped() else { return };
         self.progress_sent = Some(now);
         let heads = self.heads_beyond_final();
-        self.send_all(Lane::Protocol, &Wire::Progress { stepped, heads }, &[]);
+        let holds = self.packages.held_ids(MAX_HOLDS);
+        self.send_all(Lane::Protocol, &Wire::Progress { stepped, heads, holds }, &[]);
     }
 
     /// A member's `Progress`: keep its stepped frame, and take its head on this member's own chain as an
@@ -2460,8 +3162,18 @@ impl Node {
         // present there is nothing to clamp to, so the report is dropped: Progress repeats every cadence.
         let Some(p) = self.present else { return };
         let stepped = stepped.min(Frame(p.0.saturating_add(self.tolerance_frames())));
+        let before = self.progress.get(&from).copied();
         let s = self.progress.entry(from).or_insert(stepped);
         *s = (*s).max(stepped);
+        // (S3 v1.17, the coordinator's ruling on case 1) A non-voter in package mode signs no chain entries and no
+        // votes, so its sign of life is its Progress: one whose frame advances, on k's own link (`from` is the link's
+        // authenticated peer; Progress is never relayed), moves k's silence clock here. This member then signs no
+        // `Remove{k, Silent}` while k is heard so; once it stops, `silence_s` applies as for anyone. Voter side only:
+        // the tally is unchanged.
+        if self.cfg.non_voters.contains(&from) && before.is_some_and(|b| stepped > b) {
+            let h = self.heard_new.entry(from).or_insert(p);
+            *h = (*h).max(p);
+        }
     }
 
     /// `member`'s stepped frame as its latest `Progress` reported it (after the clamp), if any.
@@ -2485,10 +3197,13 @@ impl Node {
         let mut stepped: Vec<Frame> = self
             .progress
             .iter()
-            .filter(|(m, _)| self.cfg.members.contains(m) && **m != self.me)
+            .filter(|(m, _)| self.cfg.members.contains(m) && !self.cfg.non_voters.contains(m) && **m != self.me)
             .map(|(_, s)| *s)
             .collect();
-        stepped.push(self.own_stepped()?);
+        // A non-voter's own stepped frame holds no cut back either (S3 v1.16).
+        if self.core.voting() {
+            stepped.push(self.own_stepped()?);
+        }
         if q == 0 || stepped.len() < q {
             return None;
         }
@@ -2725,18 +3440,26 @@ impl Node {
         }
     }
 
+    /// `silence_s` in frames at the world's rate; `u64::MAX` when silence never removes (not finite, or not above 0).
+    /// It is also the window within which silence votes against a non-voter count together (S3 v1.17).
+    fn silence_frames(&self) -> u64 {
+        let s = self.cfg.silence_s;
+        if s.is_finite() && s > 0.0 { (s * self.rate_hz.max(1) as f64).ceil() as u64 } else { u64::MAX }
+    }
+
     /// The silence vote due now, if any ("Silent members"): a member other than this one that this member has heard
     /// nothing new signed by for `silence_s`, at most once per `silence_s` per member and epoch. None at n <= 2, where
     /// a quorum needs the silent member's own vote, after this member's leave, or before the present is known.
     fn silence_vote_due(&mut self) -> Option<MemberKey> {
         let p = self.present?;
-        let n = self.cfg.members.len();
-        if self.left || !self.cfg.members.contains(&self.me) || n.saturating_sub(1) < pe_seams::agree::quorum(n) {
+        let n = self.cfg.voters().len();
+        if self.left || !self.core.voting() || n.saturating_sub(1) < pe_seams::agree::quorum(n) {
             return None;
         }
-        let s = self.cfg.silence_s;
-        let frames =
-            if s.is_finite() && s > 0.0 { (s * self.rate_hz.max(1) as f64).ceil() as u64 } else { return None };
+        let frames = self.silence_frames();
+        if frames == u64::MAX {
+            return None;
+        }
         let now = self.now.0;
         for k in self.cfg.members.clone() {
             if k == self.me {
@@ -3136,8 +3859,26 @@ impl Agreement for Node {
                 Ok(())
             }
             Wire::EpochCert { epoch, proposals, top } => self.take_epoch_cert(from, epoch, proposals, top, at),
-            Wire::Progress { stepped, heads } => {
+            Wire::Progress { stepped, heads, holds } => {
+                self.take_hint(from, holds);
                 self.take_progress(from, stepped, heads, at);
+                Ok(())
+            }
+            Wire::FetchPackage { id, from: start } => {
+                let n = self.may_serve(from, MAX_FETCH, at);
+                if let Some((p, intents)) = self.packages.chunk(&id, start, n) {
+                    let w = Wire::Package { p, from: start, intents };
+                    self.out.push(Outgoing { to: from, lane: Lane::Action, bytes: Bytes::from(codec::encode(&w)) });
+                }
+                Ok(())
+            }
+            Wire::Package { p, from: start, intents } => {
+                let members = self.cfg.members.clone();
+                if start == 0 && !self.packages.is_wanted(&p.id()) {
+                    self.packages.on_offer(from, p, intents, at, &members, self.verifier.as_ref());
+                } else {
+                    self.packages.on_chunk(from, p, start, intents, at, &members, self.verifier.as_ref());
+                }
                 Ok(())
             }
             Wire::FetchEntries(ids) => {
@@ -3209,6 +3950,9 @@ impl Agreement for Node {
             (a, b) => a.or(b),
         };
         self.send_progress();
+        self.judge_led();
+        self.ask_packages(now);
+        self.push_offers(now);
         self.tick_old_epoch();
         self.greet_former();
         self.replay_later();
@@ -3238,7 +3982,11 @@ impl Agreement for Node {
             let frame = Frame(below / k * k);
             let uncapped = Frame(present.0.saturating_sub(lag) / k * k);
             if now >= lead.not_before && frame > lead.parent.frame() {
-                let cut = cuts::build(&self.log, &lead.parent.cut, frame, &self.cfg.members);
+                let waiting = self.merges_waiting();
+                let cut = cuts::build_until(&self.log, &lead.parent.cut, frame, &self.cfg.members, &|e| {
+                    !waiting.is_empty() && waiting.contains(&(ChainKey::of(e), e.entry.seq))
+                });
+                self.note_led(&cut);
                 self.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref());
             } else if now >= lead.not_before && uncapped > lead.parent.frame() {
                 // Only the cap stops a cut (coordinator: "no cut possible" isn't a failed leader): if the
@@ -3260,7 +4008,9 @@ impl Agreement for Node {
 
     fn wants_roots(&self) -> Vec<Cut> {
         match self.candidate() {
-            Some((p, Check::Ok)) if !self.held(p.block.frame()) => vec![p.block.cut.clone()],
+            Some((p, Check::Ok)) if !self.held(p.block.frame()) && !self.lacks_package(&p.block.cut) => {
+                vec![p.block.cut.clone()]
+            }
             _ => Vec::new(),
         }
     }
@@ -3306,6 +4056,49 @@ impl Agreement for Node {
         self.cfg.members.clone()
     }
 
+    fn voters(&self) -> Vec<MemberKey> {
+        self.cfg.voters()
+    }
+
+    fn package(&self, id: &PackageId) -> Option<(SignedCommitment, Vec<SignedIntent>)> {
+        self.packages.get(id)
+    }
+
+    fn pin_history(&mut self, key: Hash, from: Frame) {
+        self.pins.insert(key, from);
+    }
+
+    fn unpin_history(&mut self, key: &Hash) {
+        self.pins.remove(key);
+    }
+
+    fn hold_merge(&mut self, package: PackageId, base: Frame) -> bool {
+        // The bound counts in final-log frames from the merge's own final cut, so every member lapses alike. With no
+        // record of the merge here (not accepted, or already out of the window) there is nothing to hold.
+        let Some(&(_, accepted)) = self.merged.get(&package) else { return false };
+        let until = Frame(accepted.0.saturating_add(2 * self.merge_window_frames()));
+        self.held_merges.insert(package, (base, until));
+        self.sync_kept();
+        true
+    }
+
+    fn release_merge(&mut self, package: &PackageId) {
+        if self.held_merges.remove(package).is_some() {
+            self.sync_kept();
+        }
+    }
+    fn offer_package(&mut self, p: SignedCommitment, intents: Vec<SignedIntent>) -> Result<PackageId, OfferError> {
+        if p.p.segment.author != self.me {
+            return Err(OfferError::NotMine);
+        }
+        let members = self.cfg.members.clone();
+        let id = self.packages.insert(p, intents, &members, self.verifier.as_ref())?;
+        // The voters fetch it now, before `M` exists: the next tick pushes the first chunk to each, unasked
+        // (`push_offers`), and they ask for the rest. `M` follows from `take_protocol` once q voters hold it.
+        self.own_offers.entry(id).or_insert(None);
+        Ok(id)
+    }
+
     fn awaiting_departure(&self) -> Vec<MemberKey> {
         self.tally.awaiting.iter().copied().collect()
     }
@@ -3326,8 +4119,10 @@ impl Agreement for Node {
             self.departed_due.insert(k, now);
             return Some(pe_seams::Remove { key: k, reason: pe_seams::RemoveReason::Departed }.encode());
         }
-        let k = self.silence_vote_due()?;
-        Some(pe_seams::Remove { key: k, reason: pe_seams::RemoveReason::Silent }.encode())
+        if let Some(k) = self.silence_vote_due() {
+            return Some(pe_seams::Remove { key: k, reason: pe_seams::RemoveReason::Silent }.encode());
+        }
+        self.merge_due()
     }
 
     fn leave_settled(&self) -> bool {
@@ -3401,5 +4196,37 @@ mod tally_tests {
         assert_eq!(t.count(k, v, Frame(21)), 1);
         t.heard(k, Frame(21));
         assert!(!t.votes.contains_key(&k), "an entry of k at the vote's frame keeps it");
+    }
+
+    /// The coordinator's ruling on case 1: silence votes against a non-voter count together only within the window.
+    #[test]
+    fn silence_votes_against_a_non_voter_count_only_within_the_window() {
+        let k = MemberKey([1; 32]);
+        let v: Vec<MemberKey> = (2..6).map(|b| MemberKey([b; 32])).collect();
+        let mut t = Tally::new(Frame(0));
+        assert_eq!(t.count_within(k, v[0], Frame(100), 120), 1);
+        assert_eq!(t.count_within(k, v[1], Frame(400), 120), 1, "a vote 300 frames older still counted");
+        assert_eq!(t.count_within(k, v[2], Frame(500), 120), 2);
+        assert_eq!(t.count_within(k, v[0], Frame(520), 120), 3, "a fresh vote by the first voter counts again");
+        assert_eq!(t.count_within(k, v[3], Frame(300), 120), 3, "an old vote counts nothing");
+    }
+
+    /// @design-reviewer's M1 on Part 1: a demotion from k's old lag no longer counts once k is heard after it, so later
+    /// votes reaching q don't demote a k that caught up.
+    #[test]
+    fn a_demotion_vote_goes_stale_once_k_is_heard_after_it() {
+        let k = MemberKey([1; 32]);
+        let v: Vec<MemberKey> = (2..6).map(|b| MemberKey([b; 32])).collect();
+        let mut t = Tally::new(Frame(10));
+        t.heard(k, Frame(20));
+        assert!(t.stale(&k, Frame(20)));
+        assert_eq!(t.count_demote(k, v[0], Frame(100)), 1);
+        t.heard(k, Frame(100));
+        assert!(!t.demote.contains_key(&k), "k caught up to the vote's frame");
+        assert!(t.stale(&k, Frame(100)), "a vote at k's newest entry is stale");
+        assert_eq!(t.count_demote(k, v[1], Frame(200)), 1, "the old vote still counted");
+        assert_eq!(t.count_demote(k, v[2], Frame(201)), 2);
+        t.heard(k, Frame(200));
+        assert_eq!(t.demote[&k].len(), 1, "only the vote after k's newest entry is left");
     }
 }

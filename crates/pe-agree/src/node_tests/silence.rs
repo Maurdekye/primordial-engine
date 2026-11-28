@@ -398,3 +398,60 @@ fn a_silence_vote_the_driver_did_not_sign_is_offered_again_a_second_later() {
     let t = s.now / MS;
     assert_eq!(until(&mut s, t + 4_000), None, "a signed vote was offered again within 4 s");
 }
+
+/// A sim at n with silence after `silence_s` and the members `non` non-voters that make no entries, as in package mode
+/// (S3 v1.17): only their Progress shows they're alive.
+fn sim_non_voters(n: u32, seed: u64, silence_s: f64, non: &[usize]) -> Sim {
+    let keys = TestKeys::new(seed, n);
+    let mut nv: Vec<MemberKey> = non.iter().map(|&i| keys.key(i)).collect();
+    nv.sort();
+    let mut s = Sim::with(n, seed, move |c| {
+        c.silence_s = silence_s;
+        c.non_voters = nv.clone();
+    });
+    s.drive_protocol = true;
+    for &i in non {
+        s.every_ms[i] = 0;
+    }
+    s
+}
+
+#[test]
+fn a_non_voter_heard_only_by_its_progress_is_never_removed_until_it_goes_quiet() {
+    // The coordinator's ruling on case 1: k (member 4) signs nothing; its advancing Progress keeps it heard. Then it
+    // goes quiet (mute), and it is removed after silence_s like anyone.
+    for seed in [1781u64, 1782] {
+        let mut s = sim_non_voters(5, seed, 2.0, &[4]);
+        s.run(8_000);
+        for i in 0..5 {
+            assert_eq!(s.nodes[i].members().len(), 5, "seed {seed}: member {i} removed the live non-voter");
+            assert!(offered(&s, i, 4, RemoveReason::Silent).is_empty(), "seed {seed}: member {i} voted against it");
+        }
+        let at = s.now / MS;
+        s.mute = Some((4, at, i64::MAX));
+        run_to_members(&mut s, &[0, 1, 2, 3], &[0, 1, 2, 3], 8_000);
+    }
+}
+
+#[test]
+fn silence_votes_against_a_non_voter_from_separate_blips_never_add_up() {
+    // @design-reviewer's test for case 1: one vote each by A, B and C against non-voter k (member 4), more than
+    // silence_s apart, as separate link blips toward each would give. q(4 voters) = 3, but they never count together.
+    // The control signs the same three votes within the window, and k goes.
+    for (spaced, removed) in [(true, false), (false, true)] {
+        let mut s = sim_non_voters(5, 1791, 2.0, &[4]);
+        s.drive_protocol = false;
+        s.run(1_500);
+        for i in 0..3 {
+            sign(&mut s, i, 4, RemoveReason::Silent);
+            let next = s.now / MS + if spaced { 3_000 } else { 200 };
+            s.run(next);
+        }
+        s.run(s.now / MS + 3_000);
+        for i in 0..4 {
+            let n = s.nodes[i].members().len();
+            assert_eq!(n, if removed { 4 } else { 5 }, "spaced {spaced}: member {i} holds {n} members");
+        }
+        s.assert_same_final_log();
+    }
+}
