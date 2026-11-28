@@ -3241,10 +3241,13 @@ B's console {notices_b:?}",
         let start = head(&sim.published().expect("A's view")).expect("A's head in A's view");
         *walk.0.lock().unwrap() = Some(0);
         let mut last = None;
+        let mut sent = sim.stats().moves_sent;
         progress_both(&host, [(&mut sim, &mut notices), (&mut sim_b, &mut notices_b)], |a, b, _| {
             if *walk.0.lock().unwrap() == Some(JUMP + 1) && last.is_none() {
+                assert_eq!(a.stats().moves_sent, sent + 1, "A sent the jump: {:?}", a.stats());
                 last = Some(a.local_head().expect("A's chain head after the jump"));
             }
+            sent = a.stats().moves_sent;
             last.is_some_and(|(chain, seq)| a.final_cut().is_some_and(|c| c.includes(&chain, seq)))
                 && both_past(a, b, e)
         });

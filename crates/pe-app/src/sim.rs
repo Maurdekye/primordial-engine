@@ -8020,7 +8020,8 @@ pub(crate) mod tests {
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             // The adaptive controller the world's fixed input delay replaced (app.md 3.2), set explicitly: these
             // runs measure its rises and drains, and its code stays until v0.1.3.
-            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+            let budget = Budget::new(RATE).with_fixed_cost(Duration::from_millis(1));
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
                 .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_event_log(log.clone())
