@@ -121,6 +121,34 @@ pub(crate) fn ball_pit_replica_with(
     ball_pit_replica_over(world, members, me, rate, clock, runner, |w| FaultWorld::new(w, fault))
 }
 
+/// [`ball_pit_replica`] with its replica configuration changed by `tune` before the replica is made: the E1 harness's
+/// knobs (physics workers, keyframe policy, `reuse_live`; crate::resolve_cost). No fault and no process probe.
+#[cfg(test)]
+pub(crate) fn ball_pit_replica_tuned(
+    mut world: World,
+    members: &[MemberKey],
+    me: MemberKey,
+    rate: SimRate,
+    clock: Arc<dyn FrameClock>,
+    runner: Box<dyn ScriptRunner>,
+    tune: impl FnOnce(&mut pe_replica::ReplicaConfig),
+) -> Result<ReplicaImpl<FaultWorld>, String> {
+    let mut sorted = members.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for (i, m) in sorted.iter().enumerate() {
+        world
+            .admit(preset::m1_line(), *m, perm::ADMIN | perm::EDIT | perm::AGENT, Frame(0), hand_spawn(i))
+            .map_err(|e| format!("admitting member {i}: {e:?}"))?;
+    }
+    let mut config = crate::genesis::replica_config(&crate::genesis::settings(), rate, clock);
+    config.local = Some(me);
+    tune(&mut config);
+    let replica = ReplicaImpl::new(FaultWorld::new(PeWorld::new(world, DomainId(0)), None), config)
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(replica.with_runner(runner))
+}
+
 /// [`ball_pit_replica_with`] over the model `wrap` makes of the world: a test slows one replica
 /// ([`FaultWorld::with_slow`]).
 pub(crate) fn ball_pit_replica_over(

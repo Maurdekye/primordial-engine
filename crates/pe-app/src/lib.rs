@@ -47,6 +47,8 @@ pub mod menu;
 pub mod net;
 pub mod phases;
 pub mod replay;
+#[cfg(test)]
+mod resolve_cost;
 pub mod scripted;
 pub mod scripts;
 pub mod session;

@@ -3994,14 +3994,14 @@ pub(crate) mod tests {
     /// Hands the test moves, left then right: each tracked at a rig position, closed or open, as the test last set it.
     /// A hand never set gives no input.
     #[derive(Clone, Default)]
-    struct Puppet(Arc<std::sync::Mutex<[Option<PuppetHand>; 2]>>);
+    pub(crate) struct Puppet(Arc<std::sync::Mutex<[Option<PuppetHand>; 2]>>);
 
     /// A puppet hand's rig position, and whether it is closed.
     type PuppetHand = ([f32; 3], bool);
 
     impl Puppet {
         /// The right hand.
-        fn set(&self, at: [f32; 3], closed: bool) {
+        pub(crate) fn set(&self, at: [f32; 3], closed: bool) {
             self.set_hand(1, at, closed);
         }
 
@@ -5504,21 +5504,25 @@ pub(crate) mod tests {
         pub(crate) now: Arc<std::sync::atomic::AtomicI64>,
         /// One-way delays in host nanoseconds by (from, to): a message is polled once the test's time reaches its
         /// arrival. Each box is kept in arrival order, those arriving together in the order sent.
-        delay: ByLink<i64>,
+        pub(crate) delay: ByLink<i64>,
         /// Jittered one-way delays by (from, to), in place of `delay`: each message's is drawn uniformly from the
         /// range, inclusive, by a fixed sequence, so a run repeats.
-        jitter: ByLink<(i64, i64)>,
+        pub(crate) jitter: ByLink<(i64, i64)>,
         /// Extra delay by (from, to) for a repair-lane physics image (pe-diverge's `PhysicsReply`), on top of the
         /// link's: an image slower than the rest of the repair lane, as a large one from a busy source is (F1).
         image_late: ByLink<i64>,
         /// A dark window by (from, to), host nanoseconds [from, until): a message sent in it, or due to arrive in it,
         /// arrives when it ends (or later, if its delay says so), in the order sent, as pe-net's reliable streams
         /// deliver what waited once a dark path returns.
-        dark: ByLink<(i64, i64)>,
+        pub(crate) dark: ByLink<(i64, i64)>,
         /// Links kept first in, first out, as pe-net's reliable streams are, by (from, to), each with its latest arrival
         /// so far: a message on one arrives no earlier than the one sent before it. Other links deliver by arrival
         /// time, as the jittered slow-member runs want.
-        in_order: ByLink<i64>,
+        pub(crate) in_order: ByLink<i64>,
+        /// A sender's hold by (from, to), host nanoseconds [from, until): a message sent in it leaves at `until` and
+        /// then takes its usual delay, as packets a sender held and released together would (the E1 harness's burst
+        /// mode, crate::resolve_cost). Unlike `dark`, nothing sent after `until` waits.
+        pub(crate) hold: ByLink<(i64, i64)>,
         /// Messages sent, for the jitter's sequence.
         sent: Arc<std::sync::atomic::AtomicU64>,
     }
@@ -5557,7 +5561,12 @@ pub(crate) mod tests {
                 _ => d,
             };
             let now = self.hub.now.load(Ordering::SeqCst);
-            let mut at = now + d;
+            let held = self.hub.hold.lock().expect("the holds").get(&(self.me, to)).copied();
+            let leaves = match held {
+                Some((from, until)) if from <= now && now < until => until,
+                _ => now,
+            };
+            let mut at = leaves + d;
             if let Some((from, until)) = self.hub.dark.lock().expect("the dark windows").get(&(self.me, to)).copied()
                 && now < until
                 && at >= from
