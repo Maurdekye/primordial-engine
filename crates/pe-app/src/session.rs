@@ -106,7 +106,16 @@ pub struct Kept {
     /// The menu's note about a member's link (app.md 4.1), which each session's simulation writes; a new session
     /// starts with none.
     pub link_notes: crate::leave::LinkNotes,
+    /// The running opener's current invite, if one runs: its inviter replaces each one used with a fresh one (joins at
+    /// n >= 3), and the menu reads the role's invite through it ([`Asker::view`]).
+    pub invite: CurrentInvite,
+    /// The running session's pe-api state, for a test to read whose links are up ([`crate::api::ApiShared::here`]).
+    #[cfg(test)]
+    pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
 }
+
+/// Where [`Kept::invite`] points: the running opener session's own slot.
+pub type CurrentInvite = Arc<Mutex<Option<crate::join::InviteNow>>>;
 
 /// The current opener session's admission, which each session replaces: the console's and the menu's reply codes.
 pub type Replies = Arc<Mutex<Option<Sender<Reply>>>>;
@@ -141,6 +150,8 @@ pub struct Running {
     index: Option<Arc<crate::index::Index>>,
     /// Who may join (M2): the console's `visibility` and the Sessions page change it through this.
     access: Option<Arc<crate::address::AccessEdit>>,
+    /// An opener's current invite: a fresh one replaces each one used (joins at n >= 3).
+    invite_now: Option<crate::join::InviteNow>,
 }
 
 /// How a session's stop went: each thread left behind past its bound, and the leave's outcome.
@@ -234,6 +245,12 @@ pub fn start_with(
     ready: &mut dyn FnMut() -> bool,
 ) -> Result<Running, Failed> {
     let rate = SimRate::DEFAULT;
+    // Only a running opener has a current invite; this session's sets it once it opens.
+    *kept.invite.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(test)]
+    {
+        *kept.api.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let (settings, run) = net::runner_settings();
     let runner =
         LogicRunner::new(settings, run).map_err(|e| Failed(format!("the script runner did not start: {e}")))?;
@@ -242,7 +259,7 @@ pub fn start_with(
     let runner: Box<dyn ScriptRunner> = Box::new(runner);
     let wake = WakeLater::default();
     let first = ordinal <= 1;
-    let (sim, role, networked) = match start {
+    let (sim, role, networked, invite_now) = match start {
         Start::Alone => {
             let frames: Arc<dyn FrameClock> = Arc::new(LocalClock::new((kept.host)(), rate));
             let replica =
@@ -257,7 +274,7 @@ pub fn start_with(
             )
             .with_local(crate::world::DEV_MEMBER, chain_nonce(), kept.hands.clone())
             .with_display_delay(spec.display_delay);
-            (sim, Role::Alone, false)
+            (sim, Role::Alone, false, None)
         }
         Start::Open => {
             let (ep, warning) = bind(spec, true, &kept.host, &wake)?;
@@ -279,6 +296,7 @@ pub fn start_with(
                 crate::err!("pe-app: {w}");
             }
             *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened.replies.clone());
+            *kept.invite.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened.invite_now.clone());
             let sim = Sim::new(Box::new(s.node), s.replica, s.frames, kept.slot.clone(), Budget::new(rate))
                 .with_local(s.me, chain_nonce(), kept.hands.clone())
                 .with_transport(net::transport(s.handle), Some(Box::new(s.hook)))
@@ -293,7 +311,7 @@ pub fn start_with(
             };
             let role =
                 Role::Opener { invite: opened.invite.encode(), expires_unix_s: opened.invite.expiry_unix_s, warning };
-            (sim, role, true)
+            (sim, role, true, Some(opened.invite_now))
         }
         Start::Join(invite) => {
             let (mut ep, warning) = bind(spec, false, &kept.host, &wake)?;
@@ -334,7 +352,7 @@ pub fn start_with(
             };
             sim.join_at_final(MemberKey(invite.key), (kept.host)())
                 .map_err(|e| Failed(format!("couldn't join the session: {e}")))?;
-            (sim, Role::Joiner { opener: MemberKey(invite.key) }, true)
+            (sim, Role::Joiner { opener: MemberKey(invite.key) }, true, None)
         }
     };
     let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?;
@@ -355,6 +373,7 @@ pub fn start_with(
         .map_err(|e| Failed(format!("the simulation thread did not start: {e}")))?;
     wake.set(sim.waker());
     let mut running = Running {
+        invite_now,
         ordinal,
         role,
         me,
@@ -370,6 +389,10 @@ pub fn start_with(
         access: None,
     };
     let Some(ports) = ports else { return Ok(running) };
+    #[cfg(test)]
+    {
+        *kept.api.lock().unwrap_or_else(|e| e.into_inner()) = Some(ports.shared.clone());
+    }
     let builds = me.and_then(|me| start_builds(inbox, &ports, me, &spec.identity));
     let ports = match builds {
         Some((attester, builder)) => {
@@ -583,12 +606,17 @@ impl Running {
         report
     }
 
-    /// The opener's invite, if this is an opener's session.
+    /// The opener's invite, if this is an opener's session: the first one.
     pub fn invite(&self) -> Option<&str> {
         match &self.role {
             Role::Opener { invite, .. } => Some(invite),
             _ => None,
         }
+    }
+
+    /// The opener's current invite: the first, or the fresh one that replaced the last one used.
+    pub fn current_invite(&self) -> Option<Invite> {
+        self.invite_now.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone()).map(|p| p.invite)
     }
 }
 
@@ -653,6 +681,11 @@ pub struct View {
     pub role: Option<Role>,
     pub step: Option<Step>,
     pub failure: Option<String>,
+    /// Why no friend can use the opener's invite now: the session is full, or a player's join holds it
+    /// ([`crate::join::Published`]).
+    pub invite_unavailable: Option<&'static str>,
+    /// A join runs that the opener's invite isn't bound to: a friend can use it once that join ends.
+    pub invite_busy: bool,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -661,6 +694,7 @@ pub struct Manager {
     view: Arc<Mutex<View>>,
     cancel: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
+    invite: CurrentInvite,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -672,6 +706,8 @@ pub struct Asker {
     cancel: Arc<AtomicBool>,
     /// Set by a Quit and never cleared: the manager starts nothing more, whatever it was doing (@design-reviewer's M1).
     quitting: Arc<AtomicBool>,
+    /// The running opener's current invite ([`Kept::invite`]).
+    invite: CurrentInvite,
 }
 
 impl Asker {
@@ -698,7 +734,17 @@ impl Asker {
     }
 
     pub fn view(&self) -> View {
-        self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // An opener's invite is the current one: a fresh one replaces each one used (joins at n >= 3).
+        if let Some(Role::Opener { invite, expires_unix_s, .. }) = &mut v.role
+            && let Some(now) = current_invite(&self.invite)
+        {
+            *invite = now.invite.encode();
+            *expires_unix_s = now.invite.expiry_unix_s;
+            v.invite_unavailable = now.unavailable;
+            v.invite_busy = now.busy;
+        }
+        v
     }
 
     /// The player dismissed the failure line.
@@ -715,10 +761,11 @@ impl Manager {
         let cancel = Arc::new(AtomicBool::new(false));
         let quitting = Arc::new(AtomicBool::new(false));
         let (v, c, q, t) = (view.clone(), cancel.clone(), quitting.clone(), tx.clone());
+        let invite = kept.invite.clone();
         let thread = std::thread::Builder::new()
             .name("pe-session".into())
             .spawn(move || manage(&spec, &kept, first, &rx, &t, &v, &c, &q))?;
-        Ok(Manager { tx, view, cancel, quitting, thread: Some(thread) })
+        Ok(Manager { tx, view, cancel, quitting, invite, thread: Some(thread) })
     }
 
     pub fn asker(&self) -> Asker {
@@ -727,6 +774,7 @@ impl Manager {
             view: self.view.clone(),
             cancel: self.cancel.clone(),
             quitting: self.quitting.clone(),
+            invite: self.invite.clone(),
         }
     }
 
@@ -748,6 +796,12 @@ impl Drop for Manager {
             let _ = t.join();
         }
     }
+}
+
+/// The running opener's current invite, if one runs.
+fn current_invite(c: &CurrentInvite) -> Option<crate::join::Published> {
+    let slot = c.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn set_view(view: &Mutex<View>, f: impl FnOnce(&mut View)) {
@@ -967,6 +1021,8 @@ mod tests {
             quit: Quit::new(),
             replies: Arc::new(Mutex::new(None)),
             link_notes: Default::default(),
+            invite: Default::default(),
+            api: Default::default(),
         }
     }
 
@@ -1123,12 +1179,125 @@ mod tests {
         let v = ask.view();
         assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "B joined A by its address");
         assert_eq!(kept_b.slot.world(), 2, "A's world is B's world 2");
-        // Two players now: the card says full (B5).
+        // Two players now, and the card still takes joins (n >= 3; full only at MAX_PLAYERS, B5).
         assert!(until(Duration::from_secs(5), || {
             crate::address::query(at_a, Duration::from_millis(300))
-                .is_ok_and(|f| f.card.not_joinable.as_deref() == Some(crate::address::FULL))
+                .is_ok_and(|f| f.card.players == 2 && f.card.not_joinable.is_none())
         }));
         m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// Joins at n >= 3 (@item:primordial-engine/pe-app-pe-net-joins-at-n-3-every-member-accepts-a), four sessions in
+    /// one process over loopback: A opens, B joins by A's invite, C by the fresh invite that replaced it once B was in,
+    /// then D by A's address. Each joiner's welcome names every member, and its clock needs samples from two thirds of
+    /// them (transport.md 5.4), so the members other than A must take its dial: each holds it until A introduces it
+    /// (6.7), then admits it. Every joiner ends in A's session, A's card counts four players, every member's link to
+    /// every later one is up, and every world holds every player's hands. Red with the members ignoring introductions:
+    /// a joiner's held dial still answers clock pings, so its join completes through A, but the other members' links
+    /// to it never come up. Red without the members' taking (main before it): C's clock never converges.
+    #[test]
+    fn a_third_and_fourth_player_join_and_every_member_takes_their_links() {
+        use pe_world::components::Visibility;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let port_a = free_port();
+        let (mut spec_a, kept_a) = (spec(71, port_a), kept());
+        spec_a.preset = pe_world::preset::Preset::Plane;
+        let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
+        let a_key = a.me.expect("A's member");
+        let at_a = SocketAddr::from(([127, 0, 0, 1], port_a));
+        let joined = |ask: &Asker, who: &str| {
+            assert!(
+                until(Duration::from_secs(90), || {
+                    let v = ask.view();
+                    v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+                }),
+                "{who}'s join ended: {:?}",
+                ask.view()
+            );
+            let v = ask.view();
+            assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "{who} joined A's session");
+        };
+        let player = |seed: u8| {
+            let (spec, kept) = (spec(seed, free_port()), kept());
+            let own = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
+            let m = Manager::spawn(spec, kept.clone(), own).expect("its manager");
+            (m, kept)
+        };
+        // B, by A's invite.
+        let first = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        assert_eq!(a.current_invite().map(|i| i.id), Some(first.id), "the first invite is the current one");
+        let (mb, kept_b) = player(72);
+        assert!(mb.asker().ask(Want::Join(first.clone())));
+        joined(&mb.asker(), "B");
+        // B is in, so that invite is used and a fresh one replaced it: at the end of A's side of B's join, a final cut
+        // after B's import, so C's hello with it can't meet B's join still running.
+        assert!(
+            until(Duration::from_secs(30), || a.current_invite().is_some_and(|i| i.id != first.id)),
+            "a fresh invite once B is in"
+        );
+        let fresh = a.current_invite().unwrap();
+        // C, by the fresh invite, made in the epoch after B's join.
+        let (mc, kept_c) = player(73);
+        assert!(mc.asker().ask(Want::Join(fresh)));
+        joined(&mc.asker(), "C");
+        // D, by A's address, once A's admin opens it to the LAN (pressed again if pe-api refuses under load).
+        let access = a.access.as_ref().expect("A's access handle");
+        access.set(Visibility::Lan);
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Lan);
+                }
+                crate::address::query(at_a, Duration::from_millis(300))
+                    .is_ok_and(|f| f.card.players == 3 && f.card.not_joinable.is_none())
+            }),
+            "A's card answers with three players, joinable: {:?}",
+            access.status()
+        );
+        let (md, kept_d) = player(74);
+        assert!(md.asker().ask(Want::JoinAddress(at_a, Some(a_key))));
+        joined(&md.asker(), "D");
+        assert!(
+            until(Duration::from_secs(10), || {
+                crate::address::query(at_a, Duration::from_millis(300)).is_ok_and(|f| f.card.players == 4)
+            }),
+            "A's card counts four players"
+        );
+        // Every member's link to every later one is up: a direct link, not only the cuts A relays. Read on the earlier
+        // member's side, where only pe-net's `LinkUp` adds a key (a joiner starts with every member listed).
+        let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a running session");
+        let here = |k: &Kept| api(k).here();
+        let key = |k: &Kept| api(k).me().expect("a player");
+        let (b_key, c_key, d_key) = (key(&kept_b), key(&kept_c), key(&kept_d));
+        for (who, k, later) in
+            [("A", &kept_a, vec![b_key, c_key, d_key]), ("B", &kept_b, vec![c_key, d_key]), ("C", &kept_c, vec![d_key])]
+        {
+            assert!(
+                until(Duration::from_secs(10), || later.iter().all(|m| here(k).contains(m))),
+                "{who}'s links up: {:?}, of {:?}",
+                here(k),
+                later
+            );
+        }
+        // Every player's hands in every joiner's world: each came from the cut that admitted it, and the earlier ones
+        // applied the later `Admit`s.
+        let hands = |slot: &FrameSlot| {
+            slot.newest_current().map_or(0, |v| {
+                v.objects.iter().filter_map(|o| o.hand_of.map(|h| h.0)).collect::<std::collections::BTreeSet<_>>().len()
+            })
+        };
+        for (who, k) in [("B", &kept_b), ("C", &kept_c), ("D", &kept_d)] {
+            assert_eq!(k.slot.world(), 2, "A's world is {who}'s world 2");
+            assert!(
+                until(Duration::from_secs(20), || hands(&k.slot) == 4),
+                "{who}'s world: {} players' hands",
+                hands(&k.slot)
+            );
+        }
+        md.quit();
+        mc.quit();
+        mb.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
 
@@ -1174,8 +1343,9 @@ mod tests {
     }
 
     /// Leaving A's session and at once joining A again on the same invite (design d3, test 3, M2): B is refused within
-    /// seconds, never at the join's timeout, with M2's message (or, if A already made the leave final and took the
-    /// invite again, B is in), and B is back in a session of its own.
+    /// seconds, never at the join's timeout, with M2's message while A still counts B, or, once B's leave is final
+    /// there, as an invite already used (joins at n >= 3: an invite is single-use, and A has a fresh one), and B is back
+    /// in a session of its own.
     #[test]
     fn rejoining_a_session_just_left_is_answered_at_once() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -1214,7 +1384,10 @@ mod tests {
         crate::out!("rejoin answered in {} ms: {:?}", took.as_millis(), v.failure);
         match &v.failure {
             Some(f) => {
-                assert!(f.contains("still counts you as a player"), "M2's message: {f}");
+                assert!(
+                    f.contains("still counts you as a player") || f.contains(crate::join::INVITE_USED),
+                    "M2's message, or the used invite's: {f}"
+                );
                 assert!(!f.contains("  "), "one sentence after another: {f}");
                 assert!(matches!(v.role, Some(Role::Opener { .. })), "back in a session of its own: {:?}", v.role);
             }
@@ -1309,7 +1482,13 @@ mod tests {
             ..View::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
-        let ask = Asker { tx, view: view.clone(), cancel: cancel.clone(), quitting: Default::default() };
+        let ask = Asker {
+            tx,
+            view: view.clone(),
+            cancel: cancel.clone(),
+            quitting: Default::default(),
+            invite: Default::default(),
+        };
         assert!(!ask.ask(Want::Cancel));
         assert!(!cancel.load(Ordering::Acquire));
         assert!(ask.ask(Want::Quit), "Quit stays");

@@ -97,7 +97,9 @@ impl World {
             report.bodies.extend(w.store.subtree(b));
             let gone = w.store.destroy(b);
             debug_assert!(gone.is_ok(), "the body is live: {gone:?}");
-            Arc::make_mut(&mut w.inputs).moves.remove(&b);
+            let t = Arc::make_mut(&mut w.inputs);
+            t.moves.remove(&b);
+            t.grounds.remove(&b);
         }
         // The removed objects' per-player rows go with them: these objects leave no tombstone, so nothing else would
         // drop them (logic.md 7.4; @world-model's M1). A body's subtree can hold script components with per-player

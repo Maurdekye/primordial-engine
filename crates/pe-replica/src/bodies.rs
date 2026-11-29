@@ -212,6 +212,40 @@ fn teleport<W: WorldModel + ?Sized>(
     Ok(physics.set_state(id, Pose { position: (row.pos - origin).0, rotation: row.rotation }, linear, angular)?)
 }
 
+/// The single-pass merge's put-back (pe-world `World::put_back`): each of `bodies` moves as it does in `from`, O's
+/// physics just before the entry. Its linear and angular velocity become O's. A body that either side lacks is skipped,
+/// as is one already moving so. Returns the faults: a velocity O's physics can't give or W's refuses.
+///
+/// **Order** (@engine-architect): `put_back`, then the put-back footprint's own reconcile (so a body it creates or
+/// rebuilds is in W's physics), then `copy_motion`, then the entry's effects. Called before that reconcile, a created
+/// body is skipped and keeps its desc velocity.
+///
+/// Not copied [I]: the sleep state and timer (pe-physics has no setter that puts a body to sleep; a non-zero
+/// velocity wakes it, as in O), and contact history (rebuilt by the next step, as after any teleport). So a body
+/// asleep in O but awake in W gets O's zero velocity and stays awake on W's timer: it falls asleep at another frame
+/// than in O. Every replica merges alike, so they don't split; it is a difference from a full replay, limited to sleep
+/// and timers, and its fix is pe-physics's (a separate item).
+pub fn copy_motion(physics: &mut PhysicsWorld, from: &PhysicsWorld, bodies: &[ObjectId]) -> u32 {
+    let mut faults = 0;
+    for &id in bodies {
+        if !physics.has_body(id) || !from.has_body(id) {
+            continue;
+        }
+        let Ok((linear, angular)) = from.velocity(id) else {
+            faults += 1;
+            continue;
+        };
+        if physics.velocity(id).is_ok_and(|v| v == (linear, angular)) {
+            continue;
+        }
+        // A static body's velocity is zero on both sides, so it was skipped above.
+        if physics.set_velocity(id, linear, angular).is_err() {
+            faults += 1;
+        }
+    }
+    faults
+}
+
 /// One push through pe-physics's bounded `push`. A push on an object that has no body does nothing.
 pub fn push(physics: &mut PhysicsWorld, origin: Pos, p: &PushFx) -> Result<(), PhysicsError> {
     if !physics.has_body(p.object) {
@@ -227,6 +261,30 @@ pub fn push(physics: &mut PhysicsWorld, origin: Pos, p: &PushFx) -> Result<(), P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_motion_gives_w_o_s_velocities_and_skips_what_either_lacks() {
+        let config = pe_physics::PhysicsConfig { gravity: [0.0; 3], ..pe_physics::PhysicsConfig::engine() };
+        let ball = |x: f64| {
+            BodyDesc::new(PhysicsKind::Dynamic, [x, 1.0, 0.0])
+                .with_shape(ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.2 }))
+        };
+        let (a, b, c) = (ObjectId::from_u128(1), ObjectId::from_u128(2), ObjectId::from_u128(3));
+        let mut o = PhysicsWorld::new(config).unwrap();
+        let mut w = PhysicsWorld::new(config).unwrap();
+        for (id, x) in [(a, 0.0), (b, 2.0)] {
+            o.add_body(id, &ball(x)).unwrap();
+            w.add_body(id, &ball(x)).unwrap();
+        }
+        w.add_body(c, &ball(4.0)).unwrap();
+        o.set_velocity(a, [3.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        w.set_velocity(b, [0.0, 0.0, -2.0], [0.0; 3]).unwrap();
+        w.set_velocity(c, [1.0, 0.0, 0.0], [0.0; 3]).unwrap();
+        assert_eq!(copy_motion(&mut w, &o, &[a, b, c, ObjectId::from_u128(9)]), 0);
+        assert_eq!(w.velocity(a).unwrap(), o.velocity(a).unwrap());
+        assert_eq!(w.velocity(b).unwrap(), ([0.0; 3], [0.0; 3]), "b is at rest in O");
+        assert_eq!(w.velocity(c).unwrap(), ([1.0, 0.0, 0.0], [0.0; 3]), "O has no c: W's own stays");
+    }
 
     #[test]
     fn a_turned_box_becomes_the_hull_of_its_corners() {

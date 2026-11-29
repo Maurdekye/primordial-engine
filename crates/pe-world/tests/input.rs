@@ -8,7 +8,7 @@ use pe_seams::{Class, Note, Outcome, Reason, SignedEntry};
 use pe_sim::Transform;
 use pe_world::components::{Body, DEFAULT_STRENGTH, Hand, Shape, hand_mode, shape_kind};
 use pe_world::input::{MAX_POSES, frames};
-use pe_world::{BlobStore, Footprint, HandPose, Input, InputSettings, World, input_phase, perm};
+use pe_world::{BlobStore, Footprint, HandPose, Input, InputSettings, PutBack, Read, World, input_phase, perm};
 
 const ID: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -668,4 +668,101 @@ fn the_pick_skips_what_a_grab_would_refuse_and_takes_what_my_other_hand_holds() 
     ok(&input(&mut f.w, 1, &mut f.a, hand(HAND_A, vec![pose_at(0.0, 0.0, true)], 0)));
     ok(&input(&mut f.w, 1, &mut f.a, grab(NEAR, HAND_A)));
     assert_eq!(f.w.claims().find(|(o, _)| *o == oid(NEAR)).unwrap().1.hand, oid(HAND_A));
+}
+
+/// The single-pass merge on the input path, as tests/putback.rs's `merge_any` for an edit: the others' final input
+/// applied in O with its reads recorded, tried on a copy of W with its reads recorded; on a different verdict the
+/// records both read are put back from O as it was, and the input applied again in W must give O's verdict.
+fn merge_input(o: &mut World, w: &mut World, f: u64, e: &SignedEntry) -> (Vec<Read>, Option<PutBack>, Outcome) {
+    let before = o.clone();
+    o.record_reads(true);
+    let (theirs, _) = o.apply_input(Frame(f), e);
+    let reads = o.take_reads();
+    o.record_reads(false);
+    let mut trial = w.clone();
+    trial.record_reads(true);
+    let first = trial.apply_input(Frame(f), e).0;
+    let w_reads = trial.take_reads();
+    trial.record_reads(false);
+    if first == theirs {
+        *w = trial;
+        return (reads, None, theirs);
+    }
+    let put = w.put_back(&before, &reads, &w_reads).expect("put back");
+    let (again, _) = w.apply_input(Frame(f), e);
+    assert_eq!(again, theirs, "after the put-back W gives O's verdict");
+    (reads, Some(put), theirs)
+}
+
+/// @design-reviewer's H2 (a) on the input path: B holds the cup in W; the others' final grab of the tray under it
+/// applies in O and is `Held` in W. The cup's claim is in the grab's read set (its subtree's claims, while
+/// recording), so B's hold ends, B is told, and the grab applies in W too.
+#[test]
+fn a_final_grab_of_a_parent_ends_b_s_hold_on_its_child() {
+    let mut f = fx();
+    let mut o = f.w.clone();
+    let mut w = f.w.clone();
+    ok(&input(&mut w, 1, &mut f.b, grab(CUP, HAND_B)));
+    let e = entry(&mut f.a, &grab(TRAY, HAND_A));
+    let (reads, put, theirs) = merge_input(&mut o, &mut w, 1, &e);
+    assert!(matches!(theirs, Outcome::Applied { .. }), "{theirs:?}");
+    assert!(reads.contains(&Read::Claim(oid(CUP))), "{reads:?}");
+    let put = put.expect("B's hold made it Held in W");
+    assert_eq!(put.released, [(oid(CUP), f.kb)]);
+    assert!(put.detached.is_empty());
+    let claims = |w: &World| w.claims().collect::<Vec<_>>();
+    assert_eq!(claims(&w), claims(&o));
+}
+
+/// @design-reviewer's L1: while recording, `grab_check` finds the holder by walking the grabbed subtree down; in play
+/// it scans the claims up. The verdicts must be equal, since O's must be main's: random trees of bodies with live and
+/// expired claims of both members, every object grabbed by each member, recording and not.
+#[test]
+fn a_grab_s_verdict_is_the_same_recording_or_not() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..8 {
+        let mut f = fx();
+        let mut ids = vec![TRAY, CUP, FAR];
+        for k in 0..24u128 {
+            let id = 100 + k;
+            let parent = match next(4) {
+                0 => None,
+                _ => Some(ids[next(ids.len() as u64) as usize]),
+            };
+            f.w.create(oid(id), parent.map(oid), f.ka, pe_world::GENESIS).unwrap();
+            let t = match parent {
+                Some(_) => Transform::local([0.0, 0.05, 0.0]),
+                None => Transform::at(at(0.5, 0.0)),
+            };
+            f.w.insert(oid(id), t).unwrap();
+            f.w.insert(oid(id), Body::default()).unwrap();
+            f.w.insert(oid(id), sphere(0.05)).unwrap();
+            ids.push(id);
+        }
+        for &id in &ids {
+            if next(3) == 0 {
+                let (member, hand) = if next(2) == 0 { (f.ka, HAND_A) } else { (f.kb, HAND_B) };
+                let until = Frame(next(10));
+                let c = pe_world::Claim { hand: oid(hand), member, since: Frame(0), until };
+                f.w.set_claim(oid(id), c).unwrap();
+            }
+        }
+        for &id in &ids {
+            for who in 0..2 {
+                let (b, h) = if who == 0 { (&mut f.a, HAND_A) } else { (&mut f.b, HAND_B) };
+                let e = entry(b, &grab(id, h));
+                let mut plain = f.w.clone();
+                let mut recorded = f.w.clone();
+                recorded.record_reads(true);
+                let (x, y) = (plain.apply_input(Frame(5), &e).0, recorded.apply_input(Frame(5), &e).0);
+                assert_eq!(x, y, "round {round}, object {id}, member {who}");
+            }
+        }
+    }
 }

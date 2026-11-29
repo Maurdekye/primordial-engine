@@ -928,7 +928,12 @@ landing counts as one final entry in the pass (9.3), the first at `A1`, before t
   - if the key-1 row is equal in main's state just before the landing at `A1`, in main's state just after it (the
     former with `S_A1` applied), in `O2` and in `W2`, then at `A1` exactly the sealed rows `M1` used up (present
     before the landing, absent after it) are removed from `O2` and `W2`, and `O2`'s table must then equal main's
-    post-landing table. A mismatch is an engine error, not a merge outcome;
+    post-landing table less the sealed rows `O2`'s own witnessed re-issues used up. A mismatch is an engine error,
+    not a merge outcome. Those rows are `B2`'s: `B2` was on the line at the branch, re-issued an original in the gap
+    before `A1`, and a member of main witnessed it. The re-issue applies in `O2` (its original is sealed, so never in
+    main's final log, and 9.2's pairing doesn't skip it), and main never re-issues it, since only its author may. They
+    are disjoint from `M1`'s used-up rows, whose author is `M1`'s returner [I, @harness-eng's question; the model
+    gives a re-issue no witness yet];
   - if the key-1 row differs anywhere among those four, the merge is refused: one side saw a branch the other did
     not;
   - `W2`'s own used-up rows stay. Only an original's author may re-issue it, so `B2` has nothing to be told.
@@ -968,9 +973,29 @@ landing counts as one final entry in the pass (9.3), the first at `A1`, before t
   `W2`-only object under `X` is detached, as a put-back does (9.3), so `B2`'s subtree stays whole; so is an object
   main also has that `B2` moved under `X`. The landing's record (`LandingRecord`) reports each object orphaned,
   destroyed or detached;
+- **the mirror case: `M1` nested an object under one `B2` deleted** [R 11-28, @coordinator-opus after @harness-eng and
+  @fable-reviewer]. `B2` deleted `P` in the gap, and `M1` brought main's `X` under `P`. In each copy that holds `B2`'s
+  delete, the order rule applies as in an ordinary merge, by `B2`'s tombstone frame for `P` against `X`'s **nest
+  frame**: the frame of the create or reparent that took effect in `M1`'s result and brought `X` under `P`, its own or
+  an ancestor's, the latest such. It is a fact of what landed, not of `B1`'s raw intents, which `M1` may have put back
+  [R 11-28, @coordinator-opus after @design-reviewer].
+  - the delete second, witnessed or not: `X` is destroyed, and hands and bodies in it are detached and reported as
+    usual;
+  - the delete first and witnessed: `X` becomes a root at its world pose and is reported;
+  - the delete first and unwitnessed (the usual case, `B2` alone): `P` comes back as `S_A1` has it, as an ordinary
+    merge's put-back brings back what an unwitnessed delete removed under a final entry (9.3, a partial undo of a
+    delete), and `B2`'s report names the delete. The landing's change set takes `X`'s parent chain into its read set,
+    so that the put-back can restore `P`;
+  - no nest frame found: `X` becomes a root.
+  `M1`'s `W` pass keeps a record: for every object `M1` created or reparented, the frame of its own last create or
+  reparent that took effect in `M1`. `X`'s nest frame is the latest of these along `X`'s chain from `X` up to `P`, `P`
+  excluded. An object on that chain that `M1` didn't move adds nothing, and only a chain with no record roots `X`;
+  moved subtrees are covered through the chain, with no stamping of whole subtrees. That record rides in `M1`'s carry,
+  so `M1`'s `Ready` digest covers it, and it is kept with `S_A1` for as long as `S_A1` is kept. No package is held.
+  The world's node format does not change: no object carries a frame field [@world-model];
 - the change set comes from the hash tree, so it costs what `M1` changed, at most the world's size (in a ball pit,
-  contact can move most bodies), once per landing crossed: the pass stays linear. It needs only `S_A1`, not `M1`'s
-  entries or package;
+  contact can move most bodies), once per landing crossed: the pass stays linear. It needs only `S_A1` and its
+  record of nest frames (above), not `M1`'s entries or package;
 - **one merge in flight at a time,** decided from the final log so that every member decides alike [R 11-28,
   @coordinator-opus]: a merge entry that becomes final while an earlier accepted merge has no `A` yet (no final cut
   yet meets 9.2's condition for `A`) is accepted but **deferred**. Its pass starts once the earlier `A` is fixed, and
@@ -1159,19 +1184,39 @@ one [design-reviewer]. Without witnessed entries, `O` is main's own line.
   whole, and B's report names it as a loss;
 - a settings row where it was read. This is the widest put-back: it undoes B's change to that row for every later
   entry in `W`, which is correct under the rule. The report names it as a settings put-back;
-- an object `O` lacks but `W` has (B created it, and a final create of the same id came out `Exists`) is removed from
-  `W`, that object alone. Its children in `W` are orphaned, as the delete-first rule does;
-- **a W-only object reached through structure is detached** [R 11-28, @coordinator-opus]. When W's attempt reached
-  an object only `W` has as a descendant of an object both copies have (any structural read of its `Node` row: a
-  subtree walk, a depth check, or a grab's walk up from a held object), its topmost W-only ancestor becomes a root
-  at its world pose before the re-apply. B keeps it and is told, naming the final entry. Examples: B's chain of new objects under X, which made a final reparent of X
-  `TooDeep` in `W` only, is moved out from under X; B's held new child `z` of X becomes a root, and a final delete
-  of X then leaves it. The final entry then comes out as in `O`. Refusing these as merge faults was rejected: an
-  ordinary build-and-reparent clash would refuse the merge, and detaching only moves B's objects, never removes
-  them. **The both-copies records go back first, then the detach, then only the claim and cooldown rows of W-only
-  objects that the re-apply would still reach are removed** [design-reviewer]: a W-only object read only as
-  an ancestor needs none. If B moved `y`, which both copies have, under `p`, which only `W` has, `y`'s `Node` row is
-  in `R ∪ R_W`, so `y` returns to `O`'s parent and `p` is off the path.
+- **a removal copied from `O` removes that object alone** [@harness-eng's model, ff2b80a0a]. This covers an object
+  `O` lacks but `W` has (B created it, and a final create of the same id came out `Exists`) and a tombstone the
+  put-back copies from `O`. A tombstone reaches `W` this way whenever `O` removed an object `W` still has [I,
+  @design-reviewer F1, from the rules; the merge model can't reach it yet]. That is common, the ordinary
+  build-and-delete clash: B, unwitnessed, moves shared object `X` from `P` to `Q`, and a later final delete of `P`
+  destroys `X` in `O` only. Both copies give that delete the same outcome, so nothing is put back yet. But a final
+  create under `X` after it comes out `Orphaned` in `O` and plain `Applied` in `W`, so its put-back copies `X`'s
+  tombstone into `W`: B's move of `X` is lost, and the report names `X`. The copies can also settle a witnessed entry
+  differently. For example, B created `D` under `X`, B's witnessed nest of `X` under `P` was `TooDeep` in `W` only,
+  and a landing that deletes `P` then destroys `X` in `O` alone. Each object `W` holds under the removed object
+  becomes a root at its world pose, is kept and goes into `PutBack::detached`, so B is told, as the delete-first rule
+  orphans add-ons. Destroying a W-only child such as `D` with `X` was rejected: it would remove B's work without a
+  delete of B's. A shared child, one the others have too and `O` destroyed with `X`, is copied only as far as it was
+  read, like every put-back: it stays a root in `W`, reported the same way, until a later put-back reads it and copies
+  its own tombstone [@design-reviewer F3];
+- **a W-only object reached through structure is detached** [R 11-28, @coordinator-opus]. When W's attempt reached an
+  object only `W` has as a descendant of an object both copies have (any structural read of its `Node` row: a subtree
+  walk, a depth check, or a grab's walk up from a held object), its topmost W-only ancestor becomes a root at its
+  world pose before the re-apply. B keeps it and is told, naming the final entry. Examples: B's chain of new objects
+  under X, which made a final reparent of X `TooDeep` in `W` only, is moved out from under X; B's held new child `z`
+  of X becomes a root, and a final delete of X then leaves it. The final entry then comes out as in `O`. Refusing
+  these as merge faults was rejected: an ordinary build-and-reparent clash would refuse the merge, and detaching only
+  moves B's objects, never removes them. **A copied parent link can carry one past the depth limit too**
+  [@harness-eng's model]: if B created `D` under `X` and nested `X` under `P`, making that nest `TooDeep` in `W` only,
+  a final create under `X` comes out `TooDeep` in `O` and applies in `W`. Its put-back copies `X`'s row, and so `X`'s
+  parent link `P`, which takes `D` past the limit although the attempt never read `D`. So after the copies, any object
+  past the depth limit has the topmost object on its chain below the object whose parent link the copy changed, whose
+  parent in `W` isn't its parent in `O` (a W-only object, or a shared object B moved there), detached the same way,
+  and B is told [@world-model's code]. That is 9.2's depth variant, applied to a put-back. **The both-copies records
+  go back first, then the detach, then only the claim and cooldown rows of W-only objects that the re-apply would
+  still reach are removed** [design-reviewer]: a W-only object read only as an ancestor needs none. If B moved `y`,
+  which both copies have, under `p`, which only `W` has, `y`'s `Node` row is in `R ∪ R_W`, so `y` returns to `O`'s
+  parent and `p` is off the path.
 
 **The order** [@world-model; design-reviewer]: put-backs in entry order; within one, `O`'s depth-first order, parents
 first, then the objects `O` lacks, by id. Parents first never leaves a child copied under a parent that isn't there
@@ -1212,7 +1257,9 @@ would need the runner's recorded reads for that call; none is known.
 - for each returning entry, `MergedIn` with its outcome in `W`, or `Refused { reason }` by the ordinary rules;
 - for each put-back, one line: the final entry, the objects put back, and a hint. The hint is the newest unwitnessed
   returning entry, stamped before the final one, whose write set holds one of those objects, or "through physics"
-  if none does. It is a likely cause, not a proven one;
+  if none does. It is a likely cause, not a proven one. The line's `PutBack::detached` lists every object the put-back
+  made a root in `W`, with its world pose. All three detach kinds of 9.3 use it: a W-only object reached through
+  structure, the depth variant, and the children of a removal copied from `O`;
 - each `Overridden { hint }` from a witnessed entry;
 - the counters `merge_putbacks`, `merge_putback_objects` and `merge_replay_frames`.
 
@@ -1697,14 +1744,15 @@ pub trait Replica {
   included: objects, with which of their
   records were read, and the counts consulted, named and not copied. A write set is the entry's footprint today.
   @world-model owns the recorder and the copy (pe-world, with a small pe-replica part for bodies and joints).
-- `put_back` is given `R ∪ R_W`, O's reads and W's discarded attempt's (9.3), and copies exactly those records,
-  in 9.3's order (parents first), atomically: rows with versions, existence or tombstone, parent links, a body's
-  pose, velocities and sleep where they were read, claim rows with their Grab joints, cooldown and settings rows,
-  and any other table row by its key, never a whole table (9.3). A body is rebuilt from its shapes when copied rows
-  change them. An object the other copy lacks is removed alone (9.3). Then the topmost W-only ancestor of a W-only
-  descendant the attempt reached through structure is made a root at its world pose, and only then is a claim or
-  cooldown row of an object the other copy lacks removed, if the entry still reaches it. Any other record of such
-  an object is left as it is (9.3).
+- `put_back` is given `R ∪ R_W`, O's reads and W's discarded attempt's (9.3), and copies exactly those records, in
+  9.3's order (parents first), atomically: rows with versions, existence or tombstone, parent links, a body's pose,
+  velocities and sleep where they were read, claim rows with their Grab joints, cooldown and settings rows, and any
+  other table row by its key, never a whole table (9.3). A body is rebuilt from its shapes when copied rows change
+  them. An object the other copy lacks is removed alone (9.3). Then the topmost W-only ancestor of a W-only descendant
+  the attempt reached through structure, or, for an object a copied parent link carried past the depth limit, the
+  topmost object on its chain below that link whose parent in `W` isn't its parent in `O`, is made a root at its world
+  pose, and only then is a claim or cooldown row of an object the other copy lacks removed, if the entry still reaches
+  it. Any other record of such an object is left as it is (9.3).
 - `put_back` writes through the same paths as an apply, so the generation counters that the held-object caches
   key on move (pe-sim's `rows_gen` and `members_gen`, pe-physics' `bodies_gen`; E4) [design-reviewer's L4].
   `try_apply`'s discard restores everything an apply touches, bodies and joints included, exactly.

@@ -380,6 +380,59 @@ pub(crate) struct InputTables {
     pub(crate) body_packs: BTreeMap<ObjectId, Pending<BodyHandPose>>,
     /// Pending `Move` packs of more than one sample, by body (8.2).
     pub(crate) moves: BTreeMap<ObjectId, Pending<MoveSample>>,
+    /// The dynamic body each player body last stood on, and the last frame it still counts as that body's ground
+    /// (8.1's `Supports`; [`crate::player::GROUND_MS`]): only while one is unexpired, so a world where nobody stands on
+    /// a dynamic body has the table it always had.
+    pub(crate) grounds: BTreeMap<ObjectId, (ObjectId, Frame)>,
+}
+
+/// A put-back's copy of one object's input-table entries (`crate::putback`): its cooldowns, its pending hand,
+/// body-hand and move packs become `from`'s, or none. No copy of the tables if nothing differs. A member's push window
+/// is the member's, not the object's, and stays.
+/// `member`'s cooldown on `x` becomes `from`'s, or goes (a put-back's cooldown record).
+pub(crate) fn copy_cooldown(tables: &mut Arc<InputTables>, from: &InputTables, member: MemberKey, x: ObjectId) {
+    let theirs = from.cooldowns.get(&(member, x)).copied();
+    if tables.cooldowns.get(&(member, x)).copied() == theirs {
+        return;
+    }
+    let t = Arc::make_mut(tables);
+    match theirs {
+        Some(f) => {
+            t.cooldowns.insert((member, x), f);
+        }
+        None => {
+            t.cooldowns.remove(&(member, x));
+        }
+    }
+}
+
+pub(crate) fn copy_object(tables: &mut Arc<InputTables>, from: &InputTables, x: ObjectId) {
+    let cooldowns = |t: &InputTables| -> Vec<((MemberKey, ObjectId), Frame)> {
+        t.cooldowns.iter().filter(|((_, o), _)| *o == x).map(|(k, f)| (*k, *f)).collect()
+    };
+    let same = cooldowns(tables) == cooldowns(from)
+        && tables.packs.get(&x) == from.packs.get(&x)
+        && tables.body_packs.get(&x) == from.body_packs.get(&x)
+        && tables.moves.get(&x) == from.moves.get(&x);
+    if same {
+        return;
+    }
+    let t = Arc::make_mut(tables);
+    t.cooldowns.retain(|(_, o), _| *o != x);
+    t.cooldowns.extend(cooldowns(from));
+    fn put<V: Clone>(m: &mut BTreeMap<ObjectId, V>, from: &BTreeMap<ObjectId, V>, x: ObjectId) {
+        match from.get(&x) {
+            Some(v) => {
+                m.insert(x, v.clone());
+            }
+            None => {
+                m.remove(&x);
+            }
+        }
+    }
+    put(&mut t.packs, &from.packs, x);
+    put(&mut t.body_packs, &from.body_packs, x);
+    put(&mut t.moves, &from.moves, x);
 }
 
 fn invalid() -> Reason {
@@ -465,7 +518,7 @@ impl World {
 
     /// `Unknown`, or `Deleted` if a tombstone names the object.
     pub(crate) fn absent(&self, id: ObjectId) -> Reason {
-        match self.tombstones.get(&id) {
+        match self.tombstone(id) {
             Some(t) => Reason::Deleted { object: id, by: t.by },
             None => Reason::Unknown(id),
         }
@@ -618,7 +671,7 @@ impl World {
         if self.inert(object) {
             return Err(Reason::OutOfReach);
         }
-        if let Some(&until) = self.inputs.cooldowns.get(&(author, object))
+        if let Some(until) = self.cooldown_of(author, object)
             && until > now
         {
             return Err(Reason::Cooldown { until });
@@ -626,7 +679,7 @@ impl World {
         // Renewing the author's own unexpired claim checks only the hand and the cooldown (8.1); a renewal that moves
         // the claim to another hand is a new hold for that hand, so its reach is checked, but not `Held`
         // (@design-reviewer's Low 1).
-        if let Some(c) = self.claims.get(&object)
+        if let Some(c) = self.claim_of(object)
             && c.member == author
             && c.until > now
         {
@@ -638,15 +691,50 @@ impl World {
             return Ok(Grabbed::Renews);
         }
         // Another member's claim on the object or anything in its subtree; the first in id order names the holder.
-        for (&held, c) in self.claims.iter() {
-            if c.member != author && c.until > now && (held == object || self.is_ancestor(object, held)) {
-                return Err(Reason::Held { by: c.member });
+        // While recording (`crate::putback`), the same verdict by walking the subtree down and reading each claim in
+        // it, so the reads are the subtree's records, all of them (a scan's whole range), and never another held
+        // object's chain.
+        if self.store.recording() {
+            let mut inside = self.store.subtree(object);
+            inside.sort_unstable();
+            let holder = inside
+                .into_iter()
+                .filter_map(|d| self.claim_of(d))
+                .filter(|c| c.member != author && c.until > now)
+                .map(|c| c.member)
+                .collect::<Vec<_>>();
+            if let Some(&by) = holder.first() {
+                return Err(Reason::Held { by });
             }
+        } else {
+            for (&held, c) in self.claims.iter() {
+                if c.member != author && c.until > now && (held == object || self.is_ancestor(object, held)) {
+                    return Err(Reason::Held { by: c.member });
+                }
+            }
+        }
+        // What the author's player body stands on (the 2026-11-28 live test; @coordinator-opus's ruling after
+        // @fable-reviewer): a player's move ignores what it holds, so a claim of its own ground would drop it through.
+        // TODO(@world-model): read through `note_table(Read::Pack(body, KEY_GROUND))` once put-back lands.
+        if self.supports(author, object) {
+            return Err(Reason::Supports);
         }
         if let Some(h) = hand {
             self.in_reach(h, object, from)?;
         }
         Ok(Grabbed::Takes)
+    }
+
+    /// Whether `object` is, or is an ancestor of, a ground one of `author`'s player bodies stood on recently enough to
+    /// still count (8.1's `Supports`, [`crate::player::GROUND_MS`]). Walks up from each ground, never down a subtree.
+    fn supports(&self, author: MemberKey, object: ObjectId) -> bool {
+        if self.inputs.grounds.is_empty() {
+            return false;
+        }
+        self.inputs.grounds.iter().any(|(&body, &(ground, _))| {
+            self.store.get::<crate::components::Player>(body).is_some_and(|p| p.owner == author)
+                && (ground == object || self.is_ancestor(object, ground))
+        })
     }
 
     /// The object a close of `author`'s `hand` would grab, with the hand's target at `target` in a `Grab` stamped
@@ -701,7 +789,7 @@ impl World {
     }
 
     fn release(&mut self, author: MemberKey, object: ObjectId, notes: &mut Vec<Note>) {
-        if self.claims.get(&object).is_some_and(|c| c.member == author) {
+        if self.claim_of(object).is_some_and(|c| c.member == author) {
             Arc::make_mut(&mut self.claims).remove(&object);
         } else {
             notes.push(Note::NoEffect { op: 0 });
@@ -721,7 +809,7 @@ impl World {
         if !finite(&linear) || !finite(&angular) {
             return Err(invalid());
         }
-        if self.claims.get(&object).is_some_and(|c| c.member == author) {
+        if self.claim_of(object).is_some_and(|c| c.member == author) {
             Arc::make_mut(&mut self.claims).remove(&object);
             fp.throws.push(Thrown { object, linear, angular, author });
         } else {
@@ -751,7 +839,7 @@ impl World {
         if self.inert(object) {
             return Err(Reason::OutOfReach);
         }
-        if let Some(c) = self.claims.get(&object)
+        if let Some(c) = self.claim_of(object)
             && c.member != author
             && c.until > now
         {
@@ -768,6 +856,7 @@ impl World {
         let budget = self.input_settings.push_budget;
         let hz = u64::from(self.rate.hz());
         let n = norm(impulse);
+        self.note_table(crate::putback::Read::Push(author));
         let spent: f64 = self
             .inputs
             .pushes

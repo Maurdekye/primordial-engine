@@ -147,6 +147,18 @@ pub(crate) struct DivergeLoop {
 }
 
 impl DivergeLoop {
+    /// Keep `e`'s state servable for `joiner` until it has fetched it (joins at n >= 3; pe-diverge's `expect_join`,
+    /// @diverge-eng). `false` if pe-diverge couldn't (E no longer servable here).
+    pub(crate) fn expect_join(
+        &mut self,
+        replica: &mut dyn pe_seams::Replica,
+        joiner: MemberKey,
+        e: pe_seams::agree::CutRef,
+        now: HostTime,
+    ) -> bool {
+        self.d.expect_join(replica, joiner, e, now)
+    }
+
     /// `bundles` is the folder fault bundles are written to, by a `pe-io` thread started here; `None` writes none
     /// (each is counted as dropped and logged).
     pub(crate) fn new(me: MemberKey, cfg: Config, bundles: Option<PathBuf>) -> std::io::Result<DivergeLoop> {

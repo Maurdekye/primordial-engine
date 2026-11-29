@@ -846,6 +846,36 @@ fn an_edit_past_the_shape_limit_is_refused_whole() {
     assert_eq!(shapes_in(&f.w), max);
 }
 
+/// A merge's re-apply in W takes O's verdict on the shape limit (`Caps`; @coordinator-opus's ruling A, 11-28): an
+/// entry O applied isn't refused by the cap in W, even at the limit, and one O refused on it is refused in W with O's
+/// reason, even under the limit. Only that one entry: the next is judged by the world again.
+#[test]
+fn a_merge_re_apply_takes_o_s_verdict_on_the_shape_limit() {
+    let mut f = fx();
+    limited(&mut f);
+    let (_, ball, _) = table_and_ball(&mut f);
+    shaped(&mut f, LIMIT, 1.0);
+    let add = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(sphere(0.1)) }]);
+    let e = entry(&mut f.a, &add);
+    let mut judged = f.w.clone();
+    assert_eq!(refused(&apply(&mut judged, &e).0), too_many(LIMIT + 1));
+    let (o, _) = f.w.apply_edit_with(Frame(1), &e, pe_world::Caps::Exempt);
+    assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+    assert_eq!(shapes_in(&f.w), LIMIT + 1);
+    // Back under the limit, an entry O refused on the cap is refused with O's reason.
+    let gone = entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(ball) }]));
+    assert!(matches!(apply(&mut f.w, &gone).0, Outcome::Applied { .. }));
+    let red = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let first = f.w.store().column::<pe_world::components::Shape>().0[0];
+    let colour = entry(&mut f.a, &tx(vec![Op::SetRow { id: Target::Existing(first), row: row(red) }]));
+    let theirs = Reason::TooManyShapes { limit: LIMIT as u32, count: LIMIT as u32 + 7 };
+    let before = state(&f.w);
+    let (o, _) = f.w.apply_edit_with(Frame(1), &colour, pe_world::Caps::Refuse(theirs.clone()));
+    assert_eq!(o, Outcome::Refused { op: None, reason: theirs });
+    assert_eq!(state(&f.w), before);
+    assert!(matches!(apply(&mut f.w, &colour).0, Outcome::Applied { .. }), "judged by the world again");
+}
+
 /// Past the limit (a world built so, not by edits: M1's has 505), an edit that adds no shape applies, a delete
 /// always does, and only an edit that leaves more shapes than the world had is refused.
 #[test]

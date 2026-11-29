@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pe_core::{Error, Frame, ObjectId};
 
@@ -28,6 +28,35 @@ pub struct SimStore {
     /// Each object's cached hash (world-model.md 6.4), kept beside the rows it describes so a copy or a restore of
     /// the store never pairs rows with another state's hashes.
     pub(crate) hashes: HashCache,
+    /// The records read while a recorder is on (pe-world's read sets for the single-pass merge): every row lookup
+    /// and existence check, and the keyed table entries pe-world notes. Not state: no hash, save or restore sees it.
+    /// A plain clone drops it; [`SimStore::clone_recording`] shares it. Off, the usual case, costs a branch per read.
+    pub(crate) reads: Recorder,
+}
+
+/// One record a read consulted (the single-pass merge's read sets, divergence.md 9.3), in a fixed order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreRead {
+    /// Whether the object exists (a tombstone lookup follows from it).
+    Exists(ObjectId),
+    /// One row with its version; the `Node` row is the object's parent link and place.
+    Row(ComponentId, ObjectId),
+    /// The object's child list, walked (a subtree walk or a depth check: the children reached as descendants).
+    Children(ObjectId),
+    /// An entry of a world table that pe-world keeps beside the store, keyed by the object and, where the table has
+    /// one, a 32-byte key (a member's): pe-world's table index, opaque here.
+    Table(u8, ObjectId, [u8; 32]),
+}
+
+/// The read set's carrier: shared by the clones that [`SimStore::clone_recording`] makes, dropped by any other clone,
+/// so a copy taken for a hash, a dry run or another world never writes into the set.
+#[derive(Debug, Default)]
+pub(crate) struct Recorder(Option<Arc<Mutex<BTreeSet<StoreRead>>>>);
+
+impl Clone for Recorder {
+    fn clone(&self) -> Recorder {
+        Recorder(None)
+    }
 }
 
 /// Per-object hashes, opaque to pe-sim (pe-world stores its leaf hashes here), and the objects whose rows changed
@@ -56,6 +85,47 @@ impl SimStore {
             objects: Arc::new(Vec::new()),
             columns: BTreeMap::new(),
             hashes: HashCache::default(),
+            reads: Recorder::default(),
+        }
+    }
+
+    /// Starts recording the records read (a fresh, empty set), or stops.
+    pub fn record_reads(&mut self, on: bool) {
+        self.reads = Recorder(on.then(|| Arc::new(Mutex::new(BTreeSet::new()))));
+    }
+
+    /// Whether a recorder is on.
+    pub fn recording(&self) -> bool {
+        self.reads.0.is_some()
+    }
+
+    /// A clone that shares this store's recorder (an apply's working copy, whose reads are the entry's).
+    pub fn clone_recording(&self) -> SimStore {
+        let mut c = self.clone();
+        c.reads = Recorder(self.reads.0.clone());
+        c
+    }
+
+    /// The records read since recording started, in order, leaving the set empty and recording on. Empty if off.
+    pub fn take_reads(&self) -> BTreeSet<StoreRead> {
+        self.reads.0.as_ref().map_or_else(BTreeSet::new, |r| std::mem::take(&mut *r.lock().expect("the read set")))
+    }
+
+    /// Runs `f` with what it reads left out of the read set: a copy of content that decides no verdict (a delete's
+    /// tombstone, which keeps the rows as they are). Notes `f` makes are dropped; the set is as it was before.
+    pub fn unrecorded<R>(&self, f: impl FnOnce() -> R) -> R {
+        let Some(r) = &self.reads.0 else { return f() };
+        let saved = std::mem::take(&mut *r.lock().expect("the read set"));
+        let out = f();
+        *r.lock().expect("the read set") = saved;
+        out
+    }
+
+    /// Notes a read if recording: pe-world's own table entries (`StoreRead::Table`), or any other.
+    #[inline]
+    pub fn note(&self, read: StoreRead) {
+        if let Some(r) = &self.reads.0 {
+            r.lock().expect("the read set").insert(read);
         }
     }
 
@@ -144,6 +214,7 @@ impl SimStore {
     }
 
     pub fn exists(&self, id: ObjectId) -> bool {
+        self.note(StoreRead::Exists(id));
         self.objects.binary_search(&id).is_ok()
     }
 
@@ -220,6 +291,7 @@ impl SimStore {
 
     /// A row's edit version (world-model.md 7.3), or `None` if there is no such row.
     pub fn row_version(&self, c: ComponentId, id: ObjectId) -> Option<RowVersion> {
+        self.note(StoreRead::Row(c, id));
         let col = self.columns.get(&c)?;
         col.find(id).ok().map(|i| col.version(i))
     }
@@ -235,6 +307,12 @@ impl SimStore {
     }
 
     pub(crate) fn row(&self, c: ComponentId, id: ObjectId) -> Option<&[u8]> {
+        self.note(StoreRead::Row(c, id));
+        self.row_quiet(c, id)
+    }
+
+    /// [`row`](Self::row) without noting the read: for a lookup whose own read is noted otherwise.
+    pub(crate) fn row_quiet(&self, c: ComponentId, id: ObjectId) -> Option<&[u8]> {
         let col = self.columns.get(&c)?;
         col.find(id).ok().map(|i| col.row(i))
     }
@@ -330,6 +408,16 @@ impl SimStore {
             }
         }
         true
+    }
+
+    /// An object's rows other than its `Node`, each with its version, in component id order: what
+    /// [`SimStore::import_object`] takes. Empty for an unknown id. Linear in the columns.
+    pub fn object_rows(&self, id: ObjectId) -> Vec<(ComponentId, &[u8], RowVersion)> {
+        self.columns
+            .iter()
+            .filter(|(c, _)| **c != ComponentId::NODE)
+            .filter_map(|(c, col)| col.find(id).ok().map(|i| (*c, col.row(i), col.version(i))))
+            .collect()
     }
 
     pub fn get_raw(&self, c: ComponentId, id: ObjectId) -> Option<&[u8]> {

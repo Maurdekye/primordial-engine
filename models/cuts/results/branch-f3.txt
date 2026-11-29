@@ -1,0 +1,15 @@
+# models/cuts --branch, the f 1-3 rows (Part 4's f choice), one run per row, 2 threads, at afebf70d7, 2026-11-28.
+# Reproduce: cd models/cuts; cargo run --release -- --branch --threads 2 =br-n2-admit-f3 (then =br-n2-f3). Progress lines dropped.
+
+### 20:05:52Z row: =br-n2-admit-f3
+== br-n2-admit-f3
+br-n2-admit-f3         20288393     101074120     26     455.5  OK   (every behaviour of up to 26 steps) all properties hold; examples found
+    the same with Admit{2} in flight
+all 1 branch check(s) met their expectation
+### 20:29:29Z exit 0
+### 20:29:49Z row: =br-n2-f3
+== br-n2-f3
+br-n2-f3              141848150     833209289     20    2624.4  OK   (every behaviour of up to 20 steps) all properties hold; examples found
+    n = 2, f 1, 2 or 3 grid steps above the top (v5's hung-B rule, Part 4's choice)
+all 1 branch check(s) met their expectation
+### 21:58:56Z exit 0

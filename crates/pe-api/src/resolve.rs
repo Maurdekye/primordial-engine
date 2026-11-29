@@ -638,8 +638,10 @@ pub fn resolve_tx(
                 let size = u32::try_from(content.items.len()).unwrap_or(u32::MAX);
                 // Each object is one pe-world create, and its placement a few more edits: refused here, naming the op,
                 // before the dry run. One insert can't be split (it takes exactly one top), so the message says so.
-                let edits =
-                    c.ops.len() + content.items.len() + components.values().map(BTreeMap::len).sum::<usize>() + 2;
+                let edits = c.ops.len()
+                    + content.items.len()
+                    + components.values().map(|f| f.as_ref().map_or(0, BTreeMap::len)).sum::<usize>()
+                    + 2;
                 if edits > OPS_MAX {
                     let mut f = refusal(
                         RefusalCode::TooLarge,

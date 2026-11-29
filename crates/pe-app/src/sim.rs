@@ -30,6 +30,7 @@ use crate::clock::HostClock;
 use crate::leave::{LeaveStatus, Leaving, ViewTime};
 use crate::local::{self, Chain};
 use crate::phases::{self, PhaseTimes, Timed};
+use crate::stall;
 
 /// The budget's need span ([`Budget::set_need_span`]) for the coalescer's window at `rate_hz`: the window in frames,
 /// rounded up, plus a frame of slack for a tick that lands a frame late (@engine-architect's L1). Zero for no window.
@@ -599,6 +600,10 @@ pub struct Sim {
     /// The network (S4): pe-net's handle, or a test's in-process network. `None` is a world alone.
     net: Option<Box<dyn Transport + Send>>,
     net_hook: Option<Box<dyn NetHook>>,
+    /// Joiners whose E pe-diverge is to hold, not held yet ([`NetHook::take_expected`]), with when each was asked:
+    /// `expect_join` answers false until the ladder has taken E's final tick, so each is tried again every tick, for
+    /// up to [`EXPECT_FOR`] (@design-reviewer's L2 on expect_join).
+    expecting: Vec<(MemberKey, CutRef, HostTime)>,
     /// The members whose links were up before the simulation started ([`Sim::with_linked`]).
     linked: Vec<MemberKey>,
     /// S3's events, kept for a test or a diagnostic (`with_event_log`); otherwise only counted.
@@ -800,7 +805,16 @@ pub trait NetHook: Send {
     fn take_lost(&mut self) -> Vec<MemberKey> {
         Vec::new()
     }
+    /// The joiners whose E this machine, their inviter, is to keep servable until they have fetched it (pe-diverge's
+    /// `expect_join`; joins at n >= 3), since the last call. Asked once a tick, after [`NetHook::on_tick`].
+    fn take_expected(&mut self) -> Vec<(MemberKey, CutRef)> {
+        Vec::new()
+    }
 }
+
+/// How long the inviter tries to have pe-diverge hold a joiner's E ([`Sim::expecting`]): E is servable for `T_keep`
+/// (1.5 s) past the newest final cut, so past that it can't be held any more.
+const EXPECT_FOR: Duration = Duration::from_secs(2);
 
 /// How long a player's joining or joined line stays on the status line.
 const STATUS_FLASH: Duration = Duration::from_secs(10);
@@ -995,6 +1009,7 @@ impl Sim {
             display_delay: Duration::ZERO,
             net: None,
             net_hook: None,
+            expecting: Vec::new(),
             linked: Vec::new(),
             event_log: None,
             api: None,
@@ -1862,6 +1877,8 @@ impl Sim {
 
     /// One tick at host time `now` (app.md 3): the frame it ticked and what the driver did, or `None` before frame 0.
     pub fn tick(&mut self, now: HostTime) -> Option<(Frame, DriveReport)> {
+        // The stall watch's beat at each step (crate::stall): two relaxed stores, no other effect.
+        stall::SIM.enter(stall::sim_phase::INGEST);
         self.stats.ticks += 1;
         let Some(p) = self.clock.frame_at(now) else {
             self.stats.before_frame_0 += 1;
@@ -1928,6 +1945,20 @@ impl Sim {
             if let Some(hook) = &mut self.net_hook {
                 hook.on_tick(now, &mut *self.agree, &ReplicaFacts(&*self.replica, self.diverge.as_ref()));
                 lost = hook.take_lost();
+                self.expecting.extend(hook.take_expected().into_iter().map(|(k, e)| (k, e, now)));
+            }
+            if let Some(d) = &mut self.diverge {
+                let replica = &mut *self.replica;
+                self.expecting.retain(|&(joiner, e, asked)| {
+                    if d.expect_join(replica, joiner, e, now) {
+                        return false;
+                    }
+                    let late = now.secs_since(asked) > EXPECT_FOR.as_secs_f64();
+                    if late {
+                        crate::err!("join: couldn't hold E's state for the joiner; a slow fetch may be overtaken");
+                    }
+                    !late
+                });
             }
         }
         for (peer, up) in links {
@@ -1941,6 +1972,7 @@ impl Sim {
             self.link_lost(peer, p);
         }
         self.stats.phases.ingest_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::INPUTS);
         // 2. Local input: both hands at frame `p`'s host time, through the newest view's rig, one input entry each.
         // Before the first view the hands' objects are not known yet, so nothing goes in. Once per frame: a wake (step
         // 7) ticks again within a frame, and that tick takes in messages and re-simulates but adds no second set of
@@ -2227,6 +2259,7 @@ impl Sim {
             api.ports.shared.draft(chain, last + 1);
         }
         self.stats.phases.inputs_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::AGREE);
         // 3. Agreement's time. Its messages go to the network's outbox; a full queue is pe-net's local fault, never
         // a stall (transport.md 7). A world alone has nowhere to send them. First the replica's stepped frame, which
         // agreement reports to its peers and leads by (F3 S2): a slow replica's votes then come for cuts it can root.
@@ -2242,6 +2275,7 @@ impl Sim {
             None => self.stats.unsent += out.len() as u64,
         }
         self.stats.phases.agree_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::DRIVE);
         // 4. The replica, through pe-replica's driver. `present` is exclusive, so frame `p` is simulated. First the
         // budget's keep-up floor: what the last call needed to reach its present, rollback included, plus the frames
         // `p` advanced since the previous tick, plus one, capped (`Budget`). A joiner's replica is empty until its import
@@ -2278,6 +2312,7 @@ impl Sim {
             log.poll(now);
         }
         self.stats.phases.drive_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::EVENTS);
         if let Some(line) = self.fault.as_ref().and_then(|f| f.take_announcement()) {
             self.notices.push(line);
         }
@@ -2291,6 +2326,7 @@ impl Sim {
         self.note_rollback(&report.advance, stepped_before, p, now, &events);
         self.stats.recasts = self.agree.stats().recasts;
         self.stats.phases.events_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::DIVERGE);
         if let Some(d) = &mut self.diverge {
             let out = d.step(
                 &events,
@@ -2329,6 +2365,7 @@ impl Sim {
             }
         }
         self.stats.phases.diverge_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::EVENTS);
         // A proposal opens each view: the quit's bound follows the smoothed interval between them (app.md 4).
         for _ in events.iter().filter(|e| matches!(e, AgreeEvent::Proposed { .. })) {
             self.view_time.proposed(now);
@@ -2352,6 +2389,7 @@ impl Sim {
             log.lock().expect("the event log").extend(events);
         }
         self.stats.phases.events_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::PUBLISH);
         // 6. The replica's newest view, at the newest frame it completed (S2 v1.10). While it re-simulates the view
         // holds, so nothing new goes out. It carries the composed health, so pe-render's "resyncing" line and
         // session_info read one value (@design-reviewer's Low): while a root split is open, a copy of the view with
@@ -2413,6 +2451,7 @@ impl Sim {
         }
         self.stats.blobs = self.blobs.stats();
         self.stats.phases.publish_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::AFTER);
         // How far finality trails the present at the end of this tick (G9): about how long an action taken now takes
         // to become final. Not while a joiner imports: it has no history to finalize yet.
         if !self.importing()
@@ -2804,12 +2843,19 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
             t.wait(end, wait_from, due);
         }
         let left = due.0.saturating_sub(wait_from.0);
+        // A wait planned past the stall watch's threshold (before frame 0) is on purpose: not watched.
+        if Duration::from_nanos(left.max(0) as u64) < stall::STUCK_AFTER {
+            stall::SIM.enter(stall::sim_phase::WAIT);
+        } else {
+            stall::SIM.off();
+        }
         if left > 0 {
             let start = Instant::now();
             thread::park_timeout(Duration::from_nanos(left as u64));
             sim.stats.phases.idle_ns += phases::since(start);
         }
     }
+    stall::SIM.off();
     if let Some(c) = sim.diverge_counters() {
         sim.stats.diverge = c.clone();
     }
@@ -3934,6 +3980,92 @@ pub(crate) mod tests {
         assert_eq!((r.handovers, r.releases, r.throws), (1, 0, 0), "the right handed it over: {r:?}");
         assert_eq!((l.grabs, l.grabs_applied, l.handovers, l.releases), (2, 2, 0, 1), "the left: {l:?}");
         assert!(l.grabs_refused.is_empty() && r.grabs_refused.is_empty(), "{l:?} {r:?}");
+    }
+
+    /// @vdw-physics's review of the desktop throw cap (dacec91e5): a `Throw` is a velocity the grip reaches towards
+    /// (pe-replica hands.rs), and a held light ball moves at its hand's speed, so capping only the throw still lets a
+    /// mouse flick launch a pit ball at about 200 m/s. With the desktop hand paced at [`local::DESKTOP_THROW_CAP`]
+    /// (local.rs `pace_desktop`), a ball held through a 150 m/s flick of 10 frames, then thrown, leaves at the cap
+    /// across, and never moves much faster while held.
+    #[test]
+    fn a_ball_held_through_a_desktop_flick_leaves_at_the_desktop_cap() {
+        /// The right hand, from the desktop: its rig position, whether it's closed, and its velocity.
+        /// Its rig position, whether it's closed, and its velocity.
+        type Pose = ([f32; 3], bool, [f32; 3]);
+        #[derive(Clone, Default)]
+        struct Desk(Arc<std::sync::Mutex<Option<Pose>>>);
+        impl pe_seams::HandFeed for Desk {
+            fn hand_at(&self, hand: pe_seams::Hand, at: HostTime) -> Option<pe_seams::HandInput> {
+                let (position, closed, v) =
+                    (*self.0.lock().expect("the hand")).filter(|_| hand == pe_seams::Hand::Right)?;
+                Some(pe_seams::HandInput {
+                    hand,
+                    source: pe_seams::HandSource::Desktop,
+                    sampled_at: at,
+                    tracked: true,
+                    pose: pe_seams::RigPose { position, orientation: [0.0, 0.0, 0.0, 1.0] },
+                    linear_velocity: Some(v),
+                    angular_velocity: None,
+                    grip: if closed { 1.0 } else { 0.0 },
+                    closed,
+                    discontinuity: 0,
+                })
+            }
+        }
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (s, slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
+        let desk = Desk::default();
+        let set = |p: [f32; 3], closed: bool, v: [f32; 3]| *desk.0.lock().expect("the hand") = Some((p, closed, v));
+        let me = crate::world::DEV_MEMBER;
+        let mut s = s.with_local(me, [7; 32], Arc::new(desk.clone()));
+        let mut f = 0;
+        set([0.0, 3.0, 0.0], false, [0.0; 3]);
+        run_frames(&mut s, &clock, &mut f, 120);
+        let ball = top_ball(&slot.newest().expect("published"));
+        let at = rig_at(&slot.newest().expect("published"), ball);
+        // Brought to the ball from where it was (a discontinuity-free move, so paced: give it time), closed, held.
+        set(at, false, [0.0; 3]);
+        run_frames(&mut s, &clock, &mut f, 30);
+        set(at, true, [0.0; 3]);
+        run_frames(&mut s, &clock, &mut f, 20);
+        assert_eq!(s.stats().hands[1].grabs_applied, 1, "held: {:?}", s.stats().hands[1]);
+        // Speeds from the ball's displacement between published frames (a held ball is driven by its grip, so its
+        // published velocity isn't the measure). The flick goes straight up, so no pit wall stops the ball.
+        let place = |v: &FrameView| {
+            let b = v.objects.iter().find(|o| o.id == ball).expect("the ball");
+            (rig_at(v, ball), b.held_by.is_some())
+        };
+        let hz = RATE.hz() as f32;
+        let speed = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (b[i] - a[i]).powi(2)).sum::<f32>().sqrt() * hz;
+        // The flick: 150 m/s upwards for 10 frames, still closed, then open while still moving.
+        const FLICK: f32 = 150.0;
+        let mut held_max = 0.0f32;
+        let mut last = at;
+        for k in 1..=11u32 {
+            set([at[0], at[1] + FLICK * k as f32 / hz, at[2]], k <= 10, [0.0, FLICK, 0.0]);
+            run_frames(&mut s, &clock, &mut f, 1);
+            let (p, held) = place(&slot.newest().expect("published"));
+            if held {
+                held_max = held_max.max(speed(last, p));
+            }
+            last = p;
+        }
+        // Once let go, the fastest it flies over the next frames (gravity only slows it).
+        let mut left = 0.0f32;
+        for _ in 0..10 {
+            run_frames(&mut s, &clock, &mut f, 1);
+            let (p, held) = place(&slot.newest().expect("published"));
+            assert!(!held, "let go");
+            left = left.max(speed(last, p));
+            last = p;
+        }
+        let h = &s.stats().hands[1];
+        assert_eq!((h.opens, h.throws), (1, 1), "{h:?}");
+        let cap = local::DESKTOP_THROW_CAP;
+        assert!(held_max > cap * 0.5, "the flick moved the held ball: up to {held_max} m/s");
+        assert!(left > cap * 0.5, "the throw sent it off: {left} m/s");
+        assert!(left <= cap + 1.0, "the ball left at {left} m/s (held at up to {held_max})");
+        assert!(held_max <= cap * 1.25, "held, the ball moved at up to {held_max} m/s");
     }
 
     #[test]

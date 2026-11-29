@@ -190,6 +190,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             f
         }
         Reason::OutOfReach | Reason::NotYourHand => refusal(RefusalCode::NotPermitted, api_op, "Not yours to move."),
+        Reason::Supports => refusal(RefusalCode::NotPermitted, api_op, "You're standing on it."),
         // world-model.md 8.1, "Agent powers": the most objects one member may hold at once.
         Reason::TooManyClaims { limit } => {
             let mut f = refusal(
@@ -569,6 +570,7 @@ mod tests {
             (Reason::TooManyClaims { limit: 2 }, C::NotPermitted),
             (Reason::TooFast { limit: 5000 }, C::Invalid),
             (Reason::OutOfReach, C::NotPermitted),
+            (Reason::Supports, C::NotPermitted),
             (Reason::Cooldown { until: Frame(42) }, C::NotReady),
             (Reason::NotYourHand, C::NotPermitted),
             (Reason::NewIndexOverlap, C::StaleVersion),

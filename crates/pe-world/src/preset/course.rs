@@ -14,7 +14,7 @@ use pe_sim::Transform;
 use pe_sim::transform::quat_mul;
 
 use super::{colour, name, row};
-use crate::components::{BlobRef, Body, Shape, body_kind, shape_kind};
+use crate::components::{BlobRef, Body, Shape, shape_kind};
 use crate::edit::{Op, Row, Target};
 use crate::world::BlobStore;
 
@@ -369,7 +369,7 @@ pub(super) fn ops(
             let rows = vec![
                 row(Transform::local(p.at).with_rot(p.rot)),
                 colour(st.rgb),
-                row(Body { kind: body_kind::STATIC, friction: 0.6, ..Body::default() }),
+                row(Body::STATIC_DEFAULT),
                 row(shape),
             ];
             create(ops, Target::New(frame), rows);

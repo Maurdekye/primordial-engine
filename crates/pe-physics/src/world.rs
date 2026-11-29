@@ -239,6 +239,9 @@ pub struct PhysicsWorld {
     pub(crate) contact_caps: BTreeMap<ObjectId, f32>,
     /// The players' states ([`PhysicsWorld::move_player`]), by object; each is also a bound body.
     pub(crate) players: BTreeMap<ObjectId, crate::player::PlayerState>,
+    /// The dynamic body each player's latest move stood on ([`PhysicsWorld::player_ground`]): a report of that move,
+    /// in no image or hash, like [`PhysicsWorld::hits`].
+    pub(crate) grounds: BTreeMap<ObjectId, ObjectId>,
     pub(crate) images: crate::image::ImageRegistry,
     pub(crate) poisoned: bool,
     /// A new generation ([`fresh_gen`]) whenever the bound bodies or the players may have changed
@@ -490,6 +493,7 @@ impl PhysicsWorld {
             anchor: None,
             contact_caps: BTreeMap::new(),
             players: BTreeMap::new(),
+            grounds: BTreeMap::new(),
             images: crate::image::ImageRegistry::default(),
             poisoned: false,
             bodies_gen: fresh_gen(),
@@ -640,6 +644,7 @@ impl PhysicsWorld {
         self.contact_caps.remove(&id);
         self.objects.remove(&body.index1);
         self.players.remove(&id);
+        self.grounds.remove(&id);
         destroy_body(&mut self.world, body);
         // Box3D destroyed the attached joints; forget their keys.
         let world = &self.world;

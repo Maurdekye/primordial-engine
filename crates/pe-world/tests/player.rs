@@ -544,3 +544,58 @@ fn a_body_s_drawn_shape_is_logic_s_and_no_edit_puts_anything_under_a_body() {
     assert_eq!(report.bodies, [body, shape]);
     assert!(w.store().exists(kid) && w.store().parent(kid).is_none(), "the hand's child is a root");
 }
+
+/// A dynamic 240 kg platform under nobody, made in genesis (an engine-made object).
+fn platform(w: &mut World, id: u128) -> ObjectId {
+    use pe_world::components::{Body, Shape, body_kind, shape_kind};
+    let id = ObjectId::from_u128(id);
+    w.create(id, None, MemberKey::LOGIC, pe_world::GENESIS).expect("a platform");
+    w.insert(id, pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([3.0, 0.15, 0.0])).unwrap())).expect("its place");
+    w.insert(id, Body { kind: body_kind::DYNAMIC, grabbable: 1, ..Body::default() }).expect("its body");
+    w.insert(id, Shape { kind: shape_kind::BOX, density: 40.0, size: [1.0, 0.15, 1.0], ..Shape::default() })
+        .expect("its shape");
+    id
+}
+
+/// A player body's ground (8.1's `Supports`; @world-model's L1 on ba0935d5): written, it is in the hand-packs table
+/// under tag 3 and in both hashes, refuses its owner's grab of it, and reaches a joiner through an import, where it
+/// refuses the grab too. Past `GROUND_MS` (15 frames at 60 Hz) it leaves the table, the world's roots are again those
+/// of a twin that never had it, and another member's grab then takes the platform. (That another member may grab it
+/// while it counts is pe-replica players' test; this one doesn't check it.)
+#[test]
+fn a_ground_is_in_the_root_reaches_a_joiner_refuses_its_owner_s_grab_and_expires() {
+    let keys = keys();
+    let mut w = plane();
+    let ground = platform(&mut w, 0x6A0);
+    let mut twin = w.clone();
+    let body = w.body_of(keys.key(0)).unwrap();
+    w.set_frame(Frame(1));
+    twin.set_frame(Frame(1));
+    let before = (w.root_hash(D), w.root());
+    w.write_grounds(&[(body, Some(ground))]);
+    assert_ne!(w.root_hash(D), before.0, "the root covers it");
+    assert_ne!(w.root(), before.1, "the older state hash covers it");
+    let entries = w.table_entries(table::HAND_PACKS);
+    assert_eq!(entries.iter().filter(|(k, _)| k.len() == 17 && k[16] == 3).count(), 1, "one ground under tag 3");
+    // An import carries it, and the joiner refuses the owner's grab the same way.
+    let mut got = World::new(0, w.blobs().clone()).import(D, &full_import(&w)).expect("an import");
+    assert_eq!((got.root_hash(D), got.root()), (w.root_hash(D), w.root()));
+    let grab = Input::Grab { object: ground, hand: None };
+    let mut b = EntryBuilder::new(&keys, 0);
+    assert_eq!(reason(&input(&mut w, 2, &mut b.clone(), &grab).0), Reason::Supports);
+    assert_eq!(reason(&input(&mut got, 2, &mut b, &grab).0), Reason::Supports);
+    // Its entry stands through frame 1 + 15 (`supports` checks only that the entry is there, not its frame); the end of
+    // frame 16 drops it, as it no longer counts at 17, and the roots are then the twin's.
+    for f in 2..=15 {
+        w.end_frame(Frame(f));
+        twin.end_frame(Frame(f));
+        assert_eq!(w.table_entries(table::HAND_PACKS).iter().filter(|(k, _)| k.len() == 17).count(), 1, "{f}");
+    }
+    w.end_frame(Frame(16));
+    twin.end_frame(Frame(16));
+    assert!(w.table_entries(table::HAND_PACKS).iter().all(|(k, _)| k.len() != 17 || k[16] != 3), "expired");
+    assert_eq!((w.root_hash(D), w.root()), (twin.root_hash(D), twin.root()), "the roots of a world that never had it");
+    // Once it has expired, another member's grab takes the platform.
+    let mut b1 = EntryBuilder::new(&keys, 1);
+    assert!(applied(&input(&mut w, 17, &mut b1, &grab).0), "another member's grab takes it");
+}

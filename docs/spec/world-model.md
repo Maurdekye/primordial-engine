@@ -308,7 +308,11 @@ which fixes the origin's role deliberately.
   `Stale`]. A version on the new line may therefore name an entry of the
   parent line's history, which a reader looking an entry up by version finds there. An applied re-issue takes its
   original out of the record, so each is re-issued once; a refused one changes nothing and its original stays
-  sealed.
+  sealed. The record's only other writer is a two-merge's lines-table rule (@coordinator-opus, after
+  @fable-reviewer): it may remove a sealed original that merge 1 used up, with the same effect on the record as
+  its re-issue (`World::remove_sealed`; `World::branch_rows` reads the branch row and the sealed rows). Both
+  refuse a table that holds the line list (key 0), since its positions can't be copied by key
+  [V `the_branch_rows_read_and_a_sealed_row_is_removed_as_a_re_issue_removes_it`].
   - **A second branch** nests: a re-issued edit that is itself re-issued keeps its inner reference in the bytes
     the new record seals, and its ids derive from the innermost original. The inner references are bound by the
     sealed hash and were checked when they first applied; they are not checked again (at most
@@ -1975,6 +1979,24 @@ orphaned. if the delete occured second, then everything is destroyed."
 - **The same rule, live and in a merge.** Nothing here knows about merges: a merge replays both branches' entries in
   one order (file 14, 4.4), and this rule then gives the user's answer for either order. That is the property I want
   the reviewers to check first.
+- **A two-merge's landing** (@coordinator-opus's rulings on merge model v4 M1, after @fable-reviewer) is the one
+  place this rule is applied by frames outside an entry, object by object. Each object B2's copy has under a parent
+  main deleted (B2's own, or main's that B2 moved there) has a joined frame: the frame it last came under the deleted
+  object, by its create or a reparent. The world doesn't keep it; merge.rs records it from B2's entries. merge.rs
+  compares it with the parent's tombstone frame (`World::tombstone`, the frame the delete applied at). Joined before
+  the delete (the delete came second): destroyed. Joined at or after it, or no joined frame or tombstone: the top of
+  each such part becomes a root at its world pose and stays whole. `World::settle_landing(destroy, roots)` does
+  both: the roots first (`World::make_root_keep_pose`, which keeps the world pose, else the local transform), then
+  exactly `destroy`, with the destroyed objects' claims, cooldowns and per-player rows, leaving no tombstone, since
+  no entry deleted them. A hand, a player body or a body's drawn shape in `destroy`, or directly under a destroyed
+  object, is kept, because a landing can't be refused: the topmost on each path becomes a root at its pose (or stays
+  put, if its parent does), with everything under it. Sets that don't fit (an object in both, a root whose parent survives, a
+  destroyed object's child in neither) are `WorldError::LandingSet` and change nothing: merge.rs guarantees they
+  fit. These are trusted writes and move no row version (7.3)
+  [V `a_landing_orphan_becomes_a_root_at_its_world_pose`,
+  `a_landing_destroys_the_set_roots_the_later_parts_and_keeps_the_hand`,
+  `a_landing_keeps_a_body_whole_with_its_shape_and_hand`,
+  `a_landing_whose_sets_do_not_fit_is_refused_and_changes_nothing`].
 
 ### 7.6 Validity: when a transaction is refused
 
@@ -2799,9 +2821,19 @@ New seam reason: `Reason::Cooldown { until: Frame }` (@engine-architect, docked 
   mesh or hull, times the largest axis of its world scale.
 - **Order of checks.** `Grab`: decode, the object (`Unknown`, or `Deleted` with a tombstone), the hand
   (`NotYourHand`), a `Body` (`Invalid`), the author's cooldown, then a renewal of the author's own claim stops
-  there; otherwise `Held` (the first claim in id order names the holder), then reach. `Push`: finite values, the
-  object, a `Body`, `Held`, `at`, the budget. A hand input: the poses' values, then the hand. A `Pos` that does not
-  decode canonically is `Malformed`: a decoded `Pos` is in range by construction.
+  there; otherwise `Held` (the first claim in id order names the holder), then `Supports`, then reach. `Push`:
+  finite values, the object, a `Body`, `Held`, `at`, the budget. A hand input: the poses' values, then the hand. A
+  `Pos` that does not decode canonically is `Malformed`: a decoded `Pos` is in range by construction.
+- **You can't pick up what you're standing on** (the 2026-11-28 live test, "if im standing on fop of a heavy object
+  and hold down grip, i call thrpugh it"; @coordinator-opus's ruling after @fable-reviewer). A player's move treats
+  what its owner holds as absent (8.2), so a claim of its own ground would drop it through. A `Grab` of the body one
+  of the author's player bodies stands on, or of an ancestor of it, is refused `Supports`, with a hand or without
+  one (an embodied agent's API claim). A member without a body is unchanged. The ground is the dynamic body the
+  mover's probe stood on (pe-physics `player_ground`; static and kinematic ground can't be held, so it is never
+  recorded), written by pe-replica after each frame's moves (`World::write_grounds`). It counts until
+  `GROUND_MS` (250 ms) after the frame it was last stood on, so a jump or a wobble opens no gap; a newer ground
+  replaces it. The pick asks the same check, so a closing hand passes to the next thing in reach (a crate on the
+  platform).
 - A renewing `Grab` that names another of the author's hands moves the claim to it: a new hold for that hand, so
   its reach is checked (`OutOfReach`), though not `Held` (@design-reviewer's Low 1).
 - **The client's pick** (@coordinator-opus and its ruling, after @fable-reviewer): `grab()` applies
@@ -2930,8 +2962,11 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
 - **Leave** (2.4): a body's hand's children become roots keeping their world pose; then the leaver's body goes,
   with its drawn shape and its Move pack. `LeaveReport::bodies` names each body, then the rest of its subtree. A rejoin makes a new body (the id includes the frame).
 - **In the root** (6.2): pending `BodyHand` and `Move` packs sit in the hand-packs table under 17-byte keys (the id
-  and the tag byte 1 or 2), in key order, and in the older state hash only when there are any. A world without
-  bodies has exactly the tables, and the root, it had.
+  and the tag byte 1 or 2), in key order, and in the older state hash only when there are any. A player body's
+  ground (8.1's `Supports`) sits there too, under the body's id and tag 3, its value the ground's id (`u128`) and the
+  last frame it counts (`u64`), both little-endian, only while it counts: the end of a frame drops one that no longer
+  does. A world without bodies, or where nobody stands on a dynamic body, has exactly the tables, and the root, it
+  had.
 - **Not yet:** platform carry (ruled out for the first mover); the course to platform on (L7); pe-api's
   body in `view_objects` and an agent's reach from the body (L5, @api-eng); the view's rig (`local_rig` = body + R(heading)
   · (-head offset), pe-app, L3).

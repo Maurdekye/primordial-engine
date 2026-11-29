@@ -518,6 +518,9 @@ impl PhysicsWorld {
         params: &PlayerParams,
         dt: f32,
     ) -> Result<Pose, PhysicsError> {
+        // A refused move stands on nothing: no earlier move's ground outlives it (@design-reviewer's L1, so a live run
+        // and its replay after a restore report the same).
+        self.grounds.remove(&id);
         self.usable()?;
         params.validate()?;
         input.validate()?;
@@ -562,16 +565,31 @@ impl PhysicsWorld {
         // too (@vdw-physics's Low 6).
         let hands: Vec<Pos> = input.hands.iter().flatten().map(|&h| offset_pos(pos(h), moved)).collect();
         self.shove(end, mul_sv(1.0 / dt, moved), params, &ignored, &hands, dt);
+        let mut stood_on = None;
         if let (true, Some(p)) = (want.grounded, ground)
             && body_get_type(&self.world, p.body) == BodyType::Dynamic
         {
             let weight = Vec3 { x: 0.0, y: -params.mass * params.gravity, z: 0.0 };
             body_apply_force(&mut self.world, p.body, weight, p.point, true);
+            stood_on = self.objects.get(&p.body.index1).copied();
         }
+        match stood_on {
+            Some(object) => self.grounds.insert(id, object),
+            None => self.grounds.remove(&id),
+        };
 
         let next = PlayerState { velocity: [velocity.x, velocity.y, velocity.z], ..want.state };
         self.players.insert(id, next);
         Ok(Pose { position: from_pos(end), rotation: [0.0, 0.0, 0.0, 1.0] })
+    }
+
+    /// The dynamic body `id`'s latest [`Self::move_player`] stood on, if it began on solid ground and that ground was a
+    /// dynamic body (a heavy one: a lighter one is not ground): the body it put its weight on. `None` for a player on
+    /// static or kinematic ground, in the air, or not moved since its body was made or an image restored. A report of
+    /// that move, in no image or hash (like [`Self::hits`]): pe-replica reads it right after the move, so a player
+    /// never claims what it stands on (the 2026-11-28 live test, @coordinator-opus's ruling).
+    pub fn player_ground(&self, id: ObjectId) -> Option<ObjectId> {
+        self.grounds.get(&id).copied()
     }
 
     /// How far across the floor player `me`'s capsule, with its feet at `feet`, must step to leave every other

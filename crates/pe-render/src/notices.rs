@@ -464,6 +464,7 @@ impl Notices {
             }
             Reason::TooFast { .. } => "Your push was refused: too fast.".to_string(),
             Reason::OutOfReach => "Out of reach.".to_string(),
+            Reason::Supports => "You can't pick up what you're standing on.".to_string(),
             Reason::TooManyClaims { limit } => format!("You can hold {limit} things at once."),
             other => match plain_reason(other) {
                 Some(why) => format!("Your {what} was refused: {why}."),

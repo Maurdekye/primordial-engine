@@ -1,7 +1,8 @@
 # pe-net: the transport
 
-Status: draft 1.15, 2026-11-27 (1.15 by @browser-eng: the status query, 6.8, for M2's join by address; 1.14 and
-before by @shader-lang, WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
+Status: draft 1.16, 2026-11-28 (1.16 by @browser-eng: a joiner's other members take its dial, 6.7, for joins at
+n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by address; 1.14 and before by @shader-lang,
+WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
 clock and lanes are in progress on branch `net/pe-net`. Draft 1.3 limits redundant rides to spare space on a link
 with room (3.3, 4.2, 9, 10), found while building the lanes; 1.4 gates them on the delay guard as well as the
 budget, and 1.5 fixes the cell that tests them (@design-reviewer's reviews of 1.3 and 1.4). Draft 1.6 records
@@ -837,17 +838,39 @@ These are the application error codes on a QUIC close. The joiner's app shows th
   and addresses), and both send at once (2.4).
 - **Who may send one** [@design-reviewer's Medium 1 on v1]: a rendezvous starts dials to addresses a peer
   names, so it is taken only from a member, once the link is Up. A peer is a member if it welcomed me (only
-  members send welcomes) or the app's member list names it. One from anyone else is a protocol fault (code 6).
+  members send welcomes) or the app's member list names it. On a joiner, one from anyone else is a protocol fault
+  (code 6). On a member (1.16, @shader-lang), one from a peer it admitted that its list doesn't name yet is dropped
+  and counted (`rendezvous_dropped`), not a fault: machines apply an epoch switch at different times, so it may be a
+  member whose switch this one hasn't applied, and a fault would close a real member's link. Dropped records
+  still count toward `R_rdv` below, so such a peer can't send them without limit.
 - **Its bounds,** so a member can't turn others into amplifiers:
   - one set of dials per key: a key I'm connected to or already dialling is skipped (two members may introduce
     the same pair, so this is not a fault);
   - at most `N_rdv_dials` mesh and rendezvous dials (addresses) queued or under way at once; past that, the
     rest of a record is dropped;
-  - more than `R_rdv` records from one peer within `T_rdv` is a protocol fault.
+  - more than `R_rdv` records from one peer within `T_rdv` is a protocol fault, dropped ones included.
   - These bound the harm but don't remove it: a member can still fill the shared dial budget with dead
     addresses for made-up keys every `T_rdv`, delaying real introductions. Members are trusted in M1; M3
     revisits this with relaying [@design-reviewer, Low on v1b].
 - **Each of these connections** has its own hello, guards and welcome, judged from the agreed governance (2.3).
+- **A joiner's other members** (1.16, joins at n >= 3; @ticket:primordial-engine/pe-app-pe-net-joins-at-n-3-every-member-accepts-a).
+  A joiner isn't a member until its `Admit` is final, and its clock has to be ready before that (5.4), on samples
+  from the welcome's members. So every member takes its dial before agreement names it, on its inviter's word:
+  - **The word is the rendezvous.** The inviter introduces the joiner to its other Up peers once the joiner's
+    link is Up, which needs the inviter's own admission. On a member, pe-net reports each record that names a key
+    its member list doesn't (`Lifecycle::Introduced { by, peer }`), also when that connection is already there.
+  - **The joiner dials first, usually.** It dials the welcome's members as the welcome arrives, a round trip
+    before the inviter's record reaches them. So a member holds a non-member's dial that carries no invite token
+    undecided for `HOLD` (5 s, under `T_welcome`), and admits it, with its own welcome, once a member that is an
+    admin of the agreed world has introduced that key. Otherwise it refuses it, "not admitted", as before. An
+    introduction by anyone else is ignored and logged.
+  - **It is a link, not a membership.** The joiner stays off the member's clock list (5.3), so the member's
+    midpoint never counts it, and it takes no rendezvous from it. Both come from the member list, which changes at
+    the epoch switch: from 1.16 every member gives pe-net the new epoch's members then (`set_clock_members`), not only
+    the inviter. A joiner admitted this way that is still not a member `PENDING` (180 s, 6 of pe-app's `T_join`)
+    later has its link closed, so a failed join leaves no links behind.
+  - **Joins stay one at a time** (app.md 4), so two joiners never meet before both are members, and the clock's
+    ready-clock rule (5.4) holds as before: every member answers a joiner's pings, and nobody counts an unready clock.
 - **M3** adds relaying through members, and hole punching through NATs.
 
 ### 6.8 The status query (M2: join by address)

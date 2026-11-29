@@ -1,0 +1,77 @@
+# models/cuts --rejoin, Part II suite (re-admission on L'), 2 threads, depth bound 40, at f53bcea77, 2026-11-28. Reproduce: cd models/cuts; cargo run --release -- --rejoin --threads 2
+
+### 22:45:43Z rejoin
+rj-1                    172         317   14     0.0  OK   (every behaviour; deepest 14) all properties hold; examples found
+    one rejoin on L', 2 attempts, stale and stray requests and B's old L vote in flight
+rj-2                   2524        3545   26     1.0  OK   (every behaviour; deepest 26) all properties hold; examples found
+    B rejoins L', falls behind again, and rejoins L'' (L' messages still in flight)
+rj-revoke               368         775   15     0.0  OK   (every behaviour; deepest 15) all properties hold; examples found
+    one rejoin, governance may revoke B's key at any time
+ctl-noattempt            25          44    4     0.0  OK   (every behaviour; deepest 4) counterexample as expected: "a stale or replayed request never serves or admits"
+    requests and readiness not bound to the attempt
+    counterexample to "a stale or replayed request never serves or admits" (4 steps as found, 4 after shrinking):
+      Ask
+      Retry
+      Deliver(Req { line: 1, donor: 0, attempt: 1, key: 1 })
+      Deliver(Req { line: 1, donor: 0, attempt: 0, key: 1 })
+ctl-noline                5           5    1     0.0  OK   (every behaviour; deepest 1) counterexample as expected: "a stale or replayed request never serves or admits"
+    requests and readiness not bound to the line and donor
+    counterexample to "a stale or replayed request never serves or admits" (1 steps as found, 1 after shrinking):
+      Deliver(Req { line: 0, donor: 0, attempt: 0, key: 1 })
+ctl-noline-2            260         637    9     1.0  OK   (every behaviour; deepest 9) counterexample as expected: "B is promoted on a line only after importing it"
+    the same over two rejoins: B's L' readiness promotes it on L'' before it imports L''
+    counterexample to "a stale or replayed request never serves or admits" (1 steps as found, 1 after shrinking):
+      Deliver(Req { line: 0, donor: 0, attempt: 0, key: 1 })
+    counterexample to "B is promoted on a line only after importing it" (9 steps as found, 9 after shrinking):
+      Ask
+      Deliver(Req { line: 0, donor: 0, attempt: 0, key: 1 })
+      Deliver(Snap { line: 1, attempt: 0, key: 1, epoch: 1 })
+      Ready
+      Deliver(Ready { line: 1, attempt: 0, key: 1 })
+      Deliver(Promoted { line: 1, key: 1, epoch: 2 })
+      Branch
+      Deliver(Req { line: 0, donor: 0, attempt: 0, key: 1 })
+      Deliver(Ready { line: 1, attempt: 0, key: 1 })
+ctl-noroster              4           4    1     0.0  OK   (every behaviour; deepest 1) counterexample as expected: "only roster keys are admitted, and authorization is checked at the serve and the promotion"
+    no roster check: X, not a member at P, is admitted
+    counterexample to "only roster keys are admitted, and authorization is checked at the serve and the promotion" (1 steps as found, 1 after shrinking):
+      Deliver(Req { line: 1, donor: 0, attempt: 0, key: 2 })
+ctl-norecheck            83         164    6     0.0  OK   (every behaviour; deepest 6) counterexample as expected: "only roster keys are admitted, and authorization is checked at the serve and the promotion"
+    no authorization recheck at the promotion
+    counterexample to "only roster keys are admitted, and authorization is checked at the serve and the promotion" (6 steps as found, 6 after shrinking):
+      Ask
+      Deliver(Req { line: 1, donor: 0, attempt: 0, key: 1 })
+      Revoke
+      Deliver(Snap { line: 1, attempt: 0, key: 1, epoch: 1 })
+      Ready
+      Deliver(Ready { line: 1, attempt: 0, key: 1 })
+ctl-noservecheck         26          46    3     0.0  OK   (every behaviour; deepest 3) counterexample as expected: "only roster keys are admitted, and authorization is checked at the serve and the promotion"
+    no authorization check at the serve: a revoked key is served and plays
+    counterexample to "only roster keys are admitted, and authorization is checked at the serve and the promotion" (3 steps as found, 3 after shrinking):
+      Ask
+      Revoke
+      Deliver(Req { line: 1, donor: 0, attempt: 0, key: 1 })
+ctl-lvote                45          77    6     1.0  OK   (every behaviour; deepest 6) counterexample as expected: "no vote cast on L counts towards a quorum on L'"
+    votes not bound to the line id: B's late L vote counts on L'
+    counterexample to "no vote cast on L counts towards a quorum on L'" (6 steps as found, 6 after shrinking):
+      Ask
+      Deliver(Req { line: 1, donor: 0, attempt: 0, key: 1 })
+      Deliver(Snap { line: 1, attempt: 0, key: 1, epoch: 1 })
+      Ready
+      Deliver(Ready { line: 1, attempt: 0, key: 1 })
+      Deliver(Vote { line: 0, epoch: 2, key: 1 })
+ctl-fromimport           39          66    5     0.0  OK   (every behaviour; deepest 5) counterexample as expected: "B votes on L' only from E"
+    B votes from its import, and A counts members, not voters
+    counterexample to "B votes on L' only from E" (5 steps as found, 5 after shrinking):
+      Ask
+      Deliver(Req { line: 1, donor: 0, attempt: 0, key: 1 })
+      Deliver(Snap { line: 1, attempt: 0, key: 1, epoch: 1 })
+      EarlyVote
+      Deliver(Vote { line: 1, epoch: 1, key: 1 })
+ctl-newline               9          12    2     1.0  OK   (every behaviour; deepest 2) counterexample as expected: "a failed fetch never makes a new line"
+    a failed fetch founds a new line
+    counterexample to "a failed fetch never makes a new line" (2 steps as found, 2 after shrinking):
+      Ask
+      Retry
+all 12 rejoin check(s) met their expectation
+### 23:11:24Z exit 0

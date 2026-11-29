@@ -15,6 +15,7 @@ mod apply;
 pub mod branch;
 pub mod components;
 pub mod content;
+pub mod default_body;
 pub mod edit;
 mod import;
 pub mod inline;
@@ -23,6 +24,7 @@ mod leave;
 pub mod per_player;
 pub mod player;
 pub mod preset;
+pub mod putback;
 mod read;
 mod replica;
 pub mod script;
@@ -33,18 +35,19 @@ pub mod test_util;
 pub mod tree;
 mod world;
 
-pub use apply::{ActivationResult, Blocked, Draft, Footprint, FrameEnd, Push, Thrown, Voided};
+pub use apply::{ActivationResult, Blocked, Caps, Draft, Footprint, FrameEnd, Push, Thrown, Voided};
 pub use components::BlobRef;
 pub use input::{HandPose, Input, InputSettings, input_phase};
 pub use leave::LeaveReport;
 pub use pe_seams::Version;
 pub use player::{BodyHandPose, MoveSample, PlayerRow};
+pub use putback::{PutBack, Read};
 pub use read::{ObjectInfo, Value, WorldSnapshot};
 pub use replica::{GRAVITY, Settings};
 pub use script::{
     BuildFailure, EngineComponent, LogicReport, ModuleRow, PendingCommit, RekeyReport, VoidKind, script_component_id,
 };
-pub use tree::WorldTree;
+pub use tree::{StateDiff, WorldTree};
 pub use world::{
     BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World, WorldError, perm,
 };

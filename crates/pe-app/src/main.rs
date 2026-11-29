@@ -193,7 +193,7 @@ struct Options {
     /// B's delay setting (the user's, app.md 3): how much of the display lead the shown present does
     /// not cover, so the world is drawn that long before the moment shown. 0 by default.
     display_delay: Duration,
-    /// `--preset ball-pit|plane`: the world an `--open` session starts (genesis.rs `PRESET`, `PLANE`); the ball pit
+    /// `--preset ball-pit|plane|tower`: the world an `--open` session starts (genesis.rs `PRESET`, `PLANE`); the ball pit
     /// with 500 balls when not given. Only the opener's choice counts: a joiner builds the world its imported record
     /// names, and says so if it was given one (@engine-architect).
     preset: Option<pe_world::preset::Preset>,
@@ -266,6 +266,7 @@ fn options() -> Options {
                 o.preset = Some(match args.next().as_deref() {
                     Some("ball-pit") => pe_world::preset::Preset::BallPit { balls: 500 },
                     Some("plane") => pe_world::preset::Preset::Plane,
+                    Some("tower") => pe_world::preset::Preset::Tower,
                     _ => usage(),
                 })
             }
@@ -548,6 +549,8 @@ fn main() {
     pe_xr::diag::set_sink(pe_app::log::err_line);
     pe_mcp::host::set_line_sink(pe_app::log::err_line);
     pe_physics::set_warning_sink(pe_app::log::err_line);
+    // A loop that makes no progress for 2 s says so in the log (pe_app::stall).
+    pe_app::stall::watch(&pe_app::stall::BEATS, pe_app::log::err_line);
     // Before any thread starts (console.rs): Ctrl+C or closing the console quits gracefully.
     let console = Quit::install().unwrap_or_else(|e| {
         pe_app::err!("pe-app: {e}; Ctrl+C ends the process without leaving");
@@ -703,6 +706,7 @@ fn main() {
         quit: console.clone(),
         replies: replies.clone(),
         link_notes: link_notes.clone(),
+        invite: Default::default(),
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());
@@ -1031,7 +1035,7 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--display-delay <ms>] [--preset ball-pit|plane] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--display-delay <ms>] [--preset ball-pit|plane|tower] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

@@ -523,6 +523,7 @@ impl World {
                 t.packs.clear();
                 t.body_packs.clear();
                 t.moves.clear();
+                t.grounds.clear();
             }
             table::PUSH_WINDOWS => Arc::make_mut(&mut self.inputs).pushes.clear(),
             table::LINES => self.branch = Arc::default(),
@@ -602,6 +603,7 @@ impl World {
                 let mut m = BTreeMap::new();
                 let mut bodies = BTreeMap::new();
                 let mut moves = BTreeMap::new();
+                let mut grounds = BTreeMap::new();
                 for (k, v) in entries {
                     // A player body's pack (8.2): the id then a tag byte.
                     if k.len() == 17 {
@@ -612,6 +614,9 @@ impl World {
                             }
                             crate::player::KEY_MOVE => {
                                 moves.insert(id, crate::player::decode_move_pack(v)?);
+                            }
+                            crate::player::KEY_GROUND => {
+                                grounds.insert(id, crate::player::decode_ground(v)?);
                             }
                             _ => return None,
                         }
@@ -640,6 +645,7 @@ impl World {
                 t.packs = m;
                 t.body_packs = bodies;
                 t.moves = moves;
+                t.grounds = grounds;
             }
             table::PUSH_WINDOWS => {
                 let mut m = BTreeMap::new();

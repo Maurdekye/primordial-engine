@@ -82,6 +82,9 @@ pub enum WorldError {
     Store(pe_core::Error),
     /// A leave by a key that holds no permission bits (2.4).
     NotAMember(MemberKey),
+    /// A two-merge landing's sets don't fit ([`World::settle_landing`]): `object` is in both, a root whose parent
+    /// survives, or a destroyed object's child in neither. merge.rs guarantees they fit, so this is an engine error.
+    LandingSet { object: ObjectId },
 }
 
 impl From<pe_core::Error> for WorldError {
@@ -172,6 +175,8 @@ pub struct World {
     pub(crate) stage_start: Option<SimStore>,
     /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
     pub(crate) per_player: Arc<crate::per_player::Tables>,
+    /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
+    pub(crate) caps: crate::apply::Caps,
 }
 
 impl World {
@@ -200,6 +205,7 @@ impl World {
             script_ids: Arc::new(BTreeMap::new()),
             stage_start: None,
             per_player: Arc::default(),
+            caps: crate::apply::Caps::Judge,
         }
     }
 
@@ -249,12 +255,52 @@ impl World {
         }
     }
 
-    /// Whether `who` holds every bit of `perms` (plan S2's `permits`; 5.4).
+    /// Whether `who` holds every bit of `perms` (plan S2's `permits`; 5.4). Notes `who`'s role as read.
     pub fn permits(&self, who: MemberKey, perms: u32) -> bool {
+        self.note_table(crate::putback::Read::Member(who));
         self.members.get(&who).is_some_and(|&p| p & perms == perms)
     }
 
+    /// Notes a read of a world table's row when a recorder is on (`crate::putback`): a module row, a role, a push
+    /// window, a pack or a field mode. Claims and cooldowns have their own (`claim_of`, `cooldown_of`).
+    pub(crate) fn note_table(&self, r: crate::putback::Read) {
+        if self.store.recording()
+            && let Some(n) = r.note()
+        {
+            self.store.note(n);
+        }
+    }
+
+    /// An asset's module row, noted as read.
+    pub(crate) fn module_of(&self, a: &crate::script::AssetId) -> Option<&crate::script::ModuleRow> {
+        self.note_table(crate::putback::Read::Module(*a));
+        self.modules.get(a)
+    }
+
+    /// An asset's pending commit, noted as read (the same modules-table row as its module row).
+    pub(crate) fn pending_of(&self, a: &crate::script::AssetId) -> Option<&crate::script::PendingCommit> {
+        self.note_table(crate::putback::Read::Module(*a));
+        self.pending.get(a)
+    }
+
+    /// The mode row of a field on an object, as [`crate::per_player::Tables::mode_of`], noting the object row and the
+    /// component-wide row as read: what a `SetFieldMode` or `Publish` apply consults (neither op exists yet [V]).
+    #[allow(dead_code)]
+    pub(crate) fn mode_of(
+        &self,
+        object: ObjectId,
+        component: pe_sim::ComponentId,
+        field: u16,
+    ) -> Option<crate::per_player::ModeRow> {
+        use crate::per_player::ModeKey;
+        self.note_table(crate::putback::Read::Mode(ModeKey { component, field, object: Some(object) }));
+        self.note_table(crate::putback::Read::Mode(ModeKey { component, field, object: None }));
+        self.per_player.mode_of(object, component, field)
+    }
+
+    /// `id`'s tombstone, noted as a read of its existence (`crate::putback`: existence covers the tombstone).
     pub fn tombstone(&self, id: ObjectId) -> Option<&Tombstone> {
+        self.store.note(pe_sim::StoreRead::Exists(id));
         self.tombstones.get(&id)
     }
 
@@ -328,6 +374,34 @@ impl World {
         }
         Arc::make_mut(&mut self.claims).insert(object, claim);
         Ok(())
+    }
+
+    /// `object`'s claim, noted as read when a recorder is on (`crate::putback`): every claim an apply's verdict
+    /// consults goes through here or [`World::note_claim`].
+    pub(crate) fn claim_of(&self, object: ObjectId) -> Option<Claim> {
+        self.note_claim(object);
+        self.claims.get(&object).copied()
+    }
+
+    /// Notes a read of `object`'s claim row (a scan over the claims table notes each entry it visits).
+    pub(crate) fn note_claim(&self, object: ObjectId) {
+        self.store.note(pe_sim::StoreRead::Table(crate::tree::table::CLAIMS, object, [0; 32]));
+    }
+
+    /// `member`'s cooldown on `object`, noted as read.
+    pub(crate) fn cooldown_of(&self, member: MemberKey, object: ObjectId) -> Option<Frame> {
+        self.store.note(pe_sim::StoreRead::Table(crate::tree::table::COOLDOWNS, object, member.0));
+        self.inputs.cooldowns.get(&(member, object)).copied()
+    }
+
+    /// A clone whose store shares this one's recorder, if one is on: an apply's working copy, whose reads are the
+    /// entry's. A plain clone never records.
+    pub(crate) fn clone_recording(&self) -> World {
+        let mut w = self.clone();
+        if self.store.recording() {
+            w.store = self.store.clone_recording();
+        }
+        w
     }
 
     pub fn clear_claim(&mut self, object: ObjectId) {

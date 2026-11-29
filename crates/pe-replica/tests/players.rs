@@ -704,3 +704,91 @@ fn the_course_s_0_2_m_stairs_climb_to_the_landing_and_the_0_4_m_ones_don_t() {
     let (end, top) = walk_course([-10.0, 0.0, z(3)], [-127, 0], 240);
     assert!(end[0] > -17.0 && top < 0.1, "not up the 0.4 m stairs: {end:?}, top {top}");
 }
+
+/// Member `i`'s hands (the plane makes two, children of its body), in id order.
+fn hands_of(w: &World, i: usize) -> Vec<ObjectId> {
+    w.store().iter::<pe_world::components::Hand>().filter(|(_, h)| h.owner == member(i)).map(|(id, _)| id).collect()
+}
+
+/// The friend test's Platform (2 x 0.3 x 2 m, 240 kg) under member 0's feet, member 0 standing on its middle, and
+/// member 1 on the plane 4 m off (its spawn slot is next to member 0's, on the platform).
+fn on_a_platform() -> (World, ObjectId, ObjectId) {
+    let mut world = plane();
+    let body = body_of(&world, 0);
+    let f0 = feet(&world, body);
+    let platform =
+        add_box(&mut world, 0x91A7F0, [f0[0], f0[1] + 0.15, f0[2]], [1.0, 0.15, 1.0], body_kind::DYNAMIC, 40.0);
+    let world = standing_at(world, 0, [f0[0], f0[1] + 0.3, f0[2]]);
+    let world = standing_at(world, 1, [f0[0] + 4.0, f0[1], f0[2]]);
+    (world, body, platform)
+}
+
+/// The 2026-11-28 live test ("if im standing on fop of a heavy object and hold down grip, i call thrpugh it"): a
+/// player's move ignores what it holds, so a claim of the platform it stands on dropped it through. A grab of its
+/// own ground is refused (`Supports`, world-model.md 8.1), by its hand or with none (an embodied agent's API claim),
+/// and the player stays on top. Another member, standing elsewhere, may claim it. A crate on the platform is claimed.
+#[test]
+fn a_grab_of_the_platform_you_stand_on_is_refused_and_you_stay_on_it() {
+    let (mut world, body, platform) = on_a_platform();
+    let top = feet(&world, body)[1];
+    let f0 = feet(&world, body);
+    let crate_box =
+        add_box(&mut world, 0x91A7F1, [f0[0] + 0.7, f0[1] + 0.1, f0[2] + 0.7], [0.1; 3], body_kind::DYNAMIC, 500.0);
+    let hand = hands_of(&world, 0)[0];
+    let mut b0 = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut b1 = EntryBuilder::on_line(&keys(), 1, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b0, 20, &Input::Grab { object: platform, hand: Some(hand) }));
+    s.add(input(&mut b0, 25, &Input::Grab { object: platform, hand: None }));
+    // The crate is beyond the hand's reach, so this is an API claim too: the refusal is of the ground only.
+    s.add(input(&mut b0, 30, &Input::Grab { object: crate_box, hand: None }));
+    let mut r = replica_of(world, None);
+    let mut lowest = f64::MAX;
+    for n in 2..=29u64 {
+        r.advance(Frame(n), &mut s);
+        lowest = lowest.min(feet(r.world().world(), body)[1]);
+    }
+    let claimed = |r: &ReplicaImpl<PeWorld>| r.world().world().claims().map(|(o, c)| (o, c.member)).collect::<Vec<_>>();
+    assert!(claimed(&r).is_empty(), "neither grab of the ground took it: {:?}", claimed(&r));
+    assert!((lowest - top).abs() < 0.02, "the player stayed on the platform: lowest {lowest} vs {top}");
+    for n in 30..=40u64 {
+        r.advance(Frame(n), &mut s);
+    }
+    assert_eq!(claimed(&r), vec![(crate_box, member(0))], "the crate on the platform is claimed");
+    assert!((feet(r.world().world(), body)[1] - top).abs() < 0.02, "still on the platform");
+    // Another member's grab, with no hand (an API claim; its body stands on the plane), takes the platform.
+    s.add(input(&mut b1, 45, &Input::Grab { object: platform, hand: None }));
+    for n in 41..=50u64 {
+        r.advance(Frame(n), &mut s);
+    }
+    assert!(claimed(&r).contains(&(platform, member(1))), "another member may claim it: {:?}", claimed(&r));
+    assert_eq!(r.faults(), 0);
+}
+
+/// The ground counts for `GROUND_MS` (250 ms, 15 frames at 60 Hz) after the move last stood on it: a grip just after a
+/// jump off the platform is still refused, and one after the player has stood on the plane for longer than that
+/// takes it.
+#[test]
+fn a_grab_just_after_jumping_off_your_platform_is_refused_and_a_later_one_takes_it() {
+    let (world, body, platform) = on_a_platform();
+    let hand = hands_of(&world, 0)[0];
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    // Jump at 20 and grab 5 frames into the jump; then walk off the edge and grab once landed long enough.
+    s.add(input(&mut b, 20, &walk(body, [0, 0], 1, 0)));
+    s.add(input(&mut b, 25, &Input::Grab { object: platform, hand: Some(hand) }));
+    s.add(input(&mut b, 60, &walk(body, [0, 127], 1, 30)));
+    s.add(input(&mut b, 140, &Input::Grab { object: platform, hand: None }));
+    let mut r = replica_of(world, None);
+    let held = |r: &ReplicaImpl<PeWorld>| r.world().world().claims().any(|(o, _)| o == platform);
+    for n in 2..=59u64 {
+        r.advance(Frame(n), &mut s);
+        assert!(!held(&r), "frame {n}: a grab within 250 ms of standing on it is refused");
+    }
+    for n in 60..=150u64 {
+        r.advance(Frame(n), &mut s);
+    }
+    let f = feet(r.world().world(), body);
+    assert!(held(&r), "off the platform for longer than 250 ms, the grab takes it (feet {f:?})");
+    assert_eq!(r.faults(), 0);
+}

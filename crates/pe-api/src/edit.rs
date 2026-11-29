@@ -18,6 +18,8 @@ use pe_seams::world_api::{
     ApiError, ErrorCode, FieldDiff, Json, MemberId, ObjRef, ObjectBrief, ObjectId, Refusal, RefusalCode, Version,
 };
 use pe_sim::FieldKind;
+use pe_world::components::{Body, Shape, ids};
+use pe_world::default_body::{self, Conflict, Made, Said};
 use pe_world::edit::{Actor, AssetTarget, Op, Precondition, Row, Target, Transaction};
 use pe_world::{BlobRef, WorldSnapshot};
 
@@ -624,14 +626,104 @@ fn whole_row(
     if desc.id() == pe_sim::ComponentId::TRANSFORM {
         return Err(not_yet(i, "a Transform row in an add or create"));
     }
-    let mut bytes = vec![0u8; desc.size()];
+    let mut writes = Vec::with_capacity(fields.len());
     for (k, v) in fields {
         if let Op::SetField { field, value, .. } = set_field(snap, on, i, t, &format!("{component}.{k}"), v, carry)? {
-            let at = desc.fields()[field as usize].offset as usize;
-            bytes[at..at + value.len()].copy_from_slice(&value);
+            writes.push((desc.fields()[field as usize].offset as usize, value));
         }
     }
+    let put = |mut bytes: Vec<u8>| {
+        for (at, value) in &writes {
+            bytes[*at..*at + value.len()].copy_from_slice(value);
+        }
+        bytes
+    };
+    let mut bytes = put(vec![0u8; desc.size()]);
+    // A Body or Shape given in part is filled from the defaults (api.md 5.3), not from zeros: a body of its kind's
+    // (a dynamic one falls, rolls and can be grabbed; a static one can't be grabbed), a shape of the templates'
+    // density.
+    if desc.id() == ids::BODY && bytes.len() == std::mem::size_of::<Body>() {
+        // A body given without a kind is dynamic: physics is on by default.
+        let kind = match fields.contains_key("kind") {
+            true => u32::from_le_bytes(bytes[..4].try_into().expect("a Body starts with its kind")),
+            false => pe_world::components::body_kind::DYNAMIC,
+        };
+        bytes = put(bytemuck::bytes_of(&Body::default_of(kind)).to_vec());
+    } else if desc.id() == ids::SHAPE && bytes.len() == std::mem::size_of::<Shape>() {
+        bytes = put(bytemuck::bytes_of(&Shape { density: Shape::DEFAULT_DENSITY, ..Shape::default() }).to_vec());
+    }
     Ok(Row { component: desc.id(), instance: 0, bytes })
+}
+
+/// One object this change makes, for the physics default (api.md 5.3, `pe_world::default_body`).
+struct MadeObj {
+    new: u32,
+    parent: Target,
+    name: String,
+    /// The op that made it, for a refusal.
+    op: u32,
+    shape: Option<u32>,
+    said: Said,
+}
+
+/// The kind of a Shape or Body row: its first field.
+fn kind_of(row: &Row) -> Option<u32> {
+    row.bytes.get(..4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")))
+}
+
+/// The default bodies of the objects `made` (`pe_world::default_body::bodies`), by `new` index, or the refusal of
+/// an object turned off under a body.
+fn default_bodies(snap: &WorldSnapshot, made: &[MadeObj]) -> Result<Vec<(u32, Body)>, Unmapped> {
+    let index: std::collections::HashMap<u32, usize> = made.iter().enumerate().map(|(i, m)| (m.new, i)).collect();
+    let has_body = |o: pe_core::ObjectId| snap.components_on(o).contains(&ids::BODY);
+    let input: Vec<Made> = made
+        .iter()
+        .map(|m| {
+            let (parent, covered) = match m.parent {
+                Target::New(p) => match index.get(&p) {
+                    Some(&j) => (Some(j), false),
+                    // Under an object inside a copied subtree: its own rows decide, and one of the copy's objects
+                    // may have a body, so nothing is added by default (the author can give a Body).
+                    None => (None, true),
+                },
+                Target::Existing(o) => {
+                    let mut at = Some(o);
+                    let mut covered = false;
+                    while let Some(x) = at {
+                        if has_body(x) {
+                            covered = true;
+                            break;
+                        }
+                        at = snap.parent(x);
+                    }
+                    (None, covered)
+                }
+                Target::Root => (None, false),
+            };
+            Made { parent, covered, shape: m.shape, said: m.said }
+        })
+        .collect();
+    match default_body::bodies(&input) {
+        Ok(bodies) => Ok(made.iter().zip(bodies).filter_map(|(m, b)| b.map(|b| (m.new, b))).collect()),
+        Err(Conflict { off, body }) => {
+            let m = &made[off];
+            let above = match body {
+                Some(j) => {
+                    format!("{:?}, which gets a body by default for the shapes this change puts under it", made[j].name)
+                }
+                None => "an object above it that has a body (or, inside a copy this change makes, may have one)".into(),
+            };
+            Err(refused_at(
+                m.op,
+                RefusalCode::Invalid,
+                format!(
+                    "{:?} turns physics off (\"Body\": null), but its shape would join the body of {above}. Turn \
+                     physics off there too, or make {:?} somewhere else (api.md 5.3).",
+                    m.name, m.name
+                ),
+            ))
+        }
+    }
 }
 
 /// The longest name, in UTF-8 bytes (api.md 5.3; ruling): under pe-world's inline class (256 B), so a
@@ -868,6 +960,8 @@ pub fn to_world_built(
     let mut rows_now: RowsNow = Default::default();
     let mut replaced: Vec<FieldDiff> = vec![];
     let mut copied: std::collections::HashMap<u32, pe_core::ObjectId> = Default::default();
+    // The objects this change makes (or copies), for the physics default.
+    let mut made: Vec<MadeObj> = vec![];
     let has_row = |rows_now: &RowsNow, copied: &std::collections::HashMap<u32, pe_core::ObjectId>, t, c| {
         if let Some(k) = tkey(t)
             && let Some(b) = rows_now.get(&(k, c))
@@ -920,6 +1014,10 @@ pub fn to_world_built(
                 if let Obj::Existing(o) = source {
                     copied.insert(*new, (*o).into());
                 }
+                let body = matches!(source, Obj::Existing(o) if snap.components_on((*o).into()).contains(&ids::BODY));
+                let said = if body { Said::Given } else { Said::Kept };
+                let name = format!("copy ${new}");
+                made.push(MadeObj { new: *new, parent: target(*parent), name, op: prev, shape: None, said });
                 Op::Copy { source: target(*source), new: *new, parent: target(*parent), index: None, size: *size }
             }
             ROp::Set { target: t, fields } => {
@@ -954,7 +1052,7 @@ pub fn to_world_built(
                 }
                 continue;
             }
-            ROp::Create { new, size, parent, name, template, components } => {
+            ROp::Create { new, size, parent, name, template, components: given } => {
                 if let Some(p) = place_under(target(*parent)) {
                     new_place.insert(*new, p);
                 }
@@ -962,7 +1060,36 @@ pub fn to_world_built(
                 let me = Target::New(*new);
                 let on = on_for(me, &tagged);
                 // A `Name` among the components (as a query shows one) may only repeat `name`: the name is given once.
-                let mut components = components.clone();
+                // `"Body": null` turns physics off (api.md 5.3); no other component takes null.
+                let mut off = false;
+                let mut components: BTreeMap<String, BTreeMap<String, Json>> = BTreeMap::new();
+                for (c, fields) in given {
+                    match fields {
+                        Some(f) => {
+                            components.insert(c.clone(), f.clone());
+                        }
+                        None if on.desc(snap, c).is_ok_and(|d| d.id() == ids::BODY) => off = true,
+                        None => {
+                            return Err(refused_at(
+                                prev,
+                                RefusalCode::Invalid,
+                                format!(
+                                    "Only Body takes null in a create's components, to turn physics off; give {c} \
+                                     its fields, or leave it out."
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if off && template.is_some() {
+                    return Err(refused_at(
+                        prev,
+                        RefusalCode::Invalid,
+                        "A create from a template keeps the template's rows, its Body included; \"Body\": null is for \
+                         a plain create."
+                            .into(),
+                    ));
+                }
                 if let Some(c) = components.keys().find(|c| on.is_name(snap, c)).cloned() {
                     let given = components.remove(&c).unwrap_or_default();
                     if given.iter().any(|(k, v)| k != "text" || v.as_str() != Some(name.as_str())) {
@@ -995,6 +1122,14 @@ pub fn to_world_built(
                         for r in &rows {
                             rows_now.insert(((true, u128::from(*new)), r.component), true);
                         }
+                        let shape = rows.iter().find(|r| r.component == ids::SHAPE).and_then(kind_of);
+                        let said = match (rows.iter().any(|r| r.component == ids::BODY), off) {
+                            (true, _) => Said::Given,
+                            (false, true) => Said::Off,
+                            (false, false) => Said::Unsaid,
+                        };
+                        let (name, op) = (name.clone(), prev);
+                        made.push(MadeObj { new: *new, parent: target(*parent), name, op, shape, said });
                         ops.push(Op::Create { new: *new, parent: target(*parent), index: None, rows });
                         writes
                     }
@@ -1002,6 +1137,11 @@ pub fn to_world_built(
                         // The copy brings the template's rows; the name replaces its Name row, and the components
                         // given are field writes on the copy.
                         copied.insert(*new, (*tpl).into());
+                        // A template's copy keeps the template's rows (@world-model).
+                        let body = snap.components_on((*tpl).into()).contains(&ids::BODY);
+                        let said = if body { Said::Given } else { Said::Kept };
+                        let (name, op) = (name.clone(), prev);
+                        made.push(MadeObj { new: *new, parent: target(*parent), name, op, shape: None, said });
                         let source = Target::Existing((*tpl).into());
                         ops.push(Op::Copy { source, new: *new, parent: target(*parent), index: None, size: *size });
                         ops.push(Op::SetRow { id: me, row: name_row });
@@ -1128,6 +1268,17 @@ pub fn to_world_built(
                 let me = Target::New(*new);
                 let on = on_for(me, &tagged);
                 for (c, fields) in components {
+                    // `null` (none of the component, physics off for a Body) means something only in a create's
+                    // `components`: an insert's write fields on its top and add or drop no rows (api.md 5.3.1a).
+                    let Some(fields) = fields else {
+                        return Err(refused_at(
+                            prev,
+                            RefusalCode::Invalid,
+                            format!(
+                                "An insert's components write fields on its top object, so {c} can't be null there;                                  the content's rows are kept as they are."
+                            ),
+                        ));
+                    };
                     for (k, v) in fields {
                         let key = format!("{c}.{k}");
                         if on.is_transform(snap, &key).as_deref() == Some("Transform.position") {
@@ -1172,6 +1323,17 @@ pub fn to_world_built(
                     return Err(Unmapped::Refused(already_has(&view, prev, &hit, component, c)));
                 }
                 let row = whole_row(snap, &on, i, target(*t), component, fields, &mut carry)?;
+                // A Shape or Body added to an object made in this change counts for the physics default as if the
+                // create had given it (api.md 5.3).
+                if let Obj::New(k) = t
+                    && let Some(m) = made.iter_mut().find(|m| m.new == *k)
+                {
+                    if c == ids::SHAPE {
+                        m.shape = kind_of(&row);
+                    } else if c == ids::BODY {
+                        m.said = Said::Given;
+                    }
+                }
                 if let Obj::Existing(o) = t
                     && !replace
                 {
@@ -1303,6 +1465,17 @@ pub fn to_world_built(
         });
     }
     op_of.resize(ops.len(), prev);
+    // The physics default (api.md 5.3): each made object that gets a body by default gets its row in its create, so
+    // the entry carries it and no machine decides it again.
+    for (new, body) in default_bodies(snap, &made)? {
+        let create = ops.iter_mut().find_map(|o| match o {
+            Op::Create { new: n, rows, .. } if *n == new => Some(rows),
+            _ => None,
+        });
+        if let Some(rows) = create {
+            rows.push(Row { component: ids::BODY, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() });
+        }
+    }
     let inline = inline_with(&carry.bytes, &carry.sim);
     let Carry { refs, bytes: blobs, .. } = carry;
     let tx = Transaction { inline, actor, label: Some(r.label.clone()), preconditions, ops, blobs: refs };
@@ -2241,5 +2414,155 @@ mod tests {
         // `null` is still none.
         let none = json!([{"op": "add", "id": "/Shelf", "component": "Appearance", "fields": {"material": null}}]);
         assert!(to_world(&resolved(&v, none), Actor::Person, &s, None).unwrap().tx.blobs.is_empty());
+    }
+
+    /// The Body rows of the first op, a Create, and of any SetRow on its object.
+    fn body_rows(e: &WorldEdit) -> Vec<Body> {
+        let mut out = vec![];
+        for op in &e.tx.ops {
+            let rows: Vec<&Row> = match op {
+                Op::Create { rows, .. } => rows.iter().collect(),
+                Op::SetRow { row, .. } => vec![row],
+                _ => vec![],
+            };
+            out.extend(
+                rows.into_iter()
+                    .filter(|r| r.component == ids::BODY)
+                    .map(|r| bytemuck::pod_read_unaligned::<Body>(&r.bytes)),
+            );
+        }
+        out
+    }
+
+    fn mapped(ops: Json) -> Result<WorldEdit, Unmapped> {
+        let (s, v) = world();
+        to_world(&resolved(&v, ops), Actor::Person, &s, None)
+    }
+
+    fn the_body(e: &WorldEdit, new: u32) -> Option<Body> {
+        e.tx.ops.iter().find_map(|o| match o {
+            Op::Create { new: n, rows, .. } if *n == new => {
+                rows.iter().find(|r| r.component == ids::BODY).map(|r| bytemuck::pod_read_unaligned(&r.bytes))
+            }
+            _ => None,
+        })
+    }
+
+    fn shape(kind: u32) -> Json {
+        json!({"kind": kind, "size": [0.1, 0.1, 0.1]})
+    }
+
+    #[test]
+    fn a_shape_made_through_the_api_is_dynamic_by_default_and_a_mesh_static() {
+        use pe_world::components::shape_kind::{BOX, MESH};
+        let e =
+            mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Cube", "components": {"Shape": shape(BOX)}}]))
+                .unwrap();
+        assert_eq!(body_rows(&e), [Body::DYNAMIC_DEFAULT]);
+        let e =
+            mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Rock", "components": {"Shape": shape(MESH)}}]))
+                .unwrap();
+        assert_eq!(body_rows(&e), [Body::STATIC_DEFAULT]);
+        // No shape, no body: a folder, a lamp.
+        let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Folder"}])).unwrap();
+        assert!(body_rows(&e).is_empty());
+    }
+
+    #[test]
+    fn body_null_turns_physics_off_and_no_other_component_takes_null() {
+        let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Ghost", "components": {
+            "Shape": shape(1), "Body": null}}]))
+        .unwrap();
+        assert!(body_rows(&e).is_empty());
+        let r = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "Ghost", "components": {"Shape": null}}]));
+        assert!(
+            matches!(r, Err(Unmapped::Refused(f)) if f.code == RefusalCode::Invalid && f.message.contains("Only Body"))
+        );
+    }
+
+    #[test]
+    fn a_shape_under_a_body_joins_it_and_gets_none() {
+        // /Table/Ball has a body.
+        let e = mapped(
+            json!([{"op": "create", "parent": "/Table/Ball", "name": "Bump", "components": {"Shape": shape(1)}}]),
+        )
+        .unwrap();
+        assert!(body_rows(&e).is_empty());
+        // Under a body given in the same change.
+        let e = mapped(json!([
+            {"op": "create", "as": "$a", "parent": "/Shelf", "name": "A", "components": {"Shape": shape(1), "Body": {"kind": 0}}},
+            {"op": "create", "parent": "$a", "name": "B", "components": {"Shape": shape(2)}}
+        ]))
+        .unwrap();
+        assert_eq!(body_rows(&e), [Body::STATIC_DEFAULT]);
+    }
+
+    #[test]
+    fn a_model_made_in_one_change_is_one_body_on_its_topmost_object() {
+        let e = mapped(json!([
+            {"op": "create", "as": "$m", "parent": "/Shelf", "name": "Model"},
+            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Shape": shape(1)}},
+            {"op": "create", "parent": "$m", "name": "Leg", "components": {"Shape": shape(3)}}
+        ]))
+        .unwrap();
+        assert_eq!(the_body(&e, 0), Some(Body::DYNAMIC_DEFAULT));
+        assert_eq!((the_body(&e, 1), the_body(&e, 2)), (None, None));
+    }
+
+    #[test]
+    fn a_shape_turned_off_under_a_default_body_is_refused_naming_both() {
+        let r = mapped(json!([
+            {"op": "create", "as": "$m", "parent": "/Shelf", "name": "Model"},
+            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Shape": shape(1)}},
+            {"op": "create", "parent": "$m", "name": "Glow", "components": {"Shape": shape(2), "Body": null}}
+        ]));
+        let Err(Unmapped::Refused(f)) = r else { panic!("{r:?}") };
+        assert_eq!((f.code, f.op), (RefusalCode::Invalid, Some(2)));
+        assert!(f.message.contains("\"Glow\"") && f.message.contains("\"Model\""), "{}", f.message);
+        // Turned off on the model too: each part decides for itself.
+        let e = mapped(json!([
+            {"op": "create", "as": "$m", "parent": "/Shelf", "name": "Model", "components": {"Body": null}},
+            {"op": "create", "parent": "$m", "name": "Seat", "components": {"Shape": shape(1)}},
+            {"op": "create", "parent": "$m", "name": "Glow", "components": {"Shape": shape(2), "Body": null}}
+        ]))
+        .unwrap();
+        assert_eq!((the_body(&e, 0), the_body(&e, 1), the_body(&e, 2)), (None, Some(Body::DYNAMIC_DEFAULT), None));
+    }
+
+    #[test]
+    fn a_body_or_shape_given_in_part_is_filled_from_the_defaults() {
+        let body = |fields: Json| {
+            let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "X", "components": {"Shape": shape(1), "Body": fields}}]))
+                .unwrap();
+            body_rows(&e)
+        };
+        assert_eq!(body(json!({"kind": 2})), [Body::DYNAMIC_DEFAULT]);
+        assert_eq!(body(json!({"friction": 0.25})), [Body { friction: 0.25, ..Body::DYNAMIC_DEFAULT }]);
+        assert_eq!(body(json!({"kind": 0})), [Body::STATIC_DEFAULT]);
+        let e = mapped(json!([{"op": "create", "parent": "/Shelf", "name": "X", "components": {"Shape": shape(1)}}]))
+            .unwrap();
+        let Op::Create { rows, .. } = &e.tx.ops[0] else { panic!() };
+        let s: Shape = bytemuck::pod_read_unaligned(&rows.iter().find(|r| r.component == ids::SHAPE).unwrap().bytes);
+        assert_eq!((s.kind, s.density, s.size), (1, Shape::DEFAULT_DENSITY, [0.1, 0.1, 0.1]));
+    }
+
+    #[test]
+    fn a_shape_added_in_the_same_change_counts_and_one_added_later_doesn_t() {
+        let e = mapped(json!([
+            {"op": "create", "as": "$c", "parent": "/Shelf", "name": "Cube"},
+            {"op": "add", "id": "$c", "component": "Shape", "fields": shape(1)}
+        ]))
+        .unwrap();
+        assert_eq!(the_body(&e, 0), Some(Body::DYNAMIC_DEFAULT));
+        // A Body added in the same change is the author's: no default on top.
+        let e = mapped(json!([
+            {"op": "create", "as": "$c", "parent": "/Shelf", "name": "Cube", "components": {"Shape": shape(1)}},
+            {"op": "add", "id": "$c", "component": "Body", "fields": {"kind": 1}}
+        ]))
+        .unwrap();
+        assert_eq!(body_rows(&e), [Body { kind: 1, ..Body::DYNAMIC_DEFAULT }]);
+        // A later change's add of a Shape to an existing object adds no body.
+        let e = mapped(json!([{"op": "add", "id": "/Shelf", "component": "Shape", "fields": shape(1)}])).unwrap();
+        assert!(body_rows(&e).is_empty());
     }
 }

@@ -1209,6 +1209,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let (hands, claims) = (self.world.hands(), self.world.claims());
         let mut poses = Vec::with_capacity(rows.len());
+        let mut grounds = Vec::with_capacity(rows.len());
         for row in &rows {
             let input = pe_physics::MoverInput {
                 hands: players::own_hands(row, &hands, self.origin),
@@ -1216,6 +1217,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             };
             let ignore = players::ignored(row, &hands, &claims);
             let moved = self.physics.move_player(row.body, &input, &ignore, &pe_physics::PLAYER, self.dt);
+            grounds.push((row.body, self.physics.player_ground(row.body)));
             let back = match &moved {
                 Ok(pose) if pose.position[1] < -players::VOID_DEPTH => self.world.respawn_point(),
                 _ => None,
@@ -1235,6 +1237,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 Err(_) => faults += 1,
             }
         }
+        self.world.write_grounds(&grounds);
         faults + self.world.write_poses(&poses).len() as u64
     }
 
