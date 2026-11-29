@@ -58,10 +58,12 @@ features=${PE_KIT_FEATURES-$({ sed -e 's/#.*//' scripts/friend-kit/features.txt 
 if [[ $features =~ (^|[[:space:],])(pe-app/)?steam-audio-trial($|[[:space:],]) ]]; then
   # A trial kit without the library would run silent with nothing said at build time, and Apache-2.0 4(a) wants the
   # licence and notices beside it (docs/steam-audio-trial.md; @design-reviewer's L1).
-  for need in libphonon.so LICENSE.md THIRDPARTY.md; do
+  # Voice (AV1) needs libopus beside it, as scripts/voice/build-libopus.sh builds it, with its BSD licence and the
+  # build record (coordinator ruling C).
+  for need in libphonon.so LICENSE.md THIRDPARTY.md libopus.so.0 LICENSE-libopus.txt libopus-build.txt; do
     have=
     for f in ${PE_KIT_EXTRA:-}; do [ "$(basename "$f")" != "$need" ] || have=1; done
-    [ -n "$have" ] || { echo "build-linux: the steam-audio-trial kit needs Valve's $need in PE_KIT_EXTRA" >&2; exit 2; }
+    [ -n "$have" ] || { echo "build-linux: the steam-audio-trial kit needs $need in PE_KIT_EXTRA" >&2; exit 2; }
   done
   python3 -B -I scripts/audit_steam_audio_trial.py
 fi

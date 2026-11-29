@@ -45,7 +45,13 @@ pub struct Budget {
     first_sends: VecDeque<(i64, u64)>,
     first_sent_bytes: u64,
     rides: bool,
+    /// The voice guard's state (`voice_on`).
+    voice: bool,
 }
+
+/// The voice guard: voice pauses once the link's queueing delay reaches this, as voice queued that long is late
+/// anyway, and resumes below half. Not `D_guard`, which healthy Wi-Fi crosses (transport.md 3.7).
+pub const D_VOICE_GUARD: Duration = Duration::from_millis(60);
 
 impl Budget {
     pub fn new(p: BudgetParams) -> Self {
@@ -57,6 +63,7 @@ impl Budget {
             first_sends: VecDeque::new(),
             first_sent_bytes: 0,
             rides: true,
+            voice: true,
         }
     }
 
@@ -132,6 +139,17 @@ impl Budget {
         } else if !self.rides && delay < self.p.d_guard / 2 {
             self.rides = true;
         }
+    }
+
+    /// The voice guard (3.7): may voice go out now? Off at `D_VOICE_GUARD` of queueing delay, on again below half.
+    pub fn voice_on(&mut self) -> bool {
+        let delay = self.queueing_delay();
+        if self.voice && delay >= D_VOICE_GUARD {
+            self.voice = false;
+        } else if !self.voice && delay < D_VOICE_GUARD / 2 {
+            self.voice = true;
+        }
+        self.voice
     }
 
     /// The ride gate (4.2): are redundant rides on now?

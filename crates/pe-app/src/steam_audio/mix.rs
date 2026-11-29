@@ -9,6 +9,7 @@ use pe_render::pose::{WorldPose, offset_vec};
 use pe_seams::{Offset, Pos};
 
 use super::phonon::{Orientation, Spatializer, Vec3};
+use super::voicemix::{VOICE_SLOTS, VoiceBus};
 
 pub(super) const RATE: u32 = 48_000;
 pub(super) const BLOCK: usize = 128;
@@ -63,6 +64,8 @@ struct Source {
 
 pub(super) struct Mixer {
     sdk: Spatializer,
+    /// Voice chat's sources (AV1), on binaural effects DIRECT.. DIRECT + VOICE_SLOTS.
+    voice: Option<VoiceBus>,
     voice_cap: usize,
     voices: Vec<Voice>,
     sources: Vec<Source>,
@@ -87,9 +90,10 @@ pub(super) struct Mixer {
 }
 
 impl Mixer {
-    pub fn new(path: &Path, voice_cap: usize, synthetic_count: usize) -> Result<Self, String> {
+    pub fn new(path: &Path, voice_cap: usize, synthetic_count: usize, voice: Option<VoiceBus>) -> Result<Self, String> {
         Ok(Self {
-            sdk: Spatializer::open(path, RATE, BLOCK, DIRECT, voice_cap - DIRECT, 1)?,
+            sdk: Spatializer::open(path, RATE, BLOCK, DIRECT + VOICE_SLOTS, voice_cap - DIRECT, 1)?,
+            voice,
             voice_cap,
             voices: Vec::with_capacity(voice_cap),
             sources: Vec::with_capacity(voice_cap),
@@ -220,6 +224,9 @@ impl Mixer {
         };
         self.sdk.decode(orientation, &mut self.bed, &mut self.wet);
         add(&mut self.stereo, &self.wet);
+        if let Some(voice) = &mut self.voice {
+            voice.render(&self.sdk, listener, &mut self.stereo);
+        }
         self.samples = (self.samples + BLOCK) & (TONE_PERIOD - 1);
     }
 
@@ -342,8 +349,8 @@ mod tests {
     #[ignore = "requires the pinned Steam Audio SDK at PE_STEAM_AUDIO_LIB"]
     fn crowded_impact_mix() {
         let path = std::env::var_os("PE_STEAM_AUDIO_LIB").expect("path to Steam Audio 4.8.1");
-        let path = super::super::verified_library(Path::new(&path)).unwrap();
-        let mut mix = Mixer::new(&path, DEFAULT_VOICE_CAP, 0).unwrap();
+        let pinned = super::super::verified_library(Path::new(&path)).unwrap();
+        let mut mix = Mixer::new(pinned.load_path(), DEFAULT_VOICE_CAP, 0, None).unwrap();
         let at = Pos::ORIGIN.checked_add(Offset([0.0, 0.0, -0.75])).unwrap();
         let listener = WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
         let mut raw_peak = 0.0f32;

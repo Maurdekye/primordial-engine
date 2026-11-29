@@ -1,0 +1,13 @@
+[package]
+name = "pe-voice"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "AV1 in-game voice, device-free: the voice packet, the per-speaker jitter buffer and admission limits (voice-design.md)"
+
+# AV1, @voice-eng owns this crate. Voice is presentation, never simulation input: nothing here
+# depends on the simulation's crates, and the simulation never depends on this one.
+[dependencies]
+# Noise suppression and voice activity (voice-design.md 2): a pure-Rust port of RNNoise, 48 kHz, 10 ms frames.
+nnnoiseless = { version = "=0.5.2", default-features = false }

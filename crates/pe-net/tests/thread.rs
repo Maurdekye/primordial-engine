@@ -351,6 +351,42 @@ fn linked() -> (NetHandle, NetHandle, MemberKey, Vec<NetEvent>) {
     (a, b, kb, a_events)
 }
 
+/// Voice (AV1) goes through the voice end only: never to `poll`. Until an end is taken, arriving voice is dropped
+/// and counted (@shader-reviewer: with and without a `VoiceEnd`).
+#[test]
+fn voice_reaches_only_the_voice_end_never_the_transport() {
+    let (mut a, mut b, kb, _) = linked();
+    let mut vb = b.voice().unwrap().unwrap();
+    assert!(b.voice().unwrap().is_none(), "one voice end");
+    // A has no voice end yet.
+    for i in 0..5u8 {
+        assert!(vb.send(Bytes::from(vec![i; 60])));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(a.poll().is_none(), "voice reached the transport");
+    let mut va = a.voice().unwrap().unwrap();
+    assert_eq!(va.dropped_in(), 5, "dropped and counted while A had no voice end");
+    for i in 0..20u8 {
+        assert!(vb.send(Bytes::from(vec![i; 60])));
+        assert!(va.send(Bytes::from(vec![i; 61])));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
+    assert!(until(|| {
+        while let Some(v) = va.poll() {
+            at_a.push(v);
+        }
+        while let Some(v) = vb.poll() {
+            at_b.push(v);
+        }
+        at_a.len() == 20 && at_b.len() == 20
+    }));
+    assert!(at_a.iter().all(|v| v.from == kb && v.bytes.len() == 60) && at_b.iter().all(|v| v.bytes.len() == 61));
+    assert!(a.poll().is_none() && b.poll().is_none(), "voice reached the transport");
+    assert!(!a.events().iter().chain(b.events().iter()).any(|e| matches!(e, NetEvent::QueueFull { .. })));
+}
+
 /// Whether A sees B's link go down within `until`'s 5 s, printing how long it took.
 fn sees_down(a: &mut NetHandle, kb: MemberKey, mut events: Vec<NetEvent>, how: &str) -> bool {
     let stopped = Instant::now();

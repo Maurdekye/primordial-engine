@@ -1,0 +1,554 @@
+//! The voice thread (AV1; voice-design.md 0, 2, 5): the mic's cpal input stream, the capture chain and encoder, the
+//! remote speakers' jitter buffers and decoders, and the slots the audio callback plays them from.
+//!
+//! It runs for the whole process, across sessions (session.rs): each networked session hands it that session's
+//! `VoiceEnd` at its start and takes it back at its stop, and the mic is open only while it holds one.
+//!
+//! It never touches the simulation thread or its locks (@engine-architect): voice arrives and leaves through pe-net's
+//! `VoiceEnd`, settings come from the local store (read when its generation changes), and the callback is reached
+//! only through rings, atomics and a bounded channel (voicemix.rs). Voice is presentation, never simulation input;
+//! the mic is outside data that no shared logic ever reads.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use pe_app::settings::{Settings, player_key};
+use pe_net::thread::VoiceEnd;
+use pe_seams::MemberKey;
+use pe_voice::capture::{Capture, Rnnoise};
+use pe_voice::packet::{EPOCHS, MAX_OPUS, Source, VoicePacket};
+use pe_voice::ring::{Consumer, Producer, ring};
+use pe_voice::speaker::{Produced, Speaker};
+use pe_voice::{FRAME_SAMPLES, RATE};
+
+use super::VoiceSink;
+use super::opus::{Decoder, Encoder, Libopus};
+use super::voicemix::{SlotMsg, VOICE_SLOTS};
+
+/// How often the thread wakes.
+const TICK: Duration = Duration::from_millis(5);
+/// PCM kept ready ahead of the callback per speaker: two frames (40 ms).
+const AHEAD: usize = 2 * FRAME_SAMPLES;
+/// Each speaker's PCM ring, and the mic's: half a second.
+const RING: usize = RATE as usize / 2;
+/// A speaker silent this long gives up its slot.
+const IDLE_RELEASE: Duration = Duration::from_secs(2);
+/// A remote without a slot and silent this long is dropped with its decoder and jitter buffer (a member who left).
+const FORGET_AFTER: Duration = Duration::from_secs(60);
+/// How often the voice line goes to the log.
+const REPORT_EVERY: Duration = Duration::from_secs(30);
+
+/// Starts voice on `trial`'s mixer: libopus from `PE_LIBOPUS_LIB` or beside the executable (pinned, opus.rs). `None`,
+/// with a line in the log, when there is no library or the bus was taken; the sessions run on without voice.
+pub(crate) fn start(trial: &mut super::AudioTrial, settings: Settings) -> Option<Voice> {
+    let name = if cfg!(windows) { "opus.dll" } else { "libopus.so.0" };
+    let path = std::env::var_os("PE_LIBOPUS_LIB")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().map(|e| e.with_file_name(name)))?;
+    let opus = match Libopus::open(&path) {
+        Ok(o) => o,
+        Err(e) => {
+            pe_app::err!("voice: off ({e})");
+            return None;
+        }
+    };
+    let sink = trial.voice_sink()?;
+    match Voice::start(opus, sink, settings) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            pe_app::err!("voice: off (the thread did not start: {e})");
+            None
+        }
+    }
+}
+
+/// The running voice thread; dropping it stops the thread and the mic.
+pub(crate) struct Voice {
+    stop: Arc<AtomicBool>,
+    ends: Sender<Option<VoiceEnd>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Voice {
+    pub(crate) fn start(opus: Libopus, sink: VoiceSink, settings: Settings) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (ends, ends_rx) = channel();
+        let thread = std::thread::Builder::new().name("pe-voice".into()).spawn(move || {
+            let mut state = State::new(opus, ends_rx, sink, settings);
+            while !flag.load(Ordering::Relaxed) {
+                state.tick();
+                std::thread::sleep(TICK);
+            }
+            state.report();
+        })?;
+        Ok(Self { stop, ends, thread: Some(thread) })
+    }
+
+    /// What each session calls with its voice end at its start, and with `None` at its stop (session.rs).
+    pub(crate) fn attacher(&self) -> pe_app::session::VoiceAttach {
+        let ends = self.ends.clone();
+        Arc::new(move |end| {
+            let _ = ends.send(end);
+        })
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Remote {
+    speaker: Speaker<Decoder>,
+    slot: Option<usize>,
+    pcm: Option<Producer>,
+    gain: Arc<AtomicU32>,
+    last_audio: Instant,
+    /// The last packet from this member; a remote silent for `FORGET_AFTER` without a slot is dropped.
+    last_heard: Instant,
+    /// It wanted a slot while all were taken: what its buffer holds by then is stale.
+    waited: bool,
+}
+
+struct Mic {
+    /// Built on this thread and kept here: cpal's streams aren't `Send` on every host. Dropping it closes the mic.
+    _stream: cpal::Stream,
+    samples: Consumer,
+    rate: u32,
+}
+
+struct State {
+    opus: Libopus,
+    /// The running session's voice end; `None` between sessions and in a world alone.
+    end: Option<VoiceEnd>,
+    ends: Receiver<Option<VoiceEnd>>,
+    /// Slots of the last session's speakers, still to be released on the bus.
+    releasing: Vec<usize>,
+    sink: VoiceSink,
+    settings: Settings,
+    seen: u64,
+    start: Instant,
+    mic: Option<Mic>,
+    mic_wanted: bool,
+    capture: Capture<Rnnoise>,
+    encoder: Option<Encoder>,
+    epoch: u8,
+    resample: Resample,
+    scratch: Vec<f32>,
+    mono: Vec<f32>,
+    remotes: BTreeMap<MemberKey, Remote>,
+    free: Vec<usize>,
+    frame: Box<[f32; FRAME_SAMPLES]>,
+    packet: Box<[u8; MAX_OPUS]>,
+    wire: Vec<u8>,
+    last_report: Instant,
+    sent: u64,
+    received: u64,
+    mic_errors: u64,
+}
+
+impl State {
+    fn new(opus: Libopus, ends: Receiver<Option<VoiceEnd>>, sink: VoiceSink, settings: Settings) -> Self {
+        let now = Instant::now();
+        Self {
+            opus,
+            end: None,
+            ends,
+            releasing: Vec::with_capacity(VOICE_SLOTS),
+            sink,
+            settings,
+            seen: u64::MAX,
+            start: now,
+            mic: None,
+            mic_wanted: true,
+            capture: Capture::new(Rnnoise::default()),
+            encoder: None,
+            epoch: 0,
+            resample: Resample::new(RATE),
+            scratch: Vec::with_capacity(RING),
+            mono: Vec::with_capacity(RING),
+            remotes: BTreeMap::new(),
+            free: (0..VOICE_SLOTS).rev().collect(),
+            frame: Box::new([0.0; FRAME_SAMPLES]),
+            packet: Box::new([0; MAX_OPUS]),
+            wire: Vec::with_capacity(pe_voice::packet::MAX_PACKET),
+            last_report: now,
+            sent: 0,
+            received: 0,
+            mic_errors: 0,
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+
+    fn tick(&mut self) {
+        while self.sink.returns.try_recv().is_ok() {} // released slots, freed here
+        while let Ok(end) = self.ends.try_recv() {
+            self.switch(end);
+        }
+        let (slots, free) = (&self.sink.slots, &mut self.free);
+        self.releasing.retain(|&slot| {
+            let sent = slots.try_send(SlotMsg::Release { slot }).is_ok();
+            if sent {
+                free.push(slot);
+            }
+            !sent
+        });
+        self.read_settings();
+        self.run_mic();
+        self.take_voice();
+        self.play();
+        if self.last_report.elapsed() >= REPORT_EVERY {
+            self.report();
+            self.last_report = Instant::now();
+        }
+    }
+
+    /// A session handed over its end, or took it back: the last session's speakers go, with their slots.
+    fn switch(&mut self, end: Option<VoiceEnd>) {
+        if self.end.is_some() {
+            self.report();
+        }
+        for remote in std::mem::take(&mut self.remotes).into_values() {
+            if let Some(slot) = remote.slot {
+                self.releasing.push(slot);
+            }
+        }
+        self.end = end;
+    }
+
+    fn read_settings(&mut self) {
+        let generation = self.settings.generation();
+        if generation == self.seen {
+            return;
+        }
+        self.seen = generation;
+        let s = &self.settings;
+        self.mic_wanted = s.get_bool("voice.mic").unwrap_or(true);
+        self.capture.set_gain_db(s.get_int("voice.mic_gain_db").unwrap_or(0) as f32);
+        self.capture.denoise_mut().clean = s.get_bool("voice.noise_suppression").unwrap_or(true);
+        let bus = s.get_int("voice.volume").unwrap_or(100) as f32 / 100.0;
+        self.sink.bus_gain.store(bus.to_bits(), Ordering::Relaxed);
+        for (member, remote) in &self.remotes {
+            remote.gain.store(player_gain(s, member).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// The mic: open while `voice.mic` is on and a session holds voice, closed (the OS's mic light off) otherwise. Each
+    /// opening is a new epoch, so receivers start a new talkspurt.
+    fn run_mic(&mut self) {
+        match (self.mic_wanted && self.end.is_some(), self.mic.is_some()) {
+            (true, false) => match open_mic(self.settings.get("voice.input_device")) {
+                Ok(mic) => {
+                    self.resample = Resample::new(mic.rate);
+                    self.capture = Capture::new(Rnnoise::default());
+                    self.seen = u64::MAX; // re-apply gain and push-to-talk to the new chain
+                    self.epoch = (self.epoch + 1) % EPOCHS;
+                    self.encoder = self.opus.encoder().map_err(|e| pe_app::err!("voice: {e}")).ok();
+                    self.mic = Some(mic);
+                }
+                Err(e) => {
+                    self.mic_errors += 1;
+                    if self.mic_errors == 1 {
+                        pe_app::err!("voice: no microphone ({e}); voice receives only");
+                    }
+                    self.mic_wanted = false;
+                }
+            },
+            (false, true) => self.mic = None,
+            _ => {}
+        }
+        let Some(mic) = &self.mic else { return };
+        self.scratch.resize(mic.samples.len(), 0.0);
+        let n = mic.samples.pop(&mut self.scratch);
+        self.scratch.truncate(n);
+        // The callback already mixed down to mono; resample to 48 kHz if the device runs at another rate.
+        self.mono.clear();
+        self.resample.run(&self.scratch, &mut self.mono);
+        let (epoch, encoder, packet, wire, end, sent) =
+            (self.epoch, &mut self.encoder, &mut self.packet, &mut self.wire, &mut self.end, &mut self.sent);
+        let (Some(encoder), Some(end)) = (encoder, end) else { return };
+        self.capture.push(&self.mono, |frame| {
+            let Some(len) = encoder.encode(frame.pcm, packet) else { return };
+            wire.clear();
+            VoicePacket { source: Source::Mic, epoch, frame: frame.index, opus: &packet[..len] }.write(wire);
+            if end.send(Bytes::copy_from_slice(wire)) {
+                *sent += 1;
+            }
+        });
+    }
+
+    fn take_voice(&mut self) {
+        let now = self.now_ns();
+        let Some(end) = self.end.as_mut() else { return };
+        while let Some(v) = end.poll() {
+            self.received += 1;
+            if !self.remotes.contains_key(&v.from) {
+                let Ok(decoder) = self.opus.decoder() else { continue };
+                let gain = Arc::new(AtomicU32::new(player_gain(&self.settings, &v.from).to_bits()));
+                let remote = Remote {
+                    speaker: Speaker::new(now, Source::Mic, decoder),
+                    slot: None,
+                    pcm: None,
+                    gain,
+                    last_audio: Instant::now(),
+                    last_heard: Instant::now(),
+                    waited: false,
+                };
+                self.remotes.insert(v.from, remote);
+            }
+            let remote = self.remotes.get_mut(&v.from).expect("inserted above");
+            remote.last_heard = Instant::now();
+            let _ = remote.speaker.receive(now, &v.bytes);
+        }
+        self.remotes.retain(|_, r| r.slot.is_some() || r.last_heard.elapsed() < FORGET_AFTER);
+    }
+
+    /// Keeps each speaker's ring `AHEAD` ahead of the callback, and assigns and releases slots.
+    fn play(&mut self) {
+        let now = self.now_ns();
+        for (member, remote) in &mut self.remotes {
+            if remote.slot.is_none() && remote.speaker.jitter().active() {
+                let Some(slot) = self.free.pop() else {
+                    remote.waited = true;
+                    continue;
+                };
+                if std::mem::take(&mut remote.waited) {
+                    // Its buffer filled while no slot pulled it: start from its next packet instead of playing
+                    // stale frames.
+                    remote.speaker.restart();
+                }
+                let (producer, consumer) = ring(RING);
+                let msg = SlotMsg::Assign { slot, member: *member, pcm: consumer, gain: remote.gain.clone() };
+                if self.sink.slots.try_send(msg).is_err() {
+                    self.free.push(slot);
+                    continue;
+                }
+                remote.slot = Some(slot);
+                remote.pcm = Some(producer);
+                // The idle release counts from here, or a restarted speaker loses its slot at once.
+                remote.last_audio = Instant::now();
+            }
+            let Some(pcm) = &remote.pcm else { continue };
+            while pcm.len() < AHEAD {
+                if remote.speaker.next_frame(now, &mut self.frame) == Produced::Audio {
+                    remote.last_audio = Instant::now();
+                }
+                pcm.push(&self.frame[..]);
+            }
+            if !remote.speaker.jitter().active() && remote.last_audio.elapsed() >= IDLE_RELEASE {
+                let slot = remote.slot.take().expect("has a ring, so a slot");
+                if self.sink.slots.try_send(SlotMsg::Release { slot }).is_ok() {
+                    self.free.push(slot);
+                    remote.pcm = None;
+                } else {
+                    remote.slot = Some(slot);
+                }
+            }
+        }
+    }
+
+    fn report(&self) {
+        let mut line = format!(
+            "voice: libopus {} mic={} epoch={} sent={} received={} dropped_out={} dropped_in={} speakers={}",
+            self.opus.version(),
+            self.mic.is_some(),
+            self.epoch,
+            self.sent,
+            self.received,
+            self.end.as_ref().map_or(0, |e| e.dropped_out),
+            self.end.as_ref().map_or(0, VoiceEnd::dropped_in),
+            self.remotes.len()
+        );
+        for (member, r) in &self.remotes {
+            let j = r.speaker.jitter().stats;
+            let l = r.speaker.limits();
+            line.push_str(&format!(
+                " | {:02x}{:02x}: target_ms={} played={} fec={} concealed={} late={} skipped={} inserted={} \
+                 talkspurts={} refused={}/{}/{} panics={}",
+                member.0[0],
+                member.0[1],
+                r.speaker.jitter().target_ns() / 1_000_000,
+                j.played,
+                j.fec,
+                j.concealed,
+                j.late,
+                j.skipped,
+                j.inserted,
+                j.talkspurts,
+                l.refused_rate,
+                l.refused_size,
+                l.refused_decode,
+                r.speaker.stats.decoder_panics
+            ));
+        }
+        pe_app::out!("{line}");
+    }
+}
+
+/// A player's gain: their volume, or nothing when muted.
+fn player_gain(s: &Settings, member: &MemberKey) -> f32 {
+    if s.get_bool(&player_key(&member.0, "muted")).unwrap_or(false) {
+        return 0.0;
+    }
+    s.get_int(&player_key(&member.0, "volume")).unwrap_or(100) as f32 / 100.0
+}
+
+/// Opens the input device (`voice.input_device`, or the system default) at 48 kHz if it can, else at its own rate.
+/// The callback mixes down to mono and only copies into the ring.
+fn open_mic(device: Option<pe_app::settings::SettingValue>) -> Result<Mic, String> {
+    let host = cpal::default_host();
+    let named = match device {
+        Some(pe_app::settings::SettingValue::Text(name)) if !name.is_empty() => Some(name),
+        _ => None,
+    };
+    let device = match &named {
+        Some(name) => host
+            .input_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.description().is_ok_and(|desc| desc.name() == name))
+            .ok_or_else(|| format!("no input device {name:?}"))?,
+        None => host.default_input_device().ok_or("no default input device")?,
+    };
+    let ranges: Vec<_> = device.supported_input_configs().map_err(|e| e.to_string())?.collect();
+    let pick = ranges
+        .iter()
+        .filter(|r| matches!(r.sample_format(), cpal::SampleFormat::F32 | cpal::SampleFormat::I16))
+        .find(|r| r.min_sample_rate() <= RATE && r.max_sample_rate() >= RATE)
+        .map(|r| r.with_sample_rate(RATE))
+        .or_else(|| {
+            // No 48 kHz: the lowest rate above it, since the resampler has no low-pass and a far higher rate aliases
+            // more; else the highest below it.
+            let ok = ranges
+                .iter()
+                .filter(|r| matches!(r.sample_format(), cpal::SampleFormat::F32 | cpal::SampleFormat::I16));
+            ok.clone()
+                .filter(|r| r.min_sample_rate() > RATE)
+                .min_by_key(|r| r.min_sample_rate())
+                .map(|r| r.with_sample_rate(r.min_sample_rate()))
+                .or_else(|| ok.max_by_key(|r| r.max_sample_rate()).map(|r| r.with_max_sample_rate()))
+        })
+        .ok_or("the input device has no float or 16-bit format")?;
+    let format = pick.sample_format();
+    let config = pick.config();
+    let channels = usize::from(config.channels);
+    let rate = config.sample_rate;
+    let (producer, consumer) = ring(RING);
+    let stream = match format {
+        cpal::SampleFormat::F32 => input_stream::<f32>(&device, config, producer, channels)?,
+        cpal::SampleFormat::I16 => input_stream::<i16>(&device, config, producer, channels)?,
+        _ => unreachable!("filtered above"),
+    };
+    stream.play().map_err(|e| e.to_string())?;
+    pe_app::out!("voice: mic open, {} Hz, {channels} channel(s), {format:?}", rate);
+    Ok(Mic { _stream: stream, samples: consumer, rate })
+}
+
+fn input_stream<T: cpal::SizedSample>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    producer: Producer,
+    channels: usize,
+) -> Result<cpal::Stream, String>
+where
+    f32: cpal::FromSample<T>,
+{
+    // A fixed buffer for the mixed-down block: the callback never allocates after its first call.
+    let mut mono = vec![0f32; 4096];
+    device
+        .build_input_stream::<T, _, _>(
+            config,
+            move |data: &[T], _| {
+                for chunk in data.chunks(channels * mono.len()) {
+                    let frames = chunk.len() / channels;
+                    for (i, frame) in chunk.chunks_exact(channels).enumerate() {
+                        let sum: f32 = frame.iter().map(|&s| <f32 as cpal::FromSample<T>>::from_sample_(s)).sum();
+                        mono[i] = sum / channels as f32;
+                    }
+                    producer.push(&mono[..frames]);
+                }
+            },
+            |e| pe_app::err!("voice: mic stream error: {e}"),
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// A small resampler to 48 kHz for a mic that won't open at 48 kHz (44.1 kHz, typically): cubic Hermite
+/// interpolation, which is enough for voice going into Opus.
+struct Resample {
+    step: f64,
+    pos: f64,
+    hist: [f32; 4],
+}
+
+impl Resample {
+    fn new(from: u32) -> Self {
+        Self { step: f64::from(from) / f64::from(RATE), pos: 0.0, hist: [0.0; 4] }
+    }
+
+    fn run(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if (self.step - 1.0).abs() < 1e-12 {
+            out.extend_from_slice(input);
+            return;
+        }
+        for &x in input {
+            self.hist = [self.hist[1], self.hist[2], self.hist[3], x];
+            while self.pos < 1.0 {
+                let t = self.pos as f32;
+                let [y0, y1, y2, y3] = self.hist;
+                let c1 = 0.5 * (y2 - y0);
+                let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                out.push(((c3 * t + c2) * t + c1) * t + y1);
+                self.pos += self.step;
+            }
+            self.pos -= 1.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampling_44k1_to_48k_keeps_length_and_tone() {
+        let mut r = Resample::new(44_100);
+        let input: Vec<f32> =
+            (0..44_100).map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / 44_100.0).sin()).collect();
+        let mut out = Vec::new();
+        r.run(&input, &mut out);
+        assert!((out.len() as i64 - 48_000).abs() <= 2, "{} samples", out.len());
+        // Compare with the ideal 48 kHz tone, one sample of delay allowed for the interpolator.
+        let err: f32 = (2_000..40_000)
+            .map(|i| {
+                let ideal = (std::f32::consts::TAU * 440.0 * (i as f32 - 48_000.0 / 44_100.0 * 2.0) / 48_000.0).sin();
+                (out[i] - ideal).powi(2)
+            })
+            .sum::<f32>()
+            / 38_000.0;
+        assert!(err < 1e-3, "mean square error {err}");
+    }
+
+    #[test]
+    fn at_48k_nothing_changes() {
+        let mut r = Resample::new(48_000);
+        let mut out = Vec::new();
+        r.run(&[1.0, 2.0, 3.0], &mut out);
+        assert_eq!(out, [1.0, 2.0, 3.0]);
+    }
+}

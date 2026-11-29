@@ -51,6 +51,7 @@ pub mod scripted;
 pub mod scripts;
 pub mod session;
 pub mod sessions_page;
+pub mod settings;
 pub mod shown;
 pub mod sim;
 pub mod slow;

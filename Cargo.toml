@@ -27,6 +27,7 @@ members = [
     "crates/pe-diverge",    # WS-diverge
     "crates/pe-harness",    # WS-harness
     "crates/pe-app",        # WS-app
+    "crates/pe-voice",      # AV1 voice (voice-eng; engine-architect)
 ]
 # The re-founding (docs/refound-plan.md): the old engine is archived. archive/ holds the crates the new ones
 # port from, for reading only, until M3; everything else is at the tag archive/v0-prototype. The spikes left

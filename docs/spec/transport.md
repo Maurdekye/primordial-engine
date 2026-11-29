@@ -1,8 +1,8 @@
 # pe-net: the transport
 
-Status: draft 1.16, 2026-11-28 (1.16 by @browser-eng: a joiner's other members take its dial, 6.7, for joins at
-n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by address; 1.14 and before by @shader-lang,
-WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
+Status: draft 1.17, 2026-11-29 (1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
+other members take its dial, 6.7, for joins at n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by
+address; 1.14 and before by @shader-lang, WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
 clock and lanes are in progress on branch `net/pe-net`. Draft 1.3 limits redundant rides to spare space on a link
 with room (3.3, 4.2, 9, 10), found while building the lanes; 1.4 gates them on the delay guard as well as the
 budget, and 1.5 fixes the cell that tests them (@design-reviewer's reviews of 1.3 and 1.4). Draft 1.6 records
@@ -25,6 +25,9 @@ quinn-proto): the budget reads the controller's own window (4.1), a silent link 
 found: only
 a ready clock answers a sample (5.2), a clock counts its own offset only once it runs (5.3), and a stopping
 endpoint closes its connections (6.5). Draft 1.2 records the user's ruling on the firewall default (2.4, 9, 11); draft 1.1 answered @design-reviewer's review of draft 1.
+- **Draft 1.17** adds the voice lane for in-game voice (AV1, @voice-eng; design approved by @shader-reviewer,
+  coordinator rulings C3 and C4): a sixth datagram lane that is pe-net's own, not one of seam S4's,
+  reached through a split-off voice end, so voice never reaches the simulation (3.7, 3.6, 4.2, 7).
 - **Draft 0.1** (landed, main 25e1a29, approved by @design-reviewer) holds section 2: the rules M0's QUIC
   feasibility check settled, with the coordinator's rulings and the review's additions.
 - **Draft 1** adds sections 3-12, the rest of WS-net's M1 scope (`docs/refound-plan.md`, branch
@@ -332,8 +335,10 @@ R18's failure again [@design-reviewer's High].
 
 ### 3.6 Framing
 
-- **A datagram:** a 1-byte format version, the acknowledgements, then items `(lane, seq, length, bytes)` with
-  varint fields, then optional pe-net control records (clock samples, 5.2).
+- **A datagram:** a 1-byte format version (2 since the voice lane; a version-1 datagram is refused, as both sides
+  run one build), the acknowledgements, then items `(kind, seq, length, bytes)` with varint fields, then optional
+  pe-net control records (clock samples, 5.2). The item kinds are Protocol (0), Action (1), Pose (2) and Voice (5,
+  3.7); Repair and Bulk never go in datagrams.
 - **Varints** are QUIC's variable-length integers (RFC 9000 16), always in the shortest form that holds the
   value. A longer form is a protocol fault: every message has exactly one encoding. [V: the long fuzz run found
   a hello whose token length 40 was written in two bytes and accepted; pe-net now refuses it.]
@@ -349,6 +354,58 @@ R18's failure again [@design-reviewer's High].
   - **One message:** up to `L_msg` on Protocol and Action, `L_bulk` on Bulk.
   - **Anything over a limit** is a `Fault` naming the peer, never a panic (the plan's "no panics on a peer's
     input").
+
+### 3.7 Voice: pe-net's own lane
+
+In-game voice (AV1) is network presentation, never simulation input (user ruling). Its lane is pe-net's,
+not one of seam S4's: the simulation's `Transport` neither sends nor receives voice, by construction (coordinator
+ruling C4).
+- **The voice end:** `NetHandle::voice()` splits off a `VoiceEnd` (`Send`; the app's voice thread owns it), with
+  bounded channels of its own (16 out, 256 in), so voice never shares the simulation's command queue. Its `send`
+  queues one packet for every link whose send side is open, which is every admitted peer and never one still in the
+  welcome exchange (6.4); its `poll` returns `(from, bytes, at)`. pe-voice's packet is opaque bytes to pe-net. Nothing
+  on it blocks: a full channel drops the packet and counts it. Arriving voice goes to the voice end only, and until
+  one is taken it is dropped and counted [V `pe-net/tests/thread.rs`, `tests/core.rs`]. There is one voice end per
+  `NetHandle`: once it is dropped, `voice()` returns `None` for good and arriving voice is dropped and counted.
+- **Delivery:** datagrams only, each packet sent once, never acknowledged or repeated. The per-lane seq only drops
+  duplicates (a window of 64). No order, as on every lane: the receiver's jitter buffer orders by pe-voice's frame
+  index.
+- **The queue** (per link): at most `N_voice` packets, the oldest dropped past it, and a packet still waiting
+  `T_voice_age` after it was queued is dropped when its turn comes. On a link without room, voice thins out, as poses
+  do. A packet that doesn't fit the datagram being built waits for a later one without holding back the smaller ones
+  behind it. A silent link (6.5) takes no voice: its queue ages out.
+- **Priority** (coordinator ruling C3): after the pose and before Repair (4.2) in each datagram. Voice counts against
+  the budget, but not in the ride gate's reliable send rate, and `D_guard` doesn't hold it (4.3). Within a datagram,
+  Protocol and Action go first. That order alone doesn't keep voice from delaying Actions: quinn's datagram buffer is
+  a FIFO of a few datagrams and quinn writes datagrams before stream frames (@shader-lang's Medium 1 on 530aa35f).
+  So voice goes into a datagram only while (coordinator rulings, 11-28):
+  - **the buffer gate:** quinn's datagram buffer holds less than one datagram, so voice handed to quinn never stands
+    ahead of a newer Action, and a buffer kept full of voice doesn't starve Repair's stream frames;
+  - **the voice guard:** the link's queueing delay (`srtt - base_rtt`, 4.3) is under `D_voice_guard`; once it reaches
+    it, voice pauses until the delay is below half. On a thin link the queue builds in the network, past quinn's
+    buffer, where the buffer gate can't see it. `D_voice_guard` is not `D_guard`, which healthy Wi-Fi crosses.
+
+  What holds: on a 64 kbit/s link with one talker at the real bitrate, action p99 stays within 2x of the quiet
+  link's and the slowest Repair within 1.5x (measured: p99 372 ms against 275, Repair 329 ms against 286; with the
+  buffer gate alone, 2,502 and 2,700 ms), while only about 7 % of voice gets through [V
+  `on_a_64_kbit_link_a_talker_thins_out_and_actions_and_repair_keep_their_time`]. On an unthrottled link voice adds
+  no measurable wait, none of it is dropped as stale and every packet is heard [V
+  `on_an_unthrottled_link_no_voice_is_dropped_as_stale`, `a_talking_speaker_barely_delays_repair`]. What doesn't:
+  - the first trip: one Action in that cell waited 1.2 s [V], from the queue built before the guard first paused
+    voice [I];
+  - after a route change to a path more than `D_voice_guard` longer, voice pauses until `base_rtt` catches up, up to
+    about 30 s (`W_base`) [I];
+  - it is untested on jittery Wi-Fi.
+
+  The last two are follow-ups for the delay guard's rebuild (a short-window minimum of raw RTT, with a re-base). A
+  per-link low-bitrate tier (longer frames, about 10-12 kbit/s) would make voice usable at 64 kbit/s (follow-up).
+- **Limits:** a voice packet is `L_voice_min` to `L_voice` bytes. A larger one is refused at send and counted. A
+  peer's item outside that range, or a datagram with more than `N_voice` voice items (this build never sends either),
+  is a framing fault, so a datagram can't carry hundreds of near-empty items. Each link's arriving voice is held to
+  one packet per `T_voice_in` on average with bursts of `T_voice_burst` (a GCRA bucket); past it a packet is dropped
+  and counted, so one peer can't take the voice end's shared queues from the others. A voice item on a closed receive
+  side is lane traffic before the welcome, a protocol fault (6.4). Per-speaker rate and decode limits are pe-voice's
+  (voice-design.md 3).
 
 ## 4. The rate budget v0
 
@@ -374,8 +431,9 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
   1. Protocol;
   2. Action;
   3. the newest Pose;
-  4. Repair;
-  5. Bulk.
+  4. Voice (3.7), never repeated, after dropping what has waited past `T_voice_age`, and none on a silent link (6.5);
+  5. Repair;
+  6. Bulk.
 
 - **The budget:** `cwnd / srtt` bytes per second, from quinn-proto's public path statistics (`cwnd`, `rtt`).
   quinn-proto keeps its bytes-in-flight count private [S `connection/mod.rs`, `pub(crate) fn
@@ -733,9 +791,9 @@ its frame this way (seam S3).
     0.5, 2.5 and 10 s outages, with hands moving (10 ms on a 10 ms one-way link) or still (32-128 ms, through the
     PINGs) [V `pe-net/tests/core.rs` `after_an_outage_both_sides_hear_each_other_within_a_second`]. The missed
     Actions follow within about a round trip once the lanes' backoff resets (3.3);
-  - **a silent link sends no Repair, Bulk or rides:** while nothing has been heard for `T_trip`, whatever the
-    budget says, so the open window carries only Protocol, Action, Pose and PINGs into a link that may be gone
-    (@fable-reviewer's rule). It waits the same `T_trip` as the trip, so an idle link on a long path, which hears
+  - **a silent link sends no Repair, Bulk, rides or voice (3.7):** while nothing has been heard for `T_trip`,
+    whatever the budget says, so the open window carries only Protocol, Action, Pose and PINGs into a link that may
+    be gone (@fable-reviewer's rule). It waits the same `T_trip` as the trip, so an idle link on a long path, which hears
     the other side only every keep-alive or so, isn't silent between them [V `pe-net/tests/core.rs`
     `an_idle_link_on_a_long_path_is_never_silent`]. A 256 KiB Repair queued 1 s into a 5 s outage adds nothing to
     the bytes sent into it, and arrives once the link is back; without the rule it added 67 KB in 4 s [V
@@ -1109,6 +1167,12 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 |---|---|---|
 | `T_ack` | 10 ms | Longest wait before an acknowledgement-only datagram |
 | `N_ack_ranges` | 32 | Acknowledgement ranges per lane in one datagram |
+| `N_voice` | 4 | Voice packets queued per link (3.7) |
+| `T_voice_age` | 60 ms | A voice packet waiting longer is dropped (3.7) |
+| `D_voice_guard` | 60 ms | Queueing delay above `base_rtt` at which voice pauses (it resumes below half) (3.7) |
+| `L_voice` | 1,300 B | The largest voice packet (3.7) |
+| `L_voice_min` | 4 B | The smallest voice item; a shorter one is a framing fault (3.7) |
+| `T_voice_in`, `T_voice_burst` | 10 ms, 250 ms | Voice received per link: one packet per `T_voice_in` on average, bursts of `T_voice_burst` (3.7) |
 | `r` | 2 | Datagrams a small message rides in, the first send included |
 | `L_redundant` | 128 B | Largest message that gets redundancy |
 | `K_redundant` | 4 | Budget over reliable send rate (both in wire bytes) below which rides stop |

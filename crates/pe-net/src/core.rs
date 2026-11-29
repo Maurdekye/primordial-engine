@@ -272,6 +272,18 @@ const R_RDV: u32 = 64;
 /// The most mesh and rendezvous dials (addresses) queued or under way at once (6.7).
 const MAX_RDV_DIALS: usize = 64;
 
+/// A voice packet from a peer (AV1): pe-voice's bytes, which pe-net never decodes. It goes to the voice end only,
+/// never to the simulation's `Transport::poll` (voice is presentation, never simulation input).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceReceived {
+    pub from: PeerId,
+    pub bytes: Bytes,
+    pub at: HostTime,
+}
+
+/// Voice packets held for the voice end: about 1.3 s of 8 speakers. Past it the oldest is dropped and counted.
+pub const VOICE_IN_CAP: usize = 512;
+
 /// The sans-IO core.
 pub struct Core {
     cfg: Config,
@@ -291,6 +303,10 @@ pub struct Core {
     redials: BTreeMap<PeerId, Redial>,
     out: VecDeque<Transmit>,
     received: VecDeque<Received>,
+    /// Voice in, for the voice end only.
+    voice_in: VecDeque<VoiceReceived>,
+    /// Voice packets dropped because nobody took them in time (`VOICE_IN_CAP`).
+    pub voice_in_dropped: u64,
     events: Vec<NetEvent>,
     lifecycle: VecDeque<Lifecycle>,
     /// quinn counts time in `Instant`s: `base` stands for `origin`, set by the first call.
@@ -402,6 +418,8 @@ impl Core {
             dials: Vec::new(),
             out: VecDeque::new(),
             received: VecDeque::new(),
+            voice_in: VecDeque::new(),
+            voice_in_dropped: 0,
             events: Vec::new(),
             lifecycle: VecDeque::new(),
             base: Instant::now(),
@@ -880,6 +898,13 @@ impl Core {
                         for (lane, bytes) in inc.messages {
                             self.received.push_back(Received { from, lane, bytes, at: now });
                         }
+                        for bytes in inc.voice {
+                            if self.voice_in.len() >= VOICE_IN_CAP {
+                                self.voice_in.pop_front();
+                                self.voice_in_dropped += 1;
+                            }
+                            self.voice_in.push_back(VoiceReceived { from, bytes, at: now });
+                        }
                         for ctl in inc.control {
                             match ctl {
                                 // Only a ready clock answers (5.2): a converging one's session time is still
@@ -953,8 +978,8 @@ impl Core {
         c.budget.observe(now, st.rtt, st.rtt, cwnd);
         c.link.set_rtt(st.rtt, st.rtt.saturating_sub(st.min_rtt).max(st.rtt / 8));
         // A link that has heard nothing for `T_trip` = max(t_trip, 3 x srtt), the outage probe's own wait, may be out
-        // (6.5): it sends no Repair, Bulk or rides, whatever the budget says, so an outage probe's open window carries
-        // only Protocol, Action, Pose and PINGs into it.
+        // (6.5): it sends no Repair, Bulk, rides or voice, whatever the budget says, so an outage probe's open window
+        // carries only Protocol, Action, Pose and PINGs into it.
         let silent = self.cfg.t_trip.is_some_and(|t| now >= c.heard_at.plus(t.max(st.rtt * 3)));
         // The delay guard (4.3), for Bulk.
         let low = c.budget.low_lanes_may_send() && !silent;
@@ -970,6 +995,15 @@ impl Core {
                     break;
                 }
                 let rides = c.budget.rides_on(now) && !silent;
+                // Voice goes in only while quinn's datagram buffer holds less than one datagram, so voice already
+                // handed to quinn never stands ahead of a newer Action, and stream frames (Repair) aren't starved by
+                // a buffer kept full of voice: quinn's buffer is a FIFO and it writes datagrams before streams
+                // (@shader-lang's Medium 1; coordinator ruling, 11-28). None on a silent link either (6.5, Low 1);
+                // what is queued ages out (`T_voice_age`).
+                // The voice guard (budget.rs) also pauses it while the link holds a standing queue: on a thin link the
+                // queue builds in the network, past quinn's buffer, where the gate above can't see it.
+                let held = (self.cfg.n_dgram_buf * MIN_DGRAM).saturating_sub(space);
+                c.link.set_voice_gate(!silent && held < max_size && c.budget.voice_on());
                 let Some(d) = c.link.poll_datagram(now, max, rides) else { break };
                 let first = c.link.first_sent_wire - c.first_sent_seen;
                 if first > 0 {
@@ -1220,6 +1254,43 @@ impl Core {
             }
             k => fault(c, t, Some(peer), &mut self.lifecycle, format!("unknown stream kind {k}")),
         }
+    }
+
+    /// Queue one voice packet for every link whose send side is open: every admitted peer, never one still in the
+    /// welcome exchange (6.4). One encode serves every link; each link's own queue decides what fits (lanes.rs
+    /// `send_voice`). A packet too large for a link's datagrams is dropped for that link and counted there
+    /// (`voice_dropped_large`).
+    pub fn send_voice(&mut self, now: HostTime, bytes: Bytes) {
+        for c in self.conns.values_mut().filter(|c| c.peer.is_some() && c.open_send) {
+            let max = c.q.datagrams().max_size().unwrap_or(MIN_DGRAM);
+            let _ = c.link.send_voice(now, bytes.clone(), max);
+        }
+        self.dirty = true;
+    }
+
+    /// The next voice packet that arrived, for the voice end.
+    pub fn poll_voice(&mut self) -> Option<VoiceReceived> {
+        self.voice_in.pop_front()
+    }
+
+    /// Per peer: voice packets sent, dropped from a full queue, dropped as stale, refused as too large; received
+    /// duplicates, and received ones dropped past the link's voice rate.
+    pub fn voice_counters(&self) -> Vec<(PeerId, [u64; 6])> {
+        self.conns
+            .values()
+            .filter_map(|c| {
+                let l = &c.link;
+                let n = [
+                    l.voice_sent,
+                    l.voice_dropped_full,
+                    l.voice_dropped_stale,
+                    l.voice_dropped_large,
+                    l.voice_dropped_dup,
+                    l.voice_dropped_rate,
+                ];
+                Some((c.peer?, n))
+            })
+            .collect()
     }
 
     /// Test and fuzz hook (feature `testing`): send `record`, a stream kind byte and its body, to `peer` as is.

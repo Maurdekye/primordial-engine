@@ -3,11 +3,15 @@
 mod events;
 pub(crate) mod headless;
 mod mix;
+mod opus;
 mod phonon;
+mod pinned;
+pub(crate) mod voice;
+pub(crate) mod voicemix;
 
 use std::error::Error;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +22,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use pe_render::counters::{Histogram, Summary};
 use pe_render::pose::WorldPose;
 use pe_render::present::Presenter;
-use sha2::{Digest, Sha256};
 
 use self::events::{Listener, Publisher};
 use self::mix::{BLOCK, DEFAULT_VOICE_CAP, DIRECT, Impact, MAX_VOICES, Mixer, RATE, output_sample};
@@ -37,6 +40,7 @@ pub(crate) struct PublishAudio {
     impacts: SyncSender<Impact>,
     fixture: bool,
     report: Arc<StreamCounters>,
+    mouths: voicemix::Mouths,
 }
 
 impl PublishAudio {
@@ -46,6 +50,7 @@ impl PublishAudio {
             impacts: self.impacts.clone(),
             fixture: self.fixture,
             report: self.report.clone(),
+            mouths: self.mouths.clone(),
         }
         .attach(presenter);
     }
@@ -56,13 +61,24 @@ pub(crate) struct AudioTrial {
     publish: PublishAudio,
     metrics: Receiver<Report>,
     log: Option<File>,
+    /// The voice thread's end of the voice bus, until it is taken.
+    voice: Option<VoiceSink>,
+}
+
+/// What the voice thread needs to play voices: slot assignments in, released slots back, the bus gain.
+pub(crate) struct VoiceSink {
+    pub(crate) slots: SyncSender<voicemix::SlotMsg>,
+    pub(crate) returns: Receiver<voicemix::Slot>,
+    pub(crate) bus_gain: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl AudioTrial {
-    /// `headless` sets the default loudness: a desktop or headset run plays sound, a headless run writes silence
-    /// (user ruling, v0.1.1). `PE_STEAM_AUDIO_AUDIBLE=1` or `=0` overrides it either way.
+    /// Starts Steam Audio if its library is there: `PE_STEAM_AUDIO_LIB`, or else Valve's library beside the executable,
+    /// where the kits put it (AV1 ruling C11: on by default in the kits). `headless` sets the default
+    /// loudness: a desktop or headset run plays sound, a headless run writes silence (user ruling, v0.1.1).
+    /// `PE_STEAM_AUDIO_AUDIBLE=1` or `=0` overrides it either way.
     pub(crate) fn from_env(headless: bool) -> Option<Self> {
-        let lib = std::env::var_os("PE_STEAM_AUDIO_LIB")?;
+        let lib = std::env::var_os("PE_STEAM_AUDIO_LIB").map(PathBuf::from).or_else(beside_exe)?;
         let mut log = std::env::var_os("PE_STEAM_AUDIO_LOG").and_then(|path| match File::create(path) {
             Ok(file) => Some(file),
             Err(e) => {
@@ -70,7 +86,7 @@ impl AudioTrial {
                 None
             }
         });
-        match Self::start(&PathBuf::from(lib), headless, &mut log) {
+        match Self::start(&lib, &mut log, headless) {
             Ok(mut trial) => {
                 trial.log = log;
                 Some(trial)
@@ -82,12 +98,17 @@ impl AudioTrial {
         }
     }
 
+    /// The voice bus's sink, once (the voice thread takes it).
+    pub(crate) fn voice_sink(&mut self) -> Option<VoiceSink> {
+        self.voice.take()
+    }
+
     pub(crate) fn publisher(&self) -> PublishAudio {
         self.publish.clone()
     }
 
-    fn start(path: &Path, headless: bool, log: &mut Option<File>) -> Result<Self, Box<dyn Error>> {
-        let path = verified_library(path)?;
+    fn start(path: &Path, log: &mut Option<File>, headless: bool) -> Result<Self, Box<dyn Error>> {
+        let pinned = pinned::pin(path, PHONON_SHA256)?;
         let fixture = std::env::var("PE_STEAM_AUDIO_FIXTURE").ok();
         let synthetic_count = fixture.as_deref().unwrap_or("0").parse::<usize>()?;
         if synthetic_count > MAX_VOICES {
@@ -113,7 +134,18 @@ impl AudioTrial {
         let channels = usize::from(config.channels);
         // The adapter handles endpoint callback sizes independently of the fixed DSP block.
         config.buffer_size = cpal::BufferSize::Default;
-        let mix = Mixer::new(&path, voice_cap, synthetic_count)?;
+        // The library loads from the pinned bytes; once loaded, the pin may go (pinned.rs).
+        let (slot_tx, slot_rx) = mpsc::sync_channel(voicemix::SLOT_MSGS);
+        // Never full, so the callback never drops a slot (and frees its ring) itself: every returned slot is one
+        // message taken off `slot_rx`, and between two drains of `return_rx` the voice thread sends at most one
+        // release and one assign per slot (voicemix.rs, `RETURNS`).
+        let (return_tx, return_rx) = mpsc::sync_channel(voicemix::RETURNS);
+        let mouths: voicemix::Mouths = Arc::new(std::sync::Mutex::new(Vec::with_capacity(voicemix::MAX_MOUTHS)));
+        let bus_gain = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
+        let bus = voicemix::VoiceBus::new(slot_rx, return_tx, mouths.clone(), bus_gain.clone());
+        let voice = VoiceSink { slots: slot_tx, returns: return_rx, bus_gain };
+        let mix = Mixer::new(pinned.load_path(), voice_cap, synthetic_count, Some(bus))?;
+        drop(pinned);
         let (send_impact, recv_impact) = mpsc::sync_channel(MAX_VOICES);
         let (send_metrics, metrics) = mpsc::sync_channel(1);
         let publish = PublishAudio {
@@ -121,6 +153,7 @@ impl AudioTrial {
             impacts: send_impact,
             fixture: fixture.is_some(),
             report: Arc::default(),
+            mouths,
         };
         let counters = publish.report.clone();
         let callback = Callback {
@@ -157,7 +190,7 @@ impl AudioTrial {
             // Say why a run is quiet, so a tester doesn't take it for a broken output (v0.1.0's "no sound" report).
             emit(log, &format!("steam audio: silent for this run: {why}"));
         }
-        Ok(Self { stream: Some(stream), publish, metrics, log: None })
+        Ok(Self { stream: Some(stream), publish, metrics, log: None, voice: Some(voice) })
     }
 }
 
@@ -412,23 +445,17 @@ fn output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
     )
 }
 
-fn verified_library(path: &Path) -> Result<PathBuf, Box<dyn Error>> {
-    let path = path.canonicalize()?;
-    let mut file = File::open(&path)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&buffer[..read]);
-    }
-    let digest = format!("{:x}", hash.finalize());
-    if digest != PHONON_SHA256 {
-        return Err(format!("{} does not match the pinned v4.8.1 binary (SHA-256 {digest})", path.display()).into());
-    }
-    Ok(path)
+/// Valve's library beside the executable, if it is there.
+fn beside_exe() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "phonon.dll" } else { "libphonon.so" };
+    let path = std::env::current_exe().ok()?.with_file_name(name);
+    path.exists().then_some(path)
+}
+
+/// Verifies and pins Valve's library (pinned.rs), for the release test that opens the SDK without a device.
+#[cfg(test)]
+fn verified_library(path: &Path) -> Result<pinned::Pinned, Box<dyn Error>> {
+    Ok(pinned::pin(path, PHONON_SHA256)?)
 }
 
 fn emit(log: &mut Option<File>, line: &str) {

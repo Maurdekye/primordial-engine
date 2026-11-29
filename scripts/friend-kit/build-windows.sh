@@ -15,7 +15,8 @@
 #
 # For the Steam Audio trial (features.txt; docs/steam-audio-trial.md), give Valve's files, which are never in Git:
 #   PE_KIT_EXTRA      files (Git Bash paths, space-separated) copied into the kit beside pe-app.exe: phonon.dll and
-#                     its LICENSE.md and THIRDPARTY.md. run-windows.ps1 points PE_STEAM_AUDIO_LIB at phonon.dll.
+#                     its LICENSE.md and THIRDPARTY.md, and for voice opus.dll, LICENSE-libopus.txt and libopus-build.txt
+#                     (scripts/voice/build-libopus.sh). pe-app finds both libraries beside itself.
 #
 # No path in this PC's user profile goes into the binary: cargo's home (the registry's sources, named by panic
 # locations) is remapped to /cargo, and the build fails if the binary still names the profile (as in build-linux.sh,
@@ -36,10 +37,12 @@ features=${PE_KIT_FEATURES-$({ sed -e 's/#.*//' scripts/friend-kit/features.txt 
 if [[ $features =~ (^|[[:space:],])(pe-app/)?steam-audio-trial($|[[:space:],]) ]]; then
   # A trial kit without the library would run silent with nothing said at build time, and Apache-2.0 4(a) wants the
   # licence and notices beside it (docs/steam-audio-trial.md; @design-reviewer's L1).
-  for need in phonon.dll LICENSE.md THIRDPARTY.md; do
+  # Voice (AV1) needs libopus beside it, as scripts/voice/build-libopus.sh builds it, with its BSD licence and the
+  # build record (coordinator ruling C).
+  for need in phonon.dll LICENSE.md THIRDPARTY.md opus.dll LICENSE-libopus.txt libopus-build.txt; do
     have=
     for f in ${PE_KIT_EXTRA:-}; do [ "$(basename "$f")" != "$need" ] || have=1; done
-    [ -n "$have" ] || { echo "build-windows: the steam-audio-trial kit needs Valve's $need in PE_KIT_EXTRA" >&2; exit 2; }
+    [ -n "$have" ] || { echo "build-windows: the steam-audio-trial kit needs $need in PE_KIT_EXTRA" >&2; exit 2; }
   done
   python -B -I scripts/audit_steam_audio_trial.py
 fi

@@ -105,6 +105,8 @@ pub(super) struct Publisher {
     pub impacts: SyncSender<Impact>,
     pub fixture: bool,
     pub report: Arc<super::StreamCounters>,
+    /// The other players' mouths, for voice (voicemix.rs).
+    pub mouths: super::voicemix::Mouths,
 }
 
 impl Publisher {
@@ -121,6 +123,16 @@ impl Publisher {
         let mut last_material = Material::Wood;
         Box::new(move |display, view, new, gap, cameras| {
             let Some(listener) = center(cameras) else { return };
+            // Voice comes from each other player's mouth: about 8 cm ahead of and 7 cm below the head's centre.
+            if let Ok(mut mouths) = self.mouths.try_lock() {
+                mouths.clear();
+                for head in view.heads.iter().filter(|h| !h.own).take(super::voicemix::MAX_MOUTHS) {
+                    let offset = pe_render::pose::quat(head.rotation) * DVec3::new(0.0, -0.07, -0.08);
+                    if let Ok(at) = head.pos.checked_add(pe_seams::Offset(offset.to_array())) {
+                        mouths.push((head.member, at));
+                    }
+                }
+            }
             if let Ok(mut state) = self.listener.try_lock() {
                 *state = Some(listener);
             }

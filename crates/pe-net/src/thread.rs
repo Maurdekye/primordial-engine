@@ -16,13 +16,18 @@
 //! - **A bounded lifecycle backlog:** `Refused`, `Fault` and `Introduced` are triggered by peers, so outcomes nobody
 //!   polls are held up to `queue` beyond the channel, then the oldest of those goes first (a dropped `Introduced`
 //!   costs only a held dial, refused at its hold's end; @design-reviewer). Every drop is counted (`lifecycle_dropped`).
+//! - **The voice end** (AV1): [`NetHandle::voice`] splits off a [`VoiceEnd`] with channels of its own, so voice never
+//!   shares the simulation's command queue or its `Transport`: voice bytes go to every admitted link and arrive only
+//!   at the voice end, never at `poll` (voice is presentation, never simulation input). Nothing on it
+//!   blocks: a full channel drops the packet and counts it. Until the voice end is taken, arriving voice is dropped
+//!   and counted.
 //! - **Time** is the app's host clock (seam S5), passed in, so pe-net and the simulation agree on `HostTime`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -31,13 +36,16 @@ use bytes::Bytes;
 use pe_net_crypto::identity::{Invite, Reply};
 use pe_seams::{HostTime, Lane, LinkStats, NetEvent, PeerId, Received, Transport};
 
-use crate::core::{Core, Lifecycle};
+use crate::core::{Core, Lifecycle, VoiceReceived};
 use crate::lifecycle::{Refusal, Welcome};
 
 /// How often link statistics come back.
 const STATS_EVERY: Duration = Duration::from_millis(100);
 /// The longest wait on the socket, so statistics stay fresh.
 const MAX_WAIT: Duration = Duration::from_millis(100);
+/// Voice packets each way between the voice end and the thread: 16 out (320 ms of one speaker), 256 in.
+pub const VOICE_OUT_QUEUE: usize = 16;
+pub const VOICE_IN_QUEUE: usize = 256;
 
 /// What the simulation thread asks of the network thread.
 #[derive(Debug)]
@@ -101,6 +109,54 @@ pub struct NetHandle {
     /// peer's link budget (3.3).
     received: VecDeque<Received>,
     stats: BTreeMap<PeerId, LinkStats>,
+    /// The voice end's channels, until [`NetHandle::voice`] takes them.
+    voice: Option<(SyncSender<Bytes>, Receiver<VoiceReceived>)>,
+    voice_shared: Arc<VoiceShared>,
+}
+
+/// What the voice end and the thread share.
+#[derive(Default)]
+struct VoiceShared {
+    taken: AtomicBool,
+    /// Voice packets that arrived while nobody had the voice end, or with its channel full.
+    dropped_in: AtomicU64,
+}
+
+/// The voice end (AV1), split off the handle by [`NetHandle::voice`]. `Send`, so the voice thread owns it.
+pub struct VoiceEnd {
+    out: SyncSender<Bytes>,
+    inbox: Receiver<VoiceReceived>,
+    socket: UdpSocket,
+    to: SocketAddr,
+    shared: Arc<VoiceShared>,
+    /// Packets this end couldn't queue (its channel was full).
+    pub dropped_out: u64,
+}
+
+impl VoiceEnd {
+    /// Send one voice packet to every admitted peer. Never blocks: `false` (and counted) if the channel is full.
+    pub fn send(&mut self, bytes: Bytes) -> bool {
+        match self.out.try_send(bytes) {
+            Ok(()) => {
+                let _ = self.socket.send_to(&[], self.to);
+                true
+            }
+            Err(_) => {
+                self.dropped_out += 1;
+                false
+            }
+        }
+    }
+
+    /// The next voice packet that arrived.
+    pub fn poll(&mut self) -> Option<VoiceReceived> {
+        self.inbox.try_recv().ok()
+    }
+
+    /// Arriving voice packets dropped so far: before this end was taken, or with its channel full.
+    pub fn dropped_in(&self) -> u64 {
+        self.shared.dropped_in.load(Ordering::Relaxed)
+    }
 }
 
 /// Queues a command and wakes the thread.
@@ -196,9 +252,13 @@ impl NetHandle {
         let (life_tx, life) = sync_channel(queue);
         let life_dropped = Arc::new(AtomicU64::new(0));
         let dropped = life_dropped.clone();
+        let (voice_out_tx, voice_out_rx) = sync_channel(VOICE_OUT_QUEUE);
+        let (voice_in_tx, voice_in_rx) = sync_channel(VOICE_IN_QUEUE);
+        let voice_shared = Arc::new(VoiceShared::default());
+        let voice = Voice { out: voice_out_rx, inbox: voice_in_tx, shared: voice_shared.clone() };
         let join = std::thread::Builder::new()
             .name("pe-net".into())
-            .spawn(move || run(core, socket, clock, cmd_rx, (out_tx, arrival), (life_tx, queue, dropped)))?;
+            .spawn(move || run(core, socket, clock, cmd_rx, (out_tx, arrival), (life_tx, queue, dropped), voice))?;
         Ok(Self {
             frame_clock,
             waker: Waker { cmd, socket: waker, to: wake_to },
@@ -209,7 +269,17 @@ impl NetHandle {
             events: Vec::new(),
             received: VecDeque::new(),
             stats: BTreeMap::new(),
+            voice: Some((voice_out_tx, voice_in_rx)),
+            voice_shared,
         })
+    }
+
+    /// Split off the voice end (AV1). `None` if it was taken already.
+    pub fn voice(&mut self) -> io::Result<Option<VoiceEnd>> {
+        let Some((out, inbox)) = self.voice.take() else { return Ok(None) };
+        let socket = self.waker.socket.try_clone()?;
+        self.voice_shared.taken.store(true, Ordering::Release);
+        Ok(Some(VoiceEnd { out, inbox, socket, to: self.waker.to, shared: self.voice_shared.clone(), dropped_out: 0 }))
     }
 
     /// Queue a command and wake the thread. `false` if the queue is full (a local fault).
@@ -311,6 +381,13 @@ fn shut(core: &mut Core, socket: &UdpSocket, now: HostTime) -> io::Result<()> {
     Ok(())
 }
 
+/// The thread's side of the voice end.
+struct Voice {
+    out: Receiver<Bytes>,
+    inbox: SyncSender<VoiceReceived>,
+    shared: Arc<VoiceShared>,
+}
+
 fn run(
     mut core: Core,
     socket: UdpSocket,
@@ -318,6 +395,7 @@ fn run(
     cmds: Receiver<Command>,
     (out, arrival): (SyncSender<Output>, Option<Arrival>),
     (life, life_cap, life_dropped): (SyncSender<Lifecycle>, usize, Arc<AtomicU64>),
+    voice: Voice,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; 65_536];
     let mut backlog: VecDeque<Output> = VecDeque::new();
@@ -342,6 +420,10 @@ fn run(
                 Command::Stop => return shut(&mut core, &socket, now),
             }
         }
+        // Voice out: each packet to every admitted link (Core::send_voice).
+        while let Ok(b) = voice.out.try_recv() {
+            core.send_voice(now, b);
+        }
         if core.poll_timeout().is_some_and(|t| t <= now) {
             core.handle_timeout(now);
         }
@@ -351,6 +433,13 @@ fn run(
         }
         while let Some(r) = core.poll() {
             backlog.push_back(Output::Received(r));
+        }
+        // Voice in: to the voice end only. A full channel, or no voice end, drops it: voice never waits.
+        let taken = voice.shared.taken.load(Ordering::Acquire);
+        while let Some(v) = core.poll_voice() {
+            if !taken || voice.inbox.try_send(v).is_err() {
+                voice.shared.dropped_in.fetch_add(1, Ordering::Relaxed);
+            }
         }
         backlog.extend(core.events().into_iter().map(Output::Event));
         while let Some(l) = core.poll_lifecycle() {

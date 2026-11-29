@@ -48,11 +48,30 @@ impl Default for LaneParams {
     }
 }
 
-const VERSION: u8 = 1;
+/// 2 since the voice lane (AV1): both sides run one build, so a version-1 peer is refused like any other.
+const VERSION: u8 = 2;
 /// Item kinds in a datagram: the lanes by their number, then control records.
 const K_PROTOCOL: u8 = 0;
 const K_ACTION: u8 = 1;
 const K_POSE: u8 = 2;
+/// The voice lane (AV1; voice-design.md 3): pe-net's own, not one of seam S4's lanes, so voice never reaches the
+/// simulation's `Transport`. Datagrams only, each packet sent once, never acknowledged or repeated.
+const K_VOICE: u8 = 5;
+/// The largest voice packet pe-net carries (pe-voice's is 1,286 bytes).
+pub const L_VOICE: usize = 1_300;
+/// Voice packets queued per link: the oldest is dropped past this (voice-design.md 3).
+pub const N_VOICE: usize = 4;
+/// A voice packet older than this when its turn comes is dropped: late voice is worthless.
+pub const T_VOICE_AGE: Duration = Duration::from_millis(60);
+/// The smallest voice packet: pe-voice's version and tag bytes, a 1-byte frame index and 1 Opus byte. A shorter item
+/// is a framing fault, as is a datagram with more than `N_VOICE` voice items (this build never sends either), so a
+/// peer can't flood the voice end with near-empty items (@shader-lang's Medium 2 on 530aa35f).
+pub const L_VOICE_MIN: usize = 4;
+/// Voice received per link: one packet per `T_VOICE_IN` on average, with bursts up to `T_VOICE_BURST` ahead (a
+/// GCRA bucket). Past it a packet is dropped and counted, so no one link takes the voice end's shared queues from the
+/// others. A talker sends one per 20 ms; this allows two.
+pub const T_VOICE_IN: Duration = Duration::from_millis(10);
+pub const T_VOICE_BURST: Duration = Duration::from_millis(250);
 const K_CLOCK_PING: u8 = 0x10;
 const K_CLOCK_PONG: u8 = 0x11;
 
@@ -65,12 +84,16 @@ pub enum FrameError {
     BadAck,
     /// A varint in a longer form than its value needs: every message has one encoding (found by fuzzing).
     NonMinimal,
+    /// A voice item under `L_VOICE_MIN`, or more than `N_VOICE` of them in one datagram.
+    BadVoice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendError {
     /// Larger than `L_msg` (Protocol, Action, Pose) or `L_bulk` (Repair, Bulk).
     TooLarge { lane: Lane, len: usize },
+    /// A voice packet over `L_VOICE`, or too large for one datagram.
+    VoiceTooLarge { len: usize },
 }
 
 /// A clock exchange (transport.md 5.2): `Ping { t1 }` out, `Pong { t1, t2, t3 }` back.
@@ -85,6 +108,8 @@ pub enum Control {
 pub struct Incoming {
     pub messages: Vec<(Lane, Bytes)>,
     pub control: Vec<Control>,
+    /// Voice packets, for the voice end only (never the simulation's queue).
+    pub voice: Vec<Bytes>,
 }
 
 // QUIC variable-length integers (RFC 9000 16), up to 2^62 - 1.
@@ -203,6 +228,15 @@ pub struct Link {
     /// Messages for the stream path, per lane, oldest first.
     streams: [VecDeque<(u64, Bytes)>; 5],
     pose: Option<(u64, Bytes)>,
+    /// Voice packets to send: (seq, queued at, bytes), oldest first, at most `N_VOICE`.
+    voice: VecDeque<(u64, HostTime, Bytes)>,
+    voice_seq: u64,
+    /// Whether voice may go into datagrams now: the Core closes it on a silent link (6.5).
+    voice_gate: bool,
+    /// Voice received: the GCRA bucket's theoretical arrival time (`T_VOICE_IN`, `T_VOICE_BURST`).
+    voice_tat: Option<HostTime>,
+    /// The highest voice seq received and a mask of the 64 below it, to drop duplicates.
+    voice_recv: Option<(u64, u64)>,
     recv: [RecvSet; 2],
     last_pose: Option<u64>,
     ack_due: Option<HostTime>,
@@ -221,6 +255,16 @@ pub struct Link {
     pub first_sent_wire: u64,
     /// Lane items that arrived while the receive side was closed (the Core treats any as a fault, 6.4).
     pub closed_drops: u64,
+    /// Voice packets put in datagrams; dropped from a full queue; dropped as older than `T_VOICE_AGE`; and
+    /// received ones dropped as duplicates or too old to tell.
+    pub voice_sent: u64,
+    pub voice_dropped_full: u64,
+    pub voice_dropped_stale: u64,
+    pub voice_dropped_dup: u64,
+    /// Voice packets refused at send as too large (`SendError::VoiceTooLarge`), and received ones dropped past the
+    /// link's voice rate (`T_VOICE_IN`).
+    pub voice_dropped_large: u64,
+    pub voice_dropped_rate: u64,
 }
 
 fn rel(lane: Lane) -> Option<usize> {
@@ -239,6 +283,11 @@ impl Link {
             pending: Default::default(),
             streams: Default::default(),
             pose: None,
+            voice: VecDeque::with_capacity(N_VOICE + 1),
+            voice_seq: 0,
+            voice_gate: true,
+            voice_tat: None,
+            voice_recv: None,
             recv: Default::default(),
             last_pose: None,
             ack_due: None,
@@ -251,6 +300,12 @@ impl Link {
             payload_bytes: 0,
             first_sent_wire: 0,
             closed_drops: 0,
+            voice_sent: 0,
+            voice_dropped_full: 0,
+            voice_dropped_stale: 0,
+            voice_dropped_dup: 0,
+            voice_dropped_large: 0,
+            voice_dropped_rate: 0,
         }
     }
 
@@ -298,6 +353,69 @@ impl Link {
             _ => self.streams[li].push_back((seq, bytes)),
         }
         Ok(())
+    }
+
+    /// Queue a voice packet (AV1). It goes out after Protocol, Action and the pose, ahead of rides, in a datagram
+    /// only. The queue holds `N_VOICE`, dropping the oldest, and a packet still queued `T_VOICE_AGE` after `now` is
+    /// dropped when its turn comes. So on a link without room voice thins out and never delays the lanes above it.
+    pub fn send_voice(&mut self, now: HostTime, bytes: Bytes, max_dgram: usize) -> Result<(), SendError> {
+        if bytes.len() > L_VOICE || bytes.len() > max_dgram.saturating_sub(16) {
+            self.voice_dropped_large += 1;
+            return Err(SendError::VoiceTooLarge { len: bytes.len() });
+        }
+        let seq = self.voice_seq;
+        self.voice_seq += 1;
+        self.voice.push_back((seq, now, bytes));
+        if self.voice.len() > N_VOICE {
+            self.voice.pop_front();
+            self.voice_dropped_full += 1;
+        }
+        Ok(())
+    }
+
+    /// Opens or closes voice into datagrams (the Core: closed on a silent link, 6.5). Queued voice still ages out.
+    pub fn set_voice_gate(&mut self, open: bool) {
+        self.voice_gate = open;
+    }
+
+    /// Whether a voice packet arriving at `now` is within the link's voice rate (GCRA); records it if so.
+    fn voice_rate_ok(&mut self, now: HostTime) -> bool {
+        let tat = self.voice_tat.filter(|t| *t > now).unwrap_or(now);
+        if tat > now.plus(T_VOICE_BURST) {
+            return false;
+        }
+        self.voice_tat = Some(tat.plus(T_VOICE_IN));
+        true
+    }
+
+    /// Whether `seq` is a voice packet not delivered yet; records it.
+    fn voice_new(&mut self, seq: u64) -> bool {
+        match self.voice_recv {
+            None => {
+                self.voice_recv = Some((seq, 0));
+                true
+            }
+            Some((high, mask)) if seq > high => {
+                let shift = seq - high;
+                let mask =
+                    if shift > 64 { 0 } else { mask.checked_shl(shift as u32).unwrap_or(0) | (1 << (shift - 1)) };
+                self.voice_recv = Some((seq, mask));
+                true
+            }
+            Some((high, _)) if seq == high => false,
+            Some((high, mask)) => {
+                let back = high - seq;
+                if back > 64 {
+                    return false; // too old to tell: dropped, as late voice is worthless anyway
+                }
+                let bit = 1u64 << (back - 1);
+                if mask & bit != 0 {
+                    return false;
+                }
+                self.voice_recv = Some((high, mask | bit));
+                true
+            }
+        }
     }
 
     /// Queue a control record (it rides in the next datagram, ahead of every lane).
@@ -427,6 +545,31 @@ impl Link {
                 self.pose = None;
             }
         }
+        // Voice, oldest first, after dropping what has waited past `T_VOICE_AGE`, while the Core's gate is open. A
+        // packet that doesn't fit stays queued for a later datagram without holding back the smaller ones behind it
+        // (@shader-lang's Low 2): one that never fits ages out like any other.
+        if self.open_send {
+            while self.voice.front().is_some_and(|(_, at, _)| now >= at.plus(T_VOICE_AGE)) {
+                self.voice.pop_front();
+                self.voice_dropped_stale += 1;
+            }
+            let mut i = 0;
+            while self.voice_gate && i < self.voice.len() {
+                let (seq, _, b) = &self.voice[i];
+                let need = 1 + varint_len(*seq) + varint_len(b.len() as u64) + b.len();
+                if out.len() + need > max {
+                    i += 1;
+                    continue;
+                }
+                out.push(K_VOICE);
+                put_varint(&mut out, *seq);
+                put_varint(&mut out, b.len() as u64);
+                out.extend_from_slice(b);
+                payload += b.len();
+                self.voice.remove(i);
+                self.voice_sent += 1;
+            }
+        }
         // Rides: redundancy for small messages already sent once (3.3), only into a datagram that goes out
         // anyway, and only into space that is left.
         let going = out.len() > header || self.ack_due.is_some_and(|t| now >= t);
@@ -490,6 +633,7 @@ impl Link {
             return Err(FrameError::BadVersion(v));
         }
         let mut acks = Vec::new();
+        let mut voice_items = 0usize;
         for _ in 0..2 {
             let next = r.varint()?;
             let n = r.varint()?;
@@ -529,6 +673,29 @@ impl Link {
                         if self.recv[k as usize].insert(seq, self.p.n_ack_ranges) {
                             inc.messages.push((if k == K_PROTOCOL { Lane::Protocol } else { Lane::Action }, b));
                         }
+                    }
+                }
+                K_VOICE => {
+                    let seq = r.varint()?;
+                    let len = usize::try_from(r.varint()?).map_err(|_| FrameError::TooLong)?;
+                    if len > L_VOICE {
+                        return Err(FrameError::TooLong);
+                    }
+                    voice_items += 1;
+                    if len < L_VOICE_MIN || voice_items > N_VOICE {
+                        return Err(FrameError::BadVoice);
+                    }
+                    let b = r.bytes(len)?;
+                    if !self.open_recv {
+                        self.closed_drops += 1;
+                        continue;
+                    }
+                    if !self.voice_new(seq) {
+                        self.voice_dropped_dup += 1;
+                    } else if !self.voice_rate_ok(now) {
+                        self.voice_dropped_rate += 1;
+                    } else {
+                        inc.voice.push(Bytes::copy_from_slice(b));
                     }
                 }
                 K_CLOCK_PING => inc.control.push(Control::ClockPing { t1: r.i64()? }),
@@ -843,7 +1010,203 @@ mod tests {
                 let _ = Link::new(LaneParams::default()).on_datagram(ms(0), &x);
             }
         }
-        assert_eq!(b.on_datagram(ms(0), &[2]), Err(FrameError::BadVersion(2)));
+        assert_eq!(b.on_datagram(ms(0), &[3]), Err(FrameError::BadVersion(3)));
+        // Version 1, before the voice lane: refused, as both sides run one build.
+        assert_eq!(b.on_datagram(ms(0), &[1]), Err(FrameError::BadVersion(1)));
         assert_eq!(b.on_datagram(ms(0), &[]), Err(FrameError::Truncated));
+    }
+
+    // The voice lane (AV1; voice-design.md 3).
+
+    fn voice_of(inc: &Incoming) -> Vec<&[u8]> {
+        inc.voice.iter().map(|b| &b[..]).collect()
+    }
+
+    #[test]
+    fn voice_goes_once_after_the_pose_and_never_as_a_lane_message() {
+        let (mut a, mut b) = (Link::new(LaneParams::default()), Link::new(LaneParams::default()));
+        a.send(Lane::Action, Bytes::from_static(b"act"), MAX).unwrap();
+        a.send(Lane::Pose, Bytes::from_static(b"pose"), MAX).unwrap();
+        a.send_voice(ms(0), Bytes::from_static(b"voc0"), MAX).unwrap();
+        a.send_voice(ms(0), Bytes::from_static(b"voc1"), MAX).unwrap();
+        let d = a.poll_datagram(ms(0), MAX, false).unwrap();
+        // Item order in the datagram: the action, then the pose, then voice.
+        let (act, pose, v0) = (find(&d, b"act"), find(&d, b"pose"), find(&d, b"voc0"));
+        assert!(act < pose && pose < v0, "{act} {pose} {v0}");
+        let inc = b.on_datagram(ms(0), &d).unwrap();
+        assert_eq!(voice_of(&inc), [&b"voc0"[..], b"voc1"]);
+        assert!(inc.messages.iter().all(|(_, m)| &m[..] != b"voc0" && &m[..] != b"voc1"));
+        // Never repeated: the action's RTO brings it back, voice stays gone.
+        let d = a.poll_datagram(ms(5_000), MAX, false).unwrap();
+        assert!(voice_of(&b.on_datagram(ms(5_000), &d).unwrap()).is_empty());
+        assert_eq!(a.voice_sent, 2);
+    }
+
+    fn find(hay: &[u8], needle: &[u8]) -> usize {
+        hay.windows(needle.len()).position(|w| w == needle).expect("in the datagram")
+    }
+
+    #[test]
+    fn a_full_voice_queue_drops_its_oldest_and_stale_voice_is_dropped() {
+        let mut a = Link::new(LaneParams::default());
+        for i in 0..N_VOICE as u8 + 2 {
+            a.send_voice(ms(0), Bytes::from(vec![i; 10]), MAX).unwrap();
+        }
+        assert_eq!(a.voice_dropped_full, 2);
+        let mut b = Link::new(LaneParams::default());
+        let d = a.poll_datagram(ms(10), MAX, false).unwrap();
+        let firsts: Vec<u8> = b.on_datagram(ms(10), &d).unwrap().voice.iter().map(|v| v[0]).collect();
+        assert_eq!(firsts, [2, 3, 4, 5], "the newest four");
+        // Queued at 0, its turn at 60 ms: dropped, never sent.
+        a.send_voice(ms(100), Bytes::from_static(b"late"), MAX).unwrap();
+        assert!(a.poll_datagram(ms(100).plus(T_VOICE_AGE), MAX, false).is_none());
+        assert_eq!(a.voice_dropped_stale, 1);
+    }
+
+    #[test]
+    fn voice_never_takes_room_from_protocol_and_action() {
+        let mut a = Link::new(LaneParams::default());
+        let mut b = Link::new(LaneParams::default());
+        // A datagram with room for the action only: voice waits for the next one.
+        let max = 120;
+        a.send(Lane::Action, Bytes::from(vec![7u8; 80]), max * 2).unwrap();
+        a.send_voice(ms(0), Bytes::from(vec![9u8; 60]), MAX).unwrap();
+        let d = a.poll_datagram(ms(0), max, false).unwrap();
+        let inc = b.on_datagram(ms(0), &d).unwrap();
+        assert_eq!(inc.messages.len(), 1);
+        assert!(inc.voice.is_empty());
+        let d = a.poll_datagram(ms(1), max, false).unwrap();
+        assert_eq!(b.on_datagram(ms(1), &d).unwrap().voice.len(), 1);
+    }
+
+    #[test]
+    fn received_voice_is_deduplicated_and_dropped_on_a_closed_side() {
+        let mut a = Link::new(LaneParams::default());
+        let mut b = Link::new(LaneParams::default());
+        a.send_voice(ms(0), Bytes::from_static(b"once"), MAX).unwrap();
+        let d = a.poll_datagram(ms(0), MAX, false).unwrap();
+        assert_eq!(b.on_datagram(ms(0), &d).unwrap().voice.len(), 1);
+        // A replayed datagram (QUIC refuses those; pe-net checks anyway) delivers nothing twice.
+        assert!(b.on_datagram(ms(1), &d).unwrap().voice.is_empty());
+        assert_eq!(b.voice_dropped_dup, 1);
+        let mut c = Link::new(LaneParams::default());
+        c.set_open(true, false);
+        assert!(c.on_datagram(ms(0), &d).unwrap().voice.is_empty());
+        assert_eq!(c.closed_drops, 1, "the Core treats lane traffic on a closed side as a fault (6.4)");
+    }
+
+    #[test]
+    fn voice_dedup_keeps_a_window_of_64() {
+        let mut l = Link::new(LaneParams::default());
+        assert!(l.voice_new(100));
+        assert!(l.voice_new(102) && l.voice_new(101) && !l.voice_new(101) && !l.voice_new(102));
+        assert!(l.voice_new(102 + 64), "a jump of 64");
+        assert!(!l.voice_new(101), "now more than 64 behind: too old to tell");
+        assert!(l.voice_new(103), "inside the window, not seen");
+        assert!(l.voice_new(u64::MAX >> 2));
+        assert!(!l.voice_new(0));
+    }
+
+    #[test]
+    fn oversized_voice_is_refused_at_send_and_at_receipt() {
+        let mut a = Link::new(LaneParams::default());
+        assert_eq!(
+            a.send_voice(ms(0), Bytes::from(vec![0u8; L_VOICE + 1]), 4_000),
+            Err(SendError::VoiceTooLarge { len: L_VOICE + 1 })
+        );
+        assert!(a.send_voice(ms(0), Bytes::from(vec![0u8; 200]), 100).is_err(), "over one datagram");
+        assert_eq!((a.voice_dropped_large, a.voice_dropped_full), (2, 0), "counted as too large, not as a full queue");
+        // A peer's item claiming L_VOICE + 1 bytes is a framing fault.
+        let mut d = vec![VERSION];
+        for _ in 0..2 {
+            put_varint(&mut d, 0);
+            put_varint(&mut d, 0);
+        }
+        d.push(K_VOICE);
+        put_varint(&mut d, 0);
+        put_varint(&mut d, (L_VOICE + 1) as u64);
+        d.extend(std::iter::repeat_n(0, L_VOICE + 1));
+        assert_eq!(Link::new(LaneParams::default()).on_datagram(ms(0), &d), Err(FrameError::TooLong));
+    }
+
+    /// A datagram's empty acks, then `items` voice items of `len` bytes from seq `first` on.
+    fn voice_datagram(first: u64, items: usize, len: usize) -> Vec<u8> {
+        let mut d = vec![VERSION];
+        for _ in 0..2 {
+            put_varint(&mut d, 0);
+            put_varint(&mut d, 0);
+        }
+        for i in 0..items as u64 {
+            d.push(K_VOICE);
+            put_varint(&mut d, first + i);
+            put_varint(&mut d, len as u64);
+            d.extend(std::iter::repeat_n(7, len));
+        }
+        d
+    }
+
+    /// @shader-lang's Medium 2 on 530aa35f: near-empty items, or more per datagram than this build sends, are framing
+    /// faults (the Core closes the link), so a datagram can't carry hundreds of them.
+    #[test]
+    fn short_voice_items_and_too_many_per_datagram_are_framing_faults() {
+        let mut b = Link::new(LaneParams::default());
+        assert_eq!(b.on_datagram(ms(0), &voice_datagram(0, 1, L_VOICE_MIN - 1)), Err(FrameError::BadVoice));
+        assert_eq!(b.on_datagram(ms(0), &voice_datagram(0, 1, 0)), Err(FrameError::BadVoice));
+        assert_eq!(b.on_datagram(ms(0), &voice_datagram(0, N_VOICE + 1, L_VOICE_MIN)), Err(FrameError::BadVoice));
+        let mut b = Link::new(LaneParams::default());
+        assert_eq!(b.on_datagram(ms(0), &voice_datagram(0, N_VOICE, L_VOICE_MIN)).unwrap().voice.len(), N_VOICE);
+        // What this build sends always parses: a full queue goes out as at most N_VOICE items.
+        let mut a = Link::new(LaneParams::default());
+        for _ in 0..N_VOICE * 2 {
+            a.send_voice(ms(0), Bytes::from(vec![1u8; L_VOICE_MIN]), MAX).unwrap();
+        }
+        let d = a.poll_datagram(ms(0), MAX, false).unwrap();
+        assert_eq!(b.on_datagram(ms(0), &d).unwrap().voice.len(), N_VOICE);
+    }
+
+    /// Medium 2's other half: one link's voice is held to its rate, so a flood from one peer can't take the voice
+    /// end's shared queues from the others. A burst of `T_VOICE_BURST` goes through; past it, one per `T_VOICE_IN`.
+    #[test]
+    fn voice_past_the_link_rate_is_dropped_and_counted() {
+        let mut b = Link::new(LaneParams::default());
+        let mut got = 0;
+        for k in 0..20u64 {
+            got += b.on_datagram(ms(0), &voice_datagram(k * N_VOICE as u64, N_VOICE, 8)).unwrap().voice.len();
+        }
+        let burst = (T_VOICE_BURST.as_millis() / T_VOICE_IN.as_millis()) as usize + 1;
+        assert_eq!(got, burst);
+        assert_eq!(b.voice_dropped_rate, (20 * N_VOICE - burst) as u64);
+        // A talker's rate (one per 20 ms) always passes once the burst has drained.
+        for (seq, t) in (1_000..).zip((1_000..3_000).step_by(20)) {
+            assert_eq!(b.on_datagram(ms(t), &voice_datagram(seq, 1, 8)).unwrap().voice.len(), 1, "at {t} ms");
+        }
+    }
+
+    /// @shader-lang's Low 2: a packet too big for this datagram doesn't hold back the smaller ones behind it; it goes
+    /// in a later, emptier datagram.
+    #[test]
+    fn voice_that_does_not_fit_does_not_hold_back_smaller_packets() {
+        let mut a = Link::new(LaneParams::default());
+        let mut b = Link::new(LaneParams::default());
+        a.send_voice(ms(0), Bytes::from(vec![1u8; 600]), MAX).unwrap();
+        a.send_voice(ms(0), Bytes::from(vec![2u8; 40]), MAX).unwrap();
+        let d = a.poll_datagram(ms(0), 300, false).unwrap();
+        let firsts: Vec<u8> = b.on_datagram(ms(0), &d).unwrap().voice.iter().map(|v| v[0]).collect();
+        assert_eq!(firsts, [2]);
+        let d = a.poll_datagram(ms(1), MAX, false).unwrap();
+        assert_eq!(b.on_datagram(ms(1), &d).unwrap().voice.iter().map(|v| v[0]).collect::<Vec<_>>(), [1]);
+    }
+
+    /// @shader-lang's Low 1: with the gate closed (the Core: a silent link, 6.5) no voice goes out, and what was
+    /// queued ages out rather than bursting when the link comes back.
+    #[test]
+    fn a_closed_voice_gate_sends_no_voice_and_queued_voice_ages_out() {
+        let mut a = Link::new(LaneParams::default());
+        a.set_voice_gate(false);
+        a.send_voice(ms(0), Bytes::from(vec![1u8; 40]), MAX).unwrap();
+        assert!(a.poll_datagram(ms(1), MAX, false).is_none());
+        a.set_voice_gate(true);
+        assert!(a.poll_datagram(ms(0).plus(T_VOICE_AGE), MAX, false).is_none());
+        assert_eq!((a.voice_sent, a.voice_dropped_stale), (0, 1));
     }
 }

@@ -106,6 +106,9 @@ pub struct Kept {
     /// The menu's note about a member's link (app.md 4.1), which each session's simulation writes; a new session
     /// starts with none.
     pub link_notes: crate::leave::LinkNotes,
+    /// In-game voice (AV1), where it runs: the process's voice thread, which each networked session hands its voice
+    /// end at its start and takes back first thing at its stop.
+    pub voice: Option<VoiceAttach>,
     /// The running opener's current invite, if one runs: its inviter replaces each one used with a fresh one (joins at
     /// n >= 3), and the menu reads the role's invite through it ([`Asker::view`]).
     pub invite: CurrentInvite,
@@ -113,6 +116,10 @@ pub struct Kept {
     #[cfg(test)]
     pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
 }
+
+/// Hands the voice thread a session's voice end (`Some`), or takes it back (`None`). Voice is presentation, never
+/// simulation input: the end is split off before the handle becomes the simulation's transport (transport.md 3.7).
+pub type VoiceAttach = Arc<dyn Fn(Option<pe_net::thread::VoiceEnd>) + Send + Sync>;
 
 /// Where [`Kept::invite`] points: the running opener session's own slot.
 pub type CurrentInvite = Arc<Mutex<Option<crate::join::InviteNow>>>;
@@ -141,6 +148,8 @@ pub struct Running {
     pub display_delay: Duration,
     sim: Option<SimThread>,
     networked: bool,
+    /// Set once this session handed the voice thread its end.
+    voice: Option<VoiceAttach>,
     ports: Option<Ports>,
     mcp: Option<McpThread>,
     attester: Option<AttesterThread>,
@@ -259,6 +268,7 @@ pub fn start_with(
     let runner: Box<dyn ScriptRunner> = Box::new(runner);
     let wake = WakeLater::default();
     let first = ordinal <= 1;
+    let mut voice_end = None;
     let (sim, role, networked, invite_now) = match start {
         Start::Alone => {
             let frames: Arc<dyn FrameClock> = Arc::new(LocalClock::new((kept.host)(), rate));
@@ -289,7 +299,10 @@ pub fn start_with(
             let opened = ep
                 .open_alone(&p, INVITE_VALID, T_JOIN, runner)
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
-            let s = opened.session;
+            let mut s = opened.session;
+            if kept.voice.is_some() {
+                voice_end = s.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
+            }
             crate::out!("session {ordinal}: open, this machine {}", short(s.me));
             crate::out!("invite: {}", opened.invite.encode());
             if let Some(w) = &warning {
@@ -340,11 +353,14 @@ pub fn start_with(
             if let (Err(_), Some(b)) = (&joined, &builder) {
                 b.cancel();
             }
-            let cj = joined.map_err(|e| match e {
+            let mut cj = joined.map_err(|e| match e {
                 net::NetError::Cancelled => Failed("the join was cancelled".into()),
                 e if still_counted(&e.to_string()) => Failed(counted_still(MemberKey(invite.key))),
                 e => Failed(format!("couldn't join the session: {e}")),
             })?;
+            if kept.voice.is_some() {
+                voice_end = cj.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
+            }
             crate::out!(
                 "session {ordinal}: joined at frame {}, {} members, this machine {}",
                 cj.e.at.frame.0,
@@ -388,6 +404,14 @@ pub fn start_with(
     let sim = sim::spawn(sim, kept.host.clone(), sim_stack)
         .map_err(|e| Failed(format!("the simulation thread did not start: {e}")))?;
     wake.set(sim.waker());
+    // The voice thread takes this session's end only once its simulation runs, so a start that fails hands it none.
+    let voice = match (&kept.voice, voice_end) {
+        (Some(attach), Some(end)) => {
+            attach(Some(end));
+            Some(attach.clone())
+        }
+        _ => None,
+    };
     let mut running = Running {
         invite_now,
         ordinal,
@@ -396,6 +420,7 @@ pub fn start_with(
         display_delay,
         sim: Some(sim),
         networked,
+        voice,
         ports: None,
         mcp: None,
         attester: None,
@@ -562,6 +587,10 @@ impl Running {
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
+        // Voice first: it is presentation, and the voice thread lets go of this session's end before pe-net stops.
+        if let Some(detach) = self.voice.take() {
+            detach(None);
+        }
         if let Some(p) = &self.ports {
             p.close();
         }
@@ -1043,9 +1072,22 @@ mod tests {
             quit: Quit::new(),
             replies: Arc::new(Mutex::new(None)),
             link_notes: Default::default(),
+            voice: None,
             invite: Default::default(),
             api: Default::default(),
         }
+    }
+
+    /// What a recording voice thread was handed, in order: `true` for a voice end, `false` for `None`.
+    type VoiceLog = Arc<Mutex<Vec<bool>>>;
+
+    /// `kept()` with a voice thread that only records what each session hands it: `true` for a voice end, `false` for
+    /// the stop's `None`.
+    fn kept_with_voice() -> (Kept, VoiceLog) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let attach: VoiceAttach = Arc::new(move |end| l.lock().unwrap().push(end.is_some()));
+        (Kept { voice: Some(attach), ..kept() }, log)
     }
 
     /// Waits up to `within` for `ok`.
@@ -1333,7 +1375,7 @@ mod tests {
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
         let _ = a.stop(&AtomicBool::new(false));
         let port = free_port();
-        let (spec_b, kept_b) = (spec(52, port), kept());
+        let (spec_b, (kept_b, voice)) = (spec(52, port), kept_with_voice());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
@@ -1360,7 +1402,11 @@ mod tests {
         assert_eq!(warning, None, "the join's endpoint let the port go before the new session bound it");
         // The cancel itself is quick; the rest is the new session's start.
         crate::out!("cancel to a session of its own: {} ms", asked.elapsed().as_millis());
+        // Voice (AV1): B's own session handed its end over and took it back; the cancelled join handed nothing; the
+        // fallback session holds voice, once.
+        assert_eq!(*voice.lock().unwrap(), [true, false, true], "voice's handovers");
         m.quit();
+        assert_eq!(*voice.lock().unwrap(), [true, false, true, false], "the quit took voice back");
         assert!(std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_ok());
     }
 
@@ -1421,7 +1467,7 @@ mod tests {
     }
 
     /// B in A's session, and an invite nobody answers: a join to it would wait for the join's timeout (300 s).
-    fn joined_with_a_dead_invite() -> (Manager, Asker, Kept, Invite, Running) {
+    fn joined_with_a_dead_invite() -> (Manager, Asker, Kept, Invite, Running, VoiceLog) {
         let (spec_x, kept_x) = (spec(71, free_port()), kept());
         let x = start(&spec_x, &kept_x, &Start::Open, &AtomicBool::new(false), 1).expect("X's session");
         let dead = Invite::decode(x.invite().expect("X's invite")).unwrap();
@@ -1429,7 +1475,7 @@ mod tests {
         let (spec_a, kept_a) = (spec(72, free_port()), kept());
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
-        let (spec_b, kept_b) = (spec(73, free_port()), kept());
+        let (spec_b, (kept_b, voice)) = (spec(73, free_port()), kept_with_voice());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
@@ -1442,7 +1488,7 @@ mod tests {
             "B joined A: {:?}",
             ask.view()
         );
-        (m, ask, kept_b, dead, a)
+        (m, ask, kept_b, dead, a, voice)
     }
 
     /// A Quit pressed right after a Join, while the manager leaves the old session for it, ends the manager within
@@ -1451,7 +1497,7 @@ mod tests {
     #[test]
     fn a_quit_while_a_join_leaves_ends_the_manager_and_dials_nobody() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (m, ask, kept_b, dead, a) = joined_with_a_dead_invite();
+        let (m, ask, kept_b, dead, a, voice) = joined_with_a_dead_invite();
         let world = kept_b.slot.world();
         let asked = Instant::now();
         assert!(ask.ask(Want::Join(dead)));
@@ -1460,6 +1506,9 @@ mod tests {
         let took = asked.elapsed();
         assert!(took < crate::leave::MAX_WAIT + Duration::from_secs(1), "the quit waited {took:?}");
         assert_eq!(kept_b.slot.world(), world, "no session started after the quit");
+        // Voice (AV1): B's own session and B in A's each handed voice over and took it back, and nothing after: the
+        // voice thread holds no end, so the mic is closed.
+        assert_eq!(*voice.lock().unwrap(), [true, false, true, false], "voice's handovers");
         let _ = a.stop(&AtomicBool::new(false));
     }
 
@@ -1468,7 +1517,7 @@ mod tests {
     #[test]
     fn a_cancel_while_a_join_leaves_opens_a_session_of_your_own() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (m, ask, _, dead, a) = joined_with_a_dead_invite();
+        let (m, ask, _, dead, a, _) = joined_with_a_dead_invite();
         assert!(ask.ask(Want::Join(dead)));
         assert!(ask.ask(Want::Cancel));
         assert!(

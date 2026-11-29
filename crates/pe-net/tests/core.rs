@@ -1,11 +1,11 @@
 //! pe-net's Core between in-memory peers (transport.md 6, 9.1 and 9.4): joining from an invite, the guards,
 //! refusals, a wrong key, staggered dials, two dials at once, and every lane both ways once the link is up.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use pe_net::core::{Config, Core, CoreError, Lifecycle, RedialParams};
+use pe_net::core::{Config, Core, CoreError, Lifecycle, RedialParams, VoiceReceived};
 use pe_net::lifecycle::{CloseCode, Hello, HelloError, MAX_BUILD, Refusal, Welcome, encode_rendezvous};
 use pe_net_crypto::identity::{Identity, Invite, Reply};
 use pe_seams::{FrameClock, HostTime, Lane, LinkState, NetEvent, PeerId, Received, SimRate, Transport};
@@ -47,6 +47,8 @@ struct Node {
     addr: SocketAddr,
     key: PeerId,
     got: Vec<Received>,
+    /// Voice packets (AV1), which never reach `got`.
+    voice: Vec<VoiceReceived>,
     events: Vec<NetEvent>,
     life: Vec<Lifecycle>,
 }
@@ -69,6 +71,46 @@ struct Net {
     extra: Option<Extra>,
     /// Packets sent to an address no node has: (from, to).
     stray: Vec<(SocketAddr, SocketAddr)>,
+    /// A bottleneck on every direction, or none (unthrottled).
+    shaper: Option<Shaper>,
+}
+
+/// A serialising bottleneck with a drop-tail queue, per direction. Rates count IP bytes, as a shaper does
+/// (transport.md 9): each UDP payload plus 28 bytes of IPv4 and UDP headers.
+struct Shaper {
+    bytes_per_s: u64,
+    queue_bytes: usize,
+    /// Per direction: when each packet not yet gone finishes leaving, and its size.
+    queues: BTreeMap<(SocketAddr, SocketAddr), VecDeque<(HostTime, usize)>>,
+    dropped: usize,
+    sent_bytes: usize,
+}
+
+impl Shaper {
+    fn new(bytes_per_s: u64, queue_bytes: usize) -> Self {
+        Self { bytes_per_s, queue_bytes, queues: BTreeMap::new(), dropped: 0, sent_bytes: 0 }
+    }
+
+    /// When a packet of `len` UDP bytes from `from` to `to`, offered at `now`, has fully left; `None` if the queue
+    /// is full and it is dropped.
+    fn depart(&mut self, now: HostTime, from: SocketAddr, to: SocketAddr, len: usize) -> Option<HostTime> {
+        let wire = len + 28;
+        let q = self.queues.entry((from, to)).or_default();
+        while q.front().is_some_and(|(t, _)| *t <= now) {
+            q.pop_front();
+        }
+        if q.iter().map(|(_, b)| b).sum::<usize>() + wire > self.queue_bytes {
+            self.dropped += 1;
+            return None;
+        }
+        let start = q.back().map_or(now, |(t, _)| HostTime::max(*t, now));
+        let done = start.plus_nanos((wire as u64 * 1_000_000_000).div_ceil(self.bytes_per_s) as i64);
+        q.push_back((done, wire));
+        if from < to {
+            self.sent_bytes += wire;
+        }
+        Some(done)
+    }
 }
 
 impl Net {
@@ -83,6 +125,7 @@ impl Net {
             hold: Vec::new(),
             extra: None,
             stray: Vec::new(),
+            shaper: None,
         }
     }
 
@@ -102,6 +145,7 @@ impl Net {
             addr: addr.parse().unwrap(),
             key,
             got: Vec::new(),
+            voice: Vec::new(),
             events: Vec::new(),
             life: Vec::new(),
         });
@@ -149,6 +193,12 @@ impl Net {
                         if let Some(f) = &self.extra {
                             at = at.plus_nanos(f(now, from, tx.to, &tx.bytes) * 1_000_000);
                         }
+                        if let Some(sh) = &mut self.shaper {
+                            match sh.depart(now, from, tx.to, tx.bytes.len()) {
+                                Some(done) => at = HostTime::max(at, done.plus_nanos(self.delay_ms * 1_000_000)),
+                                None => continue,
+                            }
+                        }
                         self.flight.push((at, from, tx.to, tx.bytes));
                     }
                 }
@@ -156,6 +206,9 @@ impl Net {
             for n in &mut self.nodes {
                 while let Some(r) = n.core.poll() {
                     n.got.push(r);
+                }
+                while let Some(v) = n.core.poll_voice() {
+                    n.voice.push(v);
                 }
                 n.events.extend(n.core.events());
                 while let Some(l) = n.core.poll_lifecycle() {
@@ -414,6 +467,184 @@ fn nothing_moves_on_the_lanes_before_the_welcome() {
     net.run(500);
     assert_eq!(net.nodes[a].got.len(), 2, "the joiner's queued messages go once it is welcomed");
     assert_eq!(net.nodes[b].got.len(), 1);
+}
+
+// The voice lane (AV1; voice-design.md 3).
+
+/// Voice reaches every admitted peer through `poll_voice`, each packet once, and never `Transport::poll`.
+#[test]
+fn voice_reaches_the_admitted_peer_and_never_the_transport() {
+    let (mut net, a, b) = joined();
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    for i in 0..50u8 {
+        let now = net.now;
+        net.nodes[a].core.send_voice(now, Bytes::from(vec![i; 70]));
+        net.nodes[b].core.send_voice(now, Bytes::from(vec![i; 70]));
+        net.run(20);
+    }
+    net.run(100);
+    for (i, from) in [(a, kb), (b, ka)] {
+        let firsts: Vec<u8> = net.nodes[i].voice.iter().map(|v| v.bytes[0]).collect();
+        assert_eq!(firsts, (0..50).collect::<Vec<u8>>(), "node {i}");
+        assert!(net.nodes[i].voice.iter().all(|v| v.from == from && v.bytes.len() == 70));
+        assert!(net.nodes[i].got.is_empty(), "voice reached the transport: {:?}", net.nodes[i].got);
+    }
+}
+
+/// Voice sent before the welcome exchange completes goes nowhere: a link carries it only once its send side is
+/// open, and nothing queued before is sent later (transport.md 6.4).
+#[test]
+fn no_voice_crosses_before_the_welcome() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    let now = net.now;
+    net.nodes[b].core.send_voice(now, Bytes::from_static(b"early voice"));
+    net.nodes[a].core.send_voice(now, Bytes::from_static(b"early voice"));
+    net.run(300);
+    assert!(net.nodes[a].voice.is_empty() && net.nodes[b].voice.is_empty());
+    net.admit_all(a);
+    net.run(500);
+    assert!(net.nodes[a].voice.is_empty() && net.nodes[b].voice.is_empty(), "queued early voice went later");
+    let now = net.now;
+    net.nodes[b].core.send_voice(now, Bytes::from_static(b"voice"));
+    net.run(100);
+    assert_eq!(net.nodes[a].voice.len(), 1);
+}
+
+/// Repair messages' arrival delay with a speaker talking against without (@shader-reviewer: voice sits ahead of
+/// Repair, ruled C3; measure what it costs). On this unthrottled link, voice adds no measurable wait.
+#[test]
+fn a_talking_speaker_barely_delays_repair() {
+    let waits = |talk: bool| -> Vec<i64> {
+        let (mut net, a, b) = joined();
+        let kb = net.nodes[b].key;
+        let mut sent = Vec::new();
+        for step in 0..150u32 {
+            let now = net.now;
+            if talk {
+                net.nodes[a].core.send_voice(now, Bytes::from(vec![1u8; 80]));
+            }
+            if step % 5 == 0 {
+                let id = (step / 5) as u8;
+                net.nodes[a].core.send(kb, Lane::Repair, Bytes::from(vec![id; 3_000]));
+                sent.push(now);
+            }
+            net.run(20);
+        }
+        net.run(500);
+        let got: Vec<&Received> = net.nodes[b].got.iter().filter(|r| r.lane == Lane::Repair).collect();
+        assert_eq!(got.len(), sent.len());
+        got.iter().map(|r| (r.at.0 - sent[usize::from(r.bytes[0])].0) / 1_000_000).collect()
+    };
+    let (quiet, talking) = (waits(false), waits(true));
+    let max = |v: &[i64]| *v.iter().max().unwrap();
+    println!("repair waits, ms: quiet max {} / talking max {}", max(&quiet), max(&talking));
+    assert!(max(&talking) <= max(&quiet) + 5, "quiet {quiet:?}\ntalking {talking:?}");
+}
+
+/// One cell for the voice gate (@shader-lang's Medium 1 on 530aa35f; coordinator ruling, 11-28): for 10 s, A sends
+/// B a 30-byte action every second frame at 60 Hz, a 2,000-byte Repair message every second, and, if `talk`, one
+/// talker at Opus's 24 kbit/s (a 64-byte pe-voice packet every 20 ms). Returns B's action and Repair delays in ms,
+/// A's voice counters toward B, B's voice packets received, and the shaper's (dropped, A's wire bytes).
+struct Cell {
+    actions: Vec<i64>,
+    repairs: Vec<i64>,
+    voice: [u64; 6],
+    heard: usize,
+    shaped: (usize, usize),
+}
+
+fn voice_cell(shaper: Option<Shaper>, talk: bool) -> Cell {
+    let (mut net, a, b) = joined();
+    net.shaper = shaper;
+    let kb = net.nodes[b].key;
+    let (mut actions, mut repairs) = (Vec::new(), Vec::new());
+    for t in 0..10_000u32 {
+        let now = net.now;
+        if t % 33 == 0 {
+            let mut m = vec![0u8; 30];
+            m[..4].copy_from_slice(&(actions.len() as u32).to_le_bytes());
+            net.nodes[a].core.send(kb, Lane::Action, Bytes::from(m));
+            actions.push(now);
+        }
+        if talk && t % 20 == 0 {
+            net.nodes[a].core.send_voice(now, Bytes::from(vec![1u8; 64]));
+        }
+        if t % 1_000 == 500 {
+            net.nodes[a].core.send(kb, Lane::Repair, Bytes::from(vec![repairs.len() as u8; 2_000]));
+            repairs.push(now);
+        }
+        net.run(1);
+    }
+    net.run(3_000);
+    let delays = |lane: Lane, sent: &[HostTime], id: fn(&[u8]) -> usize| -> Vec<i64> {
+        let got: Vec<&Received> = net.nodes[b].got.iter().filter(|r| r.lane == lane).collect();
+        assert_eq!(got.len(), sent.len(), "{lane:?}: every message arrives");
+        got.iter().map(|r| (r.at.0 - sent[id(&r.bytes)].0) / 1_000_000).collect()
+    };
+    let actions = delays(Lane::Action, &actions, |m| u32::from_le_bytes(m[..4].try_into().unwrap()) as usize);
+    let repairs = delays(Lane::Repair, &repairs, |m| usize::from(m[0]));
+    let voice = net.nodes[a].core.voice_counters().into_iter().find(|(p, _)| *p == kb).unwrap().1;
+    let shaped = net.shaper.as_ref().map_or((0, 0), |s| (s.dropped, s.sent_bytes));
+    Cell { actions, repairs, voice, heard: net.nodes[b].voice.len(), shaped }
+}
+
+fn pct(v: &[i64], p: usize) -> i64 {
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    v[(v.len() - 1) * p / 100]
+}
+
+fn report(name: &str, c: &Cell) {
+    println!(
+        "{name}: action p50 {} / p99 {} / max {} ms; repair max {} ms; voice sent {} full {} stale {} large {}, \
+         heard {}; shaper dropped {}, A's load {:.0} %",
+        pct(&c.actions, 50),
+        pct(&c.actions, 99),
+        pct(&c.actions, 100),
+        pct(&c.repairs, 100),
+        c.voice[0],
+        c.voice[1],
+        c.voice[2],
+        c.voice[3],
+        c.heard,
+        c.shaped.0,
+        c.shaped.1 as f64 / 10.0 / 8_000.0 * 100.0,
+    );
+}
+
+/// The ruling's throttled cell: 64 kbit/s (8,000 B/s) with a 4,000-byte drop-tail queue, with and without the
+/// talker. Voice goes into a datagram only while quinn's datagram buffer is nearly empty and the link's queueing delay
+/// is under `D_VOICE_GUARD`, so it thins out on a link this thin instead of standing ahead of actions and starving
+/// Repair. Thresholds (coordinator ruling, 11-28): with a talker, action p99 within 2x of quiet and the slowest Repair
+/// within 1.5x. Measured on d5515df4: quiet p99 275 ms, Repair 286 ms; talking p99 372 ms, Repair 329 ms (without the
+/// guard: 2,502 and 2,700 ms).
+#[test]
+fn on_a_64_kbit_link_a_talker_thins_out_and_actions_and_repair_keep_their_time() {
+    let quiet = voice_cell(Some(Shaper::new(8_000, 4_000)), false);
+    let talking = voice_cell(Some(Shaper::new(8_000, 4_000)), true);
+    report("64 kbit/s quiet", &quiet);
+    report("64 kbit/s talking", &talking);
+    let (qa, ta) = (pct(&quiet.actions, 99), pct(&talking.actions, 99));
+    assert!(ta <= 2 * qa, "action p99 with a talker {ta} ms, quiet {qa} ms");
+    let (qr, tr) = (pct(&quiet.repairs, 100), pct(&talking.repairs, 100));
+    assert!(2 * tr <= 3 * qr, "slowest Repair with a talker {tr} ms, quiet {qr} ms");
+    assert!(talking.voice[0] < 500, "voice thins out on a 64 kbit/s link");
+}
+
+/// The ruling's unthrottled cell: "nearly empty" must not be too strict for quinn's pacer, and the voice guard must not
+/// misfire on a healthy link, so no voice is dropped as stale and every packet is heard (the red control for both).
+#[test]
+fn on_an_unthrottled_link_no_voice_is_dropped_as_stale() {
+    let c = voice_cell(None, true);
+    report("unthrottled talking", &c);
+    assert_eq!(c.voice[2], 0, "stale-dropped voice");
+    assert_eq!((c.voice[0], c.heard), (500, 500));
 }
 
 #[test]

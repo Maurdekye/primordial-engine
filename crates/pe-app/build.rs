@@ -19,6 +19,20 @@ fn main() {
     let (commit, dirty) = git(root);
     println!("cargo:rustc-env=PE_SOURCE_COMMIT={commit}");
     println!("cargo:rustc-env=PE_SOURCE_DIRTY={dirty}");
+    println!("cargo:rustc-env=PE_LIBOPUS_PIN={}", libopus_pin());
+}
+
+/// The libopus SHA-256 pin from `PE_LIBOPUS_SHA256`, for the platform being built, or "" to keep the committed
+/// constant in steam_audio/opus.rs. The release workflow builds libopus on its runner and pins that build this way
+/// (coordinator ruling A, provenance-eng). It isn't part of the build id: the id hashes files only.
+fn libopus_pin() -> String {
+    println!("cargo:rerun-if-env-changed=PE_LIBOPUS_SHA256");
+    match std::env::var("PE_LIBOPUS_SHA256") {
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Ok(v) if v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => v,
+        Ok(v) => panic!("PE_LIBOPUS_SHA256 must be 64 lowercase hex digits, not {v:?}"),
+        Err(e) => panic!("PE_LIBOPUS_SHA256 can't be read: {e}"),
+    }
 }
 
 /// The commit HEAD names, and whether the hashed sources differ from it, for the console's start line only. Neither is

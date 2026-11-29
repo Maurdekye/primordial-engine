@@ -525,6 +525,24 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// The player's local settings (pe_app::settings). Voice is their only reader so far, so they load only where voice
+/// runs; a store that doesn't load leaves this run on the defaults.
+#[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn load_settings() -> pe_app::settings::Settings {
+    match pe_app::settings::default_settings_path().and_then(|p| pe_app::settings::Settings::load(&p)) {
+        Ok((s, skipped)) => {
+            for line in skipped {
+                pe_app::err!("settings: skipped {line:?}");
+            }
+            s
+        }
+        Err(e) => {
+            pe_app::err!("settings: not loaded ({e}); using defaults for this run");
+            pe_app::settings::Settings::in_memory()
+        }
+    }
+}
+
 fn main() {
     let mut options = options();
     if options.alone && options.shared.is_some() {
@@ -623,9 +641,18 @@ fn main() {
     let host = clock::shared();
     let slot = Arc::new(FrameSlot::new());
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let audio_trial = steam_audio::AudioTrial::from_env(headless);
+    let mut audio_trial = steam_audio::AudioTrial::from_env(headless);
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let audio = audio_trial.as_ref().map(steam_audio::AudioTrial::publisher);
+    // In-game voice (AV1) plays through Steam Audio, so it runs only where the trial does. Its thread lasts the whole
+    // run, a world alone included, since the console's `new` and `join` can start a shared session later: each
+    // networked session hands it that session's voice end (session.rs), and the mic is open only while one does.
+    #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let voice = audio_trial.as_mut().and_then(|trial| steam_audio::voice::start(trial, load_settings()));
+    #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let voice_attach = voice.as_ref().map(steam_audio::voice::Voice::attacher);
+    #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    let voice_attach = None;
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.
     let ring = Arc::new(HandRing::new(DEFAULT_WINDOW_NS, VR_PERIOD_NS));
     // The simulation reads hands only up to the newest sample (shown.rs), so pe-xr extrapolates past it for at most
@@ -706,6 +733,7 @@ fn main() {
         quit: console.clone(),
         replies: replies.clone(),
         link_notes: link_notes.clone(),
+        voice: voice_attach,
         invite: Default::default(),
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
@@ -757,6 +785,9 @@ fn main() {
     // manager stops the session it runs, in the shutdown's order (crate::session's `Running::stop`).
     let quit_captures = captures.clone();
     let shutdown: Shutdown = Box::new(move || {
+        // The voice thread stops and is joined before the audio trial whose bus it feeds.
+        #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+        drop(voice);
         #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
         drop(audio_trial);
         close_captures(&quit_captures);

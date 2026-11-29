@@ -37,6 +37,8 @@ pe-mcp = { path = "../pe-mcp" }
 pe-render = { path = "../pe-render" }
 pe-xr = { path = "../pe-xr" }
 pe-diverge = { path = "../pe-diverge" }
+# AV1 voice: the packet, jitter buffer and capture chain, device-free (voice-eng).
+pe-voice = { path = "../pe-voice" }
 # The physics self-test pe-diverge asks for (src/diverge.rs; divergence.md 5, step 2).
 pe-physics = { path = "../pe-physics" }
 # The genesis record's session nonce: the OS's randomness, the getrandom pe-net-crypto uses (src/genesis.rs).
