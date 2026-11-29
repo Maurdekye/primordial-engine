@@ -20,8 +20,10 @@
 //!   nothing here. A body's pose follows the `Transform` rows read, the ancestors' included.
 //! - **O has `x` and W lacks it** (B deleted it): it comes back whole, with every row, its record, its parent (O's,
 //!   if W has it), O's world pose, claim, input-table entries and per-player rows, since it needs a body (9.3).
-//! - **O lacks `x` and `R` read it** (B created it, and a final create of the same id came out `Exists`): it is
-//!   removed from W, alone. Its W children become roots at their world poses, and its tombstone becomes O's, or none.
+//! - **O lacks `x` and `R` read it** (B created it, and a final create of the same id came out `Exists`; or O's
+//!   tombstone, wherever O removed an object W still has, 9.3): it is removed from W, alone. Its W children that
+//!   aren't removed too become roots at their world poses and keep B's hold ([`PutBack::detached`], after the
+//!   detaches below), and its tombstone becomes O's, or none.
 //! - **Detach** (ruling A): a W-only object that `R` or `R_W` reached as a descendant of an object O has (its
 //!   parent's child list was walked) has its topmost W-only ancestor made a root at its world pose, after the records
 //!   above and before the re-apply ([`PutBack::detached`]). One read only as an ancestor is not detached: the
@@ -157,7 +159,8 @@ pub struct PutBack {
     pub footprint: Footprint,
     /// Holds that ended because O has no such claim, with the holder, in object order.
     pub released: Vec<(ObjectId, MemberKey)>,
-    /// Objects made roots: ruling A's W-only ones, then those the depth check detached, each in id order.
+    /// Objects made roots, each kind in id order: ruling A's W-only ones, then those the depth check detached, then
+    /// the W children of a removal copied from O (9.3), so B is told.
     pub detached: Vec<ObjectId>,
     /// The table rows other than claims and cooldowns that changed, in record order: a changed module row means the
     /// asset's code may differ (the caller reloads it), and the merge report lists them.
@@ -238,8 +241,9 @@ impl World {
                     self.put_whole(from, x, &mut out.footprint)?;
                 }
             }
+            let mut orphans = Vec::new();
             for &x in &removals {
-                self.put_gone(from, x, &mut out.footprint)?;
+                self.put_gone(from, x, &removals, &mut out.footprint, &mut orphans)?;
             }
             for r in &rows {
                 self.copy_table_row(from, r, &mut out)?;
@@ -248,6 +252,8 @@ impl World {
                 out.footprint.reparented.iter().map(|&(o, _)| o).chain(out.footprint.created.iter().copied()).collect();
             self.detach_w_only(from, &walked, &mut out)?;
             self.detach_too_deep(from, &saved, &moved, &mut out)?;
+            orphans.sort_unstable();
+            out.detached.extend(orphans);
             // A W-only object's claim and cooldowns go only if the re-apply still reaches it: it is still under an
             // object O has. A detached one keeps B's hold.
             for (&x, rs) in by.iter().filter(|(x, _)| !from.store.exists(**x) && !removals.contains(x)) {
@@ -563,12 +569,23 @@ impl World {
         Ok(())
     }
 
-    fn put_gone(&mut self, from: &World, x: ObjectId, fp: &mut Footprint) -> Result<(), WorldError> {
+    fn put_gone(
+        &mut self,
+        from: &World,
+        x: ObjectId,
+        removals: &BTreeSet<ObjectId>,
+        fp: &mut Footprint,
+        orphans: &mut Vec<ObjectId>,
+    ) -> Result<(), WorldError> {
         if self.store.exists(x) {
             let children: Vec<ObjectId> = self.store.children(x).collect();
             for c in children {
                 self.store.set_parent_keep_world(c, None, None)?;
-                fp.reparented.push((c, true));
+                // A child that is a later removal itself goes too: it is neither kept nor moved (@design-reviewer).
+                if !removals.contains(&c) {
+                    fp.reparented.push((c, true));
+                    orphans.push(c);
+                }
             }
             self.store.destroy(x)?;
             fp.removed.push(x);
