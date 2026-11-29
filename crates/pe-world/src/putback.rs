@@ -79,7 +79,8 @@ pub enum Read {
     Member(MemberKey),
     /// A member's push window (8.1's budget).
     Push(MemberKey),
-    /// A hand's pack (tag 0), a player body's hand pack (`KEY_BODY_HAND`) or a body's move pack (`KEY_MOVE`).
+    /// A hand's pack (tag 0), a player body's hand pack (`KEY_BODY_HAND`), a body's move pack (`KEY_MOVE`) or a player
+    /// body's ground (`KEY_GROUND`, 8.1's `Supports`).
     Pack(ObjectId, u8),
     /// A field mode row: an object's (`object: Some`) or a whole component's.
     Mode(ModeKey),
@@ -324,6 +325,7 @@ impl World {
                         out.extend(w.claims.iter().filter(|(_, c)| c.hand == h).map(|(o, _)| Read::Claim(*o)));
                     }
                 }
+                Read::Pack(_, crate::player::KEY_GROUND) => {}
                 Read::Pack(b, _) => {
                     out.insert(Read::Row(b, ComponentId::TRANSFORM));
                 }
@@ -385,6 +387,7 @@ impl World {
                 let differs = match tag {
                     crate::player::KEY_BODY_HAND => !same(&mine.body_packs, &theirs.body_packs, &x),
                     crate::player::KEY_MOVE => !same(&mine.moves, &theirs.moves, &x),
+                    crate::player::KEY_GROUND => !same(&mine.grounds, &theirs.grounds, &x),
                     _ => !same(&mine.packs, &theirs.packs, &x),
                 };
                 if differs {
@@ -392,11 +395,14 @@ impl World {
                     match tag {
                         crate::player::KEY_BODY_HAND => set(&mut t.body_packs, &from.inputs.body_packs, &x),
                         crate::player::KEY_MOVE => set(&mut t.moves, &from.inputs.moves, &x),
+                        crate::player::KEY_GROUND => set(&mut t.grounds, &from.inputs.grounds, &x),
                         _ => set(&mut t.packs, &from.inputs.packs, &x),
                     }
                     let fp = &mut out.footprint;
                     match tag {
                         crate::player::KEY_MOVE => fp.players.push(x),
+                        // A ground is a grab's guard only: nothing for pe-replica to rebuild.
+                        crate::player::KEY_GROUND => {}
                         _ => fp.hands.push(x),
                     }
                 }

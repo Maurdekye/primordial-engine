@@ -387,7 +387,7 @@ pub(crate) struct InputTables {
 }
 
 /// A put-back's copy of one object's input-table entries (`crate::putback`): its cooldowns, its pending hand,
-/// body-hand and move packs become `from`'s, or none. No copy of the tables if nothing differs. A member's push window
+/// body-hand and move packs and its ground become `from`'s, or none. No copy of the tables if nothing differs. A member's push window
 /// is the member's, not the object's, and stays.
 /// `member`'s cooldown on `x` becomes `from`'s, or goes (a put-back's cooldown record).
 pub(crate) fn copy_cooldown(tables: &mut Arc<InputTables>, from: &InputTables, member: MemberKey, x: ObjectId) {
@@ -413,7 +413,8 @@ pub(crate) fn copy_object(tables: &mut Arc<InputTables>, from: &InputTables, x: 
     let same = cooldowns(tables) == cooldowns(from)
         && tables.packs.get(&x) == from.packs.get(&x)
         && tables.body_packs.get(&x) == from.body_packs.get(&x)
-        && tables.moves.get(&x) == from.moves.get(&x);
+        && tables.moves.get(&x) == from.moves.get(&x)
+        && tables.grounds.get(&x) == from.grounds.get(&x);
     if same {
         return;
     }
@@ -433,6 +434,7 @@ pub(crate) fn copy_object(tables: &mut Arc<InputTables>, from: &InputTables, x: 
     put(&mut t.packs, &from.packs, x);
     put(&mut t.body_packs, &from.body_packs, x);
     put(&mut t.moves, &from.moves, x);
+    put(&mut t.grounds, &from.grounds, x);
 }
 
 fn invalid() -> Reason {
@@ -715,7 +717,6 @@ impl World {
         }
         // What the author's player body stands on (the 2026-11-28 live test; @coordinator-opus's ruling after
         // @fable-reviewer): a player's move ignores what it holds, so a claim of its own ground would drop it through.
-        // TODO(@world-model): read through `note_table(Read::Pack(body, KEY_GROUND))` once put-back lands.
         if self.supports(author, object) {
             return Err(Reason::Supports);
         }
@@ -727,14 +728,23 @@ impl World {
 
     /// Whether `object` is, or is an ancestor of, a ground one of `author`'s player bodies stood on recently enough to
     /// still count (8.1's `Supports`, [`crate::player::GROUND_MS`]). Walks up from each ground, never down a subtree.
+    /// An entry is in the table only while it counts. While recording (`crate::putback`) it walks every entry and
+    /// notes each as a `Pack(body, KEY_GROUND)` read, beside the body's `Player` row and the ground's chain, so an
+    /// entry only O has, or only W has, is in `R` or `R_W` and comes back by its key.
     fn supports(&self, author: MemberKey, object: ObjectId) -> bool {
         if self.inputs.grounds.is_empty() {
             return false;
         }
-        self.inputs.grounds.iter().any(|(&body, &(ground, _))| {
+        let stands = |(&body, &(ground, _)): (&ObjectId, &(ObjectId, Frame))| {
+            self.note_table(crate::putback::Read::Pack(body, crate::player::KEY_GROUND));
             self.store.get::<crate::components::Player>(body).is_some_and(|p| p.owner == author)
                 && (ground == object || self.is_ancestor(object, ground))
-        })
+        };
+        if self.store.recording() {
+            self.inputs.grounds.iter().map(stands).fold(false, |a, b| a | b)
+        } else {
+            self.inputs.grounds.iter().any(stands)
+        }
     }
 
     /// The object a close of `author`'s `hand` would grab, with the hand's target at `target` in a `Grab` stamped

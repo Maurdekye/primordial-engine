@@ -557,6 +557,46 @@ fn platform(w: &mut World, id: u128) -> ObjectId {
     id
 }
 
+/// A ground in a put-back (@vdw-physics, 8.1's `Supports`): the owner's grab of the platform reads the body's ground
+/// entry, so a ground only O has (O refuses, W takes) or only W has (O takes, W refuses) is in the reads by its key, and
+/// the put-back gives W O's entry; the grab then comes out as in O.
+#[test]
+fn a_ground_only_one_copy_has_is_read_and_put_back_by_its_key() {
+    let keys = keys();
+    let mut base = plane();
+    let ground = platform(&mut base, 0x6A0);
+    let body = base.body_of(keys.key(0)).unwrap();
+    base.set_frame(Frame(1));
+    let mut grounded = base.clone();
+    grounded.write_grounds(&[(body, Some(ground))]);
+    let grab = Input::Grab { object: ground, hand: None };
+    let tag3 =
+        |w: &World| w.table_entries(table::HAND_PACKS).into_iter().filter(|(k, _)| k.len() == 17 && k[16] == 3).count();
+    for (o, mut w, refused_in_o) in [(grounded.clone(), base.clone(), true), (base.clone(), grounded.clone(), false)] {
+        let b = EntryBuilder::new(&keys, 0);
+        let run = |w: &World| {
+            let mut w = w.clone();
+            w.record_reads(true);
+            let out = input(&mut w, 2, &mut b.clone(), &grab).0;
+            (out, w.take_reads())
+        };
+        let (theirs, reads) = run(&o);
+        let (mine, w_reads) = run(&w);
+        assert_eq!(applied(&theirs), !refused_in_o, "{theirs:?}");
+        assert_eq!(applied(&mine), refused_in_o, "{mine:?}");
+        if refused_in_o {
+            assert_eq!(reason(&theirs), Reason::Supports);
+            assert!(reads.contains(&pe_world::Read::Pack(body, 3)), "O read the entry: {reads:?}");
+        } else {
+            assert!(w_reads.contains(&pe_world::Read::Pack(body, 3)), "W read the entry: {w_reads:?}");
+        }
+        w.put_back(&o, &reads, &w_reads).expect("put back");
+        assert_eq!(tag3(&w), tag3(&o), "W's ground entry is O's");
+        let again = input(&mut w, 2, &mut b.clone(), &grab).0;
+        assert_eq!(applied(&again), applied(&theirs), "{again:?}");
+    }
+}
+
 /// A player body's ground (8.1's `Supports`; @world-model's L1 on ba0935d5): written, it is in the hand-packs table
 /// under tag 3 and in both hashes, refuses its owner's grab of it, and reaches a joiner through an import, where it
 /// refuses the grab too. Past `GROUND_MS` (15 frames at 60 Hz) it leaves the table, the world's roots are again those
