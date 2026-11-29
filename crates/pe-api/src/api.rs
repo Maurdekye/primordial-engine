@@ -631,10 +631,12 @@ impl<S: WorldSource + 'static> Api<S> {
                                 ),
                             ));
                         }
-                        // What it created and changed is read from its frame. The change log can hear of the step a
-                        // moment before pe-app publishes that frame, so wait for it briefly, never past the deadline.
-                        let now = self.published(fate.frame, deadline.min(Instant::now() + PUBLISH_WAIT));
-                        let then = fate.frame.and_then(|f| self.src.at(f));
+                        // What it created and changed is read from the first snapshot holding its step. The change log
+                        // can hear of the step a moment before pe-app publishes that snapshot, so wait for it briefly,
+                        // never past the deadline.
+                        let now =
+                            self.published(fate.frame.map(holding_step), deadline.min(Instant::now() + PUBLISH_WAIT));
+                        let then = fate.frame.and_then(|f| self.src.at(holding_step(f)));
                         for (name, k) in &r.refs {
                             if let Some(id) = created.get(*k as usize)
                                 && let Some(info) = now.info(*id).or_else(|| then.as_ref().and_then(|s| s.info(*id)))
@@ -664,8 +666,9 @@ impl<S: WorldSource + 'static> Api<S> {
                             }
                         }
                         // The caller's own change updates its table (api.md 4.2), so its next op on the same object
-                        // isn't refused for it.
-                        let at = o.frame.unwrap_or(o.final_frame);
+                        // isn't refused for it. Seen at the snapshot it was read from, so a later query at an older
+                        // one (the frame before its step included) can't put the version before it back.
+                        let at = o.frame.map(holding_step).unwrap_or(o.final_frame);
                         let table = self.table(c.connection);
                         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
                         for iv in o.created.values().chain(&o.changed) {
@@ -845,7 +848,7 @@ impl<S: WorldSource + 'static> Api<S> {
                 more = Some(());
                 break;
             }
-            let snap = self.src.at(frame).unwrap_or_else(|| latest.clone());
+            let snap = self.src.at(holding_step(frame)).unwrap_or_else(|| latest.clone());
             entries.push((
                 step.clone(),
                 pe_seams::world_api::HistoryEntry {
@@ -979,7 +982,10 @@ impl<S: WorldSource + 'static> Api<S> {
         let changes_on = f.changes != Some(false);
         let session_on = f.session != Some(false);
         let is_mine = |o: Option<&Owner>, t: TxId| o.is_some_and(|o| *o.principal == *c.principal) || f.of.contains(&t);
-        let snap_at = |frame: Option<Frame>| frame.and_then(|fr| self.src.at(fr)).unwrap_or_else(|| self.src.latest());
+        // A step's versions and names, from the first snapshot holding it.
+        let snap_at = |frame: Option<Frame>| {
+            frame.and_then(|fr| self.src.at(holding_step(fr))).unwrap_or_else(|| self.src.latest())
+        };
         let name = |m: MemberId| self.src.member_name(m).unwrap_or_default();
         let describe = |item: &Arc<FeedItem>| -> Option<Vec<Said>> {
             let mut out = vec![];
@@ -1105,12 +1111,12 @@ impl<S: WorldSource + 'static> Api<S> {
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
         for ch in out.changes.iter().filter(|ch| !ch.retracted) {
             for iv in ch.created.iter().chain(&ch.reparented).filter(|iv| !iv.version.0.is_empty()) {
-                table.saw(iv.id, iv.version.clone(), ch.frame);
+                table.saw(iv.id, iv.version.clone(), holding_step(ch.frame));
             }
         }
         for o in &out.mine {
             for iv in o.created.values().chain(&o.changed).filter(|iv| !iv.version.0.is_empty()) {
-                table.saw(iv.id, iv.version.clone(), o.frame.unwrap_or(o.final_frame));
+                table.saw(iv.id, iv.version.clone(), o.frame.map(holding_step).unwrap_or(o.final_frame));
             }
         }
         Ok(out)
@@ -1494,6 +1500,13 @@ enum Said {
     Change(Box<pe_seams::world_api::ChangeItem>),
     Mine(Box<Outcome>),
     Session(SessionEvent),
+}
+
+/// The frame of the first snapshot that holds frame `f`'s step. A snapshot's frame is the next frame to step:
+/// pe-replica ends the step of frame F with the world at F + 1, so the snapshot labelled F is the state before F's
+/// entries, and what a change stepped at F left is first seen at F + 1 (T2's stale_version, 2026-11-29, @xr-eng).
+fn holding_step(f: Frame) -> Frame {
+    f + 1
 }
 
 /// How long `code_check` waits for its build in the queue [I]; the build itself, once started, finishes. 30 s plus a
@@ -2819,7 +2832,8 @@ mod tests {
         let entry = EntryRef(Hash([3; 32]));
         let left = pe_seams::Version { entry, op: 0 };
         // The simulation thread steps it at frame 5 and publishes the Lamp at the version the entry left; the Table
-        // is a candidate nowhere, and stays at its own version.
+        // is a candidate nowhere, and stays at its own version. As pe-replica labels them, the snapshot of frame 5 is
+        // the state before frame 5's step, and the one holding it is frame 6's.
         let sim = {
             let a = a.clone();
             std::thread::spawn(move || {
@@ -2828,12 +2842,16 @@ mod tests {
                     if let Some((t, _)) = a.queue.drain(4).into_iter().next() {
                         let chain = pe_core::ChainId(Hash([1; 32]));
                         a.queue.settle(t, Receipt::Submitted { change: entry.into(), frame: 5, chain, seq: 1 });
-                        // The change log hears of the step before pe-app publishes its frame, as it can in pe-app
-                        // (T2's second run): the answer waits for the frame rather than miss what it changed.
+                        // The change log hears of the step before pe-app publishes the snapshot holding it, while
+                        // the latest is still frame 5's, as in pe-app (T2's runs, 2026-11-21 and 11-29): the answer
+                        // waits for frame 6 rather than miss what it changed.
+                        let mut w = table_and_lamp(None);
+                        w.set_frame(CoreFrame(5));
+                        a.src.publish(w.snapshot(CoreFrame(4)));
                         a.log.record(&[stepped(entry, ALICE, 5, applied(vec![]))], Some(4));
                         std::thread::sleep(Duration::from_millis(50));
                         let mut w = table_and_lamp(Some(left));
-                        w.set_frame(CoreFrame(5));
+                        w.set_frame(CoreFrame(6));
                         a.src.publish(w.snapshot(CoreFrame(5)));
                         return;
                     }
@@ -2856,6 +2874,10 @@ mod tests {
             vec![pe_seams::world_api::IdVersion { id: id(20).into(), version: v.clone() }],
             "the Lamp, not the Table"
         );
+        assert_eq!(a.table(c.connection).lock().unwrap().get(&id(20).into()), Some(&v));
+        // A later read of frame 5's snapshot (an older retained frame, or "final"), which shows the Lamp before the
+        // change, doesn't put that version back.
+        a.table(c.connection).lock().unwrap().saw(id(20).into(), read.clone(), 5);
         assert_eq!(a.table(c.connection).lock().unwrap().get(&id(20).into()), Some(&v));
         // The next op on the Lamp, without a fresh read: checked against the version the caller's change left.
         let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
