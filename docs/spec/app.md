@@ -1095,10 +1095,13 @@ the user's rulings, 11-27; @coordinator-opus).
   and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
 - **The built-ins** (@ticket:primordial-engine/my-domain-part-4-built-ins-as-a-local-read-only-d; the user's
   ruling, 11-28): the objects that ship with the game (pe-world's `preset::home::starter`) are a local, read-only
-  domain, "Built-ins", a tab on the My Domain page.
+  domain, "Built-ins", a tab on the My Domain page. It arranges its icons and labels in a grid. The home tab
+  maps objects to their positions on the home floor.
   - **Enter** opens it as a session of this machine's own (`Start::Builtins`: the `home` preset's scenery with the
     built-ins as its content). It's a sandbox: nothing in it is ever saved, and the next visit starts fresh.
-  - **Take out** puts a built-in into the domain you're in, as Take out does from the home.
+  - **Take out** puts a built-in into the domain you're in, as Take out does from the home. It places the
+    lowest shape at the world's floor level and puts the whole footprint ahead of the player with clearance.
+    The authored rotation and positions of the parts are preserved, including the pool table's racked balls.
   - **Add to My Domain** copies it into the saved home, at the next kept spot. In the home, Take out is adding it, so
     the tab shows that one button.
   - **A copy is plain and pinned:** it never follows the built-in's later versions. Its `Starter { key }` row is
@@ -1107,6 +1110,11 @@ the user's rulings, 11-27; @coordinator-opus).
     "Built-ins (a sandbox, nothing saves)". The invite itself carries no world name, so a guest's join line can't
     say it yet.
   - **Restore starter set** is gone: the tab replaces it.
+- **Clear what I added** in the home removes the roots this player created with the dashboard's Add action
+  during the current visit, along with those roots' subtrees. The worker remembers their exact IDs from the
+  creation receipts and checks that they are still roots. Existing home contents, including offline Add and
+  Keep copies, stay in the home. On re-entry, saved objects from earlier visits are ordinary home contents.
+- **Clear spawned** away from home uses the standard Clear action in worlds with `/Spawned` (4.2).
 - **One writer at a time:** a home session's saver holds `home.lock` (an OS file lock, released if the process
   dies), and a write away from home takes it for that write. A second pe-app instance with the same identity can't
   save over the first. If it enters the home, that session runs unsaved, and the page says "My Domain is open in

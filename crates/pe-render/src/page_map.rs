@@ -31,6 +31,8 @@ const PICK_R: f32 = 20.0;
 /// The grid a spot's ring snaps to while the ray moves over the map, in pixels.
 const SNAP_PX: u32 = 8;
 const NAME_PX: f32 = 17.0;
+const CATALOG_COLUMNS: usize = 4;
+const CATALOG_ROW: u32 = 68;
 const HEADER_PX: f32 = 26.0;
 const LABEL_PX: f32 = 28.0;
 const DIM: [f32; 3] = [0.20, 0.19, 0.17];
@@ -61,6 +63,8 @@ pub struct MapContent {
     /// The last act's result (a Take out or Keep, or why it couldn't), shown in place of the header while set.
     pub note: Option<String>,
     pub icons: Vec<MapIcon>,
+    /// Lay out read-only catalogue icons in order, independent of their map positions.
+    pub catalogue: bool,
     pub selected: Option<usize>,
     pub buttons: Vec<Button>,
 }
@@ -76,34 +80,40 @@ fn rows(n: usize) -> u32 {
     n.div_ceil(PER_ROW) as u32
 }
 
-fn height(buttons: usize) -> u32 {
+fn height(buttons: usize, body: u32) -> u32 {
     let b = rows(buttons);
-    MARGIN + HEADER + MAP + if b > 0 { GAP + b * ROW + (b - 1) * GAP } else { 0 } + MARGIN
+    MARGIN + HEADER + body + if b > 0 { GAP + b * ROW + (b - 1) * GAP } else { 0 } + MARGIN
 }
 
 /// The map's square: left, top, right, bottom.
-fn map_rect() -> [u32; 4] {
-    [MARGIN, MARGIN + HEADER, MARGIN + MAP, MARGIN + HEADER + MAP]
+fn body_rect(body: u32) -> [u32; 4] {
+    [MARGIN, MARGIN + HEADER, MARGIN + MAP, MARGIN + HEADER + body]
 }
 
-fn button_rect(i: usize) -> [u32; 4] {
+fn button_rect(i: usize, body: u32) -> [u32; 4] {
     let w = (MAP - GAP * (PER_ROW as u32 - 1)) / PER_ROW as u32;
     let (r, c) = ((i / PER_ROW) as u32, (i % PER_ROW) as u32);
     let x = MARGIN + c * (w + GAP);
-    let y = MARGIN + HEADER + MAP + GAP + r * (ROW + GAP);
+    let y = MARGIN + HEADER + body + GAP + r * (ROW + GAP);
     [x, y, x + w, y + ROW]
 }
 
 fn icon_px(uv: [f32; 2]) -> [f32; 2] {
-    let m = map_rect();
+    let m = body_rect(MAP);
     [m[0] as f32 + uv[0].clamp(0.0, 1.0) * MAP as f32, m[1] as f32 + uv[1].clamp(0.0, 1.0) * MAP as f32]
 }
 
-fn backdrop(buttons: usize) -> Canvas {
-    let mut c = Canvas::new([PANEL_PX, height(buttons)]);
+fn backdrop(content: &MapContent) -> Canvas {
+    let body = body_height(content);
+    let mut c = Canvas::new([PANEL_PX, height(content.buttons.len(), body)]);
     c.fill([0, 0, c.size[0], c.size[1]], VEIL.0, VEIL.1);
-    let m = map_rect().map(|v| v as f32);
-    c.fill(map_rect(), INK, 0.6);
+    let rect = body_rect(body);
+    let m = rect.map(|v| v as f32);
+    c.fill(rect, INK, 0.6);
+    if content.catalogue {
+        c.outline(m, 2.0, GOLD, 0.9);
+        return c;
+    }
     for k in 1..GRID {
         let t = k as f32 / GRID as f32;
         let x = m[0] + t * MAP as f32;
@@ -116,6 +126,24 @@ fn backdrop(buttons: usize) -> Canvas {
     let mid = (m[0] + m[2]) / 2.0;
     c.fill_poly(&[[mid - 7.0, m[1] + 2.0], [mid + 7.0, m[1] + 2.0], [mid, m[1] + 12.0]], GOLD, 0.7);
     c
+}
+
+fn body_height(content: &MapContent) -> u32 {
+    if content.catalogue { content.icons.len().div_ceil(CATALOG_COLUMNS).max(1) as u32 * CATALOG_ROW } else { MAP }
+}
+
+fn catalogue_icon_px(i: usize) -> [f32; 2] {
+    let width = MAP as f32 / CATALOG_COLUMNS as f32;
+    [
+        MARGIN as f32 + (0.5 + (i % CATALOG_COLUMNS) as f32) * width,
+        (MARGIN + HEADER + 24 + (i / CATALOG_COLUMNS) as u32 * CATALOG_ROW) as f32,
+    ]
+}
+
+fn icon_label_rect(at: [f32; 2]) -> [u32; 4] {
+    let y = (at[1] + ICON_R + 3.0) as u32;
+    let x = at[0] as i64;
+    [(x - 50).max(0) as u32, y, ((x + 50) as u32).min(PANEL_PX), y + 20]
 }
 
 fn circle(at: [f32; 2], r: f32) -> Vec<[f32; 2]> {
@@ -171,7 +199,7 @@ fn glyph(c: &mut Canvas, g: MapGlyph, at: [f32; 2], col: [f32; 3]) {
 
 impl MapPage {
     pub fn new(content: MapContent) -> MapPage {
-        MapPage { base: backdrop(content.buttons.len()), content, last: None }
+        MapPage { base: backdrop(&content), content, last: None }
     }
 
     /// Show `content`; nothing is redrawn if it is what the page already shows.
@@ -179,8 +207,11 @@ impl MapPage {
         if content == self.content {
             return;
         }
-        if content.buttons.len() != self.content.buttons.len() {
-            self.base = backdrop(content.buttons.len());
+        if content.buttons.len() != self.content.buttons.len()
+            || content.catalogue != self.content.catalogue
+            || body_height(&content) != body_height(&self.content)
+        {
+            self.base = backdrop(&content);
         }
         self.content = content;
         self.last = None;
@@ -188,6 +219,10 @@ impl MapPage {
 
     pub fn content(&self) -> &MapContent {
         &self.content
+    }
+
+    fn icon_position(&self, i: usize, icon: &MapIcon) -> [f32; 2] {
+        if self.content.catalogue { catalogue_icon_px(i) } else { icon_px(icon.uv) }
     }
 
     /// The hover as drawn, so a ray that moves a little doesn't redraw the page each frame (@gnosarium-ux's M2): a
@@ -212,7 +247,7 @@ impl MapPage {
         };
         c.text_centred([MARGIN, MARGIN, w - MARGIN, MARGIN + HEADER], line, HEADER_PX, ink);
         for (i, icon) in self.content.icons.iter().enumerate() {
-            let at = icon_px(icon.uv);
+            let at = self.icon_position(i, icon);
             let hit = hover == Some(PageHit::Button(ICON_BASE + i as u32));
             let chosen = self.content.selected == Some(i);
             if chosen || hit {
@@ -226,10 +261,7 @@ impl MapPage {
                 c.stroke(&circle(at, ICON_R + 6.0), true, 2.5, GOLD, a);
             }
             glyph(&mut c, icon.glyph, at, if chosen { GOLD } else { CHALK });
-            let y = (at[1] + ICON_R + 3.0) as u32;
-            let x = at[0] as i64;
-            let r = [(x - 50).max(0) as u32, y, ((x + 50) as u32).min(w), y + 20];
-            c.text_centred(r, &icon.name, NAME_PX, CHALK);
+            c.text_centred(icon_label_rect(at), &icon.name, NAME_PX, CHALK);
         }
         if let Some(PageHit::Point(uv)) = hover {
             let at = icon_px([uv[0] as f32, uv[1] as f32]);
@@ -238,7 +270,7 @@ impl MapPage {
             }
         }
         for (i, b) in self.content.buttons.iter().enumerate() {
-            let r = button_rect(i);
+            let r = button_rect(i, body_height(&self.content));
             c.fill(r, INK, 0.9);
             let lit = b.enabled && hover == Some(PageHit::Button(b.id));
             if lit {
@@ -271,7 +303,8 @@ impl PageView for MapPage {
 
     fn hit(&self, uv: [f64; 2]) -> Option<PageHit> {
         let px = [uv[0] * f64::from(self.base.size[0]), uv[1] * f64::from(self.base.size[1])];
-        let m = map_rect().map(f64::from);
+        let body = body_height(&self.content);
+        let m = body_rect(body).map(f64::from);
         if px[0] >= m[0] && px[0] < m[2] && px[1] >= m[1] && px[1] < m[3] {
             let near = self
                 .content
@@ -279,18 +312,21 @@ impl PageView for MapPage {
                 .iter()
                 .enumerate()
                 .map(|(i, icon)| {
-                    let at = icon_px(icon.uv);
+                    let at = self.icon_position(i, icon);
                     (i, (f64::from(at[0]) - px[0]).hypot(f64::from(at[1]) - px[1]))
                 })
                 .filter(|&(_, d)| d <= f64::from(PICK_R))
                 .min_by(|a, b| a.1.total_cmp(&b.1));
-            return Some(match near {
-                Some((i, _)) => PageHit::Button(ICON_BASE + i as u32),
-                None => PageHit::Point([(px[0] - m[0]) / f64::from(MAP), (px[1] - m[1]) / f64::from(MAP)]),
-            });
+            if let Some((i, _)) = near {
+                return Some(PageHit::Button(ICON_BASE + i as u32));
+            }
+            if self.content.catalogue {
+                return None;
+            }
+            return Some(PageHit::Point([(px[0] - m[0]) / f64::from(MAP), (px[1] - m[1]) / f64::from(MAP)]));
         }
         self.content.buttons.iter().enumerate().find_map(|(i, b)| {
-            let r = button_rect(i).map(f64::from);
+            let r = button_rect(i, body).map(f64::from);
             (b.enabled && px[0] >= r[0] && px[0] < r[2] && px[1] >= r[1] && px[1] < r[3])
                 .then_some(PageHit::Button(b.id))
         })
@@ -327,6 +363,7 @@ mod tests {
                 MapIcon { glyph: MapGlyph::Box, name: "Box".into(), uv: [0.25, 0.5] },
                 MapIcon { glyph: MapGlyph::Folder, name: "Crate".into(), uv: [0.75, 0.25] },
             ],
+            catalogue: false,
             selected: Some(0),
             buttons: vec![
                 Button::new(1, "Enter"),
@@ -340,6 +377,32 @@ mod tests {
     fn on_map(p: &MapPage, uv: [f32; 2]) -> [f64; 2] {
         let at = icon_px(uv);
         [f64::from(at[0]) / f64::from(p.base.size[0]), f64::from(at[1]) / f64::from(p.base.size[1])]
+    }
+
+    #[test]
+    fn catalogue_icons_and_labels_have_separate_space_and_hits() {
+        let mut p = page();
+        let mut content = p.content().clone();
+        content.catalogue = true;
+        let duplicate = content.icons[0].clone();
+        content.icons.resize(17, duplicate);
+        p.set(content);
+        let to_uv =
+            |at: [f32; 2]| [f64::from(at[0]) / f64::from(p.base.size[0]), f64::from(at[1]) / f64::from(p.base.size[1])];
+        for (i, icon) in p.content().icons.iter().enumerate() {
+            let at = p.icon_position(i, icon);
+            let a = icon_label_rect(at);
+            assert_eq!(p.hit(to_uv(at)), Some(PageHit::Button(ICON_BASE + i as u32)));
+            assert!(a[0] >= MARGIN && a[2] <= PANEL_PX - MARGIN);
+            assert!(a[3] <= body_rect(body_height(p.content()))[3]);
+            for (j, other) in p.content().icons.iter().enumerate().take(i) {
+                let prev = p.icon_position(j, other);
+                assert!((at[0] - prev[0]).hypot(at[1] - prev[1]) > 2.0 * PICK_R);
+                let b = icon_label_rect(prev);
+                assert!(a[0] >= b[2] || a[1] >= b[3] || b[0] >= a[2] || b[1] >= a[3]);
+            }
+        }
+        assert_eq!(p.hit(to_uv([(MARGIN + 3) as f32, (MARGIN + HEADER + 3) as f32])), None);
     }
 
     #[test]
@@ -357,11 +420,11 @@ mod tests {
         let h = f64::from(p.base.size[1]);
         let centre =
             |r: [u32; 4]| [f64::from(r[0] + r[2]) / 2.0 / f64::from(PANEL_PX), f64::from(r[1] + r[3]) / 2.0 / h];
-        assert_eq!(p.hit(centre(button_rect(0))), Some(PageHit::Button(1)));
-        assert_eq!(p.hit(centre(button_rect(1))), Some(PageHit::Button(2)));
-        assert_eq!(p.hit(centre(button_rect(2))), None, "disabled");
+        assert_eq!(p.hit(centre(button_rect(0, MAP))), Some(PageHit::Button(1)));
+        assert_eq!(p.hit(centre(button_rect(1, MAP))), Some(PageHit::Button(2)));
+        assert_eq!(p.hit(centre(button_rect(2, MAP))), None, "disabled");
         assert_eq!(p.hit([0.005, 0.5]), None);
-        assert_eq!(p.base.size[1], height(3));
+        assert_eq!(p.base.size[1], height(3, MAP));
         let s = p.size_m();
         assert!((s[0] - f64::from(PANEL_PX) * METRES_PER_PX).abs() < 1e-12 && s[1] > s[0]);
     }
@@ -381,7 +444,7 @@ mod tests {
         moved.icons[0].uv = [0.3, 0.5];
         p.set(moved);
         assert!(!Arc::ptr_eq(&b, &p.image(Some(PageHit::Button(1)), false)));
-        assert_eq!((b.width, b.height), (PANEL_PX, height(3)));
+        assert_eq!((b.width, b.height), (PANEL_PX, height(3, MAP)));
     }
 
     /// Pointing at the map doesn't redraw the page for every small move of the ray (@gnosarium-ux's M2): with no

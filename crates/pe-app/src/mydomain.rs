@@ -14,12 +14,15 @@
 //! The page is drawn by pe-render's `page_map` (a Gnomon `PageView`); [`Screen`] here holds its selection, builds
 //! what it shows from the host's [`Page`] and turns its hits into [`Act`]s for the host (crate::menu).
 
+use pe_render::pose::WorldPose;
 use pe_seams::world_api::Transaction;
 use pe_seams::{ObjectId, Pos};
 use pe_world::WorldSnapshot;
 use pe_world::components::{ids, shape_kind};
 use pe_world::content::Content;
 use serde_json::json;
+
+mod placement;
 
 /// The map's side, in metres: the home's floor.
 pub const MAP_SIDE: f64 = pe_world::preset::home::HOME_SIDE;
@@ -167,10 +170,11 @@ pub mod bid {
     pub const TAB: u32 = 63;
     /// "Add to My Domain" on the Built-ins tab.
     pub const ADD: u32 = 64;
+    pub const CLEAR: u32 = 65;
 
     /// Whether a press is the page's: one of its buttons, or an icon.
     pub fn is_mine(b: u32) -> bool {
-        (ENTER..=ADD).contains(&b) || b >= pe_render::page_map::ICON_BASE
+        (ENTER..=CLEAR).contains(&b) || b >= pe_render::page_map::ICON_BASE
     }
 }
 
@@ -186,6 +190,7 @@ pub struct Page {
     pub builtins: Vec<MapItem>,
     /// The name of the object a hand holds, if any: what "Keep in My Domain" would keep (C9).
     pub holding: Option<String>,
+    pub spawned: bool,
     /// The last write to the saved home: "…" while it runs, then its result (an act's line comes back at once; a write
     /// away from home runs off the menu's thread and reports here).
     pub status: Option<String>,
@@ -208,6 +213,7 @@ pub enum Act {
     TakeOutBuiltin(u32),
     /// Copy this built-in into the saved home: a plain copy that never updates.
     AddBuiltin(u32),
+    Clear,
 }
 
 /// Which tab the page shows.
@@ -284,7 +290,7 @@ impl Screen {
             (Tab::Home, None) => "Pick an object, then a spot to move it".to_string(),
         };
         let enable = |b: Button, on: bool| Button { enabled: on, ..b };
-        let buttons = match self.tab {
+        let mut buttons = match self.tab {
             // The tab button names what it shows, not a place to go (@gnosarium-ux's M1); Take out is hidden where it
             // can't apply, in the home (L1).
             Tab::Home => {
@@ -309,6 +315,8 @@ impl Screen {
                 b
             }
         };
+        let clear = if p.here { "Clear what I added" } else { "Clear spawned" };
+        buttons.push(enable(Button::new(bid::CLEAR, clear), p.here || p.spawned));
         pe_render::page_map::MapContent {
             header,
             note: None,
@@ -320,6 +328,7 @@ impl Screen {
                     uv: to_uv(i.at),
                 })
                 .collect(),
+            catalogue: self.tab == Tab::Builtins,
             selected: self.selected.and_then(|k| items.iter().position(|i| i.key == k)),
             buttons,
         }
@@ -362,6 +371,7 @@ impl Screen {
                 Key::Builtin(i) if builtins => Some(Act::TakeOutBuiltin(i)),
                 _ => None,
             },
+            PageHit::Button(bid::CLEAR) if p.here || p.spawned => Some(Act::Clear),
             PageHit::Button(bid::KEEP) if !builtins && !p.here && p.holding.is_some() => Some(Act::Keep),
             PageHit::Button(bid::ADD) if builtins => match self.selected? {
                 Key::Builtin(i) => Some(Act::AddBuiltin(i)),
@@ -401,6 +411,7 @@ pub struct Service {
     warning: std::sync::Mutex<Option<String>>,
     /// The one write to the saved home that may be running (off the menu's thread; @shader-reviewer's M2).
     writer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    show_clear: std::sync::atomic::AtomicBool,
 }
 
 static INSTALLED: std::sync::Mutex<Option<std::sync::Arc<Service>>> = std::sync::Mutex::new(None);
@@ -449,6 +460,7 @@ impl Service {
             status: std::sync::Arc::default(),
             warning: std::sync::Mutex::new(None),
             writer: std::sync::Mutex::new(None),
+            show_clear: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -529,45 +541,65 @@ impl Service {
 
     /// The page now: the live home's roots while here, else the saved home's; re-read at most every [`REFRESH`].
     pub fn page(&self) -> Page {
+        let snap = self.snapshot();
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = c.as_ref().is_some_and(|(at, _)| at.elapsed() < REFRESH);
         if !fresh {
-            let items = if self.here {
-                live_items(&self.snapshot(), &self.exclude, Pos::ORIGIN)
-            } else {
-                offline_items(&self.saved())
-            };
+            let items =
+                if self.here { live_items(&snap, &self.exclude, Pos::ORIGIN) } else { offline_items(&self.saved()) };
             *c = Some((std::time::Instant::now(), items));
         }
         let holding = if self.here {
             None
         } else {
-            let snap = self.snapshot();
             self.held(&snap).map(|id| snap.name(id).unwrap_or_else(|| "an object".into()))
         };
         let items = c.as_ref().map(|(_, i)| i.clone()).unwrap_or_default();
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let status = status.or_else(|| self.warning.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let status = status
+            .or_else(|| {
+                if self.show_clear.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::spawn::installed()?.clear_status()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.warning.lock().unwrap_or_else(|e| e.into_inner()).clone());
         Page {
             here: self.here,
             in_builtins: self.in_builtins,
             items,
             builtins: self.builtin_items.clone(),
             holding,
+            spawned: !self.here && self.has_spawned(&snap),
             status,
         }
     }
 
-    /// Do `act` (all but Enter, which is the session manager's); `ahead` is the spot in front of the head, relative
-    /// to the world's origin, where a take-out goes. The line for the page.
-    pub fn act(&self, act: Act, ahead: Option<[f64; 3]>) -> String {
-        let queue = |what: String, tx: Transaction| match crate::spawn::installed() {
-            Some(s) if s.ask(crate::spawn::Job::Tx(what.clone(), tx)) => format!("{what}…"),
-            _ => format!("{what}: this session takes no changes"),
+    /// Do `act` (all but Enter, which is the session manager's). Take out uses the player's head pose for placement.
+    pub fn act(&self, act: Act, head: Option<WorldPose>) -> String {
+        use crate::spawn::Job;
+        let add_home = self.here && matches!(act, Act::AddBuiltin(_) | Act::TakeOutBuiltin(_));
+        let queue = |what: String, tx: Transaction| {
+            let job = if add_home { Job::AddHome(what.clone(), tx) } else { Job::Tx(what.clone(), tx) };
+            match crate::spawn::installed() {
+                Some(s) if s.ask(job) => format!("{what}…"),
+                _ => format!("{what}: this session takes no changes"),
+            }
         };
+        self.show_clear.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let r = match act {
             Act::Enter | Act::EnterBuiltins => Err("Enter is the session manager's".to_string()),
+            Act::Clear => {
+                let job = if self.here { Job::ClearHome } else { Job::Clear };
+                if crate::spawn::installed().is_some_and(|s| s.ask(job)) {
+                    self.show_clear.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok("Clearing…".into())
+                } else {
+                    Err("Clear: this session takes no changes".into())
+                }
+            }
             Act::Move(Key::Live(id), at) if self.here => Ok(queue("Move".into(), move_tx(id, at))),
             Act::Move(Key::Saved(i), at) if !self.here => self.write("Moving", move |store| {
                 let mut s = store.load().map_err(|e| format!("My Domain couldn't be read: {e}"))?.content;
@@ -580,9 +612,8 @@ impl Service {
             Act::Move(..) => Err("That object isn't on this map any more".into()),
             Act::TakeOut(i) if !self.here => {
                 let snap = self.snapshot();
-                let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
-                let at = ahead.unwrap_or([0.0, 1.0, -0.5]);
-                take_out_tx(&self.saved(), i, &snap, parent, at)
+                let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
+                take_out_tx(&self.saved(), i, &snap, parent, head)
                     .map(|tx| queue("Take out".into(), tx))
                     .ok_or_else(|| "That object isn't in My Domain any more".into())
             }
@@ -605,11 +636,11 @@ impl Service {
                 }
             }
             Act::Keep => Err("You're in My Domain: it keeps what's here by itself".into()),
-            Act::TakeOutBuiltin(i) => self.take_out_builtin(i, ahead, "Take out", &queue),
+            Act::TakeOutBuiltin(i) => self.take_out_builtin(i, head, "Take out", &queue),
             // In the home, adding a built-in is taking it out there.
             Act::AddBuiltin(i) if self.here => {
                 let name = self.builtin_name(i);
-                self.take_out_builtin(i, ahead, &format!("Adding {name} in front of you"), &queue)
+                self.take_out_builtin(i, head, &format!("Adding {name} in front of you"), &queue)
             }
             Act::AddBuiltin(i) => {
                 let snap = self.snapshot();
@@ -635,18 +666,17 @@ impl Service {
         item.map_or_else(|| "The object".into(), |b| b.name.clone())
     }
 
-    /// Built-in `i` inserted into the domain this machine is in, ahead of the head (`ahead`), as `what`.
+    /// Built-in `i` inserted into the domain this machine is in, in front of the player, as `what`.
     fn take_out_builtin(
         &self,
         i: u32,
-        ahead: Option<[f64; 3]>,
+        head: Option<WorldPose>,
         what: &str,
         queue: &dyn Fn(String, Transaction) -> String,
     ) -> Result<String, String> {
         let snap = self.snapshot();
-        let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
-        let at = ahead.unwrap_or([0.0, 1.0, -0.5]);
-        take_out_tx(&self.builtins, i, &snap, parent, at)
+        let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
+        take_out_tx(&self.builtins, i, &snap, parent, head)
             .map(|tx| queue(what.into(), tx))
             .ok_or_else(|| "That isn't a built-in".into())
     }
@@ -663,21 +693,23 @@ pub const KEPT_ROW_Z: f64 = -2.5;
 /// The spacing of that row.
 pub const KEPT_STEP: f64 = 0.6;
 
+pub(crate) const TAKEN_OUT_REF: &str = "$t";
+
 /// "Take out": the change that inserts top-level item `top` of `content` (with its subtree) under `parent` (a path,
-/// such as `/Spawned` on the plane; `None` makes it a new root, as in a home), its top at `at` relative to the world's
-/// origin. `None` if `top`
-/// isn't a top-level item. `snap` (the destination's) gives the rows' layouts, so only the subtree's own blobs travel.
+/// such as `/Spawned` on the plane; `None` makes it a new root, as in a home). Places its footprint in front of the
+/// player's head at floor level. The destination snapshot gives the rows' layouts, so only the subtree's blobs travel.
 pub fn take_out_tx(
     content: &Content,
     top: u32,
     snap: &WorldSnapshot,
     parent: Option<&str>,
-    at: [f64; 3],
+    head: Option<WorldPose>,
 ) -> Option<Transaction> {
     let one = content.subtree(top, snap.registry())?;
+    let at = placement::take_out_at(&one, head)?;
     let name = offline_items(&one).first().map(|i| i.name.clone()).unwrap_or_default();
     let mut op = json!({
-        "op": "insert", "content": one.to_text(), "as": "$t",
+        "op": "insert", "content": one.to_text(), "as": TAKEN_OUT_REF,
         "components": {"Transform": {"position": {"relative_to": "world_origin", "offset": at}}}
     });
     if let Some(p) = parent {
@@ -791,6 +823,9 @@ mod tests {
         let Key::Saved(i) = items[1].key else { panic!("a saved item") };
         assert_eq!(s.hit(&away, PageHit::Button(bid::TAKE_OUT)), Some(Act::TakeOut(i)));
         assert_eq!(s.hit(&away, PageHit::Button(bid::KEEP)), None, "nothing held");
+        assert_eq!(s.hit(&away, PageHit::Button(bid::CLEAR)), None);
+        let plane = Page { spawned: true, ..away.clone() };
+        assert_eq!(s.hit(&plane, PageHit::Button(bid::CLEAR)), Some(Act::Clear));
         let holding = Page { holding: Some("Ball".into()), ..away.clone() };
         assert_eq!(s.hit(&holding, PageHit::Button(bid::KEEP)), Some(Act::Keep));
         // In the home: no Enter, no Take out, no Keep; the selection goes when its object does.
@@ -798,8 +833,9 @@ mod tests {
         let c = s.content(&here);
         assert!(!on(&c, bid::ENTER) && c.selected.is_none());
         let ids: Vec<u32> = c.buttons.iter().map(|b| b.id).collect();
-        assert_eq!(ids, [bid::ENTER, bid::KEEP, bid::TAB], "no Take out in the home");
+        assert_eq!(ids, [bid::ENTER, bid::KEEP, bid::TAB, bid::CLEAR], "no Take out in the home");
         assert_eq!(s.hit(&here, PageHit::Button(bid::ENTER)), None);
+        assert_eq!(s.hit(&here, PageHit::Button(bid::CLEAR)), Some(Act::Clear));
         assert!(bid::is_mine(ICON_BASE) && bid::is_mine(bid::ADD) && !bid::is_mine(crate::menu::id::QUIT));
     }
 
@@ -820,8 +856,9 @@ mod tests {
         assert_eq!(s.tab(), Tab::Builtins);
         let c = s.content(&away);
         assert_eq!(c.icons.len(), builtins.len());
+        assert!(c.catalogue);
         let ids: Vec<u32> = c.buttons.iter().map(|b| b.id).collect();
-        assert_eq!(ids, [bid::ENTER, bid::TAKE_OUT, bid::ADD, bid::TAB]);
+        assert_eq!(ids, [bid::ENTER, bid::TAKE_OUT, bid::ADD, bid::TAB, bid::CLEAR]);
         assert_eq!(s.hit(&away, PageHit::Button(bid::ENTER)), Some(Act::EnterBuiltins));
         assert_eq!(s.hit(&away, PageHit::Button(bid::ADD)), None, "nothing picked");
         assert_eq!(s.hit(&away, PageHit::Button(ICON_BASE + 2)), None);
@@ -832,7 +869,7 @@ mod tests {
         // In the home: no separate Take out.
         let here = Page { here: true, ..away.clone() };
         let ids: Vec<u32> = s.content(&here).buttons.iter().map(|b| b.id).collect();
-        assert_eq!(ids, [bid::ENTER, bid::ADD, bid::TAB]);
+        assert_eq!(ids, [bid::ENTER, bid::ADD, bid::TAB, bid::CLEAR]);
         assert_eq!(s.hit(&here, PageHit::Button(bid::TAKE_OUT)), None);
         // In the sandbox: Enter is "You're here".
         let sandbox = Page { in_builtins: true, ..away.clone() };
@@ -868,9 +905,9 @@ mod tests {
         assert!((b[0] - a[0] - KEPT_STEP).abs() < 1e-9, "{a:?} {b:?}");
         let after = offline_items(&store.load().unwrap().content);
         assert_eq!(after.len(), home.tops().count() + 2);
-        let tx = take_out_tx(&home, 1, &snap, Some("/Spawned"), [0.0, 1.0, -0.5]).unwrap();
+        let tx = take_out_tx(&home, 1, &snap, Some("/Spawned"), None).unwrap();
         assert_eq!(tx.ops.len(), 1);
-        assert!(take_out_tx(&home, 9999, &snap, None, [0.0; 3]).is_none());
+        assert!(take_out_tx(&home, 9999, &snap, None, None).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -166,7 +166,11 @@ pub trait MenuHost: Send {
     }
     /// Do what the page asked for (`ahead`: the spot in front of the head, from the world's origin); the line for
     /// the page, if any.
-    fn my_domain_act(&mut self, _act: crate::mydomain::Act, _ahead: Option<[f64; 3]>) -> Option<String> {
+    fn my_domain_act(
+        &mut self,
+        _act: crate::mydomain::Act,
+        _head: Option<pe_render::pose::WorldPose>,
+    ) -> Option<String> {
         None
     }
     /// What the session says about a member's link (app.md 4.1): it dropped, or it closed and nobody can come back.
@@ -773,8 +777,7 @@ impl Menu {
         let Some(p) = self.host.my_domain() else { return };
         if let Some(act) = self.my_domain.hit(&p, h) {
             self.host.log(&format!("my domain: {act:?}"));
-            let ahead = self.head.map(|h| (place_in_front(&h, 0.5, 0.0, 1.0).pos - pe_seams::Pos::ORIGIN).0);
-            self.message = self.host.my_domain_act(act, ahead);
+            self.message = self.host.my_domain_act(act, self.head);
         }
     }
 
@@ -1250,7 +1253,7 @@ impl MenuHost for AppHost {
         crate::mydomain::installed().is_some_and(|s| s.is_builtins())
     }
 
-    fn my_domain_act(&mut self, act: crate::mydomain::Act, ahead: Option<[f64; 3]>) -> Option<String> {
+    fn my_domain_act(&mut self, act: crate::mydomain::Act, head: Option<pe_render::pose::WorldPose>) -> Option<String> {
         let enter = match act {
             crate::mydomain::Act::Enter => Some((crate::session::Want::New, "Going to My Domain…")),
             crate::mydomain::Act::EnterBuiltins => Some((crate::session::Want::Builtins, "Going to Built-ins…")),
@@ -1262,7 +1265,7 @@ impl MenuHost for AppHost {
                 _ => "Enter needs in-game sessions (they're off in this run)".into(),
             });
         }
-        crate::mydomain::installed().map(|s| s.act(act, ahead))
+        crate::mydomain::installed().map(|s| s.act(act, head))
     }
 
     fn link_note(&self) -> Option<crate::leave::LinkNote> {

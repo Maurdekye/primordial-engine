@@ -1,0 +1,160 @@
+use std::sync::Arc;
+
+use glam::DVec3;
+use pe_render::pose::WorldPose;
+use pe_seams::{ObjectId, Pos};
+use pe_sim::transform::rotate;
+use pe_sim::{ComponentId, SimStore, Transform, WorldTransform};
+use pe_world::components::{Shape, engine_registry, ids, shape_kind};
+use pe_world::content::Content;
+
+/// Extra room beyond the player's capsule, so the near edge is within reach without intersecting the player.
+const BODY_GAP: f64 = 0.40;
+
+/// Shape bounds in the content's authored orientation, with the root's position at the origin.
+/// Composition uses the same hierarchy rules as the live world, including rotated and scaled children.
+fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
+    let mut store = SimStore::new(Arc::new(engine_registry()), 0);
+    let id = |i: u32| ObjectId::from_u128(u128::from(i) + 1);
+    for (i, item) in content.items.iter().enumerate() {
+        let object = id(i as u32);
+        store.create(object).ok()?;
+        if let Some(parent) = item.parent {
+            store.set_parent(object, Some(id(parent)), None).ok()?;
+        }
+        for (component, bytes) in &item.rows {
+            if *component == ComponentId::TRANSFORM || *component == ids::SHAPE {
+                store.insert_raw(*component, object, bytes).ok()?;
+            }
+        }
+        if item.parent.is_none()
+            && let Some(t) = store.get::<Transform>(object).copied()
+        {
+            store.insert(object, Transform { chunk: [0; 3], pos: [0.0; 3], ..t }).ok()?;
+        }
+    }
+
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = DVec3::splat(f64::NEG_INFINITY);
+    for (object, shape) in store.iter::<Shape>() {
+        let Some(transform) = store.world_transform(object) else { continue };
+        let centre = DVec3::from_array((transform.pos - Pos::ORIGIN).0);
+        let extent = shape_extent(shape, &transform);
+        min = min.min(centre - extent);
+        max = max.max(centre + extent);
+    }
+    Some(if min.is_finite() && max.is_finite() { (min, max) } else { (DVec3::ZERO, DVec3::ZERO) })
+}
+
+fn shape_extent(shape: &Shape, transform: &WorldTransform) -> DVec3 {
+    let scale = DVec3::from_array(transform.scale.map(f64::from)).abs();
+    let size = DVec3::from_array(shape.size.map(f64::from)).abs();
+    let rot = |axis: DVec3| DVec3::from_array(rotate(transform.rot, axis.to_array())).abs();
+    match shape.kind {
+        shape_kind::SPHERE => DVec3::splat(size.x * scale.max_element()),
+        shape_kind::CAPSULE => {
+            DVec3::splat(size.x * scale.max_element()) + rot(DVec3::Y) * size.y * scale.max_element()
+        }
+        _ => {
+            let half = size * scale;
+            rot(DVec3::X) * half.x + rot(DVec3::Y) * half.y + rot(DVec3::Z) * half.z
+        }
+    }
+}
+
+pub(super) fn take_out_at(content: &Content, head: Option<WorldPose>) -> Option<[f64; 3]> {
+    let (min, max) = shape_bounds(content)?;
+    let (centre, forward) = match head {
+        Some(head) => {
+            let mut centre = DVec3::from_array((head.pos - Pos::ORIGIN).0);
+            centre.y = 0.0;
+            let view = head.rot * DVec3::NEG_Z;
+            let forward = DVec3::new(view.x, 0.0, view.z).try_normalize().unwrap_or(DVec3::NEG_Z);
+            (centre, forward)
+        }
+        None => (DVec3::ZERO, DVec3::NEG_Z),
+    };
+    // Translate the whole footprint past the body in the player's level forward direction.
+    let near = forward.dot((min + max) * 0.5) - forward.abs().dot((max - min) * 0.5);
+    let at = centre + forward * (f64::from(pe_physics::PLAYER.radius) + BODY_GAP - near).max(BODY_GAP);
+    Some([at.x, -min.y, at.z])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{DQuat, Quat, Vec3};
+    use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, mock::MockClock};
+    use pe_seams::test_util::{EntryBuilder, TestKeys};
+    use pe_seams::{Class, DomainId, Frame, Offset, Outcome, Replica, SimRate};
+    use pe_world::edit::Actor;
+    use pe_world::preset::home::{home_on, starter};
+    use pe_world::{BlobStore, components::Body, perm};
+    use std::time::Duration;
+
+    #[test]
+    fn all_builtins_take_out_clear_of_the_player_and_settle_upright() {
+        let content = starter();
+        let keys = TestKeys::new(3, 1);
+        let me = keys.key(0);
+        let line = pe_world::preset::m1_line();
+        let rate = SimRate::DEFAULT;
+        for top in content.tops() {
+            let name = content.top_view(top).unwrap().name;
+            let mut world = home_on(line, 1, BlobStore::default(), Pos::ORIGIN, &Content::default()).unwrap().world;
+            let feet = world.join_spawn();
+            world.admit(line, me, perm::ADMIN | perm::EDIT, Frame(0), feet).unwrap();
+            let head = WorldPose { pos: feet.checked_add(Offset([0.0, 1.7, 0.0])).unwrap(), rot: DQuat::IDENTITY };
+            let snap = world.snapshot(Frame(0));
+            let take = super::super::take_out_tx(&content, top, &snap, None, Some(head)).unwrap();
+            let view = pe_api::world::WorldView::new(snap.clone(), None);
+            let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).unwrap();
+            let edit = pe_api::edit::to_world(&resolved, Actor::Person, &snap, None).unwrap();
+            let mut author = EntryBuilder::on_line(&keys, 0, line);
+            let entry = author.next(Class::Edit, Frame(0), bytes::Bytes::from(edit.tx.encode()));
+            let (out, _) = world.apply_edit(Frame(0), &entry);
+            let Outcome::Applied { created, .. } = out else { panic!("{name}: {out:?}") };
+            let pos = |id| world.store().world_transform(id).unwrap();
+            let root = created[resolved.refs[super::super::TAKEN_OUT_REF] as usize];
+            let piece = content.subtree(top, snap.registry()).unwrap();
+            let (min, max) = shape_bounds(&piece).unwrap();
+            let at = DVec3::from_array((pos(root).pos - Pos::ORIGIN).0);
+            assert!((at.y + min.y).abs() < 1.0e-6, "{name} sits on the floor");
+            assert!(
+                (feet - Pos::ORIGIN).0[2] - (at.z + max.z) > f64::from(pe_physics::PLAYER.radius),
+                "{name} clears the player"
+            );
+            let bodies: Vec<_> = created
+                .into_iter()
+                .filter(|&id| world.store().get::<Body>(id).is_some())
+                .map(|id| (id, pos(id)))
+                .collect();
+            assert!(!bodies.is_empty(), "{name} must exercise physics");
+            let mut config = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(MockClock::new(rate)));
+            config.physics = config.physics.with_workers(1);
+            let mut replica = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).unwrap();
+            let mut source = crate::standin::SoloAgreement::new(line);
+            for f in 1..=u64::from(rate.hz()) * 2 {
+                replica.advance(Frame(f), &mut source);
+                for (id, original) in &bodies {
+                    let pose = replica.physics().pose(*id).unwrap();
+                    let start = (original.pos - Pos::ORIGIN).0;
+                    assert!((pose.position[1] - start[1]).abs() < 0.12, "{name} fell or tipped at {f}: {pose:?}");
+                    assert!((pose.position[2] - start[2]).abs() < 0.12, "{name} slid at {f}: {pose:?}");
+                    // Check the authored up axis. A round ball may roll without tipping over.
+                    let object = replica.world().world().store();
+                    if object.get::<Shape>(*id).is_none_or(|s| s.kind != shape_kind::SPHERE) {
+                        let up = Quat::from_array(pose.rotation) * Vec3::Y;
+                        let expected = Quat::from_array(original.rot) * Vec3::Y;
+                        assert!(up.dot(expected) > 0.98, "{name} tipped at {f}: {pose:?}");
+                    }
+                }
+            }
+            for (id, _) in &bodies {
+                let (linear, angular) = replica.physics().velocity(*id).unwrap();
+                assert!(Vec3::from_array(linear).length() < 0.25, "{name} did not settle: {linear:?}");
+                assert!(Vec3::from_array(angular).length() < 1.0, "{name} still spinning: {angular:?}");
+            }
+        }
+    }
+}

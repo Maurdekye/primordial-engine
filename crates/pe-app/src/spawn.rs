@@ -14,6 +14,7 @@
 //!   a job while it hasn't. A joiner's world is empty until the cut's state arrives, so a miss is never final
 //!   (@engine-architect's M1 on S4). Until it is found (and in the ball pit, always) the panel isn't shown, and a job
 //!   says that spawning needs the plane.
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -21,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use pe_seams::MemberKey;
 use pe_seams::world_api::{
-    ApplyOpts, Caller, ConnectionId, Outcome, Producer, ProducerKind, Query, RefusalCode, Scope, Status, Transaction,
-    WorldApi,
+    ApiError, ApplyOpts, Caller, ConnectionId, Cursor, Filter, ObjRef, ObjectId, ObjectView, Outcome, Producer,
+    ProducerKind, Query, RefusalCode, Scope, Selector, Status, Transaction, TxId, WorldApi,
 };
 use serde_json::{Value, json};
 
@@ -160,6 +161,10 @@ pub enum Job {
     Spawn(Kind, [f64; 3]),
     /// Delete everything under `/Spawned`.
     Clear,
+    /// Add a built-in to the player's live home and retain the receipt for Clear.
+    AddHome(String, Transaction),
+    /// Clear only the surviving roots added through AddHome in this session.
+    ClearHome,
     /// Set the world's shape limit (`/World settings`' `Limits.max_shapes`, world-model.md 7.1): an ordinary edit,
     /// so every member switches at its frame.
     Limit(u32),
@@ -228,6 +233,7 @@ struct State {
     available: bool,
     /// The last job's result, for the panel and the console.
     status: Option<String>,
+    clear_status: Option<String>,
     /// Jobs queued and not yet done.
     pending: usize,
     /// Console spawns so far, for their row.
@@ -313,20 +319,27 @@ pub fn installed() -> Option<Arc<Spawner>> {
 impl Spawner {
     /// Queue a job; the worker checks for `/Spawned` before it. False if the worker has stopped.
     pub fn ask(&self, job: Job) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(job.clone()).is_err() {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).status = Some("The spawn thread has stopped".into());
+            st.status = Some("The spawn thread has stopped".into());
             return false;
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.pending += 1;
         let queued = if st.pending > 1 { format!(" ({} queued)", st.pending) } else { String::new() };
         st.status = Some(match &job {
             Job::Spawn(k, _) => format!("{}: spawning…{queued}", k.name()),
-            Job::Clear => format!("Clearing…{queued}"),
+            Job::Clear | Job::ClearHome => format!("Clearing…{queued}"),
             Job::Limit(n) => format!("Shape limit {n}: setting…{queued}"),
-            Job::Tx(what, _) => format!("{what}…{queued}"),
+            Job::Tx(what, _) | Job::AddHome(what, _) => format!("{what}…{queued}"),
         });
+        if matches!(job, Job::Clear | Job::ClearHome) {
+            st.clear_status = st.status.clone();
+        }
         true
+    }
+
+    pub(crate) fn clear_status(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clear_status.clone()
     }
 
     /// Whether the panel should show: `/Spawned` has been found.
@@ -597,6 +610,7 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
     use std::sync::mpsc::RecvTimeoutError;
     let mut found = false;
     let mut told = false;
+    let mut home = HomeAdditions::default();
     // Look for `/Spawned`; true once found. The first miss is said once on the console.
     let mut look = |found: &mut bool| {
         if !*found {
@@ -638,31 +652,145 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let said = if let Job::Tx(what, tx) = &job {
-            match api.apply(c, tx.clone(), &ApplyOpts::default()) {
+        let said = match &job {
+            Job::Tx(what, tx) => match api.apply(c, tx.clone(), &ApplyOpts::default()) {
                 Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => format!("{what}: done"),
                 r => said(what, r),
+            },
+            Job::AddHome(what, tx) => home.add(api, c, what, tx),
+            Job::ClearHome => home.clear(api, c),
+            _ if !look(&mut found) => {
+                "This world has no Spawned folder: spawning needs the plane (--preset plane)".into()
             }
-        } else if !look(&mut found) {
-            "This world has no Spawned folder: spawning needs the plane (--preset plane)".to_string()
-        } else {
-            match &job {
-                Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
-                Job::Clear => clear(api, c),
-                Job::Tx(..) => unreachable!("run above"),
-                Job::Limit(n) => match api.apply(c, limit_tx(*n), &ApplyOpts::default()) {
-                    Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
-                        format!("Shape limit {n}: set (every member switches at this change's frame)")
-                    }
-                    r => said(&format!("Shape limit {n}"), r),
-                },
-            }
+            Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
+            Job::Clear => clear(api, c),
+            Job::Limit(n) => match api.apply(c, limit_tx(*n), &ApplyOpts::default()) {
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
+                    format!("Shape limit {n}: set (every member switches at this change's frame)")
+                }
+                r => said(&format!("Shape limit {n}"), r),
+            },
         };
         crate::out!("spawn: {said}");
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.pending = st.pending.saturating_sub(1);
+        if matches!(job, Job::Clear | Job::ClearHome) {
+            st.clear_status = Some(said.clone());
+        }
         st.status = Some(said);
     }
+}
+
+/// A worker belongs to one session and one member. Only the named root in the Add transaction's receipt is tracked.
+#[derive(Default)]
+struct HomeAdditions {
+    roots: BTreeSet<ObjectId>,
+    pending: BTreeSet<TxId>,
+    cursor: Option<Cursor>,
+}
+
+impl HomeAdditions {
+    const FILTER: Filter = Filter {
+        select: None,
+        changes: Some(false),
+        fields: Vec::new(),
+        of: Vec::new(),
+        session: Some(false),
+        motion: None,
+        final_only: false,
+        limit: None,
+    };
+
+    fn note(&mut self, receipt: &Outcome) {
+        if let Some(root) = receipt.created.get(crate::mydomain::TAKEN_OUT_REF) {
+            self.roots.insert(root.id);
+        }
+    }
+
+    fn add(&mut self, api: &dyn WorldApi, c: &Caller, what: &str, tx: &Transaction) -> String {
+        if self.pending.is_empty() {
+            match api.watch(c, &Self::FILTER, None, Duration::ZERO) {
+                Ok(page) => self.cursor = Some(page.cursor),
+                Err(e) => return format!("{what}: couldn't watch the add receipt ({e:?})"),
+            }
+        }
+        match paced(api, c, tx, &ApplyOpts::default()) {
+            Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
+                self.note(&o);
+                format!("{what}: done")
+            }
+            Ok(o) if o.status == Status::Queued => {
+                if let Some(id) = o.change {
+                    self.pending.insert(id);
+                }
+                format!("{what}: queued")
+            }
+            r => said(what, r),
+        }
+    }
+
+    fn collect_pending(&mut self, api: &dyn WorldApi, c: &Caller) -> Result<(), ApiError> {
+        while !self.pending.is_empty() {
+            let page = api.watch(c, &Self::FILTER, self.cursor.as_ref(), Duration::ZERO)?;
+            self.cursor = Some(page.cursor);
+            for receipt in page.mine {
+                if let Some(change) = receipt.change
+                    && self.pending.contains(&change)
+                    && (receipt.is_final || receipt.created.contains_key(crate::mydomain::TAKEN_OUT_REF))
+                {
+                    self.note(&receipt);
+                    self.pending.remove(&change);
+                }
+            }
+            if !page.more {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn still_roots(&self, api: &dyn WorldApi, c: &Caller, ids: Vec<ObjRef>) -> Result<Vec<ObjectView>, ApiError> {
+        let query = Query { select: Some(Selector::Ids(ids)), limit: Some(256), ..Query::default() };
+        Ok(api
+            .query(c, &query)?
+            .objects
+            .into_iter()
+            .filter(|o| o.parent.is_none() && self.roots.contains(&o.id))
+            .collect())
+    }
+
+    fn clear(&mut self, api: &dyn WorldApi, c: &Caller) -> String {
+        if let Err(e) = self.collect_pending(api, c) {
+            return format!("Clear: couldn't read the add receipts ({e:?})");
+        }
+        let ids: Vec<_> = self.roots.iter().map(|id| ObjRef(id.to_string())).collect();
+        let (mut removed, mut queued) = (0, 0);
+        for batch in ids.chunks(256) {
+            let roots = match self.still_roots(api, c, batch.to_vec()) {
+                Ok(roots) if roots.is_empty() => continue,
+                Ok(roots) => roots,
+                Err(e) => return format!("Clear: couldn't read your additions ({e:?})"),
+            };
+            match paced(api, c, &clear_home_tx(&roots), &ApplyOpts::default()) {
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => removed += roots.len(),
+                Ok(o) if o.status == Status::Queued => queued += roots.len(),
+                r => return said("Clear", r),
+            }
+        }
+        let pending = self.pending.len();
+        if queued > 0 || pending > 0 {
+            format!("Cleared {removed}, {queued} removals queued, {pending} additions pending")
+        } else if removed == 0 {
+            "Nothing to clear in My Domain".into()
+        } else {
+            format!("Cleared {removed} from My Domain")
+        }
+    }
+}
+
+fn clear_home_tx(roots: &[ObjectView]) -> Transaction {
+    let ops: Vec<_> = roots.iter().map(|o| json!({"op": "delete", "id": o.id, "if_version": o.version})).collect();
+    serde_json::from_value(json!({"label": "Clear what I added", "ops": ops})).expect("a clear is a transaction")
 }
 
 /// Whether this world has `/Spawned` (the plane), or why not.
@@ -712,7 +840,6 @@ fn clear(api: &dyn WorldApi, c: &Caller) -> String {
 
 /// [`clear`] with `opts` and at most `rounds` rounds (a test's dry run takes one: nothing is removed between rounds).
 fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -> String {
-    use std::collections::BTreeSet;
     type Answer = Result<Outcome, pe_seams::world_api::ApiError>;
     let (mut removed, mut queued) = (0, 0);
     let (mut held, mut sent) = (BTreeSet::new(), BTreeSet::new());
@@ -1023,6 +1150,63 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(s.state.lock().unwrap().pending, left, "no queued job ran after the stop");
         assert!(!s.ask(Job::Clear), "a stopped spawner takes no job");
+    }
+
+    #[test]
+    fn home_clear_deletes_only_roots_added_during_this_visit() {
+        use pe_seams::test_util::{EntryBuilder, TestKeys};
+        use pe_seams::{Class, Frame, ObjectId as WorldId};
+        use pe_world::edit::Actor;
+        use pe_world::{BlobStore, GENESIS, World, perm};
+
+        let keys = TestKeys::new(1, 1);
+        let user = keys.key(0);
+        let [saved, added, other, reparented, child, gone] = [1, 2, 3, 4, 5, 6].map(WorldId::from_u128);
+        let mut world = World::new(1, BlobStore::default());
+        world.set_member(user, perm::ADMIN | perm::EDIT);
+        for id in [saved, added, other] {
+            world.create(id, None, user, GENESIS).unwrap();
+        }
+        world.create(reparented, Some(saved), user, GENESIS).unwrap();
+        world.create(child, Some(added), user, GENESIS).unwrap();
+        let facts = crate::api::Facts {
+            world_name: "My Domain".into(),
+            line: pe_seams::LineId::origin(),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: Some(user),
+        };
+        let api = crate::api::Ports::new(world.snapshot(Frame(0)), facts, || {}).api();
+        let c = person(user);
+        let mut home = HomeAdditions::default();
+        let id = ObjectId::from;
+        for root in [added, reparented, gone] {
+            let receipt: Outcome = serde_json::from_value(json!({
+                "status": "accepted", "final_frame": 0, "count": 1,
+                "created": {
+                    (crate::mydomain::TAKEN_OUT_REF): {"id": id(root), "version": "v:test"},
+                    "$untracked": {"id": id(other), "version": "v:test"}
+                }
+            }))
+            .unwrap();
+            home.note(&receipt);
+        }
+        let ids = home.roots.iter().map(|id| ObjRef(id.to_string())).collect();
+        let roots = home.still_roots(&*api, &c, ids).unwrap();
+        assert_eq!(roots.iter().map(|o| o.id).collect::<Vec<_>>(), [id(added)]);
+        let snap = world.snapshot(Frame(0));
+        let view = pe_api::world::WorldView::new(snap.clone(), None);
+        let clear = pe_api::resolve::resolve_tx(&view, &clear_home_tx(&roots), &|_| None).unwrap();
+        let edit = pe_api::edit::to_world(&clear, Actor::Person, &snap, None).unwrap();
+        let mut author = EntryBuilder::new(&keys, 0);
+        let entry = author.next(Class::Edit, Frame(0), bytes::Bytes::from(edit.tx.encode()));
+        let (outcome, _) = world.apply_edit(Frame(0), &entry);
+        assert!(matches!(outcome, pe_seams::Outcome::Applied { .. }), "{outcome:?}");
+        for object in [saved, other, reparented] {
+            assert!(world.store().exists(object));
+        }
+        for object in [added, child, gone] {
+            assert!(!world.store().exists(object));
+        }
     }
 
     #[test]
