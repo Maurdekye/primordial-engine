@@ -137,6 +137,27 @@ expect crates-dropped-member-changed-fails "$cgone" "$cbase" run 1 \
   "crates/pe-xr/src/lib.rs \(crates/pe-xr\)" "crates: nothing to run" nomarker
 expect crates-member-removed-with-its-folder "$crm" "$cbase" run 0 \
   "crates: nothing to run: no workspace member holds a path that triggers it" "!FAIL" nomarker
+# 'dependents': a touched member named there also takes every member that depends on it, through any chain, by
+# the manifests' dependency tables (a workspace dependency included: box3d-rust is pe-physics's box3d-rust.workspace).
+# A landing that touches only box3d-fork then tests pe-physics and pe-replica (pe-replica depends on box3d only
+# through pe-physics), not box3d-rust itself; a touched member not on the line takes no dependents (L1, 2026-11-29:
+# a box3d and pe-physics change never ran pe-replica's tests).
+g checkout -q -f --detach "$sha"
+ctable | sed 's/^  skip box3d-rust$/&\n  dependents box3d-rust pe-world/' > "$R/scripts/tier1_checks.txt"
+grep -q '^  dependents ' "$R/scripts/tier1_checks.txt" || die "could not plant the dependents line"
+g add -A; g commit -q -m "base: a {crates} check with dependents"; dbase=$(g rev-parse HEAD)
+dbranch() { g checkout -q -f --detach "$dbase"; }
+dbranch; touch_ crates/box3d-fork/src/lib.rs; dfork=$(commit "touches only box3d-fork")
+dbranch; touch_ crates/pe-net-crypto/src/lib.rs; dleaf=$(commit "touches a member not on the dependents line")
+dbranch; touch_ crates/pe-world/src/lib.rs; dworld=$(commit "touches pe-world")
+expect dependents-of-a-touched-fork "$dfork" "$dbase" list 0 "expanded:|\{crates\}" \
+  "with the members that depend on box3d-rust pe-world \(when touched\):.* pe-physics.* pe-replica" \
+  "\{crates\}: .*box3d-rust skipped"
+expect dependents-run-on-a-touched-fork "$dfork" "$dbase" run 0 "expanded:-p pe-physics .*-p pe-replica .*-p pe-app.*:$" \
+  "!expanded:.*box3d-rust" marker
+expect dependents-not-for-other-members "$dleaf" "$dbase" run 0 "expanded:-p pe-net-crypto:$" "!depend on" marker
+expect dependents-of-a-touched-world "$dworld" "$dbase" run 0 "expanded:-p pe-world .*-p pe-replica .*:$" \
+  "!expanded:.*-p pe-physics" marker
 # --run with the checkout elsewhere: tier1.sh refuses rather than test the wrong tree.
 g checkout -q -f --detach "$base"
 (cd "$R" && bash scripts/tier1.sh --base "$base" --run "$touches") > "$tmp/out.log" 2>&1; rc=$?
