@@ -324,7 +324,23 @@ pub fn start_with(
                 let _ = ep.stop();
                 return Err(Failed("the join was cancelled".into()));
             }
-            let cj = ep.join_at_cut_with(invite, rate, JOIN_TIMEOUT, T_JOIN, cancel, ready).map_err(|e| match e {
+            // The world's scripts are built before the join's ready (app.md 4), by a build service over the same build
+            // folder as the session's, which then finds them saved.
+            let builder = join_builder(inbox.clone(), &spec.identity)
+                .map_err(|e| {
+                    crate::err!("pe-app: no build service for the join, so a world with scripts can't be joined: {e}")
+                })
+                .ok();
+            let prebuild: Box<dyn net::Prebuild> = match &builder {
+                Some(b) => Box::new(builds::JoinBuilds(b.clone())),
+                None => Box::new(net::NoBuilds),
+            };
+            let joined = ep.join_at_cut_with(invite, rate, JOIN_TIMEOUT, T_JOIN, cancel, ready, &*prebuild);
+            // A join that ended mid-build (a cancel, a refusal) leaves no build running into the next session's.
+            if let (Err(_), Some(b)) = (&joined, &builder) {
+                b.cancel();
+            }
+            let cj = joined.map_err(|e| match e {
                 net::NetError::Cancelled => Failed("the join was cancelled".into()),
                 e if still_counted(&e.to_string()) => Failed(counted_still(MemberKey(invite.key))),
                 e => Failed(format!("couldn't join the session: {e}")),
@@ -511,6 +527,15 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
     Ok(sim)
 }
 
+/// A build service over this session's runner, with the build folder beside the identity file: the session's, and a
+/// joiner's before it is admitted.
+fn join_builder(inbox: pe_replica::logic::ModuleInbox, identity: &std::path::Path) -> Result<Arc<Builder>, String> {
+    let toolchain = pe_logic::build::Toolchain::current().map_err(|e| e.to_string())?;
+    let sdk = builds::sdk().clone()?.0;
+    let config = builds::BuildConfig::new(toolchain, sdk, builds::build_dir(identity));
+    Ok(Arc::new(Builder::new(config, inbox).map_err(|e| e.to_string())?))
+}
+
 /// The build service and its attester (builds.rs) over this session's runner and ports, with the build folder beside
 /// the identity file. Without a toolchain this machine builds no script, and says so.
 pub fn start_builds(
@@ -520,10 +545,7 @@ pub fn start_builds(
     identity: &std::path::Path,
 ) -> Option<(AttesterThread, Arc<Builder>)> {
     let started = (|| -> Result<_, String> {
-        let toolchain = pe_logic::build::Toolchain::current().map_err(|e| e.to_string())?;
-        let sdk = builds::sdk().clone()?.0;
-        let config = builds::BuildConfig::new(toolchain, sdk, builds::build_dir(identity));
-        let builder = Arc::new(Builder::new(config, inbox.clone()).map_err(|e| e.to_string())?);
+        let builder = join_builder(inbox.clone(), identity)?;
         let thread = builds::spawn_attester(builder.clone(), inbox, ports.shared.clone(), ports.queue.clone(), me)
             .map_err(|e| e.to_string())?;
         Ok((thread, builder))

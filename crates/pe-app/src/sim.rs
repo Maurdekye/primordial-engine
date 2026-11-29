@@ -782,6 +782,15 @@ struct ApiLoop {
 pub trait WorldFacts {
     /// Whether the present world holds a script version, or a commit pending and not voided.
     fn holds_scripts(&self) -> bool;
+    /// Every script version the present world holds (active, or a pending commit not voided), each once, with its
+    /// source archive: what a joiner builds before it is admitted (app.md 4). A version whose archive this machine
+    /// lacks is left out, and said.
+    fn join_scripts(&self) -> Vec<crate::join::JoinScript>;
+    /// Whether a script commit of this member's is stamped ahead of what the world has stepped, so
+    /// [`WorldFacts::join_scripts`] can't list it yet.
+    fn unstepped_script(&self) -> bool {
+        false
+    }
     /// The cut this machine's state is verified at (pe-diverge's Cv), whose state it serves; `None` without one, or
     /// without pe-diverge.
     fn verified_cut(&self) -> Option<CutRef>;
@@ -801,6 +810,23 @@ impl WorldFacts for ReplicaFacts<'_> {
     fn holds_scripts(&self) -> bool {
         crate::api::snapshot_of(self.0)
             .is_some_and(|s| !s.modules().is_empty() || s.pending().values().any(|c| c.void.is_none()))
+    }
+
+    fn join_scripts(&self) -> Vec<crate::join::JoinScript> {
+        let Some(s) = crate::api::snapshot_of(self.0) else { return Vec::new() };
+        let active = s.modules().iter().map(|(a, m)| (a, m.v(), m.author_module, m.source));
+        let pending = s.pending().iter().filter(|(_, p)| p.void.is_none());
+        let mut out: BTreeMap<pe_seams::Hash, crate::join::JoinScript> = BTreeMap::new();
+        for (asset, v, module, source) in active.chain(pending.map(|(a, p)| (a, p.v(), p.author_module, p.source))) {
+            let label: String = asset.iter().take(4).map(|b| format!("{b:02x}")).collect();
+            match s.blob(&source) {
+                Some(archive) => {
+                    out.entry(v).or_insert(crate::join::JoinScript { v, module, label, archive });
+                }
+                None => crate::err!("pe-app: script {label}'s source isn't held here, so a joiner can't build it"),
+            }
+        }
+        out.into_values().collect()
     }
 
     fn verified_cut(&self) -> Option<CutRef> {
@@ -824,6 +850,14 @@ struct AdmitFacts<'a>(ReplicaFacts<'a>, bool);
 impl WorldFacts for AdmitFacts<'_> {
     fn holds_scripts(&self) -> bool {
         self.1 || self.0.holds_scripts()
+    }
+
+    fn join_scripts(&self) -> Vec<crate::join::JoinScript> {
+        self.0.join_scripts()
+    }
+
+    fn unstepped_script(&self) -> bool {
+        self.1
     }
 
     fn verified_cut(&self) -> Option<CutRef> {

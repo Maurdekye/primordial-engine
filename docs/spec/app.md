@@ -542,29 +542,53 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   the members B converges on are running (@design-reviewer's Low 3). If the join fails, A sets them back. A B that
   isn't clock-ready within `T_ready` is a `ClockFault` (transport.md 5.6): A closes its link, and no `Admit` was
   written.
-- **A world with scripts: an M1 limit** (@coordinator-opus, option (a) of). At B's
-  hello, and again in the tick that writes the `Admit`, A refuses the join while its world holds any script version
-  or pending commit, and says so to both players ("this world has scripts; joining it comes after M1"). A joiner's
-  import carried no script archive (it does now: world-model.md 6.5's script archives, joiner archives piece 1; the
-  refusal stays until piece 2, the joiner's build before the `Admit`), and a joiner that builds every active version first isn't built (logic.md 6.2b), so B would step without
-  the scripts and split from A at each cut where they act [I]. Both checks are built [V: crate::join's
-  `a_world_with_scripts_refuses_the_join_at_the_hello_and_at_the_admit`, a red for each]; the refusal's detail
-  reaches B, and A's console says "<player> couldn't join: this world has scripts; joining it comes after M1."
-  From B's ready (the `Admit` about to be written) until the new epoch's first final cut, or the join's end if it
-  fails after its `Admit`, A's pe-api answers a live script commit `unavailable` ("a player is joining") before it
-  builds or submits anything; `code_check` and dry runs still answer (api.md 7) [V: pe-api's
-  `a_script_commit_waits_out_a_join`, crate::join's `Inviter::holds_script_commits`]. pe-api's flag is set in step 2,
-  after step 1 may have made B ready, and step 2's drain holds back a script commit pe-api checked before that, so
-  none is stamped with or after the `Admit` [V: `a_script_commit_drained_while_a_join_holds_commits_is_held_back`].
-  The risk is a commit stamped between the `Admit` and E, which E's state would hold pending without its archive;
-  one stamped after E reaches B as an ordinary entry. A commit made before B's ready goes ahead, and the `Admit`'s
-  check then refuses the join: it counts A's own script commit stamped ahead and not yet stepped [V:
-  `the_admit_s_check_counts_a_script_commit_stamped_ahead_and_not_yet_stepped`; @engine-architect's M1 on 1.6]. At
-  n = 1 → 2 only A can commit; another member's commit in flight, at n > 2, is not counted. The archives now reach B
-  by fetch (W7, `Sim::blobs_missing`, blobs.md 5); building them before stepping past E, and lifting this refusal,
-  are @world-model's under A1
-  (@item:primordial-engine/build-asymmetry-after-m1-a-member-that-can-t-bui,
-  @item:primordial-engine/blob-transport-the-bytes-of-names-and-meshes-ano).
+- **A world with scripts: the joiner builds them first** (joiner archives piece 2; @coordinator-opus's rulings on
+  @item:primordial-engine/joiner-import-carries-the-script-archive-so-scri, under the user's build-asymmetry rulings:
+  every member must build every script, and a slow build takes "however long that takes"). Once B is welcomed, A
+  sends it every script version its world holds, active or a pending commit not voided, each as a `JoinScript` (its
+  V, the session's module, a label and the source archive, at most 256 KiB, inside one Protocol message), then
+  `JoinScripts(n)`. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
+  its V, a build that fails, or a module that isn't the session's ends the join there. B sends `JoinCantBuild` with
+  the script's label and the failure's kind, A refuses it before any `Admit` and its console says "<player> couldn't
+  join: their machine couldn't build script <label>.", and B's says which script and the whole error. While B builds it
+  sends `JoinBuilding` every 2 s, and each restarts A's `T_join`, so the build has no limit while B stays connected
+  (@coordinator-opus's ruling for joins, after the user's slow-build ruling); A plays on meanwhile, and its console
+  says "<player> is building this world's N scripts before joining…" once. A `JoinBuilding` counts only for the batch
+  B was sent: one of at least one script, with its count, not yet done; any other is ignored, and `T_join` runs on [V:
+  crate::join's `a_joiner_says_building_only_for_the_scripts_it_was_sent`]. **A known gap** [I]: a joiner that
+  reports building, by invite or by address from anyone the visibility admits, holds A's single join slot for as long
+  as it stays connected (A takes no other joiner meanwhile), and from its first ready it holds A's script commits too
+  (below). **The follow-up that closes it** (@coordinator-opus's ruling, @shader-reviewer reviews it; on
+  @item:primordial-engine/joiner-import-carries-the-script-archive-so-scri): the slot is taken at `JoinReady`, not at
+  the welcome. Builders hold no slot and sit outside it, one per source address; joiners by address are capped at 4
+  builders at once (an invite's joiner sits outside the cap), and a new builder past the cap is refused ("busy, try
+  again later"), nobody evicted. A `JoinReady` while the slot is taken is answered busy and B asks again after 1, 2,
+  4, then 8 s; one from a builder A doesn't hold is refused, never a fresh claim. From `JoinReady` on, every step
+  stays bounded by `T_join`. It must land before any kit cut that ships joins by address. A's player has no way yet
+  to cancel a join after its `Admit`: a separate follow-up. The
+  builds are kept (logic.md 4.2's saved modules), so B's session finds them built. [V: crate::join's
+  `a_joiner_builds_the_world_s_scripts_first_with_no_limit_and_one_it_can_t_build_refuses_it`.] After the `Admit` the
+  ordinary member rule applies: a member whose build fails splits (logic.md 6.2 step 3).
+  From B's first ready until the new epoch's first final cut, or the join's end if it fails after its `Admit`, A's
+  pe-api answers a live script commit `unavailable` ("a player is joining") before it builds or submits anything;
+  `code_check` and dry runs still answer (api.md 7) [V: pe-api's `a_script_commit_waits_out_a_join`, crate::join's
+  `Inviter::holds_script_commits`]. pe-api's flag is set in step 2, after step 1 may have made B ready, and step 2's
+  drain holds back a script commit pe-api checked before that, so none is stamped with or after the `Admit` [V:
+  `a_script_commit_drained_while_a_join_holds_commits_is_held_back`]. A version that reached A's world after B's batch
+  (a commit made before B's ready) goes to B in the tick that would write the `Admit`, which then waits for B's next
+  `JoinReady`; one of A's own commits stamped ahead and not yet stepped holds the `Admit` until it is stepped [V:
+  crate::join's `a_script_newer_than_the_joiner_s_batch_goes_to_it_before_the_admit`;
+  `the_admit_s_check_counts_a_script_commit_stamped_ahead_and_not_yet_stepped`]. At n = 1 → 2 only A can commit;
+  another member's commit in flight, at n > 2, is not counted [I: its archive then reaches B in its entry, and B
+  builds it as any member does]. Not yet at n >= 3 (@coordinator-opus, 2026-11-28 and 2026-11-29): a third
+  member's commit stamped between the `Admit` and E reaches B pending in E's state, and could activate before B's
+  build ends, so B would step without it. That join needs B's start after its import held until its runner holds
+  every version active at E or activating next (option (a) of the ruling, "the held start";
+  @ticket:primordial-engine/scripted-worlds-the-joiner-s-held-start-so-joins). Until then **a world with scripts
+  takes a join only while one player is in**: with two or more, A refuses the joiner, by invite, reply or address,
+  "this world has scripts; joining it with more than two players comes later" (`crate::join::SCRIPTS_PAST_TWO`), at
+  its hello and again before its `Admit` if a script came since. A world without scripts takes joins at any n [V:
+  crate::join's `a_world_with_scripts_takes_a_join_only_at_one_player`].
 - **The `Admit`'s world side** (S2): every replica applies an effective `Admit` at its entry's frame with
   `World::admit`: B's member row, its role and its hands, placed by @world-model's spawn rule [pending; provisional:
   the preset's next place in its row]. So the world at E, whose root E's certificate covers, holds B. It is
@@ -714,7 +738,8 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   - **Only the opener invites,** as before: if the opener has left, nobody can invite (a follow-up).
   - [V: pe-app's `a_third_and_fourth_player_join_and_every_member_takes_their_links`, four sessions over loopback:
     B by invite, C by the fresh invite, D by address.]
-- **M1's limits:** one join at a time, and none into a world with scripts (above).
+- **M1's limits:** one join at a time; a world with scripts is joined once B has built them, and only by a second
+  player (above).
   Display blobs over 256 B another member made before the join reach B by fetch, after B's import (W7, blobs.md;
   [V `net::tests::a_joiner_fetches_the_display_blobs_made_before_it_joined`]); until then B draws stand-ins.
 
@@ -1070,9 +1095,9 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
 - **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while no join is in flight,
   starts the join at once, before any of the invite's checks: it is welcomed if the visibility takes the address the
   hello's connection completed its handshake from (`JoinRequest.from`, transport.md 6.8; none after a migration counts
-  as no address), the world holds no script, and fewer than two players are in. Until S1's joins at n >= 3, two
+  as no address) and fewer than two players are in. Until S1's joins at n >= 3, two
   players make the card say "full" and refuse the hello. The join then runs as an invite's (4, "Joining from a
-  cut"), against the pin of the session as it was when it started, and its `Admit` makes the joiner a **Guest**: EDIT
+  cut", and its joiner builds the world's scripts first, as 4 says), against the pin of the session as it was when it started, and its `Admit` makes the joiner a **Guest**: EDIT
   only, no ADMIN, no AGENT (an admin may grant more). A refusal says why to both players: "this domain takes joins from
   its LAN and VPN only", "full: more players come in a later version", "this domain no longer takes joins by address".
   Invites keep working beside it, and their joiners are admins as before.

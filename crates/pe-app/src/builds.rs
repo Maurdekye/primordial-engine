@@ -467,6 +467,18 @@ impl Builder {
         self.build_checked(archive, p.author_module, |b| components_match(b, p), attested_by_another)
     }
 
+    /// A joiner's build of one of the world's scripts before it is admitted (app.md 4): the same build, whose module must
+    /// be the session's `module`, kept in the cache and saved, so the attester and the runner find it once the joiner
+    /// holds the world. The components are checked then, against the imported rows.
+    pub fn prebuild(&self, archive: &[u8], module: Hash) -> Result<(), crate::net::PrebuildFail> {
+        self.build_checked(archive, module, |_| true, true).map(|_| ()).map_err(|f| match f {
+            RowFail::Failed { failed, .. } => {
+                crate::net::PrebuildFail { reason: format!("{:?}", failed.reason), detail: failed.detail }
+            }
+            RowFail::Held(why) => crate::net::PrebuildFail { reason: "Local".into(), detail: why },
+        })
+    }
+
     /// The build of active version `row`, which this machine never saw pending (the author's own under its
     /// prediction, module doc): the same build and checks as a pending commit's, by a member other than this one.
     pub fn build_for_active(&self, archive: &[u8], row: &ModuleRow) -> Result<Built, RowFail> {
@@ -1140,6 +1152,31 @@ impl AttesterThread {
 /// posted at the present frame, so the state-based repost decides it again once that frame is final. A failure that
 /// agreement refuses is logged and not posted again: its commit then voids at D (`Unattested`) rather than at once.
 /// The thread runs on the inbox's stack.
+/// The build service's builds for a joiner (app.md 4; [`crate::net::Prebuild`]): each on a thread of its own, with the
+/// runner's stack, through [`Builder::prebuild`].
+pub struct JoinBuilds(pub Arc<Builder>);
+
+impl crate::net::Prebuild for JoinBuilds {
+    fn start(
+        &self,
+        script: &crate::join::JoinScript,
+    ) -> std::sync::mpsc::Receiver<Result<(), crate::net::PrebuildFail>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (builder, archive, module) = (self.0.clone(), script.archive.clone(), script.module);
+        let stack = builder.inbox.thread_stack();
+        let spawned = std::thread::Builder::new().name("pe-join-build".into()).stack_size(stack).spawn({
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(builder.prebuild(&archive, module));
+            }
+        });
+        if let Err(e) = spawned {
+            let _ = tx.send(Err(crate::net::PrebuildFail { reason: "Local".into(), detail: e.to_string() }));
+        }
+        rx
+    }
+}
+
 pub fn spawn_attester(
     builder: Arc<Builder>,
     inbox: ModuleInbox,

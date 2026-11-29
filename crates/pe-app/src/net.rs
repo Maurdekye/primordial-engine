@@ -48,7 +48,7 @@ use pe_seams::{
 use pe_replica::ScriptRunner;
 
 use crate::genesis::{Genesis, GenesisError, Params, fresh_nonce};
-use crate::join::{Act, AppMsg, Inviter};
+use crate::join::{Act, AppMsg, Inviter, JoinScript};
 use crate::sim::{NetHook, Waker, WorldFacts};
 use crate::world::DEV_MEMBER;
 
@@ -229,6 +229,8 @@ pub enum NetError {
     Join(String),
     /// The join was cancelled (the menu's Cancel, the console's `cancel`, or a quit) while it waited.
     Cancelled,
+    /// This machine couldn't build one of the world's scripts, so it may not join (app.md 4): which, and why.
+    CantBuild(String),
 }
 
 impl fmt::Display for NetError {
@@ -243,6 +245,7 @@ impl fmt::Display for NetError {
             NetError::Hello(e) => write!(f, "this build can't connect: {e}"),
             NetError::Join(why) => write!(f, "agreement can't start from the inviter's record: {why}"),
             NetError::Cancelled => write!(f, "the join was cancelled"),
+            NetError::CantBuild(why) => write!(f, "{why}"),
         }
     }
 }
@@ -827,7 +830,10 @@ impl Endpoint {
     /// B, after dialling `invite` (a pinned one), joining a running session (app.md 4, "Joining from a cut"):
     /// - wait up to `timeout` for the welcome, check it ([`check_join_welcome`]), and wait for the clock to converge on
     ///   the welcome's members;
-    /// - tell the inviter it is ready (`JoinReady`), and wait up to `t_join` for pe-agree's start record (`JoinStart`);
+    /// - take the world's scripts from the inviter, and build every one (`prebuild`), with no limit while they build;
+    ///   one that doesn't build here ends the join, saying which to both sides;
+    /// - tell the inviter it is ready (`JoinReady`), and wait up to `t_join` for pe-agree's start record (`JoinStart`),
+    ///   building a later batch of scripts first if one comes, then ready again;
     /// - start agreement at E (`Node::join`), whose frame must be within B's bound on its converged clock.
     ///
     /// pe-net starts converging when the welcome arrives, before these checks, so a welcome that fails them ends the
@@ -839,13 +845,14 @@ impl Endpoint {
         timeout: Duration,
         t_join: Duration,
     ) -> Result<CutJoin, NetError> {
-        self.join_at_cut_with(invite, rate_pin, timeout, t_join, &AtomicBool::new(false), &mut || true)
+        self.join_at_cut_with(invite, rate_pin, timeout, t_join, &AtomicBool::new(false), &mut || true, &NoBuilds)
     }
 
     /// [`Endpoint::join_at_cut`] for the in-game join (design d3, L2): `cancel` ends every wait within one 2 ms slice,
     /// with [`NetError::Cancelled`] and the endpoint stopped, as any other failure. `ready` is asked just before
     /// `JoinReady` goes: `false` means a cancel came first, and the join ends without sending it; `true` means this
     /// machine is about to say it is ready, after which only a quit sets `cancel` (the manager refuses Cancel).
+    #[allow(clippy::too_many_arguments)]
     pub fn join_at_cut_with(
         mut self,
         invite: &Invite,
@@ -854,6 +861,7 @@ impl Endpoint {
         t_join: Duration,
         cancel: &AtomicBool,
         ready: &mut dyn FnMut() -> bool,
+        prebuild: &dyn Prebuild,
     ) -> Result<CutJoin, NetError> {
         let opener = MemberKey(invite.key);
         let deadline = Instant::now() + timeout;
@@ -884,12 +892,40 @@ impl Endpoint {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        // The world's scripts, each built here before this machine says it is ready (app.md 4).
+        let mut pending = Vec::new();
+        let mut batch = Vec::new();
+        let scripts_by = Instant::now() + t_join;
+        let scripts = 'scripts: loop {
+            if cancel.load(Ordering::Acquire) {
+                return self.fail(NetError::Cancelled);
+            }
+            if let Err(e) = self.watch_opener(opener) {
+                return self.fail(e);
+            }
+            while let Some(r) = self.handle.poll() {
+                match AppMsg::decode(&r.bytes) {
+                    Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
+                    Some(Some(AppMsg::JoinScripts(_))) if r.lane == Lane::Protocol && r.from == opener => {
+                        break 'scripts std::mem::take(&mut batch);
+                    }
+                    Some(_) if r.lane == Lane::Protocol => {}
+                    _ => pending.push(r),
+                }
+            }
+            if Instant::now() >= scripts_by {
+                return self.fail(NetError::Timeout("the world's scripts"));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
+            return self.fail(e);
+        }
         if !ready() {
             return self.fail(NetError::Cancelled);
         }
         self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: AppMsg::JoinReady.encode().into() })?;
-        let start_by = Instant::now() + t_join;
-        let mut pending = Vec::new();
+        let mut start_by = Instant::now() + t_join;
         let start = 'wait: loop {
             // Only a quit, after `JoinReady` (the manager refuses Cancel from here).
             if cancel.load(Ordering::Acquire) {
@@ -909,16 +945,31 @@ impl Endpoint {
                     other => log_lifecycle(&other),
                 }
             }
+            let mut later = None;
             while let Some(r) = self.handle.poll() {
                 match AppMsg::decode(&r.bytes) {
                     Some(Some(AppMsg::JoinStart { start, ended })) if r.lane == Lane::Protocol && r.from == opener => {
                         break 'wait (start, ended);
+                    }
+                    // A script newer than the first batch (app.md 4): built, then ready again.
+                    Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
+                    Some(Some(AppMsg::JoinScripts(_))) if r.lane == Lane::Protocol && r.from == opener => {
+                        later = Some(std::mem::take(&mut batch));
+                        break;
                     }
                     // pe-app's own, and nothing a joiner waits for.
                     Some(_) if r.lane == Lane::Protocol => {}
                     // Agreement's, the new epoch's: kept for the node, in order.
                     _ => pending.push(r),
                 }
+            }
+            if let Some(scripts) = later {
+                if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
+                    return self.fail(e);
+                }
+                let ready = AppMsg::JoinReady.encode().into();
+                self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: ready })?;
+                start_by = Instant::now() + t_join;
             }
             std::thread::sleep(Duration::from_millis(2));
         };
@@ -1054,7 +1105,123 @@ impl Endpoint {
         let _ = self.handle.stop();
         Err(e)
     }
+
+    /// B, while it waits on the inviter: an error if its link closed or it refused this machine.
+    fn watch_opener(&mut self, opener: MemberKey) -> Result<(), NetError> {
+        if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
+            return Err(NetError::Refused("the inviter's link closed".into()));
+        }
+        while let Some(l) = self.handle.poll_lifecycle() {
+            match l {
+                Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
+                    return Err(NetError::Refused(format!("{:?}: {}", refusal.code, refusal.detail)));
+                }
+                other => log_lifecycle(&other),
+            }
+        }
+        Ok(())
+    }
+
+    /// B: builds `scripts` one at a time (app.md 4), telling the inviter it is building every [`BUILDING_EVERY`] so the
+    /// join waits however long they take. One whose archive isn't its version, or that doesn't build here, ends the
+    /// join: the inviter is told which (`JoinCantBuild`), and this machine says which and why. Agreement's messages
+    /// meanwhile stay in pe-net's queue, in order.
+    fn build_scripts(
+        &mut self,
+        opener: MemberKey,
+        scripts: &[JoinScript],
+        prebuild: &dyn Prebuild,
+        cancel: &AtomicBool,
+    ) -> Result<(), NetError> {
+        let total = u32::try_from(scripts.len()).unwrap_or(u32::MAX);
+        if total > 0 {
+            crate::out!("Building this world's {total} script(s) before joining…");
+        }
+        let say = |me: &mut Self, done: u32| -> Result<(), NetError> {
+            let msg = AppMsg::JoinBuilding { done, total }.encode().into();
+            me.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: msg })
+        };
+        for (done, s) in (0u32..).zip(scripts) {
+            say(self, done)?;
+            let mut told = Instant::now();
+            let outcome = if pe_seams::Hash(pe_world::BlobRef::of(&s.archive).hash) != s.v {
+                Err(PrebuildFail { reason: "Refused".into(), detail: "its archive isn't its version".into() })
+            } else {
+                let rx = prebuild.start(s);
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(NetError::Cancelled);
+                    }
+                    self.watch_opener(opener)?;
+                    match rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(r) => break r,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            break Err(PrebuildFail { reason: "Local".into(), detail: "the build stopped".into() });
+                        }
+                    }
+                    if told.elapsed() >= BUILDING_EVERY {
+                        say(self, done)?;
+                        told = Instant::now();
+                    }
+                }
+            };
+            if let Err(f) = outcome {
+                let msg = AppMsg::JoinCantBuild { label: s.label.clone(), reason: f.reason.clone() }.encode().into();
+                self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: msg })?;
+                // The inviter refuses this machine on it; wait a little for that, so the message went first.
+                let until = Instant::now() + CANT_BUILD_LINGER;
+                while Instant::now() < until && self.watch_opener(opener).is_ok() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                return Err(NetError::CantBuild(format!(
+                    "this machine couldn't build script {} ({}): {}",
+                    s.label, f.reason, f.detail
+                )));
+            }
+            crate::out!("Built script {} ({} of {total}).", s.label, done + 1);
+        }
+        if total > 0 {
+            say(self, total)?;
+        }
+        Ok(())
+    }
 }
+
+/// How a joiner builds the world's scripts before it is admitted (app.md 4): [`Prebuild::start`] begins one script's
+/// build, on a thread of its own, and returns where its outcome arrives. pe-app's is the build service's
+/// ([`crate::builds::JoinBuilds`]), whose builds are this machine's own (D11), kept for the session that follows.
+pub trait Prebuild {
+    fn start(&self, script: &JoinScript) -> mpsc::Receiver<Result<(), PrebuildFail>>;
+}
+
+/// Why a script didn't build here: `reason`, the failure's kind, goes to the inviter; `detail`, which can name local
+/// paths, only to this machine's console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrebuildFail {
+    pub reason: String,
+    pub detail: String,
+}
+
+/// No build service (a test's endpoint): every script fails, so a world with scripts can't be joined.
+pub struct NoBuilds;
+
+impl Prebuild for NoBuilds {
+    fn start(&self, _: &JoinScript) -> mpsc::Receiver<Result<(), PrebuildFail>> {
+        let (tx, rx) = mpsc::channel();
+        let _ =
+            tx.send(Err(PrebuildFail { reason: "Local".into(), detail: "this machine has no build service".into() }));
+        rx
+    }
+}
+
+/// How often a joiner tells the inviter it is still building (app.md 4): well inside `T_join`, which each message
+/// starts again at the inviter.
+const BUILDING_EVERY: Duration = Duration::from_secs(2);
+
+/// How long a joiner that couldn't build waits for the inviter's refusal before it stops, so its `JoinCantBuild` has
+/// gone out first.
+const CANT_BUILD_LINGER: Duration = Duration::from_secs(3);
 
 /// B's checks on a welcome, in order, each naming what differs (the coordinator's "verified, not trusted").
 pub fn check_welcome(w: &Welcome, me: MemberKey, opener: MemberKey, rate_pin: SimRate) -> Result<Genesis, NetError> {
@@ -1381,6 +1548,15 @@ impl MemberHook {
     }
 
     /// The inviter's decisions since the last call, as pe-net commands.
+    /// The world's scripts to a joiner just welcomed (app.md 4), read from the world only then.
+    fn offer_scripts(&mut self, world: &dyn WorldFacts) {
+        if let Some(i) = &mut self.inviter
+            && i.wants_scripts()
+        {
+            i.offer_scripts(world.join_scripts(), self.now);
+        }
+    }
+
     fn act(&mut self, members: &[MemberKey]) {
         let acts = match &mut self.inviter {
             Some(i) => i.take_acts(),
@@ -1429,8 +1605,10 @@ impl NetHook for MemberHook {
                     if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now())) {
                         i.note_visibility(world.access().0);
                     }
-                    i.on_join_request(peer, token, *from, &members, agree.epoch(), world.holds_scripts(), now)
+                    i.note_scripts(world.holds_scripts());
+                    i.on_join_request(peer, token, *from, &members, agree.epoch(), now)
                 }) {
+                    self.offer_scripts(world);
                     // Only for a join that started (by invite), not for a hello refused or held: a held one's
                     // addresses come with its reply (@engine-architect's L2 on e7dff1eb).
                     let started = self.inviter.as_ref().and_then(|i| i.join()).is_some_and(|(k, _, _)| k == peer);
@@ -1483,7 +1661,12 @@ impl NetHook for MemberHook {
         }
         self.tick_joiners(introduced, &*agree, world);
         if let Some(i) = &mut self.inviter {
+            // The world's scripts, read only while a join is in flight (a snapshot).
+            if i.join().is_some() {
+                i.note_scripts(world.holds_scripts());
+            }
             i.on_tick(&*agree, world.verified_cut(), now);
+            self.offer_scripts(world);
             let members = agree.members();
             self.act(&members);
         }
@@ -1519,7 +1702,7 @@ impl NetHook for MemberHook {
             self.act(&members);
             return None;
         }
-        let entry = inviter.take_entry(world.holds_scripts(), &members, now);
+        let entry = inviter.take_entry(&world.join_scripts(), world.unstepped_script(), now);
         self.act(&members);
         entry
     }
@@ -2208,6 +2391,126 @@ mod tests {
         assert_eq!(hands, 2, "A's world holds B's hands: the Admit's world side");
         assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
         CutPair { host, sim, notices, cj, me_a, me_b, t_join: t_join_handle }
+    }
+
+    /// A joiner's builds, as a test sees them: each script's label is recorded, and every build answers `outcome`.
+    struct StubBuilds {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        outcome: Result<(), PrebuildFail>,
+    }
+
+    impl Prebuild for StubBuilds {
+        fn start(&self, script: &JoinScript) -> mpsc::Receiver<Result<(), PrebuildFail>> {
+            self.seen.lock().unwrap().push(script.label.clone());
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(self.outcome.clone());
+            rx
+        }
+    }
+
+    /// A opens alone over real UDP on loopback, with pe-api's ports, and commits a script (its archive real, its module
+    /// made up, so it stays pending or runs nothing); then B joins from a cut with `builds`. A's simulation, its console,
+    /// B's join's outcome and B's key.
+    fn scripted_join(builds: StubBuilds) -> (Sim, Vec<String>, Result<CutJoin, NetError>, MemberKey) {
+        use crate::api::{Facts, Ports};
+        use crate::join::T_JOIN;
+        use pe_api::queue::Submission;
+        use pe_world::edit::{Actor, AssetTarget, Op, Transaction};
+        use pe_world::script::{pack_source, tag_desc};
+        let host = crate::clock::shared();
+        let a = Endpoint::bind([23; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        let mut b = Endpoint::bind([24; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
+        let p = OpenParams { epoch_lead: Duration::ZERO, ..params() };
+        let Opened { session: s, invite, replies, .. } =
+            a.open_alone(&p, Duration::from_secs(600), T_JOIN, runner()).expect("A opens alone");
+        let (me_a, me_b) = (s.me, b.me());
+        let genesis = crate::api::snapshot_of(&*s.replica).expect("a pe-world replica");
+        let facts = Facts { world_name: "Pit".into(), line: s.node.config().line, rate: RATE, me: Some(me_a) };
+        let ports = Ports::new(genesis, facts, || {});
+        let slot = Arc::new(FrameSlot::new());
+        let mut sim = Sim::new(Box::new(s.node), s.replica, s.frames, slot, Budget::new(RATE))
+            .with_local(me_a, crate::local::chain_nonce(), Arc::new(StillHands([-0.5, 1.0, -0.4])))
+            .with_api(ports.clone())
+            .with_transport(transport(s.handle), Some(Box::new(s.hook)))
+            .with_diverge(pe_diverge::Config::default(), None)
+            .expect("A's pe-diverge");
+        let mut notices = Vec::new();
+        let alone = run_until(&mut sim, &host, &mut notices, Duration::from_secs(10), |s| s.stats().finalized > 0);
+        assert!(alone, "A alone finalizes by itself: {:?}", sim.stats());
+        let archive: bytes::Bytes = pack_source(&[("src/lib.rs", b"// a script\n".as_slice())]).expect("one").into();
+        let v = pe_seams::Hash(pe_world::BlobRef::of(&archive).hash);
+        let h = |n| pe_seams::Hash([n; 32]);
+        let ops = vec![
+            Op::Register { components: vec![tag_desc(&v)] },
+            Op::commit_script(AssetTarget::New(0), None, archive, h(1), h(2), h(3), 0),
+        ];
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        let base = sim.world().expect("A's world").frame().0;
+        ports.queue.submit(Submission { tx, base }).expect("room");
+        let holds = |s: &Sim| {
+            s.world().is_some_and(|w| !w.modules().is_empty() || w.pending().values().any(|c| c.void.is_none()))
+        };
+        assert!(run_until(&mut sim, &host, &mut notices, Duration::from_secs(10), holds), "A's world holds the script");
+        let reply = b.reply(&invite);
+        b.dial(&invite).unwrap();
+        let theirs = invite.clone();
+        let joiner = std::thread::spawn(move || {
+            b.join_at_cut_with(
+                &theirs,
+                RATE,
+                Duration::from_secs(20),
+                T_JOIN,
+                &AtomicBool::new(false),
+                &mut || true,
+                &builds,
+            )
+        });
+        replies.send(reply).unwrap();
+        let ended = run_until(&mut sim, &host, &mut notices, Duration::from_secs(30), |_| joiner.is_finished());
+        assert!(ended, "B's join didn't end: A {:?}, A's console {notices:?}", sim.stats());
+        // A little more of A, so its console has the join's end.
+        run_until(&mut sim, &host, &mut notices, Duration::from_millis(300), |_| false);
+        (sim, notices, joiner.join().unwrap(), me_b)
+    }
+
+    /// A world with a script (joiner archives piece 2, app.md 4): B is sent the script and builds it before its
+    /// `JoinReady`, then joins at E as into any world; A's console said B was building. A build that fails refuses B
+    /// before any `Admit`: B's error names the script and the failure, and A's console says B's machine couldn't build
+    /// it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only, as a two-machine run (@coordinator-opus): run with --release")]
+    fn a_joiner_builds_a_scripted_world_s_script_before_its_admit_or_is_refused_naming_it() {
+        use crate::join::{building, couldnt_build, couldnt_join};
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sim, notices, joined, me_b) = scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) });
+        let cj = joined.expect("B starts agreement at E");
+        let label = seen.lock().unwrap().clone();
+        assert_eq!(label.len(), 1, "B built the one script: {label:?}");
+        assert_eq!(cj.members.len(), 2, "B is in the new epoch");
+        assert_eq!(sim.other_members(), vec![me_b]);
+        assert!(notices.contains(&building(me_b, 1)), "A's console said B was building: {notices:?}");
+        assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
+
+        let fail = PrebuildFail { reason: "Compile".into(), detail: "error[E0425]: cannot find value `x`".into() };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sim, notices, joined, me_b) = scripted_join(StubBuilds { seen: seen.clone(), outcome: Err(fail) });
+        let label = seen.lock().unwrap()[0].clone();
+        match joined {
+            Err(NetError::CantBuild(why)) => {
+                assert!(why.contains(&label) && why.contains("Compile") && why.contains("E0425"), "{why}")
+            }
+            other => panic!("B joined, or failed otherwise: {:?}", other.map(|_| ())),
+        }
+        assert!(notices.contains(&couldnt_join(me_b, &couldnt_build(&label))), "A's console says why: {notices:?}");
+        assert_eq!(sim.stats().hook_entries, 0, "no Admit");
+        assert!(sim.other_members().is_empty(), "A is alone");
     }
 
     /// B's simulation over its empty replica, its import of E from A under way (pe-diverge's join), and its window's
