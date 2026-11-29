@@ -569,13 +569,15 @@ fn main() {
     pe_xr::diag::set_sink(pe_app::log::err_line);
     pe_mcp::host::set_line_sink(pe_app::log::err_line);
     pe_physics::set_warning_sink(pe_app::log::err_line);
-    // A loop that makes no progress for 2 s says so in the log (pe_app::stall).
-    pe_app::stall::watch(&pe_app::stall::BEATS, pe_app::log::err_line);
     // Before any thread starts (console.rs): Ctrl+C or closing the console quits gracefully.
     let console = Quit::install().unwrap_or_else(|e| {
         pe_app::err!("pe-app: {e}; Ctrl+C ends the process without leaving");
         Quit::new()
     });
+    // A loop that makes no progress for 2 s says so in the log (pe_app::stall). Its thread starts after Quit::install,
+    // so on unix it inherits the blocked quit signals: a thread started before would take SIGINT or SIGHUP itself,
+    // and their default action ends the process at once.
+    pe_app::stall::watch(&pe_app::stall::BEATS, pe_app::log::err_line);
     // Others share the world (`--open` or `--join`): the quit then leaves gracefully (app.md 4).
     // Which sources this build came from, and its commit (app.md 4, "The build id").
     pe_app::out!("{}", pe_app::net::source_line());
