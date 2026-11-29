@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use glam::DVec3;
-use pe_render::pose::WorldPose;
 use pe_seams::{ObjectId, Pos};
 use pe_sim::transform::rotate;
 use pe_sim::{ComponentId, SimStore, Transform, WorldTransform};
 use pe_world::components::{Shape, engine_registry, ids, shape_kind};
 use pe_world::content::Content;
+
+use super::TakeOutPose;
 
 /// Extra room beyond the player's capsule, so the near edge is within reach without intersecting the player.
 const BODY_GAP: f64 = 0.40;
@@ -62,28 +63,32 @@ fn shape_extent(shape: &Shape, transform: &WorldTransform) -> DVec3 {
     }
 }
 
-pub(super) fn take_out_at(content: &Content, head: Option<WorldPose>) -> Option<[f64; 3]> {
+pub(super) fn take_out_at(content: &Content, head: Option<TakeOutPose>) -> Option<[f64; 3]> {
     let (min, max) = shape_bounds(content)?;
-    let (centre, forward) = match head {
-        Some(head) => {
-            let mut centre = DVec3::from_array((head.pos - Pos::ORIGIN).0);
-            centre.y = 0.0;
+    let (centre, forward, floor) = match head {
+        Some(TakeOutPose { head, floor_y }) => {
+            let eye = DVec3::from_array((head.pos - Pos::ORIGIN).0);
             let view = head.rot * DVec3::NEG_Z;
             let forward = DVec3::new(view.x, 0.0, view.z).try_normalize().unwrap_or(DVec3::NEG_Z);
-            (centre, forward)
+            let guess = eye.y - f64::from(pe_physics::PLAYER.height) + super::DROP_HEIGHT;
+            (DVec3::new(eye.x, 0.0, eye.z), forward, floor_y.unwrap_or(guess))
         }
-        None => (DVec3::ZERO, DVec3::NEG_Z),
+        None => (DVec3::ZERO, DVec3::NEG_Z, 0.0),
     };
-    // Translate the whole footprint past the body in the player's level forward direction.
-    let near = forward.dot((min + max) * 0.5) - forward.abs().dot((max - min) * 0.5);
-    let at = centre + forward * (f64::from(pe_physics::PLAYER.radius) + BODY_GAP - near).max(BODY_GAP);
-    Some([at.x, -min.y, at.z])
+    // Centre the footprint across the view and translate its near edge past the player's body.
+    let middle = (min + max) * 0.5;
+    let along = forward.dot(middle);
+    let lateral = DVec3::new(middle.x, 0.0, middle.z) - forward * along;
+    let near = along - forward.abs().dot((max - min) * 0.5);
+    let at = centre - lateral + forward * (f64::from(pe_physics::PLAYER.radius) + BODY_GAP - near).max(BODY_GAP);
+    Some([at.x, floor - min.y, at.z])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::{DQuat, Quat, Vec3};
+    use pe_render::pose::WorldPose;
     use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, mock::MockClock};
     use pe_seams::test_util::{EntryBuilder, TestKeys};
     use pe_seams::{Class, DomainId, Frame, Offset, Outcome, Replica, SimRate};
@@ -99,14 +104,18 @@ mod tests {
         let me = keys.key(0);
         let line = pe_world::preset::m1_line();
         let rate = SimRate::DEFAULT;
-        for top in content.tops() {
+        let pool = content.tops().last().unwrap();
+        let cases = content.tops().map(|top| (top, 0.0)).chain([(pool, 2.5)]);
+        for (top, height) in cases {
+            let origin = Pos::ORIGIN.checked_add(Offset([0.0, height, 0.0])).unwrap();
             let name = content.top_view(top).unwrap().name;
-            let mut world = home_on(line, 1, BlobStore::default(), Pos::ORIGIN, &Content::default()).unwrap().world;
+            let mut world = home_on(line, 1, BlobStore::default(), origin, &Content::default()).unwrap().world;
             let feet = world.join_spawn();
             world.admit(line, me, perm::ADMIN | perm::EDIT, Frame(0), feet).unwrap();
             let head = WorldPose { pos: feet.checked_add(Offset([0.0, 1.7, 0.0])).unwrap(), rot: DQuat::IDENTITY };
             let snap = world.snapshot(Frame(0));
-            let take = super::super::take_out_tx(&content, top, &snap, None, Some(head)).unwrap();
+            let pose = TakeOutPose { head, floor_y: Some((feet - Pos::ORIGIN).0[1]) };
+            let take = super::super::take_out_tx(&content, top, &snap, None, Some(pose)).unwrap();
             let view = pe_api::world::WorldView::new(snap.clone(), None);
             let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).unwrap();
             let edit = pe_api::edit::to_world(&resolved, Actor::Person, &snap, None).unwrap();
@@ -119,7 +128,7 @@ mod tests {
             let piece = content.subtree(top, snap.registry()).unwrap();
             let (min, max) = shape_bounds(&piece).unwrap();
             let at = DVec3::from_array((pos(root).pos - Pos::ORIGIN).0);
-            assert!((at.y + min.y).abs() < 1.0e-6, "{name} sits on the floor");
+            assert!((at.y + min.y - height).abs() < 1.0e-6, "{name} sits on the floor");
             assert!(
                 (feet - Pos::ORIGIN).0[2] - (at.z + max.z) > f64::from(pe_physics::PLAYER.radius),
                 "{name} clears the player"

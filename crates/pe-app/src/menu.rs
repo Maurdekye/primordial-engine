@@ -164,12 +164,11 @@ pub trait MenuHost: Send {
     fn in_builtins(&self) -> bool {
         false
     }
-    /// Do what the page asked for (`ahead`: the spot in front of the head, from the world's origin); the line for
-    /// the page, if any.
+    /// Do what the page asked for and return its status line.
     fn my_domain_act(
         &mut self,
         _act: crate::mydomain::Act,
-        _head: Option<pe_render::pose::WorldPose>,
+        _head: Option<crate::mydomain::TakeOutPose>,
     ) -> Option<String> {
         None
     }
@@ -242,6 +241,7 @@ pub struct Menu {
     placed_at: Option<pe_seams::Pos>,
     /// The head this frame, for where a spawn appears.
     head: Option<pe_render::pose::WorldPose>,
+    floor_y: Option<f64>,
     /// The hands' pointer origins this frame, as offsets from the origin: a spawn keeps clear of them.
     hands: Vec<[f64; 3]>,
     /// Per pointer, while its select is held: whether the press began on a panel (@ballpit-viz's M1 on S3). A press
@@ -325,6 +325,7 @@ impl Menu {
             leaving: false,
             placed_at: None,
             head: None,
+            floor_y: None,
             hands: Vec::new(),
             latch: [None; 3],
             my_domain: Default::default(),
@@ -777,7 +778,9 @@ impl Menu {
         let Some(p) = self.host.my_domain() else { return };
         if let Some(act) = self.my_domain.hit(&p, h) {
             self.host.log(&format!("my domain: {act:?}"));
-            self.message = self.host.my_domain_act(act, self.head);
+            self.message = self
+                .host
+                .my_domain_act(act, self.head.map(|head| crate::mydomain::TakeOutPose { head, floor_y: self.floor_y }));
         }
     }
 
@@ -849,6 +852,11 @@ impl Ui for Menu {
             }
         }
         self.head = Some(head);
+        self.floor_y = input
+            .view
+            .as_ref()
+            .filter(|view| view.heads.iter().any(|head| head.own))
+            .map(|view| (view.local_rig.pos - pe_seams::Pos::ORIGIN).0[1]);
         self.hands =
             input.rays.iter().filter(|r| r.pointer < 2).map(|r| (r.origin - pe_seams::Pos::ORIGIN).0).collect();
         // The wrist button follows the left hand; it is gone while that hand isn't tracked. The panel is kept while it
@@ -1253,7 +1261,11 @@ impl MenuHost for AppHost {
         crate::mydomain::installed().is_some_and(|s| s.is_builtins())
     }
 
-    fn my_domain_act(&mut self, act: crate::mydomain::Act, head: Option<pe_render::pose::WorldPose>) -> Option<String> {
+    fn my_domain_act(
+        &mut self,
+        act: crate::mydomain::Act,
+        head: Option<crate::mydomain::TakeOutPose>,
+    ) -> Option<String> {
         let enter = match act {
             crate::mydomain::Act::Enter => Some((crate::session::Want::New, "Going to My Domain…")),
             crate::mydomain::Act::EnterBuiltins => Some((crate::session::Want::Builtins, "Going to Built-ins…")),

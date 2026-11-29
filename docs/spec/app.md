@@ -1100,7 +1100,8 @@ the user's rulings, 11-27; @coordinator-opus).
   - **Enter** opens it as a session of this machine's own (`Start::Builtins`: the `home` preset's scenery with the
     built-ins as its content). It's a sandbox: nothing in it is ever saved, and the next visit starts fresh.
   - **Take out** puts a built-in into the domain you're in, as Take out does from the home. It places the
-    lowest shape at the world's floor level and puts the whole footprint ahead of the player with clearance.
+    lowest shape at the player's floor height and centres the footprint in front of them with clearance. A view
+    without a player rig estimates floor height from the camera and leaves a small settling drop.
     The authored rotation and positions of the parts are preserved, including the pool table's racked balls.
   - **Add to My Domain** copies it into the saved home, at the next kept spot. In the home, Take out is adding it, so
     the tab shows that one button.

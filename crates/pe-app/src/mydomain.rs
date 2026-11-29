@@ -29,6 +29,13 @@ pub const MAP_SIDE: f64 = pe_world::preset::home::HOME_SIDE;
 /// How high above the floor a moved object is put down, in metres, before it falls.
 pub const DROP_HEIGHT: f64 = 0.3;
 
+/// The head gives horizontal aim. When the player has a body, the rig gives its floor height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TakeOutPose {
+    pub head: WorldPose,
+    pub floor_y: Option<f64>,
+}
+
 /// What an icon shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glyph {
@@ -577,7 +584,7 @@ impl Service {
     }
 
     /// Do `act` (all but Enter, which is the session manager's). Take out uses the player's head pose for placement.
-    pub fn act(&self, act: Act, head: Option<WorldPose>) -> String {
+    pub fn act(&self, act: Act, head: Option<TakeOutPose>) -> String {
         use crate::spawn::Job;
         let add_home = self.here && matches!(act, Act::AddBuiltin(_) | Act::TakeOutBuiltin(_));
         let queue = |what: String, tx: Transaction| {
@@ -670,7 +677,7 @@ impl Service {
     fn take_out_builtin(
         &self,
         i: u32,
-        head: Option<WorldPose>,
+        head: Option<TakeOutPose>,
         what: &str,
         queue: &dyn Fn(String, Transaction) -> String,
     ) -> Result<String, String> {
@@ -703,7 +710,7 @@ pub fn take_out_tx(
     top: u32,
     snap: &WorldSnapshot,
     parent: Option<&str>,
-    head: Option<WorldPose>,
+    head: Option<TakeOutPose>,
 ) -> Option<Transaction> {
     let one = content.subtree(top, snap.registry())?;
     let at = placement::take_out_at(&one, head)?;

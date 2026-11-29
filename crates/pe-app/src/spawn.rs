@@ -687,6 +687,7 @@ struct HomeAdditions {
     roots: BTreeSet<ObjectId>,
     pending: BTreeSet<TxId>,
     cursor: Option<Cursor>,
+    untracked: usize,
 }
 
 impl HomeAdditions {
@@ -711,7 +712,7 @@ impl HomeAdditions {
         if self.pending.is_empty() {
             match api.watch(c, &Self::FILTER, None, Duration::ZERO) {
                 Ok(page) => self.cursor = Some(page.cursor),
-                Err(e) => return format!("{what}: couldn't watch the add receipt ({e:?})"),
+                Err(_) => self.cursor = None,
             }
         }
         match paced(api, c, tx, &ApplyOpts::default()) {
@@ -720,10 +721,13 @@ impl HomeAdditions {
                 format!("{what}: done")
             }
             Ok(o) if o.status == Status::Queued => {
-                if let Some(id) = o.change {
+                if let (Some(id), Some(_)) = (o.change, self.cursor.as_ref()) {
                     self.pending.insert(id);
+                    format!("{what}: queued")
+                } else {
+                    self.untracked += 1;
+                    format!("{what}: queued without a receipt for Clear")
                 }
-                format!("{what}: queued")
             }
             r => said(what, r),
         }
@@ -736,7 +740,9 @@ impl HomeAdditions {
             for receipt in page.mine {
                 if let Some(change) = receipt.change
                     && self.pending.contains(&change)
-                    && (receipt.is_final || receipt.created.contains_key(crate::mydomain::TAKEN_OUT_REF))
+                    && (receipt.is_final
+                        || matches!(receipt.status, Status::Dropped | Status::Unknown)
+                        || receipt.created.contains_key(crate::mydomain::TAKEN_OUT_REF))
                 {
                     self.note(&receipt);
                     self.pending.remove(&change);
@@ -760,8 +766,11 @@ impl HomeAdditions {
     }
 
     fn clear(&mut self, api: &dyn WorldApi, c: &Caller) -> String {
-        if let Err(e) = self.collect_pending(api, c) {
-            return format!("Clear: couldn't read the add receipts ({e:?})");
+        if self.collect_pending(api, c).is_err() {
+            // Preserve the roots we know. A lost receipt can't authorize deleting a guessed object.
+            self.untracked += self.pending.len();
+            self.pending.clear();
+            self.cursor = None;
         }
         let ids: Vec<_> = self.roots.iter().map(|id| ObjRef(id.to_string())).collect();
         let (mut removed, mut queued) = (0, 0);
@@ -778,7 +787,9 @@ impl HomeAdditions {
             }
         }
         let pending = self.pending.len();
-        if queued > 0 || pending > 0 {
+        if self.untracked > 0 {
+            format!("Cleared {removed}, {} adds lack a receipt", self.untracked)
+        } else if queued > 0 || pending > 0 {
             format!("Cleared {removed}, {queued} removals queued, {pending} additions pending")
         } else if removed == 0 {
             "Nothing to clear in My Domain".into()
