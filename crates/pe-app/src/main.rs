@@ -547,6 +547,8 @@ fn main() {
     pe_xr::diag::set_sink(pe_app::log::err_line);
     pe_mcp::host::set_line_sink(pe_app::log::err_line);
     pe_physics::set_warning_sink(pe_app::log::err_line);
+    // A loop that makes no progress for 2 s says so in the log (pe_app::stall).
+    pe_app::stall::watch(&pe_app::stall::BEATS, pe_app::log::err_line);
     // Before any thread starts (console.rs): Ctrl+C or closing the console quits gracefully.
     let console = Quit::install().unwrap_or_else(|e| {
         pe_app::err!("pe-app: {e}; Ctrl+C ends the process without leaving");

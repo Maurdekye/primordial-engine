@@ -30,6 +30,7 @@ use crate::clock::HostClock;
 use crate::leave::{LeaveStatus, Leaving, ViewTime};
 use crate::local::{self, Chain};
 use crate::phases::{self, PhaseTimes, Timed};
+use crate::stall;
 
 /// The budget's need span ([`Budget::set_need_span`]) for the coalescer's window at `rate_hz`: the window in frames,
 /// rounded up, plus a frame of slack for a tick that lands a frame late (@engine-architect's L1). Zero for no window.
@@ -1862,6 +1863,8 @@ impl Sim {
 
     /// One tick at host time `now` (app.md 3): the frame it ticked and what the driver did, or `None` before frame 0.
     pub fn tick(&mut self, now: HostTime) -> Option<(Frame, DriveReport)> {
+        // The stall watch's beat at each step (crate::stall): two relaxed stores, no other effect.
+        stall::SIM.enter(stall::sim_phase::INGEST);
         self.stats.ticks += 1;
         let Some(p) = self.clock.frame_at(now) else {
             self.stats.before_frame_0 += 1;
@@ -1941,6 +1944,7 @@ impl Sim {
             self.link_lost(peer, p);
         }
         self.stats.phases.ingest_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::INPUTS);
         // 2. Local input: both hands at frame `p`'s host time, through the newest view's rig, one input entry each.
         // Before the first view the hands' objects are not known yet, so nothing goes in. Once per frame: a wake (step
         // 7) ticks again within a frame, and that tick takes in messages and re-simulates but adds no second set of
@@ -2227,6 +2231,7 @@ impl Sim {
             api.ports.shared.draft(chain, last + 1);
         }
         self.stats.phases.inputs_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::AGREE);
         // 3. Agreement's time. Its messages go to the network's outbox; a full queue is pe-net's local fault, never
         // a stall (transport.md 7). A world alone has nowhere to send them. First the replica's stepped frame, which
         // agreement reports to its peers and leads by (F3 S2): a slow replica's votes then come for cuts it can root.
@@ -2242,6 +2247,7 @@ impl Sim {
             None => self.stats.unsent += out.len() as u64,
         }
         self.stats.phases.agree_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::DRIVE);
         // 4. The replica, through pe-replica's driver. `present` is exclusive, so frame `p` is simulated. First the
         // budget's keep-up floor: what the last call needed to reach its present, rollback included, plus the frames
         // `p` advanced since the previous tick, plus one, capped (`Budget`). A joiner's replica is empty until its import
@@ -2278,6 +2284,7 @@ impl Sim {
             log.poll(now);
         }
         self.stats.phases.drive_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::EVENTS);
         if let Some(line) = self.fault.as_ref().and_then(|f| f.take_announcement()) {
             self.notices.push(line);
         }
@@ -2291,6 +2298,7 @@ impl Sim {
         self.note_rollback(&report.advance, stepped_before, p, now, &events);
         self.stats.recasts = self.agree.stats().recasts;
         self.stats.phases.events_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::DIVERGE);
         if let Some(d) = &mut self.diverge {
             let out = d.step(
                 &events,
@@ -2329,6 +2337,7 @@ impl Sim {
             }
         }
         self.stats.phases.diverge_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::EVENTS);
         // A proposal opens each view: the quit's bound follows the smoothed interval between them (app.md 4).
         for _ in events.iter().filter(|e| matches!(e, AgreeEvent::Proposed { .. })) {
             self.view_time.proposed(now);
@@ -2352,6 +2361,7 @@ impl Sim {
             log.lock().expect("the event log").extend(events);
         }
         self.stats.phases.events_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::PUBLISH);
         // 6. The replica's newest view, at the newest frame it completed (S2 v1.10). While it re-simulates the view
         // holds, so nothing new goes out. It carries the composed health, so pe-render's "resyncing" line and
         // session_info read one value (@design-reviewer's Low): while a root split is open, a copy of the view with
@@ -2413,6 +2423,7 @@ impl Sim {
         }
         self.stats.blobs = self.blobs.stats();
         self.stats.phases.publish_ns += lap(&mut mark);
+        stall::SIM.enter(stall::sim_phase::AFTER);
         // How far finality trails the present at the end of this tick (G9): about how long an action taken now takes
         // to become final. Not while a joiner imports: it has no history to finalize yet.
         if !self.importing()
@@ -2804,12 +2815,19 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
             t.wait(end, wait_from, due);
         }
         let left = due.0.saturating_sub(wait_from.0);
+        // A wait planned past the stall watch's threshold (before frame 0) is on purpose: not watched.
+        if Duration::from_nanos(left.max(0) as u64) < stall::STUCK_AFTER {
+            stall::SIM.enter(stall::sim_phase::WAIT);
+        } else {
+            stall::SIM.off();
+        }
         if left > 0 {
             let start = Instant::now();
             thread::park_timeout(Duration::from_nanos(left as u64));
             sim.stats.phases.idle_ns += phases::since(start);
         }
     }
+    stall::SIM.off();
     if let Some(c) = sim.diverge_counters() {
         sim.stats.diverge = c.clone();
     }

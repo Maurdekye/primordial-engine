@@ -466,6 +466,9 @@ impl FrameSink for VrSink {
     /// Serves `view_capture` from the frame just drawn: its scene build, labels and capture pass run here, after
     /// `xrEndFrame`, not ahead of it (render.md 11).
     fn after_frame(&mut self, drawn: bool) {
+        // The stall watch (crate::stall): a frame not drawn is the headset not drawing, not pe-render stuck.
+        let phase = if drawn { crate::stall::frame_phase::XR_LOOP } else { crate::stall::frame_phase::XR_IDLE };
+        crate::stall::FRAME.enter(phase);
         if let Some(c) = self.captures.as_mut()
             && let Some((view, player)) = c.ended(drawn)
         {
@@ -550,8 +553,15 @@ pub fn run_xr<B: Backend>(
         }
         match session.step(sink) {
             Step::Frame => frames += 1,
-            Step::Idle => thread::park_timeout(times.idle),
-            Step::Ended(reason) => return XrEnd { reason, frames },
+            Step::Idle => {
+                crate::stall::FRAME.enter(crate::stall::frame_phase::XR_IDLE);
+                thread::park_timeout(times.idle);
+            }
+            Step::Ended(reason) => {
+                // No frame loop until the next try or the window (crate::stall).
+                crate::stall::FRAME.off();
+                return XrEnd { reason, frames };
+            }
         }
     }
 }
