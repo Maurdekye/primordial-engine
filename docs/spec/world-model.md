@@ -308,7 +308,11 @@ which fixes the origin's role deliberately.
   `Stale`]. A version on the new line may therefore name an entry of the
   parent line's history, which a reader looking an entry up by version finds there. An applied re-issue takes its
   original out of the record, so each is re-issued once; a refused one changes nothing and its original stays
-  sealed.
+  sealed. The record's only other writer is a two-merge's lines-table rule (@coordinator-opus, after
+  @fable-reviewer): it may remove a sealed original that merge 1 used up, with the same effect on the record as
+  its re-issue (`World::remove_sealed`; `World::branch_rows` reads the branch row and the sealed rows). Both
+  refuse a table that holds the line list (key 0), since its positions can't be copied by key
+  [V `the_branch_rows_read_and_a_sealed_row_is_removed_as_a_re_issue_removes_it`].
   - **A second branch** nests: a re-issued edit that is itself re-issued keeps its inner reference in the bytes
     the new record seals, and its ids derive from the innermost original. The inner references are bound by the
     sealed hash and were checked when they first applied; they are not checked again (at most
@@ -1975,6 +1979,24 @@ orphaned. if the delete occured second, then everything is destroyed."
 - **The same rule, live and in a merge.** Nothing here knows about merges: a merge replays both branches' entries in
   one order (file 14, 4.4), and this rule then gives the user's answer for either order. That is the property I want
   the reviewers to check first.
+- **A two-merge's landing** (@coordinator-opus's rulings on merge model v4 M1, after @fable-reviewer) is the one
+  place this rule is applied by frames outside an entry, object by object. Each object B2's copy has under a parent
+  main deleted (B2's own, or main's that B2 moved there) has a joined frame: the frame it last came under the deleted
+  object, by its create or a reparent. The world doesn't keep it; merge.rs records it from B2's entries. merge.rs
+  compares it with the parent's tombstone frame (`World::tombstone`, the frame the delete applied at). Joined before
+  the delete (the delete came second): destroyed. Joined at or after it, or no joined frame or tombstone: the top of
+  each such part becomes a root at its world pose and stays whole. `World::settle_landing(destroy, roots)` does
+  both: the roots first (`World::make_root_keep_pose`, which keeps the world pose, else the local transform), then
+  exactly `destroy`, with the destroyed objects' claims, cooldowns and per-player rows, leaving no tombstone, since
+  no entry deleted them. A hand, a player body or a body's drawn shape in `destroy`, or directly under a destroyed
+  object, is kept, because a landing can't be refused: the topmost on each path becomes a root at its pose (or stays
+  put, if its parent does), with everything under it. Sets that don't fit (an object in both, a root whose parent survives, a
+  destroyed object's child in neither) are `WorldError::LandingSet` and change nothing: merge.rs guarantees they
+  fit. These are trusted writes and move no row version (7.3)
+  [V `a_landing_orphan_becomes_a_root_at_its_world_pose`,
+  `a_landing_destroys_the_set_roots_the_later_parts_and_keeps_the_hand`,
+  `a_landing_keeps_a_body_whole_with_its_shape_and_hand`,
+  `a_landing_whose_sets_do_not_fit_is_refused_and_changes_nothing`].
 
 ### 7.6 Validity: when a transaction is refused
 

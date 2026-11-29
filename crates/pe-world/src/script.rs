@@ -618,7 +618,7 @@ impl World {
     /// resolved names before a commit they had not received.
     pub(crate) fn superseded(&self, c: ComponentId) -> Result<(), Reason> {
         let Some(a) = self.script_ids.get(&c) else { return Ok(()) };
-        match self.modules.get(a) {
+        match self.module_of(a) {
             Some(m) if m.components.contains(&c) => Ok(()),
             m => {
                 let current = m.map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |m| m.version);
@@ -721,7 +721,7 @@ impl World {
     /// Whether `who` could edit `obj` for 7.9's loss rule: not held by another member, and not protected (7.8) by
     /// another owner.
     fn committer_may_edit(&self, who: MemberKey, obj: ObjectId) -> bool {
-        self.claims.get(&obj).is_none_or(|c| c.member == who) && self.protected_by(obj).is_none_or(|o| o == who)
+        self.claim_of(obj).is_none_or(|c| c.member == who) && self.protected_by(obj).is_none_or(|o| o == who)
     }
 
     /// The owner whose protection (7.8) covered a deleted object: its tombstone's own `Protection` row, else its
@@ -729,7 +729,7 @@ impl World {
     fn stone_protected_by(&self, obj: ObjectId) -> Option<MemberKey> {
         let mut at = obj;
         for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
-            let Some(stone) = self.tombstones.get(&at) else { return self.protected_by(at) };
+            let Some(stone) = self.tombstone(at) else { return self.protected_by(at) };
             if let Some((_, row, _)) = stone.rows.iter().find(|(c, _, _)| *c == ids::PROTECTION) {
                 return Some(MemberKey(row[..32].try_into().ok()?));
             }
@@ -874,7 +874,7 @@ impl World {
             fp.created.push(id);
         }
         for &(asset, code) in &report.faults {
-            if let Some(m) = self.modules.get(&asset)
+            if let Some(m) = self.module_of(&asset)
                 && m.faulted.is_none()
                 && (1..=13).contains(&code)
             {

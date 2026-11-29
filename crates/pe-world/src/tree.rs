@@ -11,8 +11,10 @@ use pe_core::{Hash, LineId, ObjectId, Pos};
 use pe_seams::{DomainId, Frame, LeafKey, Mismatch, Nibbles, Node, Record, Tree, TreePath};
 use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::putback::Read;
 use crate::world::World;
 
 /// The largest record an edit may leave (6.6, R_max; @coordinator-opus): an object's record or a
@@ -600,6 +602,17 @@ impl Trie {
     }
 }
 
+/// A world's canonical objects trie (6.2), `None` with no objects.
+fn trie_of(world: &World) -> Option<Trie> {
+    let items: Vec<(ObjectId, Nibbles, Hash)> = world
+        .store
+        .objects()
+        .iter()
+        .map(|&id| (id, Nibbles::of_id(id), world.object_hash(id).expect("a live object has a record")))
+        .collect();
+    (!items.is_empty()).then(|| Trie::build(&items, 0))
+}
+
 /// pe-world's S2 tree on one world state (6.2, 6.5): built from the rows and tables when made.
 pub struct WorldTree<'a> {
     world: &'a World,
@@ -612,13 +625,7 @@ pub struct WorldTree<'a> {
 
 impl<'a> WorldTree<'a> {
     fn new(world: &'a World, domain: DomainId) -> WorldTree<'a> {
-        let items: Vec<(ObjectId, Nibbles, Hash)> = world
-            .store
-            .objects()
-            .iter()
-            .map(|&id| (id, Nibbles::of_id(id), world.object_hash(id).expect("a live object has a record")))
-            .collect();
-        let trie = (!items.is_empty()).then(|| Trie::build(&items, 0));
+        let trie = trie_of(world);
         let tables: Vec<Hash> =
             (0..table::COUNT as u8).map(|i| table_hash(i, &table_record(&world.table_entries(i)))).collect();
         let config = Hash::of("pe.config", &world.config_bytes());
@@ -727,6 +734,281 @@ impl Tree for WorldTree<'_> {
             refs.extend(crate::inline::archive_refs(self.world));
         }
         (refs.iter()).filter_map(|r| self.world.blobs().get(r)).map(|b| bytes::Bytes::copy_from_slice(&b)).collect()
+    }
+}
+
+/// What differs between two states of a world (the single-pass merge's two-merge case, divergence.md 9.2;
+/// @coordinator-opus): when a merge's base is below an earlier merge's landing A1, W2 gets a put-back of
+/// exactly what changed between O2 just before A1 and `S_A1`. [`World::changed_since`] finds it by the hash tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateDiff {
+    /// The objects that differ, in id order, live in either state: a leaf only one state has or whose record differs
+    /// (rows, versions, `Node` links: a move changes the old and new parents' and siblings' records too), and every
+    /// object an object-keyed table entry differs for (a claim, a cooldown, a tombstone, a hand or body pack or move,
+    /// a field-mode row or a feed value).
+    pub objects: Vec<ObjectId>,
+    /// The records that differ, for the put-back (`put_back(from, &reads, &[])` makes `before` into `self`'s state
+    /// for them): an object only one state has (`Exists`: brought back whole, or removed), else each row whose bytes
+    /// or version differ and the `Node` row when its record or links differ; and every table row that differs, by its
+    /// key (@coordinator-opus: tables count as rows): a registered component, a module row, a role, a
+    /// claim, a cooldown, a tombstone (as `Exists`), a hand, body or move pack, a push window, a field mode, a feed
+    /// value.
+    pub reads: Vec<Read>,
+    /// The world tables (6.6 indices) that differ and have no keyed record: only the lines table (the branch
+    /// record), which a put-back never copies [I]; the caller decides.
+    pub tables: Vec<u8>,
+    /// The config differs (6.6).
+    pub config: bool,
+    /// The domain's `physics_global` record differs (replica.md 3.4).
+    pub physics_global: bool,
+}
+
+impl StateDiff {
+    /// Nothing differs but, perhaps, the frame.
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+            && self.reads.is_empty()
+            && self.tables.is_empty()
+            && !self.config
+            && !self.physics_global
+    }
+}
+
+impl World {
+    /// What differs between `before` and `self` (6.2's tree; the frame is not compared). The objects come from the two
+    /// tries, descending only where hashes differ, so the walk is linear in what changed (times the trie's depth).
+    /// The tries themselves are built from the leaf caches (6.4), rehashing only objects written since the last
+    /// refresh, but with O(n) inner nodes until the tree is incremental [I]. The tables are compared by entry.
+    pub fn changed_since(&self, before: &World) -> StateDiff {
+        let mut objects = BTreeSet::new();
+        match (trie_of(before), trie_of(self)) {
+            (Some(a), Some(b)) => Trie::diff(&a, &b, &mut objects),
+            (Some(t), None) | (None, Some(t)) => t.leaves(&mut objects),
+            (None, None) => {}
+        }
+        let mut reads = BTreeSet::new();
+        for &x in &objects {
+            let (was, is) = (before.store.exists(x), self.store.exists(x));
+            if was != is {
+                reads.insert(Read::Exists(x));
+                continue;
+            }
+            if !is {
+                continue;
+            }
+            if bytemuck::bytes_of(&before.store.node(x)) != bytemuck::bytes_of(&self.store.node(x)) {
+                reads.insert(Read::Row(x, ComponentId::NODE));
+            }
+            let comps: BTreeSet<ComponentId> =
+                before.store.object_rows(x).into_iter().chain(self.store.object_rows(x)).map(|(c, ..)| c).collect();
+            for c in comps {
+                let row = |w: &World| w.store.get_raw(c, x).map(|b| (b.to_vec(), w.store.row_version(c, x)));
+                if row(before) != row(self) {
+                    reads.insert(Read::Row(x, c));
+                }
+            }
+        }
+        let mut tables = Vec::new();
+        for i in 0..table::COUNT as u8 {
+            let (a, b) = (before.table_entries(i), self.table_entries(i));
+            if a == b {
+                continue;
+            }
+            let mut whole = false;
+            for key in changed_keys(&a, &b) {
+                if let Some(o) = table_object(i, key) {
+                    objects.insert(o);
+                }
+                match table_read(i, key) {
+                    Some(r) => {
+                        reads.insert(r);
+                    }
+                    None => whole = true,
+                }
+            }
+            if whole {
+                tables.push(i);
+            }
+        }
+        StateDiff {
+            objects: objects.into_iter().collect(),
+            reads: reads.into_iter().collect(),
+            tables,
+            config: before.config_bytes() != self.config_bytes(),
+            physics_global: before.physics_global != self.physics_global,
+        }
+    }
+}
+
+/// The keys whose entries differ between two tables in key order: in one only, or with another value.
+fn changed_keys<'e>(a: &'e Entries, b: &'e Entries) -> Vec<&'e [u8]> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() || j < b.len() {
+        match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) if x.0 == y.0 => {
+                if x.1 != y.1 {
+                    out.push(x.0.as_slice());
+                }
+                i += 1;
+                j += 1;
+            }
+            (Some(x), Some(y)) if x.0 < y.0 => {
+                out.push(x.0.as_slice());
+                i += 1;
+            }
+            (Some(_) | None, Some(y)) => {
+                out.push(y.0.as_slice());
+                j += 1;
+            }
+            (Some(x), None) => {
+                out.push(x.0.as_slice());
+                i += 1;
+            }
+            (None, None) => unreachable!("the loop runs while either has an entry"),
+        }
+    }
+    out
+}
+
+/// The keyed record an entry of table `index` is, from its 6.6 key bytes; `None` for the lines table (or a key that
+/// doesn't decode, which a world's own table never has).
+fn table_read(index: u8, key: &[u8]) -> Option<Read> {
+    let id = |b: &[u8]| -> Option<ObjectId> { Some(ObjectId::from_u128(u128::from_be_bytes(b.try_into().ok()?))) };
+    let comp = |b: &[u8]| -> Option<ComponentId> { Some(ComponentId(u128::from_be_bytes(b.try_into().ok()?))) };
+    let k32 = |b: &[u8]| -> Option<[u8; 32]> { b.try_into().ok() };
+    let member = |b: &[u8]| k32(b).map(pe_core::MemberKey);
+    Some(match index {
+        table::REGISTRY => Read::Registry(comp(key)?),
+        table::MODULES => Read::Module(k32(key)?),
+        table::GOVERNANCE => Read::Member(member(key)?),
+        table::PUSH_WINDOWS => Read::Push(member(key)?),
+        table::CLAIMS => Read::Claim(id(key)?),
+        table::TOMBSTONES => Read::Exists(id(key)?),
+        table::COOLDOWNS if key.len() == 48 => Read::Cooldown(member(&key[..32])?, id(&key[32..])?),
+        table::HAND_PACKS => match key.len() {
+            16 => Read::Pack(id(key)?, 0),
+            17 => Read::Pack(id(&key[..16])?, key[16]),
+            _ => return None,
+        },
+        table::FIELD_MODES if key.len() == 35 => Read::Mode(crate::per_player::ModeKey {
+            component: comp(&key[..16])?,
+            field: u16::from_be_bytes([key[16], key[17]]),
+            object: match key[18] {
+                1 => Some(id(&key[19..35])?),
+                _ => None,
+            },
+        }),
+        table::FEED if key.len() == 66 => Read::Feed(crate::per_player::FeedKey {
+            object: id(&key[..16])?,
+            component: comp(&key[16..32])?,
+            field: u16::from_be_bytes([key[32], key[33]]),
+            member: member(&key[34..66])?,
+        }),
+        _ => return None,
+    })
+}
+
+/// The object an entry of table `index` is keyed by, from its 6.6 key bytes; `None` for a table or entry no object
+/// keys.
+fn table_object(index: u8, key: &[u8]) -> Option<ObjectId> {
+    let id = |b: &[u8]| -> Option<ObjectId> { Some(ObjectId::from_u128(u128::from_be_bytes(b.try_into().ok()?))) };
+    match index {
+        // `id`, a hand or body pack's `id ‖ tag`, and a feed value's `id ‖ component ‖ field ‖ member`.
+        table::CLAIMS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => id(key.get(..16)?),
+        // `member (32) ‖ id`.
+        table::COOLDOWNS => id(key.get(key.len().checked_sub(16)?..)?),
+        // `component (16) ‖ field (2) ‖ 1 ‖ id`, or `‖ 0 ‖ zeros` for a whole component's mode.
+        table::FIELD_MODES => match key.get(18)? {
+            1 => id(key.get(19..35)?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl Trie {
+    /// The nibbles this node covers: a leaf's whole id, an inner node's prefix.
+    fn prefix(&self) -> Nibbles {
+        match self {
+            Trie::Leaf { id, .. } => Nibbles::of_id(*id),
+            Trie::Inner { prefix, .. } => prefix.clone(),
+        }
+    }
+
+    /// Every leaf beneath this node.
+    fn leaves(&self, out: &mut BTreeSet<ObjectId>) {
+        match self {
+            Trie::Leaf { id, .. } => {
+                out.insert(*id);
+            }
+            Trie::Inner { children, .. } => children.iter().for_each(|(_, c)| c.leaves(out)),
+        }
+    }
+
+    /// The ids whose leaf is in one of `a` and `b` only, or differs. Equal hashes cover equal subtrees (a node's hash
+    /// binds its prefix and children), so only differing paths are walked.
+    fn diff(a: &Trie, b: &Trie, out: &mut BTreeSet<ObjectId>) {
+        if a.hash() == b.hash() {
+            return;
+        }
+        let (pa, pb) = (a.prefix(), b.prefix());
+        match (a, b) {
+            (Trie::Inner { children: ca, .. }, Trie::Inner { children: cb, .. }) if pa == pb => {
+                let (mut i, mut j) = (0, 0);
+                while i < ca.len() || j < cb.len() {
+                    match (ca.get(i), cb.get(j)) {
+                        (Some((n, x)), Some((m, y))) if n == m => {
+                            Trie::diff(x, y, out);
+                            i += 1;
+                            j += 1;
+                        }
+                        (Some((n, x)), Some((m, _))) if n < m => {
+                            x.leaves(out);
+                            i += 1;
+                        }
+                        (Some(_) | None, Some((_, y))) => {
+                            y.leaves(out);
+                            j += 1;
+                        }
+                        (Some((_, x)), None) => {
+                            x.leaves(out);
+                            i += 1;
+                        }
+                        (None, None) => unreachable!("the loop runs while either has a child"),
+                    }
+                }
+            }
+            // Two leaves of one id (equal prefixes: a leaf's is all 32 nibbles, an inner node's shorter).
+            _ if pa == pb => a.leaves(out),
+            _ if pa.len() < pb.len() && pb.starts_with(&pa) => Trie::descend(a, b, pa.len(), out),
+            _ if pb.len() < pa.len() && pa.starts_with(&pb) => Trie::descend(b, a, pb.len(), out),
+            // Disjoint prefixes: nothing in common.
+            _ => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+
+    /// `shallow` is an inner node whose prefix is a strict prefix of `deep`'s: `deep` pairs with its child at the
+    /// next nibble; every other child, and `deep` if there is none, differs whole.
+    fn descend(shallow: &Trie, deep: &Trie, at: usize, out: &mut BTreeSet<ObjectId>) {
+        let Trie::Inner { children, .. } = shallow else {
+            unreachable!("a leaf's prefix is a whole id, which no other prefix extends")
+        };
+        let n = deep.prefix().as_slice()[at];
+        let mut paired = false;
+        for (c, t) in children {
+            if *c == n {
+                paired = true;
+                Trie::diff(t, deep, out);
+            } else {
+                t.leaves(out);
+            }
+        }
+        if !paired {
+            deep.leaves(out);
+        }
     }
 }
 

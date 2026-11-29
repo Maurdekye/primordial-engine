@@ -140,8 +140,23 @@ pub(crate) struct BranchTable {
 
 /// The `lines` table's keys (6.6): 1 the branch's parent and tails, 2 ‖ chain ‖ seq (big-endian) a sealed original.
 /// Key 0 is kept for the line list `Node.born_on` indexes (2.3), not built yet.
+const KEY_LINES: u8 = 0;
 const KEY_BRANCH: u8 = 1;
 const KEY_SEALED: u8 = 2;
+
+/// The `lines` table as a two-merge reads it (the merge's lines-table rule; @coordinator-opus, after
+/// @fable-reviewer): the branch row (key 1) as its bytes, `None` for a world that never branched, and the sealed
+/// originals not re-issued yet (key 2), in key order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchRows {
+    pub branch: Option<Vec<u8>>,
+    pub sealed: Vec<Sealed>,
+}
+
+/// The `lines` table holds the line list (key 0), so it can't be read or changed row by row: `Node.born_on` indexes
+/// the list's positions, which another copy's list need not share (2.3, 6.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineListPresent;
 
 impl BranchTable {
     /// The `lines` table's entries, in key order. None for a world that never branched.
@@ -249,5 +264,33 @@ impl crate::World {
     /// Whether the sealed original at (`chain`, `seq`) may still be re-issued.
     pub fn is_sealed(&self, chain: ChainId, seq: u64) -> bool {
         self.branch.sealed.contains_key(&(chain, seq))
+    }
+
+    /// The branch record's rows, for a two-merge's lines-table rule. Fails if the table holds the line list (key 0).
+    pub fn branch_rows(&self) -> Result<BranchRows, LineListPresent> {
+        let entries = self.branch.entries();
+        if entries.iter().any(|(k, _)| k.first() == Some(&KEY_LINES)) {
+            return Err(LineListPresent);
+        }
+        let branch = entries.into_iter().find(|(k, _)| k[..] == [KEY_BRANCH]).map(|(_, v)| v);
+        let sealed = self
+            .branch
+            .sealed
+            .iter()
+            .map(|(&(chain, seq), &(entry, payload))| Sealed { chain, seq, entry, payload })
+            .collect();
+        Ok(BranchRows { branch, sealed })
+    }
+
+    /// Removes the sealed original at (`chain`, `seq`), as an applied re-issue of it would, for a two-merge's
+    /// lines-table rule (merge 1 used it up). Whether it was there. Trusted: the root moves with it. Fails, with the
+    /// world unchanged, if the table holds the line list (key 0).
+    pub fn remove_sealed(&mut self, chain: ChainId, seq: u64) -> Result<bool, LineListPresent> {
+        self.branch_rows()?;
+        if !self.branch.sealed.contains_key(&(chain, seq)) {
+            return Ok(false);
+        }
+        std::sync::Arc::make_mut(&mut self.branch).sealed.remove(&(chain, seq));
+        Ok(true)
     }
 }

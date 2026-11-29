@@ -314,3 +314,28 @@ fn an_edit_leaves_room_to_be_re_issued_across_every_branch() {
     assert!(t.encode().len() > MAX_EDIT_BYTES);
     assert_eq!(Transaction::decode(&t.encode()), None, "past the edit cap, it does not decode");
 }
+
+/// The lines-table rule of a two-merge (@coordinator-opus, after @fable-reviewer): the branch row as bytes, the sealed
+/// rows in key order, and a removal of one that leaves the table a re-issue of it leaves.
+#[test]
+fn the_branch_rows_read_and_a_sealed_row_is_removed_as_a_re_issue_removes_it() {
+    let f = fx();
+    let plain = f.base.branch_rows().unwrap();
+    assert_eq!(plain, pe_world::branch::BranchRows::default(), "a world that never branched has no rows");
+    let mut w = branched(&f);
+    let rows = w.branch_rows().unwrap();
+    assert!(rows.branch.is_some());
+    assert_eq!(rows.sealed, vec![sealed(&f.a[1]), sealed(&f.a[2])]);
+    let mut reissued = w.clone();
+    let mut a2 = EntryBuilder::on_line(&f.keys, 0, line(2));
+    created(&reissued.apply_edit(Frame(2), &reissue(&mut a2, &f.a[1])).0);
+    let before = w.root_hash(D);
+    assert_eq!(w.remove_sealed(f.a[1].entry.chain, 2), Ok(true));
+    assert_ne!(w.root_hash(D), before, "the root moves with the table");
+    assert_eq!(w.branch_rows(), reissued.branch_rows(), "the table a re-issue of it leaves");
+    assert!(!w.is_sealed(f.a[1].entry.chain, 2));
+    let after = w.root_hash(D);
+    assert_eq!(w.remove_sealed(f.a[1].entry.chain, 2), Ok(false), "gone already");
+    assert_eq!(w.root_hash(D), after);
+    assert_eq!(rows.branch, w.branch_rows().unwrap().branch, "the branch row stays");
+}

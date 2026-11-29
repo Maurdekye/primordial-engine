@@ -76,6 +76,32 @@ pub struct Push {
     pub author: MemberKey,
 }
 
+/// How an edit's count cap is judged (the shape limit, 7.1): by the world, as always, or, in a merge's re-apply in W,
+/// by O's verdict (`crate::putback`). Not world state: [`World::apply_edit_with`] sets it for one entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Caps {
+    /// The world judges it.
+    #[default]
+    Judge,
+    /// O applied the entry: the cap doesn't refuse it in W, even if W's own shapes fill it.
+    Exempt,
+    /// O refused the entry on the cap: W refuses it with O's reason, if nothing refuses it first.
+    Refuse(Reason),
+}
+
+impl Caps {
+    /// The cap verdict O gave an entry, for its attempts in W: `Refuse` with O's reason if O refused it on a count
+    /// (the shape limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else `Exempt`.
+    pub fn of(outcome: &Outcome) -> Caps {
+        match outcome {
+            Outcome::Refused { reason: r @ (Reason::TooManyShapes { .. } | Reason::TooLarge { .. }), .. } => {
+                Caps::Refuse(r.clone())
+            }
+            _ => Caps::Exempt,
+        }
+    }
+}
+
 /// Where a transaction that is not signed yet would come from (a dry run, api.md 9.2): its author and the
 /// coordinates its new ids and row tags derive from (2.1, 7.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +302,16 @@ impl World {
         }
     }
 
+    /// [`World::apply_edit`], with the world's count cap (the shape limit, 7.1) judged as `caps` says: the single-pass
+    /// merge's re-apply of one of the others' final entries in W, which takes O's verdict on the cap
+    /// (`crate::putback`; @coordinator-opus's ruling A, 11-28).
+    pub fn apply_edit_with(&mut self, frame: Frame, entry: &SignedEntry, caps: Caps) -> (Outcome, Footprint) {
+        self.caps = caps;
+        let out = self.apply_edit(frame, entry);
+        self.caps = Caps::Judge;
+        out
+    }
+
     /// What [`World::apply_edit`] would give at the current state, changing nothing.
     pub fn dry_run(&self, frame: Frame, entry: &SignedEntry) -> Outcome {
         self.clone().apply_edit(frame, entry).0
@@ -407,7 +443,7 @@ impl World {
             script,
             registered: None,
         };
-        let mut work = self.clone();
+        let mut work = self.clone_recording();
         for (i, op) in tx.ops.iter().enumerate() {
             let i = i as u32;
             work.op(&mut cx, i, op).map_err(|r| (Some(i), r))?;
@@ -427,7 +463,8 @@ impl World {
         touched.sort();
         touched.dedup();
         if touched.iter().any(|&id| crate::tree::record_len(&work.store, id).is_some_and(over))
-            || (!Arc::ptr_eq(&self.tombstones, &work.tombstones) && {
+            // The tombstones table's size is a count (9.3): a merge's attempt in W takes O's verdict on it.
+            || (!matches!(self.caps, Caps::Exempt) && !Arc::ptr_eq(&self.tombstones, &work.tombstones) && {
                 let now = crate::tree::tombstones_record_len(&work);
                 // The table before is summed only when the table after is over: rare, and it keeps an edit that
                 // swaps a small tombstone for a large one (an undelete and a delete) from slipping by on the count.
@@ -472,17 +509,38 @@ impl World {
         // The world's shape limit (7.1; 7.6 step 5), on the state after every op: never past `shape_limit` by an edit
         // that adds shapes. An edit that adds none (a delete, a colour, a move) passes even past it.
         // The limit is the world's after the edit (`shape_limit`), so one edit may raise it and add shapes together.
+        // A merge's re-apply in W takes O's verdict on the cap instead ([`Caps`], `crate::putback`).
         let (had, count, max) = (self.store.count(ids::SHAPE), work.store.count(ids::SHAPE), work.shape_limit());
-        if count > max && count > had {
-            let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-            return Err((None, Reason::TooManyShapes { limit: n(max), count: n(count) }));
+        match &self.caps {
+            Caps::Judge if count > max && count > had => {
+                let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+                return Err((None, Reason::TooManyShapes { limit: n(max), count: n(count) }));
+            }
+            Caps::Judge | Caps::Exempt => {}
+            Caps::Refuse(reason) => return Err((None, reason.clone())),
         }
         // Templates (`crate::templates`): an edit that makes a held object inert or live is refused, as an edit of a
         // held object's parent is (7.2); the first such claim in object order names the holder.
-        for (&held, c) in self.claims.iter() {
+        // While recording, every held object whose state changes is noted, not only the first (a scan's range).
+        // Only an edit that wrote or removed a `Name` or `Folder` row, moved, deleted or restored something can change
+        // whether an object is inert; any other skips the scan, which reads nothing then (@design-reviewer's M1: else
+        // every edit's read set holds every held object's chain and root name).
+        let may_regroup = !cx.fp.reparented.is_empty()
+            || !cx.fp.removed.is_empty()
+            || !cx.fp.created.is_empty()
+            || cx.fp.rows.iter().any(|&(_, c)| c == ids::NAME || c == ids::FOLDER);
+        let mut first = None;
+        for (&held, c) in self.claims.iter().filter(|_| may_regroup) {
             if work.store.exists(held) && self.inert(held) != work.inert(held) {
-                return Err((None, Reason::Held { by: c.member }));
+                self.note_claim(held);
+                first.get_or_insert(c.member);
+                if !self.store.recording() {
+                    break;
+                }
             }
+        }
+        if let Some(by) = first {
+            return Err((None, Reason::Held { by }));
         }
         // A root renamed to or from a template folder's name, or an object that gained or lost its `Folder` row: its
         // subtree's bodies are affected (a reparent's are already, through its subtree).
@@ -546,7 +604,7 @@ impl World {
 
     /// Why `id` cannot be used: deleted (with a live tombstone) or unknown.
     fn missing(&self, id: ObjectId) -> Reason {
-        match self.tombstones.get(&id) {
+        match self.tombstone(id) {
             Some(t) => Reason::Deleted { object: id, by: t.by },
             None => Reason::Unknown(id),
         }
@@ -616,7 +674,7 @@ impl World {
         if self.store.exists(id) {
             return Ok(Res::Live(id));
         }
-        match self.tombstones.get(&id) {
+        match self.tombstone(id) {
             Some(t) => Ok(Res::Gone { id, by: t.by }),
             None => Err(Reason::Unknown(id)),
         }
@@ -695,8 +753,8 @@ impl World {
     /// nothing, and its signed entry stays in the log as the evidence. It supersedes the voter's own `BuildFailed`.
     fn op_attest(&mut self, cx: &mut Cx, script: AssetId, v: Hash, module: Hash) -> Result<(), Reason> {
         let stale = |current: Version| Reason::Stale { precondition: OWN_CHECK, current, winner: current.entry };
-        let current = self.modules.get(&script).map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |m| m.version);
-        let p = match self.pending.get(&script) {
+        let current = self.module_of(&script).map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |m| m.version);
+        let p = match self.pending_of(&script) {
             Some(p) if p.void.is_none() && p.v() == v => p,
             Some(p) if p.void.is_none() => return Err(stale(p.version)),
             _ => return Err(stale(current)),
@@ -732,10 +790,10 @@ impl World {
         if module.is_some() != (why == BuildFailure::Mismatch) {
             return Err(invalid());
         }
-        let row = self.modules.get(&script);
+        let row = self.module_of(&script);
         let matched = |against: Hash| module == Some(against);
         let current = row.map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |m| m.version);
-        match self.pending.get(&script) {
+        match self.pending_of(&script) {
             Some(p) if p.void.is_none() && p.v() == v => {
                 let refused = !p.voters.contains(&cx.author) || p.has_attested(&cx.author) || p.has_failed(&cx.author);
                 if refused || matched(p.author_module) {
@@ -804,7 +862,7 @@ impl World {
             return Err((VoidKind::AuthorRevokedAtActivation, None));
         }
         let mut report = None;
-        if let Some(m) = self.modules.get(&a).cloned()
+        if let Some(m) = self.module_of(&a).cloned()
             && m.v() != p.v()
         {
             let reg = self.store.registry();
@@ -857,10 +915,10 @@ impl World {
             return Err(invalid());
         }
         // One pending commit per asset: the next waits for its activation or void (6.2a item 6).
-        if let Some(p) = self.pending.get(&script).filter(|p| p.void.is_none()) {
+        if let Some(p) = self.pending_of(&script).filter(|p| p.void.is_none()) {
             return Err(Reason::Stale { precondition: OWN_CHECK, current: p.version, winner: p.version.entry });
         }
-        let row = self.modules.get(&script).cloned();
+        let row = self.module_of(&script).cloned();
         let current = row.as_ref().map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |m| m.version);
         let stale = Reason::Stale { precondition: OWN_CHECK, current, winner: current.entry };
         match (&row, base) {
@@ -934,7 +992,7 @@ impl World {
             Res::Live(p) => (Some(p), None),
             Res::Gone { id: p, by } => {
                 cx.notes.push(Note::Orphaned { object: id, deleted_by: by });
-                (None, Some(self.tombstones.get(&p).and_then(|t| t.world)))
+                (None, Some(self.tombstone(p).and_then(|t| t.world)))
             }
         };
         self.not_into_body(parent)?;
@@ -943,7 +1001,7 @@ impl World {
             WorldError::TooDeep { object, limit } => too_deep(object, limit),
             WorldError::Duplicate(id) => Reason::Exists(id),
             WorldError::UnknownObject(id) => Reason::Unknown(id),
-            WorldError::Store(_) | WorldError::NotAMember(_) => invalid(),
+            WorldError::Store(_) | WorldError::NotAMember(_) | WorldError::LandingSet { .. } => invalid(),
         })?;
         cx.new.insert(new, id);
         for r in rows {
@@ -996,8 +1054,11 @@ impl World {
         }
         // A hold by anyone but the author refuses the delete (7.2). The author's own holds end with it, so a player
         // can delete what they hold without letting go first (@coordinator-opus, option (b)).
+        if self.store.recording() {
+            doomed.iter().for_each(|&d| self.note_claim(d));
+        }
         for d in &doomed {
-            if let Some(c) = self.claims.get(d)
+            if let Some(c) = self.claim_of(*d)
                 && c.member != cx.author
             {
                 return Err(Reason::Held { by: c.member });
@@ -1012,7 +1073,7 @@ impl World {
         for &d in &doomed {
             let up = self.store.parent(d);
             let place = match up {
-                Some(p) if d == o => self.store.children(p).position(|c| c == o).unwrap_or(0) as u32,
+                Some(p) if d == o => self.store.index_in(p, o).unwrap_or(0) as u32,
                 Some(p) => {
                     let n = places.entry(p).or_insert(0);
                     *n += 1;
@@ -1020,7 +1081,10 @@ impl World {
                 }
                 None => 0,
             };
-            stones.push((d, tombstone_of(&self.store, d, cx.entry, cx.frame, expires, up, place)));
+            // The tombstone copies the rows and pose as they are; that copy decides no verdict, so it isn't a read
+            // (a put-back for the delete keeps B's paint in W's tombstone; @design-reviewer's L2).
+            let stone = self.store.unrecorded(|| tombstone_of(&self.store, d, cx.entry, cx.frame, expires, up, place));
+            stones.push((d, stone));
         }
         self.store.destroy(o).map_err(|_| invalid())?;
         crate::per_player::bury(&mut self.per_player, &mut stones);
@@ -1094,7 +1158,7 @@ impl World {
             Res::Gone { id: p, by } => {
                 let root = ObjectId::created(cx.line, cx.author, cx.chain, cx.seq, new);
                 cx.notes.push(Note::Orphaned { object: root, deleted_by: by });
-                (None, Some(self.tombstones.get(&p).and_then(|t| t.world)))
+                (None, Some(self.tombstone(p).and_then(|t| t.world)))
             }
         };
         self.not_into_body(parent)?;
@@ -1152,13 +1216,19 @@ impl World {
         if self.store.exists(id) {
             return Err(Reason::Exists(id));
         }
-        let root = self.tombstones.get(&id).cloned().ok_or(Reason::Unknown(id))?;
+        let root = self.tombstone(id).cloned().ok_or(Reason::Unknown(id))?;
         // The subtree, parents first, children in their old order: the same delete's tombstones below `id`, through
         // their recorded parents and places, never through sibling links, which may name an object undeleted since
         // (@design-reviewer's Medium 1). Bounded by the number of tombstones, so corrupt records cannot loop.
         let limit = self.tombstones.len();
         let mut kids: BTreeMap<ObjectId, Vec<(u32, ObjectId)>> = BTreeMap::new();
         for (&x, t) in self.tombstones.iter() {
+            if x != id && t.by == root.by {
+                // The scan's read (9.3, H1): every tombstone of the same delete. One of another delete's can't join
+                // the subtree, whatever else it holds [I]: noting those too would remove from W, at a put-back, an
+                // object W has and O holds a tombstone for.
+                self.store.note(pe_sim::StoreRead::Exists(x));
+            }
             if x != id
                 && t.by == root.by
                 && let Some(p) = t.parent
@@ -1181,12 +1251,12 @@ impl World {
         let parent = root.parent.filter(|&p| self.store.exists(p));
         let orphaned = root.parent.is_some() && parent.is_none();
         if orphaned {
-            let by = root.parent.and_then(|p| self.tombstones.get(&p)).map_or(root.by, |t| t.by);
+            let by = root.parent.and_then(|p| self.tombstone(p)).map_or(root.by, |t| t.by);
             cx.notes.push(Note::Orphaned { object: id, deleted_by: by });
         }
         let index = parent.map(|p| {
             let prev = root.node.prev_sibling;
-            self.store.children(p).position(|c| c == prev).map_or(0, |k| k + 1)
+            self.store.index_in(p, prev).map_or(0, |k| k + 1)
         });
         if let Some(p) = parent {
             let height = order.iter().map(|x| self.stone_depth(id, *x)).max().unwrap_or(0);
@@ -1232,7 +1302,7 @@ impl World {
         let mut d = 0;
         let mut at = x;
         while at != top && d <= DEPTH_LIMIT_MAX {
-            match self.tombstones.get(&at).and_then(|t| t.parent) {
+            match self.tombstone(at).and_then(|t| t.parent) {
                 Some(p) => at = p,
                 None => break,
             }
@@ -1253,7 +1323,7 @@ impl World {
     /// pending record, as a real activation does; the report is `end_frame`'s. `Some(Err(why))` changed nothing and
     /// leaves the record pending: a failed prediction is not a void, and the replica simply keeps the old code.
     pub fn activate_for_prediction(&mut self, asset: AssetId, frame: Frame) -> Option<ActivationResult> {
-        let p = self.pending.get(&asset).filter(|p| p.void.is_none())?.clone();
+        let p = self.pending_of(&asset).filter(|p| p.void.is_none())?.clone();
         let done = self.activate(asset, &p, frame);
         if done.is_ok() {
             Arc::make_mut(&mut self.pending).remove(&asset);
@@ -1385,7 +1455,7 @@ impl World {
             return Err(invalid_field(c, u32::MAX));
         }
         if held_rows(c)
-            && let Some(claim) = self.claims.get(&id)
+            && let Some(claim) = self.claim_of(id)
         {
             return Err(Reason::Held { by: claim.member });
         }
@@ -1455,7 +1525,7 @@ impl World {
             return Ok(());
         };
         if held_rows(c)
-            && let Some(claim) = self.claims.get(&id)
+            && let Some(claim) = self.claim_of(id)
         {
             return Err(Reason::Held { by: claim.member });
         }
@@ -1499,7 +1569,7 @@ impl World {
         keep_world: bool,
     ) -> Result<(), Reason> {
         self.not_a_hand(id)?;
-        if let Some(claim) = self.claims.get(&id) {
+        if let Some(claim) = self.claim_of(id) {
             return Err(Reason::Held { by: claim.member });
         }
         let (parent, keep_world) = match self.resolve(cx, parent)? {
@@ -1521,7 +1591,7 @@ impl World {
             }
         }
         let old = self.store.parent(id);
-        let old_index = old.and_then(|p| self.store.children(p).position(|c| c == id)).map(|x| x as u32);
+        let old_index = old.and_then(|p| self.store.index_in(p, id)).map(|x| x as u32);
         cx.undo.push(Op::Reparent {
             id: Target::Existing(id),
             parent: old.map_or(Target::Root, Target::Existing),
