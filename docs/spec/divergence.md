@@ -854,15 +854,16 @@ ruling that merges run in the background for as long as they take, and existing 
   from the time it first catches up with finality it signs **`Ready{M, X, root}`** at **each new grid cut** it reaches
   while the merge is pending [R 11-29, @coordinator-opus after @fable-reviewer; agreement.md 8a.3], with `root` the
   pair's digest at `X`, `H(root_W, root_O, carry)`, opaque to pe-agree [@world-chunks]; it also **co-signs** any older
-  `X` inside the age limit that another electorate member signed, and keeps following finality until the verdict.
-  `Ready` is a Protocol entry in the signer's own chain, like `M`. **`X` must be a grid cut** [@world-chunks, row 4a]:
-  the first final cut at or above each multiple of `R_ready` frames (a start parameter, consensus-hashed, default 1
-  s), or voters that caught up at different times would sign different cuts and never match. A `Ready` counts only if
-  `X` is within `N` grid steps of the cut that includes it (the age limit: `N` = 30, ruled; a consensus-hashed start
-  parameter next to `R_ready`, and start validation refuses `N × R_ready` at or above `keep_s` less the fetch margin).
-  A member that caught up from a signed `X` (below) signs at `X`, or co-signs the newest signed grid cut inside the
-  age limit if `X` has aged out by then. A member whose live state was repaired (rung 1 or 2) restarts its pair and
-  signs nothing until it has caught up again.
+  `X` inside the age limit that another electorate member's counted `Ready` names (agreement.md 8a.3)
+  [design-reviewer's nit], and keeps following finality until the verdict. `Ready` is a Protocol entry in the signer's
+  own chain, like `M`. **`X` must be a grid cut** [@world-chunks, row 4a]: the first final cut at or above each
+  multiple of `R_ready` frames (a start parameter, consensus-hashed, default 1 s), or voters that caught up at
+  different times would sign different cuts and never match. A `Ready` counts only if `X` is within `N` grid steps of
+  the cut that includes it (the age limit: `N` = 30, ruled; a consensus-hashed start parameter next to `R_ready`, and
+  start validation refuses `N × R_ready` at or above `keep_s` less the fetch margin). A member that caught up from a
+  signed `X` (below) signs at `X`, or co-signs the newest signed grid cut inside the age limit if `X` has aged out by
+  then. A member whose live state was repaired (rung 1 or 2) restarts its pair and signs nothing until it has caught
+  up again.
 - **The electorate is frozen** at the epoch in which `M` became final, and it decides which root lands [R 11-28,
   @coordinator-opus on @world-chunks's and @fable-reviewer's advice]. **`A` is the frame of the first final cut, in
   final order, whose heads give one `(M, X, root)`, with `X` still inside the age limit at that cut (`g(A) - g(X) <=
@@ -879,21 +880,22 @@ ruling that merges run in the background for as long as they take, and existing 
   cut, its child, is the first one rooted with the merge. Under two-chain finality (agreement.md 4) that child is
   voted while the `A` cut is only certified, so a voter applies `S_A` once the parent it votes on would place `A`,
   before that parent is final [design-reviewer's L1]. The merge fails as **`ElectorateGone`** when no `X` inside the
-  age limit, now or later, can reach `q` from its electorate signatures plus the present electorate members [R 11-29,
-  @coordinator-opus after @fable-reviewer; agreement.md 8a.3]. Counting only the signatures already on it would not
-  do: under the age limit they age out, and the merge could wait for ever. It fails as **`RootsDiffer`** only when
-  differing roots among the signers cause that shortfall on 3 consecutive grid cuts, each judged as it ages out of the
-  age limit (its leading root's electorate signers plus the present electorate members that signed nothing on it are
-  below `q`), never absentees. The `RootsDiffer` report lists each present signer's root, at every `n`. At `n <= 3`
-  (`t = 0`) it also marks which signers' roots differ from the returner's own, a fact rather than a verdict, so an
-  admin can see which side the returner is on, then remove and retry [R 11-29, @coordinator-opus]. No single member
-  can be named there, since a single odd root never causes `RootsDiffer`: at `n = 3`, roots `(r, r, r')` land `r` with
-  `q = 2`, and at `n = 2` neither of two differing roots is the odd one out. There is no slowness deadline and no
-  automatic retry: the pin stays until `End` or an admin's retry. Void cases and the rest are agreement.md 8a's (row
-  4a). `D` (9.3a) is only the estimate shown to the admins and the returner. While the landing waits, the pending
-  display names the electorate key or keys whose `Ready` it is waiting on [R 11-29, @coordinator-opus after
-  @fable-reviewer; agreement.md 8a.3]. Short merges (9.7) younger than `T_ready` skip this rule: the next cut's
-  ordinary root vote checks them [R 11-29, @coordinator-opus].
+  age limit, now or later, can reach `q` from its electorate signatures plus the present electorate members (those
+  still members of the current epoch, equivocators left out, agreement.md 8a.3) [R 11-29, @coordinator-opus after
+  @fable-reviewer; agreement.md 8a.3]. Counting only the signatures already on it would not do: under the age limit
+  they age out, and the merge could wait for ever. It fails as **`RootsDiffer`** only when differing roots among the
+  signers cause that shortfall on 3 consecutive grid cuts, each judged as it ages out of the age limit (its leading
+  root's electorate signers plus the present electorate members that signed nothing on it are below `q`), never
+  absentees. The `RootsDiffer` report lists each present signer's root, at every `n`. At `n <= 3` (`t = 0`) it also
+  marks which signers' roots differ from the returner's own, a fact rather than a verdict, so an admin can see which
+  side the returner is on, then remove and retry [R 11-29, @coordinator-opus]. No single member can be named there,
+  since a single odd root never causes `RootsDiffer`: at `n = 3`, roots `(r, r, r')` land `r` with `q = 2`, and at `n
+  = 2` neither of two differing roots is the odd one out. There is no slowness deadline and no automatic retry: the
+  pin stays until `End` or an admin's retry. Void cases and the rest are agreement.md 8a's (row 4a). `D` (9.3a) is
+  only the estimate shown to the admins and the returner. While the landing waits, the pending display names the
+  electorate key or keys whose `Ready` it is waiting on [R 11-29, @coordinator-opus after @fable-reviewer;
+  agreement.md 8a.3]. Short merges (9.7) younger than `T_ready` skip this rule: the next cut's ordinary root vote
+  checks them [R 11-29, @coordinator-opus].
 - **`S_A` is a diff:** `W`'s records that differ from main's own state just before the landing at `A`, on the live
   replica, installed through `import_at_cut` like a rung-2 import (4.2). It carries the motion state and the physics
   image of each body it changes (putback-api.md 3, `copy_motion`). The same diff is the merge's **change set** that a
@@ -1006,18 +1008,21 @@ landing counts as one final entry in the pass (9.3), the first at `A1`, before t
     record, so they come out alike) [R 11-29, @coordinator-opus; design-reviewer L1]. A restored ancestor whose own
     parent on the chain is not restored (that parent's test, under a different delete record, came out root or
     destroy) becomes a root at its `S_A1` world pose and is reported in `orphaned` [I, design-reviewer's N3];
-  - no nest frame found: `X` becomes a root.
-  `M1`'s `W` pass keeps a record: for every object `M1` created or reparented, the frame of its own last create or
-  reparent that took effect in `M1`. `X`'s nest frame is the latest of these along `X`'s chain from `X` up to `P`, `P`
-  excluded. An object on that chain that `M1` didn't move adds nothing, and only a chain with no record roots `X`;
-  moved subtrees are covered through the chain, with no stamping of whole subtrees. That record rides in `M1`'s carry,
-  so `M1`'s `Ready` digest covers it, and it is kept with `S_A1` for as long as `S_A1` is kept. No package is held.
-  The world's node format does not change: no object carries a frame field [@world-model]. **Delete records** [R
-  11-29, @coordinator-opus; design-reviewer T1]: each delete's frame, deleting entry and witnessed-ness come from the
-  passes, not tombstones. `M1`'s `W` pass records `deleted: object -> (frame, entry)` for `S_A1`'s deletes, beside its
-  nest frames. The record's witnessed-ness is the pass's witnessed status of the deleting entry, the same fact as
-  today's test that `O` lacks the object, since a witnessed delete is applied in `O`, so code may use either
-  [design-reviewer's N1]. `M1`'s record rides in `M1`'s carry, so `M1`'s `Ready` digest covers it, and is kept with
+  - no nest frame found: `X` becomes a root. `M1`'s `W` pass keeps a record: for every object `M1` created or
+    reparented, the frame of its own last create or reparent that took effect in `M1`. `X`'s nest frame is the latest
+    of these along `X`'s chain from `X` up to `P`, `P` excluded. An object on that chain that `M1` didn't move adds
+    nothing, and only a chain with no record roots `X`; moved subtrees are covered through the chain, with no stamping
+    of whole subtrees. That record rides in `M1`'s carry, so `M1`'s `Ready` digest covers it, and it is kept with
+    `S_A1` for as long as `S_A1` is kept. No package is held. The world's node format does not change: no object
+    carries a frame field [@world-model]. **Delete records** [R 11-29, @coordinator-opus; design-reviewer T1]: each
+    delete's frame, deleting entry and witnessed-ness come from the passes, not tombstones. `M1`'s `W` pass records
+    `deleted: object -> (frame, entry)` for `S_A1`'s deletes, beside its nest frames. A record is **witnessed when
+    `O`'s pass has the delete too**, whichever entry deleted the object in `W`: its deleting entry may differ from
+    `W`'s [R 11-29, @coordinator-opus; @harness-eng's model v5, correcting design-reviewer's N1]. Example: main's
+    `Late` `Delete(P)` reaches `W` first, applied unwitnessed by the returner, and then the returner's own witnessed
+    `Delete(P)` is applied in `O`. `W`'s record names the unwitnessed entry, yet `O` lacks `P`, so the delete counts
+    as witnessed, and the mirror case roots `X` instead of restoring `P` [V, model v5, 21,752 inputs]. `M1`'s record
+    rides in `M1`'s carry, so `M1`'s `Ready` digest covers it, and is kept with
   `S_A1`. Each copy of this merge records `B2`'s own deletes the same way as it steps. That record rides in this
   merge's carry too, under its `Ready` digest, like the `W`-only set: a member that resumes mid-pass before `A1` needs
   it for the landing, and it becomes this merge's own record for a later merge [design-reviewer's N2]. The tombstone
@@ -1189,21 +1194,23 @@ stamped at it are taken once, in apply order (phase, then the agreed order, as i
     whatever its tombstone's age. Example: B applied main's final `Create(Y)` in the gap, then moved `Y` unwitnessed,
     and a final delete of `Y`'s old parent destroys `Y` in `O` only. A **W-only** object is one an unwitnessed
     returning entry created. The creating entry is known for every object the pass sees. An entry **names** an object
-    when its id is in the entry's operation: its target, a create's parent, a reparent's new parent, a grab's object
-    or hand, an attach target. **A W-only object the entry names keeps all its records, its claim and cooldown rows
-    included, and is not detached** (its own records, its parent link included; a W-only ancestor reached through
-    structure is still detached, carrying it [R 11-29, @coordinator-opus, reading (i)]) [R 11-29, @coordinator-opus
-    after @fable-reviewer; design-reviewer F2, F3]: the re-apply treats it as absent, as `O` did, takes `O`'s verdict,
-    and reads none of its structure (below). The `Exists` collision is the one exception. For any other object `O`
-    lacks, a claim or cooldown row becomes `O`'s, so it goes, and its holder is told (R-M2), unless the detach below
-    takes that object out of the entry's reach: then B keeps the hold [design-reviewer]. Any other record of an object
-    `O` lacks stays as `W`'s (B's work), except an O-removed object's removal, the `Exists` collision and the detach
-    of a W-only descendant, below. Each copy applies its own earlier entries, and `W`'s include B's. Then the entry is
-    applied to `W` again, taking any count it consults, and the existence of a W-only object it names (treated as
-    absent), from `O` (below). Both attempts in `W` run under `O`'s caps, so a difference only in a count never
-    triggers a put-back. Its outcome must now be `o`: the rules are a function of what they consulted in either copy,
-    and that is now `O`'s. If it is not, the recorder missed a read: a **merge fault**, the same on every member
-    (P-M2), handled as below;
+    when its id is in the entry's operation: its target (every row op's object, a reparent's own object), a create's
+    parent, a reparent's new parent, a copy's source, an undelete's object, an attach target, a grab's object or hand,
+    and on the input side the `Release`, `Throw` and `Push` objects, the `Hand`, `BodyHand` and `HandMode` hands and
+    `Move`'s body. The list is exhaustive and matches pe-world's `entry_names` [@world-model]. **A W-only object the
+    entry names keeps all its records, its claim and cooldown rows included, and is not detached** (its own records,
+    its parent link included; a W-only ancestor reached through structure is still detached, carrying it [R 11-29,
+    @coordinator-opus, reading (i)]) [R 11-29, @coordinator-opus after @fable-reviewer; design-reviewer F2, F3]: the
+    re-apply treats it as absent, as `O` did, takes `O`'s verdict, and reads none of its structure (below). The
+    `Exists` collision is the one exception. For any other object `O` lacks, a claim or cooldown row becomes `O`'s, so
+    it goes, and its holder is told (R-M2), unless the detach below takes that object out of the entry's reach: then B
+    keeps the hold [design-reviewer]. Any other record of an object `O` lacks stays as `W`'s (B's work), except an
+    O-removed object's removal, the `Exists` collision and the detach of a W-only descendant, below. Each copy applies
+    its own earlier entries, and `W`'s include B's. Then the entry is applied to `W` again, taking any count it
+    consults, and the existence of a W-only object it names (treated as absent), from `O` (below). Both attempts in
+    `W` run under `O`'s caps, so a difference only in a count never triggers a put-back. Its outcome must now be `o`:
+    the rules are a function of what they consulted in either copy, and that is now `O`'s. If it is not, the recorder
+    missed a read: a **merge fault**, the same on every member (P-M2), handled as below;
 - **an unwitnessed returning entry** is applied to `W` only, by the ordinary rules. Its outcome is its merge outcome.
 
 **A merge fault** can only come from a recorder that missed a read, a bug. Its outcome is deterministic and visible
@@ -1732,13 +1739,15 @@ already.
   2` split is, by a line switch (4.7), and its bundle carries the batch [I].
 - **A hold must not turn anyone's on-time entries `Late`** [R 11-29, @coordinator-opus]: entries stamped while
   finality waited on a hold are delayed, never void, as agreement.md's outage rule has it ("an outage's entries are
-  delayed, never void as late"). [I, @world-chunks, from the code: pe-agree does this today while the backlog stays
-  under the pending cap, since a hold only withholds roots and `Late` is measured from the previous final cut, which a
-  stalled line doesn't move. Past the pending cap and the queue, about 85 s at 60 Hz with two hands moving
-  (agreement.md 2), the overflow ends void as `Late`. A young hold lasts a fetch, far below that.] [V, @world-chunks,
-  pe-agree sim, release, `n` = 2, 60 Hz, hands moving and edits: a 10 s and a 60 s hold each voided nothing as `Late`,
-  and finality passed the release frame 360 ms after the release; node_tests/hold.rs at 83c97fa9.] A hold stalls
-  finality only when more than `n - q` members hold: one at `n = 2`, two at `n = 3`.
+  delayed, never void as late"). [V, @world-chunks, pe-agree sim, release, 60 Hz, node_tests/hold.rs at
+  agree/ready-code 316c461b]: pe-agree does this today. With pe-app-like pacing (a 30 Hz hand floor), holds of 10 s
+  and 60 s at `n = 2` (one holder) and `n = 3` (one or two holders) voided nothing as `Late`, every entry stamped
+  during the hold became final, and finality passed the release frame 320-380 ms after the release. An unpaced author
+  held 90 s at `n = 2` (about 11,300 entries, past the deferred-bytes and pending caps) also lost none, and finality
+  resumed 4.2 s after the release: during a hold the links stay up and no cut moves, so the overflow is fetched again
+  before the line resumes. agreement.md 2's overflow limit bites only when cuts pass the stamps while entries are
+  missing. A long hold's cost is the stall and the resume time, not lost entries. A hold stalls finality only when
+  more than `n - q` members hold: one at `n = 2`, two at `n = 3`.
 - **The late author's own machine** takes the landing diff, as a holder does: it doesn't run the two copies, since it
   is behind by definition, and a replay of `T` would add to its lag [R 11-29, @coordinator-opus]. Under an
   old batch it signs no `Ready` and catches up from a signed `X` (9.2).
