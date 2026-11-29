@@ -1,0 +1,492 @@
+//! Re-solve step 4, L1: an encoding of the world's state that doesn't depend on Box3D's ids or slots, by group.
+//!
+//! The world image ([`crate::recording::serialize_world`]) is complete by construction: restoring it reproduces the
+//! future. This encoding covers the same content, keyed by the owner's keys instead of Box3D's pool ids and array
+//! slots: it copies each record, sets its id, slot and link fields to fixed values, and runs the image's own
+//! serializer on the copy. So every field the image carries is in it unless it is masked here, and each masked field
+//! is one line of the L1 audit (why it can't change a future under the canonical rules).
+//!
+//! A group is d2 L2's: an island (awake or sleeping) or a non-static body with no island. Static bodies are in no
+//! group: their records are the shared part. A contact or joint between two groups belongs to the group with the
+//! lesser key (its least member's key); one with a static body belongs to the other body's group.
+//!
+//! Records are sorted by their bytes (a class tag and the record's keys come first), so the order Box3D keeps them in
+//! never reaches the encoding. Where an order can matter to a future it must be canonical under the rules (track P);
+//! the encoding treats arrays as sets. The broad phase's pair set is not encoded: it is exactly the contacts' pair
+//! keys, added and removed with them.
+
+use crate::body::Body;
+use crate::core::NULL_INDEX;
+use crate::joint::{JointSim, JointUnion};
+use crate::recording::RecBuffer;
+use crate::recording::snapshot::{joints as sj, pod_bodies as sb, pod_contacts as sc};
+use crate::solver_set::{AWAKE_SET, FIRST_SLEEPING_SET};
+use crate::types::BodyType;
+use crate::world::World;
+
+/// A record's class, the first byte of its bytes. A red control drops one class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Class {
+    /// A body: its organisation, sim and (awake) state.
+    Body = 1,
+    /// A shape: its scalars, geometry, fat box and the broad phase's moved mark.
+    Shape = 2,
+    /// A contact, touching or not: flags, manifolds, caches.
+    Contact = 3,
+    /// A joint and its sim.
+    Joint = 4,
+    /// An island: its members and pending removals; a sleeping one's set.
+    Island = 5,
+    /// The world's state that steps (step count, the island waiting on a split).
+    World = 6,
+}
+
+impl Class {
+    pub const ALL: [Class; 6] = [Class::Body, Class::Shape, Class::Contact, Class::Joint, Class::Island, Class::World];
+}
+
+/// The keys the owner gives Box3D's bodies and joints, and the owner's own state that goes with them. Every live
+/// body needs a distinct non-zero key.
+pub struct Keys<'a> {
+    /// A body's key by its index.
+    pub body: &'a dyn Fn(i32) -> u128,
+    /// The owner's state of a body (a player's), appended to its record; empty for none.
+    pub body_extra: &'a dyn Fn(i32) -> Vec<u8>,
+    /// A joint's key by its index, and the owner's state of it (its kind), appended to its record.
+    pub joint: &'a dyn Fn(i32) -> (u64, Vec<u8>),
+}
+
+/// One group's encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRecords {
+    /// The members' body keys, sorted. The first is the group's key.
+    pub members: Vec<u128>,
+    /// Its records, sorted.
+    pub records: Vec<Vec<u8>>,
+}
+
+/// The world's encoding: its groups by key, and the shared records (static bodies and their shapes, world state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encoding {
+    pub groups: Vec<GroupRecords>,
+    pub shared: Vec<Vec<u8>>,
+}
+
+/// Faults the encoding refuses to paper over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// Two live bodies have one key, or a body has key 0.
+    BodyKey { body: i32 },
+    /// A sleeping solver set holds other than one island (the encoding's groups assume one).
+    SleepingSet { set: i32, islands: usize },
+}
+
+/// The groups of the world: each island's members, then each non-static body with no island, as body indices.
+pub fn groups(world: &World) -> Vec<Vec<i32>> {
+    let mut out: Vec<Vec<i32>> = Vec::new();
+    for island in world.islands.iter().filter(|i| i.island_id != NULL_INDEX) {
+        out.push(island.bodies.clone());
+    }
+    for (b, body) in world.bodies.iter().enumerate() {
+        if body.id != NULL_INDEX && body.type_ != BodyType::Static && body.island_id == NULL_INDEX {
+            out.push(vec![b as i32]);
+        }
+    }
+    out
+}
+
+/// Encode the world, masking `drop`'s classes (a red control; empty for the real encoding).
+pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding, EncodeError> {
+    let live = |b: i32| world.bodies[b as usize].id != NULL_INDEX;
+    let is_static = |b: i32| world.bodies[b as usize].type_ == BodyType::Static;
+    // Every live body's key, read once (0 for a free slot). Keys must name bodies one to one.
+    let bkey: Vec<u128> =
+        (0..world.bodies.len() as i32).map(|b| if live(b) { (keys.body)(b) } else { 0 }).collect();
+    let mut seen: Vec<(u128, i32)> =
+        (0..world.bodies.len() as i32).filter(|&b| live(b)).map(|b| (bkey[b as usize], b)).collect();
+    seen.sort_unstable();
+    if let Some(&(_, b)) = seen.first().filter(|(k, _)| *k == 0) {
+        return Err(EncodeError::BodyKey { body: b });
+    }
+    if let Some(w) = seen.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(EncodeError::BodyKey { body: w[0].1.max(w[1].1) });
+    }
+    // Every shape's key: its body's key and its place on the body (0 first).
+    let mut skey = vec![(0u128, 0u32); world.shapes.len()];
+    for b in (0..world.bodies.len() as i32).filter(|&b| live(b)) {
+        let (mut s, mut n) = (world.bodies[b as usize].head_shape_id, 0u32);
+        while s != NULL_INDEX {
+            skey[s as usize] = (bkey[b as usize], n);
+            s = world.shapes[s as usize].next_shape_id;
+            n += 1;
+        }
+    }
+    for (s, set) in world.solver_sets.iter().enumerate() {
+        if s as i32 >= FIRST_SLEEPING_SET && set.set_index != NULL_INDEX && set.island_sims.len() != 1 {
+            return Err(EncodeError::SleepingSet { set: s as i32, islands: set.island_sims.len() });
+        }
+    }
+
+    // Each body's group (by position in `groups`), and each group's key.
+    let groups = groups(world);
+    let mut group_of = vec![usize::MAX; world.bodies.len()];
+    let mut members: Vec<Vec<u128>> = Vec::with_capacity(groups.len());
+    for (g, bodies) in groups.iter().enumerate() {
+        for &b in bodies {
+            group_of[b as usize] = g;
+        }
+        let mut m: Vec<u128> = bodies.iter().map(|&b| bkey[b as usize]).collect();
+        m.sort_unstable();
+        members.push(m);
+    }
+    // The group a two-body record belongs to: the lesser key's, or the non-static one's; None between statics.
+    let owner = |a: i32, b: i32| -> Option<usize> {
+        let ga = (!is_static(a)).then(|| group_of[a as usize]);
+        let gb = (!is_static(b)).then(|| group_of[b as usize]);
+        match (ga, gb) {
+            (Some(x), Some(y)) => Some(if members[x][0] <= members[y][0] { x } else { y }),
+            (x, y) => x.or(y),
+        }
+    };
+
+    let mut records: Vec<Vec<Vec<u8>>> = vec![Vec::new(); groups.len()];
+    let mut shared: Vec<Vec<u8>> = Vec::new();
+    let keep = |c: Class| !drop.contains(&c);
+    let shape_key = |s: i32| skey[s as usize];
+
+    // Bodies and their shapes.
+    for b in (0..world.bodies.len() as i32).filter(|&b| live(b)) {
+        let body = &world.bodies[b as usize];
+        let out = if is_static(b) { &mut shared } else { &mut records[group_of[b as usize]] };
+        if keep(Class::Body) {
+            out.push(body_record(world, keys, bkey[b as usize], b));
+        }
+        if keep(Class::Shape) {
+            let mut s = body.head_shape_id;
+            while s != NULL_INDEX {
+                out.push(shape_record(world, s, shape_key(s)));
+                s = world.shapes[s as usize].next_shape_id;
+            }
+        }
+    }
+    // Contacts.
+    if keep(Class::Contact) {
+        for c in world.contacts.iter().filter(|c| c.contact_id != NULL_INDEX) {
+            let (a, b) = (c.edges[0].body_id, c.edges[1].body_id);
+            let Some(g) = owner(a, b) else { continue };
+            records[g].push(contact_record(c, shape_key(c.shape_id_a), shape_key(c.shape_id_b)));
+        }
+    }
+    // Joints.
+    if keep(Class::Joint) {
+        for j in world.joints.iter().filter(|j| j.joint_id != NULL_INDEX) {
+            let (a, b) = (j.edges[0].body_id, j.edges[1].body_id);
+            let rec = joint_record(world, keys, &bkey, j.joint_id);
+            match owner(a, b) {
+                Some(g) => records[g].push(rec),
+                None => shared.push(rec),
+            }
+        }
+    }
+    // Islands.
+    if keep(Class::Island) {
+        for island in world.islands.iter().filter(|i| i.island_id != NULL_INDEX) {
+            let Some(&first) = island.bodies.first() else { continue };
+            let g = group_of[first as usize];
+            let mut buf = RecBuffer::new();
+            buf.append_u8(Class::Island as u8);
+            // Its members are the group's (`members`, hashed with the group); its contacts and joints are the
+            // group's records. What's left: the pending removals, and whether it sleeps.
+            buf.append_i32(island.constraint_remove_count);
+            buf.append_bool(island.set_index == AWAKE_SET);
+            records[g].push(buf.data);
+        }
+    }
+    // The world's settings and the state that steps (`ser_world_config`'s fields). Masked: the capacity high-water
+    // marks, which size allocations only and grow with history.
+    if keep(Class::World) {
+        let mut buf = RecBuffer::new();
+        buf.append_u8(Class::World as u8);
+        buf.append(&crate::recording::snapshot::world_settings(world));
+        buf.append_u64(world.step_index);
+        // The island waiting on a split, by its least member's key. Masked under the canonical rules: the end of a
+        // solve picks it with ties broken by island id (a slot), and the next solve overwrites it unread (it splits
+        // every ready island instead).
+        let split = match world.split_island_id {
+            _ if world.canonical_contact_order => 0,
+            NULL_INDEX => 0,
+            id => world.islands[id as usize].bodies.iter().map(|&b| bkey[b as usize]).min().unwrap_or(0),
+        };
+        buf.append(&split.to_le_bytes());
+        buf.append_f32(world.inv_h);
+        buf.append_f32(world.inv_dt);
+        buf.append_i32(world.end_event_array_index);
+        buf.append_i32(world.compound_shape_count);
+        shared.push(buf.data);
+    }
+
+    let mut groups: Vec<GroupRecords> = (members.into_iter().zip(records))
+        .map(|(members, mut records)| {
+            records.sort_unstable();
+            GroupRecords { members, records }
+        })
+        .collect();
+    groups.sort_unstable_by(|x, y| x.members[0].cmp(&y.members[0]));
+    shared.sort_unstable();
+    Ok(Encoding { groups, shared })
+}
+
+/// How many leading bytes of a record of `class` are its key (its class tag included), for a diagnostic view.
+pub fn record_key_len(class: u8) -> usize {
+    match class {
+        c if c == Class::Body as u8 => 1 + 16,
+        c if c == Class::Shape as u8 => 1 + 20,
+        c if c == Class::Contact as u8 => 1 + 20 + 20 + 4,
+        c if c == Class::Joint as u8 => 1 + 8 + 16 + 16,
+        _ => 1,
+    }
+}
+
+/// A record's buffer, sized for a typical record so it grows rarely.
+fn record_buffer() -> RecBuffer {
+    let mut buf = RecBuffer::new();
+    buf.data.reserve(512);
+    buf
+}
+
+fn put_shape_key(buf: &mut RecBuffer, k: (u128, u32)) {
+    buf.append(&k.0.to_le_bytes());
+    buf.append_u32(k.1);
+}
+
+/// A body: `Body` with its slots and links masked, its sim, and its state when awake.
+fn body_record(world: &World, keys: &Keys<'_>, key: u128, b: i32) -> Vec<u8> {
+    let body = &world.bodies[b as usize];
+    let mut buf = record_buffer();
+    buf.append_u8(Class::Body as u8);
+    buf.append(&key.to_le_bytes());
+    // Masked: where Box3D keeps it (set and slot, island and its slot, the move-event slot), its list heads, its own
+    // id and generation, and its debug name. Kept: its counts, sleep values, mass, flags and type.
+    let masked = Body {
+        set_index: 0,
+        local_index: 0,
+        head_contact_key: 0,
+        head_shape_id: 0,
+        head_chain_id: 0,
+        head_joint_key: 0,
+        island_id: 0,
+        island_index: 0,
+        body_move_index: 0,
+        id: 0,
+        name_id: 0,
+        generation: 0,
+        ..body.clone()
+    };
+    // Which kind of set it is in: awake, static, disabled or a sleeping one (which one is a slot).
+    buf.append_i32(body.set_index.min(FIRST_SLEEPING_SET));
+    sb::ser_body(&mut buf, &masked);
+    let set = &world.solver_sets[body.set_index as usize];
+    let sim = set.body_sims[body.local_index as usize];
+    sb::ser_body_sim(&mut buf, &crate::body::BodySim { body_id: 0, ..sim });
+    if body.set_index == AWAKE_SET {
+        sb::ser_body_state(&mut buf, &set.body_states[body.local_index as usize]);
+    }
+    let extra = (keys.body_extra)(b);
+    buf.append_u32(extra.len() as u32);
+    buf.append(&extra);
+    buf.data
+}
+
+/// A shape: its scalars with its ids and links masked, its geometry by content, its fat box and moved mark.
+fn shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
+    let shape = &world.shapes[s as usize];
+    let mut buf = record_buffer();
+    buf.append_u8(Class::Shape as u8);
+    put_shape_key(&mut buf, key);
+    // Masked: its id, body, neighbours on the body (its place is in the key), sensor slot, broad-phase proxy, debug
+    // name and generation. `ser_shape_scalars` writes `id` and the links; zeroed copies of the scalars stand in.
+    let mut masked = crate::shape::Shape {
+        id: 0,
+        body_id: 0,
+        prev_shape_id: 0,
+        next_shape_id: 0,
+        sensor_index: 0,
+        proxy_key: 0,
+        name_id: 0,
+        generation: 0,
+        ..Default::default()
+    };
+    masked.density = shape.density;
+    masked.explosion_scale = shape.explosion_scale;
+    masked.aabb_margin = shape.aabb_margin;
+    masked.aabb = shape.aabb;
+    masked.local_centroid = shape.local_centroid;
+    masked.material = shape.material;
+    masked.filter = shape.filter;
+    masked.flags = shape.flags;
+    sc::ser_shape_scalars(&mut buf, &masked, false);
+    buf.append_i32(shape.shape_type() as i32);
+    buf.append_i32(shape.materials.len() as i32);
+    for m in &shape.materials {
+        buf.append_material(*m);
+    }
+    sc::ser_geometry_content(&mut buf, &shape.geometry);
+    buf.append_aabb(world.fat_aabbs[s as usize]);
+    let tree = &world.broad_phase.trees[crate::broad_phase::proxy_type(shape.proxy_key) as usize];
+    let proxy = crate::broad_phase::proxy_id(shape.proxy_key);
+    // Its leaf: the box and the flags (leaf, moved). The tree's shape and its node slots are masked: queries
+    // find the same overlaps whatever the tree's shape, and the canonical rules order what they find.
+    let leaf = &tree.nodes[tree.proxies[proxy as usize].node as usize];
+    buf.append_aabb(leaf.aabb);
+    // Only the flag bits: the low 30 bits are the proxy id (a slot).
+    buf.append_u32(leaf.flag_index & 0xC000_0000);
+    buf.append(&tree.proxies[proxy as usize].category_bits.to_le_bytes());
+    buf.data
+}
+
+/// A contact: its scalars with slots and links masked, keyed by its shapes (and which is first), its manifolds and a
+/// mesh contact's triangle caches (as a set, by triangle).
+fn contact_record(c: &crate::contact::Contact, ka: (u128, u32), kb: (u128, u32)) -> Vec<u8> {
+    let mut buf = record_buffer();
+    buf.append_u8(Class::Contact as u8);
+    let first = ka <= kb;
+    let (lo, hi) = if first { (ka, kb) } else { (kb, ka) };
+    put_shape_key(&mut buf, lo);
+    put_shape_key(&mut buf, hi);
+    buf.append_i32(c.child_index);
+    buf.append_bool(first);
+    // Masked: its set and slot, its edges (body ids and list keys), shape ids, island and slot, id, the solver's
+    // encoded body slots, and generation. Kept: colour (a contact's colour is content under the canonical rules),
+    // flags, cached poses, material values, tangent velocity, the convex cache or mesh query bounds.
+    // Every field is named (no `..`), so a field Box3D adds must be classed here before this compiles. The manifolds
+    // and the mesh triangle cache are written below, so the copy leaves them empty rather than cloning them.
+    let crate::contact::Contact {
+        set_index,
+        color_index,
+        local_index: _,
+        edges,
+        shape_id_a: _,
+        shape_id_b: _,
+        child_index,
+        island_id: _,
+        island_index: _,
+        contact_id: _,
+        encoded_body_sim_a: _,
+        encoded_body_sim_b: _,
+        flags,
+        manifolds: _,
+        cached_rotation_a,
+        cached_rotation_b,
+        cached_relative_pose,
+        friction,
+        restitution,
+        rolling_resistance,
+        tangent_velocity,
+        geometry,
+        generation: _,
+    } = c;
+    let mut edges = *edges;
+    for e in &mut edges {
+        (e.body_id, e.prev_key, e.next_key) = (0, 0, 0);
+    }
+    let masked = crate::contact::Contact {
+        set_index: (*set_index).min(FIRST_SLEEPING_SET),
+        color_index: *color_index,
+        local_index: 0,
+        edges,
+        shape_id_a: 0,
+        shape_id_b: 0,
+        child_index: *child_index,
+        island_id: 0,
+        island_index: 0,
+        contact_id: 0,
+        encoded_body_sim_a: 0,
+        encoded_body_sim_b: 0,
+        flags: *flags,
+        manifolds: Vec::new(),
+        cached_rotation_a: *cached_rotation_a,
+        cached_rotation_b: *cached_rotation_b,
+        cached_relative_pose: *cached_relative_pose,
+        friction: *friction,
+        restitution: *restitution,
+        rolling_resistance: *rolling_resistance,
+        tangent_velocity: *tangent_velocity,
+        geometry: match geometry {
+            crate::contact::ContactGeometry::Convex(cv) => crate::contact::ContactGeometry::Convex(*cv),
+            crate::contact::ContactGeometry::Mesh(m) => crate::contact::ContactGeometry::Mesh(
+                crate::contact::MeshContact { triangle_cache: Vec::new(), query_bounds: m.query_bounds },
+            ),
+        },
+        generation: 0,
+    };
+    sc::ser_contact_scalars(&mut buf, &masked);
+    buf.append_i32(c.manifolds.len() as i32);
+    for m in &c.manifolds {
+        sc::ser_manifold(&mut buf, m);
+    }
+    if let crate::contact::ContactGeometry::Mesh(mesh) = &c.geometry {
+        let mut tris: Vec<Vec<u8>> = (mesh.triangle_cache.iter())
+            .map(|t| {
+                let mut b = RecBuffer::new();
+                b.append_i32(t.triangle_index);
+                sc::ser_contact_cache(&mut b, &t.cache);
+                b.data
+            })
+            .collect();
+        tris.sort_unstable();
+        buf.append_i32(tris.len() as i32);
+        for t in tris {
+            buf.append(&t);
+        }
+    }
+    buf.data
+}
+
+/// A joint: its key, its bodies' keys, `Joint` with slots and links masked, and its sim with the solver's slots
+/// masked.
+fn joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Vec<u8> {
+    let joint = &world.joints[j as usize];
+    let mut buf = record_buffer();
+    buf.append_u8(Class::Joint as u8);
+    let (key, extra) = (keys.joint)(j);
+    buf.append_u64(key);
+    let (a, b) = (joint.edges[0].body_id, joint.edges[1].body_id);
+    buf.append(&bkey[a as usize].to_le_bytes());
+    buf.append(&bkey[b as usize].to_le_bytes());
+    let mut masked = joint.clone();
+    masked.set_index = joint.set_index.min(FIRST_SLEEPING_SET);
+    masked.local_index = 0;
+    for e in &mut masked.edges {
+        (e.body_id, e.prev_key, e.next_key) = (0, 0, 0);
+    }
+    (masked.joint_id, masked.island_id, masked.island_index, masked.generation) = (0, 0, 0, 0);
+    sj::ser_joint(&mut buf, &masked);
+    let sim = if joint.set_index == AWAKE_SET {
+        &world.constraint_graph.colors[joint.color_index as usize].joint_sims[joint.local_index as usize]
+    } else {
+        &world.solver_sets[joint.set_index as usize].joint_sims[joint.local_index as usize]
+    };
+    sj::ser_joint_sim(&mut buf, &masked_joint_sim(sim));
+    buf.append_u32(extra.len() as u32);
+    buf.append(&extra);
+    buf.data
+}
+
+/// A joint sim with its ids and the awake set's solver slots (`index_a`, `index_b`, rebuilt at each prepare) masked.
+fn masked_joint_sim(s: &JointSim) -> JointSim {
+    let mut m = JointSim { joint_id: 0, body_id_a: 0, body_id_b: 0, ..*s };
+    match &mut m.union_ {
+        JointUnion::Distance(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Motor(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Parallel(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Revolute(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Spherical(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Prismatic(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Weld(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Wheel(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Filter => {}
+    }
+    m
+}
+

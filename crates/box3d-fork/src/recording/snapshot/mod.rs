@@ -4,10 +4,10 @@
 //! SPDX-FileCopyrightText: 2026 Erin Catto
 //! SPDX-License-Identifier: MIT
 
-mod joints;
-mod pod_bodies;
-mod pod_contacts;
-mod pods;
+pub(crate) mod joints;
+pub(crate) mod pod_bodies;
+pub(crate) mod pod_contacts;
+pub(crate) mod pods;
 #[cfg(test)]
 mod record_tests;
 

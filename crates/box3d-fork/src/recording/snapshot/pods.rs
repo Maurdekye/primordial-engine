@@ -161,7 +161,7 @@ pub fn ser_tree(buf: &mut RecBuffer, tree: &DynamicTree) {
     }
 }
 
-fn ser_tree_node(buf: &mut RecBuffer, n: &TreeNode) {
+pub(crate) fn ser_tree_node(buf: &mut RecBuffer, n: &TreeNode) {
     buf.append_aabb(n.aabb);
     buf.append_u32(n.flag_index);
     buf.append_i32(n.height);

@@ -224,6 +224,14 @@ fn query_tree_shape_ids(world: &World, tree_type: BodyType, swept_box: Aabb) -> 
             true
         },
     );
+    // Primordial Engine fork (re-solve L1, audit F3): under the canonical rules the candidates are visited in
+    // canonical shape key order (shape id last), not in the tree's traversal order. The tree's shape is history
+    // (insertion order, rotations), and each visit's time of impact is bracketed by the best hit so far, so the
+    // order changes the result. It also decides which sensor hits fill the 8 places: with the candidates in key
+    // order, the first 8 visited are a function of the content (not "the 8 lowest keys" of the final hits).
+    if world.canonical_contact_order {
+        ids.sort_unstable_by_key(|&id| (crate::contact::collide::canonical_shape_key(world, id), id));
+    }
     ids
 }
 

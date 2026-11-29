@@ -549,6 +549,9 @@ impl PhysicsWorld {
     /// shared by every body with the same half extents (Box3D's hull database interns it). A mesh shape with both
     /// sides is two Box3D shapes, its front then its back. A dynamic body with a mesh shape is refused when its shapes
     /// together have no mass ([`PhysicsError::Massless`]), before anything is created.
+    /// A shape's canonical key is its place in the body's shape list ([`PhysicsWorld::set_canonical_keys`]), which is
+    /// content only because a body's shapes are only ever made with the body (here and in `add_player`): an edit of a
+    /// live body's shapes would have to re-key it.
     pub fn add_body(&mut self, id: ObjectId, desc: &BodyDesc) -> Result<(), PhysicsError> {
         if id.is_none() {
             return Err(PhysicsError::NoneObject);
@@ -659,7 +662,8 @@ impl PhysicsWorld {
     }
 
     /// Re-solve spike: gives every shape a canonical key from its body's object id and its place on the body, for
-    /// Box3D's `canonical_contact_order`. Not in the image; call it after every build, add or restore.
+    /// Box3D's `canonical_contact_order`. Not in the image. Under the canonical rules, a restore and every step key the
+    /// shapes themselves, so a caller needs it only to read keys between an add and the next step.
     pub fn set_canonical_keys(&mut self) {
         for (&id, &body) in &self.bodies {
             let mut shape = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
@@ -1150,6 +1154,11 @@ impl PhysicsWorld {
             joint_set_local_frame_a(&mut self.world, id, frame);
         }
         self.world.swept_iteration_budget = self.config.swept_budget;
+        // Under the canonical rules every shape needs its key, bodies added since the last keying too (a spawn
+        // mid-session): key them all again (O(shapes); the rules are for tests and the harness only).
+        if self.world.canonical_contact_order {
+            self.set_canonical_keys();
+        }
         // The contact caps hold for this step only in Box3D, so its world between steps (images, digests) never has
         // one.
         let capped: Vec<(BodyId, f32)> =

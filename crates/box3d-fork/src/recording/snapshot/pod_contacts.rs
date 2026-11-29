@@ -44,7 +44,7 @@ pub fn ser_manifold(buf: &mut RecBuffer, m: &Manifold) {
     buf.append_i32(m.point_count);
 }
 
-fn ser_manifold_point(buf: &mut RecBuffer, p: &ManifoldPoint) {
+pub(crate) fn ser_manifold_point(buf: &mut RecBuffer, p: &ManifoldPoint) {
     buf.append_vec3(p.anchor_a);
     buf.append_vec3(p.anchor_b);
     buf.append_f32(p.separation);
@@ -87,7 +87,7 @@ fn des_manifold_point(r: &mut SnapReader<'_>) -> ManifoldPoint {
     }
 }
 
-fn ser_contact_cache(buf: &mut RecBuffer, c: &ContactCache) {
+pub(crate) fn ser_contact_cache(buf: &mut RecBuffer, c: &ContactCache) {
     match c {
         ContactCache::Sat(s) => {
             buf.append_u8(0);
@@ -130,6 +130,33 @@ fn des_contact_cache(r: &mut SnapReader<'_>) -> ContactCache {
                 index_b,
             })
         }
+    }
+}
+
+/// A shape's geometry by its content (re-solve step 4, L1's id-free encoding): what [`ser_shapes`] writes, with the
+/// shared geometry's bytes in place of its registry id.
+pub(crate) fn ser_geometry_content(buf: &mut RecBuffer, geometry: &ShapeGeometry) {
+    let mut blob = |kind: ShapeType, bytes: Vec<u8>| {
+        buf.append_i32(kind as i32);
+        buf.append_u32(bytes.len() as u32);
+        buf.append(&bytes);
+    };
+    match geometry {
+        ShapeGeometry::Sphere(s) => {
+            buf.append_i32(ShapeType::Sphere as i32);
+            buf.append_sphere(*s);
+        }
+        ShapeGeometry::Capsule(c) => {
+            buf.append_i32(ShapeType::Capsule as i32);
+            buf.append_capsule(*c);
+        }
+        ShapeGeometry::Hull(h) => blob(ShapeType::Hull, h.to_bytes()),
+        ShapeGeometry::Mesh { data, scale } => {
+            blob(ShapeType::Mesh, data.to_bytes());
+            buf.append_vec3(*scale);
+        }
+        ShapeGeometry::HeightField(hf) => blob(ShapeType::Height, hf.to_bytes()),
+        ShapeGeometry::Compound(c) => blob(ShapeType::Compound, c.to_bytes()),
     }
 }
 
@@ -188,7 +215,7 @@ pub fn ser_shapes(buf: &mut RecBuffer, world: &World, registry: &mut GeometryReg
 /// Primordial Engine fork: a freed slot's shape type is written as the reader restores it (the
 /// default geometry's), not the stale type of the shape that last lived there, so a live
 /// world's image equals the image of a world restored from it (canonical check hashes, P2-3).
-fn ser_shape_scalars(buf: &mut RecBuffer, s: &Shape, is_live: bool) {
+pub(crate) fn ser_shape_scalars(buf: &mut RecBuffer, s: &Shape, is_live: bool) {
     buf.append_i32(s.id);
     buf.append_i32(s.body_id);
     buf.append_i32(s.prev_shape_id);
@@ -431,7 +458,7 @@ pub fn ser_contacts(buf: &mut RecBuffer, world: &World) {
     }
 }
 
-fn ser_contact_scalars(buf: &mut RecBuffer, c: &Contact) {
+pub(crate) fn ser_contact_scalars(buf: &mut RecBuffer, c: &Contact) {
     buf.append_i32(c.set_index);
     buf.append_i32(c.color_index);
     buf.append_i32(c.local_index);

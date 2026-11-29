@@ -12,6 +12,7 @@ use box3d_rust::id::JointId;
 use pe_core::ids::ObjectId;
 
 use crate::error::PhysicsError;
+use crate::player::PlayerState;
 use crate::world::{JointEntry, JointKey, JointKind, PhysicsWorld};
 
 /// One group's solver state, by object ids.
@@ -23,6 +24,8 @@ pub struct BodyGroup {
     pub statics: Vec<ObjectId>,
     /// Each of the image's joints: its key and kind.
     joints: Vec<(JointKey, JointKind)>,
+    /// The members' player states ([`PhysicsWorld::move_player`]), by object: group state, in the image and the hash.
+    players: Vec<(ObjectId, PlayerState)>,
     image: GroupImage,
 }
 
@@ -93,7 +96,8 @@ impl PhysicsWorld {
                     .ok_or(PhysicsError::InvalidValue("a joint outside the table"))
             })
             .collect::<Result<_, _>>()?;
-        Ok(BodyGroup { objects, statics, joints, image })
+        let players = objects.iter().filter_map(|m| self.players.get(m).map(|p| (*m, *p))).collect();
+        Ok(BodyGroup { objects, statics, joints, players, image })
     }
 
     /// Removes the group's members, their contacts and their joints.
@@ -118,6 +122,7 @@ impl PhysicsWorld {
             self.bodies.insert(id, body);
             self.objects.insert(body.index1, id);
         }
+        self.players.extend(group.players.iter().copied());
         // New bound bodies: the hand sync's stale-body pass may not reuse an earlier clean pass (`bodies_gen`).
         self.bodies_gen = crate::world::fresh_gen();
         for (&(key, kind), &j) in group.joints.iter().zip(&joints) {

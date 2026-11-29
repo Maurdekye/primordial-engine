@@ -1,0 +1,141 @@
+//! Re-solve step 4, L1: the id-free physics hash, by group (design d2 L1; API agreed with track R).
+//!
+//! Box3D's encoding by group (`box3d_rust::id_free`) keyed by object ids, joint keys and a shape's place on its body,
+//! never by Box3D's ids or slots, so two worlds with the same content and different histories (insertion order, slot
+//! reuse, a group stepped alone) hash alike. A group is an island or a non-static body with no island; statics and the
+//! world's stepping state are the shared part. A player's state goes with its body's group, a joint's kind with its
+//! joint.
+//!
+//! [`compose_physics_hash`] composes the shared digest and a list of group digests, so a replay of some groups plus
+//! the untouched groups' digests from the same frame gives the root a full replay gives (the L1 property).
+//!
+//! The L1 property holds under the canonical rules only ([`PhysicsWorld::set_canonical_rules`]). Off them, the orders
+//! the encoding treats as sets are history and decide results, so equal hashes need not mean equal futures. It doesn't
+//! yet cover overflow constraints either (fork audit F1: the overflow colour's solve order is history until track P).
+//!
+//! A group's key (its least member) is not a stable identity: islands merge and split. Its members are hashed, and
+//! nothing may address a group by a key taken at another frame.
+
+use std::collections::BTreeMap;
+
+use box3d_rust::id_free::{Class, EncodeError, Encoding, Keys, encode};
+use pe_core::ids::ObjectId;
+
+use crate::error::PhysicsError;
+use crate::world::PhysicsWorld;
+
+/// A 32-byte BLAKE3 hash.
+pub type Digest = [u8; 32];
+
+/// One group's id-free digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupDigest {
+    /// Its least member: its place in the composed list, not an identity across frames.
+    pub key: ObjectId,
+    /// Its members, sorted.
+    pub members: Vec<ObjectId>,
+    /// The hash of its members and records.
+    pub hash: Digest,
+}
+
+const GROUP_CONTEXT: &str = "Primordial Engine 2026-11-29 pe-physics L1 group digest";
+const SHARED_CONTEXT: &str = "Primordial Engine 2026-11-29 pe-physics L1 shared digest";
+const PHYSICS_CONTEXT: &str = "Primordial Engine 2026-11-29 pe-physics L1 physics hash";
+
+/// The key the static anchor (grabs with no `a`) gets: it has no object. Object ids are random 128-bit values, and the
+/// encoder refuses a key two bodies share.
+const ANCHOR_KEY: u128 = u128::MAX;
+
+fn hash_records(context: &str, members: &[u128], records: &[Vec<u8>]) -> Digest {
+    // The same bytes in one buffer and one update: BLAKE3 hashes a long input several chunks at a time (SIMD), and
+    // many short updates one chunk at a time. The digest doesn't depend on how the input is split.
+    let len = 16 + 16 * members.len() + records.iter().map(|r| 8 + r.len()).sum::<usize>();
+    let mut bytes = Vec::with_capacity(len);
+    bytes.extend_from_slice(&(members.len() as u64).to_le_bytes());
+    for m in members {
+        bytes.extend_from_slice(&m.to_le_bytes());
+    }
+    bytes.extend_from_slice(&(records.len() as u64).to_le_bytes());
+    for r in records {
+        bytes.extend_from_slice(&(r.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(r);
+    }
+    let mut h = blake3::Hasher::new_derive_key(context);
+    h.update(&bytes);
+    *h.finalize().as_bytes()
+}
+
+/// The domain's physics hash from its shared digest and its groups' digests, in key order (the order
+/// [`PhysicsWorld::group_digests`] gives). Refuses a list out of order or with a repeated key.
+pub fn compose_physics_hash(shared: &Digest, groups: &[GroupDigest]) -> Option<Digest> {
+    if groups.windows(2).any(|w| w[0].key >= w[1].key) {
+        return None;
+    }
+    let mut h = blake3::Hasher::new_derive_key(PHYSICS_CONTEXT);
+    h.update(shared);
+    h.update(&(groups.len() as u64).to_le_bytes());
+    for g in groups {
+        h.update(&g.key.to_u128().to_le_bytes());
+        h.update(&g.hash);
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+impl PhysicsWorld {
+    /// Box3D's id-free encoding of this world, keyed by objects, with `drop`'s classes left out (a red control's; empty
+    /// for the real one). Refused while poisoned, or if a body has no object (a fault).
+    pub(crate) fn id_free_encoding(&self, drop: &[Class]) -> Result<Encoding, PhysicsError> {
+        self.usable()?;
+        let anchor = self.anchor.map(|b| b.index1 - 1);
+        let body = |b: i32| match self.objects.get(&(b + 1)) {
+            Some(o) => o.to_u128(),
+            None if Some(b) == anchor => ANCHOR_KEY,
+            None => 0,
+        };
+        let body_extra = |b: i32| {
+            (self.objects.get(&(b + 1)).and_then(|o| self.players.get(o))).map_or_else(Vec::new, |p| p.bytes().to_vec())
+        };
+        let joints: BTreeMap<i32, (u64, u8)> =
+            self.joints.iter().map(|(k, j)| (j.id.index1 - 1, (k.0, j.kind as u8))).collect();
+        let joint = |j: i32| joints.get(&j).map_or((0, Vec::new()), |&(k, kind)| (k, vec![kind]));
+        encode(&self.world, &Keys { body: &body, body_extra: &body_extra, joint: &joint }, drop).map_err(|e| match e {
+            EncodeError::BodyKey { .. } => PhysicsError::BadImage("id-free: a body without its own object"),
+            EncodeError::SleepingSet { .. } => PhysicsError::BadImage("id-free: a sleeping set without one island"),
+        })
+    }
+
+    /// Every group's id-free digest at this frame, in key order. O(world).
+    pub fn group_digests(&self) -> Result<Vec<GroupDigest>, PhysicsError> {
+        Ok(Self::digests_of(&self.id_free_encoding(&[])?).0)
+    }
+
+    /// The digest of what no group owns: static bodies and their shapes, joints between statics, and the world's
+    /// settings and stepping state.
+    pub fn shared_digest(&self) -> Result<Digest, PhysicsError> {
+        Ok(Self::digests_of(&self.id_free_encoding(&[])?).1)
+    }
+
+    /// The domain's id-free physics hash: [`compose_physics_hash`] of [`Self::shared_digest`] and
+    /// [`Self::group_digests`].
+    pub fn physics_hash(&self) -> Result<Digest, PhysicsError> {
+        self.physics_hash_without(&[])
+    }
+
+    /// [`Self::physics_hash`] with `drop`'s record classes left out: for the L1 property test's red controls only.
+    #[doc(hidden)]
+    pub fn physics_hash_without(&self, drop: &[Class]) -> Result<Digest, PhysicsError> {
+        let (groups, shared) = Self::digests_of(&self.id_free_encoding(drop)?);
+        Ok(compose_physics_hash(&shared, &groups).expect("the encoder's groups are in key order"))
+    }
+
+    fn digests_of(e: &Encoding) -> (Vec<GroupDigest>, Digest) {
+        let groups = (e.groups.iter())
+            .map(|g| GroupDigest {
+                key: ObjectId::from_u128(g.members[0]),
+                members: g.members.iter().map(|&m| ObjectId::from_u128(m)).collect(),
+                hash: hash_records(GROUP_CONTEXT, &g.members, &g.records),
+            })
+            .collect();
+        (groups, hash_records(SHARED_CONTEXT, &[], &e.shared))
+    }
+}

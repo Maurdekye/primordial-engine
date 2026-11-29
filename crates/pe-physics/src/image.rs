@@ -422,6 +422,11 @@ impl PhysicsWorld {
         self.poisoned = true;
         restore_into(&mut self.world, &mut self.images.slots, image)?;
         self.set_tables(image)?;
+        // The image holds no canonical shape keys (they are a function of the objects, which it does hold), and the
+        // restore zeroed them: under the canonical rules, key the restored shapes again.
+        if self.world.canonical_contact_order {
+            self.set_canonical_keys();
+        }
         self.poisoned = false;
         Ok(())
     }

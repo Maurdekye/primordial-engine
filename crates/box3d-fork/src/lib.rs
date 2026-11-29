@@ -107,6 +107,7 @@ pub mod group;
 pub mod height_field;
 pub mod hull;
 pub mod human;
+pub mod id_free;
 pub mod id;
 pub mod id_pool;
 pub mod island;
