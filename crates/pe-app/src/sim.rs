@@ -599,6 +599,10 @@ pub struct Sim {
     /// The network (S4): pe-net's handle, or a test's in-process network. `None` is a world alone.
     net: Option<Box<dyn Transport + Send>>,
     net_hook: Option<Box<dyn NetHook>>,
+    /// Joiners whose E pe-diverge is to hold, not held yet ([`NetHook::take_expected`]), with when each was asked:
+    /// `expect_join` answers false until the ladder has taken E's final tick, so each is tried again every tick, for
+    /// up to [`EXPECT_FOR`] (@design-reviewer's L2 on expect_join).
+    expecting: Vec<(MemberKey, CutRef, HostTime)>,
     /// The members whose links were up before the simulation started ([`Sim::with_linked`]).
     linked: Vec<MemberKey>,
     /// S3's events, kept for a test or a diagnostic (`with_event_log`); otherwise only counted.
@@ -800,7 +804,16 @@ pub trait NetHook: Send {
     fn take_lost(&mut self) -> Vec<MemberKey> {
         Vec::new()
     }
+    /// The joiners whose E this machine, their inviter, is to keep servable until they have fetched it (pe-diverge's
+    /// `expect_join`; joins at n >= 3), since the last call. Asked once a tick, after [`NetHook::on_tick`].
+    fn take_expected(&mut self) -> Vec<(MemberKey, CutRef)> {
+        Vec::new()
+    }
 }
+
+/// How long the inviter tries to have pe-diverge hold a joiner's E ([`Sim::expecting`]): E is servable for `T_keep`
+/// (1.5 s) past the newest final cut, so past that it can't be held any more.
+const EXPECT_FOR: Duration = Duration::from_secs(2);
 
 /// How long a player's joining or joined line stays on the status line.
 const STATUS_FLASH: Duration = Duration::from_secs(10);
@@ -995,6 +1008,7 @@ impl Sim {
             display_delay: Duration::ZERO,
             net: None,
             net_hook: None,
+            expecting: Vec::new(),
             linked: Vec::new(),
             event_log: None,
             api: None,
@@ -1928,6 +1942,20 @@ impl Sim {
             if let Some(hook) = &mut self.net_hook {
                 hook.on_tick(now, &mut *self.agree, &ReplicaFacts(&*self.replica, self.diverge.as_ref()));
                 lost = hook.take_lost();
+                self.expecting.extend(hook.take_expected().into_iter().map(|(k, e)| (k, e, now)));
+            }
+            if let Some(d) = &mut self.diverge {
+                let replica = &mut *self.replica;
+                self.expecting.retain(|&(joiner, e, asked)| {
+                    if d.expect_join(replica, joiner, e, now) {
+                        return false;
+                    }
+                    let late = now.secs_since(asked) > EXPECT_FOR.as_secs_f64();
+                    if late {
+                        crate::err!("join: couldn't hold E's state for the joiner; a slow fetch may be overtaken");
+                    }
+                    !late
+                });
             }
         }
         for (peer, up) in links {

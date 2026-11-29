@@ -13,9 +13,9 @@
 //!   simulation's `Transport` while the app's network code keeps admission and dialling (app.md 3). Lifecycle
 //!   outcomes are not ordered relative to the handle's messages and events. If the control end is dropped,
 //!   later outcomes are discarded (`Fault`s too); the thread runs on.
-//! - **A bounded lifecycle backlog:** `Refused` and `Fault` are triggered by whoever connects, so outcomes nobody
-//!   polls are held up to `queue` beyond the channel, then the oldest `Refused` or `Fault` goes first
-//!   (@design-reviewer). Every drop is counted (`lifecycle_dropped`).
+//! - **A bounded lifecycle backlog:** `Refused`, `Fault` and `Introduced` are triggered by peers, so outcomes nobody
+//!   polls are held up to `queue` beyond the channel, then the oldest of those goes first (a dropped `Introduced`
+//!   costs only a held dial, refused at its hold's end; @design-reviewer). Every drop is counted (`lifecycle_dropped`).
 //! - **Time** is the app's host clock (seam S5), passed in, so pe-net and the simulation agree on `HostTime`.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -156,7 +156,9 @@ impl NetControl {
 /// (which any connecting peer can cause) goes first, else the oldest of all. Each drop is counted.
 fn hold(backlog: &mut VecDeque<Lifecycle>, l: Lifecycle, cap: usize, dropped: &AtomicU64) {
     if backlog.len() >= cap.max(1) {
-        let i = backlog.iter().position(|o| matches!(o, Lifecycle::Refused { .. } | Lifecycle::Fault { .. }));
+        let i = backlog.iter().position(|o| {
+            matches!(o, Lifecycle::Refused { .. } | Lifecycle::Fault { .. } | Lifecycle::Introduced { .. })
+        });
         backlog.remove(i.unwrap_or(0));
         dropped.fetch_add(1, Ordering::Relaxed);
     }

@@ -9,8 +9,8 @@
 //!   The card's **ticket** (B6) is the invite id a join by address carries in its hello: a fresh one every
 //!   [`TICKET_EVERY`], each taken for [`TICKET_VALID`], so a card more than 2 minutes old can't start a join.
 //! - **Who is let in** (`crate::join`'s `Inviter`): a hello with a live ticket, from an address the visibility takes
-//!   (`Visibility::admits`, "LAN and VPN" or any), as a Guest (EDIT only, B4), at once (C14). Until S1's joins at
-//!   n >= 3, a session with two players says "full" in its card and refuses (B5).
+//!   (`Visibility::admits`, "LAN and VPN" or any), as a Guest (EDIT only, B4), at once (C14). A session with
+//!   [`MAX_PLAYERS`] says "full" in its card and refuses (B5; two until joins at n >= 3).
 //! - **The joiner's side** ([`query`], [`resolve`]): from a socket of its own (no session needed), up to three
 //!   queries [`RETRY`] apart within [`T_STATUS_WAIT`]; then the card's signature, its build against this one's, its
 //!   "not joinable", and its ticket's expiry, before the invite is made.
@@ -41,11 +41,11 @@ pub const REISSUE: Duration = Duration::from_secs(30);
 pub const T_STATUS_WAIT: Duration = Duration::from_secs(2);
 /// The gap between a joiner's queries to one address (a lost datagram is asked again).
 pub const RETRY: Duration = Duration::from_millis(600);
-/// The most players a session takes until S1's joins at n >= 3 land (B5).
-pub const MAX_PLAYERS: usize = 2;
+/// The most players a session takes (B5): pe-agree's tested range, n = 3 to 8, now that joins at n >= 3 are built.
+pub const MAX_PLAYERS: usize = 8;
 
 /// The card's "not joinable" when the session already has [`MAX_PLAYERS`] (B5).
-pub const FULL: &str = "full: more players come in a later version";
+pub const FULL: &str = "full: 8 players is the most a domain takes";
 /// The card's "not joinable" while a join is in flight (one at a time).
 pub const JOINING: &str = "a player is joining: try again in a moment";
 /// Why a join by address is refused when the world isn't visible any more.
@@ -523,7 +523,7 @@ mod tests {
         let (mut o, me) = opener();
         let card = o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me])).flatten().expect("a card");
         let c = StatusCard::verify(&card).unwrap();
-        assert_eq!((c.key, c.players, c.max_players, c.not_joinable.as_deref()), (me.0, 1, 2, None));
+        assert_eq!((c.key, c.players, c.max_players, c.not_joinable.as_deref()), (me.0, 1, MAX_PLAYERS as u16, None));
         assert_eq!(c.visibility, CardVisibility::Lan);
         assert_eq!(c.label, "Sam's domain");
         assert_eq!(c.pin, Some(o.pin(0, &[me])));
@@ -554,10 +554,13 @@ mod tests {
     }
 
     #[test]
-    fn two_players_make_the_card_full_and_a_join_in_flight_says_so() {
+    fn eight_players_make_the_card_full_and_a_join_in_flight_says_so() {
         let (mut o, me) = opener();
-        let other = MemberKey([9; 32]);
-        let full = o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me, other])).flatten().unwrap();
+        let two = o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me, MemberKey([9; 32])])).flatten().unwrap();
+        assert_eq!(StatusCard::verify(&two).unwrap().not_joinable, None, "two players: joinable (n >= 3)");
+        let mut eight = vec![me];
+        eight.extend((1..MAX_PLAYERS as u8).map(|i| MemberKey([i; 32])));
+        let full = o.tick(s(31), 1_031, facts(Visibility::Lan, eight)).flatten().unwrap();
         assert_eq!(StatusCard::verify(&full).unwrap().not_joinable.as_deref(), Some(FULL));
         let joining = Facts { joining: true, ..facts(Visibility::Lan, vec![me]) };
         let c = StatusCard::verify(&o.tick(s(1), 1_001, joining).flatten().unwrap()).unwrap();

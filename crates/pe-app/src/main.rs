@@ -702,6 +702,7 @@ fn main() {
         quit: console.clone(),
         replies: replies.clone(),
         link_notes: link_notes.clone(),
+        invite: Default::default(),
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());

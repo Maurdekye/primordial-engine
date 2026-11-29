@@ -643,6 +643,10 @@ fn a_third_member_is_met_through_a_rendezvous() {
     net.admit_all(c);
     net.run(200);
     assert!(net.up(b, kc) && net.up(c, kb), "B and C met: {:?} / {:?}", net.nodes[b].life, net.nodes[c].events);
+    // C's member list doesn't name B: C is told A introduced it (1.16, joins at n >= 3), so its app can take B's dial.
+    let ka = net.nodes[a].key;
+    assert!(net.nodes[c].life.contains(&Lifecycle::Introduced { by: ka, peer: kb }), "{:?}", net.nodes[c].life);
+    assert!(!net.nodes[a].life.iter().any(|l| matches!(l, Lifecycle::Introduced { peer, .. } if *peer == kc)));
     net.nodes[b].core.send(kc, Lane::Action, Bytes::from_static(b"hi c"));
     net.run(100);
     assert!(net.nodes[c].got.iter().any(|r| r.from == kb && r.bytes == Bytes::from_static(b"hi c")));
@@ -697,21 +701,33 @@ fn faulted(n: &Node, what: &str) -> bool {
 }
 
 #[test]
-fn a_rendezvous_from_a_joiner_is_a_fault_and_dials_nothing() {
-    // @design-reviewer's Medium 1 on v1: only a member introduces (6.7). B, a joiner, sends 100 records naming
-    // 16 addresses each; A dials none of them and faults B.
+fn a_rendezvous_from_a_peer_a_member_does_not_list_dials_nothing_and_keeps_the_link() {
+    // @design-reviewer's Medium 1 on v1: only a member introduces (6.7). B, a peer A's list doesn't name (a joiner,
+    // or a member whose epoch switch A hasn't applied yet), sends 60 records naming 16 addresses each; A dials none
+    // of them. From 1.16 A drops and counts them instead of faulting B, so a real member's link survives a late
+    // switch (@shader-lang), and A's app hears of no introduction. Dropped records still count toward R_rdv (64 in
+    // T_rdv): 10 more and A faults B (@shader-lang's Low on J).
     let (mut net, a, b) = joined();
-    let ka = net.nodes[a].key;
-    for i in 0..100u8 {
-        let key = Identity::from_seed(&[100 + i; 32]).public();
-        net.nodes[b].core.testing_send_record(&ka, rendezvous(pe_seams::MemberKey(key), &nowhere(i, 16)));
-        if i % 16 == 15 {
-            net.run(30);
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    let send = |net: &mut Net, range: std::ops::Range<u8>| {
+        for i in range {
+            let key = Identity::from_seed(&[100 + i; 32]).public();
+            net.nodes[b].core.testing_send_record(&ka, rendezvous(pe_seams::MemberKey(key), &nowhere(i, 16)));
+            if i % 16 == 15 {
+                net.run(30);
+            }
         }
-    }
-    net.run(300);
+        net.run(300);
+    };
+    send(&mut net, 0..60);
     assert!(strays(&net, a).is_empty(), "{:?}", strays(&net, a));
-    assert!(faulted(&net.nodes[a], "non-member"), "{:?}", net.nodes[a].life);
+    assert!(!faulted(&net.nodes[a], ""), "{:?}", net.nodes[a].life);
+    assert_eq!(net.nodes[a].core.rendezvous_dropped(), 60);
+    assert!(!net.nodes[a].life.iter().any(|l| matches!(l, Lifecycle::Introduced { .. })), "{:?}", net.nodes[a].life);
+    assert!(net.up(a, kb) && net.up(b, ka), "the link stays up under R_rdv");
+    send(&mut net, 60..70);
+    assert!(faulted(&net.nodes[a], "too many rendezvous records"), "{:?}", net.nodes[a].life);
+    assert!(strays(&net, a).is_empty(), "{:?}", strays(&net, a));
 }
 
 #[test]
