@@ -17,12 +17,24 @@
 #   PE_KIT_EXTRA      files (Git Bash paths, space-separated) copied into the kit beside pe-app.exe: phonon.dll and
 #                     its LICENSE.md and THIRDPARTY.md, and for voice opus.dll, LICENSE-libopus.txt and libopus-build.txt
 #                     (scripts/voice/build-libopus.sh). pe-app finds both libraries beside itself.
+#   PE_KIT_VOICE      on (the default) or off. off builds a kit without voice: libopus isn't needed, it is refused in
+#                     PE_KIT_EXTRA (beside pe-app, it would turn voice and the mic on), and COMMIT says so. pe-app then
+#                     logs "voice: off" and runs as before.
 #
 # No path in this PC's user profile goes into the binary: cargo's home (the registry's sources, named by panic
 # locations) is remapped to /cargo, and the build fails if the binary still names the profile (as in build-linux.sh,
 # @coordinator-opus). The worktree's own path stays, because pe-logic and pe-app keep their crate
 # folders.
 set -euo pipefail
+case ${PE_KIT_VOICE:-on} in
+  on) voice_on=1 ;;
+  off)
+    voice_on=0
+    for f in ${PE_KIT_EXTRA:-}; do
+      [ "$(basename "$f")" != opus.dll ] || { echo "build-windows: PE_KIT_VOICE=off, but PE_KIT_EXTRA has $f" >&2; exit 2; }
+    done ;;
+  *) echo "build-windows: PE_KIT_VOICE is on or off, not ${PE_KIT_VOICE}" >&2; exit 2 ;;
+esac
 sha=${1:?usage: build-windows.sh <full sha>}
 main=$(git rev-parse --show-toplevel)
 main=${main%%/.worktrees/*}
@@ -39,7 +51,9 @@ if [[ $features =~ (^|[[:space:],])(pe-app/)?steam-audio-trial($|[[:space:],]) ]
   # licence and notices beside it (docs/steam-audio-trial.md; @design-reviewer's L1).
   # Voice (AV1) needs libopus beside it, as scripts/voice/build-libopus.sh builds it, with its BSD licence and the
   # build record (coordinator ruling C).
-  for need in phonon.dll LICENSE.md THIRDPARTY.md opus.dll LICENSE-libopus.txt libopus-build.txt; do
+  voice=(opus.dll LICENSE-libopus.txt libopus-build.txt)
+  [ "$voice_on" = 1 ] || voice=()
+  for need in phonon.dll LICENSE.md THIRDPARTY.md "${voice[@]}"; do
     have=
     for f in ${PE_KIT_EXTRA:-}; do [ "$(basename "$f")" != "$need" ] || have=1; done
     [ -n "$have" ] || { echo "build-windows: the steam-audio-trial kit needs $need in PE_KIT_EXTRA" >&2; exit 2; }
@@ -71,5 +85,6 @@ cp "$here/run-windows.ps1" "$here/README-windows.md" "$out/"
 extra=()
 for f in ${PE_KIT_EXTRA:-}; do cp "$f" "$out/"; extra+=("$(basename "$f")"); done
 echo "$sha${features:+ features: $features}" > "$out/COMMIT"
+[ "$voice_on" = 1 ] || echo "voice: off (PE_KIT_VOICE=off): the kit ships no libopus" >> "$out/COMMIT"
 echo "build-windows: $out"
 (cd "$out" && sha256sum pe-app.exe "${extra[@]}")

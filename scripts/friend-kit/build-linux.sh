@@ -21,7 +21,19 @@
 #   PE_KIT_FEATURES   cargo features for pe-app, e.g. steam-audio-trial; the kit's name gets them as a suffix
 #   PE_KIT_EXTRA      files (WSL paths, space-separated) copied into the kit beside pe-app, e.g. libphonon.so
 #                     and its LICENSE.md and THIRDPARTY.md. They are never in Git.
+#   PE_KIT_VOICE      on (the default) or off. off builds a kit without voice: libopus isn't needed, it is refused in
+#                     PE_KIT_EXTRA (beside pe-app, it would turn voice and the mic on), and COMMIT says so. pe-app then
+#                     logs "voice: off" and runs as before.
 set -euo pipefail
+case ${PE_KIT_VOICE:-on} in
+  on) voice_on=1 ;;
+  off)
+    voice_on=0
+    for f in ${PE_KIT_EXTRA:-}; do
+      [ "$(basename "$f")" != libopus.so.0 ] || { echo "build-linux: PE_KIT_VOICE=off, but PE_KIT_EXTRA has $f" >&2; exit 2; }
+    done ;;
+  *) echo "build-linux: PE_KIT_VOICE is on or off, not ${PE_KIT_VOICE}" >&2; exit 2 ;;
+esac
 sha=${1:?usage: build-linux.sh <full sha> [jobs]}
 jobs=${2:-3}
 # Defaults: the main clone this script belongs to (a worktree's path is cut at /.worktrees/), and friend-kit/
@@ -60,7 +72,9 @@ if [[ $features =~ (^|[[:space:],])(pe-app/)?steam-audio-trial($|[[:space:],]) ]
   # licence and notices beside it (docs/steam-audio-trial.md; @design-reviewer's L1).
   # Voice (AV1) needs libopus beside it, as scripts/voice/build-libopus.sh builds it, with its BSD licence and the
   # build record (coordinator ruling C).
-  for need in libphonon.so LICENSE.md THIRDPARTY.md libopus.so.0 LICENSE-libopus.txt libopus-build.txt; do
+  voice=(libopus.so.0 LICENSE-libopus.txt libopus-build.txt)
+  [ "$voice_on" = 1 ] || voice=()
+  for need in libphonon.so LICENSE.md THIRDPARTY.md "${voice[@]}"; do
     have=
     for f in ${PE_KIT_EXTRA:-}; do [ "$(basename "$f")" != "$need" ] || have=1; done
     [ -n "$have" ] || { echo "build-linux: the steam-audio-trial kit needs $need in PE_KIT_EXTRA" >&2; exit 2; }
@@ -94,6 +108,7 @@ chmod +x "$out/pe-app" "$out/run.sh" "$out/collect-logs.sh"
 extra=()
 for f in ${PE_KIT_EXTRA:-}; do cp "$f" "$out/"; extra+=("$(basename "$f")"); done
 echo "$sha${features:+ features: $features}" > "$out/COMMIT"
+[ "$voice_on" = 1 ] || echo "voice: off (PE_KIT_VOICE=off): the kit ships no libopus" >> "$out/COMMIT"
 (cd "$base/out" && tar czf "pe-friend-kit-$short.tar.gz" "pe-friend-kit-$short")
 mkdir -p "$drop"
 cp "$base/out/pe-friend-kit-$short.tar.gz" "$drop/"
