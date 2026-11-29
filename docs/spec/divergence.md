@@ -963,50 +963,67 @@ landing counts as one final entry in the pass (9.3), the first at `A1`, before t
   set's removal of an object removes that object alone and leaves its `W2`-only children in place (otherwise the
   store's delete would take that subtree with it), and the removals and this rule run as one atomic put-back. The pass
   takes each `W2`-only object `D` under an object main's state just after the landing lacks (`D`'s nearest ancestor in
-  `W2` that is not `W2`-only), at any depth, and reads that ancestor's tombstone in that state (its deleting entry and
-  frame). Each `D` is decided by its own **joined frame**, the frame at which it last came under the deleted object:
-  the latest of its create, its own last reparent there and any reparent of an ancestor that brought it there. So a
-  child's joined frame is never earlier than its parent's, and every kept part is whole. The `W2` pass records them as
-  it steps, stamping the whole moved subtree on a reparent. If `D` joined before the tombstone's frame (the delete
-  second), it is destroyed, and `B2` is told. If it joined at or after it (the delete first), it is kept: the topmost
-  object of each such part becomes a root at its world pose, stays whole, the landing reports it `Orphaned`, and `B2`
-  is told. A component `B2` attached to the deleted object goes with it in both orders, with a notice. Whether `D`'s
-  create was witnessed doesn't matter. A tombstone that has expired (1 min), or a joined frame that can't be found,
-  orphans: destroying needs proof that the delete came second. A hand or body among the objects that would be
-  destroyed is detached and reported, since a landing can't be refused. [V, @harness-eng: the tombstone's frame is the
-  delete's stamp frame.] **The rule runs in both copies, each by its own joined frames** [@harness-eng's model]: `O2`
-  holds `B2`'s witnessed entries, so a witnessed object of `B2`'s can sit in `O2` under the deleted object too, and
-  `O2`'s joined frames differ from `W2`'s, which also hold the unwitnessed entries and the put-backs. Both copies'
-  joined frames ride in the carry, so the `Ready` digest covers them [R 11-28, @harness-eng]. An object main also has
-  that `B2` moved under the deleted object takes the same test, its joined frame being the frame `B2` moved it there,
-  as the order rule gives in an ordinary merge [R 11-28]: the delete first, it becomes a root at its world pose in
-  that copy, reported to `B2`; the delete second, it is destroyed in that copy, and its subtree splits into parts by
-  joined frame like the rest, with bodies and hands detached and reported; with no joined frame or tombstone found, a
-  root;
+  `W2` that is not `W2`-only), at any depth, and takes that ancestor's **delete record** (its frame, deleting entry
+  and witnessed-ness, from the passes, below; its tombstone in that state only as a fallback). Each `D` is decided by
+  its own **joined frame**, the frame at which it last came under the deleted object: the latest of its create, its
+  own last reparent there and any reparent of an ancestor that brought it there. So a child's joined frame is never
+  earlier than its parent's, and every kept part is whole. The `W2` pass records them as it steps, stamping the whole
+  moved subtree on a reparent. If `D` joined before the delete's frame (the delete second), it is destroyed, and `B2`
+  is told. If it joined at or after it (the delete first), it is kept: the topmost object of each such part becomes a
+  root at its world pose, stays whole, the landing reports it `Orphaned`, and `B2` is told. A component `B2` attached
+  to the deleted object goes with it in both orders, with a notice. Whether `D`'s create was witnessed doesn't matter.
+  A delete with neither a record nor a tombstone (tombstones expire after 1 min), or a joined frame that can't be
+  found, orphans: destroying needs proof that the delete came second. A hand or body among the objects that would be
+  destroyed is detached and reported, since a landing can't be refused. [V, @harness-eng: the tombstone's frame, the
+  fallback, is the delete's stamp frame.] **The rule runs in both copies, each by its own joined frames**
+  [@harness-eng's model]: `O2` holds `B2`'s witnessed entries, so a witnessed object of `B2`'s can sit in `O2` under
+  the deleted object too, and `O2`'s joined frames differ from `W2`'s, which also hold the unwitnessed entries and the
+  put-backs. Both copies' joined frames ride in the carry, so the `Ready` digest covers them [R 11-28, @harness-eng].
+  An object main also has that `B2` moved under the deleted object takes the same test, its joined frame being the
+  frame `B2` moved it there, as the order rule gives in an ordinary merge [R 11-28]: the delete first, it becomes a
+  root at its world pose in that copy, reported to `B2`; the delete second, it is destroyed in that copy, and its
+  subtree splits into parts by joined frame like the rest, with bodies and hands detached and reported; with no joined
+  frame or delete frame found, a root;
 - **the depth variant** (no delete): where `M1`'s nesting makes `B2`'s subtree under an object `X` `TooDeep`, the top
   `W2`-only object under `X` is detached, as a put-back does (9.3), so `B2`'s subtree stays whole; so is an object
   main also has that `B2` moved under `X`. The landing's record (`LandingRecord`) reports each object orphaned,
   destroyed or detached;
 - **the mirror case: `M1` nested an object under one `B2` deleted** [R 11-28, @coordinator-opus after @harness-eng and
   @fable-reviewer]. `B2` deleted `P` in the gap, and `M1` brought main's `X` under `P`. In each copy that holds `B2`'s
-  delete, the order rule applies as in an ordinary merge, by `B2`'s tombstone frame for `P` against `X`'s **nest
-  frame**: the frame of the create or reparent that took effect in `M1`'s result and brought `X` under `P`, its own or
-  an ancestor's, the latest such. It is a fact of what landed, not of `B1`'s raw intents, which `M1` may have put back
-  [R 11-28, @coordinator-opus after @design-reviewer].
+  delete, the order rule applies as in an ordinary merge, by the frame of `B2`'s delete of `P` (its delete record)
+  against `X`'s **nest frame**: the frame of the create or reparent that took effect in `M1`'s result and brought `X`
+  under `P`, its own or an ancestor's, the latest such. It is a fact of what landed, not of `B1`'s raw intents, which
+  `M1` may have put back [R 11-28, @coordinator-opus after @design-reviewer].
   - the delete second, witnessed or not: `X` is destroyed, and hands and bodies in it are detached and reported as
     usual;
   - the delete first and witnessed: `X` becomes a root at its world pose and is reported;
   - the delete first and unwitnessed (the usual case, `B2` alone): `P` comes back as `S_A1` has it, as an ordinary
     merge's put-back brings back what an unwitnessed delete removed under a final entry (9.3, a partial undo of a
     delete), and `B2`'s report names the delete. The landing's change set takes `X`'s parent chain into its read set,
-    so that the put-back can restore `P`;
+    so that the put-back can restore `P`: every ancestor on `X`'s `S_A1` chain that this copy lacks comes back,
+    top-down, each as `S_A1` has it and each by its own mirror test (the objects one subtree delete removed share its
+    record, so they come out alike) [R 11-29, @coordinator-opus; design-reviewer L1]. A restored ancestor whose own
+    parent on the chain is not restored (that parent's test, under a different delete record, came out root or
+    destroy) becomes a root at its `S_A1` world pose and is reported in `orphaned` [I, design-reviewer's N3];
   - no nest frame found: `X` becomes a root.
   `M1`'s `W` pass keeps a record: for every object `M1` created or reparented, the frame of its own last create or
   reparent that took effect in `M1`. `X`'s nest frame is the latest of these along `X`'s chain from `X` up to `P`, `P`
   excluded. An object on that chain that `M1` didn't move adds nothing, and only a chain with no record roots `X`;
   moved subtrees are covered through the chain, with no stamping of whole subtrees. That record rides in `M1`'s carry,
   so `M1`'s `Ready` digest covers it, and it is kept with `S_A1` for as long as `S_A1` is kept. No package is held.
-  The world's node format does not change: no object carries a frame field [@world-model];
+  The world's node format does not change: no object carries a frame field [@world-model]. **Delete records** [R
+  11-29, @coordinator-opus; design-reviewer T1]: each delete's frame, deleting entry and witnessed-ness come from the
+  passes, not tombstones. `M1`'s `W` pass records `deleted: object -> (frame, entry)` for `S_A1`'s deletes, beside its
+  nest frames. The record's witnessed-ness is the pass's witnessed status of the deleting entry, the same fact as
+  today's test that `O` lacks the object, since a witnessed delete is applied in `O`, so code may use either
+  [design-reviewer's N1]. `M1`'s record rides in `M1`'s carry, so `M1`'s `Ready` digest covers it, and is kept with
+  `S_A1`. Each copy of this merge records `B2`'s own deletes the same way as it steps. That record rides in this
+  merge's carry too, under its `Ready` digest, like the `W`-only set: a member that resumes mid-pass before `A1` needs
+  it for the landing, and it becomes this merge's own record for a later merge [design-reviewer's N2]. The tombstone
+  is the fallback only when neither has the delete. Why: tombstones expire after 1 min, while the gaps a merge absorbs
+  run to about 100 s and `merge_window_s` is 600 s, so by tombstones alone the order rule would silently turn into
+  roots past a minute, the same class as 9.3's "whatever its tombstone's age". Cost [I]: one row per object deleted in
+  the gap, as tombstones are today;
 - the change set comes from the hash tree, so it costs what `M1` changed, at most the world's size (in a ball pit,
   contact can move most bodies), once per landing crossed: the pass stays linear. It needs only `S_A1` and its
   record of nest frames (above), not `M1`'s entries or package;
