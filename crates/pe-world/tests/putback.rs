@@ -113,6 +113,24 @@ fn an_object_o_deleted_goes_from_w_and_its_w_child_becomes_a_root() {
     assert_eq!(fp.reparented, [(oid(7), true)]);
 }
 
+/// @design-reviewer's F1: a removal's W child that is a removal itself goes too, and isn't reported as kept.
+#[test]
+fn a_removal_s_child_that_is_removed_too_is_not_reported_detached() {
+    let mut o = base();
+    o.create(oid(7), Some(oid(6)), MemberKey([1; 32]), GENESIS).expect("created");
+    o.insert(oid(7), Transform::local([0.0, 1.0, 0.0])).expect("transform");
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    edit(&mut o, &mut b, vec![Op::Delete { id: Target::Existing(oid(6)) }]);
+    assert!(!o.store().exists(oid(7)));
+    let put = w.put_back(&o, &[Read::Exists(oid(6)), Read::Exists(oid(7))], &[]).expect("put back");
+    assert_eq!(put.detached, []);
+    assert!(!w.store().exists(oid(6)) && !w.store().exists(oid(7)));
+    assert_eq!(w.tombstone(oid(7)), o.tombstone(oid(7)));
+    assert_eq!(put.footprint.removed, [oid(6), oid(7)]);
+    assert_eq!(put.footprint.reparented, [], "7 is removed, not moved");
+}
+
 #[test]
 fn only_the_records_read_come_back() {
     let o = base();

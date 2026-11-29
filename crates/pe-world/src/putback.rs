@@ -21,9 +21,9 @@
 //! - **O has `x` and W lacks it** (B deleted it): it comes back whole, with every row, its record, its parent (O's,
 //!   if W has it), O's world pose, claim, input-table entries and per-player rows, since it needs a body (9.3).
 //! - **O lacks `x` and `R` read it** (B created it, and a final create of the same id came out `Exists`; or O's
-//!   tombstone is copied, where the two copies settled a landing differently): it is removed from W, alone. Its W
-//!   children become roots at their world poses and keep B's hold ([`PutBack::detached`], after the detaches below),
-//!   and its tombstone becomes O's, or none.
+//!   tombstone, wherever O removed an object W still has, 9.3): it is removed from W, alone. Its W children that
+//!   aren't removed too become roots at their world poses and keep B's hold ([`PutBack::detached`], after the
+//!   detaches below), and its tombstone becomes O's, or none.
 //! - **Detach** (ruling A): a W-only object that `R` or `R_W` reached as a descendant of an object O has (its
 //!   parent's child list was walked) has its topmost W-only ancestor made a root at its world pose, after the records
 //!   above and before the re-apply ([`PutBack::detached`]). One read only as an ancestor is not detached: the
@@ -243,7 +243,7 @@ impl World {
             }
             let mut orphans = Vec::new();
             for &x in &removals {
-                self.put_gone(from, x, &mut out.footprint, &mut orphans)?;
+                self.put_gone(from, x, &removals, &mut out.footprint, &mut orphans)?;
             }
             for r in &rows {
                 self.copy_table_row(from, r, &mut out)?;
@@ -573,6 +573,7 @@ impl World {
         &mut self,
         from: &World,
         x: ObjectId,
+        removals: &BTreeSet<ObjectId>,
         fp: &mut Footprint,
         orphans: &mut Vec<ObjectId>,
     ) -> Result<(), WorldError> {
@@ -580,8 +581,11 @@ impl World {
             let children: Vec<ObjectId> = self.store.children(x).collect();
             for c in children {
                 self.store.set_parent_keep_world(c, None, None)?;
-                fp.reparented.push((c, true));
-                orphans.push(c);
+                // A child that is a later removal itself goes too: it is neither kept nor moved (@design-reviewer).
+                if !removals.contains(&c) {
+                    fp.reparented.push((c, true));
+                    orphans.push(c);
+                }
             }
             self.store.destroy(x)?;
             fp.removed.push(x);
