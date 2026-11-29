@@ -1,0 +1,141 @@
+//! S7 row 4b, piece 1: the off-loop copy of the replica (row4b-plan.md; pe-diverge's `Line`). The merge steps two
+//! copies of the world from a restored base on its own threads, entry by entry, and never touches the live replica.
+//! An [`OffLoop`] owns its state, so it is `Send` and can live on any thread. It steps exactly as the live replica
+//! does: the same three parts of the frame step ([`ReplicaImpl::begin_frame`], `apply_one`, `finish_frame`) in the
+//! same order, with `live = false`, so it records no history and takes no keyframes.
+//!
+//! The caller applies a frame's entries in apply order: the world model's phase ([`OffLoop::phase`]) first, then the
+//! agreed order, as the live replica does ([`crate::world::apply_order`]; pe-diverge's `Line::phase`).
+
+use std::collections::BTreeMap;
+
+use pe_physics::PhysicsError;
+use pe_seams::{Frame, Hash, ObjectId, Outcome, SignedEntry};
+use pe_world::{Read, World};
+
+use crate::logic::ScriptRunner;
+use crate::peworld::PeWorld;
+use crate::replica::{FrameStep, ReplicaImpl};
+use crate::world::{Phase, WorldModel};
+
+/// Why an off-loop copy stopped. Never a verdict: the merge faults.
+#[derive(Debug)]
+pub enum OffLoopError {
+    /// The physics refused to copy or rebuild its state.
+    Physics(PhysicsError),
+    /// The frame couldn't be stepped: a scripted world with no runner.
+    NotStepped(Frame),
+}
+
+impl From<PhysicsError> for OffLoopError {
+    fn from(e: PhysicsError) -> Self {
+        OffLoopError::Physics(e)
+    }
+}
+
+/// One stepping copy of the world, off the live loop.
+pub struct OffLoop<W: WorldModel + Clone> {
+    r: ReplicaImpl<W>,
+    /// The frame being stepped, once its first entry is applied.
+    open: Option<FrameStep>,
+    /// The root of the latest cut frame reached, with that frame.
+    root: Option<(Frame, Hash)>,
+}
+
+impl<W: WorldModel + Clone> OffLoop<W> {
+    /// A copy of `live`'s present, at its frame, stepping its scripts with `runner` (a fork of the live runner over
+    /// the same modules, pe-replica's `LogicRunner::fork`; `None` for a world without scripts).
+    pub fn of_present(live: &ReplicaImpl<W>, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
+        Ok(OffLoop { r: live.copy_present(runner)?, open: None, root: None })
+    }
+
+    /// A second copy at the same frame (`O` and `W` from one restore). Only between frames.
+    pub fn fork(&self, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
+        assert!(self.open.is_none(), "fork between frames only");
+        Ok(OffLoop { r: self.r.copy_present(runner)?, open: None, root: self.root })
+    }
+
+    /// The frame this copy steps next.
+    pub fn frame(&self) -> Frame {
+        self.r.next_frame()
+    }
+
+    /// An entry's phase: entries of a frame apply by phase, then in agreed order.
+    pub fn phase(e: &SignedEntry) -> Phase {
+        W::phase(e)
+    }
+
+    /// Applies one entry in the current frame, after the frame's earlier ones (apply order), with its physics effects.
+    pub fn apply(&mut self, e: &SignedEntry) -> Result<Outcome, OffLoopError> {
+        if self.open.is_none() {
+            self.open = Some(self.r.begin_frame(false).ok_or(OffLoopError::NotStepped(self.r.next_frame()))?);
+        }
+        let acc = self.open.as_mut().expect("opened above");
+        Ok(self.r.apply_one(acc, e, false))
+    }
+
+    /// Steps physics and scripts to the next frame. Returns the root if that frame is a cut frame.
+    pub fn end_frame(&mut self) -> Result<Option<Hash>, OffLoopError> {
+        let acc = match self.open.take() {
+            Some(acc) => acc,
+            None => self.r.begin_frame(false).ok_or(OffLoopError::NotStepped(self.r.next_frame()))?,
+        };
+        let root = self.r.finish_frame(acc, false);
+        self.r.clear_scratch_records();
+        if let Some(h) = root {
+            self.root = Some((self.r.next_frame(), h));
+        }
+        Ok(root)
+    }
+
+    /// The root of the latest cut frame this copy reached, with that frame.
+    pub fn root(&self) -> Option<(Frame, Hash)> {
+        self.root
+    }
+
+    /// The faults this copy's steps counted (each a physics or world refusal that live counts too).
+    pub fn faults(&self) -> u64 {
+        self.r.faults()
+    }
+
+    /// The replica this copy steps, for reads.
+    pub fn replica(&self) -> &ReplicaImpl<W> {
+        &self.r
+    }
+}
+
+/// `O` just before an entry (pe-diverge's `Line::Snapshot`): what a put-back copies from (9.3).
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    /// The world, a copy-on-write clone taken before the entry applied (after the frame's earlier entries).
+    pub world: World,
+    /// The linear and angular velocity, as they were before the entry, of each body its reads name that the physics
+    /// holds, by id. The entry's own effects reach physics after these are taken.
+    pub motion: BTreeMap<ObjectId, ([f32; 3], [f32; 3])>,
+}
+
+impl OffLoop<PeWorld> {
+    /// `O`'s recorded apply (pe-diverge's `Line::apply_recorded`): [`Self::apply`], with the entry's read set and the
+    /// [`Snapshot`] of `O` just before it. The reads are the world apply's own: recording stops before its effects are
+    /// derived, and the watch for a predicted commit reads nothing of the store.
+    pub fn apply_recorded(&mut self, e: &SignedEntry) -> Result<(Outcome, Vec<Read>, Snapshot), OffLoopError> {
+        if self.open.is_none() {
+            self.open = Some(self.r.begin_frame(false).ok_or(OffLoopError::NotStepped(self.r.next_frame()))?);
+        }
+        let world = self.r.world().world().clone();
+        self.r.world_mut().begin_recorded();
+        let (mut reads, mut motion) = (Vec::new(), BTreeMap::new());
+        let acc = self.open.as_mut().expect("opened above");
+        let outcome = self.r.apply_one_with(acc, e, false, |w, physics| {
+            reads = w.end_recorded();
+            for id in reads.iter().filter_map(Read::object) {
+                if physics.has_body(id)
+                    && let Ok(v) = physics.velocity(id)
+                {
+                    motion.insert(id, v);
+                }
+            }
+        });
+        Ok((outcome, reads, Snapshot { world, motion }))
+    }
+}

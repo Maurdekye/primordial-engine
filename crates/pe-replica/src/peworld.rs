@@ -91,6 +91,10 @@ pub struct PeWorld {
     /// The meshes and hulls built from their blobs, by blob (crate::blobs): this machine's cache, never the world's,
     /// so it stays across rollbacks and restores too.
     shapes: BlobShapes,
+    /// S7 row 4b: while `Some`, the current apply's read set (9.3) is being recorded, and this holds what it read so
+    /// far. Set by [`Self::begin_recorded`] and taken by [`Self::end_recorded`]; recording stops before the apply's
+    /// effects are derived, so only the entry's own reads are in it. Not state.
+    recorded: Option<Vec<pe_world::Read>>,
 }
 
 /// The author's prediction of its own code commit (logic.md 6.2a's option (i); @coordinator-opus).
@@ -139,11 +143,33 @@ struct Prediction {
 
 impl PeWorld {
     pub fn new(world: World, domain: DomainId) -> PeWorld {
-        PeWorld { world, domain, predict: Predict::default(), shapes: BlobShapes::default() }
+        PeWorld { world, domain, predict: Predict::default(), shapes: BlobShapes::default(), recorded: None }
     }
 
     pub fn world(&self) -> &World {
         &self.world
+    }
+
+    /// S7 row 4b: records what the next apply reads (pe-world's read set), until [`Self::end_recorded`].
+    pub(crate) fn begin_recorded(&mut self) {
+        debug_assert!(self.recorded.is_none(), "one recorded apply at a time");
+        self.recorded = Some(Vec::new());
+        self.world.record_reads(true);
+    }
+
+    /// The reads recorded since [`Self::begin_recorded`]; recording ends.
+    pub(crate) fn end_recorded(&mut self) -> Vec<pe_world::Read> {
+        self.pause_recording();
+        self.recorded.take().unwrap_or_default()
+    }
+
+    /// Stops recording, keeping what was read: before an apply derives its effects, whose reads of the world after
+    /// the entry are not the entry's.
+    fn pause_recording(&mut self) {
+        if let Some(r) = self.recorded.as_mut() {
+            r.extend(self.world.take_reads());
+            self.world.record_reads(false);
+        }
     }
 
     /// The world, for trusted construction (genesis and tests) before the replica takes it.
@@ -169,7 +195,9 @@ impl PeWorld {
     /// `member` leaves at `entry` (its own `Leave`, or a `Remove` of it).
     fn leave_of(&mut self, member: MemberKey, entry: &SignedEntry) -> (Outcome, Effects) {
         let before = self.world.clone();
-        match self.world.leave(member, entry.id()) {
+        let left = self.world.leave(member, entry.id());
+        self.pause_recording();
+        match left {
             Ok(report) => {
                 // The leaver's player body goes after its hands (world-model.md 8.2): the replica's player for it goes
                 // at the next frame's player sync, as a hand's body does at the hand sync.
@@ -195,6 +223,7 @@ impl PeWorld {
                 } else {
                     self.world.apply_input(frame, entry)
                 };
+                self.pause_recording();
                 let effects = match outcome {
                     Outcome::Applied { .. } => effects(&before, &self.world, &footprint, &self.shapes),
                     _ => Effects::default(),
@@ -378,6 +407,7 @@ impl WorldModel for PeWorld {
 
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         let done = self.apply_entry(frame, entry);
+        self.pause_recording();
         self.watch(frame, entry, &done.0);
         done
     }

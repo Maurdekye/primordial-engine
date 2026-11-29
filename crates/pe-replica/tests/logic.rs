@@ -1275,6 +1275,48 @@ fn a_prediction_ended_without_a_decision_retracts_its_record() {
     assert_eq!((p.void, p.attested.len()), (None, 1), "still pending, the author's own attestation only");
 }
 
+/// Steps an off-loop copy (S7 row 4b) from its frame to `to` with `s`'s entries in apply order, and returns its root
+/// at each cut frame.
+fn step_copy(copy: &mut pe_replica::offloop::OffLoop<PeWorld>, s: &Source, to: u64) -> Vec<(u64, Hash)> {
+    use pe_replica::world::{WorldModel, apply_order};
+    let mut out = Vec::new();
+    while copy.frame().0 < to {
+        let entries = s.entries_at(copy.frame()).unwrap_or_default();
+        for e in apply_order(entries.iter(), <PeWorld as WorldModel>::phase) {
+            copy.apply(e).expect("applied");
+        }
+        if let Some(root) = copy.end_frame().expect("stepped") {
+            out.push((copy.frame().0, root));
+        }
+    }
+    out
+}
+
+/// S7 row 4b, piece 1 (@design-reviewer's P1): an off-loop copy forked mid-session while a script runs, stepping its
+/// own runner over the same modules (the runner keeps no state between frames outside the world, @logic-eng), has the
+/// live replica's root at every cut from the fork on. The script reads the `BodyState` rows a root writes, and the
+/// ball is deleted after the fork, so the copy steps a script's reads, writes and a world edit.
+#[test]
+fn an_off_loop_copy_forked_while_a_script_runs_has_the_live_root_at_every_cut() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut s = Source::default();
+    s.add(edit(&mut b, 33, vec![Op::Delete { id: Target::Existing(oid(BALL)) }]));
+    let state = || Box::new(Mover { holds: MODULE, reads_state: true });
+    let mut live = replica_of(scripted()).with_runner(state());
+    live.advance(Frame(13), &mut s);
+    let mut copy = pe_replica::offloop::OffLoop::of_present(&live, Some(state())).expect("a copy");
+    live.advance(Frame(48), &mut s);
+    let want: Vec<(u64, Hash)> = (16..=48).step_by(K as usize).map(|f| (f, roots_at(&mut live, f))).collect();
+    assert!(want[0].1 != want[1].1, "the roots move: {want:?}");
+    assert_eq!(step_copy(&mut copy, &s, 48), want);
+    assert_eq!((copy.faults(), live.faults()), (0, 0));
+}
+
+fn roots_at(r: &mut ReplicaImpl<PeWorld>, f: u64) -> Hash {
+    r.grid_root(Frame(f)).expect("a live root")
+}
+
 /// pe-logic's runner (the `logic` feature) on the lamp of logic.md appendix A, which the build service builds.
 #[cfg(feature = "logic")]
 mod lamp {
@@ -1520,6 +1562,25 @@ mod lamp {
             assert_eq!(r.script_counts().missing, 0);
             let identity = pe_logic::identity(&Settings::default(), &RunSettings::default());
             assert_eq!(r.runner_identity(), Some(pe_seams::RunnerIdentity(Bytes::from(identity))));
+        });
+    }
+
+    /// S7 row 4b, piece 1: an off-loop copy forked while the lamps blink, with a new runner holding the same module
+    /// (`LogicRunner::new` with the live one's settings, plus `insert`: what `LogicRunner::fork` does over a shared
+    /// module set, @logic-eng), has the live replica's root at every cut from the fork on, across the lamps' switches.
+    #[test]
+    fn an_off_loop_copy_forked_while_the_lamps_blink_has_the_live_root_at_every_cut() {
+        big_stack(|| {
+            let mut s = Source::default();
+            let mut live = replica_of(lit()).with_runner(Box::new(runner(true)));
+            live.advance(Frame(21), &mut s);
+            let mut copy =
+                pe_replica::offloop::OffLoop::of_present(&live, Some(Box::new(runner(true)))).expect("a copy");
+            live.advance(Frame(72), &mut s);
+            let want: Vec<(u64, Hash)> = (24..=72).step_by(K as usize).map(|f| (f, roots_at(&mut live, f))).collect();
+            assert_eq!(step_copy(&mut copy, &s, 72), want);
+            assert_eq!(LAMPS.map(|n| intensity(copy.replica(), n)), LAMPS.map(|n| intensity(&live, n)));
+            assert_eq!((copy.faults(), live.faults()), (0, 0));
         });
     }
 

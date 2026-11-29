@@ -172,6 +172,34 @@ struct Key<S> {
     stale: Option<Frame>,
 }
 
+/// What [`ReplicaImpl::step`]'s three parts carry between them for one frame ([`ReplicaImpl::begin_frame`],
+/// [`ReplicaImpl::apply_one`], [`ReplicaImpl::finish_frame`]).
+pub(crate) struct FrameStep {
+    f: Frame,
+    resimulated: bool,
+    probe: bool,
+    reads: Option<PhysicsReads>,
+    step_t: Option<std::time::Instant>,
+    stage: costs::Stages,
+    root_ns: u64,
+    scan_ns: u64,
+    physics_ns: u64,
+    keyframe_ns: u64,
+    digest_ns: u64,
+    t_entries: Option<std::time::Instant>,
+    /// The entries applied, in apply order.
+    ids: Vec<EntryRef>,
+    /// The bodies the local member's own entries interacted with in this frame (3.4).
+    mine: Vec<ObjectId>,
+    /// Track R's observer (`ReplicaImpl::reach`): on for a live step with an observer, and whether it shadows.
+    observe: bool,
+    shadowing: bool,
+    /// Each entry's identity, outcome and touched bodies, with the author whose hands and player it adds.
+    seen: Vec<(reach_probe::Seen, Option<MemberKey>)>,
+    /// The shadow's operations, as the physics takes them.
+    shadow_ops: Vec<reach_probe::ShadowOp>,
+}
+
 /// A held root: the state at a cut with exactly its entries, kept apart from the ring.
 struct Held<S> {
     frame: Frame,
@@ -662,6 +690,48 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// The replica with its script runner (crate::logic): without one it refuses to step a world with scripts.
+    /// S7 row 4b: an owned copy of this replica's present, for the off-loop copy ([`crate::offloop::OffLoop`]): the
+    /// world model's state (copy-on-write), a new physics world built from this one's canonical transfer (as a
+    /// joiner's is), the same settings, and `runner`. No history: its ring holds only a frame-0 key of no use, and it
+    /// never rolls back. Its frame and stale rows are this replica's.
+    pub(crate) fn copy_present(&self, runner: Option<Box<dyn ScriptRunner>>) -> Result<ReplicaImpl<W>, PhysicsError>
+    where
+        W: Clone,
+    {
+        let saved = self.world.save();
+        let transfer = self.physics.save_transfer()?;
+        let mut r = ReplicaImpl::new(self.world.clone(), self.config.clone())?;
+        let settings = r.world.settings();
+        let config = physics_config(r.config.physics, &settings, settings.rate)?;
+        r.physics = PhysicsWorld::from_transfer(config, &transfer, &transfer.check_hash())?;
+        // `new` took a root at frame 0, which writes the physics rows into the world: put the world back as it was.
+        r.world.restore(&saved);
+        r.frame = self.frame;
+        r.reached = self.frame;
+        r.stale_rows = self.stale_rows;
+        r.runner = runner;
+        Ok(r)
+    }
+
+    /// The world model, for the off-loop copy's recorded apply (S7 row 4b). Never between an apply and its effects.
+    pub(crate) fn world_mut(&mut self) -> &mut W {
+        &mut self.world
+    }
+
+    /// The frame this replica steps next (S7 row 4b's off-loop copy).
+    pub(crate) fn next_frame(&self) -> Frame {
+        self.frame
+    }
+
+    /// The scratch records a step with `live = false` keeps, cleared (S7 row 4b: the off-loop copy reads none).
+    pub(crate) fn clear_scratch_records(&mut self) {
+        self.scratch_records.clear();
+        self.scratch_events.clear();
+        self.scratch_acts.clear();
+        self.scratch_hits.clear();
+        self.scratch_checks.clear();
+    }
+
     pub fn with_runner(mut self, runner: Box<dyn ScriptRunner>) -> Self {
         self.runner = Some(runner);
         self
@@ -906,6 +976,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// the ids they stepped, their roots and keyframes; a scratch frame (a root at a cut computed off the live
     /// history) records nothing. Returns the root if the next frame is a cut frame.
     fn step(&mut self, entries: &[&SignedEntry], live: bool) -> Option<Hash> {
+        let mut acc = self.begin_frame(live)?;
+        for e in apply_order(entries.iter().copied(), W::phase) {
+            self.apply_one(&mut acc, e, live);
+        }
+        self.finish_frame(acc, live)
+    }
+
+    /// The start of [`Self::step`]: `None` when the frame is not stepped (a scripted world with no runner). Row 4b's
+    /// off-loop copy calls the three parts itself, one entry at a time, in the same order.
+    pub(crate) fn begin_frame(&mut self, live: bool) -> Option<FrameStep> {
         let f = self.frame;
         // A world with scripts needs a runner (crate::logic). Without one the frame is not stepped: nothing changes,
         // and each stop counts one fault. A frame's own entries never make a script run in it: a code commit is pending
@@ -924,49 +1004,80 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let resimulated = f < self.reached;
         // The replay costs (crate::costs), only with a probe: what the physics reads in this step, and its timers.
         let probe = self.costs.is_some();
-        let mut reads = probe.then(PhysicsReads::new);
+        let reads = probe.then(PhysicsReads::new);
         let step_t = probe.then(std::time::Instant::now);
-        let (mut root_ns, mut scan_ns, mut physics_ns, mut keyframe_ns, mut digest_ns) = (0u64, 0u64, 0u64, 0u64, 0u64);
-        // The rest of the step's stages (crate::costs::Stages), each less the timed parts inside it.
-        let mut stage = costs::Stages::default();
-        let at = || probe.then(std::time::Instant::now);
-        let (t_entries, d_entries) = (at(), digest_ns);
+        let t_entries = probe.then(std::time::Instant::now);
         if !pe_core::fpenv::check_and_reset() {
             self.counters.fp_resets += 1;
         }
-        let mut ids = Vec::with_capacity(entries.len());
         // Track R's observer: each entry's identity, outcome and touched bodies (the authors' hands and players are
         // added once the frame's hand rows are read).
         let observe = self.reach.is_some() && live;
-        let mut seen: Vec<(reach_probe::Seen, Option<MemberKey>)> = Vec::new();
-        let mut shadow_ops: Vec<reach_probe::ShadowOp> = Vec::new();
-        let shadow_skip: Option<reach_probe::ShadowSkip> = None;
         let shadowing = observe && self.reach.as_ref().is_some_and(|o| o.shadowing());
-        // The bodies the local member's own entries interacted with in this frame (3.4).
-        let mut mine: Vec<ObjectId> = Vec::new();
-        for e in apply_order(entries.iter().copied(), W::phase) {
+        Some(FrameStep {
+            f,
+            resimulated,
+            probe,
+            reads,
+            step_t,
+            // The rest of the step's stages (crate::costs::Stages), each less the timed parts inside it.
+            stage: costs::Stages::default(),
+            root_ns: 0,
+            scan_ns: 0,
+            physics_ns: 0,
+            keyframe_ns: 0,
+            digest_ns: 0,
+            t_entries,
+            ids: Vec::new(),
+            mine: Vec::new(),
+            observe,
+            shadowing,
+            seen: Vec::new(),
+            shadow_ops: Vec::new(),
+        })
+    }
+
+    /// One entry of [`Self::step`], in apply order ([`apply_order`]), with its physics effects.
+    pub(crate) fn apply_one(&mut self, acc: &mut FrameStep, e: &SignedEntry, live: bool) -> Outcome {
+        self.apply_one_with(acc, e, live, |_, _| {})
+    }
+
+    /// [`Self::apply_one`], calling `between` once the world model has applied the entry and before its effects reach
+    /// physics (S7 row 4b: `O`'s recorded apply takes the entry's reads there, and the motion of the bodies they name
+    /// as it was before the entry).
+    pub(crate) fn apply_one_with(
+        &mut self,
+        acc: &mut FrameStep,
+        e: &SignedEntry,
+        live: bool,
+        between: impl FnOnce(&mut W, &PhysicsWorld),
+    ) -> Outcome {
+        let f = acc.f;
+        {
             let (outcome, fx) = self.world.apply(f, e);
-            if observe {
+            between(&mut self.world, &self.physics);
+            if acc.observe {
                 let mut touched: BTreeSet<ObjectId> = fx.changed.iter().map(|c| c.0).collect();
                 touched.extend(fx.pushes.iter().map(|p| p.object));
                 touched.extend(fx.throws.iter().map(|t| t.object));
                 touched.extend(fx.grabs.iter().copied());
                 let hands_of = (e.entry.class == pe_seams::Class::Input).then_some(e.entry.author);
                 let o = reach_probe::hash_of(&(&outcome, &fx));
-                seen.push((reach_probe::Seen { entry: e.id(), outcome: o, touched }, hands_of));
+                acc.seen.push((reach_probe::Seen { entry: e.id(), outcome: o, touched }, hands_of));
                 // As the physics takes them below: the entry's body changes, then its pushes, then its throws.
-                if shadowing && !fx.changed.is_empty() {
-                    shadow_ops.push(self.shadow_reconcile(&fx.changed));
+                if acc.shadowing && !fx.changed.is_empty() {
+                    acc.shadow_ops.push(self.shadow_reconcile(&fx.changed));
                 }
-                shadow_ops.extend(fx.pushes.iter().copied().map(reach_probe::ShadowOp::Push));
-                shadow_ops.extend(fx.throws.iter().copied().map(reach_probe::ShadowOp::Throw));
+                acc.shadow_ops.extend(fx.pushes.iter().copied().map(reach_probe::ShadowOp::Push));
+                acc.shadow_ops.extend(fx.throws.iter().copied().map(reach_probe::ShadowOp::Throw));
             }
             if self.config.local == Some(e.entry.author) {
-                mine.extend(fx.pushes.iter().map(|p| p.object));
-                mine.extend(fx.throws.iter().map(|t| t.object));
-                mine.extend(&fx.grabs);
+                acc.mine.extend(fx.pushes.iter().map(|p| p.object));
+                acc.mine.extend(fx.throws.iter().map(|t| t.object));
+                acc.mine.extend(&fx.grabs);
             }
             let id = e.id();
+            let returned = outcome.clone();
             let record = StepRecord { entry: id, author: e.entry.author, class: e.entry.class, frame: f, outcome };
             if live {
                 self.outcomes.insert(id, (f, record.outcome.clone()));
@@ -974,11 +1085,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             } else {
                 self.scratch_records.insert(id, (record, Seen::of(e)));
             }
-            ids.push(id);
-            if let Some(r) = reads.as_mut().filter(|_| !fx.is_empty()) {
+            acc.ids.push(id);
+            if let Some(r) = acc.reads.as_mut().filter(|_| !fx.is_empty()) {
                 let t = std::time::Instant::now();
                 r.add(0, &fx);
-                digest_ns += costs::since(t);
+                acc.digest_ns += costs::since(t);
             }
             if !fx.is_empty() {
                 let done = bodies::reconcile(&self.world, &mut self.physics, self.origin, &fx.changed);
@@ -992,8 +1103,36 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     self.faults += u64::from(hands::throw(&mut self.physics, t, self.dt).is_err());
                 }
             }
+            returned
         }
-        stage.entries = t_entries.map_or(0, costs::since).saturating_sub(digest_ns - d_entries);
+    }
+
+    /// The rest of [`Self::step`] once its entries are applied: logic, players, hands, physics, write-back, the
+    /// frame's end and its root. Returns the root if the next frame is a cut frame.
+    pub(crate) fn finish_frame(&mut self, acc: FrameStep, live: bool) -> Option<Hash> {
+        let FrameStep {
+            f,
+            resimulated,
+            probe,
+            mut reads,
+            step_t,
+            mut stage,
+            mut root_ns,
+            mut scan_ns,
+            mut physics_ns,
+            mut keyframe_ns,
+            mut digest_ns,
+            t_entries,
+            ids,
+            mine,
+            observe,
+            shadowing,
+            mut seen,
+            mut shadow_ops,
+        } = acc;
+        let shadow_skip: Option<reach_probe::ShadowSkip> = None;
+        let at = || probe.then(std::time::Instant::now);
+        stage.entries = t_entries.map_or(0, costs::since).saturating_sub(digest_ns);
         let t_logic = at();
         let mut events = Vec::new();
         // E3: a scripted world's scripts may read `BodyState` rows. Where a re-step left the newest grid frame's rows

@@ -22,6 +22,7 @@ pub mod drive;
 pub mod hands;
 pub mod logic;
 pub mod mock;
+pub mod offloop;
 pub mod peworld;
 pub mod players;
 pub mod reach;

@@ -1,0 +1,220 @@
+//! S7 row 4b, piece 1: the off-loop copy ([`pe_replica::offloop::OffLoop`]) steps exactly as the live replica does
+//! (@design-reviewer's P1 on plan v1). A copy forked at frame f, fed the same entries in apply order, must have the
+//! live replica's root at every cut frame from f on. Two copies agreeing with each other is not enough: both could
+//! drift from live in the same way, if the copy missed any solver state (warm starts, contacts, islands, sleep).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pe_replica::mock::MockClock;
+use pe_replica::offloop::OffLoop;
+use pe_replica::world::{WorldModel, apply_order};
+use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{
+    Class, DomainId, EntrySource, FinalCut, Frame, HostTime, MemberKey, ObjectId, Pos, Replica, SignedEntry,
+};
+use pe_sim::Transform;
+use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+use pe_world::{BlobStore, GENESIS, World, perm};
+
+const K: u64 = 8;
+const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_234_567_891) };
+
+fn oid(n: u128) -> ObjectId {
+    ObjectId::from_u128(n)
+}
+
+fn pos(x: f64, y: f64, z: f64) -> Pos {
+    Pos::ORIGIN.checked_add(pe_seams::Offset([x, y, z])).expect("in range")
+}
+
+fn row<T: pe_sim::Component>(v: T) -> Row {
+    Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
+}
+
+fn keys() -> TestKeys {
+    TestKeys::new(5, 2)
+}
+
+/// Genesis: a static floor (1), and an editor (key 0).
+fn genesis() -> World {
+    let mut w = World::new(1, BlobStore::default());
+    w.set_member(keys().key(0), perm::EDIT);
+    w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
+    w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
+    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
+    w.insert(oid(1), Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() })
+        .expect("floor shape");
+    w
+}
+
+/// Balls dropped by edits: two that settle on the floor before the fork, then three onto them and each other after
+/// it, so the copy steps resting contacts, warm-started impulses and new collisions.
+fn scene() -> Vec<SignedEntry> {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut drop = |at: u64, x: f64, y: f64, r: f32| {
+        let ball = vec![
+            row(Transform::at(pos(x, y, 0.0))),
+            row(Body {
+                kind: body_kind::DYNAMIC,
+                friction: 0.6,
+                gravity_scale: 1.0,
+                may_sleep: 1,
+                grabbable: 1,
+                ..Body::default()
+            }),
+            row(Shape { kind: shape_kind::SPHERE, density: 800.0, size: [r, 0.0, 0.0], ..Shape::default() }),
+        ];
+        let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: ball }];
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        b.next(Class::Edit, Frame(at), Bytes::from(tx.encode()))
+    };
+    vec![
+        drop(2, 0.0, 1.0, 0.25),
+        drop(5, 0.6, 2.0, 0.25),
+        drop(40, 0.1, 2.5, 0.2),
+        drop(41, 0.5, 3.0, 0.3),
+        drop(60, 0.3, 4.0, 0.25),
+    ]
+}
+
+/// Agreement's stand-in: entries by frame, in a fixed order; nothing is trimmed.
+#[derive(Default)]
+struct Source {
+    entries: BTreeMap<Frame, Vec<SignedEntry>>,
+    changed: Option<Frame>,
+}
+
+impl Source {
+    fn add(&mut self, e: SignedEntry) {
+        let f = e.entry.stamp;
+        let at = self.entries.entry(f).or_default();
+        at.push(e);
+        at.sort_by_key(|e| (e.entry.chain, e.entry.seq));
+        self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
+    }
+}
+
+impl EntrySource for Source {
+    fn final_cut(&self) -> Option<&FinalCut> {
+        None
+    }
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(0)
+    }
+    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        self.changed.take()
+    }
+}
+
+fn replica() -> ReplicaImpl<PeWorld> {
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config).expect("a replica")
+}
+
+/// Steps `copy` from its frame to `to` with `s`'s entries, in apply order, and returns its root at each cut frame.
+fn step_copy(copy: &mut OffLoop<PeWorld>, s: &Source, to: u64) -> Vec<(u64, pe_seams::Hash)> {
+    let mut roots = Vec::new();
+    while copy.frame().0 < to {
+        let f = copy.frame();
+        let entries = s.entries_at(f).unwrap_or_default();
+        for e in apply_order(entries.iter(), <PeWorld as WorldModel>::phase) {
+            copy.apply(e).expect("applied");
+        }
+        if let Some(root) = copy.end_frame().expect("stepped") {
+            roots.push((copy.frame().0, root));
+        }
+    }
+    roots
+}
+
+#[test]
+fn a_copy_forked_mid_session_has_the_live_root_at_every_cut() {
+    let mut s = Source::default();
+    scene().into_iter().for_each(|e| s.add(e));
+    let mut live = replica();
+    live.advance(Frame(24), &mut s);
+    assert_eq!(live.faults(), 0);
+    // Forked at 24, with the first two balls at rest on the floor.
+    let mut copy = OffLoop::of_present(&live, None).expect("a copy");
+    assert_eq!(copy.frame(), Frame(24));
+    live.advance(Frame(96), &mut s);
+    let want: Vec<(u64, pe_seams::Hash)> =
+        (32..=96).step_by(K as usize).map(|f| (f, live.grid_root(Frame(f)).expect("a live root"))).collect();
+    assert!(want.windows(2).all(|w| w[0].1 != w[1].1), "the roots move: {want:?}");
+    let got = step_copy(&mut copy, &s, 96);
+    assert_eq!(got, want, "the copy's roots are live's at every cut from the fork on");
+    assert_eq!(copy.faults(), 0);
+    assert_eq!(live.faults(), 0);
+}
+
+#[test]
+fn a_fork_of_a_copy_has_the_live_root_at_every_cut() {
+    let mut s = Source::default();
+    scene().into_iter().for_each(|e| s.add(e));
+    let mut live = replica();
+    live.advance(Frame(16), &mut s);
+    let mut copy = OffLoop::of_present(&live, None).expect("a copy");
+    // The copy steps to 43, between the two drops at 40 and 41 and the one at 60, then forks.
+    step_copy(&mut copy, &s, 43);
+    let mut fork = copy.fork(None).expect("a fork");
+    assert_eq!(fork.frame(), Frame(43));
+    live.advance(Frame(104), &mut s);
+    let want: Vec<(u64, pe_seams::Hash)> =
+        (48..=104).step_by(K as usize).map(|f| (f, live.grid_root(Frame(f)).expect("a live root"))).collect();
+    assert_eq!(step_copy(&mut fork, &s, 104), want, "the fork's roots are live's");
+    assert_eq!(step_copy(&mut copy, &s, 104), want, "and so are the copy's it was forked from");
+}
+
+/// The minimal recorded apply (`O`'s, pe-diverge's `Line::apply_recorded`): it steps exactly as the plain apply does,
+/// so a copy applying every entry recorded keeps the live root at every cut. Its snapshot is the world just before the
+/// entry, and its reads are not empty for an edit.
+#[test]
+fn a_recorded_apply_steps_as_the_plain_one_and_snapshots_the_world_before_the_entry() {
+    let mut s = Source::default();
+    scene().into_iter().for_each(|e| s.add(e));
+    let mut live = replica();
+    live.advance(Frame(24), &mut s);
+    let mut copy = OffLoop::of_present(&live, None).expect("a copy");
+    live.advance(Frame(96), &mut s);
+    let want: Vec<(u64, pe_seams::Hash)> =
+        (32..=96).step_by(K as usize).map(|f| (f, live.grid_root(Frame(f)).expect("a live root"))).collect();
+    let (mut got, mut recorded) = (Vec::new(), 0);
+    while copy.frame().0 < 96 {
+        let f = copy.frame();
+        let entries = s.entries_at(f).unwrap_or_default();
+        for e in apply_order(entries.iter(), <PeWorld as WorldModel>::phase) {
+            let before = copy.replica().world().world().root();
+            let (outcome, reads, snap) = copy.apply_recorded(e).expect("applied");
+            assert!(matches!(outcome, pe_seams::Outcome::Applied { .. }), "{outcome:?}");
+            assert_eq!(snap.world.root(), before, "the snapshot is the world before the entry");
+            assert_ne!(copy.replica().world().world().root(), before, "the entry changed the world");
+            assert!(!reads.is_empty(), "an edit reads the store");
+            assert!(snap.motion.keys().all(|id| copy.replica().physics().has_body(*id)));
+            recorded += 1;
+        }
+        if let Some(root) = copy.end_frame().expect("stepped") {
+            got.push((copy.frame().0, root));
+        }
+    }
+    assert_eq!(recorded, 3, "the drops at 40, 41 and 60");
+    assert_eq!(got, want, "recording changes nothing the copy computes");
+    assert_eq!(copy.faults(), 0);
+}
