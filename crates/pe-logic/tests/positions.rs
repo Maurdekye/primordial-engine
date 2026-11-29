@@ -66,6 +66,7 @@ fn registry_for(m: &Manifest) -> (Registry, Vec<String>, Vec<ComponentId>) {
     let ids: Vec<ComponentId> =
         (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
     let mut registry = pe_world::components::engine_registry();
+    registry.register_type::<pe_world::components::Player>().unwrap();
     registry.register(ComponentDesc::new(TAG, "pe.tag", Vec::new()).unwrap()).unwrap();
     for (c, &id) in own.iter().zip(&ids) {
         registry.register(run::component_desc(c, id).unwrap()).unwrap();

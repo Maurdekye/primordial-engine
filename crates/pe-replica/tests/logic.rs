@@ -1659,14 +1659,28 @@ mod lamp {
             let id_of = |name: &str| components.iter().find(|d| d.name() == name).unwrap().id();
             let (nearby, target) = (id_of("Nearby"), id_of("Target"));
 
-            let mut world = floor_and_ball();
+            let line = LineId(Hash([1; 32]));
+            let mut world = pe_world::preset::plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
             let keys = keys();
-            let mut author = EntryBuilder::new(&keys, 0);
+            world.set_member(keys.key(0), perm::EDIT);
+            world.create(oid(BALL), None, MemberKey([1; 32]), GENESIS).unwrap();
+            world.insert(oid(BALL), Transform::at(pos(0.0, 1.0, 0.0))).unwrap();
+            world.insert(oid(BALL), Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).unwrap();
+            world
+                .insert(
+                    oid(BALL),
+                    Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() },
+                )
+                .unwrap();
+            let mut author = EntryBuilder::on_line(&keys, 0, line);
             let commit = tx(vec![
                 Op::Register { components },
                 Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), module, 0),
             ]);
-            applied(&world.apply_edit(Frame(0), &author.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
+            let entry = author.next(Class::Edit, Frame(0), Bytes::from(commit.encode()));
+            let e = &entry.entry;
+            let asset = pe_world::script::asset_created(e.line, e.author, e.chain, e.seq, 0);
+            applied(&world.apply_edit(Frame(0), &entry).0);
             assert_eq!(world.end_frame(Frame(0)).activated.len(), 1);
             for (id, x) in [(CENTRE, 0.0), (FIXED, 2.0)] {
                 world.create(oid(id), None, MemberKey([1; 32]), GENESIS).unwrap();
@@ -1709,7 +1723,7 @@ mod lamp {
             ordered.add(late.clone());
             expected.advance(Frame(16), &mut ordered);
             assert_eq!(count_sum(&expected), (1, 10));
-            assert_eq!(expected.world().world().modules()[&asset()].faulted, None);
+            assert_eq!(expected.world().world().modules()[&asset].faulted, None);
             let expected_roots = roots(&mut expected, 16);
             assert_eq!(expected_roots.len(), 3);
 
@@ -1722,7 +1736,7 @@ mod lamp {
                 let advanced = replica.advance(Frame(16), &mut source);
                 assert!(advanced.rolled_back_to.is_some_and(|f| f.0 <= 3), "{advanced:?}");
                 assert_eq!(count_sum(&replica), (1, 10));
-                assert_eq!(replica.world().world().modules()[&asset()].faulted, None);
+                assert_eq!(replica.world().world().modules()[&asset].faulted, None);
                 assert_eq!(roots(&mut replica, 16), expected_roots, "{workers} physics workers");
             }
         });
