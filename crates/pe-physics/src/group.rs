@@ -24,7 +24,8 @@ pub struct BodyGroup {
     pub statics: Vec<ObjectId>,
     /// Each of the image's joints: its key and kind.
     joints: Vec<(JointKey, JointKind)>,
-    /// The members' player states ([`PhysicsWorld::move_player`]), by object: group state, in the image and the hash.
+    /// The members' player states ([`PhysicsWorld::move_player`]), by object: group state, in the group's hash (each
+    /// body record's extra).
     players: Vec<(ObjectId, PlayerState)>,
     image: GroupImage,
 }
@@ -109,7 +110,10 @@ impl PhysicsWorld {
     }
 
     /// Puts `group` into this world, which must not hold any of its members but must hold its static bodies; then
-    /// keys every shape again.
+    /// keys every shape again. The members' player states come back with them. Two per-body values don't, being in no
+    /// image or hash: a player's ground report ([`PhysicsWorld::player_ground`]) is empty until its next move, and a
+    /// contact cap ([`PhysicsWorld::set_contact_cap`]) is unset, so a caller sets the caps again before stepping a
+    /// written-back hand group (pe-replica's hand sync sets every hand's cap each frame, before the step).
     pub fn insert_group(&mut self, group: &BodyGroup) -> Result<(), PhysicsError> {
         self.usable()?;
         if let Some(&m) = group.objects.iter().find(|m| self.bodies.contains_key(m)) {

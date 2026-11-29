@@ -10,10 +10,12 @@
 
 mod common;
 
+use box3d_rust::solver_set::AWAKE_SET;
+
 use common::{DT, splitmix64};
 use pe_physics::{
     BodyDesc, BodyKind, Digest, Geometry, GroupDigest, IdFreeClass as Class, JointDesc, JointKey, MoverInput, ObjectId,
-    PLAYER, PhysicsConfig, PhysicsWorld, Push, ShapeDesc, compose_physics_hash,
+    PLAYER, PhysicsConfig, PhysicsError, PhysicsWorld, Push, ShapeDesc, compose_physics_hash,
 };
 
 const SIDE: usize = 4;
@@ -601,7 +603,79 @@ fn a_group_written_back_with_its_player_hashes_and_steps_as_before() {
     for f in 200..320 {
         frame(&mut kept, f);
         frame(&mut written, f);
-        assert_eq!(written.physics_hash().unwrap(), kept.physics_hash().unwrap(), "frame {f}: the futures part");
+        assert_eq!(written.physics_hash().unwrap(), kept.physics_hash().unwrap(), "frame {f}: the futures diverge");
     }
     assert_eq!(written.pose(me).unwrap(), kept.pose(me).unwrap());
+}
+
+/// A group put back from its image (save, remove, insert: a put-back or any delete-then-restore by group), with its
+/// bodies in other slots, hashes as the world that never removed it and steps the same future (@vdw-physics's case).
+/// The other side: rebuilding one of its bodies from its pose and velocity alone (`add_body`) loses its contacts' warm
+/// start, its sleep time and its fat box, so the content differs, and the hash must differ too.
+#[test]
+fn a_group_put_back_in_other_slots_hashes_and_steps_as_if_never_removed() {
+    let config = PhysicsConfig::engine();
+    let (mut kept, mut put) = (world(config, Order::PileByPile, &[0]), world(config, Order::PileByPile, &[0]));
+    for f in 0..150 {
+        step(&mut kept, f, &[0], false);
+        step(&mut put, f, &[0], false);
+    }
+    let x = oid(0, 5);
+    let (touching, _) = put.group_of(&[x], true).unwrap();
+    assert!(touching.len() > 1, "the body touches others at the put-back");
+    let mut rebuilt =
+        PhysicsWorld::from_transfer(config, &put.save_transfer().unwrap(), &put.check_hash().unwrap()).unwrap();
+    rebuilt.set_canonical_rules(true);
+    assert_eq!(rebuilt.physics_hash().unwrap(), kept.physics_hash().unwrap(), "a transfer's copy hashes alike");
+
+    // The put-back: the group out, as many fillers in to take its slots, the group back in other slots, the fillers
+    // out (no step between, so they leave nothing behind).
+    let (members, _) = put.group_of(&[x], false).unwrap();
+    let group = put.save_group(&members).unwrap();
+    put.remove_group(&members).unwrap();
+    let fillers: Vec<ObjectId> = (0..members.len()).map(|k| ObjectId::from_u128(90_000 + k as u128)).collect();
+    for (k, &id) in fillers.iter().enumerate() {
+        put.add_body(id, &body(1, k % PER_PILE)).unwrap();
+    }
+    put.insert_group(&group).unwrap();
+    for &id in &fillers {
+        put.remove_body(id).unwrap();
+    }
+    assert_ne!(
+        put.body_id(x).map(|b| b.index1),
+        kept.body_id(x).map(|b| b.index1),
+        "the body came back in another slot"
+    );
+    assert_eq!(put.group_digests().unwrap(), kept.group_digests().unwrap(), "the groups after the put-back");
+    assert_eq!(put.physics_hash().unwrap(), kept.physics_hash().unwrap(), "the hash after the put-back");
+
+    // The rebuild from pose and velocity: content lost, so the hash differs.
+    let (pose, (v, w)) = (rebuilt.pose(x).unwrap(), rebuilt.velocity(x).unwrap());
+    rebuilt.remove_body(x).unwrap();
+    let mut d = body(0, 5);
+    (d.position, d.rotation, d.linear_velocity, d.angular_velocity) = (pose.position, pose.rotation, v, w);
+    rebuilt.add_body(x, &d).unwrap();
+    rebuilt.set_canonical_keys();
+    assert_ne!(rebuilt.physics_hash().unwrap(), kept.physics_hash().unwrap(), "a rebuild from pose and velocity");
+
+    for f in 150..450 {
+        step(&mut kept, f, &[0], false);
+        step(&mut put, f, &[0], false);
+        assert_eq!(put.physics_hash().unwrap(), kept.physics_hash().unwrap(), "frame {f}: the futures diverge");
+    }
+}
+
+/// An awake joint with no graph colour (a fault) is refused by the encoding, not a panic (@vdw-physics's N2).
+#[test]
+fn a_joint_whose_sim_is_missing_is_refused() {
+    let mut pw = world(PhysicsConfig::engine(), Order::PileByPile, &[0]);
+    step(&mut pw, 0, &[0], false);
+    assert!(pw.physics_hash().is_ok());
+    let j = pw.raw().joints.iter().position(|j| j.joint_id != -1 && j.set_index == AWAKE_SET).expect("an awake joint");
+    pw.raw_mut().joints[j].color_index = -1;
+    let refused = pw.physics_hash();
+    assert!(
+        matches!(refused, Err(PhysicsError::BadImage(why)) if why.contains("a joint whose sim")),
+        "refused by the joint-sim check: {refused:?}"
+    );
 }

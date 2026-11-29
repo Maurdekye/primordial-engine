@@ -80,6 +80,8 @@ pub enum EncodeError {
     BodyKey { body: i32 },
     /// A sleeping solver set holds other than one island (the encoding's groups assume one).
     SleepingSet { set: i32, islands: usize },
+    /// A joint's sim isn't where its set says: an awake joint with no graph colour, or a slot past its store.
+    JointSim { joint: i32 },
 }
 
 /// The groups of the world: each island's members, then each non-static body with no island, as body indices.
@@ -182,7 +184,7 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
     if keep(Class::Joint) {
         for j in world.joints.iter().filter(|j| j.joint_id != NULL_INDEX) {
             let (a, b) = (j.edges[0].body_id, j.edges[1].body_id);
-            let rec = joint_record(world, keys, &bkey, j.joint_id);
+            let rec = joint_record(world, keys, &bkey, j.joint_id)?;
             match owner(a, b) {
                 Some(g) => records[g].push(rec),
                 None => shared.push(rec),
@@ -192,14 +194,24 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
     // Islands.
     if keep(Class::Island) {
         for island in world.islands.iter().filter(|i| i.island_id != NULL_INDEX) {
-            let Some(&first) = island.bodies.first() else { continue };
+            // Every field, so a new one fails to compile here. Masked: its slots (set, local and its own id). Its
+            // members are the group's (`members`, hashed with the group); its contacts and joints are the group's
+            // records. What's left: the pending removals, and whether it sleeps.
+            let crate::island::Island {
+                set_index,
+                local_index: _,
+                island_id: _,
+                constraint_remove_count,
+                bodies,
+                contacts: _,
+                joints: _,
+            } = island;
+            let Some(&first) = bodies.first() else { continue };
             let g = group_of[first as usize];
             let mut buf = RecBuffer::new();
             buf.append_u8(Class::Island as u8);
-            // Its members are the group's (`members`, hashed with the group); its contacts and joints are the
-            // group's records. What's left: the pending removals, and whether it sleeps.
-            buf.append_i32(island.constraint_remove_count);
-            buf.append_bool(island.set_index == AWAKE_SET);
+            buf.append_i32(*constraint_remove_count);
+            buf.append_bool(*set_index == AWAKE_SET);
             records[g].push(buf.data);
         }
     }
@@ -304,9 +316,42 @@ fn shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
     let mut buf = record_buffer();
     buf.append_u8(Class::Shape as u8);
     put_shape_key(&mut buf, key);
-    // Masked: its id, body, neighbours on the body (its place is in the key), sensor slot, broad-phase proxy, debug
-    // name and generation. `ser_shape_scalars` writes `id` and the links; zeroed copies of the scalars stand in.
-    let mut masked = crate::shape::Shape {
+    // Every field, so a new one fails to compile here until it is written or masked. Masked: its id, body, neighbours
+    // on the body (its place is in the key), sensor slot, broad-phase proxy, debug name and generation; its canonical
+    // key (re-derived, never in the image); the user words (the image scrubs them).
+    let crate::shape::Shape {
+        id: _,
+        body_id: _,
+        prev_shape_id: _,
+        next_shape_id: _,
+        sensor_index: _,
+        proxy_key: _,
+        density,
+        explosion_scale,
+        aabb_margin,
+        aabb,
+        local_centroid,
+        material,
+        materials,
+        filter,
+        canonical_key: _,
+        user_data: _,
+        user_shape: _,
+        name_id: _,
+        generation: _,
+        flags,
+        geometry,
+    } = shape;
+    // `ser_shape_scalars` writes `id` and the links; a copy with them zeroed stands in.
+    let masked = crate::shape::Shape {
+        density: *density,
+        explosion_scale: *explosion_scale,
+        aabb_margin: *aabb_margin,
+        aabb: *aabb,
+        local_centroid: *local_centroid,
+        material: *material,
+        filter: *filter,
+        flags: *flags,
         id: 0,
         body_id: 0,
         prev_shape_id: 0,
@@ -317,21 +362,13 @@ fn shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
         generation: 0,
         ..Default::default()
     };
-    masked.density = shape.density;
-    masked.explosion_scale = shape.explosion_scale;
-    masked.aabb_margin = shape.aabb_margin;
-    masked.aabb = shape.aabb;
-    masked.local_centroid = shape.local_centroid;
-    masked.material = shape.material;
-    masked.filter = shape.filter;
-    masked.flags = shape.flags;
     sc::ser_shape_scalars(&mut buf, &masked, false);
     buf.append_i32(shape.shape_type() as i32);
-    buf.append_i32(shape.materials.len() as i32);
-    for m in &shape.materials {
+    buf.append_i32(materials.len() as i32);
+    for m in materials {
         buf.append_material(*m);
     }
-    sc::ser_geometry_content(&mut buf, &shape.geometry);
+    sc::ser_geometry_content(&mut buf, geometry);
     buf.append_aabb(world.fat_aabbs[s as usize]);
     let tree = &world.broad_phase.trees[crate::broad_phase::proxy_type(shape.proxy_key) as usize];
     let proxy = crate::broad_phase::proxy_id(shape.proxy_key);
@@ -445,7 +482,7 @@ fn contact_record(c: &crate::contact::Contact, ka: (u128, u32), kb: (u128, u32))
 
 /// A joint: its key, its bodies' keys, `Joint` with slots and links masked, and its sim with the solver's slots
 /// masked.
-fn joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Vec<u8> {
+fn joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Result<Vec<u8>, EncodeError> {
     let joint = &world.joints[j as usize];
     let mut buf = record_buffer();
     buf.append_u8(Class::Joint as u8);
@@ -462,15 +499,19 @@ fn joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Vec<u8
     }
     (masked.joint_id, masked.island_id, masked.island_index, masked.generation) = (0, 0, 0, 0);
     sj::ser_joint(&mut buf, &masked);
-    let sim = if joint.set_index == AWAKE_SET {
-        &world.constraint_graph.colors[joint.color_index as usize].joint_sims[joint.local_index as usize]
+    // An awake joint's sim is in its graph colour (the overflow colour is one); any other's is in its set.
+    let sims = if joint.set_index == AWAKE_SET {
+        usize::try_from(joint.color_index).ok().and_then(|c| world.constraint_graph.colors.get(c)).map(|c| &c.joint_sims)
     } else {
-        &world.solver_sets[joint.set_index as usize].joint_sims[joint.local_index as usize]
+        usize::try_from(joint.set_index).ok().and_then(|s| world.solver_sets.get(s)).map(|s| &s.joint_sims)
     };
+    let sim = sims
+        .and_then(|sims| usize::try_from(joint.local_index).ok().and_then(|l| sims.get(l)))
+        .ok_or(EncodeError::JointSim { joint: j })?;
     sj::ser_joint_sim(&mut buf, &masked_joint_sim(sim));
     buf.append_u32(extra.len() as u32);
     buf.append(&extra);
-    buf.data
+    Ok(buf.data)
 }
 
 /// A joint sim with its ids and the awake set's solver slots (`index_a`, `index_b`, rebuilt at each prepare) masked.

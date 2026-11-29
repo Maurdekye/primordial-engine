@@ -101,6 +101,9 @@ impl PhysicsWorld {
         encode(&self.world, &Keys { body: &body, body_extra: &body_extra, joint: &joint }, drop).map_err(|e| match e {
             EncodeError::BodyKey { .. } => PhysicsError::BadImage("id-free: a body without its own object"),
             EncodeError::SleepingSet { .. } => PhysicsError::BadImage("id-free: a sleeping set without one island"),
+            EncodeError::JointSim { .. } => {
+                PhysicsError::BadImage("id-free: a joint whose sim isn't where its set says")
+            }
         })
     }
 
