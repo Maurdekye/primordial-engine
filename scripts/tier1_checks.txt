@@ -60,11 +60,15 @@ check test
   why   the touched crates' own tests (unit, integration and doc tests, default features), never box3d-fork; every
   why   crate's when the root manifest (its profiles touch determinism), Cargo.lock (a dependency bump changes
   why   behaviour), the toolchain or a cargo configuration changes: 542 s warm, plus up to 609 s to rebuild the
-  why   test binaries (main 4bbc52ea). A touched crate's dependents are covered by the job's workspace check and
-  why   by tier 2. Refound plan 4.6; coordinator
+  why   test binaries (main 4bbc52ea). Other touched crates' dependents are covered by the job's workspace check
+  why   and by tier 2. Refound plan 4.6; coordinator
   when  crates/** Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml **/.cargo/config **/.cargo/config.toml
   all   Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml **/.cargo/config **/.cargo/config.toml
   skip  box3d-rust
+  why   A change to box3d-fork, pe-physics or pe-world also tests every member that depends on it, through any
+  why   chain: L1 (2026-11-29) changed box3d-fork and pe-physics, and pe-replica's tests, which only a dependent
+  why   runs, showed its red at landing (coordinator)
+  dependents box3d-rust pe-physics pe-world
   run   cargo test {crates} --locked
   expect ^test result: ok\.
 
