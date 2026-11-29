@@ -236,6 +236,10 @@ so a renamed or ignored test would otherwise pass). `scripts/tier1.sh` runs the 
   * `fmt`: `cargo fmt --all --check`, when a Rust file or a rustfmt configuration changes. It builds nothing.
   * `clippy`: `cargo clippy {crates} --all-targets --locked --no-deps -- -D warnings`. `--no-deps` keeps it to
     the touched crates: without it, clippy also lints the workspace members they depend on.
+  * `fork-as-dependency` (coordinator's ruling B, 2026-11-29): `cargo clippy -p box3d-rust --locked --no-deps --
+    -D warnings`, when `crates/box3d-fork/` changes. It lints the fork's lib, with the fork's own allow list,
+    as a dependent's clippy without `--no-deps` sees it, so a fork change can't break their clippy. C10 still
+    keeps the fork's tests, benches and formatting out of the gates.
   * `test`: `cargo test {crates} --locked`, the touched crates' unit, integration and doc tests, with default
     features; every crate's when the root manifest (its profiles touch determinism), `Cargo.lock` (a dependency
     bump changes behaviour), the toolchain pin or a cargo configuration changes. Every crate's tests take 542 s

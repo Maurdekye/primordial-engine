@@ -48,6 +48,14 @@ check clippy
   skip  box3d-rust
   run   cargo clippy {crates} --all-targets --locked --no-deps -- -D warnings
 
+check fork-as-dependency
+  why   box3d-fork's lib as its dependents' clippy sees it: a workspace crate's clippy without --no-deps lints the
+  why   fork's lib too (its own allow list in force), so a fork change that trips a lint breaks every pe-app
+  why   clippy (200d6096's type_complexity, 2026-11-29). The lib only: C10 still keeps the fork's tests and
+  why   benches, and its formatting, out of the gates (coordinator's ruling B)
+  when  crates/box3d-fork/**
+  run   cargo clippy -p box3d-rust --locked --no-deps -- -D warnings
+
 check test
   why   the touched crates' own tests (unit, integration and doc tests, default features), never box3d-fork; every
   why   crate's when the root manifest (its profiles touch determinism), Cargo.lock (a dependency bump changes
