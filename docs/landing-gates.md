@@ -211,11 +211,14 @@ so a renamed or ignored test would otherwise pass). `scripts/tier1.sh` runs the 
   folder holds a path that triggers the check. A path on the check's `all` lines (the toolchain pin, a cargo
   configuration, the root manifest and `Cargo.lock`, for clippy also a clippy configuration) makes it every
   member instead. The check's
-  `skip` packages are never included (box3d-fork, whose package is `box3d-rust`, by C10). When none is left, the
+  `skip` packages are never included (box3d-fork, whose package is `box3d-rust`, by C10). A touched member
+  named on the check's `dependents` line also brings in every member that depends on it, through any chain of
+  members, read from the dependency tables of their manifests (a `<name>.workspace = true` dependency
+  included, so `box3d-rust`, which the root patches to `crates/box3d-fork`, counts). When none is left, the
   check has nothing to run, which isn't a failure. A landing that drops a crate from the members while it
   changes files in the crate's folder fails, since no check would build them (removing the member together
-  with its folder is fine). A touched crate's dependents aren't tier 1's: the job's workspace check compiles
-  them, and tier 2 tests them.
+  with its folder is fine). Other touched crates' dependents aren't tier 1's: the job's workspace check
+  compiles them, and tier 2 tests them.
 * **No crate is exempt.** The coordinator's ruling allowed an exempt list that only shrinks, for
   crates that failed clippy when the check started. The census on main ff9be64b found none: every one of the 19
   crates passed `clippy --no-deps -- -D warnings` on its own, with no warning. So the table has no exempt list,
@@ -241,7 +244,8 @@ so a renamed or ignored test would otherwise pass). `scripts/tier1.sh` runs the 
     as a dependent's clippy without `--no-deps` sees it, so a fork change can't break their clippy. C10 still
     keeps the fork's tests, benches and formatting out of the gates.
   * `test`: `cargo test {crates} --locked`, the touched crates' unit, integration and doc tests, with default
-    features; every crate's when the root manifest (its profiles touch determinism), `Cargo.lock` (a dependency
+    features, plus the members that depend on a touched box3d-fork, pe-physics or pe-world (`dependents`,
+    coordinator 2026-11-29: L1's box3d and pe-physics change never ran pe-replica's tests); every crate's when the root manifest (its profiles touch determinism), `Cargo.lock` (a dependency
     bump changes behaviour), the toolchain pin or a cargo configuration changes. Every crate's tests take 542 s
     warm, plus up to 609 s to rebuild the test binaries (main 4bbc52ea, 3 jobs, idle priority).
   * `model-fast`: the agreement model's fast profile (`models/cuts/README.md`, about 2 minutes), when

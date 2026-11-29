@@ -14,7 +14,9 @@
 # matches no test can't pass).
 # A command may name {crates}. It becomes `-p <package>` for each workspace member (the members of the root
 # Cargo.toml, as the landing has them) whose folder holds a path that triggers the check, or for every member
-# when the diff touches a path on the check's `all` lines, less the check's `skip` packages. When none is left,
+# when the diff touches a path on the check's `all` lines, plus, for a touched member named on the check's
+# `dependents` line, every member that depends on it (through any chain of members, by the dependency tables of
+# their manifests), less the check's `skip` packages. When none is left,
 # the check has nothing to run.
 # The table and this script come from the base, like the gate's code (it hands over to the base's copy at once),
 # so a landing can't drop or skip a check it triggers; a change to either applies from the next landing. When the
@@ -60,13 +62,13 @@ else
   exit 0
 fi
 
-# parse_table <text>: reads a table. "check <name>" starts a check; "why", "when", "all", "needs", "skip", "run"
-# and "expect" lines belong to the last one. It fills names, whens, alls, needs, skips (packages,
-# space-separated), runs and expects. On an error it sets perr and returns 1.
+# parse_table <text>: reads a table. "check <name>" starts a check; "why", "when", "all", "needs", "skip",
+# "dependents", "run" and "expect" lines belong to the last one. It fills names, whens, alls, needs, skips and
+# dependents (packages, space-separated), runs and expects. On an error it sets perr and returns 1.
 pkgre='^[A-Za-z0-9_-]+$'
 parse_table() {
   local text=$1 n=-1 lineno=0 line key rest w
-  names=() whens=() alls=() needs=() skips=() runs=() expects=()
+  names=() whens=() alls=() needs=() skips=() dependents=() runs=() expects=()
   while IFS= read -r line || [ -n "$line" ]; do
     lineno=$((lineno + 1))
     line=${line%$'\r'}
@@ -80,7 +82,7 @@ parse_table() {
       for w in ${names[@]+"${names[@]}"}; do
         [ "$w" != "$1" ] || { perr="line $lineno: a second check named $1"; return 1; }
       done
-      n=$((n + 1)); names[n]=$1; whens[n]= alls[n]= needs[n]= skips[n]= runs[n]= expects[n]=
+      n=$((n + 1)); names[n]=$1; whens[n]= alls[n]= needs[n]= skips[n]= dependents[n]= runs[n]= expects[n]=
       continue
     fi
     [ $n -ge 0 ] || { perr="line $lineno: '$key' before the first 'check'"; return 1; }
@@ -95,13 +97,18 @@ parse_table() {
           [[ $w =~ $pkgre ]] || { perr="line $lineno: 'skip' takes package names, and '$w' isn't one"; return 1; }
         done
         skips[n]="${skips[n]} $*" ;;
+      dependents)
+        for w in "$@"; do
+          [[ $w =~ $pkgre ]] || { perr="line $lineno: 'dependents' takes package names, and '$w' isn't one"; return 1; }
+        done
+        dependents[n]="${dependents[n]} $*" ;;
       run)
         [ -z "${runs[n]}" ] || { perr="line $lineno: check ${names[n]} has two 'run' lines"; return 1; }
         runs[n]=$rest ;;
       expect)
         [ -z "${expects[n]}" ] || { perr="line $lineno: check ${names[n]} has two 'expect' lines"; return 1; }
         expects[n]=$rest ;;
-      *) perr="line $lineno: unknown keyword '$key' (check, why, when, all, needs, skip, run, expect)"; return 1 ;;
+      *) perr="line $lineno: unknown keyword '$key' (check, why, when, all, needs, skip, dependents, run, expect)"; return 1 ;;
     esac
   done <<< "$text"
   for w in ${names[@]+"${!names[@]}"}; do
@@ -109,8 +116,8 @@ parse_table() {
     [ -n "${runs[w]}" ] || { perr="check ${names[w]} has no 'run' line"; return 1; }
     case "${runs[w]}" in
       *'{crates}'*) ;;
-      *) [ -z "${alls[w]}${skips[w]}" ] ||
-           { perr="check ${names[w]}: 'all' and 'skip' need {crates} in its 'run' line"; return 1; } ;;
+      *) [ -z "${alls[w]}${skips[w]}${dependents[w]}" ] ||
+           { perr="check ${names[w]}: 'all', 'skip' and 'dependents' need {crates} in its 'run' line"; return 1; } ;;
     esac
   done
   return 0
@@ -168,6 +175,43 @@ read_members() {
   fi
 }
 
+# dep_names <member folder>: the packages the member's manifest depends on, one per line, from every dependency
+# table ([dependencies], [dev-dependencies], [build-dependencies], their [target.*.] forms and their
+# [dependencies.<name>] forms): a line's key, or its package = "..." when it renames one. A workspace dependency
+# (<name>.workspace = true) is its key too, so box3d-rust (a crates.io name the root patches to box3d-fork) counts.
+dep_names() {
+  git show "$sha:$1/Cargo.toml" 2> /dev/null | tr -d '\r' | awk '
+    /^[[:space:]]*\[/ {
+      h = $0; sub(/#.*/, "", h); gsub(/[[:space:]]/, "", h); dep = 0
+      if (h ~ /^\[(.*\.)?(dev-|build-)?dependencies\]$/) dep = 1
+      else if (h ~ /^\[(.*\.)?(dev-|build-)?dependencies\.[A-Za-z0-9_-]+\]$/) { k = h; sub(/^.*dependencies\./, "", k); sub(/\]$/, "", k); print k }
+      next
+    }
+    dep && /^[A-Za-z0-9_-]+/ {
+      l = $0; sub(/#.*/, "", l)
+      match(l, /^[A-Za-z0-9_-]+/); k = substr(l, RSTART, RLENGTH)
+      if (match(l, /package[[:space:]]*=[[:space:]]*"[^"]+"/)) { k = substr(l, RSTART, RLENGTH); sub(/^package[[:space:]]*=[[:space:]]*"/, "", k); sub(/"$/, "", k) }
+      print k
+    }'
+}
+
+# The members each member depends on (indexes into mdirs, space-separated), read once.
+mdeps=() dread=0
+read_deps() {
+  [ $dread = 0 ] || return 0
+  dread=1
+  local k j n list
+  for k in "${!mdirs[@]}"; do
+    list=$(dep_names "${mdirs[k]}") mdeps[k]=
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      for j in "${!mpkgs[@]}"; do
+        [ "$j" != "$k" ] && [ "${mpkgs[j]}" = "$n" ] && mdeps[k]="${mdeps[k]} $j"
+      done
+    done <<< "$list"
+  done
+}
+
 # expand <check index> <its triggering paths>: sets crates to the check's -p list, notes to how it was chosen
 # and the packages it leaves out, and orphans to the triggering paths that the landing still has in a folder
 # that is a member at the base but not in the landing (it changes a crate it drops from the workspace, so no
@@ -183,14 +227,38 @@ expand() {
     [ -z "$allhit" ] || all=1
   fi
   crates= notes=
+  local picked=() reach=() grew j r added=
   for k in "${!mdirs[@]}"; do
-    p=${mpkgs[k]} sel=$all
+    sel=$all
     if [ $sel = 0 ]; then
       while IFS= read -r g; do
         case "$g" in "${mdirs[k]}"/*) sel=1; break ;; esac
       done <<< "$paths"
     fi
-    [ $sel = 1 ] || continue
+    picked[k]=$sel reach[k]=0
+    # A touched member on the check's 'dependents' line takes every member that depends on it, through any chain.
+    [ $sel = 1 ] && case " ${dependents[i]} " in *" ${mpkgs[k]} "*) reach[k]=1 ;; esac
+  done
+  if [ -n "${dependents[i]}" ] && [ $all = 0 ]; then
+    read_deps
+    grew=1
+    while [ $grew = 1 ]; do
+      grew=0
+      for k in "${!mdirs[@]}"; do
+        [ "${reach[k]}" = 0 ] || continue
+        for j in ${mdeps[k]}; do
+          [ "${reach[j]}" = 1 ] || continue
+          reach[k]=1 grew=1
+          [ "${picked[k]}" = 1 ] || { picked[k]=1; added="$added ${mpkgs[k]}"; }
+          break
+        done
+      done
+    done
+    [ -z "$added" ] || notes="$notes; with the members that depend on ${dependents[i]# } (when touched):$added"
+  fi
+  for k in "${!mdirs[@]}"; do
+    p=${mpkgs[k]}
+    [ "${picked[k]}" = 1 ] || continue
     case " ${skips[i]} " in *" $p "*) notes="$notes; $p skipped"; continue ;; esac
     crates="$crates -p $p"
   done

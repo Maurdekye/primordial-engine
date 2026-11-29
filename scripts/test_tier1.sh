@@ -127,7 +127,7 @@ expect crates-leaves-out-skipped "$cskip" "$cbase" run 0 "expanded:-p pe-net-cry
 expect crates-nothing-left-to-run "$cnone" "$cbase" run 0 "crates: nothing to run: box3d-rust skipped" \
   "1 check\(s\) triggered: 0 passed, 0 failed, 1 with nothing to run" nomarker
 expect crates-all-line-means-every-member "$call" "$cbase" run 0 "every member, for a path on its 'all' lines" \
-  "expanded:-p pe-core -p pe-sim -p pe-physics .*-p pe-app:$" "!expanded:.*box3d-rust" marker
+  "expanded:-p pe-core -p pe-sim -p pe-physics .*-p pe-app( -p [a-z0-9-]+)*:$" "!expanded:.*box3d-rust" marker
 expect own-table-malformed-fails "$cbadown" "$cbase" run 1 \
   "landing's own scripts/tier1_checks.txt has an error.*unknown keyword 'exempt'" "expanded:-p pe-world:$" marker
 expect own-table-malformed-fails-listing-too "$cbadown" "$cbase" list 1 \
