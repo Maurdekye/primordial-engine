@@ -11,7 +11,7 @@ use pe_seams::{Class, Outcome, Reason, SignedEntry};
 use pe_sim::{Component, ComponentId, Transform};
 use pe_world::components::Name;
 use pe_world::edit::{Actor, Op, Precondition, Row, Target, Transaction};
-use pe_world::{BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, perm};
+use pe_world::{BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, WorldError, perm};
 
 fn oid(k: u128) -> ObjectId {
     ObjectId::from_u128(k)
@@ -470,4 +470,183 @@ fn a_delete_put_back_leaves_b_s_sibling_paint_and_unrelated_holds_alone() {
     );
     assert_eq!(claim(&w, 6), Some(six));
     assert_eq!((w.store().get::<Name>(oid(6)).copied(), w.store().get::<Transform>(oid(6)).copied()), (name6, pose6));
+}
+
+/// @harness-eng's model v4 case: B's copy W has C, under 1, which both copies have, with the id the others' final
+/// create gives it (W took that create in from B's log earlier). In O the create applies; in W it is `Exists`. The
+/// entry reads C directly (its existence) and 1's child list, so C is W-only both as a direct read and under a walked
+/// child list. It must be removed, not detached, so the create applies again in W.
+#[test]
+fn a_w_only_object_read_directly_and_under_a_walked_list_is_removed_not_detached() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let create = Op::Create { new: 0, parent: Target::Existing(oid(1)), index: Some(0), rows: vec![] };
+    let e = signed(&mut them, vec![], vec![plain(create)]);
+    let c = ObjectId::created(e.entry.line, keys().key(1), e.entry.chain, e.entry.seq, 0);
+    w.create(c, Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("C in W");
+    w.insert(c, Transform::local([0.0, 3.0, 0.0])).expect("transform");
+    let (reads, put) = merge(&mut o, &mut w, &e);
+    assert!(reads.contains(&Read::Exists(c)) && reads.contains(&Read::Children(oid(1))), "{reads:?}");
+    let put = put.expect("C's id is taken in W");
+    assert_eq!(put.detached, [], "removed, not detached");
+    assert_eq!(w.store().parent(c), Some(oid(1)));
+    assert_eq!(w.store().children(oid(1)).collect::<Vec<_>>(), o.store().children(oid(1)).collect::<Vec<_>>());
+    assert_eq!(w.store().get::<Transform>(c), o.store().get::<Transform>(c), "C is the create's, not W's");
+}
+
+/// The two-merge landing's orphan (@coordinator-opus's v4 M1 ruling): a root at its world pose, once.
+#[test]
+fn a_landing_orphan_becomes_a_root_at_its_world_pose() {
+    let mut w = base();
+    let pose = w.store().world_transform(oid(2));
+    let fp = w.make_root_keep_pose(oid(2)).expect("2 is live");
+    assert_eq!(fp.reparented, [(oid(2), true)]);
+    assert!(w.store().parent(oid(2)).is_none());
+    assert_eq!(w.store().world_transform(oid(2)), pose);
+    assert_eq!(w.make_root_keep_pose(oid(2)).expect("still live"), Footprint::default(), "a root stays");
+    assert!(w.make_root_keep_pose(oid(99)).is_err());
+}
+
+/// 1 (both copies) holds W2-only 7 > 8 > hand 9 > 10, and 7 > 11 > 12; 8 is held.
+fn landing_tree() -> World {
+    let mut w = base();
+    let owner = MemberKey([1; 32]);
+    for (id, parent) in [(7, 1), (8, 7), (9, 8), (10, 9), (11, 7), (12, 11)] {
+        w.create(oid(id), Some(oid(parent)), owner, GENESIS).expect("created");
+        w.insert(oid(id), Transform::local([0.0, 1.0, id as f64])).expect("transform");
+    }
+    let hand = pe_world::components::Hand { owner: keys().key(0), ..bytemuck::Zeroable::zeroed() };
+    w.insert(oid(9), hand).expect("a hand");
+    let held = Claim { hand: oid(9), member: keys().key(0), since: Frame(0), until: Frame(100) };
+    w.set_claim(oid(8), held).expect("8 held");
+    w
+}
+
+/// The coordinator's per-object rule: 7 and 8 joined before the delete and go, with their claim and no tombstone;
+/// 11's part joined after it and becomes a root, whole; the hand 9 under 8 is made a root and kept, whole.
+#[test]
+fn a_landing_destroys_the_set_roots_the_later_parts_and_keeps_the_hand() {
+    let mut w = landing_tree();
+    let poses = [9, 11].map(|i| w.store().world_transform(oid(i)));
+    let destroy = BTreeSet::from([oid(7), oid(8)]);
+    let (detached, fp) = w.settle_landing(&destroy, &[oid(11)]).expect("the sets fit");
+    assert_eq!(detached, [oid(9)]);
+    assert_eq!(fp.reparented, [(oid(11), true), (oid(9), true)], "roots first");
+    assert_eq!(fp.removed, [oid(7), oid(8)]);
+    assert!(!w.store().exists(oid(7)) && !w.store().exists(oid(8)));
+    assert!(w.tombstone(oid(7)).is_none() && w.tombstone(oid(8)).is_none(), "no entry deleted them");
+    assert_eq!(claim(&w, 8), None, "the claim goes with its object");
+    for (i, pose) in [9, 11].into_iter().zip(poses) {
+        assert!(w.store().parent(oid(i)).is_none());
+        assert_eq!(w.store().world_transform(oid(i)), pose);
+    }
+    assert_eq!((w.store().parent(oid(10)), w.store().parent(oid(12))), (Some(oid(9)), Some(oid(11))), "whole");
+    assert_eq!(w.store().children(oid(1)).collect::<Vec<_>>(), [oid(2), oid(3)]);
+    // A hand in the set is kept and made a root, not destroyed.
+    let mut w = landing_tree();
+    let (detached, fp) = w.settle_landing(&BTreeSet::from([oid(7), oid(8), oid(9)]), &[oid(11)]).expect("the sets fit");
+    assert_eq!(detached, [oid(9)]);
+    assert_eq!(fp.removed, [oid(7), oid(8)]);
+    assert_eq!(w.store().parent(oid(10)), Some(oid(9)));
+}
+
+/// @harness-eng's landing_depth case, with the depth limit 1: B made D under X, so B's nest of X under P was
+/// `TooDeep` in W only; main's final create under X is `TooDeep` in O and applies in W. Putting back X's parent link
+/// carries D past the limit, though the create never read D: D is detached, and the create is refused in W too.
+#[test]
+fn a_parent_link_put_back_that_carries_a_w_only_object_too_deep_detaches_it() {
+    let world = |x_under_p: bool| {
+        let mut w = World::new(1, BlobStore::default());
+        w.set_depth_limit(1);
+        for i in 0..2 {
+            w.set_member(keys().key(i), perm::EDIT);
+        }
+        let owner = MemberKey([1; 32]);
+        for (id, parent) in [(100, None), (101, x_under_p.then_some(100))] {
+            w.create(oid(id), parent.map(oid), owner, GENESIS).expect("created");
+            w.insert(oid(id), Transform::local([0.0, 1.0, 0.0])).expect("transform");
+        }
+        w
+    };
+    let mut o = world(true);
+    let mut w = world(false);
+    w.create(oid(102), Some(oid(101)), MemberKey([1; 32]), GENESIS).expect("D, B's");
+    w.insert(oid(102), Transform::local([0.0, 2.0, 0.0])).expect("transform");
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let create = Op::Create { new: 0, parent: Target::Existing(oid(101)), index: None, rows: vec![] };
+    let e = signed(&mut them, vec![], vec![plain(create)]);
+    let (_, put, theirs) = merge_any(&mut o, &mut w, &e);
+    assert!(matches!(theirs, Outcome::Refused { .. }), "TooDeep in O: {theirs:?}");
+    let put = put.expect("W applied it");
+    assert_eq!(put.detached, [oid(102)]);
+    assert_eq!(w.store().parent(oid(101)), Some(oid(100)), "X's parent link is O's");
+    assert_eq!(w.store().world_transform(oid(101)), o.store().world_transform(oid(101)), "X's pose is O's");
+    // D is detached at the world pose X's put-back records carry it to, as ruling A's detach is.
+    assert!(w.store().parent(oid(102)).is_none());
+    let x = w.store().world_transform(oid(101)).unwrap();
+    assert_eq!(w.store().world_transform(oid(102)).unwrap().pos, x.pos.checked_add(Offset([0.0, 2.0, 0.0])).unwrap());
+}
+
+/// @design-reviewer's L2: the top is the topmost object whose W parent isn't its O parent, here the shared Y that B
+/// moved under X, not the W-only D below it. Limit 2; B renamed X and moved Y under it, so main's final entry, which
+/// read X's object version, is stale in W only; putting back X's record nests X under P and takes D to depth 3.
+#[test]
+fn a_depth_detach_takes_the_shared_object_b_moved_not_only_w_only_ones() {
+    let world = |x_under_p: bool| {
+        let mut w = World::new(1, BlobStore::default());
+        w.set_depth_limit(2);
+        for i in 0..2 {
+            w.set_member(keys().key(i), perm::EDIT);
+        }
+        let owner = MemberKey([1; 32]);
+        for (id, parent) in [(100, None), (101, x_under_p.then_some(100)), (103, None)] {
+            w.create(oid(id), parent.map(oid), owner, GENESIS).expect("created");
+            w.insert(oid(id), Transform::local([0.0, 1.0, 0.0])).expect("transform");
+        }
+        w
+    };
+    let mut o = world(true);
+    let mut w = world(false);
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let (name, _) = rename_op(&w, 101, "B's");
+    let nest = Op::Reparent {
+        id: Target::Existing(oid(103)),
+        parent: Target::Existing(oid(101)),
+        index: None,
+        keep_world: true,
+    };
+    let mine = signed(&mut b, vec![], vec![(name, Some(b"B's".to_vec())), plain(nest)]);
+    assert!(matches!(w.apply_edit(Frame(1), &mine).0, Outcome::Applied { .. }));
+    w.create(oid(104), Some(oid(103)), MemberKey([1; 32]), GENESIS).expect("D, B's");
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let guard = Precondition::ObjectVersion { id: oid(101), is: GENESIS };
+    let e = signed(&mut them, vec![guard], vec![rename_op(&o, 100, "C's")]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    let put = put.expect("stale in W");
+    assert_eq!(w.store().parent(oid(101)), Some(oid(100)), "X's parent link is O's");
+    assert_eq!(put.detached, [oid(103)], "the shared Y, with D under it");
+    assert!(w.store().parent(oid(103)).is_none());
+    assert_eq!(w.store().parent(oid(104)), Some(oid(103)));
+}
+
+/// Sets that don't fit are merge.rs's bug: refused, and nothing changes.
+#[test]
+fn a_landing_whose_sets_do_not_fit_is_refused_and_changes_nothing() {
+    let w = landing_tree();
+    let destroy = BTreeSet::from([oid(7), oid(8)]);
+    let misfit = |destroy: &BTreeSet<ObjectId>, roots: &[ObjectId]| {
+        let mut x = w.clone();
+        let e = x.settle_landing(destroy, roots).expect_err("misfit");
+        assert_eq!(x.root(), w.root(), "nothing changes");
+        e
+    };
+    assert_eq!(misfit(&destroy, &[oid(7), oid(11)]), WorldError::LandingSet { object: oid(7) }, "in both");
+    assert_eq!(misfit(&destroy, &[oid(11), oid(2)]), WorldError::LandingSet { object: oid(2) }, "1 survives");
+    assert_eq!(
+        misfit(&BTreeSet::from([oid(7)]), &[oid(11)]),
+        WorldError::LandingSet { object: oid(8) },
+        "8 in neither"
+    );
+    assert_eq!(misfit(&destroy, &[oid(99)]), WorldError::UnknownObject(oid(99)));
 }

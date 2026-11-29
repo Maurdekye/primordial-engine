@@ -27,6 +27,10 @@
 //!   above and before the re-apply ([`PutBack::detached`]). One read only as an ancestor is not detached: the
 //!   both-copies `Node` row put back first takes it off the path. (While recording, a grab's held-subtree check walks
 //!   the subtree down, so it reaches descendants this way and reads no other held object's chain.)
+//! - **Depth** (the depth variant, for the put-back itself; @harness-eng): a parent link put back, or an object brought
+//!   back, can carry what sits under it in W past the depth limit, though nothing read it. Each object it takes past
+//!   the limit has the topmost object on its path whose W parent isn't its O parent (W-only, or moved there by B)
+//!   made a root at its world pose, after ruling A's detaches. Objects already deeper (a lowered limit) stay.
 //! - **O lacks `x` and only `R_W` read it:** if the re-apply still reaches it (it is still under an object O has,
 //!   after the detach), its claim and cooldown rows become O's (none): a hold ends and its holder is told
 //!   ([`PutBack::released`]). A detached one keeps B's hold. Every other record stays W's, B's work.
@@ -153,7 +157,7 @@ pub struct PutBack {
     pub footprint: Footprint,
     /// Holds that ended because O has no such claim, with the holder, in object order.
     pub released: Vec<(ObjectId, MemberKey)>,
-    /// W-only objects made roots (ruling A), in id order.
+    /// Objects made roots: ruling A's W-only ones, then those the depth check detached, each in id order.
     pub detached: Vec<ObjectId>,
     /// The table rows other than claims and cooldowns that changed, in record order: a changed module row means the
     /// asset's code may differ (the caller reloads it), and the merge report lists them.
@@ -240,7 +244,10 @@ impl World {
             for r in &rows {
                 self.copy_table_row(from, r, &mut out)?;
             }
+            let moved: Vec<ObjectId> =
+                out.footprint.reparented.iter().map(|&(o, _)| o).chain(out.footprint.created.iter().copied()).collect();
             self.detach_w_only(from, &walked, &mut out)?;
+            self.detach_too_deep(from, &saved, &moved, &mut out)?;
             // A W-only object's claim and cooldowns go only if the re-apply still reaches it: it is still under an
             // object O has. A detached one keeps B's hold.
             for (&x, rs) in by.iter().filter(|(x, _)| !from.store.exists(**x) && !removals.contains(x)) {
@@ -598,6 +605,62 @@ impl World {
         false
     }
 
+    /// The depth variant of ruling A, for the put-back itself (@harness-eng's landing_depth finding): a parent link the
+    /// copy changed (or an object it brought back) can carry what sits under it in W past the depth limit, though the
+    /// attempt never read it. Each object the copy took past the limit (within it before) has the topmost object on
+    /// its path below the moved one whose parent in W isn't its parent in O (one O lacks, or one B moved there) made
+    /// a root at its world pose, after ruling A's detaches and before the claims ([`PutBack::detached`]). Objects
+    /// already deeper (a lowered limit, 3.3) are left alone.
+    fn detach_too_deep(
+        &mut self,
+        from: &World,
+        before: &World,
+        moved: &[ObjectId],
+        out: &mut PutBack,
+    ) -> Result<(), WorldError> {
+        let limit = self.depth_limit;
+        let mut tops: BTreeSet<ObjectId> = BTreeSet::new();
+        for &x in moved {
+            if !self.store.exists(x) {
+                continue;
+            }
+            for d in self.store.subtree(x) {
+                if depth(&self.store, d) <= limit || (before.store.exists(d) && depth(&before.store, d) > limit) {
+                    continue;
+                }
+                let (mut at, mut top) = (d, None);
+                while at != x {
+                    let Some(p) = self.store.parent(at) else { break };
+                    if from.store.parent(at) != Some(p) || !from.store.exists(at) {
+                        top = Some(at);
+                    }
+                    at = p;
+                }
+                // None only where O holds `d` this deep too (a lowered limit, 3.3): a copied parent link comes from a
+                // structural read, whose depth or cycle check read the chain above it, so above `x` W's links are O's
+                // (@design-reviewer's L1).
+                debug_assert!(top.is_some() || depth(&from.store, d) > limit, "no top for {d:?} past the limit");
+                tops.extend(top);
+            }
+        }
+        let nested = |w: &World, t: ObjectId| {
+            let mut at = t;
+            while let Some(p) = w.store.parent(at) {
+                if tops.contains(&p) {
+                    return true;
+                }
+                at = p;
+            }
+            false
+        };
+        let tops: Vec<ObjectId> = tops.iter().copied().filter(|&t| !nested(self, t)).collect();
+        for top in tops {
+            self.root_keeping_pose(top, &mut out.footprint)?;
+            out.detached.push(top);
+        }
+        Ok(())
+    }
+
     /// Ruling A: each W-only child of a walked child list, after the records are back, has its topmost W-only
     /// ancestor made a root at its world pose, when that ancestor sits under an object O has.
     fn detach_w_only(
@@ -627,10 +690,181 @@ impl World {
             }
         }
         for top in tops {
-            self.store.set_parent_keep_world(top, None, None)?;
-            out.footprint.reparented.push((top, true));
+            self.root_keeping_pose(top, &mut out.footprint)?;
             out.detached.push(top);
         }
         Ok(())
+    }
+}
+
+/// A two-merge's landing writes (@coordinator-opus's ruling on merge model v4 M1, after @fable-reviewer;
+/// @harness-eng's merge.rs `land_prior`). Trusted writes on B2's copy W2, outside any entry: no row version moves
+/// (7.3), as in [`World::put_back`].
+impl World {
+    /// Makes `id` a root keeping its world pose: an orphan whose parent main deleted first (or whose tombstone
+    /// expired), or the depth variant's detach. If the world pose can't be kept (a rewritten transform past the
+    /// limits), it becomes a root keeping its local transform, as a leave's moves do, so the landing never fails on a
+    /// live object. An object already a root changes nothing.
+    pub fn make_root_keep_pose(&mut self, id: ObjectId) -> Result<Footprint, WorldError> {
+        if !self.store.exists(id) {
+            return Err(WorldError::UnknownObject(id));
+        }
+        let mut fp = Footprint::default();
+        self.root_keeping_pose(id, &mut fp)?;
+        Ok(fp)
+    }
+
+    fn root_keeping_pose(&mut self, id: ObjectId, fp: &mut Footprint) -> Result<(), WorldError> {
+        if self.store.parent(id).is_none() {
+            return Ok(());
+        }
+        let kept = match self.store.set_parent_keep_world(id, None, None) {
+            Ok(()) => true,
+            Err(_) => {
+                self.store.set_parent(id, None, None)?;
+                false
+            }
+        };
+        fp.reparented.push((id, kept));
+        Ok(())
+    }
+
+    /// A deleted parent's subtree in B2's copy, split by each object's joined frame (the frame it last came under
+    /// the deleted object, by its create or a reparent there): first each of `roots`, the top of a part that joined
+    /// at or after the delete, is made a root at its world pose with its subtree whole
+    /// ([`World::make_root_keep_pose`]); then exactly `destroy`, the objects that joined before it, is destroyed,
+    /// leaving no tombstone (no entry's delete removed them, so nothing can undelete them). Their claims, cooldowns
+    /// and per-player rows go with them, as a leave's bodies' do. A hand or player body in `destroy` is made a root at
+    /// its pose instead (left where it is if its parent stays) and returned, in id order, the topmost on each path
+    /// only, with everything under it (a body's drawn shape and hands included): a landing can't be refused. Then the footprint, the roots made and
+    /// the removals, for pe-replica's `effects()`.
+    ///
+    /// The sets must fit, or this is `LandingSet` and nothing changes: no object in both, each root's parent (if it
+    /// has one) in `destroy`, and every child of a destroyed object in `destroy`, in `roots`, or a hand or body.
+    /// merge.rs guarantees that, so a refusal is an engine error. An object not live is `UnknownObject`.
+    pub fn settle_landing(
+        &mut self,
+        destroy: &BTreeSet<ObjectId>,
+        roots: &[ObjectId],
+    ) -> Result<(Vec<ObjectId>, Footprint), WorldError> {
+        if let Some(&x) = destroy.iter().chain(roots).find(|&&x| !self.store.exists(x)) {
+            return Err(WorldError::UnknownObject(x));
+        }
+        // A hand, a player body, or a body's drawn shape (8.2's logic-placed objects), and anything in `destroy` under
+        // one that is in `destroy` too: kept.
+        let embodied = |w: &World, o: ObjectId| w.placed_by_logic(o).is_some();
+        let kept = |w: &World, o: ObjectId| {
+            let mut at = Some(o);
+            while let Some(a) = at.filter(|a| destroy.contains(a)) {
+                if embodied(w, a) {
+                    return true;
+                }
+                at = w.store.parent(a);
+            }
+            false
+        };
+        let rooted: BTreeSet<ObjectId> = roots.iter().copied().collect();
+        let (spared, gone): (BTreeSet<ObjectId>, BTreeSet<ObjectId>) =
+            destroy.iter().copied().partition(|&o| kept(self, o));
+        // Of the kept ones, only the topmost on each path is made a root: the rest stay under it.
+        let spared: BTreeSet<ObjectId> =
+            spared.iter().copied().filter(|&o| self.store.parent(o).is_none_or(|p| !spared.contains(&p))).collect();
+        let misfit = rooted
+            .iter()
+            .copied()
+            .find(|&r| destroy.contains(&r) || self.store.parent(r).is_some_and(|p| !destroy.contains(&p)));
+        let misfit = misfit.or_else(|| {
+            gone.iter()
+                .flat_map(|&x| self.store.children(x).collect::<Vec<_>>())
+                .find(|&c| !destroy.contains(&c) && !rooted.contains(&c) && !embodied(self, c))
+        });
+        if let Some(object) = misfit {
+            return Err(WorldError::LandingSet { object });
+        }
+        let saved = self.clone();
+        let mut fp = Footprint::default();
+        let mut detached = Vec::new();
+        let done = (|| -> Result<(), WorldError> {
+            // Roots first, then the hands and bodies, each keeping its subtree.
+            for &r in &rooted {
+                self.root_keeping_pose(r, &mut fp)?;
+            }
+            let loose: BTreeSet<ObjectId> = gone
+                .iter()
+                .flat_map(|&x| self.store.children(x).collect::<Vec<_>>())
+                .filter(|c| !gone.contains(c))
+                .collect();
+            for &h in &loose {
+                self.root_keeping_pose(h, &mut fp)?;
+            }
+            // A kept one whose parent stays is left where it is, and reported too.
+            let kept: BTreeSet<ObjectId> =
+                loose.into_iter().filter(|o| !rooted.contains(o)).chain(spared.iter().copied()).collect();
+            detached = kept.into_iter().collect();
+            if self.claims.keys().any(|o| gone.contains(o)) {
+                Arc::make_mut(&mut self.claims).retain(|o, _| !gone.contains(o));
+            }
+            if self.inputs.cooldowns.keys().any(|(_, o)| gone.contains(o)) {
+                Arc::make_mut(&mut self.inputs).cooldowns.retain(|(_, o), _| !gone.contains(o));
+            }
+            if self.per_player.modes.keys().any(|k| k.object.is_some_and(|o| gone.contains(&o)))
+                || self.per_player.feed.keys().any(|k| gone.contains(&k.object))
+            {
+                let t = Arc::make_mut(&mut self.per_player);
+                for &o in &gone {
+                    t.drop_object(o);
+                }
+            }
+            // Every child of a destroyed object is now destroyed too or a root, so destroying each topmost one
+            // destroys exactly the set.
+            let tops: Vec<ObjectId> =
+                gone.iter().copied().filter(|&x| self.store.parent(x).is_none_or(|p| !gone.contains(&p))).collect();
+            for x in tops {
+                debug_assert!(self.store.subtree(x).iter().all(|o| gone.contains(o)), "closed under the set");
+                self.store.destroy(x)?;
+            }
+            fp.removed.extend(gone.iter().copied());
+            Ok(())
+        })();
+        if let Err(e) = done {
+            *self = saved;
+            return Err(e);
+        }
+        Ok((detached, fp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use pe_core::{MemberKey, ObjectId};
+    use pe_sim::Transform;
+
+    use crate::components::{Hand, Player, register_player};
+    use crate::{BlobStore, GENESIS, World};
+
+    /// @design-reviewer's L1: a player body in the set, with its drawn shape and a hand under it, is kept whole as
+    /// one root; only the topmost is reported.
+    #[test]
+    fn a_landing_keeps_a_body_whole_with_its_shape_and_hand() {
+        let oid = ObjectId::from_u128;
+        let mut w = World::new(1, BlobStore::default());
+        register_player(&mut w.store);
+        let owner = MemberKey([1; 32]);
+        for (id, parent) in [(1, None), (7, Some(1)), (13, Some(7)), (14, Some(13)), (15, Some(13))] {
+            w.create(oid(id), parent.map(oid), owner, GENESIS).expect("created");
+            w.insert(oid(id), Transform::local([0.0, 1.0, id as f64])).expect("transform");
+        }
+        w.insert(oid(13), Player { owner, ..bytemuck::Zeroable::zeroed() }).expect("a body");
+        w.insert(oid(15), Hand { owner, ..bytemuck::Zeroable::zeroed() }).expect("a hand");
+        let pose = w.store.world_transform(oid(13));
+        let destroy = BTreeSet::from([oid(7), oid(13), oid(14), oid(15)]);
+        let (detached, fp) = w.settle_landing(&destroy, &[]).expect("the sets fit");
+        assert_eq!(detached, [oid(13)]);
+        assert_eq!(fp.removed, [oid(7)]);
+        assert!(w.store.parent(oid(13)).is_none());
+        assert_eq!(w.store.world_transform(oid(13)), pose);
+        assert_eq!(w.store.children(oid(13)).collect::<Vec<_>>(), [oid(14), oid(15)], "the shape and hand stay on it");
     }
 }

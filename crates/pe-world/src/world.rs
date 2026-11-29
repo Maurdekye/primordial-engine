@@ -82,6 +82,9 @@ pub enum WorldError {
     Store(pe_core::Error),
     /// A leave by a key that holds no permission bits (2.4).
     NotAMember(MemberKey),
+    /// A two-merge landing's sets don't fit ([`World::settle_landing`]): `object` is in both, a root whose parent
+    /// survives, or a destroyed object's child in neither. merge.rs guarantees they fit, so this is an engine error.
+    LandingSet { object: ObjectId },
 }
 
 impl From<pe_core::Error> for WorldError {
