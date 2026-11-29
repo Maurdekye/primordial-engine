@@ -4,8 +4,8 @@
 //! entries woven in at their stamps. Each final entry applies in `O` first. If `W`'s attempt comes out differently, the
 //! rows it read are put back from `O` and it is applied again, so no final outcome changes.
 //!
-//! Part 0: the types only, so the pe-app job (@merge-app) and the off-loop replica (row 4b, @vdw-physics) can build
-//! against them. [`OHalf`] and [`WHalf`] are not implemented yet. Part 0c (r12-r13, the coordinator's rulings of
+//! Part 0 gave the types, so the pe-app job (@merge-app) and the off-loop replica (row 4b, @vdw-physics) could build
+//! against them; merge engine v1 fills in [`OHalf`] and [`WHalf`]. Part 0c (r12-r13, the coordinator's rulings of
 //! 2026-11-29): each entry carries its [`OrderKey`] and a frame's entries go in apply order ([`Line::phase`], then the
 //! key); a witnessed returning entry is pinned to `O`'s outcome like a final one; at `A1` the landing comes first, and
 //! `O` hands `W` an [`OLanding`]; [`WHalf::finish`] works without a live view; the report names reordered pairs.
@@ -69,12 +69,14 @@ pub trait Line: Send + Sized + 'static {
     /// the holds it ended.
     fn summary(p: &Self::PutBack) -> PutBackSummary;
 
-    /// The objects this copy created or reparented since the last call, by entries or a put-back's detach: `W`'s pass
-    /// stamps them with the frame into [`Carry::joined_w`], and `O`'s into `joined_o`.
+    /// The objects this copy created or reparented since the last call, by entries, a put-back's detach, or a frame's
+    /// script stages and end-of-frame step (activations' re-keys included; the coordinator's ruling, 11-29): `W`'s
+    /// pass stamps them with the frame into [`Carry::joined_w`], and `O`'s into `joined_o`.
     fn take_moved(&mut self) -> Vec<ObjectId>;
-    /// The objects this copy destroyed since the last call, by entries or a put-back's copied removal, every object of
-    /// a deleted subtree included: the pass records each with its frame and deleting entry in [`Carry::deleted_w`] (or
-    /// `deleted_o`), the delete records a later landing orders by (r15).
+    /// The objects this copy destroyed since the last call, by entries, a put-back's copied removal, or a frame's
+    /// script stages and end-of-frame step, every object of a deleted subtree included: the pass records each with its
+    /// frame and deleting entry ([`NO_ENTRY`] for a script's) in [`Carry::deleted_w`] (or `deleted_o`), the delete
+    /// records a later landing orders by (r15).
     fn take_deleted(&mut self) -> Vec<ObjectId>;
     /// Applies one entry in the current frame by the ordinary rules.
     fn apply(&mut self, e: &Self::Entry) -> Result<Outcome, Stop>;
@@ -287,6 +289,10 @@ pub struct PriorMerge<L: Line> {
     pub deleted: BTreeMap<ObjectId, DeleteRecord>,
 }
 
+/// The deleting "entry" of a script's or end-of-frame step's delete: no entry (the coordinator's ruling, 11-29). The
+/// report says "by a script".
+pub const NO_ENTRY: EntryRef = EntryRef(Hash::ZERO);
+
 /// One delete as a pass recorded it (r15, the coordinator's T1 ruling): a later landing orders by it, since a
 /// tombstone expires (60 s) well inside a merge's window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,10 +315,14 @@ pub fn merge_delay(t: u64, l: u64, rho: u64) -> Option<u64> {
     Some(n.div_ceil(rho - 1))
 }
 
-/// What `O` hands `W` for one frame: at `A1` its landing, then a record per final or witnessed returning entry.
+/// What `O` hands `W` for one frame: at `A1` its landing, then a record per final or witnessed returning entry, and
+/// what `O`'s entries moved and deleted in the frame, for the carry's `joined_o` and `deleted_o` (the Ready digest
+/// covers them, and `O`'s catch-up resumes from them).
 pub struct OStep<L: Line> {
     pub landing: Option<OLanding<L>>,
     pub records: Vec<ORecord<L>>,
+    pub moved: Vec<ObjectId>,
+    pub deleted: Vec<(ObjectId, DeleteRecord)>,
 }
 
 /// `O` at `A1`, just before its own landing (`O2`'s pre-`A1` state, not main's; r10-r12): what `W`'s landing reads
@@ -390,24 +400,200 @@ pub fn ready_digest(root_w: &Hash, root_o: &Hash, carry: &Carry) -> Hash {
     h.finish()
 }
 
-/// The `O` half of the pass. Not built yet (Part 0).
+/// How an entry takes part in the pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// Main's final entry: `O`, then `W` through a trial, pinned to `O`'s outcome.
+    Final,
+    /// A witnessed returning entry: the same path as a final one (the coordinator's ruling, 2026-11-29).
+    Witnessed,
+    /// An unwitnessed returning entry: `W` alone, by the ordinary rules.
+    Unwitnessed,
+}
+
+/// What both halves read from the input once: each returning entry's part in the pass, by its index in `E_t`.
+struct Plan {
+    /// The returning entries the pass applies, in `E_t` order.
+    apply: Vec<(usize, Role)>,
+    /// The ones it doesn't, with what they came to.
+    settled: Vec<(usize, Returning)>,
+    /// The re-issues among the links (`Input::reissues`' first members): applying one can clear a sealed row.
+    reissues: BTreeSet<EntryRef>,
+    /// Each applied returning entry's index in `E_t`.
+    index: BTreeMap<EntryRef, usize>,
+}
+
+/// The other end of `id`'s re-issue link, if it has one (the first pair that names it).
+fn linked(reissues: &[(EntryRef, EntryRef)], id: EntryRef) -> Option<EntryRef> {
+    reissues.iter().find_map(|&(r, o)| {
+        if r == id {
+            Some(o)
+        } else if o == id {
+            Some(r)
+        } else {
+            None
+        }
+    })
+}
+
+/// A frame's entries in apply order, each with its role.
+type FrameList<'a, L> = Vec<(&'a Item<<L as Line>::Entry>, Role)>;
+
+impl Plan {
+    /// `E_r = E_t \ E_o` by id, each entry once: an entry main applied is main's; one whose re-issue link main applied
+    /// counts once, as `Reissued`; a voided chain, a stamp below the base and one at or after `F_M` are not applied.
+    /// Anything else applies, at its stamp: witnessed (as closed per author) in both copies, unwitnessed in `W` alone.
+    fn new<L: Line>(input: &Input<L>) -> Plan {
+        let mut valid = BTreeSet::new();
+        let mut chain_void = BTreeSet::new();
+        for (it, v) in &input.e_o {
+            match v {
+                Verdict::Valid => valid.insert(it.id),
+                Verdict::ChainVoid => chain_void.insert(it.id),
+                Verdict::Late => false,
+            };
+        }
+        let mut seen = BTreeSet::new();
+        let (mut apply, mut settled) = (Vec::new(), Vec::new());
+        for (i, it) in input.e_t.iter().enumerate() {
+            if valid.contains(&it.id) || !seen.insert(it.id) {
+                continue;
+            }
+            if let Some(l) = linked(&input.reissues, it.id)
+                && valid.contains(&l)
+            {
+                settled.push((i, Returning::Reissued(l)));
+            } else if chain_void.contains(&it.id) {
+                settled.push((i, Returning::ChainVoid));
+            } else if it.key.stamp < input.fb {
+                settled.push((i, Returning::BelowBase));
+            } else if it.key.stamp >= input.f_m {
+                settled.push((i, Returning::AfterMergePoint));
+            } else {
+                apply.push((i, Role::Unwitnessed));
+            }
+        }
+        // The witnessed set closed per author (r14): in the order, an author's entries count as witnessed until its
+        // first unwitnessed one; from there on, all of that author's are unwitnessed. Demoted, never promoted.
+        let mut by_key: Vec<usize> = (0..apply.len()).collect();
+        by_key.sort_by(|a, b| input.e_t[apply[*a].0].key.cmp(&input.e_t[apply[*b].0].key));
+        let mut broken = BTreeSet::new();
+        for k in by_key {
+            let it = &input.e_t[apply[k].0];
+            if input.witnessed.contains(&it.id) && !broken.contains(&it.key.author) {
+                apply[k].1 = Role::Witnessed;
+            } else {
+                broken.insert(it.key.author);
+            }
+        }
+        let reissues = input.reissues.iter().map(|(r, _)| *r).collect();
+        let index = apply.iter().map(|&(i, _)| (input.e_t[i].id, i)).collect();
+        Plan { apply, settled, reissues, index }
+    }
+
+    /// Frame `f`'s entries in apply order ([`Line::phase`], then [`OrderKey`]): main's final entries (from `E_o`
+    /// below `F_M`, else `e_o2`; voided ones left out) and the returning entries, the unwitnessed ones only for `W`.
+    fn frame<'a, L: Line>(
+        &self,
+        input: &'a Input<L>,
+        f: Frame,
+        e_o2: &'a [(Item<L::Entry>, Verdict)],
+        unwitnessed: bool,
+    ) -> Result<FrameList<'a, L>, MergeError> {
+        let finals: &[(Item<L::Entry>, Verdict)] = if f < input.f_m { &input.e_o } else { e_o2 };
+        let mut list: Vec<(&Item<L::Entry>, Role)> = Vec::new();
+        for (it, v) in finals {
+            if f >= input.f_m && it.key.stamp != f {
+                return Err(MergeError::Engine(format!(
+                    "e_o2 for frame {} holds an entry stamped {}",
+                    f.0, it.key.stamp.0
+                )));
+            }
+            if it.key.stamp == f && *v == Verdict::Valid {
+                list.push((it, Role::Final));
+            }
+        }
+        for &(i, role) in &self.apply {
+            let it = &input.e_t[i];
+            if it.key.stamp == f && (role == Role::Witnessed || unwitnessed) {
+                list.push((it, role));
+            }
+        }
+        list.sort_by(|(a, _), (b, _)| (L::phase(&a.body), &a.key).cmp(&(L::phase(&b.body), &b.key)));
+        Ok(list)
+    }
+}
+
+/// The frame's `Branch`es: from the input below `F_M`, else the step's own.
+fn branches_at<'a, L: Line>(input: &'a Input<L>, f: Frame, given: &'a [L::Branch]) -> Vec<&'a L::Branch> {
+    if f < input.f_m {
+        input.branches.iter().filter(|(bf, _)| *bf == f).map(|(_, b)| b).collect()
+    } else {
+        given.iter().collect()
+    }
+}
+
+/// The branch record's sealed rows before a returning re-issue's apply (`None` for any other entry: nothing is read).
+fn sealed_before<L: Line>(line: &L, plan: &Plan, id: EntryRef) -> Result<Option<Vec<Sealed>>, Stop> {
+    if plan.reissues.contains(&id) { line.sealed().map(Some) } else { Ok(None) }
+}
+
+/// Adds the sealed rows the apply cleared, against [`sealed_before`]'s list.
+fn note_cleared<L: Line>(line: &L, before: Option<Vec<Sealed>>, into: &mut BTreeSet<Sealed>) -> Result<(), Stop> {
+    if let Some(before) = before {
+        let after: BTreeSet<Sealed> = line.sealed()?.into_iter().collect();
+        into.extend(before.into_iter().filter(|s| !after.contains(s)));
+    }
+    Ok(())
+}
+
+/// Takes merge 1's used-up sealed rows out of a copy's branch record at `A1` (r8 rule 2), then checks the record
+/// exactly (9.2): main's sealed rows just before `A1`, less the used-up ones, less the rows the copy's own returning
+/// re-issues cleared (r10: `O2`'s witnessed ones; for `W`, either kind), which main never applied.
+fn land_sealed<L: Line>(line: &mut L, prior: &Diff<L>, own: &BTreeSet<Sealed>, half: &str) -> Result<(), MergeError> {
+    for s in &prior.used_up {
+        line.remove_sealed(s)?;
+    }
+    let used: BTreeSet<&Sealed> = prior.used_up.iter().collect();
+    let want: BTreeSet<&Sealed> = prior.sealed_pre.iter().filter(|s| !used.contains(s) && !own.contains(s)).collect();
+    let got = line.sealed()?;
+    if got.iter().collect::<BTreeSet<_>>() != want {
+        return Err(MergeError::Engine(format!(
+            "{half}'s branch record at A1 is not main's less merge 1's used-up rows and its own re-issues"
+        )));
+    }
+    Ok(())
+}
+
+fn check_frame<L: Line>(line: &L, f: Frame, half: &str) -> Result<(), MergeError> {
+    if line.frame() == f {
+        Ok(())
+    } else {
+        Err(MergeError::Engine(format!("{half} is at frame {}, not {}", line.frame().0, f.0)))
+    }
+}
+
+/// The `O` half of the pass.
 pub struct OHalf<L: Line> {
     pub line: L,
     /// `O`'s joined frames ([`Carry::joined_o`]), for its own landing.
     pub joined: BTreeMap<ObjectId, Frame>,
     /// `O`'s delete records ([`Carry::deleted_o`], r15), for its own landing.
     pub deleted: BTreeMap<ObjectId, DeleteRecord>,
+    plan: Option<Plan>,
+    /// The sealed rows `O`'s own witnessed re-issues cleared.
+    cleared: BTreeSet<Sealed>,
 }
 
 impl<L: Line> OHalf<L> {
     /// From `S_b`.
     pub fn new(line: L) -> Self {
-        OHalf { line, joined: BTreeMap::new(), deleted: BTreeMap::new() }
+        Self::resume(line, BTreeMap::new(), BTreeMap::new())
     }
 
     /// Catch-up: `O` at a signed cut `X`, with the carry's `joined_o` and `deleted_o`.
     pub fn resume(line: L, joined: BTreeMap<ObjectId, Frame>, deleted: BTreeMap<ObjectId, DeleteRecord>) -> Self {
-        OHalf { line, joined, deleted }
+        OHalf { line, joined, deleted, plan: None, cleared: BTreeSet::new() }
     }
 
     /// `O`'s root after its last stepped frame, for [`ready_digest`].
@@ -421,35 +607,126 @@ impl<L: Line> OHalf<L> {
     /// same rule as below `F_M`) and the witnessed returning entries, recording each one. Then the frame ends.
     pub fn step(
         &mut self,
-        _input: &Input<L>,
-        _f: Frame,
-        _branches: &[L::Branch],
-        _e_o2: &[(Item<L::Entry>, Verdict)],
+        input: &Input<L>,
+        f: Frame,
+        branches: &[L::Branch],
+        e_o2: &[(Item<L::Entry>, Verdict)],
     ) -> Result<OStep<L>, MergeError> {
-        unimplemented!("pe-diverge merge Part 0: types only")
+        check_frame(&self.line, f, "O")?;
+        let plan = self.plan.get_or_insert_with(|| Plan::new(input));
+        let mut landing = None;
+        if let Some(prior) = input.prior.as_ref().filter(|p| p.a1 == f) {
+            let before = self.line.snapshot()?;
+            let branch_row = self.line.branch_row()?;
+            if branch_row != prior.diff.branch_pre || prior.diff.branch_ours != prior.diff.branch_pre {
+                return Err(MergeError::BranchSeenByOneSide);
+            }
+            land_sealed(&mut self.line, &prior.diff, &self.cleared, "O")?;
+            let _ = self.line.land_prior(
+                &prior.diff,
+                &prior.joined,
+                &prior.deleted,
+                &self.joined,
+                &self.deleted,
+                &before,
+            )?;
+            // A landing's own moves and destroys stamp no joined frame or delete record: they are no entry's.
+            let _ = self.line.take_moved();
+            let _ = self.line.take_deleted();
+            landing = Some(OLanding { before, branch_row, sealed: self.line.sealed()? });
+        }
+        for b in branches_at(input, f, branches) {
+            self.line.apply_branch(b)?;
+        }
+        let _ = self.line.take_moved();
+        let _ = self.line.take_deleted();
+        let mut records = Vec::new();
+        let (mut moved, mut deleted) = (Vec::new(), Vec::new());
+        for (it, role) in plan.frame(input, f, e_o2, false)? {
+            let was = if role == Role::Witnessed { sealed_before(&self.line, plan, it.id)? } else { None };
+            let (outcome, reads, before) = self.line.apply_recorded(&it.body)?;
+            note_cleared(&self.line, was, &mut self.cleared)?;
+            for o in self.line.take_moved() {
+                self.joined.insert(o, f);
+                moved.push(o);
+            }
+            // Every entry in `O` is final or witnessed: `O` has the delete (r15).
+            for o in self.line.take_deleted() {
+                let rec = DeleteRecord { frame: f, entry: it.id, witnessed: true };
+                self.deleted.insert(o, rec);
+                deleted.push((o, rec));
+            }
+            records.push(ORecord { id: it.id, outcome, reads, before });
+        }
+        self.line.end_frame()?;
+        // The frame's script stages and end-of-frame step change the tree too (the coordinator's ruling, 11-29).
+        for o in self.line.take_moved() {
+            self.joined.insert(o, f);
+            moved.push(o);
+        }
+        for o in self.line.take_deleted() {
+            let rec = DeleteRecord { frame: f, entry: NO_ENTRY, witnessed: true };
+            self.deleted.insert(o, rec);
+            deleted.push((o, rec));
+        }
+        Ok(OStep { landing, records, moved, deleted })
     }
 }
 
-/// The `W` half of the pass. Not built yet (Part 0).
+/// A returning entry `W` applied, as the report's reordering check reads it.
+struct AppliedReturning {
+    id: EntryRef,
+    stamp: Frame,
+    author: MemberKey,
+    /// Its place in `E_t`, the returner's line's order.
+    t_index: usize,
+    writes: BTreeSet<ObjectId>,
+}
+
+/// `W`'s running report, for [`WHalf::finish`].
+#[derive(Default)]
+struct Running {
+    returning: BTreeMap<EntryRef, Returning>,
+    put_backs: Vec<PutBackRecord>,
+    landing: Option<LandingRecord>,
+    /// The returning entries applied, in merged order.
+    applied: Vec<AppliedReturning>,
+    /// The unwitnessed returning entries applied so far and what they write, for a put-back's cause.
+    unwitnessed: Vec<(EntryRef, BTreeSet<ObjectId>)>,
+    changed: Vec<(EntryRef, Outcome, Returning)>,
+    stats: Stats,
+}
+
+fn returning_of(o: &Outcome) -> Returning {
+    match o {
+        Outcome::Refused { reason, .. } => Returning::Refused(reason.clone()),
+        o => Returning::MergedIn(o.clone()),
+    }
+}
+
+/// The `W` half of the pass.
 pub struct WHalf<L: Line> {
     pub line: L,
     pub carry: Carry,
     /// The first frame this half steps: `fb`, or `X` after a catch-up.
     pub from: Frame,
+    plan: Option<Plan>,
+    report: Running,
+    /// The sealed rows `W`'s returning re-issues cleared.
+    cleared: BTreeSet<Sealed>,
 }
 
 impl<L: Line> WHalf<L> {
     /// From `S_b`: an empty carry.
     pub fn new(line: L) -> Self {
-        let from = line.frame();
-        WHalf { line, carry: Carry::default(), from }
+        Self::resume(line, Carry::default())
     }
 
     /// Catch-up: `W` at a signed cut `X` and the carry that came with it. The report for frames below `X` exists only
     /// where it was computed; the returner gets it from such a member, as a non-agreed message.
     pub fn resume(line: L, carry: Carry) -> Self {
         let from = line.frame();
-        WHalf { line, carry, from }
+        WHalf { line, carry, from, plan: None, report: Running::default(), cleared: BTreeSet::new() }
     }
 
     /// What a member continuing from this frame needs besides the two worlds.
@@ -463,13 +740,209 @@ impl<L: Line> WHalf<L> {
     /// its outcome differs.
     pub fn step(
         &mut self,
-        _input: &Input<L>,
-        _f: Frame,
-        _branches: &[L::Branch],
-        _e_o2: &[(Item<L::Entry>, Verdict)],
-        _o: OStep<L>,
+        input: &Input<L>,
+        f: Frame,
+        branches: &[L::Branch],
+        e_o2: &[(Item<L::Entry>, Verdict)],
+        o: OStep<L>,
     ) -> Result<(), MergeError> {
-        unimplemented!("pe-diverge merge Part 0: types only")
+        check_frame(&self.line, f, "W")?;
+        let plan = match self.plan.take() {
+            Some(p) => p,
+            None => {
+                let plan = Plan::new(input);
+                // The entries the pass never applies, reported once: those in the frames this report covers.
+                for (i, r) in &plan.settled {
+                    let it = &input.e_t[*i];
+                    if it.key.stamp >= self.from || self.from == input.fb {
+                        self.report.returning.insert(it.id, r.clone());
+                    }
+                }
+                plan
+            }
+        };
+        let out = self.step_with(&plan, input, f, branches, e_o2, o);
+        self.plan = Some(plan);
+        out
+    }
+
+    fn step_with(
+        &mut self,
+        plan: &Plan,
+        input: &Input<L>,
+        f: Frame,
+        branches: &[L::Branch],
+        e_o2: &[(Item<L::Entry>, Verdict)],
+        o: OStep<L>,
+    ) -> Result<(), MergeError> {
+        let OStep { landing, records, moved: o_moved, deleted: o_deleted } = o;
+        match (input.prior.as_ref().filter(|p| p.a1 == f), landing) {
+            (Some(prior), Some(ol)) => self.land(prior, ol, f)?,
+            (None, None) => {}
+            (Some(_), None) => return Err(MergeError::Engine(format!("O sent no landing at A1, frame {}", f.0))),
+            (None, Some(_)) => return Err(MergeError::Engine(format!("O sent a landing at frame {}, not A1", f.0))),
+        }
+        for b in branches_at(input, f, branches) {
+            self.line.apply_branch(b)?;
+        }
+        let _ = self.line.take_moved();
+        let _ = self.line.take_deleted();
+        for (i, r) in &plan.settled {
+            if matches!(r, Returning::Reissued(_)) && input.e_t[*i].key.stamp == f {
+                self.carry.linked.insert(input.e_t[*i].id);
+            }
+        }
+        let mut records = records.into_iter();
+        for (it, role) in plan.frame(input, f, e_o2, true)? {
+            let was = if role == Role::Final { None } else { sealed_before(&self.line, plan, it.id)? };
+            let outcome = if role == Role::Unwitnessed {
+                let outcome = self.line.apply(&it.body)?;
+                self.report.unwitnessed.push((it.id, L::writes(&it.body)));
+                // What it created is W-only (r14).
+                if let Outcome::Applied { created, .. } = &outcome {
+                    self.carry.w_only.extend(created.iter().copied());
+                }
+                outcome
+            } else {
+                let rec = records.next().filter(|r| r.id == it.id).ok_or_else(|| {
+                    MergeError::Engine(format!("O's records at frame {} are out of step with W's order", f.0))
+                })?;
+                self.report.stats.entries_o += 1;
+                let outcome = self.pinned(it, rec, f, role == Role::Witnessed)?;
+                // An entry in both copies that creates an id makes it no longer W-only (the Exists collision).
+                if let Outcome::Applied { created, .. } = &outcome {
+                    for c in created {
+                        self.carry.w_only.remove(c);
+                    }
+                }
+                outcome
+            };
+            if role != Role::Final {
+                self.settle_returning(input, it, plan.index[&it.id], &outcome);
+                note_cleared(&self.line, was, &mut self.cleared)?;
+            }
+            for x in self.line.take_moved() {
+                self.carry.joined_w.insert(x, f);
+            }
+            // The entry's deletes, its put-back's copied removals included (r15): witnessed unless it went by the
+            // unwitnessed path, or if `O`'s pass already has the delete (r17; @design-reviewer's L1: `O`'s script
+            // deleted it at an earlier frame).
+            for x in self.line.take_deleted() {
+                let witnessed = role != Role::Unwitnessed || self.carry.deleted_o.contains_key(&x);
+                self.carry.deleted_w.insert(x, DeleteRecord { frame: f, entry: it.id, witnessed });
+            }
+            self.report.stats.entries_w += 1;
+        }
+        if records.next().is_some() {
+            return Err(MergeError::Engine(format!("O recorded an entry at frame {} that W's order lacks", f.0)));
+        }
+        self.line.end_frame()?;
+        // The frame's script stages and end-of-frame step (the coordinator's ruling, 11-29): no entry, and witnessed
+        // only if `O`'s pass has the delete too (below).
+        for x in self.line.take_moved() {
+            self.carry.joined_w.insert(x, f);
+        }
+        for x in self.line.take_deleted() {
+            let witnessed = self.carry.deleted_o.contains_key(&x);
+            self.carry.deleted_w.insert(x, DeleteRecord { frame: f, entry: NO_ENTRY, witnessed });
+        }
+        // `O`'s frame, into the carry. A delete `O` has is witnessed, whichever entry deleted the object in `W` (an
+        // unwitnessed one, before the witnessed or final one that `O` applied, or a script): r15 N1's "the same fact as
+        // `O` lacking the deleted object" (model v5 686f40392).
+        for x in o_moved {
+            self.carry.joined_o.insert(x, f);
+        }
+        for (x, rec) in o_deleted {
+            self.carry.deleted_o.insert(x, rec);
+            if let Some(w) = self.carry.deleted_w.get_mut(&x) {
+                w.witnessed = true;
+            }
+        }
+        self.report.stats.frames += 1;
+        Ok(())
+    }
+
+    /// The two-merge case at `A1`: the branch record's checks, then [`Line::land_prior`].
+    fn land(&mut self, prior: &PriorMerge<L>, ol: OLanding<L>, f: Frame) -> Result<(), MergeError> {
+        if self.line.branch_row()? != prior.diff.branch_pre || ol.branch_row != prior.diff.branch_pre {
+            return Err(MergeError::BranchSeenByOneSide);
+        }
+        land_sealed(&mut self.line, &prior.diff, &self.cleared, "W")?;
+        let (pb, outcome) = self.line.land_prior(
+            &prior.diff,
+            &prior.joined,
+            &prior.deleted,
+            &self.carry.joined_w,
+            &self.carry.deleted_w,
+            &ol.before,
+        )?;
+        // A landing's own moves and destroys stamp no joined frame or delete record: they are no entry's.
+        let _ = self.line.take_moved();
+        let _ = self.line.take_deleted();
+        let objects = L::summary(&pb).objects;
+        self.report.landing = Some(LandingRecord { a1: f, objects, outcome });
+        Ok(())
+    }
+
+    /// A final or witnessed entry: `W`'s trial, kept if its outcome is `O`'s, else the put-back and the re-apply, which
+    /// must then give `O`'s outcome.
+    fn pinned(
+        &mut self,
+        it: &Item<L::Entry>,
+        rec: ORecord<L>,
+        f: Frame,
+        witnessed: bool,
+    ) -> Result<Outcome, MergeError> {
+        let (ow, r_w, trial) = self.line.try_apply(&it.body, &rec.outcome)?;
+        if ow == rec.outcome {
+            self.line.keep(trial);
+            return Ok(ow);
+        }
+        drop(trial);
+        let (pb, again) = self.line.put_back_and_reapply(
+            &rec.before,
+            &rec.reads,
+            &r_w,
+            &it.body,
+            &rec.outcome,
+            &self.carry.w_only,
+        )?;
+        if again != rec.outcome {
+            return Err(MergeError::Engine(format!("after a put-back at frame {}, W's outcome is not O's", f.0)));
+        }
+        let sum = L::summary(&pb);
+        let mut hit = L::writes(&it.body);
+        hit.extend(sum.objects.iter().copied());
+        let cause = self.report.unwitnessed.iter().rev().find(|(_, w)| !w.is_disjoint(&hit)).map(|(id, _)| *id);
+        self.report.put_backs.push(PutBackRecord {
+            entry: it.id,
+            witnessed,
+            frame: f,
+            objects: sum.objects,
+            detached: sum.detached,
+            released: sum.released,
+            cause,
+        });
+        self.report.stats.put_backs += 1;
+        Ok(again)
+    }
+
+    fn settle_returning(&mut self, input: &Input<L>, it: &Item<L::Entry>, t_index: usize, outcome: &Outcome) {
+        let r = returning_of(outcome);
+        if let Some(t) = input.t_outcomes.get(&it.id)
+            && t != outcome
+        {
+            self.report.changed.push((it.id, t.clone(), r.clone()));
+        }
+        self.report.returning.insert(it.id, r);
+        self.carry.applied.insert(it.id);
+        self.report.applied.push(AppliedReturning {
+            id: it.id,
+            stamp: it.key.stamp,
+            author: it.key.author,
+            t_index,
+            writes: L::writes(&it.body),
+        });
     }
 
     /// `W`'s root after its last stepped frame, for [`ready_digest`].
@@ -482,8 +955,36 @@ impl<L: Line> WHalf<L> {
     /// `put_backs` cover only frames from `X` on ([`MergeReport::from`]); the rest is the computing member's. With no
     /// live view (a joiner, a Damaged replica, a base below the floor) there is no diff: the job imports `W`'s whole
     /// state at `A` and keeps no [`PriorMerge`].
-    pub fn finish(self, _a: Frame, _live: Option<&L::Live>) -> Result<MergeReport<L>, MergeError> {
-        unimplemented!("pe-diverge merge Part 0: types only")
+    pub fn finish(self, a: Frame, live: Option<&L::Live>) -> Result<MergeReport<L>, MergeError> {
+        check_frame(&self.line, a, "W")?;
+        let diff = match live {
+            Some(l) => Some(self.line.diff(l)?),
+            None => None,
+        };
+        let r = self.report;
+        // Two returning entries at one stamp, by different authors, that the merged order takes in the opposite order
+        // to the returner's line, and whose writes overlap.
+        let mut reordered = Vec::new();
+        for (i, x) in r.applied.iter().enumerate() {
+            for y in r.applied[i + 1..].iter().take_while(|y| y.stamp == x.stamp) {
+                if x.author != y.author && x.t_index > y.t_index && !x.writes.is_disjoint(&y.writes) {
+                    reordered.push((x.id, y.id));
+                }
+            }
+        }
+        Ok(MergeReport {
+            diff,
+            joined_w: self.carry.joined_w,
+            deleted_w: self.carry.deleted_w,
+            root: self.line.root(),
+            from: self.from,
+            returning: r.returning,
+            put_backs: r.put_backs,
+            landing: r.landing,
+            reordered,
+            changed: r.changed,
+            stats: r.stats,
+        })
     }
 }
 
