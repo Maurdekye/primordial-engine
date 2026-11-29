@@ -7083,7 +7083,7 @@ pub(crate) mod tests {
                 if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { Arc::new(SweepHands::until(still)) };
             // No stamp-ahead: this test is the receivers' side, every frame bringing A an entry 18 frames late.
             // A fixed 1 ms a frame: the keep-up cap is then 100 frames on any machine. Measured, a loaded machine's
-            // dearer frames cap the floor below the 19 frames re-stepped each tick, and the view holds by load alone.
+            // dearer frames can cap the floor below the work needed to replay the late entries.
             let budget = Budget::with_share(RATE, 0.0).with_fixed_cost(Duration::from_millis(1));
             let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
                 .with_local(me, keys.nonce(i, 0), hands)
