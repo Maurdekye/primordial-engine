@@ -102,7 +102,9 @@ fn an_object_o_deleted_goes_from_w_and_its_w_child_becomes_a_root() {
     w.create(oid(7), Some(oid(6)), MemberKey([1; 32]), GENESIS).expect("created");
     w.insert(oid(7), Transform::local([0.0, 1.0, 0.0])).expect("transform");
     let seven = w.store().world_transform(oid(7));
-    let fp = w.put_back(&o, &[Read::Exists(oid(6))], &[]).expect("put back").footprint;
+    let put = w.put_back(&o, &[Read::Exists(oid(6))], &[]).expect("put back");
+    let fp = put.footprint;
+    assert_eq!(put.detached, [oid(7)], "B is told (9.3: a removal copied from O, a tombstone included)");
     assert!(!w.store().exists(oid(6)));
     assert_eq!(w.tombstone(oid(6)), o.tombstone(oid(6)));
     assert_eq!(w.store().parent(oid(7)), None, "W's child is orphaned");
