@@ -1187,6 +1187,11 @@ pub fn imported_here() -> String {
     "Joined: catching up to the present.".into()
 }
 
+/// The joiner's console while its held start waits for the build service to load the world's scripts (app.md 4).
+pub fn loading_scripts_here() -> String {
+    "Joining: loading this world's scripts before stepping…".into()
+}
+
 /// The joiner's status line in the window, from the join's start until its replica first reaches the present (the
 /// import, then the catch-up; render.md 8.1's status line).
 pub fn catching_up_status() -> String {

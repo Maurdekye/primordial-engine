@@ -171,6 +171,24 @@ pub struct ScriptCounts {
     pub host_faults: u64,
     /// Script runs skipped because the module was missing or would not bind: one per script and stage.
     pub missing: u64,
+    /// Replays because a module arrived after live frames ran without it ([`crate::ReplicaImpl`]'s vote holds): this
+    /// machine's own lateness, never a fault or a divergence.
+    pub module_replays: u64,
+    /// The frames those replays stepped again.
+    pub module_replay_frames: u64,
+}
+
+/// How long a machine waits for the modules it lacks before giving up (divergence.md 4.2's `T_module`, agreed with
+/// @diverge-eng): `w_fg + sum(S) / R_thin + n T_build` over the `n` modules, each `S` its source's length in bytes
+/// (logic.md 4.1a), with `R_thin` = 1 KB/s and `T_build` = 20 s. A joiner's start (app.md 4) and a rung-2 repair both
+/// use it.
+pub fn module_wait(source_lengths: &[u64], w_fg: std::time::Duration) -> std::time::Duration {
+    const R_THIN: u64 = 1_000;
+    const T_BUILD: std::time::Duration = std::time::Duration::from_secs(20);
+    let bytes: u64 = source_lengths.iter().copied().fold(0, u64::saturating_add);
+    let n = u32::try_from(source_lengths.len()).unwrap_or(u32::MAX);
+    w_fg.saturating_add(std::time::Duration::from_millis(bytes.saturating_mul(1_000) / R_THIN))
+        .saturating_add(T_BUILD.saturating_mul(n))
 }
 
 /// A fixture for [`conformance`]: a store and the rows to run over it, frame after frame from the store's frame.

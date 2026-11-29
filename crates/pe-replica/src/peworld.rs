@@ -479,6 +479,10 @@ impl WorldModel for PeWorld {
         !self.world.modules().is_empty()
     }
 
+    fn script_activations(&self) -> Vec<(AssetId, Hash, Frame)> {
+        self.world.modules().iter().map(|(&asset, m)| (asset, m.author_module, m.activate_at)).collect()
+    }
+
     /// pe-world's hooks around the runner: `World::logic_stage` hands it the store, the guard, the faulted assets and
     /// the row check; `World::after_logic` records what it reported and gives the footprint, whose physics effects are
     /// found as an entry's are (module doc), with every `Transform` write and removal the runner reported. Each event

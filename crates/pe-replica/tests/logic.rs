@@ -2649,3 +2649,151 @@ fn a_script_activated_after_a_cut_a_replay_left_to_its_vote_reads_that_cut_s_row
     assert!((ball_x(&r) - ball_x(&plain)).abs() < 1e-12);
     assert_eq!((r.faults(), plain.faults()), (0, 0));
 }
+
+/// A mover whose module arrives when `have` is set: a late build or attestation on this machine.
+struct LateMover {
+    have: Arc<std::sync::atomic::AtomicBool>,
+    inner: Mover,
+}
+
+impl ScriptRunner for LateMover {
+    fn identity(&self) -> Bytes {
+        self.inner.identity()
+    }
+
+    fn holds(&self, module: &Hash) -> bool {
+        self.have.load(std::sync::atomic::Ordering::Relaxed) && self.inner.holds(module)
+    }
+
+    fn module(&self, module: &Hash) -> Option<Bytes> {
+        self.holds(module).then(|| Bytes::from_static(b"mover"))
+    }
+
+    fn run_stage(
+        &mut self,
+        stage: Stage,
+        scripts: &[ScriptRow],
+        store: &mut SimStore,
+        w: &StageWorld<'_>,
+    ) -> StageOutcome {
+        if self.have.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.inner.run_stage(stage, scripts, store, w);
+        }
+        StageOutcome { missing: scripts.iter().map(|s| s.asset).collect(), ..StageOutcome::default() }
+    }
+}
+
+/// The activation frame of `w`'s one script.
+fn activation(r: &ReplicaImpl<PeWorld>) -> Frame {
+    r.world().world().modules().values().next().expect("the mover's row").activate_at
+}
+
+/// The held start's hold (S2 v1.7 `vote_holds`, agreed with @diverge-eng): a machine whose runner lacks an active
+/// row's module holds its votes from the row's activation, and steps on without it. When the module arrives it steps
+/// again from the activation, so its roots are the ones a machine that held it all along computes, and only once
+/// that replay has passed its present does the hold clear. The replay is this machine's own lateness: no fault.
+#[test]
+fn a_module_that_arrives_late_holds_votes_then_replays_from_its_activation() {
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let late_runner = LateMover { have: have.clone(), inner: Mover { holds: MODULE, reads_state: false } };
+    let (mut s_late, mut s_full) = (Source::default(), Source::default());
+    let mut late = replica_of(scripted()).with_runner(Box::new(late_runner));
+    let mut full = replica_of(scripted()).with_runner(mover());
+    late.advance(Frame(20), &mut s_late);
+    full.advance(Frame(20), &mut s_full);
+    let h = activation(&late);
+    assert_eq!(late.vote_holds(), vec![h], "it lacks the module: no vote from the activation");
+    assert!(full.vote_holds().is_empty());
+    assert_ne!(roots(&mut late, 16), roots(&mut full, 16), "stepped without the script");
+    // The module arrives: the next advance steps again from the activation.
+    have.store(true, std::sync::atomic::Ordering::Relaxed);
+    late.advance(Frame(40), &mut s_late);
+    full.advance(Frame(40), &mut s_full);
+    assert_eq!(roots(&mut late, 40), roots(&mut full, 40), "the replay from the activation matches");
+    assert!((ball_x(&late) - ball_x(&full)).abs() < 1e-12);
+    assert!(late.vote_holds().is_empty(), "replayed past its present: the hold clears");
+    assert_eq!(late.faults(), 0, "its own lateness, never a fault");
+}
+
+/// An import resets the holds to what the imported state requires (divergence.md 4.2, @diverge-eng's 3): a machine
+/// that lacks the module and imports a cut past the activation holds from the cut's frame, never from the activation
+/// below it, which no vote of its could ever pass again.
+#[test]
+fn an_import_past_an_activation_holds_from_the_cut_not_below_it() {
+    let mut s = Source::default();
+    let mut good = replica_of(scripted()).with_runner(mover());
+    good.advance(Frame(32), &mut s);
+    let import = full_import(&mut good, &mut s, &cut_at(&[], 4, 32));
+    let lacking = Mover { holds: Hash([4; 32]), reads_state: false };
+    let mut bad = replica_of(scripted()).with_runner(Box::new(lacking));
+    bad.advance(Frame(20), &mut s);
+    assert_eq!(bad.vote_holds(), vec![activation(&bad)]);
+    assert_eq!(bad.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    assert_eq!(bad.vote_holds(), vec![Frame(32)], "from the import's cut");
+    bad.advance(Frame(40), &mut s);
+    assert_eq!(bad.vote_holds(), vec![Frame(32)], "still lacking it");
+}
+
+/// `T_module` (divergence.md 4.2): `W_fg` plus each module's source at 1 KB/s plus 20 s of build per module.
+#[test]
+fn module_wait_is_w_fg_plus_transfer_plus_a_build_per_module() {
+    use pe_replica::logic::module_wait;
+    let w_fg = Duration::from_secs(2);
+    assert_eq!(module_wait(&[], w_fg), w_fg, "nothing lacking: W_fg alone");
+    assert_eq!(module_wait(&[1_438], w_fg), Duration::from_millis(2_000 + 1_438 + 20_000), "the lamp: 23.4 s");
+    assert_eq!(module_wait(&[188_839, 1_438], w_fg), Duration::from_millis(2_000 + 190_277 + 40_000));
+    assert!(module_wait(&[u64::MAX, 1], w_fg) > Duration::from_secs(1 << 40), "saturates, never wraps");
+}
+
+/// A script that does nothing observable, whose module arrives when `have` is set.
+struct LateIdle {
+    have: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScriptRunner for LateIdle {
+    fn identity(&self) -> Bytes {
+        Bytes::from_static(b"the test idler, version 1")
+    }
+
+    fn holds(&self, module: &Hash) -> bool {
+        self.have.load(std::sync::atomic::Ordering::Relaxed) && *module == MODULE
+    }
+
+    fn module(&self, module: &Hash) -> Option<Bytes> {
+        self.holds(module).then(|| Bytes::from_static(b"idler"))
+    }
+
+    fn run_stage(&mut self, _: Stage, scripts: &[ScriptRow], _: &mut SimStore, _: &StageWorld<'_>) -> StageOutcome {
+        if self.have.load(std::sync::atomic::Ordering::Relaxed) {
+            return StageOutcome::default();
+        }
+        StageOutcome { missing: scripts.iter().map(|s| s.asset).collect(), ..StageOutcome::default() }
+    }
+}
+
+/// @diverge-eng's F1: a module that arrives only after the floor passed the frames stepped without it, for a script
+/// that did nothing observable there, so every final cut agreed and nothing repairs. The floor is a final cut this
+/// machine agreed with, so its state there is right: the replay starts at the floor, and the hold clears.
+#[test]
+fn a_module_that_arrives_after_the_floor_passed_its_frames_replays_from_the_floor() {
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut s = Source::default();
+    let mut good = replica_of(scripted()).with_runner(Box::new(LateIdle { have: Arc::new(true.into()) }));
+    let mut late = replica_of(scripted()).with_runner(Box::new(LateIdle { have: have.clone() }));
+    good.advance(Frame(40), &mut s);
+    late.advance(Frame(40), &mut s);
+    for (h, f) in [(1, 16), (2, 32)] {
+        let root = good.live_root(Frame(f)).expect("good's root");
+        let fc = FinalCut { cut: cut_at(&[], h, f), root, voters: vec![] };
+        assert_eq!(late.finalize(&fc, &mut s), pe_seams::Finalized::Agreed, "nothing observable ran at {f}");
+    }
+    assert_eq!(late.vote_holds(), vec![Frame(32)], "lacking it, from the floor");
+    have.store(true, std::sync::atomic::Ordering::Relaxed);
+    late.advance(Frame(48), &mut s);
+    good.advance(Frame(48), &mut s);
+    assert!(late.vote_holds().is_empty(), "replayed from the floor: the hold clears");
+    let from_32 = |r: &mut ReplicaImpl<PeWorld>| roots(r, 48).into_iter().filter(|x| x.0 >= 32).collect::<Vec<_>>();
+    assert_eq!(from_32(&mut late), from_32(&mut good), "the floor's history on, as the good machine's");
+    assert_eq!(late.script_counts().module_replays, 1);
+    assert_eq!(late.faults(), 0);
+}

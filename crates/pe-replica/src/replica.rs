@@ -539,6 +539,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     script_counts: ScriptCounts,
     /// The scripts its last live logic step didn't run, with the runner's reason ([`Replica::script_notes`]).
     not_run: BTreeMap<[u8; 32], String>,
+    /// Per module, the first live frame stepped with its row active and the module missing: the frames from there
+    /// are wrong here until stepped again with it ([`Replica::vote_holds`]). Dropped by a rollback to at or below the
+    /// frame (the re-step records again if it's still missing) and by an import.
+    missing_from: BTreeMap<Hash, Frame>,
 }
 
 /// What the replica keeps of an entry it made a change record for, until `final_frame` passes its frame.
@@ -740,6 +744,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             scratch_hits: BTreeMap::new(),
             script_counts: ScriptCounts::default(),
             not_run: BTreeMap::new(),
+            missing_from: BTreeMap::new(),
         };
         let root = r.is_cut_frame(Frame(0)).then(|| r.take_root());
         r.keyframe(Frame(0));
@@ -1729,6 +1734,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let why = runner.why_missing(a).unwrap_or_else(|| "its runner gave no reason".to_string());
                 self.not_run.insert(*a, why);
             }
+            if !out.missing.is_empty() {
+                let rows = self.world.script_activations();
+                for a in &out.missing {
+                    // A module held but not binding is the script's own fault, not a late module.
+                    if let Some(&(_, module, _)) = rows.iter().find(|(asset, _, _)| asset == a)
+                        && !runner.holds(&module)
+                    {
+                        self.missing_from.entry(module).or_insert(f);
+                    }
+                }
+            }
         }
         if !out.effects.is_empty() {
             let changed = &out.effects.changed;
@@ -2056,6 +2072,40 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
+    /// A module that arrived after live frames ran without it: step again from the first such frame (S2 v1.7's vote
+    /// holds, agreed with @diverge-eng), as a prediction's end does (`take_replay_from`), but never below the rollback
+    /// floor. The floor is a final cut: this machine's root there either agreed, so its state there is right whatever
+    /// ran below it, or differed, and pe-diverge is repairing it (@diverge-eng's F1). Every module now held loses its
+    /// record once the rollback is done, so its hold clears; the re-step records again whatever is still missing.
+    fn replay_late_modules(&mut self, out: &mut Advance) {
+        let Some(runner) = self.runner.as_deref() else { return };
+        let floor = self.rollback_floor();
+        let Some(from) = (self.missing_from.iter()).filter(|&(m, _)| runner.holds(m)).map(|(_, &f)| f.max(floor)).min()
+        else {
+            return;
+        };
+        if from >= self.frame {
+            self.missing_from.retain(|m, _| !runner.holds(m));
+            return;
+        }
+        let reached = self.frame;
+        let t = self.costs.is_some().then(std::time::Instant::now);
+        // A refused rollback keeps the records, so the holds stay until a replay or an import (@diverge-eng's nit). It
+        // is tried again at each advance, and each refused restore counts a fault, as any refused restore does.
+        if let Some(k) = self.roll_back(from) {
+            if let Some(runner) = self.runner.as_deref() {
+                self.missing_from.retain(|m, _| !runner.holds(m));
+            }
+            if let Some(p) = self.costs.as_deref_mut() {
+                p.rewind(from, k, t.map_or(0, costs::since));
+            }
+            out.rolled_back_to = Some(out.rolled_back_to.map_or(k, |r| r.min(k)));
+            self.script_counts.module_replays += 1;
+            self.script_counts.module_replay_frames += reached.0.saturating_sub(k.0);
+            self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
+        }
+    }
+
     /// Restore the newest keyframe at or before `to` as the live state, dropping what the live history held after it.
     fn roll_back(&mut self, to: Frame) -> Option<Frame> {
         let replaced_end = self.replaced_end();
@@ -2121,6 +2171,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The live history after frame `k` is being replaced: its roots, stepped ids and outcomes go.
     fn forget_after(&mut self, k: Frame) {
+        self.missing_from.retain(|_, f| *f < k);
         self.live.retain(|f, _| *f <= k);
         self.live_transfers.retain(|f, _| *f <= k);
         self.stepped.retain(|f, _| *f < k);
@@ -3058,6 +3109,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
             }
         }
+        self.replay_late_modules(&mut out);
         self.run(present, &*source, &mut budget, &mut out);
         // The local member's prediction of its own code commit ended (logic.md 6.2a's option (i)): step again from its
         // commit frame under the rule, in this advance (`WorldModel::take_replay_from`). The preview's keyframes, live
@@ -3470,6 +3522,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let gone = std::mem::replace(&mut self.checks, kept);
         self.interactions.unjudged += gone.values().map(|c| c.len() as u64).sum::<u64>();
         self.imported = Some((cut.at, root));
+        // The imported state is the cut's, stepped by its sources with every module: nothing of mine below it is left.
+        self.missing_from.clear();
         if self.frame >= self.reached {
             self.replayed = Some((cut.at, root));
             return Ok(root);
@@ -3506,6 +3560,21 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             return None;
         }
         W::saved_any(&self.own_held_at(cut)?.world)
+    }
+
+    /// The frames from which this machine may not vote (S2 v1.7; divergence.md 4.2 and 4.5, agreed with
+    /// @diverge-eng): for each modules row whose module the runner lacks, or holds but live frames ran without,
+    /// `max(activate_at, base)`, `base` the frame below which the replica keeps no history (its floor, or its last
+    /// import's cut). Recomputed from state at each call, sorted and deduplicated, so an import, a rollback or a
+    /// rebuilt replica never leaves a hold behind.
+    fn vote_holds(&self) -> Vec<Frame> {
+        let Some(runner) = self.runner.as_deref() else { return Vec::new() };
+        let base = self.base_frame();
+        let holds: BTreeSet<Frame> = (self.world.script_activations().into_iter())
+            .filter(|(_, m, _)| !runner.holds(m) || self.missing_from.contains_key(m))
+            .map(|(_, _, at)| at.max(base))
+            .collect();
+        holds.into_iter().collect()
     }
 
     /// Its runner's identity (crate::logic), or `None` without one.

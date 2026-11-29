@@ -794,10 +794,11 @@ pub trait Replica: Send {
     }
 
     /// The frames from which this replica can't yet simulate as the author did, so this machine must not vote for a
-    /// cut at or past them: the `activate_at` of each script activation whose module it lacks, or holds but has not
-    /// yet replayed past `activate_at` (logic.md 6.2); and after a repair import, for each module the imported rows
-    /// name that it lacks, the import's cut frame or the row's `activate_at` if later (divergence.md 4.2). An import
-    /// resets the list to what the imported state requires. Level-triggered: the driver reconciles it with S3's
+    /// cut at or past them: the `activate_at` of each script activation whose module it lacks, or whose live frames
+    /// past `activate_at` it stepped without the module, until it has re-run them with it (logic.md 6.2; a module that
+    /// arrived before `activate_at` never holds, and a commit not yet attested holds nothing); and after an import (a
+    /// repair's or a join's), the import's cut frame or the row's `activate_at` if later (divergence.md 4.2 and 4.5).
+    /// An import resets the list to what the imported state requires. Sorted and deduplicated. Level-triggered: the driver reconciles it with S3's
     /// `hold_votes_from` and `release_votes_from` once a tick, after the advance and before any vote, so a partial
     /// advance, a rollback that removes a commit, or a rebuilt replica never leaves a hold behind. Readiness changes
     /// only whether this machine may vote: activation stays at the row's frame. Empty by default (@coordinator-opus; S2 v1.7).

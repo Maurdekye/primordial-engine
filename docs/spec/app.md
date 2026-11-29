@@ -617,6 +617,16 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   "this world has scripts; joining it with more than two players comes later" (`crate::join::SCRIPTS_PAST_TWO`), at
   its hello and again before its `Admit` if a script came since. A world without scripts takes joins at any n [V:
   crate::join's `a_world_with_scripts_takes_a_join_only_at_one_player`].
+- **The held start** (divergence.md 4.5; @coordinator-opus's ruling (b) 2026-11-29, semantics agreed with
+  @diverge-eng): after its import, B steps nothing while its replica's `vote_holds()` names a frame at or below E, a
+  module active there that its runner lacks. Its imported world is published meanwhile, so the build service loads
+  what it lacks, and the console says "Joining: loading this world's scripts before stepping…". The final log from
+  E stays pinned meanwhile (S3 v1.17 `pin_history`), so the catch-up has it at n >= 3. B waits at most `T_module`
+  (4.2, `pe_replica::logic::module_wait`), capped at the merge window less 30 s (`sim::HELD_START_MAX`, 570 s), since
+  a pin past the window lapses; past it the join fails, "this machine didn't load the world's scripts within N s".
+  A module that arrives late on any member replays the frames stepped without it [V: pe-replica tests/logic.rs's
+  `a_module_that_arrives_late_holds_votes_then_replays_from_its_activation`, sim.rs's
+  `the_held_start_waits_for_the_holds_at_or_below_e_then_goes_on_or_fails_past_its_limit`].
 - **The `Admit`'s world side** (S2): every replica applies an effective `Admit` at its entry's frame with
   `World::admit`: B's member row, its role and its hands, placed by @world-model's spawn rule [pending; provisional:
   the preset's next place in its row]. So the world at E, whose root E's certificate covers, holds B. It is

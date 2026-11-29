@@ -431,6 +431,11 @@ pub trait WorldModel: Send {
     fn logic_stage(&mut self, _frame: Frame, _stage: Stage, _runner: &mut dyn ScriptRunner) -> LogicFx {
         LogicFx::default()
     }
+    /// Each row of the modules table: its asset, its module (the metered bytes' hash, `author_module`) and its
+    /// activation frame, for the replica's vote holds (S2 v1.7). A model without scripts, the default, has none.
+    fn script_activations(&self) -> Vec<(AssetId, Hash, Frame)> {
+        Vec::new()
+    }
 
     // the author's prediction of its own code commit (logic.md 6.2a's option (i))
 

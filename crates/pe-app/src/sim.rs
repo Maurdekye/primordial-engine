@@ -595,6 +595,48 @@ fn lap(mark: &mut Instant) -> u64 {
     d
 }
 
+/// The held start's longest wait: pe-agree's default merge window (600 s), less 30 s. A history pin past the window
+/// lapses (S3 v1.17), so a longer wait could end with nothing to catch up from; past it the join fails, naming why.
+pub(crate) const HELD_START_MAX: Duration = Duration::from_secs(570);
+
+/// The key the held start pins the final log from E under (S3 v1.17 `pin_history`).
+fn held_start_pin() -> pe_seams::Hash {
+    pe_seams::Hash::of("pe.app.held_start", &[])
+}
+
+/// What a joiner imported at E does this tick (divergence.md 4.5, app.md 4).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeldStep {
+    /// Go on: no vote hold at or below E. `was_held`: it waited first, so its pin goes.
+    Go { was_held: bool },
+    /// Wait, stepping nothing. `entered`: this is the first tick of the wait (pin the log, say so).
+    Wait { entered: bool },
+    /// Give up: the wait passed its limit.
+    Fail(String),
+}
+
+/// The held start's decision, a pure function of its state, the replica's vote holds, E's frame and the time; `wait`
+/// is asked once, when the wait starts. Clears `held` on going on and on failing.
+pub(crate) fn held_start_step(
+    held: &mut Option<(Frame, HostTime, Duration)>,
+    holds: &[Frame],
+    e: Frame,
+    now: HostTime,
+    wait: impl FnOnce() -> Duration,
+) -> HeldStep {
+    if !holds.iter().any(|h| *h <= e) {
+        return HeldStep::Go { was_held: held.take().is_some() };
+    }
+    let entered = held.is_none();
+    let (_, since, limit) = *held.get_or_insert_with(|| (e, now, wait()));
+    let waited = Duration::from_nanos(u64::try_from(now.0.saturating_sub(since.0)).unwrap_or(0));
+    if waited <= limit {
+        return HeldStep::Wait { entered };
+    }
+    *held = None;
+    HeldStep::Fail(format!("this machine didn't load the world's scripts within {} s", limit.as_secs()))
+}
+
 /// `view` published again with only its health changed: a publication with nothing new since the last (S5): no
 /// changes, effects, retractions, activations, hits or counters, and no object marked `CORRECTED`, since those were
 /// the last publication's (@engine-architect's and @design-reviewer's Lows on 785ab327).
@@ -729,6 +771,10 @@ pub struct Sim {
     /// A joiner's import of E's state (app.md 4, "B's state at E"): the inviter, while pe-diverge's join runs. The
     /// replica is empty meanwhile, so nothing drives it, no edit goes in and no view goes out ([`Sim::join_at_final`]).
     joining: Option<MemberKey>,
+    /// The held start (divergence.md 4.5, app.md 4): a join imported at E whose replica still lacks a module active at
+    /// or before E, so it may not vote there. E's frame, since when, and how long it may wait (`T_module`). The joiner
+    /// steps nothing meanwhile, but its imported world is published, so the build service loads what it lacks.
+    held_start: Option<(Frame, HostTime, Duration)>,
     /// Why the join failed, once it has: the joiner then quits ([`Sim::join_failed`]).
     join_failed: Option<String>,
     /// Called once when the join fails, with why: the binary's quit, or the session manager's fallback to a session
@@ -1153,6 +1199,7 @@ impl Sim {
             replay: None,
             replaying: None,
             joining: None,
+            held_start: None,
             join_failed: None,
             on_join_failed: None,
             status: None,
@@ -1868,29 +1915,53 @@ impl Sim {
         self.join_failed.as_deref()
     }
 
-    /// After step 5: a join's import ended. Joined starts the driver from the next tick and tells the inviter;
-    /// failed stops here for good.
-    fn check_join(&mut self) {
+    /// After step 5: a join's import ended. Joined starts the driver from the next tick and tells the inviter, once its
+    /// replica holds every module active at or before E (the held start); failed stops here for good.
+    fn check_join(&mut self, now: HostTime) {
         let Some(inviter) = self.joining else { return };
         let state = self.diverge.as_ref().and_then(|d| d.d.join_state().cloned());
         let failed = match state {
-            Some(pe_diverge::Join::Joined { .. }) => match self.imported_members_differ() {
+            Some(pe_diverge::Join::Joined { cut }) => match self.imported_members_differ() {
                 // logic.md 6.2a's voter snapshot takes the voters from the world, and in M1 every member votes, so
                 // the imported world's governance members must be agreement's (app.md 4; @design-reviewer), as genesis checks its own (`GenesisError::Governance`).
                 Some(why) => why,
-                None => {
-                    self.joining = None;
-                    if let Some(net) = &mut self.net {
-                        net.send(inviter, Lane::Protocol, crate::join::AppMsg::JoinImported.encode().into());
+                // The held start (divergence.md 4.5, agreed with @diverge-eng): a module active at or before E that
+                // this machine lacks holds its votes there, so it waits, stepping nothing, until the build service
+                // has loaded it, at most `T_module`.
+                None => match self.held_step(cut.frame, now) {
+                    HeldStep::Wait { entered } => {
+                        // At n >= 3 the others make cuts final past E meanwhile: the final log from E stays pinned, so
+                        // the catch-up after the wait has it (@diverge-eng's and @shader-reviewer's M1).
+                        if entered {
+                            self.agree.pin_history(held_start_pin(), cut.frame);
+                            self.notices.push(crate::join::loading_scripts_here());
+                        }
+                        return;
                     }
-                    self.notices.push(crate::join::imported_here());
-                    return;
-                }
+                    HeldStep::Fail(why) => {
+                        self.agree.unpin_history(&held_start_pin());
+                        why
+                    }
+                    HeldStep::Go { was_held } => {
+                        if was_held {
+                            self.agree.unpin_history(&held_start_pin());
+                        }
+                        self.joining = None;
+                        if let Some(net) = &mut self.net {
+                            net.send(inviter, Lane::Protocol, crate::join::AppMsg::JoinImported.encode().into());
+                        }
+                        self.notices.push(crate::join::imported_here());
+                        return;
+                    }
+                },
             },
             Some(pe_diverge::Join::Failed { why, .. }) => why,
             _ => return,
         };
         self.joining = None;
+        if self.held_start.take().is_some() {
+            self.agree.unpin_history(&held_start_pin());
+        }
         self.notices.push(crate::join::couldnt_join_here(&failed));
         self.join_failed = Some(failed);
         self.catching_up = false;
@@ -1898,6 +1969,23 @@ impl Sim {
         if let Some(f) = self.on_join_failed.take() {
             f(self.join_failed.clone().unwrap_or_default());
         }
+    }
+
+    /// [`held_start_step`] on this joiner's state and its replica's vote holds.
+    fn held_step(&mut self, e: Frame, now: HostTime) -> HeldStep {
+        let mut held = self.held_start.take();
+        let step = held_start_step(&mut held, &self.replica.vote_holds(), e, now, || self.module_wait());
+        self.held_start = held;
+        step
+    }
+
+    /// The held start's limit: divergence.md 4.2's `T_module` over the imported world's scripts (an upper bound: all
+    /// of them, not only those this machine lacks), with pe-diverge's `W_fg`, and never past [`HELD_START_MAX`].
+    fn module_wait(&self) -> Duration {
+        let lengths: Vec<u64> = crate::api::snapshot_of(&*self.replica)
+            .map(|s| s.modules().values().map(|m| m.source.len).collect())
+            .unwrap_or_default();
+        pe_replica::logic::module_wait(&lengths, pe_diverge::Config::default().w_fg).min(HELD_START_MAX)
     }
 
     /// Why an imported world can't be joined: its governance members aren't agreement's (the start's). `None` when
@@ -2520,7 +2608,7 @@ impl Sim {
                 None => self.stats.unsent += out.len() as u64,
             }
         }
-        self.check_join();
+        self.check_join(now);
         self.check_resync(now);
         // `--check-replay` (crate::replay): a replay the console asked for.
         if self.replay.is_some() && crate::replay::take_request() {
@@ -2572,8 +2660,10 @@ impl Sim {
         // Its rollbacks since the view before it: the run's deepest (G9).
         self.stats.deepest_rollback = self.stats.deepest_rollback.max(view.counters.deepest_rollback);
         // A joiner's empty replica has nothing to show until its import ends (app.md 4).
-        self.blobs.importing(self.importing());
-        if !self.importing() && (!same_view || self.published.as_ref().is_some_and(|v| v.health != health)) {
+        // A held start publishes its imported world (stepping nothing), so the build service sees its scripts.
+        let showing = !self.importing() || self.held_start.is_some();
+        self.blobs.importing(!showing);
+        if showing && (!same_view || self.published.as_ref().is_some_and(|v| v.health != health)) {
             let mut out = if same_view {
                 Arc::new(health_only(&view, health))
             } else if view.health == health {
@@ -3085,6 +3175,41 @@ pub(crate) mod tests {
         let me = crate::world::DEV_MEMBER;
         let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
         with_replica(replica, clock, budget)
+    }
+
+    /// The held start (divergence.md 4.5): with a vote hold at or below E the joiner waits, the first tick saying it
+    /// entered (the caller pins the log from E and says so); holds above E alone are ordinary activations, so it goes
+    /// on; once the holds at or below E clear it goes on, saying it had waited (the caller unpins); past its limit it
+    /// fails, naming why. The limit is asked once, at the wait's start.
+    #[test]
+    fn the_held_start_waits_for_the_holds_at_or_below_e_then_goes_on_or_fails_past_its_limit() {
+        let (e, t0, limit) = (Frame(40), HostTime(1_000), Duration::from_secs(30));
+        let at = |s: u64| HostTime(t0.0 + i64::try_from(Duration::from_secs(s).as_nanos()).unwrap());
+        let mut held = None;
+        assert_eq!(
+            held_start_step(&mut held, &[Frame(41)], e, t0, || unreachable!()),
+            HeldStep::Go { was_held: false }
+        );
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            limit
+        };
+        assert_eq!(held_start_step(&mut held, &[Frame(32)], e, t0, ask), HeldStep::Wait { entered: true });
+        assert_eq!(
+            held_start_step(&mut held, &[Frame(32), Frame(41)], e, at(10), ask),
+            HeldStep::Wait { entered: false }
+        );
+        assert_eq!(asked.get(), 1, "the limit is asked once");
+        assert_eq!(held, Some((e, t0, limit)));
+        assert_eq!(held_start_step(&mut held, &[Frame(41)], e, at(20), ask), HeldStep::Go { was_held: true });
+        assert_eq!(held, None);
+        // Past the limit: the named failure, and the state cleared.
+        assert_eq!(held_start_step(&mut held, &[e], e, at(100), ask), HeldStep::Wait { entered: true });
+        let failed = held_start_step(&mut held, &[e], e, at(131), ask);
+        assert_eq!(failed, HeldStep::Fail("this machine didn't load the world's scripts within 30 s".into()));
+        assert_eq!(held, None);
+        assert!(HELD_START_MAX < Duration::from_secs(600), "inside pe-agree's default merge window");
     }
 
     /// A joiner refuses an imported world whose governance members aren't agreement's (app.md 4): here the pit holds
