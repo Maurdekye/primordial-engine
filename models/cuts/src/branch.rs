@@ -100,7 +100,8 @@ pub struct BState {
 #[derive(Clone, PartialEq, Debug)]
 pub enum BAction {
     L(EAction),
-    Fence(u8),
+    /// Member k fences, with f this many grid steps above its top (1 unless the row varies f).
+    Fence(u8, u8),
     Publish(u8),
     Crash(u8),
 }
@@ -124,6 +125,8 @@ pub struct Branching {
     pub start: Option<BState>,
     /// Also judge the old property 5 (no entry takes effect on both lines): a red in the Admit case.
     pub old_p5: bool,
+    /// The fence may take f 1 to this many grid steps above its top (v5's hung-B rule; 1 = the next grid frame).
+    pub f_steps: u8,
 }
 
 /// The candidates' chain at member k: its final log's end, and the parent of every block it voted for in the view
@@ -167,6 +170,11 @@ impl Branching {
 
     /// The branch member k would form now.
     pub fn rec_of(&self, s: &EState, k: u8) -> Rec {
+        self.rec_at(s, k, 1)
+    }
+
+    /// The same with f `j` grid steps above the top: v5's hung-B rule may pick f above B's chain-head stamp.
+    pub fn rec_at(&self, s: &EState, k: u8, j: u8) -> Rec {
         let mm = &s.m[k as usize];
         let p = mm.fin;
         let mut top = p;
@@ -188,7 +196,7 @@ impl Branching {
         }
         let ep = mm.ep;
         let ev = (top.epoch() << 4) | 15;
-        let f = top.frame() + STEP;
+        let f = top.frame() + STEP * j;
         let base = if (top.h as usize) < H {
             let inc = if self.is(BMut::HeadsBase) {
                 // v3: every entry it holds stamped below f, on top of the newest final cut.
@@ -274,7 +282,9 @@ impl Model for Branching {
             if self.branchers & (1 << k) == 0 {
                 continue;
             }
-            acts.push(BAction::Fence(k));
+            for j in 1..=self.f_steps {
+                acts.push(BAction::Fence(k, j));
+            }
             acts.push(BAction::Publish(k));
             if self.crashes {
                 acts.push(BAction::Crash(k));
@@ -298,14 +308,14 @@ impl Model for Branching {
                     }
                 }
             }
-            BAction::Fence(k) => {
+            BAction::Fence(k, j) => {
                 let b = s.br[k as usize];
                 if b.fence || self.epoch_size(&s.s, k) != 2 {
                     return None;
                 }
                 // The fence and the pending data are written together (one durable record). Under
                 // BranchBeforeFence a branch already published keeps its data.
-                let pending = b.pending.unwrap_or_else(|| self.rec_of(&s.s, k));
+                let pending = b.pending.unwrap_or_else(|| self.rec_at(&s.s, k, j));
                 let b = &mut s.br[k as usize];
                 b.fence = true;
                 b.pending = Some(pending);
@@ -502,7 +512,7 @@ pub fn n2(name: &'static str) -> Branching {
         vec![ord("o1", 1, NONE, 1), ord("o0", 0, NONE, 1), ord("o0b", 0, 1, 5)],
     );
     l.views = 3;
-    Branching { name, l, branchers: 0b0011, crashes: true, mutation: None, admits: false, probe: false, productive_only: false, start: None, old_p5: false }
+    Branching { name, l, branchers: 0b0011, crashes: true, mutation: None, admits: false, probe: false, productive_only: false, start: None, old_p5: false, f_steps: 1 }
 }
 
 /// T1e: L at n = 2 with an `Admit{2}` signed by member 1, so L can reach a three-member epoch where members 1 and 2
@@ -521,7 +531,7 @@ pub fn n2_admit(name: &'static str, views: u8) -> Branching {
     );
     l.views = views;
     l.offset = 2;
-    Branching { name, l, branchers: 0b0001, crashes: false, mutation: None, admits: true, probe: views >= 5, productive_only: false, start: None, old_p5: false }
+    Branching { name, l, branchers: 0b0001, crashes: false, mutation: None, admits: true, probe: views >= 5, productive_only: false, start: None, old_p5: false, f_steps: 1 }
 }
 
 impl Branching {
@@ -535,6 +545,10 @@ impl Branching {
     }
     pub fn only(mut self, branchers: u8) -> Self {
         self.branchers = branchers;
+        self
+    }
+    pub fn f_steps(mut self, n: u8) -> Self {
+        self.f_steps = n;
         self
     }
     pub fn no_crash(mut self) -> Self {
@@ -568,6 +582,8 @@ pub fn suite() -> Vec<BRow> {
     vec![
         BRow { model: n2("br-n2"), expect_fail: &[], depth: 20, walks: None, what: "n = 2, both may branch and crash once" },
         BRow { model: n2_admit("br-n2-admit", 3), expect_fail: &[], depth: 26, walks: None, what: "n = 2 with Admit{2} in flight (T1e)" },
+        BRow { model: n2("br-n2-f3").f_steps(3), expect_fail: &[], depth: 20, walks: None, what: "n = 2, f 1, 2 or 3 grid steps above the top (v5's hung-B rule, Part 4's choice)" },
+        BRow { model: n2_admit("br-n2-admit-f3", 3).f_steps(3), expect_fail: &[], depth: 26, walks: None, what: "the same with Admit{2} in flight" },
         BRow {
             model: n2("ctl-heads").mutate(BMut::HeadsBase).only(0b0001).no_crash(),
             expect_fail: &[P1, P2],

@@ -11,6 +11,7 @@
 
 pub mod branch;
 pub mod epochs;
+pub mod rejoin;
 
 use std::collections::BTreeSet;
 use std::fmt;

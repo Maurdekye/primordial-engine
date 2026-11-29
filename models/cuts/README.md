@@ -612,7 +612,11 @@ A member may fence only while its epoch on L has two members. Both may, so the p
   parent). The highest such parent above P is taken.
 - Then one cut the member forms itself by L's own rules: on L's grid, covering the entries it holds stamped at or
   above its parent's frame and below its own. Its frame is f. The member's own entries stamped at or above f are
-  re-issued on L'.
+  re-issued on L'. In most rows f is the next grid frame above the tail's top. Part 4 picks f as the smallest grid
+  frame above both the last tail cut and B's authenticated head (v5's hung-B rule), 1 to 3 grid steps above the top;
+  the `-f3` rows let f be any of those three. For this model's entries that range saturates: at 3 steps f is above
+  every stamp, so a larger f covers and re-issues the same entries, and no property reads f against L's later cut
+  frames. A Part 4 f more than 3 steps up (B's head running on through stalled views) needs no new row here.
 
 **Properties,** checked in every state after a fence:
 
@@ -647,12 +651,14 @@ That second stage is exhaustive from one state, not from every staging state.
 slow brancher from a healthy one. The rule protects the faster player's experience (U3), not agreement (coordinator
 ruling).
 
-**Results** (`results/branch-part1.txt`, all 12 rows as expected; 2 threads):
+**Results** (`results/branch-part1.txt`, all 12 rows as expected, and `results/branch-f3.txt` for the two `-f3` rows; 2 threads):
 
 | Row | What | Result | States | Bound | Time |
 |---|---|---|---|---|---|
 | `br-n2` | n = 2, both may branch and crash once | all hold, every example | 22.64 M | 20 | 417 s |
 | `br-n2-admit` | n = 2 with Admit{2} in flight (T1e) | all hold, every example | 14.39 M | 26 | 299 s |
+| `br-n2-f3` | `br-n2` with f 1, 2 or 3 grid steps above the top (Part 4's choice) | all hold, every example | 141.85 M | 20 | 2,624 s |
+| `br-n2-admit-f3` | `br-n2-admit` with f 1-3 steps | all hold, every example | 20.29 M | 26 | 456 s |
 | `ctl-heads` | v3's heads rule (the required red) | breaks "every final cut ... in the base" | 5,960 | 30 | 1 s |
 | `ctl-novoted` | v5's control: a base without the doubly voted cut | breaks "every final cut ... in the base" | 5,953 | 30 | 1 s |
 | `find-highvote` | v4's highest vote taken as agreed (a finding) | all hold | 16.18 M | 30 | 616 s |
@@ -667,6 +673,62 @@ ruling).
 The bounded rows search every behaviour up to their bound. The three deep rows give the walks' count, then the states
 searched exhaustively from the 25-step staging state. A control meets its expectation when at least one of the
 properties it targets has a counterexample; the log gives each shrunk trace.
+
+### Part II: re-admission on L' (gates nothing)
+
+`cuts-model --rejoin [--depth D] [filter...]`, in `src/rejoin.rs`: v5's "Re-admission" as changed by ruling 2 (B plays
+at once and votes later), read from the design text alone. It starts after A has branched, and doesn't reuse the L
+model. A founded L' alone (q = 1 over voters). B, the slow member, comes back:
+
+- **Fetch.** B's `RejoinRequest{line, donor, attempt, key}`. A serves a snapshot only for its current line, itself as
+  donor, an attempt not older than one it has served for that key, and a key that was in the roster at P and is still
+  authorized. Serving makes B a member that doesn't vote; q stays over voters. The admission is its own epoch change
+  (row 4a's plan: a certified cut of its own), so L' reaches epoch 1 at the admission and 2 at the promotion.
+- **Catch up.** B imports only a snapshot for its current line and attempt, then sends a readiness bound to (line,
+  attempt).
+- **Promotion.** On a readiness for its current line and the latest attempt it has served, A promotes B: an epoch
+  change, after rechecking B's authorization. B votes from E.
+- **Retries.** A failed fetch, or a B still slow after its readiness, starts attempt k + 1 on the same line.
+- **Two rejoins** (rows `-2`): once a voter, B may fall behind again, and A branches to L'' (attempts from 0 again).
+  B's L' messages stay in flight.
+- **The network** delays, reorders, duplicates, replays and drops: a sent message stays deliverable. In flight from
+  the start: B's old L votes at epochs 1 and 2 (the numbers L' reaches at the admission and the promotion), B's old
+  request on L, a request of
+  B's to another donor, and a request from a key X that isn't in the roster.
+
+The model has no clock, so a readiness can be outdated when it arrives, before A hears of B's newer attempt. Any
+message can race that way. So "a stale request never serves or admits" is judged against what A has received, and
+the harm of a stale line is a property of its own: B is promoted on a line only after importing that line. That
+property states the harm of the binding rule, not a rule of its own: a promotion on a line from another line's
+readiness also breaks the stale-request property, so the control that breaks it (`ctl-noline-2`) breaks both.
+
+| Property | Statement |
+|---|---|
+| B votes on L' only from E | a vote counts only from a voter of the line's current epoch |
+| a stale or replayed request never serves or admits | A serves or promotes only for its own line and donor, and for an attempt no older than one it has received from that key |
+| B is promoted on a line only after importing it | the harm of a request or readiness from another line |
+| only roster keys are admitted, and authorization is checked at the serve and the promotion | no key outside P's roster becomes a member; no unauthorized key is served or promoted |
+| no vote cast on L counts towards a quorum on L' | votes are bound to the line id |
+| a failed fetch never makes a new line | lines are founded only when a slow member's branch is due |
+
+Results (all 12 rows exhaustive and as expected; `results/branch-part2.txt`):
+
+| Row | What | Result | States | Deepest |
+|---|---|---|---|---|
+| `rj-1` | one rejoin on L', 2 attempts, stale and stray requests and B's old L vote in flight | all hold, every example | 172 | 14 |
+| `rj-2` | B rejoins L', falls behind again, and rejoins L'' (L' messages still in flight) | all hold, every example | 2,524 | 26 |
+| `rj-revoke` | one rejoin, governance may revoke B's key at any time | all hold, every example | 368 | 15 |
+| `ctl-noattempt` | requests and readiness not bound to the attempt | breaks "a stale or replayed request never serves or admits" | 25 | 4 |
+| `ctl-noline` | requests and readiness not bound to the line and donor | breaks "a stale or replayed request never serves or admits" | 5 | 1 |
+| `ctl-noline-2` | the same over two rejoins: B's L' readiness promotes it on L'' before it imports L'' | breaks "B is promoted on a line only after importing it" | 260 | 9 |
+| `ctl-noroster` | no roster check: X, not a member at P, is admitted | breaks "only roster keys are admitted, and authorization is checked at the serve and the promotion" | 4 | 1 |
+| `ctl-norecheck` | no authorization recheck at the promotion | breaks "only roster keys are admitted, and authorization is checked at the serve and the promotion" | 83 | 6 |
+| `ctl-noservecheck` | no authorization check at the serve: a revoked key is served and plays | breaks "only roster keys are admitted, and authorization is checked at the serve and the promotion" | 26 | 3 |
+| `ctl-lvote` | votes not bound to the line id: B's late L vote counts on L' | breaks "no vote cast on L counts towards a quorum on L'" | 45 | 6 |
+| `ctl-fromimport` | B votes from its import, and A counts members, not voters | breaks "B votes on L' only from E" | 39 | 5 |
+| `ctl-newline` | a failed fetch founds a new line | breaks "a failed fetch never makes a new line" | 9 | 2 |
+
+**Left out:** the design's "two branches meeting" (on HOLD in the design), and the jump to the present.
 
 ## Not in v0
 
