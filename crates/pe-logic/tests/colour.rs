@@ -64,7 +64,7 @@ fn a_colour_anywhere_but_three_or_four_f32_is_refused_with_why() {
 #[test]
 fn the_field_byte_is_the_kind_with_the_space_in_its_high_bits() {
     // Unmarked, the byte is the kind's code, as before the mark, so no unmarked manifest changes.
-    for code in 1..=13 {
+    for code in 1..=15 {
         let kind = FieldKind::from_code(code).unwrap();
         assert_eq!(field_byte(kind, None), code);
         assert_eq!(split_field_byte(code), Some((kind, None)));
@@ -77,7 +77,7 @@ fn the_field_byte_is_the_kind_with_the_space_in_its_high_bits() {
     assert_eq!(f.kind_byte(FieldKind::F32 as u8), field_byte(FieldKind::F32, Some(ColorSpace::LinearSrgb)));
     // An unknown space, or an unknown kind, is refused.
     assert_eq!(split_field_byte(9 | 2 << 5), None);
-    assert_eq!(split_field_byte(14), None);
+    assert_eq!(split_field_byte(16), None);
 }
 
 #[test]
