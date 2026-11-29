@@ -1036,7 +1036,15 @@ with S7 row 4a's Part 2 (@ticket:primordial-engine/s7-row-4a-pe-agree-pe-seams-t
   `NotAuthorized`, `BaseNotKept` (the base isn't a final cut of this line members keep history from) or
   `HistoryBudget` (the final log from the base to `M` is over the protocol's byte budget, the coordinator's ruling C).
 - **The event** `AgreeEvent::Merged { entry, package, segment, final_frame, outcome }`. `final_frame` is `F_M`.
-  `A = F_M + D` and the order of application are pe-diverge's and pe-app's (divergence.md 9.3a).
+- **The landing frame `A`** [R 11-28, @coordinator-opus]: the frame of the first final cut, in final order, whose
+  heads give one `(M, X, root)` `q` distinct electorate signers. Each `Ready{M, X, root}` is a Protocol entry in its
+  signer's own chain, by a member that computed the merge pair to the grid cut `X` (the first final cut at or above
+  each multiple of `R_ready` frames, default 1 s), with `root` the merged copy's root there (divergence.md 9.2).
+  The electorate is frozen at the epoch in which `M` became final, `A` also needs enough current voters holding the
+  matched state to form the current quorum, and the merge fails as `ElectorateGone` or `RootsDiffer` (on 3
+  consecutive grid cuts) [R 11-28]. What voids a `Ready` and the rest are S7 row 4a's
+  (@ticket:primordial-engine/s7-row-4a-pe-agree-pe-seams-the-merge-back-seams). `D` is only an estimate shown to the
+  admins and the returner (divergence.md 9.3a), and the order of application is pe-diverge's and pe-app's.
 - **`Agreement::package(id)`** returns a held package, verified, or `None`.
 
 ## 9. Not in v0

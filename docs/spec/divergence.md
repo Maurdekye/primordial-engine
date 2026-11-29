@@ -847,16 +847,53 @@ entries, so a replay takes up new code at its activation's stamp. That is how th
 entries at their stamps [@harness-eng, model v3]. So a line's state at a final merge entry's `A` is that merge's
 `W` at `A`, `S_A`, and never the merged-in entries replayed at their stamps. `S_A` is still derived, never read
 from a machine's simulation: the pass is a pure function of `S_b`, the final log, `M` and the package `M` names.
-It has two phases [I; design-reviewer]:
-- **Provisional, until a cut at or past `A` is final.** Main's entries in `[F_M, A)` are still being stepped as
-  predicted (9.3a), so `S_A` can change. A member keeps the pair, `O`'s and `W`'s keyframes back to `F_M`, and a
-  rollback or rung-1 replay below `A` re-steps both copies from there. M2's history bound (9.3a) covers the pair's
-  inputs over `[F_M, A)`.
-- **Fixed, once the first final cut at or past `A` matches.** The pair is dropped. From then on a replay that
-  crosses `A` (rung 1, 4.1; a later merge's `O` and `S_b`; an offline replay of a bundle, 6) **loads `S_A` and
-  never runs the pass again**. `M` carries only its signed commitment, and a package's intents are kept only while
-  a merge is pending or within `merge_window_s` [@world-chunks, row 4a], so a second pass could lack its inputs.
-  - The replica keeps `S_A` as a keyframe for as long as it keeps a cut below `A` to replay from.
+It is computed behind finality [R 11-28, @coordinator-opus on @fable-reviewer's reading; it follows the user's plan-B
+ruling that merges run in the background for as long as they take, and existing players are not held up]:
+- **The pair steps final entries only.** Each copy applies main's entries once the cut that includes them is final,
+  never a predicted one, so no rollback or rung-1 replay re-steps it. It keeps its digest at recent grid cuts, and
+  when it first catches up with finality it signs **`Ready{M, X, root}`**, with `root` the pair's digest at `X`,
+  `H(root_W, root_O, carry)`, opaque to pe-agree [@world-chunks]; after that it **co-signs** any `X` inside the age
+  limit that another electorate member signed, and keeps following finality until the verdict. `Ready` is a Protocol
+  entry in the signer's own chain, like `M`. **`X` must be a grid cut** [@world-chunks, row 4a]: the first final cut
+  at or above each multiple of `R_ready` frames (a start parameter, consensus-hashed, default 1 s), or voters that
+  caught up at different times would sign different cuts and never match. A `Ready` counts only if `X` is within `N`
+  grid steps of the cut that includes it (the age limit: `N` = 30, ruled; a consensus-hashed start parameter next to
+  `R_ready`, and start validation refuses `N × R_ready` at or above `keep_s` less the fetch margin). A member that
+  caught up from a signed `X` (below) signs at `X`, or co-signs the newest signed grid cut inside the age limit if `X`
+  has aged out by then. A member whose live state was repaired (rung 1 or 2) restarts its pair and signs nothing until
+  it has caught up again.
+- **The electorate is frozen** at the epoch in which `M` became final, and it decides which root lands [R 11-28,
+  @coordinator-opus on @world-chunks's and @fable-reviewer's advice]. **`A` is the frame of the first final cut, in
+  final order, whose heads give one `(M, X, root)` `q` distinct electorate signers, and at which enough current voters
+  hold that `W` to form the current quorum**; until then the landing waits, and finality doesn't. A current voter
+  holds that `W` when the cut's heads carry its `Ready`, signed or co-signed, on that same `(M, X, root)`, so every
+  member reads the condition from the log alike [design-reviewer's L4]. Two roots can't both reach `q` (`q + q > n +
+  t`), and since `q - t >= 1` the matched root is an honest member's. That cut's heads fix every entry below `A`, so
+  nothing waits on `A`'s own finality. The landing is the first thing at frame `A` (9.3a). The `A` cut itself is
+  rooted without the merge, since its heads are what place `A`; the next cut, its child, is the first one rooted with
+  the merge. Under two-chain finality (agreement.md 4) that child is voted while the `A` cut is only certified, so a
+  voter applies `S_A` once the parent it votes on would place `A`, before that parent is final [design-reviewer's L1].
+  The merge fails as **`ElectorateGone`** when no `X` can still reach `q` from the present members plus the signatures
+  already on it, and as **`RootsDiffer`** only when differing roots among the signers cause that shortfall on 3
+  consecutive grid cuts, never absentees. At `n <= 3` (`t = 0`) the `RootsDiffer` report says one member differs and
+  names it, so an admin can remove it and retry. There is no slowness deadline and no automatic retry: the pin stays
+  until `End` or an admin's retry. Void cases and the rest are agreement.md 8a's (row 4a). `D` (9.3a) is only the
+  estimate shown to the admins and the returner. Short automatic merges use the same rule [world-chunks, row 4a].
+- **`S_A` is a diff:** `W`'s records that differ from main's own state just before the landing at `A`, on the live
+  replica, installed through `import_at_cut` like a rung-2 import (4.2). It carries the motion state and the physics
+  image of each body it changes (putback-api.md 3, `copy_motion`). The same diff is the merge's **change set** that a
+  later merge puts back (below; `PriorMerge.changed`). **Catch-up:** a current member without the pair, a joiner
+  included, takes both `O` and `W` at a signed `X` by diff against its live replica at `X`, plus the carry (the
+  returning entries already in `W` and the re-issue links), all proved by the `q` `Ready` signatures on `H(root_W,
+  root_O, carry)`; the physics images ride with the diffs, as in a rung-2 import. It then steps the pair from `X` to
+  `A`, which never depends on a cut past `A`, and signs as above. `B`'s report for frames below `X` reaches `B` as a
+  non-agreed message from any member that computed it [R 11-28]. A voter whose own root differs from the landed one
+  discards its pair, catches up the same way, reports `ReadyMismatch`, and then counts as a holder.
+- **Once landed,** a replay that crosses `A` on main's own line (rung 1, 4.1; a later merge's `S_b`; an offline
+  replay of a bundle, 6) **applies `S_A` at `A` and never runs the pass again.** `M` carries only its signed
+  commitment, and a package's intents are kept only while a merge is pending or within `merge_window_s`
+  [@world-chunks, row 4a], so a second pass could lack its inputs.
+  - The replica keeps `S_A` for as long as it keeps a cut below `A` to replay from.
   - An `S_A` whose proving cut's root differs is discarded, never kept: reloading it would repeat the fault at
     every rung-1 replay. That member repairs only by importing a snapshot of a final cut at or past `A` (rung 2,
     4.2; 4.5).
@@ -866,26 +903,92 @@ It has two phases [I; design-reviewer]:
 **A merge across an earlier landing** [R 11-28, @coordinator-opus, @fable-reviewer's design]. A second returner
 `B2`'s base may lie below `A1`, an earlier merge `M1`'s landing (two players back from long compiles at once). The
 landing counts as one final entry in the pass (9.3), the first at `A1`, before the entries stamped there (9.3a):
-- in `O2`, `S_A1` is loaded at `A1`, as above;
-- in `W2`, the landing's **change set** is put back: every record (9.3: a row with its version, existence or a
-  tombstone, a parent link, a body's pose, velocities and sleep) that differs between `O2` just before `A1` and
-  `S_A1`. Exactly those are copied into `W2` by the put-back primitive (9.3), with the change set as the read set.
-  **The source is `S_A1`,** `O2` after the load: the one exception to "as it was just before the entry", which
-  would copy main's pre-landing values and undo `M1` in `W2` [design-reviewer]. The rest of `W2`, `B2`'s work
-  included, is left alone: where `B2` changed an object's paint and `M1` its position, `B2`'s paint stays. The
-  put-back rules apply as for any entry: parents first, a partial undo of a delete, count caps;
-- where `B2` and `M1` changed the same record, `M1`'s version stands, and `B2`'s report names the put-back with
-  `M1` as its cause. The report says: "when two players return, the one whose merge lands first keeps its version
+- in both `O2` and `W2`, the landing's **change set** is put back. It is `S_A1` itself (9.2): every record (9.3: a row
+  with its version, existence or a tombstone, a parent link, a body's pose, velocities and sleep) where `M1`'s `W`
+  differed from **main's own state** just before the landing at `A1`, which is exactly `M1`'s effect [R 11-28, after
+  @harness-eng's model]. Not `O2`'s pre-`A1` state: `O2` holds `B2`'s witnessed entries, which `M1` never touched, and
+  a diff against it would copy main's version over them. For the same reason `O2` does not load main's post-`A1` state
+  whole. The change set was recorded when `M1` landed (above), so `M2` never rebuilds main's pre-`A1` state. Exactly
+  those records are copied by the put-back primitive (9.3), with the change set as the read set. **The source is
+  `S_A1`:** the one exception to "as it was just before the entry", which would undo `M1` [design-reviewer]. The rest
+  of each copy, `B2`'s work included, is left alone: where `B2` changed an object's paint and `M1` its position,
+  `B2`'s paint stays. The put-back rules apply as for any entry: parents first, a partial undo of a delete, count
+  caps;
+- **tables count as rows, keyed,** as in 9.3: the change set holds the table rows where `M1`'s `W` differed from
+  main's pre-`A1` state (registry, modules, claims, cooldowns, tombstones, settings and roles, hand packs, field
+  modes, feed) under the same rule as objects. `W2` gets exactly those rows, and `B2`'s other rows stay. Neither a
+  refusal, a replay nor a whole table from `S_A1`, which would lose `B2`'s script commits, deletes and holds [R
+  11-28]. A count (the tombstones cap) follows "the verdict is imposed both ways" (9.3). If both returners committed
+  the same script asset, `M1`'s commit stands: `B2`'s commit is reported refused, and its source is kept in the report
+  for `B2` to commit again;
+- **the branch record (the `lines` table, 4.7) is not keyed rows** [R 11-28, @coordinator-opus after
+  @fable-reviewer]. It is the world's one record: key 1, the parent line with every chain's head at the branch; and
+  key 2 ‖ chain ‖ seq, one row per sealed original not re-issued yet. Only `begin_branch` (which replaces all of it)
+  and an applied re-issue (which removes one sealed row) write it. So:
+  - if the key-1 row is equal in main's state just before the landing at `A1`, in main's state just after it (the
+    former with `S_A1` applied), in `O2` and in `W2`, then at `A1` exactly the sealed rows `M1` used up (present
+    before the landing, absent after it) are removed from `O2` and `W2`, and `O2`'s table must then equal main's
+    post-landing table. A mismatch is an engine error, not a merge outcome;
+  - if the key-1 row differs anywhere among those four, the merge is refused: one side saw a branch the other did
+    not;
+  - `W2`'s own used-up rows stay. Only an original's author may re-issue it, so `B2` has nothing to be told.
+  Copying rows by key would be wrong twice over: `O2` could accept a re-issue main refused, and a sealed row could
+  land outside its chain's suffix, which the snapshot decoder rejects. A key-0 row (a line list) is never copied: the
+  accessor fails if one is present;
+- where `B2` and `M1` changed the same record (a record in the change set where `B2`'s `W2` differs from main's
+  state just before `A1`, witnessed work included), `M1`'s version stands, and `B2`'s report names the put-back
+  with `M1` as its cause. The report says: "when two players return, the one whose merge lands first keeps its version
   of anything both changed";
+- **an object only `W2` has, under an object `M1` deleted** [R 11-28, @coordinator-opus after @fable-reviewer]: the
+  user's order rule (9.1; a delete against an add-on, 9.3) applied by frames, not by `A1`. At the landing, the change
+  set's removal of an object removes that object alone and leaves its `W2`-only children in place (otherwise the
+  store's delete would take that subtree with it), and the removals and this rule run as one atomic put-back. The pass
+  takes each `W2`-only object `D` under an object main's state just after the landing lacks (`D`'s nearest ancestor in
+  `W2` that is not `W2`-only), at any depth, and reads that ancestor's tombstone in that state (its deleting entry and
+  frame). Each `D` is decided by its own **joined frame**, the frame at which it last came under the deleted object:
+  the latest of its create, its own last reparent there and any reparent of an ancestor that brought it there. So a
+  child's joined frame is never earlier than its parent's, and every kept part is whole. The `W2` pass records them as
+  it steps, stamping the whole moved subtree on a reparent. If `D` joined before the tombstone's frame (the delete
+  second), it is destroyed, and `B2` is told. If it joined at or after it (the delete first), it is kept: the topmost
+  object of each such part becomes a root at its world pose, stays whole, the landing reports it `Orphaned`, and `B2`
+  is told. A component `B2` attached to the deleted object goes with it in both orders, with a notice. Whether `D`'s
+  create was witnessed doesn't matter. A tombstone that has expired (1 min), or a joined frame that can't be found,
+  orphans: destroying needs proof that the delete came second. A hand or body among the objects that would be
+  destroyed is detached and reported, since a landing can't be refused. [V, @harness-eng: the tombstone's frame is the
+  delete's stamp frame.] **The rule runs in both copies, each by its own joined frames** [@harness-eng's model]: `O2`
+  holds `B2`'s witnessed entries, so a witnessed object of `B2`'s can sit in `O2` under the deleted object too, and
+  `O2`'s joined frames differ from `W2`'s, which also hold the unwitnessed entries and the put-backs. Both copies'
+  joined frames ride in the carry, so the `Ready` digest covers them [R 11-28, @harness-eng]. An object main also has
+  that `B2` moved under the deleted object takes the same test, its joined frame being the frame `B2` moved it there,
+  as the order rule gives in an ordinary merge [R 11-28]: the delete first, it becomes a root at its world pose in
+  that copy, reported to `B2`; the delete second, it is destroyed in that copy, and its subtree splits into parts by
+  joined frame like the rest, with bodies and hands detached and reported; with no joined frame or tombstone found, a
+  root;
+- **the depth variant** (no delete): where `M1`'s nesting makes `B2`'s subtree under an object `X` `TooDeep`, the top
+  `W2`-only object under `X` is detached, as a put-back does (9.3), so `B2`'s subtree stays whole; so is an object
+  main also has that `B2` moved under `X`. The landing's record (`LandingRecord`) reports each object orphaned,
+  destroyed or detached;
 - the change set comes from the hash tree, so it costs what `M1` changed, at most the world's size (in a ball pit,
-  contact can move most bodies), once per landing crossed: the pass stays linear. It needs only the `S_A1`
-  keyframe, not `M1`'s entries or package;
-- **one merge in flight at a time,** decided from the final log so that every member decides alike
-  [R 11-28, @coordinator-opus]: a merge entry that becomes final while an earlier accepted merge's `S_A` is still
-  provisional (9.2, "One exception") is accepted but **deferred**. Its pass starts once a cut at or past the
-  earlier `A` is final, and its `D` (9.3a) is counted from that cut, not from its own `F_M`. The admins and the
-  returner are told "waiting for an earlier merge to land". A submit-side wait alone would not do: two returners
-  can each see no pending merge and submit at once [design-reviewer].
+  contact can move most bodies), once per landing crossed: the pass stays linear. It needs only `S_A1`, not `M1`'s
+  entries or package;
+- **one merge in flight at a time,** decided from the final log so that every member decides alike [R 11-28,
+  @coordinator-opus]: a merge entry that becomes final while an earlier accepted merge has no `A` yet (no final cut
+  yet meets 9.2's condition for `A`) is accepted but **deferred**. Its pass starts once the earlier `A` is fixed, and
+  its `D` estimate (9.3a) is counted from that cut, not from its own `F_M`. The admins and the returner are told
+  "waiting for an earlier merge to land". A submit-side wait alone would not do: two returners can each see no pending
+  merge and submit at once [design-reviewer].
+
+**A `Branch` inside the gap** [@harness-eng's check, 11-28]. A `Branch` is no entry the replica applies: it is a
+line switch, `switch_line` and then `begin_branch` at the new line's genesis, from the agreed `Branch` record (4.7). A
+pass that applies only entries would never see one, so `O` and `W` would keep the base's branch record while main
+holds the new one, and the rule above would refuse every second merge that crosses a branch (the first merge's `W`
+would be stale at `A` too). So the pass is given the branches main took in `[f_b, A)`, read from main's final log
+like everything else it is given, and applies each in both `O` and `W` at the top of its frame: the switch and the
+record first, then that frame's entries (a new line's genesis precedes every entry on it), then any landing put-back
+at that frame. `W` takes main's record. `B` has nothing of its own to replay there: its own split made the line the
+merge entry closes, and its actions are woven in by stamp as entries, a re-issue paired with its original through
+the `Branch` entry's list (9.6). [I] At `n = 2` the only branch is normally the one at the fork itself, which the
+base already holds; a branch strictly inside the gap needs main to branch again while `B` is away.
   - **Held until it lands** [@world-chunks, row 4a]. Deferral moves the landing later by up to the earlier merge's
     `L + D`. So pe-app holds the deferred merge (S3 `hold_merge(id, base)`) from its deferral until its own `S_A`
     is fixed (`release_merge(id)`). While held, its package stays in the store and its base stays pinned past
@@ -935,12 +1038,18 @@ differently into someone's later push. That is the guarantee r5 gave too.
   subtree's depth (`TooDeep`, so its descendants); claim rows (`Held`) and cooldown rows (`Cooldown`); protection
   and admin rows (`Protected`, `NoPermission`); the named object's pose and velocity (`OutOfReach`, `TooFast`); and
   the author's hand pose. Contacts are never read: no verdict depends on them;
+- **a scan's read is everything it ranges over**, not only what it visited before its first hit [design-reviewer].
+  A grab's check of the claims in the grabbed subtree, or a delete's check for held objects in it, records its
+  whole candidate set while recording, even when it stops at the first match. Otherwise B's second claim under the
+  same object would refuse the re-apply after the first was put back;
 - it also holds **the settings rows a check compares against** [I, design-reviewer]: the reach and speed limits
-  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, `TooManyClaims`, `TooDeep`'s depth
-  limit), and the settings and roles rows behind `Protected` and `NoPermission`. If B changed one in the gap, a
+  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, the tombstones table's `TooLarge`,
+  `TooDeep`'s depth limit), and the settings and roles rows behind `Protected` and `NoPermission`. If B changed one in the gap, a
   final verdict can differ, and only that row explains it;
-- two reads are **counts**, not objects: the world's shape count (`TooManyShapes`) and the author's claim count
-  (`TooManyClaims`). The read set names them as counts, and 9.3 treats them separately;
+- two reads are **counts**, not objects: the world's shape count (`TooManyShapes`) and the tombstones table's size
+  (`TooLarge` when the table would grow past the record limit) [V, pe-world apply.rs; @world-model]. The read set
+  names them as counts, and 9.3 treats them separately. pe-world has no per-author claim cap; one added later joins
+  them;
 - an entry's **write set** is what it wrote. The report's hints use it (9.3).
 
 A conservative read set (the named objects, their parents and the author's hands) is not enough: it misses a moved
@@ -968,9 +1077,9 @@ entries. The returning player's actions during the merge are kept: no player wai
 `M` is stamped, signed, included and given a verdict like any other entry. Members fetch the entries it names by
 name, as for a cut. Let `F_M` be the frame of the final cut that first includes `M`.
 - **`ours`:** `E_o`, main's final log stamped in `[fb, F_M)`, in the agreed order, fixed when `M` becomes final.
-  `E_o2` is main's entries stamped in `[F_M, A)` (9.3a). Entries an earlier final merge entry merged in count as
-  main's, by id, so that no entry takes effect twice (P-M7). They are not applied again at their stamps: the line
-  takes that merge's `S_A` at its `A` (above).
+  `E_o2` is main's entries stamped in `[F_M, A)`, each applied once the cut that includes it is final (9.3a).
+  Entries an earlier final merge entry merged in count as main's, by id, so that no entry takes effect twice
+  (P-M7). They are not applied again at their stamps: the line takes that merge's `S_A` at its `A` (above).
 - **The returning entries:** `E_r = E_t \ E_o` by entry id. An entry in both lines counts once, as main's. So does
   an entry and its re-issue on a branch, paired by the `Branch` entry's re-issue list (9.6): the merged-into line
   keeps its copy, and the report names the one skipped as `Reissued(<the copy kept>)` [C 11-28]. A
@@ -996,11 +1105,18 @@ stamped at it are taken once, in the agreed order, before the frame's step:
 - **an entry in both copies** (a final entry, or a witnessed returning one) is applied to `O`, giving its outcome
   `o` and its read set `R`. Then it is applied to `W`, giving `w`:
   - if `w` is the same as `o` (9.2), nothing more happens;
-  - otherwise W's attempt is discarded, `R` is **put back** into `W` from `O` as it was just before the entry,
-    after the frame's earlier entries in `O` [@harness-eng, model v3]. Each copy applies its own earlier entries,
-    and `W`'s include B's. Then the entry is applied to `W` again, taking any count it consults from `O` (below).
-    Its outcome must now be `o`: the rules are a function of what they consulted, and that is now `O`'s. If it is
-    not, `R` missed a read: a **merge fault**, the same on every member (P-M2), handled as below;
+  - otherwise W's attempt is discarded, and **`R ∪ R_W` is put back** into `W` from `O` as it was just before
+    the entry, after the frame's earlier entries in `O` [@harness-eng, model v3]. `R_W` is what W's discarded
+    attempt read: `W` can hold records `O` can't name, such as B's claim on a child of the grabbed object, or B's
+    held child of an object a final entry deletes [design-reviewer; @world-model]. A record of an object both copies
+    have becomes `O`'s. A claim or cooldown row becomes `O`'s even for an object `O` lacks, so it goes, and its
+    holder is told (R-M2), unless the detach below takes that object out of the entry's reach: then B keeps the
+    hold [design-reviewer]. Any other record of an object `O` lacks stays as `W`'s (B's work), except 9.3's `Exists`
+    collision and the detach of a W-only descendant, below. Each copy applies its own earlier entries, and `W`'s include B's. Then the entry is applied to
+    `W` again, taking any count it consults from `O` (below). Both attempts in `W` run under `O`'s caps, so a
+    difference only in a count never triggers a put-back. Its outcome must now be `o`: the rules are a function of
+    what they consulted in either copy, and that is now `O`'s. If it is not, the recorder missed a read: a **merge
+    fault**, the same on every member (P-M2), handled as below;
 - **an unwitnessed returning entry** is applied to `W` only, by the ordinary rules. Its outcome is its merge outcome.
 
 **A merge fault** can only come from a recorder that missed a read, a bug. Its outcome is deterministic and visible
@@ -1033,10 +1149,29 @@ one [design-reviewer]. Without witnessed entries, `O` is main's own line.
 - a claim row where it was read (`Held`). Its Grab joint goes with it: a claim put back ends the conflicting hold in
   `W`, that hold's Grab joint included, and adds `O`'s. The holder whose hold ended is told (R-M2). A cooldown row
   where it was read;
+- **a table row, keyed, where it was read** [R 11-28, @coordinator-opus after @fable-reviewer]: the registry,
+  modules, claims, cooldowns, tombstones, settings and roles, hand packs, field modes and feed are tables of keyed
+  rows, and a put-back copies the rows read, never a whole table. Data that has no record of its own gets one,
+  keyed: a field mode by (object, field), a feed value by (object, field, player), a hand pack by player. Some
+  travel together: a mode row with that field's feed values, a hand pack with that player's claims, a body pack
+  with the body's pose. Ordinary put-backs need these too: a final `SetFieldMode` or `Publish` reads the mode row.
+  [I] Until those records exist in pe-world, an object whose record-less data a put-back must copy comes back
+  whole, and B's report names it as a loss;
 - a settings row where it was read. This is the widest put-back: it undoes B's change to that row for every later
   entry in `W`, which is correct under the rule. The report names it as a settings put-back;
 - an object `O` lacks but `W` has (B created it, and a final create of the same id came out `Exists`) is removed from
-  `W`, that object alone. Its children in `W` are orphaned, as the delete-first rule does.
+  `W`, that object alone. Its children in `W` are orphaned, as the delete-first rule does;
+- **a W-only object reached through structure is detached** [R 11-28, @coordinator-opus]. When W's attempt reached
+  an object only `W` has as a descendant of an object both copies have (any structural read of its `Node` row: a
+  subtree walk, a depth check, or a grab's walk up from a held object), its topmost W-only ancestor becomes a root
+  at its world pose before the re-apply. B keeps it and is told, naming the final entry. Examples: B's chain of new objects under X, which made a final reparent of X
+  `TooDeep` in `W` only, is moved out from under X; B's held new child `z` of X becomes a root, and a final delete
+  of X then leaves it. The final entry then comes out as in `O`. Refusing these as merge faults was rejected: an
+  ordinary build-and-reparent clash would refuse the merge, and detaching only moves B's objects, never removes
+  them. **The both-copies records go back first, then the detach, then only the claim and cooldown rows of W-only
+  objects that the re-apply would still reach are removed** [design-reviewer]: a W-only object read only as
+  an ancestor needs none. If B moved `y`, which both copies have, under `p`, which only `W` has, `y`'s `Node` row is
+  in `R ∪ R_W`, so `y` returns to `O`'s parent and `p` is off the path.
 
 **The order** [@world-model; design-reviewer]: put-backs in entry order; within one, `O`'s depth-first order, parents
 first, then the objects `O` lacks, by id. Parents first never leaves a child copied under a parent that isn't there
@@ -1058,7 +1193,7 @@ refuses; structure is under the same rule as holds and preconditions (9.3, unwit
 
 A put-back object can land inside a body B moved there. Physics separates them in the next step.
 
-**Counts** (`TooManyShapes`, `TooManyClaims`) cannot be put back. **The verdict is imposed both ways** [C 11-28]:
+**Counts** (`TooManyShapes`, and the tombstones table's `TooLarge`) cannot be put back. **The verdict is imposed both ways** [C 11-28]:
 - an entry in both copies that a cap refused in `O` is refused in `W` too, even if B's deletes made room;
 - one a cap let pass in `O` passes in `W`, decided with `O`'s count, even if B's creates filled the cap.
 
@@ -1156,29 +1291,29 @@ the single pass's result (P-M1).
 - **`M` takes effect at the start of frame `A`,** before the entries stamped `A`: the state at `A` is `W`'s, and
   main's line continues from it. Every frame below `A` keeps its state and root. Every verdict at or below
   `final_frame` stands [C]. Since `A > F_M`, no frame that was final when `M` became final is touched.
-- **A line through `A` takes `S_A`** (9.2, "One exception"): until a cut at or past `A` is final, a replay below
-  `A` re-steps the pair; after it, every replay across `A` loads `S_A`, whose root that cut proved.
-- **From `F_M` to `A` the pair keeps stepping** with `E_o2`, main's entries in `[F_M, A)` [@fable-reviewer]. They
-  are in both copies, so they are protected by put-backs exactly as `E_o` is: no merged change alters their
-  outcomes. r5's stage-2 overrides by unwitnessed entries are gone. A member steps them as predicted until they are
-  final. A late entry stamped below `A` rolls both copies back, as for any entry. Nothing below `F_M` changes after
-  `M` is final.
-- **`D`, the delay to `A`, is a function of the final log at `F_M`, not the submitter's estimate** [C]:
+- **A line through `A` takes `S_A`** (9.2, "One exception"): every replay across `A` applies it, and the first cut
+  rooted with the merge proves it.
+- **From `F_M` to `A` the pair keeps following finality** with `E_o2`, main's entries in `[F_M, A)`
+  [@fable-reviewer; R 11-28]. They are in both copies, so put-backs protect them as they protect `E_o`: no merged
+  change alters their outcomes. r5's stage-2 overrides by unwitnessed entries are gone. The pair applies them only
+  once final, so a late entry never rolls it back. Nothing below `F_M` changes after `M` is final.
+- **`D` is the estimate of the delay to `A`** shown to the admins and the returner, not what places `A` [R 11-28:
+  `A` is placed by `Ready` (9.2); r6's `A = F_M + D` is withdrawn]. It is a function of the final log at `F_M`:
   - `T = F_M - fb` frames;
   - `L` is the finality lag: from frame `F_M` until every honest member knows the cut at `F_M` is final, a bound
     stated by WS-agree (the agreement lag plus two cut intervals on good links) [shader-reviewer, r3 Low 1];
   - `ρ` is the world's `R_merge` (section 14), the replay speed over real time every member must reach, in
     whole-world frames on one thread. **`ρ > 1` is a precondition**;
   - **the two copies run on two threads**, in lockstep, so the pair advances at `ρ` [@fable-reviewer]. The pass
-    starts `L` after `F_M`, takes `T / ρ` to reach `F_M`, and `D / ρ` from `F_M` to `A`. Finishing by `A` needs
-    `L + T / ρ + D / ρ <= D`, so `D = (T + ρ L) / (ρ - 1)` frames, rounded up, converted at the rate in effect at
-    `F_M`;
+    starts `L` after `F_M`, takes `T / ρ` to reach `F_M`, and `D / ρ` from `F_M` on. Catching up with the final
+    frontier needs `L + T / ρ + D / ρ <= D`, so the estimate is `D = (T + ρ L) / (ρ - 1)` frames, rounded up,
+    converted at the rate in effect at `F_M`;
   - **a member that can't keep up** (the laptop's `ρ` is 1.1-2.4 [V, @harness-eng]; on one thread it would never
-    finish) doesn't vote at or past `A` until it holds `W`'s state. It may compute it, or import it as a snapshot of
-    a final cut past `A` from a member that did (4.5). Play doesn't wait;
+    finish) signs no `Ready`. `A` comes from the `q` members that do, and it catches up from a signed `X` (9.2).
+    Play doesn't wait;
   - `D` is not a field of `M`;
-  - members may start the pass on receiving `M`, before `F_M`, since `E_o` up to the final frontier is final. `D`
-    does not count on it [C].
+  - members may start the pass on receiving `M`, before `F_M`, since `E_o` up to the final frontier is final. The
+    estimate does not count on it [C].
 - **M2's bound.** The pass needs `S_b` and the final log over `[fb, A)` at hand: M2 merges within the in-memory
   history (10 minutes or 512 MB), and M3 lifts that [C 11-28].
 
@@ -1205,14 +1340,13 @@ with one conflicting chain, are shown for comparison.
 | 1 min | 4.8 s | 13 s | 86 s | 16 s | 46 s | 5.0 min |
 | 5 min | 22 s | 65 s | 7.2 min | 76 s | 3.8 min | 25 min |
 
-- **The vote waits for the merge.** A member votes on a cut at or past `A` only once it has computed `W` at `A`. Its
-  root must include `M`'s effect, and a vote without it would be a false root split. Cuts below `A` are voted on
-  main's line as before.
-  - **The one remaining stall** [C]: a member slower than `ρ` holds its vote at `A` until it is done.
-    Play never pauses. Finality past `A` waits only if fewer than `q` members are done.
-  - The stall is bounded by `T_merge`: past it, the slow member is itself a returning branch.
+- **No vote waits on a slow member.** A member votes on a cut above the `A` cut only with `S_A` applied: its root must
+  include `M`'s effect, and a vote without it would be a false root split. The `A` cut and those below it are voted on
+  main's line as before. Since `A` is placed only once enough current voters hold the matched `W` to form the quorum,
+  finality past `A` never waits on one that doesn't; that member doesn't vote above the `A` cut until it has caught up
+  (9.2). r7's "one remaining stall" is gone.
   - A member that has not yet built the code `theirs` needs treats the merge as a pending code activation (Q3),
-    under the same bound.
+    under `T_merge`.
 - **What players see.** The change at `A` is a correction like any other. The display layer blends it (section 8),
   and a player who held something the merge took from them sees the notice of R-M2.
 
@@ -1387,6 +1521,9 @@ the single pass (9.3), and the model with them [@harness-eng].
   granted; the push itself is kept, and its other effects stand (r5 refused the push);
 - B's delete of a wall, the tower falling, and a later final take from the tower's top: the wall stays deleted, and
   the block is put back where the taker took it (9.3);
+- B's chain of new objects under X, and a final reparent of X that the chain makes `TooDeep` in `W` only: the
+  chain is detached as a root, B is told, and the reparent comes out as in `O` (control: `NoDetach`, which gives a
+  merge fault on this honest case);
 - a final edit reading an ancestor B deleted: the ancestor is brought back as it is in `O`, without the children
   the edit didn't read, and B is told;
 - a witnessed earlier delete orphans main's later add-on;
@@ -1397,18 +1534,17 @@ the single pass (9.3), and the model with them [@harness-eng].
 - an entry both lines hold is applied once, and so is an entry and its re-issue;
 - two returners, the second's base below the first's landing `A1` (9.2, "A merge across an earlier landing"): the
   first's changes stand in `W2`, the second's work elsewhere is kept, and where both changed one object the first's
-  version stands and the second is told. Controls: `LandingWhole` (load `S_A1` into `W2` whole, which drops the
-  second's work, P-M6) and `LandingIgnored` (leave the landing out of `W2`, which loses the first merge's changes,
-  P-M1) [@harness-eng, the two-merge case].
-
-A Q3b long compile is a special case: a connected machine's entries are on time, so they are in `E_o` and the merge
-has little to do. Its earlier delete orphans main's later add-on by the ordinary rule, and the harness test of
-section 12 checks it.
-
-**What the model settles first:** that the recorded read set is exact for the toy world's operations.
-`ConservativeReadSet` must break P-M1, and the recorded set must not, at every reachable case.
-
-**A sketch of a model that suffices** [I, for @harness-eng to change freely]:
+  version stands and the second is told. Controls: `LandingWhole` (load main's post-`A1` state into `W2` whole, which
+  drops the second's work, P-M6) and `LandingIgnored` (leave the landing out of `W2`, which loses the first merge's
+  changes, P-M1), and `LandingVsO` (diff the change set against `O2`'s pre-`A1` state, which reverts the second's
+  witnessed work that the first merge never touched) [@harness-eng, the two-merge case]. The model reaches a
+  `W2`-only object under a parent `M1` deleted in both orders at the landing, at depths 1 and 2, and the world stays
+  well formed.  A Q3b long compile is a
+  special case: a connected machine's entries are on time, so they are in `E_o` and the merge has little to do. Its
+  earlier delete orphans main's later add-on by the ordinary rule, and the harness test of section 12 checks it.
+  **What the model settles first:** that the recorded read set is exact for the toy world's operations.
+  `ConservativeReadSet` must break P-M1, and the recorded set must not, at every reachable case.  **A sketch of a
+  model that suffices** [I, for @harness-eng to change freely]:
 - **Members:** `n = 3`, with two on main and one returner, so that a non-author can witness. One more run at `n = 4`
   with one Byzantine member, who signs any witness statement (the collusion residual), shows that the residual is
   the only gap.
@@ -1427,7 +1563,7 @@ section 12 checks it.
 
 **Measured in the harness, not the model:**
 - the pose tolerance of 9.3b;
-- no vote waits past `A` once the pair is done, and a member that can't keep up takes the snapshot instead (9.3a);
+- `A` is placed by `q` matching `Ready` entries, and a member that signed none catches up from a signed `X` (9.2);
 - the returner grabs an object during `D`, and the grab is kept [C];
 - a thin player a minute behind at 120 Hz returns, and `D` stays bounded [design-reviewer];
 - the count caps imposed both ways (9.3): a world taken over its shape limit by a merge accepts edits that add no
@@ -1551,18 +1687,24 @@ pub trait Replica {
     fn fork(&self, root: &Root) -> Self where Self: Sized;     // a second copy, for background replay (M2)
     // M2, for the single-pass merge (9.3) [C 11-28]:
     fn apply_recorded(&mut self, frame: Frame, e: &SignedEntry) -> (Outcome, ReadSet);  // its outcome and exact reads
-    fn try_apply(&mut self, frame: Frame, e: &SignedEntry) -> Outcome;   // applied, then discarded if the caller says
+    fn try_apply(&mut self, frame: Frame, e: &SignedEntry) -> (Outcome, ReadSet); // W's attempt and its reads,
+                                                                          // discarded if the caller says
     fn put_back(&mut self, from: &Self, reads: &ReadSet);   // copy exactly those objects from another copy (9.3)
 }
 ```
 
-- `ReadSet` (from M2, for 9.3) is exactly what the rules consulted for one entry (9.2): objects, with which of their
+- `ReadSet` (from M2, for 9.3) is exactly what the rules consulted for one entry (9.2), a scan's whole range
+  included: objects, with which of their
   records were read, and the counts consulted, named and not copied. A write set is the entry's footprint today.
   @world-model owns the recorder and the copy (pe-world, with a small pe-replica part for bodies and joints).
-- `put_back` copies exactly the records read, in 9.3's order (parents first), atomically: rows with versions,
-  existence or tombstone, parent links, a body's pose, velocities and sleep where they were read, claim rows with
-  their Grab joints, cooldown and settings rows. A body is rebuilt from its shapes when copied rows change them. An
-  object the other copy lacks is removed alone (9.3).
+- `put_back` is given `R ∪ R_W`, O's reads and W's discarded attempt's (9.3), and copies exactly those records,
+  in 9.3's order (parents first), atomically: rows with versions, existence or tombstone, parent links, a body's
+  pose, velocities and sleep where they were read, claim rows with their Grab joints, cooldown and settings rows,
+  and any other table row by its key, never a whole table (9.3). A body is rebuilt from its shapes when copied rows
+  change them. An object the other copy lacks is removed alone (9.3). Then the topmost W-only ancestor of a W-only
+  descendant the attempt reached through structure is made a root at its world pose, and only then is a claim or
+  cooldown row of an object the other copy lacks removed, if the entry still reaches it. Any other record of such
+  an object is left as it is (9.3).
 - `put_back` writes through the same paths as an apply, so the generation counters that the held-object caches
   key on move (pe-sim's `rows_gen` and `members_gen`, pe-physics' `bodies_gen`; E4) [design-reviewer's L4].
   `try_apply`'s discard restores everything an apply touches, bodies and joints included, exactly.
@@ -1758,11 +1900,17 @@ mid-session never moves a bound that is already running [design-reviewer].
   stepped once, with put-backs from exact recorded read sets, replace r4 and r5's admission tests, `N_unw`,
   `MergeBudget`, `D1` and `D2`. Outcomes compared strictly; count caps imposed both ways; a put-back may partly undo
   a delete; scripts like physics; `D` in its two-thread form; an entry and its re-issue count once.
-- **Section 9 r7, settled** [R 11-28]: a line through a merge's landing takes `S_A` (provisional until a cut at or
-  past `A` is final); a merge across an earlier landing puts back that landing's change set, the first to land
-  keeping its version (@fable-reviewer's design); one merge in flight at a time, a later one deferred and held
-  until it lands, within `2 × merge_window_s`; a lapsed hold refuses the merge as `MergeLapsed`, its line kept
-  as a branch.
+- **Section 9 r7, settled** [R 11-28]: a line through a merge's landing takes `S_A` (r7's provisional phase, until a
+  cut at or past `A` is final, is gone in r8); a merge across an earlier landing puts back that landing's change set,
+  the first to land keeping its version (@fable-reviewer's design); one merge in flight at a time, a later one
+  deferred and held until it lands, within `2 × merge_window_s`; a lapsed hold refuses the merge as `MergeLapsed`, its
+  line kept as a branch.
+- **Section 9 r8, settled** [R 11-28]: `A` is the frame of the first final cut whose heads include `q` matching
+  `Ready{M, X, root}` entries from the electorate frozen at `F_M`'s epoch, once current voters holding that `W` form a
+  quorum, and `D` is only an estimate; `ElectorateGone` and `RootsDiffer` (3 consecutive grid cuts) end it; the pair
+  steps final entries only, so r7's provisional phase is gone; `S_A` is a diff, with motion and physics data, and is
+  also the change set a later merge puts back; tables count as keyed rows, and the branch record follows its own rule;
+  a `Branch` inside the gap is replayed in both copies.
 - **Superseded by r6: settled by the coordinator for r4 and r5**: runs of one chain,
   decided by an exact procedure; no locality skip; a budget of `N_unw` tests per chain, with `MergeBudget` past it;
   a combined test first, applied at `A1`, and the per-run procedure at `A2` only if it fails; a failing entry is
