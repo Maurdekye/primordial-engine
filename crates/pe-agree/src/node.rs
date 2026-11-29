@@ -899,6 +899,19 @@ struct CapWait {
     advanced: i64,
 }
 
+impl CapWait {
+    /// Whether the cap still holds for its chain at `now`: within its sized wait; past it while the chain keeps
+    /// advancing (it moved in the last `CAP_WAIT_EXTRA_NS`), up to `bound` from the wait's start, the pending cap's
+    /// worth at the author's rate plus the extra ((b), scale fix 5.1: without the relay a backlog drains by fetch,
+    /// slower than the author's rate after a blackout of everyone; a drip-feeding author holds cuts back no longer than
+    /// the bound already allowed). `unbounded` is the `CapWaitUnbounded` mutant.
+    fn holds(&self, now: i64, bound: i64, unbounded: bool) -> bool {
+        let age = now.saturating_sub(self.since);
+        let draining = now.saturating_sub(self.advanced) <= CAP_WAIT_EXTRA_NS;
+        (age <= bound || unbounded) && (age <= self.wait || draining)
+    }
+}
+
 /// (B), scale fix 5.1: a relay this member holds for an author it hears nothing directly from.
 #[derive(Clone, Debug)]
 struct RelayAsk {
@@ -3562,14 +3575,9 @@ impl Node {
                 w.linked = held;
                 w.advanced = now;
             }
-            // (b), scale fix 5.1: past its sized wait, the cap still holds while the chain keeps advancing (it moved in
-            // the last `CAP_WAIT_EXTRA_NS`), up to today's bound, the pending cap's worth at the author's rate plus the
-            // extra. Without the relay a backlog drains by fetch, slower than the author's rate after a blackout of
-            // everyone; a drip-feeding author holds cuts back no longer than the bound already allowed.
             let bound = (budget.pending as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
-            let age = now.saturating_sub(w.since);
-            let draining = now.saturating_sub(w.advanced) <= CAP_WAIT_EXTRA_NS;
-            if age > bound || (age > w.wait && !draining) {
+            let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
+            if !w.holds(now, bound, unbounded) {
                 continue;
             }
             let stamp = match self.pred_head.get(&key) {
@@ -3862,6 +3870,18 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn claim_for_test(&mut self, voter: MemberKey, key: ChainKey, seq: u64) {
         self.claim_from_vote(voter, key, seq);
+    }
+
+    /// Whether the leader's cap holds for chain `key` now (scale fix 5.1's (b); a test of the wait).
+    #[cfg(test)]
+    pub(crate) fn cap_holds_for_test(&mut self, key: ChainKey) -> bool {
+        let _ = self.backlog_cap();
+        let budget = self.cfg.rate_budget(self.rate_hz);
+        let per_s = budget.per_s.max(1.0);
+        let bound = (budget.pending as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
+        let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
+        self.range_high(&key) > self.linked_seq(&key)
+            && self.cap_wait.get(&key).is_some_and(|w| w.holds(self.now.0, bound, unbounded))
     }
 
     /// Entries dropped from a full queue with no fault, as a stall's (see [`Node::defer`]; a diagnostic).

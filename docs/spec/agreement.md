@@ -473,8 +473,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     as usual (@design-reviewer's L1 on b4b8bedb). The leader waits for each chain once, and not again until the chain
     reaches what was claimed (scale fix 5.1's rule (b), @coordinator-opus with @design-reviewer): for its backlog when
     the wait begins (at most the author's pending cap) at the author's rate, plus 1 s; past that while the chain
-    still advances here (it moved in the last 1 s), up to the bound the pending cap's worth at the author's rate plus
-    1 s (about 41 s with the forty-second cap). A chain that stops advancing is waited for no longer than before, so a
+    still advances here (it moved in the last 1 s), up to a bound, from the wait's start, of the pending cap's worth
+    at the author's rate plus 1 s (about 41 s with the forty-second cap) [V,
+    `a_chain_that_keeps_advancing_is_held_past_its_sized_wait_up_to_the_bound`; its control, the mutant
+    `CapWaitUnbounded`, holds past the bound]. A chain that stops advancing is waited for no longer than before, so a
     member that claims entries and never sends them holds cuts back once (measured: 5.5 s at 120 Hz when written; 1.7
     s on 6f9b37a2, with the four- or the forty-second cap), and a drip-feeding author no longer than the bound
     already allowed. Why: without the relay (scale fix 5.1, section 4), a backlog after a blackout of everyone drains
@@ -616,8 +618,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     past pe-net's idle limit, entries dropped unchecked or over budget, and dead pairs.
   - **A dead pair** (B): two members with no working link between them, as two machines whose NATs don't let them
     connect. **A dead pair is bridged by a RelayFor peer for entries and core messages alike.** When a member C has
-    heard nothing directly from A for `outage_silence_s` (since it started, if never), while other members' votes
-    name a head of A's that C hasn't linked, C sends `RelayFor{A, on}` to the best-linked member whose votes show
+    heard nothing directly from A for 120 ms (since it started, if never; `RELAY_QUIET_NS`), while other members'
+    votes name a head of A's that C hasn't linked, C sends `RelayFor{A, on}` to the best-linked member whose votes show
     A's newest head, and repeats it every second. That member forwards to C what it gets first-hand from A: A's
     entries as `Entries`, and A's proposals, votes, timeouts and self-test reports as `Relayed{A, message}`, which C
     takes as A's (once: a forwarded message is never forwarded again, and a block fetch isn't forwarded). A, which
@@ -625,8 +627,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     leads, and A's in C's [V, `across_a_dead_pair_each_ones_votes_count_in_the_others_views`]. Without the bridge a
     dead pair only costs the pair's own votes while q of n still forms, but a member with many dead pairs would
     become a non-voter, and votes sent only to the next leader (scale fix 5.2) would be lost across one.
-    - *Switching:* a head others' votes claim that C hasn't linked within about one cut lag, while A is still
-      silent, means the relay is slow: C leaves it (and doesn't ask it again for A for 10 s) for the next best.
+    - *When:* 120 ms is more than a cut interval (0.1 s), so a pause between A's votes, which reach C every cut,
+      doesn't start a relay, and less than the outage mark's `outage_silence_s` (0.3 s), so an outage's first
+      entries aren't cut past before the relay starts (measured at n = 3 with 0.3 s: 38 of them void as late at the
+      cut-off member). It relies on A's votes reaching C directly: votes sent to one member (scale fix 5.2) must
+      give it another signal (@design-reviewer).
+    - *Switching:* a head others' votes claim that C hasn't linked within about one cut lag (at least 0.5 s), while
+      A is still silent, means the relay is slow: C leaves it (and doesn't ask it again for A for 10 s) for the next
+      best. A new relay isn't judged for 1 s, since its first claim includes the hole from before it started.
     - *Off is slow:* C sends `RelayFor{A, off}` only after the direct link has delivered cleanly (heard, no hole)
       for 3 s.
     - *Caps:* a requester holds at most one relay per author, so n - 1 in all. A forwarder serves at most 16
@@ -636,8 +644,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     - *A lying relay is harmless:* everything it forwards is signed by its origin and checked as if it had come
       directly, so a relay can only withhold or delay, which the switch and the timeouts cover. A forwarded
       message's fault is charged to the forwarder, never to its origin, and it doesn't mark the origin's link heard.
+      The forwarder passes A's core messages on before checking them, so a forwarded fault may be the origin's:
+      nothing may penalize a forwarder on one (pe-app uses faults only in its tests today).
     - *Not yet a seam:* pe-agree doesn't see the transport's link state, so "no link at join" is "nothing heard from
-      A within `outage_silence_s` of starting".
+      A within 120 ms of starting".
   - *Measured* [V, pe-agree sim, release, `node_tests/no_relay.rs`; 120 Hz, two hands a frame; Late counts the
     author's Late voids at any member; delay is arrival at the watched member less the stamp, p50/p95/max ms]:
 

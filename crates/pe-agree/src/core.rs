@@ -317,6 +317,9 @@ pub enum Mutation {
     NoBacklogCap,
     /// F3 S2's leader side off: name a cut's frame whatever the members report having stepped.
     NoProgressCap,
+    /// Scale fix 5.1's (b) without its bound: the leader's cap holds a chain that keeps advancing for as long as it
+    /// does.
+    CapWaitUnbounded,
 }
 
 /// The stored block, with what came with it.

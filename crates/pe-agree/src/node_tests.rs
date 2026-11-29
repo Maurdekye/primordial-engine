@@ -2732,6 +2732,61 @@ fn outage_control_seed_sweep() {
     }
 }
 
+/// Member 3 drips one entry every 0.4 s while member 0 is told (as by a vote's heads) that its chain is `backlog`
+/// entries ahead from 3 s: (b), whether member 0's cap holds the chain at each time given (ms after the claim).
+fn drip_hold(backlog: u64, at_ms: &[i64], f: impl Fn(&mut NodeConfig)) -> Vec<bool> {
+    let mut s = Sim::with(4, 595, |c| {
+        sized(c);
+        f(c);
+    });
+    s.clock = Clock(120);
+    s.every_ms = vec![0, 0, 0, 400];
+    s.per_frame = vec![Some((2, 0)), Some((2, 0)), Some((2, 0)), None];
+    s.run(3_000);
+    let k3 = s.keys.key(3);
+    let e3 = (0..s.final_frame(0).0)
+        .rev()
+        .find_map(|f| s.nodes[0].entries_at(Frame(f)).and_then(|v| v.iter().find(|e| e.entry.author == k3).cloned()))
+        .expect("member 3 has a final entry");
+    let key = pe_log::ChainKey::of(&e3);
+    s.nodes[0].claim_for_test(s.keys.key(1), key, e3.entry.seq + backlog);
+    at_ms
+        .iter()
+        .map(|t| {
+            s.run(3_000 + t);
+            s.nodes[0].cap_holds_for_test(key)
+        })
+        .collect()
+}
+
+#[test]
+fn a_chain_that_keeps_advancing_is_held_past_its_sized_wait_up_to_the_bound() {
+    // (b), scale fix 5.1. A claimed backlog of half a second at the author's rate sizes the wait at 1.5 s; the bound
+    // is the pending cap's worth plus 1 s (5 s with `sized`). The chain advances every 0.4 s, so the cap holds past
+    // 1.5 s and lets go at the bound, though the chain still advances; with no advance, it would at 1.5 s
+    // (`a_claimed_backlog_never_sent_holds_cuts_back_once_and_only_for_the_wait`).
+    let b = sized_budget(120);
+    let bound_ms = (b.pending as f64 / b.per_s * 1000.0) as i64 + 1_000;
+    let backlog = (b.per_s / 2.0) as u64;
+    let at = [1_000, 2_500, bound_ms - 500, bound_ms + 500, bound_ms + 1_500];
+    let held = drip_hold(backlog, &at, |_| {});
+    eprintln!("bound {bound_ms} ms, backlog {backlog}: held at {at:?}: {held:?}");
+    assert_eq!(held, [true, true, true, false, false], "held at {at:?} (bound {bound_ms} ms)");
+}
+
+#[cfg(feature = "mutants")]
+#[test]
+fn without_its_bound_the_draining_hold_never_lets_a_dripping_chain_go() {
+    // The control for the test above: with `CapWaitUnbounded` the cap still holds past the bound.
+    let b = sized_budget(120);
+    let bound_ms = (b.pending as f64 / b.per_s * 1000.0) as i64 + 1_000;
+    let backlog = (b.per_s / 2.0) as u64;
+    let at = [bound_ms + 500, bound_ms + 1_500];
+    let held = drip_hold(backlog, &at, |c| c.mutation = Some(crate::core::Mutation::CapWaitUnbounded));
+    eprintln!("CapWaitUnbounded: held at {at:?}: {held:?}");
+    assert_eq!(held, [true, true], "the control didn't bite");
+}
+
 #[test]
 fn a_claimed_backlog_never_sent_holds_cuts_back_once_and_only_for_the_wait() {
     // @fable-reviewer's trap (coordinator): a member that claims entries and never sends them. Member 3
