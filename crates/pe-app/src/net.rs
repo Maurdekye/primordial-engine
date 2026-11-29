@@ -39,9 +39,9 @@ use pe_net::core::{Config, Core, Lifecycle};
 use pe_net::lifecycle::{CloseCode, Hello, HelloError, Refusal, Welcome};
 use pe_net::thread::{Arrival, Command, HostClock, NetControl, NetHandle};
 use pe_net_crypto::identity::{Identity, Invite, Pin, Reply, StrictVerifier};
-use pe_seams::agree::Cut;
+use pe_seams::agree::{Cut, CutRef};
 use pe_seams::{
-    Agreement, FrameClock, HostTime, Lane, LinkStats, MemberKey, NetEvent, PeerId, Received, Replica, SimRate,
+    Agreement, FrameClock, HostTime, Lane, LineId, LinkStats, MemberKey, NetEvent, PeerId, Received, Replica, SimRate,
     SubmitError, Transport,
 };
 
@@ -394,6 +394,8 @@ pub struct Opened {
     pub replies: Sender<Reply>,
     /// The session's genesis record: `--check-replay` replays from its frame-0 world (crate::replay).
     pub genesis: Genesis,
+    /// The session's current invite: `invite` until it is used, then each fresh one (joins at n >= 3).
+    pub invite_now: crate::join::InviteNow,
 }
 
 /// B, joined at the cut that admits it, up to agreement's start ([`Endpoint::join_at_cut`]). The next stage builds B's
@@ -756,8 +758,13 @@ impl Endpoint {
         let mut session = self.into_session(members, replica, cfg, frames, genesis.agree)?;
         // Join by address (M2): the card names the domain; @domain-eng's session label replaces this default.
         let label = format!("{}'s domain", crate::leave::capitalized(crate::leave::player(me)));
-        session.hook.inviter = Some(Inviter::new(me, line, invite.clone(), taken, t_join).with_address(seed, label));
-        Ok(Opened { session, invite, replies, genesis })
+        let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
+        session.hook.inviter = Some(
+            Inviter::new(me, line, invite.clone(), taken, t_join)
+                .with_address(seed, label)
+                .with_invite_slot(invite_now.clone()),
+        );
+        Ok(Opened { session, invite, replies, genesis, invite_now })
     }
 
     /// B: the welcome from `opener`, awaited until `deadline`, and whether the clock was ready by then. A final
@@ -904,8 +911,8 @@ impl Endpoint {
             }
             while let Some(r) = self.handle.poll() {
                 match AppMsg::decode(&r.bytes) {
-                    Some(Some(AppMsg::JoinStart(start))) if r.lane == Lane::Protocol && r.from == opener => {
-                        break 'wait start;
+                    Some(Some(AppMsg::JoinStart { start, ended })) if r.lane == Lane::Protocol && r.from == opener => {
+                        break 'wait (start, ended);
                     }
                     // pe-app's own, and nothing a joiner waits for.
                     Some(_) if r.lane == Lane::Protocol => {}
@@ -915,13 +922,26 @@ impl Endpoint {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        let pin = invite.pin.ok_or_else(|| NetError::Welcome("the invite names no session".into()))?;
+        let (start, ended) = start;
+        // E's certificate is checked against the epoch that ended at E and its members as the inviter names them, not
+        // the welcome's: a leave may land between the two (app.md 4, "An invite after the players changed"). That
+        // catches a mistake, not a lying inviter, which M1 trusts as it trusts the import at E.
+        let pinned = match check_ended(&start, &ended, invite, opener, record.line()) {
+            Ok(epoch) => epoch,
+            Err(e) => return self.fail(e),
+        };
+        if ended != members {
+            crate::out!(
+                "join: the players changed since the welcome; the start names {} before this join",
+                ended.len()
+            );
+        }
         let signer = Box::new(Identity::from_seed(&self.seed));
         let node = match Node::join(
             record.node_config(),
             &start,
-            pin.epoch,
-            &members,
+            pinned,
+            &ended,
             signer,
             Box::new(StrictVerifier),
             (self.host)(),
@@ -1059,11 +1079,43 @@ pub fn check_welcome(w: &Welcome, me: MemberKey, opener: MemberKey, rate_pin: Si
     Ok(genesis)
 }
 
+/// The epoch a `JoinStart`'s certificate is checked in: the start record's own, whose members `ended` names. `ended`
+/// must be sorted and distinct, name the inviter, and, when the invite pins that very epoch, be the members it pins.
+fn check_ended(
+    start: &[u8],
+    ended: &[MemberKey],
+    invite: &Invite,
+    opener: MemberKey,
+    line: LineId,
+) -> Result<u64, NetError> {
+    let epoch = pe_agree::codec::decode_start(start)
+        .map_err(|_| NetError::Join("the start record doesn't decode".into()))?
+        .epoch;
+    if ended.windows(2).any(|w| w[0] >= w[1]) || !ended.contains(&opener) {
+        return Err(NetError::Join("the start's ended members aren't sorted, distinct and with the inviter".into()));
+    }
+    if let Some(pin) = invite.pin
+        && pin.epoch == epoch
+        && members_hash(line, epoch, ended).0 != pin.members
+    {
+        return Err(NetError::Join(format!("the start names other members than the invite pins (epoch {epoch})")));
+    }
+    if invite.pin.is_some_and(|p| epoch < p.epoch) {
+        return Err(NetError::Join(format!("the start's epoch {epoch} is older than the invite's")));
+    }
+    Ok(epoch)
+}
+
 /// B's checks on a welcome into a running session (app.md 4, "Joining from a cut"), in order, each naming what
 /// differs: the fixed pre-genesis line; the record (`Genesis::check_joining`: its format, build, preset, members and
 /// pe-agree settings); the welcome's epoch and rate against the record's, and the rate against this machine's; and the
-/// welcome's members, sorted, against the invite's pin, with the invite's key among them and this machine not. Returns
-/// the record and the members, sorted: those of the epoch the invite pins.
+/// welcome's members, sorted and distinct, with the invite's key among them and this machine not. Returns the record
+/// and the members, sorted: the session's as the inviter names it now.
+///
+/// The members aren't refused when they aren't the invite's pin. The invite may be from before the last change of
+/// players (joins at n >= 3), and a welcome names no epoch, so a change can't be told from a later epoch here. That is
+/// only logged; the members are used only to dial and to sample clocks. The refusal comes at the `JoinStart`, which
+/// names its epoch: there, members that differ from the pin's in the pin's own epoch are refused ([`check_ended`]).
 pub fn check_join_welcome(
     w: &Welcome,
     me: MemberKey,
@@ -1093,8 +1145,14 @@ pub fn check_join_welcome(
     if members.windows(2).any(|p| p[0] == p[1]) {
         return Err(NetError::Welcome("it names a member twice".into()));
     }
+    // The invite may be from before the last change of players (joins at n >= 3, the coordinator's ruling 11-28): then
+    // the welcome's members, which came over the connection the invite's key pinned, name the session as it is now.
     if members_hash(genesis.line(), pin.epoch, &members).0 != pin.members {
-        return Err(NetError::Welcome(format!("its members are not the ones the invite pins (epoch {})", pin.epoch)));
+        crate::out!(
+            "join: the players changed since the invite (epoch {}); the inviter names {}",
+            pin.epoch,
+            members.len()
+        );
     }
     if !members.contains(&MemberKey(invite.key)) {
         return Err(NetError::Welcome("the inviter is not among its members".into()));
@@ -1159,7 +1217,7 @@ fn log_lifecycle(l: &Lifecycle) {
         Lifecycle::ClockFault(f) => crate::err!("net: clock fault {f:?}"),
         Lifecycle::Redialling { peer, .. } => crate::err!("net: link to {} closed: dialling it again", short(peer)),
         Lifecycle::Lost { peer } => crate::err!("net: link to {} lost: no more dialling", short(peer)),
-        Lifecycle::ClockReady | Lifecycle::Welcomed { .. } => {}
+        Lifecycle::ClockReady | Lifecycle::Welcomed { .. } | Lifecycle::Introduced { .. } => {}
     }
 }
 
@@ -1171,6 +1229,10 @@ fn short(k: &MemberKey) -> String {
 /// - A join request from a member of the current epoch is a reconnect, welcomed again.
 /// - On a machine that opened alone ([`Endpoint::open_alone`]), the inviter takes the joiner's ([`Inviter`]), and its
 ///   decisions become pe-net commands here.
+/// - A joiner another member let in (n >= 3; transport.md 6.7, "A joiner's other members"): its dial to this member is
+///   held undecided until an admin member introduces its key with a rendezvous ([`Lifecycle::Introduced`]), then
+///   admitted with this member's welcome, so its clock can sample this one (5.4). It is not a member, and not on this
+///   member's clock list, until agreement says so. A link to one that isn't a member [`PENDING`] later is closed.
 /// - Anyone else is refused, "not admitted".
 /// - Once a tick it drains the lifecycle's outcomes, logging faults and refusals, and keeps the members' links pe-net
 ///   lost for good (`Lost`: closed with a close, or its redial ran out; transport.md 6.5) for the simulation.
@@ -1193,7 +1255,32 @@ pub struct MemberHook {
     pub app_messages: u64,
     /// Links pe-net lost for good since the last [`NetHook::take_lost`].
     lost: Vec<MemberKey>,
+    /// Keys an admin member introduced (transport.md 6.7), and when: joiners another member let in.
+    introduced: BTreeMap<MemberKey, HostTime>,
+    /// Hellos from non-members with no invite token, waiting for an introduction: when, and the hello's addresses.
+    held: BTreeMap<MemberKey, (HostTime, Vec<SocketAddr>)>,
+    /// Joiners whose connection this member admitted on an introduction, and when, until agreement names them.
+    pending: BTreeMap<MemberKey, HostTime>,
+    me: MemberKey,
+    /// The inviter's joiners whose E pe-diverge is to keep servable ([`NetHook::take_expected`]).
+    expected: Vec<(MemberKey, CutRef)>,
+    /// The epoch whose members pe-net's clock list last got from here: every member gives pe-net the new epoch's
+    /// members at a switch, not only the inviter (transport.md 5.4, 6.7: whose rendezvous it takes).
+    clock_epoch: Option<u64>,
 }
+
+/// How long a member holds a non-member's dial for its introduction: a joiner dials the welcome's members as the
+/// welcome arrives, and its inviter introduces it once its link is up, a round trip later. Under pe-net's `T_welcome`
+/// (10 s), so the refusal is this member's, "not admitted".
+pub const HOLD: Duration = Duration::from_secs(5);
+
+/// At most this many non-members' dials held for their introduction at once; past it, a fresh one is refused, "not
+/// admitted". Joins are one at a time (app.md 4), so a real joiner is one of very few.
+pub const MAX_HELD: usize = 64;
+
+/// How long a joiner admitted on an introduction may stay a non-member before its link is closed: the inviter's steps
+/// (app.md 4) each get `T_join`, and a failed join closes its own links first.
+pub const PENDING: Duration = Duration::from_secs(crate::join::T_JOIN.as_secs() * 6);
 
 impl MemberHook {
     /// The hook of a member at `addrs` that sends `welcome`, whose members' addresses seed the book.
@@ -1210,6 +1297,67 @@ impl MemberHook {
             faults: 0,
             app_messages: 0,
             lost: Vec::new(),
+            introduced: BTreeMap::new(),
+            held: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            me,
+            expected: Vec::new(),
+            clock_epoch: None,
+        }
+    }
+
+    /// Admit a joiner another member let in: this member's welcome, its addresses in the book.
+    fn admit_joiner(&mut self, peer: MemberKey, addrs: Vec<SocketAddr>, members: &[MemberKey]) {
+        crate::out!("net: {} was let in by another member: taking its link", short(&peer));
+        if !addrs.is_empty() {
+            self.book.insert(peer, addrs);
+        }
+        self.pending.entry(peer).or_insert(self.now);
+        let welcome = self.welcome_for(members);
+        self.command(Command::Admit { peer, welcome });
+    }
+
+    /// The joiners' bookkeeping once a tick: an introduction from an admin member admits a held dial; a held dial past
+    /// [`HOLD`] is refused; a joiner still not a member [`PENDING`] after its admission is closed.
+    fn tick_joiners(&mut self, introduced: Vec<(MemberKey, MemberKey)>, agree: &dyn Agreement, world: &dyn WorldFacts) {
+        let (now, members) = (self.now, agree.members());
+        // A new epoch (a join or a leave at n >= 3): pe-net's clock counts, and takes rendezvous from, its members.
+        // The first tick's is what the session started with, given already.
+        let epoch = agree.epoch();
+        if self.clock_epoch.replace(epoch).is_some_and(|e| e != epoch) {
+            self.command(Command::SetClockMembers(others(&members, self.me)));
+        }
+        if !introduced.is_empty() {
+            let admins = world.access().1;
+            for (by, peer) in introduced {
+                if members.contains(&peer) || peer == DEV_MEMBER {
+                    continue;
+                }
+                if !(members.contains(&by) && admins.contains(&by)) {
+                    crate::err!("net: {} introduced {}, but isn't an admin: ignored", short(&by), short(&peer));
+                    continue;
+                }
+                self.introduced.insert(peer, now);
+                if let Some((_, addrs)) = self.held.remove(&peer) {
+                    self.admit_joiner(peer, addrs, &members);
+                }
+            }
+        }
+        let late: Vec<MemberKey> =
+            self.held.iter().filter(|(_, (at, _))| now >= at.plus(HOLD)).map(|(k, _)| *k).collect();
+        for peer in late {
+            self.held.remove(&peer);
+            self.refused += 1;
+            self.command(Command::Refuse { peer, refusal: not_admitted(peer) });
+        }
+        self.pending.retain(|k, _| !members.contains(k));
+        self.introduced.retain(|k, at| !members.contains(k) && now < at.plus(PENDING));
+        let stale: Vec<MemberKey> =
+            self.pending.iter().filter(|(_, at)| now >= at.plus(PENDING)).map(|(k, _)| *k).collect();
+        for peer in stale {
+            crate::err!("net: {} was let in but never became a member: closing its link", short(&peer));
+            self.pending.remove(&peer);
+            self.command(Command::Refuse { peer, refusal: not_admitted(peer) });
         }
     }
 
@@ -1253,6 +1401,7 @@ impl MemberHook {
                     self.command(Command::Send { to, lane: Lane::Protocol, bytes: msg.encode().into() })
                 }
                 Act::ClockMembers(list) => self.command(Command::SetClockMembers(list)),
+                Act::ExpectJoin(joiner, e) => self.expected.push((joiner, e)),
             }
         }
     }
@@ -1289,6 +1438,19 @@ impl NetHook for MemberHook {
                         self.book.insert(peer, h.addrs.clone());
                     }
                     self.act(&members);
+                } else if let Some(h) = hello.filter(|h| h.token.is_empty() && peer != DEV_MEMBER) {
+                    // A joiner's dial to the members its welcome named (n >= 3): taken once an admin member has
+                    // introduced it, held until then (`tick_joiners`).
+                    if self.introduced.contains_key(&peer) {
+                        self.admit_joiner(peer, h.addrs, &members);
+                    } else if self.held.len() < MAX_HELD || self.held.contains_key(&peer) {
+                        self.held.insert(peer, (now, h.addrs));
+                    } else {
+                        // A stream of fresh keys can't make this member hold more than MAX_HELD undecided dials
+                        // (@engine-architect's L2 on J): pe-net doesn't bound them.
+                        self.refused += 1;
+                        self.command(Command::Refuse { peer, refusal: not_admitted(peer) });
+                    }
                 } else {
                     self.refused += 1;
                     self.command(Command::Refuse { peer, refusal: not_admitted(peer) });
@@ -1309,14 +1471,17 @@ impl NetHook for MemberHook {
 
     fn on_tick(&mut self, now: HostTime, agree: &mut dyn Agreement, world: &dyn WorldFacts) {
         self.now = now;
+        let mut introduced = Vec::new();
         while let Some(l) = self.control.poll_lifecycle() {
             match l {
                 Lifecycle::Fault { .. } => self.faults += 1,
                 Lifecycle::Lost { peer } => self.lost.push(peer),
+                Lifecycle::Introduced { by, peer } => introduced.push((by, peer)),
                 _ => {}
             }
             log_lifecycle(&l);
         }
+        self.tick_joiners(introduced, &*agree, world);
         if let Some(i) = &mut self.inviter {
             i.on_tick(&*agree, world.verified_cut(), now);
             let members = agree.members();
@@ -1381,6 +1546,10 @@ impl NetHook for MemberHook {
 
     fn take_lost(&mut self) -> Vec<MemberKey> {
         std::mem::take(&mut self.lost)
+    }
+
+    fn take_expected(&mut self) -> Vec<(MemberKey, CutRef)> {
+        std::mem::take(&mut self.expected)
     }
 }
 
@@ -1849,8 +2018,45 @@ mod tests {
         (w, invite, me, g)
     }
 
+    /// The members a `JoinStart`'s certificate is checked against (joins at n >= 3, the coordinator's ruling 11-28):
+    /// the start's own epoch, with the members A names for it. They must name the inviter, sorted and distinct; when
+    /// the invite pins that epoch they must be its members; and the start is never older than the invite.
+    #[test]
+    fn a_start_s_ended_members_are_checked_against_the_invite_where_it_can() {
+        let (_, invite, _, g) = a_running_welcome();
+        let a = MemberKey(invite.key);
+        let c = MemberKey([3; 32]);
+        let start = |epoch| {
+            pe_agree::codec::encode_start(&pe_agree::epoch::EpochStart {
+                epoch,
+                chain: Vec::new(),
+                members: Vec::new(),
+                gov: pe_seams::GovState::default(),
+                heads: Vec::new(),
+                final_high: Vec::new(),
+                awaiting: Vec::new(),
+            })
+        };
+        let line = g.line();
+        assert_eq!(check_ended(&start(0), &[a], &invite, a, line).ok(), Some(0), "the invite's own epoch and members");
+        let two = {
+            let mut m = vec![a, c];
+            m.sort();
+            m
+        };
+        assert!(check_ended(&start(0), &two, &invite, a, line).is_err(), "not the members the invite pins");
+        assert_eq!(check_ended(&start(1), &two, &invite, a, line).ok(), Some(1), "a later epoch: A's word");
+        assert!(check_ended(&start(1), &[c], &invite, a, line).is_err(), "without the inviter");
+        assert!(check_ended(&start(1), &[two[1], two[0]], &invite, a, line).is_err(), "unsorted");
+        let later = Invite { pin: invite.pin.map(|p| Pin { epoch: 2, ..p }), ..invite.clone() };
+        assert!(check_ended(&start(1), &two, &later, a, line).is_err(), "older than the invite");
+        assert!(check_ended(b"not a start", &two, &invite, a, line).is_err());
+    }
+
     /// B's checks on a welcome into a running session (app.md 4): each altered part is refused, naming it, before B
-    /// says it is ready.
+    /// says it is ready. Members other than the invite's pin are taken (an invite from before the players changed,
+    /// joins at n >= 3): they came over the connection the invite's key pinned, and the certificate check takes the
+    /// ended epoch's members from the `JoinStart` ([`check_ended`]).
     #[test]
     fn a_welcome_into_a_running_session_is_checked_against_the_invite_s_pin() {
         let (w, invite, me, g) = a_running_welcome();
@@ -1872,8 +2078,13 @@ mod tests {
         let c = MemberKey([3; 32]);
         assert!(refused(&w, &Invite { pin: None, ..invite.clone() }, RATE).contains("names no session"));
         let other_epoch = Invite { pin: invite.pin.map(|p| Pin { epoch: 1, ..p }), ..invite.clone() };
-        assert!(refused(&w, &other_epoch, RATE).contains("the invite pins (epoch 1)"));
-        assert!(refused(&naming(&[a, c]), &invite, RATE).contains("the invite pins"), "a member added on the way");
+        assert!(check_join_welcome(&w, me, &other_epoch, RATE).is_ok(), "an invite from another epoch");
+        let (_, moved) = check_join_welcome(&naming(&[a, c]), me, &invite, RATE).expect("the players changed since");
+        assert_eq!(moved, {
+            let mut m = vec![a, c];
+            m.sort();
+            m
+        });
         assert!(refused(&naming(&[c]), &pinned(&[c]), RATE).contains("inviter is not among"));
         assert!(refused(&naming(&[a, me]), &pinned(&[a, me]), RATE).contains("a member already"));
         assert!(refused(&naming(&[a, a]), &invite, RATE).contains("twice"));
@@ -2414,7 +2625,7 @@ B's console {notices_b:?}",
             // Refused while B's join is in flight ("not admitted"), or after it, once the players changed.
             Err(e) => {
                 let e = e.to_string();
-                assert!(e.contains(crate::join::PLAYERS_CHANGED) || e.contains("not admitted"), "{e}")
+                assert!(e.contains(crate::join::INVITE_USED) || e.contains("not admitted"), "{e}")
             }
             Ok(_) => panic!("a second player joined on the same invite"),
         }

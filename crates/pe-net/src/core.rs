@@ -194,6 +194,10 @@ pub enum Lifecycle {
     /// A member's link is down and pe-net won't dial it again (6.5): it closed with a close, its redial ran out of
     /// `T_redial`, or the peer refused a redial.
     Lost { peer: PeerId },
+    /// On a member: member `by` introduced `peer`, a key the app's member list doesn't name, with a rendezvous (6.7).
+    /// It is a joiner its inviter let in: the app may admit its connection (transport.md 6.7, "A joiner's other
+    /// members"). Raised for every such record, also when a connection to `peer` is already there.
+    Introduced { by: PeerId, peer: PeerId },
 }
 
 #[derive(Debug)]
@@ -279,6 +283,8 @@ pub struct Core {
     peers: BTreeMap<PeerId, ConnectionHandle>,
     /// The session's members, as the app last gave them (`set_clock_members`): whose rendezvous I take (6.7).
     members: BTreeSet<PeerId>,
+    /// Rendezvous records a member dropped because their sender isn't on its member list yet (6.7).
+    rdv_dropped: u64,
     /// Dials not yet made: (when, address, pinned key, token).
     dials: Vec<(HostTime, SocketAddr, PeerId, Vec<u8>)>,
     /// Members' links being redialled (6.5).
@@ -391,6 +397,7 @@ impl Core {
             conns: HashMap::new(),
             peers: BTreeMap::new(),
             members: BTreeSet::new(),
+            rdv_dropped: 0,
             redials: BTreeMap::new(),
             dials: Vec::new(),
             out: VecDeque::new(),
@@ -479,6 +486,11 @@ impl Core {
             self.end_redial(now, k);
         }
         self.clock.set_members(members);
+    }
+
+    /// Rendezvous records dropped on this member because their sender wasn't on its member list yet (6.7).
+    pub fn rendezvous_dropped(&self) -> u64 {
+        self.rdv_dropped
     }
 
     /// I became a member (pe-agree's join completed): from now on I admit peers.
@@ -1149,9 +1161,8 @@ impl Core {
                 if !(c.open_send && c.open_recv) {
                     return fault(c, t, Some(peer), &mut self.lifecycle, "a rendezvous before the welcome".into());
                 }
-                if !(c.welcomed || self.members.contains(&peer)) {
-                    return fault(c, t, Some(peer), &mut self.lifecycle, "a rendezvous from a non-member".into());
-                }
+                // R_RDV counts every record, dropped ones too, so a peer that isn't listed can't send them forever
+                // (a real lagging member never sends R_RDV in T_RDV; @shader-lang).
                 if now >= c.rdv.0.plus(T_RDV) {
                     c.rdv = (now, 0);
                 }
@@ -1159,10 +1170,26 @@ impl Core {
                 if c.rdv.1 > R_RDV {
                     return fault(c, t, Some(peer), &mut self.lifecycle, "too many rendezvous records".into());
                 }
+                if !(c.welcomed || self.members.contains(&peer)) {
+                    // On a member, the peer is one it admitted and is Up with: a member whose epoch switch this machine
+                    // hasn't applied yet (machines see a final cut at different times), so its record is dropped and
+                    // counted, never a fault that would close a real member's link (@shader-lang). A joiner takes
+                    // records only from members that welcomed it (6.7).
+                    if self.cfg.member {
+                        self.rdv_dropped += 1;
+                        return;
+                    }
+                    return fault(c, t, Some(peer), &mut self.lifecycle, "a rendezvous from a non-member".into());
+                }
                 let (key, addrs) = match decode_rendezvous(body) {
                     Ok(x) => x,
                     Err(e) => return fault(c, t, Some(peer), &mut self.lifecycle, format!("bad rendezvous: {e:?}")),
                 };
+                // A member told of a non-member: a joiner its inviter let in. Its dial may be here already (it dials the
+                // welcome's members at once), held undecided by the app, so the app hears of every such record.
+                if self.cfg.member && key != me && !self.members.contains(&key) {
+                    self.lifecycle.push_back(Lifecycle::Introduced { by: peer, peer: key });
+                }
                 // One set of dials per key: a key I'm connected to or already dialling is skipped (two members may
                 // both introduce the same pair, so it isn't a fault). At most `MAX_RDV_DIALS` dials wait at once.
                 if key == me || self.peers.contains_key(&key) || self.dialling(&key) {

@@ -605,8 +605,11 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   final; unlikely at n = 2, @design-reviewer's Low 2), A can't start B: it closes B's link and shows the failed-join
   line at once. B gives up when no `JoinStart` comes `T_join` after its `JoinReady`, and says it couldn't join.
 - **B starts agreement at E:** `Node::join(config, start, pinned epoch, pinned members, …)` checks E's certificate
-  against the pinned epoch's members under its signing domain, and starts B's agreement in the new epoch with E as
-  its genesis (agreement.md 8). E is final already, so B votes from the first cut after it. E's frame must be at
+  against the members of the epoch that ended at E, under its signing domain. Both come with the `JoinStart`: the
+  start record's epoch, and the members A names for it (`ended`; joins at n >= 3, below). When the invite pins that
+  very epoch, B also checks `ended` against the pin. B checks the certificate against the members A names, which
+  catches a mistake, not a lying inviter: M1 trusts the inviter for these, as for the import at E. `Node::join` then
+  starts B's agreement in the new epoch with E as its genesis (agreement.md 8). E is final already, so B votes from the first cut after it. E's frame must be at
   most 20 s past and 10 s ahead of B's present by its converged clock: the interim's window, now on E, since frame 0
   may be hours old. If the start's members differ from the welcome's, B gives its clock the start's
   (`set_clock_members`).
@@ -636,9 +639,19 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   A's inviter starts the join on a hello carrying that id at once, as a pasted reply would: no reply, and A never
   dials B, so a one-way path (a Tailscale share, B reaches A) is enough. A's console and status line say
   "<player> is joining with your invite…", then "<player> joined the session." (10 s on the status line, in VR too).
-  The invite stays single-use: once B is a member, the pin no longer holds and a third hello with the same id is
-  refused saying the players changed; one while B's join is in flight is refused as not admitted. Past its 60 min,
-  B's dial refuses the invite itself. A leaked invite lets one player in within its life; the invite's id travels
+  The invite is single-use (joins at n >= 3, the coordinator's ruling 11-28, with @fable-reviewer). It binds to the
+  first key whose hello or reply uses it, and until that key's `Admit` is final only that key may use it again;
+  anyone else is refused ("another player is using this invite: ask for a new one"). One while a join is in flight is
+  refused as not admitted. Once that key is a member, the invite's id is spent ("this invite has been used: ask for a
+  new one"), and A makes a fresh invite (a new id, 60 min, pinned to the session as it is then). "Invite a friend",
+  the console and the session's role show the fresh one from then on, and the console prints it. The binding holds
+  until that key's `Admit` is final; a join that fails before it rotates the invite the same way (the coordinator's
+  ruling on @engine-architect's M1, 11-28): the failed join's id is spent, for its own key too, so a leaked copy stays
+  dead, and A prints a fresh invite at once, so A can invite someone else without a new session. The spent ids are
+  kept in memory with the invite, per session: an id is honoured only while the inviter that holds the set covering
+  it runs. A hello from an earlier session is refused as another invite's. If a restart in place (S4) ever restores
+  invites, the set is persisted with them, written before the welcome. Expiry stays A's check: past its 60 min, B's
+  dial refuses the invite itself, and A refuses it too. A leaked invite lets one player in within its life; the invite's id travels
   only inside QUIC's encryption to the key the invite pins, so it can't be taken off the network.
 - **The paste, now the fallback** (a hello without the id, from an older build). B prints its reply code once, as a
   fallback. A holds a hello from a key that isn't a member undecided while the invite is open and no join is in
@@ -664,13 +677,28 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   governance members must be pe-agree's voters: `start` refuses a genesis world whose members aren't the record's
   (`GenesisError::Governance`), and B an imported world whose members aren't the start's, since logic.md 6.2a's
   voter snapshot relies on every member voting in M1 (@design-reviewer).
-- **M1's limits:** one join at a time, and none into a world with scripts (above). M1 is two machines, so B joins A
-  alone; joins at n >= 3, where E can be overtaken, are untested and come after M1. The invite pins the epoch it was
-  made in, so after any other membership change a joiner needs a new invite (agreement.md 8's one-epoch limit), and
-  M1 makes none but the opener's: once B has joined, A refuses a third player's hello at once and its reply code,
-  saying the players changed since the invite was made. Joins at n >= 3 also need every member to take the joiner's
-  dial (transport.md 6.7): today a member other than the inviter admits only current members and refuses it
-  (`not_admitted`), so the joiner's clock couldn't converge (@shader-lang).
+- **Joins at n >= 3** (@ticket:primordial-engine/pe-app-pe-net-joins-at-n-3-every-member-accepts-a; the
+  coordinator's rulings 11-28):
+  - **Every member takes the joiner's dial.** A joiner's welcome names every member, and its clock needs samples
+    from two thirds of them (transport.md 5.4). So each member holds the joiner's dial until the inviter's rendezvous
+    introduces it, then welcomes it (transport.md 6.7, "A joiner's other members"). Every member, not only the
+    inviter, gives pe-net the new epoch's members at the switch.
+  - **An invite from before the players changed still works.** A's welcome names the session as it is, and comes
+    over the connection the invite's key pinned, so B takes its members even when they aren't the invite's pin (it
+    logs that). B's certificate check takes the ended epoch's members from the `JoinStart`, not from the welcome,
+    since a leave may land between the two (above, "B starts agreement at E").
+  - **E stays servable for the joiner.** At n >= 3 the others make cuts final past E while B waits for its start,
+    and a source drops a root `T_keep` past its newest. So A, B's first source, holds E's state for B from the tick
+    it sends the `JoinStart` until B's fetch ends (pe-diverge's `expect_join`, @diverge-eng): `t_join_peer` after
+    B's last request, and at most `t_join`.
+  - **"<player> joined" waits for the import.** At n >= 3 the others reach a quorum without B, so a final cut past E
+    doesn't show that B voted. A says B joined at the first final cut after B's `JoinImported`. At n = 2 that is
+    the same cut a player saw before.
+  - **Up to 8 players:** a join by address takes players up to `address::MAX_PLAYERS` (8, pe-agree's tested range).
+  - **Only the opener invites,** as before: if the opener has left, nobody can invite (a follow-up).
+  - [V: pe-app's `a_third_and_fourth_player_join_and_every_member_takes_their_links`, four sessions over loopback:
+    B by invite, C by the fresh invite, D by address.]
+- **M1's limits:** one join at a time, and none into a world with scripts (above).
   Display blobs over 256 B another member made before the join reach B by fetch, after B's import (W7, blobs.md;
   [V `net::tests::a_joiner_fetches_the_display_blobs_made_before_it_joined`]); until then B draws stand-ins.
 

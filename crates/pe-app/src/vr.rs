@@ -1184,6 +1184,8 @@ mod tests {
             quit: crate::console::Quit::new(),
             replies: Arc::new(Mutex::new(None)),
             link_notes: Default::default(),
+            invite: Default::default(),
+            api: Default::default(),
         };
         let first = session::start(&pit, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("session 1");
         let presenter =

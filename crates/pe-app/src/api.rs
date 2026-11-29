@@ -250,6 +250,17 @@ impl ApiShared {
         self.lock().runner_not_running = list;
     }
 
+    /// The members whose links are up (pe-api's `here`, without this machine): pe-net's `LinkUp` and `LinkDown`, from
+    /// the members already linked when the session started ([`crate::sim::Sim::with_linked`]).
+    pub fn here(&self) -> BTreeSet<MemberKey> {
+        self.lock().here.clone()
+    }
+
+    /// This machine's member, if it plays.
+    pub fn me(&self) -> Option<MemberKey> {
+        self.facts.me
+    }
+
     /// A member's link came up or went down (pe-net's `LinkUp`, `LinkDown`).
     pub fn link(&self, member: MemberKey, up: bool) {
         let mut g = self.lock();
