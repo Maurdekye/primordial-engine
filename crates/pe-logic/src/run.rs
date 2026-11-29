@@ -777,7 +777,8 @@ impl Services for StoreServices {
         charge(fuel, 32 * hits.len() as u64, "query_near results")?;
         hits.sort_unstable_by(order);
         let [x, y, z, w] = origin.rot;
-        for ((distance_sq, object, delta), record) in hits.iter().zip(dst.chunks_exact_mut(NEAR_BYTES)) {
+        let (records, _) = dst.as_chunks_mut::<NEAR_BYTES>();
+        for ((distance_sq, object, delta), record) in hits.iter().zip(records) {
             let id = object.to_u128();
             record[..8].copy_from_slice(&((id >> 64) as u64).to_le_bytes());
             record[8..16].copy_from_slice(&(id as u64).to_le_bytes());
