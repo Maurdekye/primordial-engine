@@ -158,6 +158,8 @@ mod tests {
             toggled: false,
             wrist,
             draw_rays,
+            view: None,
+            turns: 0,
         }
     }
 

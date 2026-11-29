@@ -370,6 +370,7 @@ fn ui_input(
     rig: &pe_seams::RigTransform,
     cameras: &[pe_render::camera::Camera; 2],
     now: HostTime,
+    view: &std::sync::Arc<pe_seams::view::FrameView>,
 ) -> pe_render::menu::UiInput {
     let rays = frame
         .pointers
@@ -385,6 +386,8 @@ fn ui_input(
         toggled: frame.menu_toggled,
         wrist: frame.hands[0].map(|h| pe_render::pose::rig_to_world(rig, &h)),
         draw_rays: true,
+        view: Some(view.clone()),
+        turns: 0,
     }
 }
 
@@ -431,7 +434,7 @@ impl FrameSink for VrSink {
         };
         if let Some(ui) = self.ui.as_mut() {
             // Under the notices' strip, which is drawn last so an open menu never hides it (@ballpit-viz's L1).
-            let menu = ui.frame(&ui_input(frame, &rig, &cameras, now)).overlays;
+            let menu = ui.frame(&ui_input(frame, &rig, &cameras, now, &view)).overlays;
             presented.scene.overlays.splice(0..0, menu);
         }
         // The console's `draw` switched where the own hands are drawn (1.10): the run's counters until now belong to the

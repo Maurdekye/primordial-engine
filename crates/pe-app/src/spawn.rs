@@ -42,11 +42,15 @@ pub enum Kind {
     BigCrate,
     Platform,
     Slab,
+    /// The Index (@ticket:primordial-engine/m2-a1-inspector-panel-that-shows-an-object-s-fie; @coordinator-opus):
+    /// the inspector as an artifact, a hand-held rod copied from the box template and renamed
+    /// [`crate::index::INDEX_NAME`]. While a local hand holds it, it shows what it points at ([`crate::index`]).
+    Index,
 }
 
 impl Kind {
-    /// Light to heavy, as the spawn panel lists them (@xr-eng).
-    pub const ALL: [Kind; 10] = [
+    /// Light to heavy, as the spawn panel lists them (@xr-eng), then the Index (an instrument, not a load).
+    pub const ALL: [Kind; 11] = [
         Kind::Box,
         Kind::Sphere,
         Kind::Capsule,
@@ -57,9 +61,18 @@ impl Kind {
         Kind::BigCrate,
         Kind::Platform,
         Kind::Slab,
+        Kind::Index,
     ];
 
-    /// The template's name, which is also the copy's.
+    /// The copy's name: the template's, but for the Index.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Index => crate::index::INDEX_NAME,
+            k => k.template(),
+        }
+    }
+
+    /// The template it is copied from.
     pub fn template(self) -> &'static str {
         use pe_world::preset::plane_names as n;
         match self {
@@ -73,6 +86,7 @@ impl Kind {
             Kind::BigCrate => n::BIG_CRATE,
             Kind::Platform => n::PLATFORM,
             Kind::Slab => n::SLAB,
+            Kind::Index => n::BOX,
         }
     }
 
@@ -89,6 +103,7 @@ impl Kind {
             Kind::BigCrate => "crate",
             Kind::Platform => "platform",
             Kind::Slab => "slab",
+            Kind::Index => "index",
         }
     }
 
@@ -303,7 +318,7 @@ impl Spawner {
         st.pending += 1;
         let queued = if st.pending > 1 { format!(" ({} queued)", st.pending) } else { String::new() };
         st.status = Some(match &job {
-            Job::Spawn(k, _) => format!("{}: spawning…{queued}", k.template()),
+            Job::Spawn(k, _) => format!("{}: spawning…{queued}", k.name()),
             Job::Clear => format!("Clearing…{queued}"),
             Job::Limit(n) => format!("Shape limit {n}: setting…{queued}"),
         });
@@ -544,10 +559,26 @@ pub(crate) fn person(member: MemberKey) -> Caller {
 
 /// A spawn's transaction: one `create` from the template under `/Spawned`, its root placed from the world's origin.
 pub fn spawn_tx(k: Kind, at: [f64; 3]) -> Transaction {
-    let t = k.template();
-    serde_json::from_value(json!({"label": format!("Spawn {t}"), "ops": [{
-        "op": "create", "template": t, "name": t, "parent": SPAWNED, "as": "$s",
-        "components": {"Transform": {"position": {"relative_to": "world_origin", "offset": at}}}
+    let set = match k {
+        Kind::Index => json!({
+            "Shape": {"size": crate::index::INDEX_HALF},
+            "Appearance": {"base": {"linear": crate::index::INDEX_COLOUR}}
+        }),
+        _ => json!({}),
+    };
+    copy_tx(k.template(), k.name(), at, set)
+}
+
+/// A copy of `template` under `/Spawned` named `name`, its root at `at` from the world's origin, with the components
+/// in `set` (an object of component names to fields) written over the template's: how an artifact is spawned
+/// ([`crate::artifact`]).
+pub fn copy_tx(template: &str, name: &str, at: [f64; 3], set: Value) -> Transaction {
+    let mut components = json!({"Transform": {"position": {"relative_to": "world_origin", "offset": at}}});
+    if let (Some(c), Value::Object(set)) = (components.as_object_mut(), set) {
+        c.extend(set);
+    }
+    serde_json::from_value(json!({"label": format!("Spawn {name}"), "ops": [{
+        "op": "create", "template": template, "name": name, "parent": SPAWNED, "as": "$s", "components": components
     }]}))
     .expect("a spawn is a transaction")
 }
@@ -607,7 +638,7 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
             "This world has no Spawned folder: spawning needs the plane (--preset plane)".to_string()
         } else {
             match &job {
-                Job::Spawn(k, at) => said(k.template(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
+                Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
                 Job::Clear => clear(api, c),
                 Job::Limit(n) => match api.apply(c, limit_tx(*n), &ApplyOpts::default()) {
                     Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {

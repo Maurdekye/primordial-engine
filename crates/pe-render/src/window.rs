@@ -190,6 +190,8 @@ struct Pointer {
     help: bool,
     /// Tab was pressed since the last frame: the menu toggles.
     tab: bool,
+    /// R presses since the last frame: the held Index's next page (pe-app's index).
+    turns: u32,
     /// Left presses since the last frame.
     clicks: u32,
     /// The look's drag since the last frame, pixels: the walker's turn and pitch.
@@ -581,6 +583,8 @@ impl DesktopView {
                 toggled: std::mem::take(&mut self.pointer.tab),
                 wrist: None,
                 draw_rays: false,
+                view: Some(view.clone()),
+                turns: std::mem::take(&mut self.pointer.turns),
             })
         });
         self.pointer.clicks = 0;
@@ -756,6 +760,10 @@ impl DesktopView {
                 }
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyF) {
                     self.pointer.strike = down;
+                    return false;
+                }
+                if event.physical_key == PhysicalKey::Code(KeyCode::KeyR) {
+                    self.pointer.turns += u32::from(down && !event.repeat);
                     return false;
                 }
                 if event.physical_key == PhysicalKey::Code(KeyCode::Tab) {

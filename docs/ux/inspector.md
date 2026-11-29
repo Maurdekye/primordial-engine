@@ -5,6 +5,23 @@ Status: **draft 5, a UX proposal** (approved through draft 4 by @chunks-reviewer
 in it is built. In the plan, it belongs with WS-render's UI lab, which comes after M1 (refound-plan, C12).
 Writing it now settles what the API must give it.
 
+**Superseded where it conflicts (2026-11-27):** the user's artifacts principle (the
+agent panel too) puts in-world information in **artifacts**, objects in the world, not in the built-in UI.
+@coordinator-opus ruled that the inspector is such an artifact, the **Index** (the user's name): a hand-held object,
+taken out from the menu's My Domain page; while a local hand holds it, the hand's ray picks a target and a panel beside
+the hand shows the target's components and fields, read-only and live. Its behaviour is engine code in pe-app
+(`crates/pe-app/src/index.rs`) until scripted artifacts exist, and may then become a script on the same object.
+What is built so far is that read-only Index (M2 A1): taken out as a gold rod, picking by the holding hand's ray (the
+bounding spheres of the frame view's simulated poses), its panel beside the hand on the hand's outer side, 17 lines a
+page (the trigger in VR, R in the window, turns it; F is the window's Strike). The engine's components come first, then each script's fields
+under that script (the user's D3), by the script's id until A4 gives scripts their lineage's name (@coordinator-opus).
+An unnamed object reads "(no name)". Each session has its own reader over its own pe-api, started with the session and
+stopped in its stop, so an in-game join reads the new domain. A sphere the ray starts inside is skipped (so the floor
+is never the target), which also skips a large object the hand is inside the bounding sphere of, such as a table being
+touched: point at it from farther back (a known limit, @shader-reviewer). The layout, editing, marks and history below
+remain the design for what the Index's panel grows into. Where they describe a fixed desktop pane or a built-in panel,
+read "the Index's panel" instead.
+
 Marks: **[R]** a user ruling, cited; **[P]** my proposal; **[A]** to agree with @api-eng; **[V]** verified in `docs/spec/api.md` (a6cd872; v1 at fd8baf6).
 
 ## 0. On one page

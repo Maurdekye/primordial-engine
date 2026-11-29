@@ -180,7 +180,7 @@ pub mod id {
     pub const LAG: u32 = 11;
     /// The spawn panel's (S4): one per template, in `spawn::Kind::ALL`'s order, then Clear.
     pub const SPAWN: u32 = 20;
-    pub const CLEAR: u32 = 30;
+    pub const CLEAR: u32 = 31;
     /// The dial's: one per section, in `Section::ALL`'s order, then the mic switch (Close is [`CLOSE`]).
     pub const SECTION: u32 = 40;
     pub const MIC: u32 = 49;
@@ -267,7 +267,7 @@ fn button_name(b: u32) -> String {
             format!("section {}", Section::ALL[(b - id::SECTION) as usize].name())
         }
         b if (id::SPAWN..id::SPAWN + crate::spawn::Kind::ALL.len() as u32).contains(&b) => {
-            crate::spawn::Kind::ALL[(b - id::SPAWN) as usize].template().into()
+            crate::spawn::Kind::ALL[(b - id::SPAWN) as usize].name().into()
         }
         b => format!("button {b}"),
     }
@@ -430,15 +430,17 @@ impl Menu {
                     b.push(Button::new(id::LEAVE, "Leave (back to my own session)"));
                 }
                 b.push(Button::new(id::QUIT, "Quit"));
-                PanelSpec { title: None, buttons: b, lines: Vec::new() }
+                PanelSpec { left: false, title: None, buttons: b, lines: Vec::new() }
             }
             Section::MyDomain => self.side_spec(),
             Section::People => PanelSpec {
+                left: false,
                 title: None,
                 buttons: Vec::new(),
                 lines: vec!["Your contacts will be here:".into(), "friends, requests, confidants, blocked".into()],
             },
             Section::Settings => PanelSpec {
+                left: false,
                 title: None,
                 buttons: vec![Button::new(id::LAG, lag_label())],
                 lines: vec!["Settings will be here: volume, voice,".into(), "comfort, controls, graphics".into()],
@@ -504,7 +506,7 @@ impl Menu {
             if let Some(m) = &self.message {
                 lines.extend(m.lines().map(String::from));
             }
-            return PanelSpec { title: Some(Section::Sessions.name().into()), buttons: b, lines };
+            return PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines };
         }
         // The last swap's failure stays until it is dismissed (D3).
         if let Some(f) = view.as_ref().and_then(|v| v.failure.as_ref()) {
@@ -560,7 +562,7 @@ impl Menu {
         if let Some(m) = &self.message {
             lines.extend(m.lines().map(String::from));
         }
-        PanelSpec { title: Some(Section::Sessions.name().into()), buttons: b, lines }
+        PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }
 
     /// Press button `b`.
@@ -715,7 +717,7 @@ impl Menu {
         let mut buttons: Vec<Button> = crate::spawn::Kind::ALL
             .iter()
             .enumerate()
-            .map(|(i, k)| Button::new(id::SPAWN + i as u32, k.template()))
+            .map(|(i, k)| Button::new(id::SPAWN + i as u32, k.name()))
             .collect();
         buttons.push(Button::new(id::CLEAR, "Clear"));
         if self.leaving {
@@ -723,12 +725,13 @@ impl Menu {
         }
         if !self.host.can_spawn() {
             return PanelSpec {
+                left: false,
                 title: None,
                 buttons: Vec::new(),
                 lines: vec!["Nothing to take out in this domain".into()],
             };
         }
-        PanelSpec { title: None, buttons, lines: self.host.spawn_status().into_iter().collect() }
+        PanelSpec { left: false, title: None, buttons, lines: self.host.spawn_status().into_iter().collect() }
     }
 
     /// The dash is placed again when the head is more than [`REPLACE_M`] from where it was at the placing (review
@@ -788,7 +791,12 @@ impl Ui for Menu {
                 p.scale = WRIST_SCALE * scale;
             }
             (Some(w), None) => {
-                let spec = PanelSpec { title: None, buttons: vec![Button::new(id::WRIST, "Menu")], lines: Vec::new() };
+                let spec = PanelSpec {
+                    left: false,
+                    title: None,
+                    buttons: vec![Button::new(id::WRIST, "Menu")],
+                    lines: Vec::new(),
+                };
                 self.wrist = Some(MenuPanel::new(spec, wrist_place(&w, scale), WRIST_SCALE * scale));
             }
             (None, _) => self.wrist = None,
@@ -1782,6 +1790,8 @@ mod tests {
             toggled,
             wrist: wrist.then(|| pe_render::pose::rig_to_world(&rig, &grip)),
             draw_rays: true,
+            view: None,
+            turns: 0,
         }
     }
 
@@ -1945,9 +1955,9 @@ mod tests {
         m.press(Section::MyDomain.node());
         let page = m.page(1_000);
         let labels: Vec<&str> = page.buttons.iter().map(|b| b.label.as_str()).collect();
-        // The spawn buttons' ids end before Clear's: 10 kinds fill 20..30 exactly, so an 11th needs Clear moved.
+        // The spawn buttons' ids end before Clear's: 11 kinds fill 20..=30, so a 12th needs Clear moved.
         assert!(id::SPAWN + crate::spawn::Kind::ALL.len() as u32 <= id::CLEAR);
-        // Light to heavy, then Clear: 11 buttons.
+        // Light to heavy, the Index, then Clear: 12 buttons.
         assert_eq!(
             labels,
             [
@@ -1961,6 +1971,7 @@ mod tests {
                 "Big crate",
                 "Platform",
                 "Slab",
+                "Index",
                 "Clear"
             ]
         );

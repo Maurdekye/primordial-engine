@@ -47,6 +47,8 @@ impl Button {
 /// What a panel shows: an optional title, its buttons, then lines of text (a status, a code).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSpec {
+    /// The lines start at the left edge instead of being centred (the Index's fields).
+    pub left: bool,
     pub title: Option<String>,
     pub buttons: Vec<Button>,
     pub lines: Vec<String>,
@@ -147,7 +149,12 @@ pub fn render_toned(spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, presse
         c.text_centred(*r, &b.label, TEXT_PX, if b.enabled { TEXT } else { DIM });
     }
     for (i, (t, r)) in spec.lines.iter().zip(&l.lines).enumerate() {
-        c.text_centred(*r, t, TEXT_PX * 0.8, tones.get(i).copied().unwrap_or_default().rgb());
+        let rgb = tones.get(i).copied().unwrap_or_default().rgb();
+        if spec.left {
+            c.text_left(*r, t, TEXT_PX * 0.8, rgb);
+        } else {
+            c.text_centred(*r, t, TEXT_PX * 0.8, rgb);
+        }
     }
     c.image()
 }
@@ -390,6 +397,12 @@ pub struct UiInput {
     pub wrist: Option<WorldPose>,
     /// Draw each ray from its origin (VR); the window's mouse ray isn't drawn.
     pub draw_rays: bool,
+    /// The newest frame view the frame is drawn from (the Index reads which objects a local hand holds and what its ray
+    /// meets); `None` in tests that need none.
+    pub view: Option<std::sync::Arc<pe_seams::view::FrameView>>,
+    /// The window's page turns since the last frame (the R key), for the held Index; in VR the holding hand's trigger
+    /// turns its page instead, so this is 0.
+    pub turns: u32,
 }
 
 /// What a UI gives back: its overlays, drawn after the notices, and which pointers' presses it took (the window then
@@ -434,10 +447,23 @@ impl Canvas {
 
     /// `text` centred in `r`, cut with an ellipsis if it doesn't fit.
     pub(crate) fn text_centred(&mut self, r: [u32; 4], text: &str, px: f32, c: [f32; 3]) {
+        self.text_at(r, text, px, c, false);
+    }
+
+    /// `text` from the left of `r`, a gap in, cut with an ellipsis if it doesn't fit.
+    fn text_left(&mut self, r: [u32; 4], text: &str, px: f32, c: [f32; 3]) {
+        self.text_at(r, text, px, c, true);
+    }
+
+    fn text_at(&mut self, r: [u32; 4], text: &str, px: f32, c: [f32; 3], at_left: bool) {
         let max = (r[2] - r[0]) as f32 - 2.0 * GAP_PX as f32;
         let t = fit(text, px, max);
         let f = font().as_scaled(PxScale::from(px));
-        let left = r[0] as f32 + ((r[2] - r[0]) as f32 - text_width(&t, px)) / 2.0;
+        let left = if at_left {
+            r[0] as f32 + GAP_PX as f32
+        } else {
+            r[0] as f32 + ((r[2] - r[0]) as f32 - text_width(&t, px)) / 2.0
+        };
         let base = r[1] as f32 + ((r[3] - r[1]) as f32 + f.ascent() + f.descent()) / 2.0;
         let mut pen = point(left, base);
         let mut prev = None;
@@ -497,6 +523,7 @@ mod tests {
 
     fn spec() -> PanelSpec {
         PanelSpec {
+            left: false,
             title: Some("Primordial Engine".into()),
             buttons: vec![
                 Button::new(1, "Invite a friend"),

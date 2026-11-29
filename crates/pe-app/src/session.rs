@@ -48,6 +48,8 @@ pub const INVITE_VALID: Duration = Duration::from_secs(3600);
 
 /// The stop's bounds (design d3 section 2, M1): past one, the thread is left behind, named, and the stop goes on.
 pub const SPAWN_STOP: Duration = Duration::from_secs(6);
+/// The Index's reader's bound in the stop: one read, which pe-api refuses once its ports are closed.
+pub const INDEX_STOP: Duration = Duration::from_secs(2);
 pub const MCP_STOP: Duration = Duration::from_secs(3);
 pub const ATTESTER_STOP: Duration = Duration::from_secs(3);
 /// After the leave's own bound (5-15 s, `crate::leave`), for the simulation thread to end.
@@ -135,6 +137,8 @@ pub struct Running {
     attester: Option<AttesterThread>,
     builder: Option<Arc<Builder>>,
     spawner: Option<Arc<crate::spawn::Spawner>>,
+    /// The Index's reader for this session's world (pe_app::index).
+    index: Option<Arc<crate::index::Index>>,
     /// Who may join (M2): the console's `visibility` and the Sessions page change it through this.
     access: Option<Arc<crate::address::AccessEdit>>,
 }
@@ -362,6 +366,7 @@ pub fn start_with(
         attester: None,
         builder: None,
         spawner: None,
+        index: None,
         access: None,
     };
     let Some(ports) = ports else { return Ok(running) };
@@ -380,6 +385,7 @@ pub fn start_with(
     };
     if let Some(me) = me {
         running.spawner = crate::spawn::install(ports.api(), me);
+        running.index = crate::index::install(ports.api(), me);
         running.access = Some(crate::address::install_access(ports.api(), me));
     }
     if let (Some(opts), Some(me)) = (&spec.mcp, me) {
@@ -506,7 +512,7 @@ pub fn start_builds(
 
 impl Running {
     /// Stops the session (design d3 section 2, M1), in the shutdown's order, each step bounded: pe-api's ports close
-    /// first, then the spawn worker, MCP and its agent, the attester with any build in flight killed, then the graceful
+    /// first, then the spawn worker and the Index's reader, MCP and its agent, the attester with any build in flight killed, then the graceful
     /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
@@ -522,6 +528,12 @@ impl Running {
             let _ = crate::spawn::uninstall_if(&s);
             if !s.stop(SPAWN_STOP) {
                 report.left_behind.push("pe-spawn");
+            }
+        }
+        if let Some(l) = self.index.take() {
+            let _ = crate::index::uninstall_if(&l);
+            if !l.stop(INDEX_STOP) {
+                report.left_behind.push("pe-index");
             }
         }
         if let Some(m) = self.mcp.take() {
@@ -1019,6 +1031,7 @@ mod tests {
         }
         m.quit();
         assert!(crate::spawn::installed().is_none(), "no spawner once the run ended");
+        assert!(crate::index::installed().is_none(), "no Index reader once the run ended");
         // The port is free again: every session's network thread ended.
         assert!(std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_ok());
     }

@@ -22,6 +22,7 @@ pub mod address;
 #[cfg(test)]
 mod agent_demo;
 pub mod api;
+pub mod artifact;
 pub mod blobs;
 pub mod browse;
 pub mod builds;
@@ -36,6 +37,7 @@ pub mod fps;
 pub mod genesis;
 pub mod handfeel;
 pub mod home;
+pub mod index;
 pub mod join;
 pub mod lag;
 pub mod leave;

@@ -795,7 +795,12 @@ mod tests {
     }
 
     fn page() -> PanelSpec {
-        PanelSpec { title: Some("Sessions".into()), buttons: vec![Button::new(10, "Invite a friend")], lines: vec![] }
+        PanelSpec {
+            left: false,
+            title: Some("Sessions".into()),
+            buttons: vec![Button::new(10, "Invite a friend")],
+            lines: vec![],
+        }
     }
 
     fn head() -> WorldPose {
@@ -1012,6 +1017,7 @@ mod tests {
         save("gnomon", &gnomon_image());
         save("grip", &grip_image(Grip::Hover));
         let page = PanelSpec {
+            left: false,
             title: Some("Sessions".into()),
             buttons: vec![
                 Button::new(1, "Invite a friend"),
