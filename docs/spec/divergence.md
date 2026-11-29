@@ -875,10 +875,14 @@ ruling that merges run in the background for as long as they take, and existing 
   voter applies `S_A` once the parent it votes on would place `A`, before that parent is final [design-reviewer's L1].
   The merge fails as **`ElectorateGone`** when no `X` can still reach `q` from the present members plus the signatures
   already on it, and as **`RootsDiffer`** only when differing roots among the signers cause that shortfall on 3
-  consecutive grid cuts, never absentees. At `n <= 3` (`t = 0`) the `RootsDiffer` report says one member differs and
-  names it, so an admin can remove it and retry. There is no slowness deadline and no automatic retry: the pin stays
-  until `End` or an admin's retry. Void cases and the rest are agreement.md 8a's (row 4a). `D` (9.3a) is only the
-  estimate shown to the admins and the returner. Short automatic merges use the same rule [world-chunks, row 4a].
+  consecutive grid cuts, never absentees. The `RootsDiffer` report lists each present signer's root, at every `n`. At
+  `n <= 3` (`t = 0`) it also marks which signers' roots differ from the returner's own, a fact rather than a verdict,
+  so an admin can see which side the returner is on, then remove and retry [R 11-29, @coordinator-opus]. No single
+  member can be named there, since a single odd root never causes `RootsDiffer`: at `n = 3`, roots `(r, r, r')` land
+  `r` with `q = 2`, and at `n = 2` neither of two differing roots is the odd one out. There is no slowness deadline
+  and no automatic retry: the pin stays until `End` or an admin's retry. Void cases and the rest are agreement.md 8a's
+  (row 4a). `D` (9.3a) is only the estimate shown to the admins and the returner. Short automatic merges use the same
+  rule [world-chunks, row 4a].
 - **`S_A` is a diff:** `W`'s records that differ from main's own state just before the landing at `A`, on the live
   replica, installed through `import_at_cut` like a rung-2 import (4.2). It carries the motion state and the physics
   image of each body it changes (putback-api.md 3, `copy_motion`). The same diff is the merge's **change set** that a
@@ -1003,17 +1007,24 @@ landing counts as one final entry in the pass (9.3), the first at `A1`, before t
   "waiting for an earlier merge to land". A submit-side wait alone would not do: two returners can each see no pending
   merge and submit at once [design-reviewer].
 
-**A `Branch` inside the gap** [@harness-eng's check, 11-28]. A `Branch` is no entry the replica applies: it is a
-line switch, `switch_line` and then `begin_branch` at the new line's genesis, from the agreed `Branch` record (4.7). A
-pass that applies only entries would never see one, so `O` and `W` would keep the base's branch record while main
-holds the new one, and the rule above would refuse every second merge that crosses a branch (the first merge's `W`
-would be stale at `A` too). So the pass is given the branches main took in `[f_b, A)`, read from main's final log
-like everything else it is given, and applies each in both `O` and `W` at the top of its frame: the switch and the
-record first, then that frame's entries (a new line's genesis precedes every entry on it), then any landing put-back
-at that frame. `W` takes main's record. `B` has nothing of its own to replay there: its own split made the line the
-merge entry closes, and its actions are woven in by stamp as entries, a re-issue paired with its original through
-the `Branch` entry's list (9.6). [I] At `n = 2` the only branch is normally the one at the fork itself, which the
-base already holds; a branch strictly inside the gap needs main to branch again while `B` is away.
+**A `Branch` inside the gap** [@harness-eng's check, 11-28]. A `Branch` is no entry the replica applies: it is a line
+switch, `switch_line` and then `begin_branch` at the new line's genesis, from the agreed `Branch` record (4.7). A pass
+that applies only entries would never see one, so `O` and `W` would keep the base's branch record while main holds the
+new one, and the rule above would refuse every second merge that crosses a branch (the first merge's `W` would be
+stale at `A` too). So the pass is given the branches main took in `[f_b, A)`, read from main's final log like
+everything else it is given, and applies each in both `O` and `W` at the top of its frame: an earlier merge's landing
+at that frame first (9.3a: it takes effect at the start of its frame), then the switch and the record, then that
+frame's entries (a new line's genesis precedes every entry on it) [R 11-29, @coordinator-opus after @fable-reviewer;
+it was "entries, then the landing", which put the landing after the frame's entries]. The landing goes first because
+`S_A1` is `M1`'s `W` against main's state just before it, which holds no `Branch` stamped at `A1` (`M1`'s pass ends
+below `A1`): a `Branch` applied first would put the landing on a state it wasn't taken against, and its branch-record
+difference would revert the new record. The new line's genesis then holds `S_A1`, as "a line through `A` takes `S_A`"
+says, so a member joining or replaying from it needs nothing of `M1`: the new line's first cut is rooted with the
+merge, and a replay from its genesis equals one that crossed `A1`. Main's live replica uses the same order (R-M3). `W`
+takes main's record. `B` has nothing of its own to replay there: its own split made the line the merge entry closes,
+and its actions are woven in by stamp as entries, a re-issue paired with its original through the `Branch` entry's
+list (9.6). [I] At `n = 2` the only branch is normally the one at the fork itself, which the base already holds; a
+branch strictly inside the gap needs main to branch again while `B` is away.
   - **Held until it lands** [@world-chunks, row 4a]. Deferral moves the landing later by up to the earlier merge's
     `L + D`. So pe-app holds the deferred merge (S3 `hold_merge(id, base)`) from its deferral until its own `S_A`
     is fixed (`release_merge(id)`). While held, its package stays in the store and its base stays pinned past
@@ -1030,9 +1041,20 @@ base already holds; a branch strictly inside the gap needs main to branch again 
     admins are told it waited too long behind other merges and their work is kept. The lapse is counted. Silent
     loss is ruled out, as for a merge fault.
 
-**`replay(S, E, f)`:** step state `S` from its frame up to frame `f`, applying the entries of `E` in the agreed
-order (stamp, then the tie rank, author, chain, seq; D37, agreement.md 3). Each entry comes with a **disposition**,
-which says whether it is applied [design-reviewer, r2 Medium 2]:
+**`replay(S, E, f)`:** step state `S` from its frame up to frame `f`, applying the entries of `E` in apply order: by
+the world model's phase (hand inputs first; replica.md 3, step 2, `apply_order`), then the agreed order (stamp, then
+the tie rank, author, chain, seq; D37, agreement.md 3) [@harness-eng, from row 4b]. Ordered by the agreed order alone,
+`O` would not reproduce main's roots. **In a merge, every entry, `B`'s included, is ranked by main's line that holds
+its stamp**: the tie rank is `H(id, frame, author key)` with `id` the id of main's line at frame `stamp` [R 11-29,
+@coordinator-opus after @fable-reviewer]. If main branched inside the gap, the id changes at that frame, and entries
+stamped at the branch frame take the new line's id; one id per merge would break P-M1 after the `Branch`. `O` must
+reproduce main's final log in main's own order (P-M1), and the witnessed entries are ordered on main already; one key
+per frame makes the merged order total and computable from the entries alone. Ranking each entry by its own line would
+leave a witnessed entry, which is on both lines, without one rank. One author's entries never reorder: order can flip
+only between two authors at one stamp. A flip that turns an applied entry into a refused one is covered by the
+refusal's notice; the two it doesn't cover are in the report (below). The engine's `Item` carries `OrderKey { stamp,
+rank, author, chain, seq }`, with `rank` from the stamp's main line id. Each entry comes with a **disposition**, which
+says whether it is applied [design-reviewer, r2 Medium 2]:
 - **`Final(v)`:** an entry of main's final log with its verdict `v`. A void entry (`Late`, `BackStamped`, a fork) is
   skipped. Any other is applied at its stamp. Applied this way, the entries reproduce main's state.
 - **`AtStamp`:** applied at its stamp whatever `Late` verdict main gave it. Used for the returning entries.
@@ -1126,7 +1148,7 @@ or arrival order. Section 9.3 defines it as one pass; 9.3a carries it from `F_M`
   put-backs.
 
 The copies advance together, frame by frame, from `fb` to `F_M` and on to `A` (9.3a). Within a frame, the entries
-stamped at it are taken once, in the agreed order, before the frame's step:
+stamped at it are taken once, in apply order (phase, then the agreed order, as in `replay`), before the frame's step:
 - **an entry in both copies** (a final entry, or a witnessed returning one) is applied to `O`, giving its outcome
   `o` and its read set `R`. Then it is applied to `W`, giving `w`:
   - if `w` is the same as `o` (9.2), nothing more happens;
@@ -1184,21 +1206,20 @@ one [design-reviewer]. Without witnessed entries, `O` is main's own line.
   whole, and B's report names it as a loss;
 - a settings row where it was read. This is the widest put-back: it undoes B's change to that row for every later
   entry in `W`, which is correct under the rule. The report names it as a settings put-back;
-- **a removal copied from `O` removes that object alone** [@harness-eng's model, ff2b80a0a]. This covers an object
-  `O` lacks but `W` has (B created it, and a final create of the same id came out `Exists`) and a tombstone the
-  put-back copies from `O`. A tombstone reaches `W` this way whenever `O` removed an object `W` still has [I,
-  @design-reviewer F1, from the rules; the merge model can't reach it yet]. That is common, the ordinary
-  build-and-delete clash: B, unwitnessed, moves shared object `X` from `P` to `Q`, and a later final delete of `P`
-  destroys `X` in `O` only. Both copies give that delete the same outcome, so nothing is put back yet. But a final
-  create under `X` after it comes out `Orphaned` in `O` and plain `Applied` in `W`, so its put-back copies `X`'s
-  tombstone into `W`: B's move of `X` is lost, and the report names `X`. The copies can also settle a witnessed entry
-  differently. For example, B created `D` under `X`, B's witnessed nest of `X` under `P` was `TooDeep` in `W` only,
-  and a landing that deletes `P` then destroys `X` in `O` alone. Each object `W` holds under the removed object
-  becomes a root at its world pose, is kept and goes into `PutBack::detached`, so B is told, as the delete-first rule
-  orphans add-ons. Destroying a W-only child such as `D` with `X` was rejected: it would remove B's work without a
-  delete of B's. A shared child, one the others have too and `O` destroyed with `X`, is copied only as far as it was
-  read, like every put-back: it stays a root in `W`, reported the same way, until a later put-back reads it and copies
-  its own tombstone [@design-reviewer F3];
+- **a removal copied from `O` removes that object alone** [@harness-eng]. This covers an object `O` lacks but `W` has
+  (B created it, and a final create of the same id came out `Exists`) and a tombstone the put-back copies from `O`. A
+  tombstone reaches `W` this way whenever `O` removed an object `W` still has [I, @design-reviewer F1, from the rules;
+  the merge model can't reach it yet]. That is common, the ordinary build-and-delete clash: B, unwitnessed, moves
+  shared object `X` from `P` to `Q`, and a later final delete of `P` destroys `X` in `O` only. Both copies give that
+  delete the same outcome, so nothing is put back yet. But a final create under `X` after it comes out `Orphaned` in
+  `O` and plain `Applied` in `W`, so its put-back copies `X`'s tombstone into `W`: B's move of `X` is lost, and the
+  report names `X`. A witnessed entry can't make the copies differ this way: it is pinned to `O`'s outcome like a
+  final entry (above) [R 11-29, @coordinator-opus]. Each object `W` holds under the removed object becomes a root at
+  its world pose, is kept and goes into `PutBack::detached`, so B is told, as the delete-first rule orphans add-ons.
+  Destroying a W-only child (one B created under `X`) with `X` was rejected: it would remove B's work without a delete
+  of B's. A shared child, one the others have too and `O` destroyed with `X`, is copied only as far as it was read,
+  like every put-back: it stays a root in `W`, reported the same way, until a later put-back reads it and copies its
+  own tombstone [@design-reviewer F3];
 - **a W-only object reached through structure is detached** [R 11-28, @coordinator-opus]. When W's attempt reached an
   object only `W` has as a descendant of an object both copies have (any structural read of its `Node` row: a subtree
   walk, a depth check, or a grab's walk up from a held object), its topmost W-only ancestor becomes a root at its
@@ -1207,12 +1228,21 @@ one [design-reviewer]. Without witnessed entries, `O` is main's own line.
   of X becomes a root, and a final delete of X then leaves it. The final entry then comes out as in `O`. Refusing
   these as merge faults was rejected: an ordinary build-and-reparent clash would refuse the merge, and detaching only
   moves B's objects, never removes them. **A copied parent link can carry one past the depth limit too**
-  [@harness-eng's model]: if B created `D` under `X` and nested `X` under `P`, making that nest `TooDeep` in `W` only,
-  a final create under `X` comes out `TooDeep` in `O` and applies in `W`. Its put-back copies `X`'s row, and so `X`'s
-  parent link `P`, which takes `D` past the limit although the attempt never read `D`. So after the copies, any object
+  [@harness-eng's model; example by @design-reviewer, I]: if B, unwitnessed, moved shared `X` from `P` (deep) to `Q`
+  (shallow) and created `D` under `X`, a later final create under `X` comes out `TooDeep` in `O` and applies in `W`.
+  Its put-back copies `X`'s row, and so `X`'s parent link `P`, which takes `D` past the limit although the attempt
+  read only `X`'s ancestors, never `D`. So after the copies, any object
   past the depth limit has the topmost object on its chain below the object whose parent link the copy changed, whose
   parent in `W` isn't its parent in `O` (a W-only object, or a shared object B moved there), detached the same way,
-  and B is told [@world-model's code]. That is 9.2's depth variant, applied to a put-back. **The both-copies records
+  and B is told [@world-model's code]. That is 9.2's depth variant, applied to a put-back. **If nothing below
+  qualifies, the detach goes upward** [R 11-29, @coordinator-opus after @fable-reviewer]: the nearest ancestor of the
+  copied object whose parent in `W` isn't its parent in `O` is detached instead. One always exists, since otherwise
+  the object would sit at `O`'s depth, and below it the chain is `O`'s. Example: B, unwitnessed, deletes `C` and then
+  nests `X` under `P`; a later final entry on `C` differs, so `C` comes back from `O` under `X`, past the limit, with
+  nothing below it. `X` is detached from `P`: B keeps `X` and `P` and loses only the link, its nest stays `MergedIn`,
+  and the detach is reported in `PutBack::detached`. Detaching the copied object itself was rejected: a final entry
+  that read its parent link (a reparent of `C`, a delete of `X`) would re-apply against a `C` no longer under `X`,
+  which is a merge fault or a main object left where no present player saw it. **The both-copies records
   go back first, then the detach, then only the claim and cooldown rows of W-only objects that the re-apply would
   still reach are removed** [design-reviewer]: a W-only object read only as an ancestor needs none. If B moved `y`,
   which both copies have, under `p`, which only `W` has, `y`'s `Node` row is in `R ∪ R_W`, so `y` returns to `O`'s
@@ -1261,6 +1291,11 @@ would need the runner's recorded reads for that call; none is known.
   made a root in `W`, with its world pose. All three detach kinds of 9.3 use it: a W-only object reached through
   structure, the depth variant, and the children of a removal copied from `O`;
 - each `Overridden { hint }` from a witnessed entry;
+- **each reordered pair** [R 11-29, @coordinator-opus after @fable-reviewer]: two returning entries at one stamp whose
+  relative order in the merged order differs from `B`'s line and whose write sets overlap. Both may apply and write
+  the same record, so the final value flips with no outcome change (two players set one object's colour in the same
+  frame). If the package carries each returning entry's outcome on `B`'s line, each outcome that changed is reported
+  too, which covers an entry refused on `B`'s line that now applies;
 - the counters `merge_putbacks`, `merge_putback_objects` and `merge_replay_frames`.
 
 The returner is told about each put-back of its work, and every author of a refused or overridden entry gets a
@@ -1663,13 +1698,19 @@ pe-diverge's `merge` replays the model's traces (plan 4.1, rule 2).
   heads beyond the cut that every vote already carries (agreement.md 3), each with its receipt frame. During a
   split, a side's members still sign votes, though no cut becomes final. Whether a vote's heads or a separate
   acknowledgement carry it is WS-agree's choice; the merge needs only the three fields and the signature [I].
-- **R-M2, the merge report reaches players and agents (WS-api, pe-render).** `M`'s outcome lists each returning
-  entry as `MergedIn` with its outcome or `Refused { reason }`, each put-back (the final entry, the objects, the
-  hint), each skipped re-issue, and each final entry a witnessed entry overrode as `Overridden { hint }` (9.3). Each
-  author is told through the refusal's reason, as for every refusal. The returner is told of each put-back of its
-  work, a partly undone delete named; a holder whose hold a put-back ended is told; admins are told when a merge left
-  the world over a count cap. The put-backs and overrides appear in the merge preview the admins see [C]. A final verdict itself never changes [C], so an agent watching an entry reads the
-  merge's outcome from `M`, not a new verdict.
+- **R-M2, the merge report reaches players and agents (WS-api, pe-render).** `M`'s outcome lists each returning entry
+  as `MergedIn` with its outcome or `Refused { reason }`, each put-back (the final entry, the objects, the hint), each
+  skipped re-issue, each reordered pair (9.3), and each final entry a witnessed entry overrode as `Overridden { hint
+  }` (9.3). Each author is told through the refusal's reason, as for every refusal. The returner is told of each
+  put-back of its work, a partly undone delete named; a holder whose hold a put-back ended is told; admins are told
+  when a merge left the world over a count cap. The put-backs and overrides appear in the merge preview the admins see
+  [C]. A final verdict itself never changes [C], so an agent watching an entry reads the merge's outcome from `M`, not
+  a new verdict.
+- **R-M3, a landing before a branch at one frame (WS-state, WS-agree; pe-replica row 4b's staged switch, pe-agree's
+  `Branch`)** [@design-reviewer, r12 Q1]. At a frame that holds both an earlier merge's landing and a `Branch`, main's
+  live replica installs `S_A` by the staged switch first, then runs `switch_line` and `begin_branch`, then the frame's
+  entries: the order the pass uses (9.2, "A `Branch` inside the gap"). Otherwise `O2` differs from main and the
+  post-landing branch-record check fires an engine error on a correct merge (P-M1).
 - **R-L1, a script's source has a size the repair can see (WS-logic, WS-world).** A rung-2 repair that lacks a
   module waits up to `T_module`, computed from the bytes of the script's source tree (4.2). The `modules` row
   should carry that total, or a cap on it should hold per world, so that a machine can size the wait before it
