@@ -415,6 +415,16 @@ whole slows only when a player falls far behind.
   merge pass, and the holds. G_short rises to the gap when σ beats the bar for its c (12.5, or 6.25 with
   A6) in every scene. If it doesn't, steady
   laggards keep the long path past about 8 s, and that goes back to the user with the run.
+- **First measured row** (PC, not the gate's laptop): today's whole-world replay, unstripped, in release with one
+  physics worker, 500 balls and four members, 3 repeats. σ was 8.8-9.5 in own pits (slowest member to median) and
+  13.3-14.5 in the shared pile [V, @iter-bench, logic/resolve-e1 clean-strip, 2026-11-29]. Stripping hits and keyframes
+  changes it by -4 to +20%, mostly from keyframes. So on the PC, the one-copy bar (6.25) is met without group replay; the two-copy bar (12.5) only in the
+  shared pile. The laptop stepped the same pit about 2-2.5x slower, so its run decides [I].
+- **The gate run, on the laptop** (release, same settings, 3 repeats; build 4fc9beaa, the PC run's c3d7dc2d plus counters): σ 5.4-5.5 in own pits, 6.0-6.1 with
+  hits and keyframes stripped, and 8.3-8.6 in the shared pile, 9.9-10.2 stripped [V, 2026-11-29, @iter-bench's binary
+  run by @engine-architect]. Own pits miss even the one-copy bar, and the two-copy bar fails everywhere. So G_short
+  stays at T_ready until L4's production group replay is measured (the coordinator, 11-29). Today's whole-world replay
+  keeps a steady laggard in step only in a shared pile.
 - A1-A6 follow the merge engine v1 and need re-solve step 4's group replay and E10. Those are the enablers. Without
   them the 90% target holds only in light scenes.
 - The snapshot jump at the gap lands before the slowdown.
@@ -1304,7 +1314,7 @@ conditions shown:
 | C7 | The gate's two tiers | Tier 1 locally before each landing, scoped to the crates it touches; tier 2 on hosted runners after each push; a red tier 2 blocks the next landing. @provenance-eng triages red tier-2 runs |
 | C8 | When the merge engine is built | One merge function in pe-diverge: v1 in M2 and v2 in M3. Model v2 settles the merge against finality first |
 | C9 | The sync model's proxy records | Replaced by a held shared body visible per player, only if it keeps Q13 (a): only the holder sees the held paddle |
-| C10 | The fork and the format and lint gates | `box3d-fork` is excluded |
+| C10 | The fork and the format and lint gates | `box3d-fork` is excluded. The fork's lib is linted as a dependency (Tier 1 fork-as-dependency, once it lands), so a fork change that would break a dependent's full clippy is refused before it lands |
 | C11 | Agent edits (D28a was a default) | Agent edits apply at once, labelled as the agent's and revertible in one step; confirmation stays available as an option |
 | C12 | The UI lab | Right after M1, in parallel with M2 |
 | C13 | pe-session's kept parts | Ported into new crates, so the old core is never built in the new workspace |
