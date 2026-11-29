@@ -13,7 +13,6 @@
 //! which already lets an attacker replace pe-app itself: outside what this check defends.
 
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -70,6 +69,7 @@ fn check(path: &Path, digest: &str, sha256: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn hash(file: &mut File) -> std::io::Result<String> {
+    use std::io::Read;
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {

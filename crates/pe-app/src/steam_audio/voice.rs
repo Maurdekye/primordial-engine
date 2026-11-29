@@ -20,9 +20,10 @@ use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use pe_app::settings::{Settings, player_key};
 use pe_net::thread::VoiceEnd;
+use pe_net::voice_tier::VoiceTier;
 use pe_seams::MemberKey;
 use pe_voice::capture::{Capture, Rnnoise};
-use pe_voice::packet::{EPOCHS, MAX_OPUS, Source, VoicePacket};
+use pe_voice::packet::{Bundler, EPOCHS, MAX_OPUS, Source, Tier, VoicePacket};
 use pe_voice::ring::{Consumer, Producer, ring};
 use pe_voice::speaker::{Produced, Speaker};
 use pe_voice::{FRAME_SAMPLES, RATE};
@@ -142,7 +143,9 @@ struct State {
     mic: Option<Mic>,
     mic_wanted: bool,
     capture: Capture<Rnnoise>,
-    encoder: Option<Encoder>,
+    /// The normal tier's encoder and the low tier's, run on the same frames (pe-net picks one per link).
+    encoder: Option<(Encoder, Encoder)>,
+    bundler: Bundler,
     epoch: u8,
     resample: Resample,
     scratch: Vec<f32>,
@@ -174,6 +177,7 @@ impl State {
             mic_wanted: true,
             capture: Capture::new(Rnnoise::default()),
             encoder: None,
+            bundler: Bundler::default(),
             epoch: 0,
             resample: Resample::new(RATE),
             scratch: Vec::with_capacity(RING),
@@ -257,7 +261,13 @@ impl State {
                     self.capture = Capture::new(Rnnoise::default());
                     self.seen = u64::MAX; // re-apply gain and push-to-talk to the new chain
                     self.epoch = (self.epoch + 1) % EPOCHS;
-                    self.encoder = self.opus.encoder().map_err(|e| pe_app::err!("voice: {e}")).ok();
+                    self.encoder = self
+                        .opus
+                        .encoder(Tier::Normal)
+                        .and_then(|n| Ok((n, self.opus.encoder(Tier::Low)?)))
+                        .map_err(|e| pe_app::err!("voice: {e}"))
+                        .ok();
+                    self.bundler.clear();
                     self.mic = Some(mic);
                 }
                 Err(e) => {
@@ -278,14 +288,36 @@ impl State {
         // The callback already mixed down to mono; resample to 48 kHz if the device runs at another rate.
         self.mono.clear();
         self.resample.run(&self.scratch, &mut self.mono);
-        let (epoch, encoder, packet, wire, end, sent) =
-            (self.epoch, &mut self.encoder, &mut self.packet, &mut self.wire, &mut self.end, &mut self.sent);
-        let (Some(encoder), Some(end)) = (encoder, end) else { return };
+        let (epoch, encoder, bundler, packet, wire, end, sent) = (
+            self.epoch,
+            &mut self.encoder,
+            &mut self.bundler,
+            &mut self.packet,
+            &mut self.wire,
+            &mut self.end,
+            &mut self.sent,
+        );
+        let (Some((normal, low)), Some(end)) = (encoder, end) else { return };
         self.capture.push(&self.mono, |frame| {
-            let Some(len) = encoder.encode(frame.pcm, packet) else { return };
-            wire.clear();
-            VoicePacket { source: Source::Mic, epoch, frame: frame.index, opus: &packet[..len] }.write(wire);
-            if end.send(Bytes::copy_from_slice(wire)) {
+            // Both tiers' encodings of every frame; pe-net hands each link only its own tier's (voice_tier.rs).
+            if let Some(len) = normal.encode(frame.pcm, packet) {
+                wire.clear();
+                VoicePacket::new(Source::Mic, epoch, frame.index, Tier::Normal, &[&packet[..len]]).write(wire);
+                if end.send(VoiceTier::Normal, Bytes::copy_from_slice(wire)) {
+                    *sent += 1;
+                }
+            }
+            if let Some(len) = low.encode(frame.pcm, packet) {
+                bundler.push(Source::Mic, epoch, frame.index, &packet[..len], |b| {
+                    if end.send(VoiceTier::Low, Bytes::copy_from_slice(b)) {
+                        *sent += 1;
+                    }
+                });
+            }
+        });
+        // The frame after those held passed with the gate closed: send them now, not at the next talkspurt.
+        bundler.flush(Source::Mic, epoch, self.capture.next_index(), |b| {
+            if end.send(VoiceTier::Low, Bytes::copy_from_slice(b)) {
                 *sent += 1;
             }
         });

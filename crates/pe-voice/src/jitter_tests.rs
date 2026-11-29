@@ -1,10 +1,9 @@
 use super::*;
-use crate::packet::Source;
 
 const MS: u64 = 1_000_000;
 
-fn pkt(epoch: u8, frame: u64, opus: &[u8]) -> VoicePacket<'_> {
-    VoicePacket { source: Source::Mic, epoch, frame, opus }
+fn pkt(epoch: u8, frame: u64, opus: &[u8]) -> FrameIn<'_> {
+    FrameIn { epoch, frame, opus, lead: 0 }
 }
 
 /// A speech packet whose first byte names its frame, so a test can tell which one played.

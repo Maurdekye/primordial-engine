@@ -1,6 +1,6 @@
 # pe-net: the transport
 
-Status: draft 1.17, 2026-11-29 (1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
+Status: draft 1.18, 2026-11-29 (1.18 by @voice-eng: the voice tier per link, 3.7; 1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
 other members take its dial, 6.7, for joins at n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by
 address; 1.14 and before by @shader-lang, WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
 clock and lanes are in progress on branch `net/pe-net`. Draft 1.3 limits redundant rides to spare space on a link
@@ -25,6 +25,9 @@ quinn-proto): the budget reads the controller's own window (4.1), a silent link 
 found: only
 a ready clock answers a sample (5.2), a clock counts its own offset only once it runs (5.3), and a stopping
 endpoint closes its connections (6.5). Draft 1.2 records the user's ruling on the firewall default (2.4, 9, 11); draft 1.1 answered @design-reviewer's review of draft 1.
+- **Draft 1.18** adds the voice tier per link (3.7, @voice-eng; the coordinator's 11-28 follow-up, "per link, never
+  one encoder lowered for everyone"): the app sends a normal and a low-bitrate encoding of the same voice, and each
+  link carries one, chosen at the sender from how much of its voice the queue drops.
 - **Draft 1.17** adds the voice lane for in-game voice (AV1, @voice-eng; design approved by @shader-reviewer,
   coordinator rulings C3 and C4): a sixth datagram lane that is pe-net's own, not one of seam S4's,
   reached through a split-off voice end, so voice never reaches the simulation (3.7, 3.6, 4.2, 7).
@@ -402,8 +405,45 @@ ruling C4).
     about 30 s (`W_base`) [I];
   - it is untested on jittery Wi-Fi.
 
-  The last two are follow-ups for the delay guard's rebuild (a short-window minimum of raw RTT, with a re-base). A
-  per-link low-bitrate tier (longer frames, about 10-12 kbit/s) would make voice usable at 64 kbit/s (follow-up).
+  The last two are follow-ups for the delay guard's rebuild (a short-window minimum of raw RTT, with a re-base).
+- **The tier, per link** (draft 1.18; `voice_tier.rs`): the app sends two encodings of the same voice, each through
+  `VoiceEnd::send` with its tier: Normal (about 24 kbit/s, one 20 ms frame per packet) and Low (12 kbit/s VBR,
+  at most wideband, three frames per packet, 60 ms). Each link takes only its own tier's packets, so one thin link
+  never lowers what the others hear. The choice is the sender's, from what its queue already sees, and it changes
+  only what voice asks for: the order, the gates and `T_voice_age` above are unchanged, so Protocol, Action, Pose and
+  Repair keep their place.
+  - **Down:** a `T_tier_window` (1 s) in Normal with at least `N_tier_min` (10) packets offered and more than a fifth
+    of them dropped (full or stale, so the buffer gate and the voice guard count) moves the link to Low.
+  - **Up, by probing:** a link in Low that carried voice with nothing dropped for the probe wait, `T_probe_first`
+    (5 s), moves to Normal. A probe that drops within `T_probe_trial` (2 s) is back in Low at once and waits
+    `T_probe_after_fail` (80 s) before the next (coordinator ruling, 11-29: a thin link pays its probe's spike once,
+    not through a ramp); the wait is back at `T_probe_first` after `T_stable` (60 s) in Normal. A window without
+    voice counts neither way, so a quiet link never probes.
+  - **Start:** every link starts in Low, so a thin link never pays Normal's first trip; a healthy one is in Normal
+    after `T_probe_first` of talking [V `on_an_unthrottled_link_no_voice_is_dropped_as_stale`].
+  - **The switch:** after a move up the link still takes Low packets for `T_low_grace` (60 ms), so the frames of
+    the Low packet being filled still go; the receiver drops those it then hears twice. A move down needs none.
+
+  - **Probing costs:** a probe must not overfill a thin link before the guard sees it, so it fails as soon as the
+    voice guard closes, and a window in Low counts toward the wait only while the link's queueing delay stayed under
+    `D_probe` (15 ms): a link whose delay rises under ~12 kbit/s of voice has no room for twice that.
+
+  What holds, on links thin from the join (so `base_rtt` is the thin link's own; AV1's cells above switch the
+  shaper on after it, which leaves `base_rtt` at the unthrottled 20 ms and makes the voice guard read a thin link's
+  serialization as queue), 20 s, one talker:
+  - 64 kbit/s with the cell's actions and a Repair message every 10 s: 891 of 1,000 frames heard; action p99 322 ms
+    against 254 quiet, the slowest Repair 307 against 276 [V `on_a_64_kbit_link_most_of_a_talker_is_heard`];
+  - the same with a Repair message every second (the link about nine-tenths full before voice): the tier can't
+    make room that isn't there, 348 heard, and actions (1.2x) and Repair (1.1x) keep AV1's thresholds [V
+    `on_a_full_64_kbit_link_the_gates_still_hold_with_the_tier`];
+  - with no Repair: 980 heard, action p99 132 ms against 34, from one failed probe (63 ms with probing off) [V,
+    printed by `explore_the_64_kbit_cell`];
+  - a thin 32 kbit/s link and a fast one from the same talker at once: Low toward the thin one, 852 of 1,000 heard,
+    Normal toward the fast one, every frame heard [V
+    `one_talker_runs_low_toward_a_thin_link_and_normal_toward_a_fast_one`];
+  - unthrottled: Normal after the first probe wait, every frame heard across the move up [V
+    `on_an_unthrottled_link_no_voice_is_dropped_as_stale`].
+  Untested: jittery Wi-Fi, where `srtt - base_rtt` swinging past `D_probe` would keep a link in Low [I].
 - **Limits:** a voice packet is `L_voice_min` to `L_voice` bytes. A larger one is refused at send and counted. A
   peer's item outside that range, or a datagram with more than `N_voice` voice items (this build never sends either),
   is a framing fault, so a datagram can't carry hundreds of near-empty items. Each link's arriving voice is held to

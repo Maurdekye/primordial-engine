@@ -154,6 +154,11 @@ impl<D: Denoise> Capture<D> {
     }
 
     /// Whether the gate is open now.
+    /// The index the next 20 ms frame will have, sent or not.
+    pub fn next_index(&self) -> u64 {
+        self.next_index
+    }
+
     pub fn open(&self) -> bool {
         if self.push_to_talk { self.held } else { self.hangover > 0 }
     }

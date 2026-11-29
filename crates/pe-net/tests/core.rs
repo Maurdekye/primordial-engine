@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use pe_net::core::{Config, Core, CoreError, Lifecycle, RedialParams, VoiceReceived};
 use pe_net::lifecycle::{CloseCode, Hello, HelloError, MAX_BUILD, Refusal, Welcome, encode_rendezvous};
+use pe_net::voice_tier::{TIER_START, VoiceTier};
 use pe_net_crypto::identity::{Identity, Invite, Reply};
 use pe_seams::{FrameClock, HostTime, Lane, LinkState, NetEvent, PeerId, Received, SimRate, Transport};
 
@@ -84,11 +85,13 @@ struct Shaper {
     queues: BTreeMap<(SocketAddr, SocketAddr), VecDeque<(HostTime, usize)>>,
     dropped: usize,
     sent_bytes: usize,
+    /// Shape only packets to or from this address; `None`, every pair.
+    only: Option<SocketAddr>,
 }
 
 impl Shaper {
     fn new(bytes_per_s: u64, queue_bytes: usize) -> Self {
-        Self { bytes_per_s, queue_bytes, queues: BTreeMap::new(), dropped: 0, sent_bytes: 0 }
+        Self { bytes_per_s, queue_bytes, queues: BTreeMap::new(), dropped: 0, sent_bytes: 0, only: None }
     }
 
     /// When a packet of `len` UDP bytes from `from` to `to`, offered at `now`, has fully left; `None` if the queue
@@ -193,7 +196,9 @@ impl Net {
                         if let Some(f) = &self.extra {
                             at = at.plus_nanos(f(now, from, tx.to, &tx.bytes) * 1_000_000);
                         }
-                        if let Some(sh) = &mut self.shaper {
+                        if let Some(sh) =
+                            self.shaper.as_mut().filter(|sh| sh.only.is_none_or(|o| o == from || o == tx.to))
+                        {
                             match sh.depart(now, from, tx.to, tx.bytes.len()) {
                                 Some(done) => at = HostTime::max(at, done.plus_nanos(self.delay_ms * 1_000_000)),
                                 None => continue,
@@ -478,8 +483,8 @@ fn voice_reaches_the_admitted_peer_and_never_the_transport() {
     let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
     for i in 0..50u8 {
         let now = net.now;
-        net.nodes[a].core.send_voice(now, Bytes::from(vec![i; 70]));
-        net.nodes[b].core.send_voice(now, Bytes::from(vec![i; 70]));
+        net.nodes[a].core.send_voice(now, TIER_START, Bytes::from(vec![i; 70]));
+        net.nodes[b].core.send_voice(now, TIER_START, Bytes::from(vec![i; 70]));
         net.run(20);
     }
     net.run(100);
@@ -503,17 +508,44 @@ fn no_voice_crosses_before_the_welcome() {
     net.nodes[b].core.dial(now, &inv);
     net.run(100);
     let now = net.now;
-    net.nodes[b].core.send_voice(now, Bytes::from_static(b"early voice"));
-    net.nodes[a].core.send_voice(now, Bytes::from_static(b"early voice"));
+    net.nodes[b].core.send_voice(now, TIER_START, Bytes::from_static(b"early voice"));
+    net.nodes[a].core.send_voice(now, TIER_START, Bytes::from_static(b"early voice"));
     net.run(300);
     assert!(net.nodes[a].voice.is_empty() && net.nodes[b].voice.is_empty());
     net.admit_all(a);
     net.run(500);
     assert!(net.nodes[a].voice.is_empty() && net.nodes[b].voice.is_empty(), "queued early voice went later");
     let now = net.now;
-    net.nodes[b].core.send_voice(now, Bytes::from_static(b"voice"));
+    net.nodes[b].core.send_voice(now, TIER_START, Bytes::from_static(b"voice"));
     net.run(100);
     assert_eq!(net.nodes[a].voice.len(), 1);
+}
+
+/// One talker's 20 ms frame `frame`, in both tiers as the app sends them (voice_tier.rs): a Normal packet of
+/// `normal` bytes each frame, and every third frame a Low packet of 97 bytes holding the last three (12 kbit/s:
+/// three 30-byte frames and pe-voice's header). pe-net carries them as opaque bytes, so the test's own header says
+/// what each holds: its frame count, then its first frame's index (2 bytes).
+fn speak(core: &mut Core, now: HostTime, frame: u16, normal: usize) {
+    let packet = |count: u8, first: u16, len: usize| {
+        let mut p = vec![0u8; len];
+        p[0] = count;
+        p[1..3].copy_from_slice(&first.to_le_bytes());
+        Bytes::from(p)
+    };
+    core.send_voice(now, VoiceTier::Normal, packet(1, frame, normal));
+    if frame % 3 == 2 {
+        core.send_voice(now, VoiceTier::Low, packet(3, frame - 2, 97));
+    }
+}
+
+/// The distinct 20 ms frames a node heard, from either tier.
+fn frames_heard(voice: &[VoiceReceived]) -> usize {
+    let mut frames = BTreeSet::new();
+    for v in voice {
+        let first = u16::from_le_bytes([v.bytes[1], v.bytes[2]]);
+        frames.extend((0..u16::from(v.bytes[0])).map(|i| first + i));
+    }
+    frames.len()
 }
 
 /// Repair messages' arrival delay with a speaker talking against without (@shader-reviewer: voice sits ahead of
@@ -527,7 +559,7 @@ fn a_talking_speaker_barely_delays_repair() {
         for step in 0..150u32 {
             let now = net.now;
             if talk {
-                net.nodes[a].core.send_voice(now, Bytes::from(vec![1u8; 80]));
+                speak(&mut net.nodes[a].core, now, step as u16, 80);
             }
             if step % 5 == 0 {
                 let id = (step / 5) as u8;
@@ -555,16 +587,58 @@ struct Cell {
     actions: Vec<i64>,
     repairs: Vec<i64>,
     voice: [u64; 6],
+    /// Distinct 20 ms frames B heard, of the talker's 500.
     heard: usize,
     shaped: (usize, usize),
+    /// A's tier toward B at the end, its tier changes and failed probes.
+    tier: (VoiceTier, u64, u64),
 }
 
 fn voice_cell(shaper: Option<Shaper>, talk: bool) -> Cell {
-    let (mut net, a, b) = joined();
+    voice_cell_with(shaper, talk, false, 1_000, 10_000)
+}
+
+/// A and B joined through `shaper` from the first packet, so the link's base RTT is the thin link's own.
+fn joined_through(shaper: Option<Shaper>) -> (Net, usize, usize) {
+    let mut net = Net::new();
     net.shaper = shaper;
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    for _ in 0..100 {
+        net.run(50);
+        if net.nodes[a].events.iter().any(|e| matches!(e, NetEvent::JoinRequest { .. })) {
+            break;
+        }
+    }
+    net.admit_all(a);
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    for _ in 0..100 {
+        net.run(50);
+        if net.up(a, kb) && net.up(b, ka) {
+            break;
+        }
+    }
+    assert!(net.up(a, kb) && net.up(b, ka), "link not up through the shaper");
+    net.run(2_000);
+    (net, a, b)
+}
+
+/// The cell, with the shaper on from the join (`from_start`) or switched on after it, a Repair message every
+/// `repair_ms` (0: none), for `ms`.
+fn voice_cell_with(shaper: Option<Shaper>, talk: bool, from_start: bool, repair_ms: u32, ms: u32) -> Cell {
+    let (mut net, a, b) = if from_start {
+        joined_through(shaper)
+    } else {
+        let (mut net, a, b) = joined();
+        net.shaper = shaper;
+        (net, a, b)
+    };
     let kb = net.nodes[b].key;
     let (mut actions, mut repairs) = (Vec::new(), Vec::new());
-    for t in 0..10_000u32 {
+    for t in 0..ms {
         let now = net.now;
         if t % 33 == 0 {
             let mut m = vec![0u8; 30];
@@ -573,9 +647,9 @@ fn voice_cell(shaper: Option<Shaper>, talk: bool) -> Cell {
             actions.push(now);
         }
         if talk && t % 20 == 0 {
-            net.nodes[a].core.send_voice(now, Bytes::from(vec![1u8; 64]));
+            speak(&mut net.nodes[a].core, now, (t / 20) as u16, 64);
         }
-        if t % 1_000 == 500 {
+        if repair_ms > 0 && t % repair_ms == repair_ms / 2 {
             net.nodes[a].core.send(kb, Lane::Repair, Bytes::from(vec![repairs.len() as u8; 2_000]));
             repairs.push(now);
         }
@@ -591,10 +665,15 @@ fn voice_cell(shaper: Option<Shaper>, talk: bool) -> Cell {
     let repairs = delays(Lane::Repair, &repairs, |m| usize::from(m[0]));
     let voice = net.nodes[a].core.voice_counters().into_iter().find(|(p, _)| *p == kb).unwrap().1;
     let shaped = net.shaper.as_ref().map_or((0, 0), |s| (s.dropped, s.sent_bytes));
-    Cell { actions, repairs, voice, heard: net.nodes[b].voice.len(), shaped }
+    let tier =
+        net.nodes[a].core.voice_tiers().into_iter().find(|(p, ..)| *p == kb).map(|(_, t, s, f)| (t, s, f)).unwrap();
+    Cell { actions, repairs, voice, heard: frames_heard(&net.nodes[b].voice), shaped, tier }
 }
 
 fn pct(v: &[i64], p: usize) -> i64 {
+    if v.is_empty() {
+        return 0;
+    }
     let mut v = v.to_vec();
     v.sort_unstable();
     v[(v.len() - 1) * p / 100]
@@ -603,7 +682,7 @@ fn pct(v: &[i64], p: usize) -> i64 {
 fn report(name: &str, c: &Cell) {
     println!(
         "{name}: action p50 {} / p99 {} / max {} ms; repair max {} ms; voice sent {} full {} stale {} large {}, \
-         heard {}; shaper dropped {}, A's load {:.0} %",
+         frames heard {}; tier {:?}, {} changes, {} failed probes; shaper dropped {}, A's {} B",
         pct(&c.actions, 50),
         pct(&c.actions, 99),
         pct(&c.actions, 100),
@@ -613,8 +692,11 @@ fn report(name: &str, c: &Cell) {
         c.voice[2],
         c.voice[3],
         c.heard,
+        c.tier.0,
+        c.tier.1,
+        c.tier.2,
         c.shaped.0,
-        c.shaped.1 as f64 / 10.0 / 8_000.0 * 100.0,
+        c.shaped.1,
     );
 }
 
@@ -637,6 +719,51 @@ fn on_a_64_kbit_link_a_talker_thins_out_and_actions_and_repair_keep_their_time()
     assert!(talking.voice[0] < 500, "voice thins out on a 64 kbit/s link");
 }
 
+/// The low-bitrate tier's cell (@ticket:primordial-engine/per-link-low-bitrate-voice-tier-so-voice-is-usab): on a
+/// 64 kbit/s link, thin from the join so its base RTT is its own, with the cell's actions and a Repair message every
+/// 10 s, for 20 s, most of a talker is heard (AV1's single 24 kbit/s stream got about 7 % through), while actions
+/// and Repair keep AV1's thresholds against the same link without the talker. Counted in 20 ms frames heard, of the
+/// talker's 1,000.
+#[test]
+fn on_a_64_kbit_link_most_of_a_talker_is_heard() {
+    let cell = |talk| voice_cell_with(Some(Shaper::new(8_000, 4_000)), talk, true, 10_000, 20_000);
+    let (quiet, talking) = (cell(false), cell(true));
+    report("64 kbit/s quiet, from the join", &quiet);
+    report("64 kbit/s talking, from the join", &talking);
+    let (qa, ta) = (pct(&quiet.actions, 99), pct(&talking.actions, 99));
+    assert!(ta <= 2 * qa, "action p99 with a talker {ta} ms, quiet {qa} ms");
+    let (qr, tr) = (pct(&quiet.repairs, 100), pct(&talking.repairs, 100));
+    assert!(2 * tr <= 3 * qr, "slowest Repair with a talker {tr} ms, quiet {qr} ms");
+    assert!(talking.heard * 100 >= 80 * 1_000, "{} of 1000 frames heard", talking.heard);
+}
+
+/// AV1's stress cell (a Repair message every second, the link about nine-tenths full before voice), thin from the
+/// join: the tier doesn't make room that isn't there, and the gates still keep actions and Repair within AV1's
+/// thresholds. What gets through is printed, not bounded.
+#[test]
+fn on_a_full_64_kbit_link_the_gates_still_hold_with_the_tier() {
+    let cell = |talk| voice_cell_with(Some(Shaper::new(8_000, 4_000)), talk, true, 1_000, 20_000);
+    let (quiet, talking) = (cell(false), cell(true));
+    report("64 kbit/s full quiet, from the join", &quiet);
+    report("64 kbit/s full talking, from the join", &talking);
+    let (qa, ta) = (pct(&quiet.actions, 99), pct(&talking.actions, 99));
+    assert!(ta <= 2 * qa, "action p99 with a talker {ta} ms, quiet {qa} ms");
+    let (qr, tr) = (pct(&quiet.repairs, 100), pct(&talking.repairs, 100));
+    assert!(2 * tr <= 3 * qr, "slowest Repair with a talker {tr} ms, quiet {qr} ms");
+}
+
+/// Exploration (not a gate): the 64 kbit/s cell thin from the join, with no Repair and with one every 2 s, printed.
+#[test]
+#[ignore = "exploration: prints the cell's other shapes"]
+fn explore_the_64_kbit_cell() {
+    for repair_ms in [0, 2_000] {
+        for talk in [false, true] {
+            let c = voice_cell_with(Some(Shaper::new(8_000, 4_000)), talk, true, repair_ms, 20_000);
+            report(&format!("from the join, repair_ms {repair_ms}, talk {talk}"), &c);
+        }
+    }
+}
+
 /// The ruling's unthrottled cell: "nearly empty" must not be too strict for quinn's pacer, and the voice guard must not
 /// misfire on a healthy link, so no voice is dropped as stale and every packet is heard (the red control for both).
 #[test]
@@ -644,7 +771,63 @@ fn on_an_unthrottled_link_no_voice_is_dropped_as_stale() {
     let c = voice_cell(None, true);
     report("unthrottled talking", &c);
     assert_eq!(c.voice[2], 0, "stale-dropped voice");
-    assert_eq!((c.voice[0], c.heard), (500, 500));
+    assert_eq!(c.heard, 500, "every frame heard, across the move up");
+    assert_eq!(c.tier, (VoiceTier::Normal, 1, 0), "one probe up, which held");
+}
+
+/// Per link, never one encoder lowered for everyone (coordinator ruling, 11-28): for 20 s A talks to B over a
+/// 32 kbit/s link, which the Normal tier's packets overfill, and to C over an unthrottled one. Toward B it stays in
+/// Low, toward C it moves up to Normal, and both hear most of A.
+#[test]
+fn one_talker_runs_low_toward_a_thin_link_and_normal_toward_a_fast_one() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let c = net.add(3, "10.0.0.3:4433", false, "pe 0.1");
+    // B's link is thin from its first packet, so its base RTT is its own.
+    let mut thin = Shaper::new(4_000, 2_000);
+    thin.only = Some(net.nodes[b].addr);
+    net.shaper = Some(thin);
+    let inv = net.invite(a);
+    for j in [b, c] {
+        let now = net.now;
+        net.nodes[j].core.dial(now, &inv);
+    }
+    let (kb, kc) = (net.nodes[b].key, net.nodes[c].key);
+    for _ in 0..100 {
+        net.run(50);
+        net.admit_all(a);
+        if net.up(a, kb) && net.up(a, kc) {
+            break;
+        }
+    }
+    assert!(net.up(a, kb) && net.up(a, kc), "{:?}", net.nodes[a].events);
+    net.run(2_000);
+    for t in 0..20_000u32 {
+        let now = net.now;
+        if t % 20 == 0 {
+            speak(&mut net.nodes[a].core, now, (t / 20) as u16, 64);
+        }
+        net.run(1);
+    }
+    net.run(500);
+    let tiers = net.nodes[a].core.voice_tiers();
+    let tier = |k: PeerId| *tiers.iter().find(|x| x.0 == k).unwrap();
+    let (hb, hc) = (frames_heard(&net.nodes[b].voice), frames_heard(&net.nodes[c].voice));
+    let counters = net.nodes[a].core.voice_counters();
+    let count = |k: PeerId| counters.iter().find(|x| x.0 == k).unwrap().1;
+    let shaped = net.shaper.as_ref().map_or((0, 0), |s| (s.dropped, s.sent_bytes));
+    println!(
+        "toward B (32 kbit/s): {:?} {:?}, {hb} of 1000 frames heard; toward C: {:?} {:?}, {hc} heard; shaper {shaped:?}",
+        tier(kb).1,
+        count(kb),
+        tier(kc).1,
+        count(kc)
+    );
+    assert_eq!(tier(kb).1, VoiceTier::Low, "the thin link");
+    assert_eq!(tier(kc).1, VoiceTier::Normal, "the fast link, at the same time");
+    assert!(hc >= 990, "{hc} of 1000 frames heard over the fast link");
+    assert!(hb * 100 >= 70 * 1_000, "{hb} of 1000 frames heard over the thin link");
 }
 
 #[test]

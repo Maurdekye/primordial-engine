@@ -36,15 +36,15 @@ use bytes::Bytes;
 use pe_net_crypto::identity::{Invite, Reply};
 use pe_seams::{HostTime, Lane, LinkStats, NetEvent, PeerId, Received, Transport};
 
-use crate::core::{Core, Lifecycle, VoiceReceived};
+use crate::core::{Core, Lifecycle, VoiceReceived, VoiceTier};
 use crate::lifecycle::{Refusal, Welcome};
 
 /// How often link statistics come back.
 const STATS_EVERY: Duration = Duration::from_millis(100);
 /// The longest wait on the socket, so statistics stay fresh.
 const MAX_WAIT: Duration = Duration::from_millis(100);
-/// Voice packets each way between the voice end and the thread: 16 out (320 ms of one speaker), 256 in.
-pub const VOICE_OUT_QUEUE: usize = 16;
+/// Voice packets each way between the voice end and the thread: 24 out (360 ms of one speaker, both tiers), 256 in.
+pub const VOICE_OUT_QUEUE: usize = 24;
 pub const VOICE_IN_QUEUE: usize = 256;
 
 /// What the simulation thread asks of the network thread.
@@ -110,7 +110,7 @@ pub struct NetHandle {
     received: VecDeque<Received>,
     stats: BTreeMap<PeerId, LinkStats>,
     /// The voice end's channels, until [`NetHandle::voice`] takes them.
-    voice: Option<(SyncSender<Bytes>, Receiver<VoiceReceived>)>,
+    voice: Option<(SyncSender<VoiceOut>, Receiver<VoiceReceived>)>,
     voice_shared: Arc<VoiceShared>,
 }
 
@@ -122,9 +122,12 @@ struct VoiceShared {
     dropped_in: AtomicU64,
 }
 
+/// One voice packet on its way out, with the tier it encodes (voice_tier.rs).
+type VoiceOut = (VoiceTier, Bytes);
+
 /// The voice end (AV1), split off the handle by [`NetHandle::voice`]. `Send`, so the voice thread owns it.
 pub struct VoiceEnd {
-    out: SyncSender<Bytes>,
+    out: SyncSender<VoiceOut>,
     inbox: Receiver<VoiceReceived>,
     socket: UdpSocket,
     to: SocketAddr,
@@ -134,9 +137,10 @@ pub struct VoiceEnd {
 }
 
 impl VoiceEnd {
-    /// Send one voice packet to every admitted peer. Never blocks: `false` (and counted) if the channel is full.
-    pub fn send(&mut self, bytes: Bytes) -> bool {
-        match self.out.try_send(bytes) {
+    /// Send one voice packet of `tier` to every admitted peer whose link carries that tier (voice_tier.rs): the
+    /// caller sends both tiers' encodings. Never blocks: `false` (and counted) if the channel is full.
+    pub fn send(&mut self, tier: VoiceTier, bytes: Bytes) -> bool {
+        match self.out.try_send((tier, bytes)) {
             Ok(()) => {
                 let _ = self.socket.send_to(&[], self.to);
                 true
@@ -383,7 +387,7 @@ fn shut(core: &mut Core, socket: &UdpSocket, now: HostTime) -> io::Result<()> {
 
 /// The thread's side of the voice end.
 struct Voice {
-    out: Receiver<Bytes>,
+    out: Receiver<VoiceOut>,
     inbox: SyncSender<VoiceReceived>,
     shared: Arc<VoiceShared>,
 }
@@ -421,8 +425,8 @@ fn run(
             }
         }
         // Voice out: each packet to every admitted link (Core::send_voice).
-        while let Ok(b) = voice.out.try_recv() {
-            core.send_voice(now, b);
+        while let Ok((tier, b)) = voice.out.try_recv() {
+            core.send_voice(now, tier, b);
         }
         if core.poll_timeout().is_some_and(|t| t <= now) {
             core.handle_timeout(now);

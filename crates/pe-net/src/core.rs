@@ -54,6 +54,8 @@ use crate::lanes::{Control, LaneParams, Link, Reader, put_varint};
 use crate::lifecycle::{
     CloseCode, Hello, MAX_HELLO, MAX_RENDEZVOUS, MAX_WELCOME, Refusal, Welcome, decode_rendezvous, encode_rendezvous,
 };
+use crate::voice_tier::TierChoice;
+pub use crate::voice_tier::VoiceTier;
 
 const ALPN: &[u8] = b"pe/1";
 /// Stream kinds past the lanes (0-4): the lifecycle records.
@@ -216,6 +218,8 @@ struct Conn {
     state: LinkState,
     link: Link,
     budget: Budget,
+    /// Which encoding of the voice this link carries (voice_tier.rs).
+    voice_tier: TierChoice,
     /// `link.first_sent_wire` already given to the budget.
     first_sent_seen: u64,
     hello: Hello,
@@ -1003,7 +1007,13 @@ impl Core {
                 // The voice guard (budget.rs) also pauses it while the link holds a standing queue: on a thin link the
                 // queue builds in the network, past quinn's buffer, where the gate above can't see it.
                 let held = (self.cfg.n_dgram_buf * MIN_DGRAM).saturating_sub(space);
-                c.link.set_voice_gate(!silent && held < max_size && c.budget.voice_on());
+                let guard_open = c.budget.voice_on();
+                // The link's voice tier follows what its queue drops and the guard (voice_tier.rs): only voice's own
+                // ask changes.
+                let (dropped, delay) =
+                    (c.link.voice_dropped_full + c.link.voice_dropped_stale, c.budget.queueing_delay());
+                c.voice_tier.update(now, dropped, guard_open, delay);
+                c.link.set_voice_gate(!silent && held < max_size && guard_open);
                 let Some(d) = c.link.poll_datagram(now, max, rides) else { break };
                 let first = c.link.first_sent_wire - c.first_sent_seen;
                 if first > 0 {
@@ -1256,16 +1266,30 @@ impl Core {
         }
     }
 
-    /// Queue one voice packet for every link whose send side is open: every admitted peer, never one still in the
-    /// welcome exchange (6.4). One encode serves every link; each link's own queue decides what fits (lanes.rs
+    /// Queue one voice packet of `tier` for every link whose send side is open and which carries that tier: every
+    /// admitted peer, never one still in the welcome exchange (6.4). The app sends both tiers' encodings of the same
+    /// voice, and each link takes only its own (voice_tier.rs); its own queue then decides what fits (lanes.rs
     /// `send_voice`). A packet too large for a link's datagrams is dropped for that link and counted there
     /// (`voice_dropped_large`).
-    pub fn send_voice(&mut self, now: HostTime, bytes: Bytes) {
+    pub fn send_voice(&mut self, now: HostTime, tier: VoiceTier, bytes: Bytes) {
         for c in self.conns.values_mut().filter(|c| c.peer.is_some() && c.open_send) {
+            if !c.voice_tier.takes(tier, now) {
+                continue;
+            }
             let max = c.q.datagrams().max_size().unwrap_or(MIN_DGRAM);
-            let _ = c.link.send_voice(now, bytes.clone(), max);
+            if c.link.send_voice(now, bytes.clone(), max).is_ok() {
+                c.voice_tier.on_offered();
+            }
         }
         self.dirty = true;
+    }
+
+    /// Per peer: the voice tier its link carries, its tier changes so far and its failed probes up.
+    pub fn voice_tiers(&self) -> Vec<(PeerId, VoiceTier, u64, u64)> {
+        self.conns
+            .values()
+            .filter_map(|c| Some((c.peer?, c.voice_tier.tier(), c.voice_tier.switches, c.voice_tier.failed_probes)))
+            .collect()
     }
 
     /// The next voice packet that arrived, for the voice end.
@@ -1416,6 +1440,7 @@ impl Conn {
             state: LinkState::Connecting,
             link,
             budget: Budget::new(budget),
+            voice_tier: TierChoice::new(HostTime(i64::MIN), 0),
             first_sent_seen: 0,
             hello,
             theirs: None,

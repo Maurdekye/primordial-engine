@@ -7,9 +7,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::FRAME_SAMPLES;
-use crate::jitter::{Frame, JitterBuffer};
+use crate::jitter::{Frame, FrameIn, JitterBuffer};
 use crate::limits::{Limits, Verdict};
-use crate::packet::{Refused, Source, VoicePacket};
+use crate::packet::{Refused, Source, Tier, VoicePacket};
 
 /// The codec, one instance per speaker and source: mono 48 kHz, 20 ms frames.
 pub trait Decode {
@@ -40,6 +40,8 @@ pub struct SpeakerStats {
     pub wrong_source: u64,
     pub decode_errors: u64,
     pub decoder_panics: u64,
+    /// Packets of the low-bitrate tier taken in.
+    pub low_packets: u64,
 }
 
 /// One speaker's mic stream (the agent source, Q15, would be a second `Speaker`).
@@ -80,7 +82,10 @@ impl<D: Decode> Speaker<D> {
         &self.limits
     }
 
-    /// Takes in one voice packet from this speaker's peer, arrived at `now`.
+    /// Takes in one voice packet from this speaker's peer, arrived at `now`: each of its frames goes to the jitter
+    /// buffer, from either tier. Frames heard twice around a tier change (pe-net's grace, voice_tier.rs) are
+    /// duplicates there. The decoder runs on across a change: Opus decodes any stream of valid packets, and a
+    /// changed encoder costs at most the transition's artifacts (pe-app's opus tests).
     pub fn receive(&mut self, now: u64, bytes: &[u8]) -> Result<(), Refused> {
         if self.limits.admit(now, bytes.len()) != Verdict::Admit {
             return Ok(()); // counted by the limits
@@ -90,7 +95,13 @@ impl<D: Decode> Speaker<D> {
             self.stats.wrong_source += 1;
             return Ok(());
         }
-        self.jitter.push(now, &packet);
+        for (i, opus) in packet.frames().iter().enumerate() {
+            self.jitter
+                .push(now, &FrameIn { epoch: packet.epoch, frame: packet.frame + i as u64, opus, lead: i as u64 });
+        }
+        if packet.tier == Tier::Low {
+            self.stats.low_packets += 1;
+        }
         Ok(())
     }
 
@@ -188,7 +199,7 @@ mod tests {
 
     fn packet(frame: u64, level: u8) -> Vec<u8> {
         let mut out = Vec::new();
-        VoicePacket { source: Source::Mic, epoch: 0, frame, opus: &[level, 1, 2, 3] }.write(&mut out);
+        VoicePacket::new(Source::Mic, 0, frame, Tier::Normal, &[&[level, 1, 2, 3]]).write(&mut out);
         out
     }
 
@@ -240,9 +251,82 @@ mod tests {
         let mut s = Speaker::new(0, Source::Mic, Fake::default());
         assert!(s.receive(0, &[9, 9, 9]).is_err());
         let mut agent = Vec::new();
-        VoicePacket { source: Source::Agent, epoch: 0, frame: 0, opus: &[1] }.write(&mut agent);
+        VoicePacket::new(Source::Agent, 0, 0, Tier::Normal, &[&[1]]).write(&mut agent);
         s.receive(0, &agent).unwrap();
         assert_eq!((s.stats.refused, s.stats.wrong_source), (1, 1));
+    }
+
+    /// Frames 0..60 at 20 ms, sent as the tier `tier_of(frame)` says: a normal packet per frame, or a low packet of
+    /// three each 60 ms. Returns each pull's level (0 for silence) once playout has started.
+    fn play(tier_of: impl Fn(u64) -> Tier) -> (Vec<u8>, Speaker<Fake>) {
+        let mut s = Speaker::new(0, Source::Mic, Fake::default());
+        let mut out = [0f32; FRAME_SAMPLES];
+        let mut levels = Vec::new();
+        for i in 0..60u64 {
+            let at = i * 20 * MS;
+            match tier_of(i) {
+                Tier::Normal => s.receive(at, &packet(i, 10 + i as u8)).unwrap(),
+                Tier::Low if i % 3 == 2 => {
+                    let f = |k: u64| [10 + k as u8, 1, 2];
+                    let (a, b, c) = (f(i - 2), f(i - 1), f(i));
+                    let mut p = Vec::new();
+                    VoicePacket::new(Source::Mic, 0, i - 2, Tier::Low, &[&a, &b, &c]).write(&mut p);
+                    s.receive(at, &p).unwrap();
+                }
+                Tier::Low => {}
+            }
+            if s.next_frame(at + MS, &mut out) == Produced::Audio {
+                levels.push((out[0] * 100.0).round() as u8);
+            }
+        }
+        (levels, s)
+    }
+
+    /// A low-tier packet's three frames play in order, as three normal packets would; its jitter target covers the
+    /// 40 ms the first frame waited for the packet to fill.
+    #[test]
+    fn a_low_tier_stream_plays_every_frame_in_order() {
+        let (levels, s) = play(|_| Tier::Low);
+        assert_eq!(levels, (10..10 + levels.len() as u8).collect::<Vec<_>>());
+        assert!(levels.len() >= 50, "{} frames played", levels.len());
+        assert_eq!(s.stats.low_packets, 20);
+        assert_eq!(s.jitter().stats.concealed, 0);
+    }
+
+    /// Switching tiers mid-talkspurt, up and down, loses nothing when the sender's switch keeps pe-net's rule
+    /// (voice_tier.rs: a move up still sends the low packet being filled).
+    #[test]
+    fn a_tier_change_mid_talkspurt_plays_on() {
+        // Low to 20, Normal from 18 (the low packet 18-20 still goes), Low again from 39.
+        let (levels, s) = play(|i| match i {
+            0..=17 => Tier::Low,
+            18..=20 => {
+                if i == 20 {
+                    Tier::Low
+                } else {
+                    Tier::Normal
+                }
+            }
+            21..=38 => Tier::Normal,
+            _ => Tier::Low,
+        });
+        assert_eq!(levels, (10..10 + levels.len() as u8).collect::<Vec<_>>());
+        assert!(levels.len() >= 50, "{} frames played", levels.len());
+        assert_eq!(s.jitter().stats.concealed, 0);
+    }
+
+    /// A talkspurt that starts in Normal keeps Normal's shorter target, so after a move down its first low packet's
+    /// first frame or two may come too late and be concealed (the next talkspurt's target covers the low tier).
+    #[test]
+    fn a_move_down_mid_talkspurt_costs_at_most_two_frames() {
+        let (levels, s) = play(|i| if i < 30 { Tier::Normal } else { Tier::Low });
+        let j = s.jitter().stats;
+        println!(
+            "{levels:?}
+{j:?}"
+        );
+        assert!(j.concealed + j.fec <= 2, "{j:?}");
+        assert!(levels.len() >= 50, "{} frames played", levels.len());
     }
 
     #[test]

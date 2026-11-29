@@ -21,7 +21,7 @@
 //!   advancing (the sender runs slow), so a slow sender never drains into concealment mid-sentence. Both ask the
 //!   caller to crossfade.
 
-use crate::packet::{MAX_OPUS, VoicePacket};
+use crate::packet::MAX_OPUS;
 use crate::{FRAME_MS, FRAME_NS};
 
 /// Frames held per speaker: 320 ms, above the largest target delay.
@@ -45,6 +45,18 @@ const JITTER_SAMPLES: usize = 128;
 const JITTER_MIN_SAMPLES: usize = 10;
 /// Arrival history older than this doesn't place a new talkspurt's start.
 const STALE_NS: u64 = 10_000_000_000;
+
+/// One 20 ms frame of a speaker's packet: a normal-tier packet holds one, a low-tier packet up to three
+/// (packet.rs), each pushed on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameIn<'a> {
+    pub epoch: u8,
+    pub frame: u64,
+    pub opus: &'a [u8],
+    /// The frame's place in its packet (0 to 2): a low-tier packet's later frames arrive with its first, so
+    /// "newest" (the trim while a talkspurt waits) counts from the packet's first frame.
+    pub lead: u64,
+}
 
 /// What to produce for the next 20 ms frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +202,7 @@ impl JitterBuffer {
     }
 
     /// Takes in one admitted packet that arrived at `now`.
-    pub fn push(&mut self, now: u64, packet: &VoicePacket) {
+    pub fn push(&mut self, now: u64, packet: &FrameIn) {
         self.stats.received += 1;
         let dtx = packet.opus.len() <= 2;
         let frame = packet.frame;
@@ -211,11 +223,12 @@ impl JitterBuffer {
         // While a talkspurt waits to start, keep only the newest `D` of it: after an outage the held packets arrive
         // in one burst, and playing them from the oldest would add the outage to the delay.
         let keep = self.target / FRAME_NS;
+        let sent_with = frame.saturating_sub(packet.lead);
         if let State::Waiting { first, start_at } = self.state
-            && frame > first + keep
+            && sent_with > first + keep
             && (frame - first).saturating_mul(FRAME_NS) <= self.target.saturating_add(REANCHOR_AHEAD_NS)
         {
-            let new_first = frame - keep;
+            let new_first = sent_with - keep;
             for f in first..new_first.min(first + WINDOW as u64) {
                 let slot = &mut self.slots[(f % WINDOW as u64) as usize];
                 if slot.frame == Some(f) {

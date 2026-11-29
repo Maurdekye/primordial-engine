@@ -9,6 +9,7 @@ use bytes::Bytes;
 use pe_net::core::{Config, Core, Lifecycle};
 use pe_net::lifecycle::{CloseCode, Hello, Refusal, Welcome};
 use pe_net::thread::{Arrival, Command, HostClock, NetHandle};
+use pe_net::voice_tier::TIER_START;
 use pe_net_crypto::identity::{Identity, Invite};
 use pe_seams::{HostTime, Lane, MemberKey, NetEvent, Transport};
 
@@ -360,7 +361,7 @@ fn voice_reaches_only_the_voice_end_never_the_transport() {
     assert!(b.voice().unwrap().is_none(), "one voice end");
     // A has no voice end yet.
     for i in 0..5u8 {
-        assert!(vb.send(Bytes::from(vec![i; 60])));
+        assert!(vb.send(TIER_START, Bytes::from(vec![i; 60])));
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(300));
@@ -368,8 +369,8 @@ fn voice_reaches_only_the_voice_end_never_the_transport() {
     let mut va = a.voice().unwrap().unwrap();
     assert_eq!(va.dropped_in(), 5, "dropped and counted while A had no voice end");
     for i in 0..20u8 {
-        assert!(vb.send(Bytes::from(vec![i; 60])));
-        assert!(va.send(Bytes::from(vec![i; 61])));
+        assert!(vb.send(TIER_START, Bytes::from(vec![i; 60])));
+        assert!(va.send(TIER_START, Bytes::from(vec![i; 61])));
         std::thread::sleep(Duration::from_millis(20));
     }
     let (mut at_a, mut at_b) = (Vec::new(), Vec::new());

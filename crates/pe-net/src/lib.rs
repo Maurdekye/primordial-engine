@@ -24,3 +24,4 @@ pub mod lifecycle;
 pub mod outage;
 pub mod status;
 pub mod thread;
+pub mod voice_tier;
