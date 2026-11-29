@@ -809,6 +809,7 @@ impl<S: WorldSource + 'static> Api<S> {
         let after = q.cursor.as_ref().map(parse_cursor).transpose()?;
         let limit = q.limit.unwrap_or(LIMIT_DEFAULT).clamp(1, LIMIT_MAX) as usize;
         let latest = self.src.latest();
+        let until = Instant::now() + PUBLISH_WAIT;
         let select: Option<HashSet<ObjectId>> = match &q.select {
             None => None,
             Some(s) => {
@@ -856,7 +857,9 @@ impl<S: WorldSource + 'static> Api<S> {
                 more = Some(());
                 break;
             }
-            let snap = self.src.at(holding_step(frame)).unwrap_or_else(|| latest.clone());
+            // The first snapshot holding the step; the newest may not be published yet (as in watch).
+            let snap =
+                self.src.at(holding_step(frame)).unwrap_or_else(|| self.published(Some(holding_step(frame)), until));
             entries.push((
                 step.clone(),
                 pe_seams::world_api::HistoryEntry {
@@ -990,9 +993,14 @@ impl<S: WorldSource + 'static> Api<S> {
         let changes_on = f.changes != Some(false);
         let session_on = f.session != Some(false);
         let is_mine = |o: Option<&Owner>, t: TxId| o.is_some_and(|o| *o.principal == *c.principal) || f.of.contains(&t);
-        // A step's versions and names, from the first snapshot holding it.
+        // A step's versions and names, from the first snapshot holding it. The change log can hear of the newest step
+        // before pe-app publishes that snapshot, so wait for it briefly, once per call, as apply does: the snapshot
+        // before the step would show a reparented object's version from before it, and enter it in the table.
+        let until = Instant::now() + PUBLISH_WAIT;
         let snap_at = |frame: Option<Frame>| {
-            frame.and_then(|fr| self.src.at(holding_step(fr))).unwrap_or_else(|| self.src.latest())
+            frame
+                .and_then(|fr| self.src.at(holding_step(fr)))
+                .unwrap_or_else(|| self.published(frame.map(holding_step), until))
         };
         let name = |m: MemberId| self.src.member_name(m).unwrap_or_default();
         let describe = |item: &Arc<FeedItem>| -> Option<Vec<Said>> {
@@ -2985,6 +2993,58 @@ mod tests {
         other.principal = "someone-else".into();
         let o = a.watch(&other, &f, Some(&first.cursor), Duration::ZERO).unwrap();
         assert_eq!((o.changes.len(), o.mine.len()), (1, 0));
+    }
+
+    /// api.md 4.2 and 5.4: a watch reports a change's versions from the first snapshot holding its step, and enters
+    /// them in the caller's table at that snapshot's frame. The change log hears of a reparent stepped at frame 4
+    /// while the latest snapshot is still frame 4's, from before the step; frame 5's comes 50 ms later. Read at 4, the
+    /// Lamp's version would be the one before the reparent, and the caller's next op on it refused as stale.
+    #[test]
+    fn watch_reads_a_step_s_versions_from_the_snapshot_that_holds_it() {
+        let a = Arc::new(api());
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let f = Filter::default();
+        let first = a.watch(&c, &f, None, Duration::ZERO).unwrap().cursor;
+        let lamp = Query { select: Some(Selector::Name("Lamp".into())), ..Default::default() };
+        let read = a.query(&c, &lamp).unwrap().objects[0].version.clone();
+        let entry = edit_entry(
+            6,
+            vec![pe_world::edit::Op::Reparent {
+                id: pe_world::edit::Target::Existing(id(20)),
+                parent: pe_world::edit::Target::Existing(id(10)),
+                index: None,
+                keep_world: false,
+            }],
+        );
+        let left = pe_seams::Version { entry, op: 0 };
+        a.log.record(&[stepped(entry, BOB, 4, applied(vec![]))], None);
+        let sim = {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                let mut w = table_and_lamp(Some(left));
+                w.set_frame(CoreFrame(5));
+                a.src.publish(w.snapshot(CoreFrame(4)));
+            })
+        };
+        let w = a.watch(&c, &f, Some(&first), Duration::ZERO).unwrap();
+        sim.join().unwrap();
+        let v = crate::world::version_text(&left);
+        assert_ne!(v, read);
+        assert_eq!(w.changes.len(), 1);
+        assert_eq!(
+            (w.changes[0].frame, w.changes[0].reparented.clone()),
+            (4, vec![pe_seams::world_api::IdVersion { id: id(20).into(), version: v.clone() }])
+        );
+        assert_eq!(a.table(c.connection).lock().unwrap().get(&id(20).into()), Some(&v));
+        // Seen at frame 5: a later read of frame 4's snapshot, from before the reparent, doesn't put the old one back.
+        a.table(c.connection).lock().unwrap().saw(id(20).into(), read, 4);
+        assert_eq!(a.table(c.connection).lock().unwrap().get(&id(20).into()), Some(&v));
+        // The next op on the Lamp, without a fresh read, isn't refused for the reparent.
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let turn = json!([{"op": "set", "id": "/Table/Lamp", "field": "Transform.rotation_deg", "value": [0, 90, 0]}]);
+        let o = a.apply(&c, tx(turn), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
     }
 
     /// One of this caller's changes, submitted and stepped (applied) at frame 4 as `entry`, chain 1 seq 3; and a

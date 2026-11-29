@@ -117,10 +117,10 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   (`"v:…"`), so a per-row default can come later without changing the surface [gnosarium-ux open point 2].
 - **The caller's own changes update its table.** When the caller's transaction is accepted, the new versions of
   every object it changed, parents whose children changed included, enter the connection's table, so an agent is
-  never refused for a change it made itself. Those versions are read from the first snapshot that holds the change's step: a
-  snapshot's frame is the next frame to step, so a change stepped at frame F is first seen in the snapshot of F + 1,
-  and a later read of the snapshot of F, which shows the object before the change, doesn't put the older version
-  back.
+  never refused for a change it made itself. Those versions are read from the first snapshot that holds the
+  change's step: a snapshot's frame is the next frame to step, so a change stepped at frame F is first seen in the
+  snapshot of F + 1, and a later read of the snapshot of F, which shows the object before the change, doesn't put
+  the older version back. A watch result's versions (5.4) are read the same way.
 - **The check uses entry ids, not frames.** A late entry stamped before the reader's frame, which the reader never
   saw, still makes the version differ, so it is caught.
 - **The default `if_version`**: when an op names an object and gives no `if_version`, pe-api fills in the version
