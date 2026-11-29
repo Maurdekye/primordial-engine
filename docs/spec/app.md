@@ -640,12 +640,19 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   dials B, so a one-way path (a Tailscale share, B reaches A) is enough. A's console and status line say
   "<player> is joining with your invite…", then "<player> joined the session." (10 s on the status line, in VR too).
   The invite is single-use (joins at n >= 3, the coordinator's ruling 11-28, with @fable-reviewer). It binds to the
-  first key whose hello or reply uses it, and until that key's `Admit` is final only that key may use it again;
-  anyone else is refused ("another player is using this invite: ask for a new one"). One while a join is in flight is
-  refused as not admitted. Once that key is a member, the invite's id is spent ("this invite has been used: ask for a
-  new one"), and A makes a fresh invite (a new id, 60 min, pinned to the session as it is then). "Invite a friend",
-  the console and the session's role show the fresh one from then on, and the console prints it. The binding holds
-  until that key's `Admit` is final; a join that fails before it rotates the invite the same way (the coordinator's
+  first key whose hello or reply uses it, and until that key's join ends only that key may use it again; anyone
+  else is refused ("another player is using this invite: ask for a new one"). One while a join is in flight is
+  refused as not admitted, except a hello with the current invite during a join by address, which is told "a player
+  is joining: try again in a moment". Once that key's join ends (A's first final cut after its `JoinImported`, when A
+  says it joined), the invite's id is spent ("this invite has been used: ask for a new one"), and A makes a fresh
+  invite (a new id, 60 min, pinned to the session as it is then). "Invite a friend", the console and the session's
+  role show the fresh one from then on, and the console prints it. The fresh invite comes at the join's end, not
+  when the key becomes a member: one join runs at a time, so an invite made while that key's join still ran would
+  refuse whoever used it (load widened that window). A joiner that was a member and leaves the members before its
+  join finished (at n >= 3, failed after its `Admit` and then removed for silence) ends its join there, with "<player>
+  left before their join finished; you can invite someone else.", and the invite rotates, so the session isn't
+  closed to joins for good (@engine-architect). A join that fails before its `Admit` rotates the invite the
+  same way (the coordinator's
   ruling on @engine-architect's M1, 11-28): the failed join's id is spent, for its own key too, so a leaked copy stays
   dead, and A prints a fresh invite at once, so A can invite someone else without a new session. The spent ids are
   kept in memory with the invite, per session: an id is honoured only while the inviter that holds the set covering
@@ -694,7 +701,16 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   - **"<player> joined" waits for the import.** At n >= 3 the others reach a quorum without B, so a final cut past E
     doesn't show that B voted. A says B joined at the first final cut after B's `JoinImported`. At n = 2 that is
     the same cut a player saw before.
-  - **Up to 8 players:** a join by address takes players up to `address::MAX_PLAYERS` (8, pe-agree's tested range).
+  - **Up to 8 players:** a join by address or by invite takes players up to `address::MAX_PLAYERS` (8, pe-agree's
+    tested range); past it, a hello or a reply with the invite is refused as by address ("full: 8 players is the most
+    a domain takes").
+  - **Invite a friend when no friend can use the invite:** the inviter publishes, with the current invite, why it
+    can't be passed on now. In a full session, **Invite a friend** says "Session full: 8 players is the most a domain
+    takes"; while a player's join holds the invite, it says "A player is joining with your invite: a new one comes
+    once they're in". Neither copies the invite, and the status line says the same in place of the minutes left.
+    During a join by address, the invite is copied with "A player is joining now: the invite works once they're in".
+    [V: join.rs's `the_published_invite_says_when_it_is_in_use_or_the_session_is_full`, menu.rs's
+    `invite_a_friend_says_the_session_is_full_rather_than_copying_a_dead_invite`.]
   - **Only the opener invites,** as before: if the opener has left, nobody can invite (a follow-up).
   - [V: pe-app's `a_third_and_fourth_player_join_and_every_member_takes_their_links`, four sessions over loopback:
     B by invite, C by the fresh invite, D by address.]
@@ -921,7 +937,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   every 5 s for 3 minutes, a console line each time, before the desktop (@coordinator-opus).
 - **The panel** (plain, the coordinator's working default): the title, one button per row, then status lines.
   - The opener: **Invite a friend**, **Join a session**, **New session**; its status gives the invite's minutes
-    left, or says it has expired and New session makes another. (Paste reply is the console's alone since
+    left, says it has expired and New session makes another, or says why no friend can use it now (full, or a
+    player's join holds it; joins at n >= 3, above). (Paste reply is the console's alone since
     invite-only; the menu's press still works, for the fallback.)
   - A joiner: **Leave (back to my own session)**; "In someone else's session".
   - Alone: **New session**, **Join a session**.

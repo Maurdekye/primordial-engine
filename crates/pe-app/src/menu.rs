@@ -85,6 +85,19 @@ pub enum Role {
     Alone,
 }
 
+/// After "Invite copied" while another player's join runs ([`crate::session::View::invite_busy`]).
+const BUSY: &str = ". A player is joining now: the invite works once they're in";
+
+/// The opener's line for why its invite can't be passed on now ([`crate::session::View::invite_unavailable`]).
+fn unavailable_line(why: &str) -> String {
+    if why == crate::address::FULL {
+        format!("Session {why}")
+    } else {
+        let mut c = why.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    }
+}
+
 /// What the menu asks the process to do after it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relaunch {
@@ -522,7 +535,10 @@ impl Menu {
                 b.push(Button::new(id::JOIN, "Join a session"));
                 b.push(Button::new(id::NEW_SESSION, "New session"));
                 let left = expires_unix_s.saturating_sub(now_unix);
-                lines.push(if left == 0 {
+                let unavailable = view.as_ref().and_then(|v| v.invite_unavailable);
+                lines.push(if let Some(why) = unavailable {
+                    unavailable_line(why)
+                } else if left == 0 {
                     "Your invite has expired: New session makes another".into()
                 } else {
                     format!("Your session. Invite valid for {} min", left.div_ceil(60))
@@ -574,13 +590,18 @@ impl Menu {
         let view = self.host.sessions();
         let ingame = view.is_some();
         let role = self.role(view.as_ref());
+        let unavailable = view.as_ref().and_then(|v| v.invite_unavailable);
         let msg = match b {
             id::INVITE => match &role {
+                // Full, or a player's join holds the invite: no friend could use it now, so it isn't copied.
+                Role::Opener { .. } if unavailable.is_some() => unavailable.map(unavailable_line),
                 Role::Opener { invite, expires_unix_s } if *expires_unix_s > now => {
                     let left = (expires_unix_s - now).div_ceil(60);
+                    // Another player's join runs: the invite works once it ends.
+                    let busy = if view.as_ref().is_some_and(|v| v.invite_busy) { BUSY } else { "" };
                     Some(match self.host.copy_out("invite", &invite.clone()) {
-                        Ok(Copied::Both(p)) => format!("Invite copied ({left} min left); also saved to {p}"),
-                        Ok(Copied::FileOnly(p)) => format!("Invite saved to {p} ({left} min left)"),
+                        Ok(Copied::Both(p)) => format!("Invite copied ({left} min left); also saved to {p}{busy}"),
+                        Ok(Copied::FileOnly(p)) => format!("Invite saved to {p} ({left} min left){busy}"),
                         Err(e) => format!("Couldn't copy the invite: {e}"),
                     })
                 }
@@ -1622,6 +1643,32 @@ mod tests {
         let (mut f, _) = opener(Err("empty".into()), false);
         f.press(id::INVITE);
         assert!(f.spec(1_000).lines.last().unwrap().starts_with("Invite saved to /tmp/invite.txt"));
+    }
+
+    /// A full session, or one whose invite a player's join holds (joins at n >= 3): "Invite a friend" says so and
+    /// copies nothing, since no friend could use the invite now, and the status line says the same. Once the session
+    /// publishes a usable invite again, the press copies it as before.
+    #[test]
+    fn invite_a_friend_says_the_session_is_full_rather_than_copying_a_dead_invite() {
+        let (mut m, log, view) = in_game(Err("x".into()));
+        for (why, line) in [
+            (crate::address::FULL, "Session full: 8 players is the most a domain takes"),
+            (crate::join::INVITE_IN_USE, "A player is joining with your invite: a new one comes once they're in"),
+        ] {
+            view.lock().unwrap().invite_unavailable = Some(why);
+            let spec = m.spec(1_000);
+            assert!(spec.lines.iter().any(|l| l == line), "the status line: {:?}", spec.lines);
+            assert!(!spec.lines.iter().any(|l| l.starts_with("Your session. Invite valid")), "{:?}", spec.lines);
+            m.press(id::INVITE);
+            assert!(calls(&log).is_empty(), "nothing copied: {:?}", calls(&log));
+            assert_eq!(m.spec(1_000).lines.last().map(String::as_str), Some(line));
+        }
+        view.lock().unwrap().invite_unavailable = None;
+        view.lock().unwrap().invite_busy = true;
+        m.press(id::INVITE);
+        assert_eq!(calls(&log), ["copy invite pe1:mine"], "usable once the join that runs ends: copied");
+        let last = m.spec(1_000).lines.last().cloned().unwrap_or_default();
+        assert!(last.ends_with("A player is joining now: the invite works once they're in"), "{last}");
     }
 
     #[test]

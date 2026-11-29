@@ -604,7 +604,7 @@ impl Running {
 
     /// The opener's current invite: the first, or the fresh one that replaced the last one used.
     pub fn current_invite(&self) -> Option<Invite> {
-        self.invite_now.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        self.invite_now.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone()).map(|p| p.invite)
     }
 }
 
@@ -669,6 +669,11 @@ pub struct View {
     pub role: Option<Role>,
     pub step: Option<Step>,
     pub failure: Option<String>,
+    /// Why no friend can use the opener's invite now: the session is full, or a player's join holds it
+    /// ([`crate::join::Published`]).
+    pub invite_unavailable: Option<&'static str>,
+    /// A join runs that the opener's invite isn't bound to: a friend can use it once that join ends.
+    pub invite_busy: bool,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -722,8 +727,10 @@ impl Asker {
         if let Some(Role::Opener { invite, expires_unix_s, .. }) = &mut v.role
             && let Some(now) = current_invite(&self.invite)
         {
-            *invite = now.encode();
-            *expires_unix_s = now.expiry_unix_s;
+            *invite = now.invite.encode();
+            *expires_unix_s = now.invite.expiry_unix_s;
+            v.invite_unavailable = now.unavailable;
+            v.invite_busy = now.busy;
         }
         v
     }
@@ -780,7 +787,7 @@ impl Drop for Manager {
 }
 
 /// The running opener's current invite, if one runs.
-fn current_invite(c: &CurrentInvite) -> Option<Invite> {
+fn current_invite(c: &CurrentInvite) -> Option<crate::join::Published> {
     let slot = c.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -1210,9 +1217,10 @@ mod tests {
         let (mb, kept_b) = player(72);
         assert!(mb.asker().ask(Want::Join(first.clone())));
         joined(&mb.asker(), "B");
-        // B is in, so that invite is used and a fresh one replaced it.
+        // B is in, so that invite is used and a fresh one replaced it: at the end of A's side of B's join, a final cut
+        // after B's import, so C's hello with it can't meet B's join still running.
         assert!(
-            until(Duration::from_secs(10), || a.current_invite().is_some_and(|i| i.id != first.id)),
+            until(Duration::from_secs(30), || a.current_invite().is_some_and(|i| i.id != first.id)),
             "a fresh invite once B is in"
         );
         let fresh = a.current_invite().unwrap();
