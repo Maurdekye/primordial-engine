@@ -45,8 +45,16 @@ annotate() {  # step name, exit code, log: the failed step, with its failing tes
   # one ("error: test failed, to rerun pass ..."), so every binary that failed is named inside what GitHub keeps,
   # however many tests did (run 44208935602: 29 names on macOS, and the last binary's error line was cut). A place
   # ("  --> file:line") is kept only on the line right after its error: rustc gives each warning one too, and 40 of
-  # those would fill the list before any binary's line (chunks-reviewer's L1).
+  # those would fill the list before any binary's line (chunks-reviewer's L1). A passing test's output, which
+  # --show-output puts under libtest's "successes:", is left out: a compile_fail doctest that passes prints the
+  # compiler errors it expects there, and pe-sdk's walls.rs ones filled the annotation past GitHub's 4096
+  # characters, so ci_status could read no unix job's failures (run 46250244578). A section ends at "failures:"
+  # too: libtest prints "successes:" before it for every binary, and a failing test's own errors (a doctest that
+  # can't compile) must stay (shader-lang).
   errors=$(tr -d "$cr" < "$3" | awk '
+    /^running [0-9]+ tests?$/ || /^test result: / || /^failures:$/ { ins = 0; e = 0; next }
+    /^successes:$/ { ins = 1; e = 0; next }
+    ins { next }
     /^error(\[[A-Za-z0-9_]+\])?:/ { print; e = 1; next }
     e && /^ +--> / { print }
     { e = 0 }' | awk '!seen[$0]++' | cut -c1-300 | head -40)

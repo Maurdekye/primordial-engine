@@ -937,6 +937,77 @@ if [ "$(head -c 4000 "$tmp/ann-long.txt" | grep -c -F -x "the second test's own 
 else
   bad=$((bad + 1)); echo "test_gate: BAD  tier2-annotation-cuts-a-long-panic-line"; cut -c1-200 "$tmp/ann-long.txt"
 fi
+# A passing test's output under "successes:" (--show-output) is no error of the step: compile_fail doctests that
+# pass print the compiler errors they expect there, and pe-sdk's filled the annotation past the 4096 characters
+# GitHub keeps, so ci_status could read no failure of tier 2's unix jobs (run 46250244578). The failing binary
+# after them is still named, with its failures, and the whole annotation stays inside what GitHub keeps.
+{ printf '   Doc-tests pe_sdk\n\nrunning 20 tests\n'
+  for i in $(seq 10 29); do printf 'test crates/pe-sdk/src/walls.rs - walls (line %s) - compile fail ... ok\n' "$i"; done
+  printf '\nsuccesses:\n\n'
+  for i in $(seq 10 29); do
+    printf -- '---- crates/pe-sdk/src/walls.rs - walls (line %s) stdout ----\n' "$i"
+    printf 'error[E0369]: binary operation `==` cannot be applied to type `pe_sdk::space::Offset<pe_sdk::space::Own>` %s\n' "$i"
+    printf '   --> crates/pe-sdk/src/walls.rs:%s:32\n    |\n\nerror: aborting due to 1 previous error\n\n' "$i"
+  done
+  printf 'successes:\n'
+  for i in $(seq 10 29); do printf '    crates/pe-sdk/src/walls.rs - walls (line %s)\n' "$i"; done
+  printf '\ntest result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s\n\n'
+  printf '     Running tests/console_log.rs (target/debug/deps/console_log-0123456789abcdef)\n\nrunning 1 test\n'
+  printf 'test signals::a_second_ctrl_c_ends_at_once ... FAILED\n\nfailures:\n\n'
+  printf -- "---- signals::a_second_ctrl_c_ends_at_once stdout ----\n\nthread 'x' (1) panicked at tests/console_log.rs:233:9:\n"
+  printf 'no exit 0\n\nfailures:\n    signals::a_second_ctrl_c_ends_at_once\n\n'
+  printf 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n\n'
+  printf 'error: test failed, to rerun pass `-p pe-app --test console_log`\n'
+} > "$tmp/t2-successes.log"
+ann "$tmp/t2-successes.log" > "$tmp/ann-successes.txt"
+if [ "$(wc -c < "$tmp/ann-successes.txt")" -lt 4000 ] && ! grep -q -E '^(error\[E0369\]|error: aborting|   --> crates/pe-sdk)' "$tmp/ann-successes.txt" \
+  && [ "$(n_of ann-successes.txt 'failed: console_log signals::a_second_ctrl_c_ends_at_once')" = 1 ] \
+  && [ "$(n_of ann-successes.txt 'result: console_log 1')" = 1 ] && [ "$(n_of ann-successes.txt 'reruns: 1')" = 1 ] \
+  && [ "$(n_of ann-successes.txt 'error: test failed, to rerun pass `-p pe-app --test console_log`')" = 1 ]; then
+  pass=$((pass + 1)); echo "test_gate: ok   tier2-annotation-leaves-out-passing-tests-output"
+else
+  bad=$((bad + 1)); echo "test_gate: BAD  tier2-annotation-leaves-out-passing-tests-output"
+  head -c 800 "$tmp/ann-successes.txt" | sed 's/^/    /'; echo
+fi
+# But a failing test's own errors stay: with --show-output libtest prints "successes:" for every binary, before its
+# "failures:", so a doctest that can't compile has its compiler error after one (shader-lang's Medium).
+cat > "$tmp/t2-doc-fail.log" << 'EOF'
+   Doc-tests pe_sdk
+
+running 2 tests
+test a.rs - x (line 1) ... ok
+test a.rs - y (line 9) ... FAILED
+
+successes:
+
+successes:
+    a.rs - x (line 1)
+
+failures:
+
+---- a.rs - y (line 9) stdout ----
+error[E0425]: cannot find value `q` in this scope
+ --> a.rs:10:1
+
+error: aborting due to 1 previous error
+
+Couldn't compile the test.
+
+failures:
+    a.rs - y (line 9)
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s
+
+error: doctest failed, to rerun pass `-p pe-sdk --doc`
+EOF
+ann "$tmp/t2-doc-fail.log" > "$tmp/ann-doc-fail.txt"
+if [ "$(n_of ann-doc-fail.txt 'error[E0425]: cannot find value `q` in this scope')" = 1 ] \
+  && [ "$(n_of ann-doc-fail.txt ' --> a.rs:10:1')" = 1 ] \
+  && [ "$(n_of ann-doc-fail.txt 'error: doctest failed, to rerun pass `-p pe-sdk --doc`')" = 1 ]; then
+  pass=$((pass + 1)); echo "test_gate: ok   tier2-annotation-keeps-a-failing-tests-errors"
+else
+  bad=$((bad + 1)); echo "test_gate: BAD  tier2-annotation-keeps-a-failing-tests-errors"; sed 's/^/    /' "$tmp/ann-doc-fail.txt"
+fi
 export PE_GATE_TIER2=on PE_CI_RUNS_URL="$fxu/red.json"
 new_case; echo "tier 2 test" >> "$R/README.md"; commit -m "a change while tier 2 is red"
 expect tier2-red fail "^gate: tier 2 RED: run 424242 \(failure\)" "add '<run id> -- <reason>' to scripts/tier2_explained\.txt" "^gate: FAIL"
