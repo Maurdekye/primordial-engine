@@ -328,6 +328,71 @@ final.
 - the native declarative components, 2-3;
 - the merge engine v1, 3-5.
 
+#### M2 addition: free-running sessions (the user's rulings of 2026-11-29)
+
+The user settled how a session keeps its players together. Every player runs as fast as it can, up to the normal
+top rate. Its actions land at the frame it has reached. Lines merge continuously in the background. The world as a
+whole slows only when a player falls far behind.
+
+**The rules:**
+- **Pace.** The world runs at the normal top rate (60 TPS by default) whenever everyone keeps up, never above it.
+  - A player more than 1 s behind the front slows the world. The pace then falls inversely with that player's lag,
+    approaching zero without reaching it.
+  - The floor is about 1%, reached only dozens of seconds to minutes behind.
+  - The step stays 1/rate of game time, so a slowed world computes exactly the same frames, just fewer per real
+    second [I].
+- **Who counts.** There is no per-machine limit: everyone waits for the slowest player that counts.
+  - A machine that stops reporting, or stops advancing, for about a second isn't waited for. It counts again once it
+    is within 1 s of the front.
+  - An admin can switch the slowdown off for the world, or stop waiting for a named player.
+- **Merges are the normal path past the exact window.** A slow player stays where the curve puts it, about 1-2 s
+  behind, so its actions arrive past the ~0.5 s window. They merge by the single-pass clash rule (divergence.md 9.3)
+  rather than being refused or delayed.
+  - The target: continuous merging, with no slowdown or pause, in about 90% of scenarios. The slowdown and the
+    snapshot jump cover the rest.
+  - Most of the 90% is carried by the exact window made cheap: re-solve steps 2-4, batching, and E13's background
+    replay, so that a long re-run never holds a tick. The short-merge path (A1 below) serves actions that arrive
+    past the window, up to a bound, and slow players resting on the curve. The merge engine's long path serves the
+    rest.
+  - The measure: a fixed table of cells on the replay-cost harness. It covers 2, 4 and 8 players; links of 20, 80
+    and 150 ms plus one at 0.4 s; and the 11-27 kit's scenes up to 500 balls. Each is run with every machine at
+    full rate, then with one or two slow machines, then with one freezing. A cell passes with no slowdown, no jump,
+    and merge work under about a fifth of a tick at p95. The target is 90% of cells. The slow-machine cells are the
+    expected failures.
+- **The gap.** A per-world setting, measured from whichever player is furthest ahead. Its default is the floor's
+  distance, about 100 s on the starting curve.
+  - At the gap the slow player keeps playing. It takes a snapshot from a faster player and merges its own changes
+    since then as one package (the slow-machine rulings of 11-20 and 11-21).
+- **Hands are not scaled by the pace.** The hand body's push-speed cap bounds them. A throw carries the hand's speed
+  in game time, so the existing speed caps apply to it too.
+- **Real-world time is local.** It reaches the shared world only as a player's input.
+
+**The pieces** (agent-days of building, before review and integration; every size [I]):
+
+| Piece | What | Size |
+|---|---|---|
+| A1. A short-merge path | A late entry is kept in the log as a late entry instead of being refused. Every member merges it by the clash rule at a fixed landing frame, d after the cut that includes it (d starts at 0.5 s, to be measured). The merge carries every late author in one pass. The next cut's ordinary root vote checks the result, and a machine not done by the landing holds its vote. Which path an action takes is decided from the record alone, by its stamp's age at the including cut (short up to 2 s at first), never by compute time. A short landing during a long merge counts as a prior landing for it. Model v2 checks all of this, with short landings arriving often, before it is built. The merge engine's vote round stays for long merges only. | 7-12 |
+| A2. Adaptive batching | One merge per cut, or one per several cuts when the measured merge cost passes a budget | 1-2 |
+| A3. A pinned reach | Step 4's reach inside the merge pass. An object a present player touched since the late action returns to the present line, so the replay's reach doesn't grow through it. This widens the clash rule's put-back from "where a final outcome would change" to "everything a present player touched". So "touched" gets a definition for physical contact (a claim, a hold, a recorded hand contact) in the spec, and model v2 checks it. | 5-8 |
+| A4. Image depth | The old line's images cover the merge depth (the lag) through the per-group copy-on-write images (re-solve E10), not whole keyframes | 3-5 |
+| A5. The 90% measure | The table of cells above on the replay-cost harness, with their runs | 4-7 |
+| A6. One copy, not two | For a lone late player the old line is the live line. The live line records each final entry's outcome and read values, so only the merged copy is re-run, and pinned bodies play back from the live line's images. | 2-4 |
+| B. The gap trigger | Each machine's reached frame is shared (a progress report, which C2 also uses), plus the distance from the front and the per-world setting. On top of the slow-machine catch-up's own 6-11. | 1-2 |
+| C1. Pace in the clock | The shared clock's map from time to frame becomes piecewise, one pace per block. The stamp, the display lead and fast-forward follow it. | 4-6 |
+| C2. The curve | Its shape, smoothing, the floor and the ceiling | 3-4.5 |
+| C3. Carrying the pace | Signed lag reports about twice a second. The pace for each block is a fixed function of the confirmed reports two blocks earlier, with no vote. The admin switches are admin entries. | 5-8 |
+| C4. Durations | Every limit is marked real time (network and agreement timeouts) or game time (timers, cooldowns, the exact window) | 2-3 |
+| C5. Throws | A throw's speed in game time | 0.5-1 |
+| C6. Tests and runs | An emulated slow machine at 2-4 players, convergence on one pace, the guard's controls | 4-6 |
+| C7. A pace readout | Beside the lag readout | 1 |
+| **Total** | | **42.5-69.5** |
+
+**Order:**
+- A1-A6 follow the merge engine v1 and need re-solve step 4's group replay and E10. Those are the enablers. Without
+  them the 90% target holds only in light scenes.
+- The snapshot jump at the gap lands before the slowdown.
+- C1 and C4 don't depend on the merge engine and may start beside it when a seat is free.
+
 **After M1, in parallel with M2:**
 - WS-render builds the UI lab (file 08, A2). It draws the launcher, one dense surface and one agent panel, with the
   look's parameters tunable live by an agent.
