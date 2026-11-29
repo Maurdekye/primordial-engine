@@ -530,6 +530,12 @@ pub trait WorldModel: Send {
         None
     }
 
+    /// A saved state itself, opaque, for [`pe_seams::Replica::saved_at_cut`]: `Some(Arc::new(saved.clone()))` from a
+    /// model whose `Saved` is `'static`. No default, so a wrapper can't silently answer `None`: the S7 job would then
+    /// send a whole state onto a base the replica does hold, and the import would miss every leaf the merge removed
+    /// (@design-reviewer's M1 on fa2cab365). A wrapper forwards its inner model's.
+    fn saved_any(saved: &Self::Saved) -> Option<Arc<dyn Any + Send + Sync>>;
+
     // what the replica writes
 
     /// Step 7's write-back (replica.md 3), once per frame: every body that moved, in id order, with its world pose.

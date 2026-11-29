@@ -603,6 +603,10 @@ impl WorldModel for PeWorld {
         Some(snap)
     }
 
+    fn saved_any(saved: &World) -> Option<Arc<dyn Any + Send + Sync>> {
+        Some(Arc::new(saved.clone()))
+    }
+
     fn view_objects(&self) -> Vec<ViewObject> {
         let s = self.world.store();
         let mut ids: BTreeSet<ObjectId> = s.iter::<Shape>().map(|(id, _)| id).collect();

@@ -119,6 +119,9 @@ impl WorldModel for Faulty {
     fn snapshot_of(saved: &World, final_frame: Frame) -> Option<Arc<dyn Any + Send + Sync>> {
         <PeWorld as WorldModel>::snapshot_of(saved, final_frame)
     }
+    fn saved_any(saved: &World) -> Option<Arc<dyn Any + Send + Sync>> {
+        <PeWorld as WorldModel>::saved_any(saved)
+    }
     fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
         self.inner.body(id)
     }

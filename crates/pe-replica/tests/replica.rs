@@ -846,6 +846,45 @@ fn the_agreed_state_is_cv_s() {
     assert_eq!((frame, state.root()), (Frame(32), r32));
 }
 
+/// `saved_at_cut` (S2 v1.13; the S7 merge job's diff base) is my own state at a cut where I hold a root: none before
+/// I take one, then the state I voted, and once the cut is final, the one `agreed_state` reports. Another cut at the
+/// same frame isn't one I hold, and below the floor there is none.
+#[test]
+fn saved_at_cut_is_my_own_state_at_a_cut_i_hold() {
+    let all = scene();
+    let (mut r, mut s) = reference(48);
+    let root = |a: &Arc<dyn std::any::Any + Send + Sync>| a.downcast_ref::<MockWorld>().expect("the mock's").root();
+    let c16 = cut(&all, 2, 16);
+    assert!(r.saved_at_cut(&c16).is_none(), "no root of mine at 16 yet");
+    let r16 = r.root_at_cut(&c16, &mut s).expect("my root at 16");
+    assert_eq!(r.saved_at_cut(&c16).map(|a| root(&a)), Some(r16), "the state I voted");
+    assert_eq!(r.finalize(&FinalCut { cut: c16.clone(), root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    let (frame, agreed) = r.agreed_state().expect("Cv at 16");
+    assert_eq!((frame, r.saved_at_cut(&c16).map(|a| root(&a))), (Frame(16), Some(agreed.root())));
+    let other = Cut { at: CutRef { height: 3, ..c16.at }, heads: c16.heads.clone() };
+    assert!(r.saved_at_cut(&other).is_none(), "a cut at 16 I hold no root for");
+    let c32 = cut(&all, 4, 32);
+    let r32 = r.root_at_cut(&c32, &mut s).expect("my root at 32");
+    assert_eq!(r.finalize(&FinalCut { cut: c32.clone(), root: r32, voters: vec![] }, &mut s), Finalized::Agreed);
+    assert_eq!(r.floor_frame(), Frame(32));
+    assert!(r.saved_at_cut(&c16).is_none(), "below the floor");
+    assert_eq!(r.saved_at_cut(&c32).map(|a| root(&a)), Some(r32));
+}
+
+/// At a cut where my finalize diverged, `saved_at_cut` is my own diverged state, not the agreed one: the base
+/// `import_at_cut` patches a repair onto there. So a diff taken against it and imported reaches the target, and the
+/// import's root check holds.
+#[test]
+fn saved_at_cut_at_a_diverged_cut_is_my_state_the_import_patches_onto() {
+    let (mut bad, mut s, c32, r32, mine) = diverged_at_32();
+    assert_ne!(mine, r32);
+    let saved = bad.saved_at_cut(&c32).expect("my diverged state at 32");
+    assert_eq!(saved.downcast_ref::<MockWorld>().expect("the mock's").root(), mine, "mine, not the agreed root");
+    let (mut good, mut gs) = reference(48);
+    let import = import_from(&mut good, &mut gs, &c32);
+    assert_eq!(import_until_done(&mut bad, &mut s, &import, 48).0, r32, "the repair checks onto that base");
+}
+
 // ---- the world's settings on import (world-model.md 6.6; @coordinator-opus) --------------------------
 
 /// A replica of `world`, at its rate, that had every entry from the start, run to `to`.

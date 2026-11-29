@@ -365,6 +365,10 @@ impl WorldModel for MockWorld {
         self.domain
     }
 
+    fn saved_any(saved: &MockWorld) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(Arc::new(saved.clone()))
+    }
+
     /// Two phases, the mock's stand-in for pe-world's hand-first order: a frame's inputs apply before its edits.
     fn phase(entry: &SignedEntry) -> Phase {
         if entry.entry.class == Class::Input { Phase::First } else { Phase::Second }

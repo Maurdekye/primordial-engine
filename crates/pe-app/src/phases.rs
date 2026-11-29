@@ -171,6 +171,10 @@ impl Replica for Timed<'_> {
         self.inner.agreed_snapshot()
     }
 
+    fn saved_at_cut(&self, cut: &Cut) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.inner.saved_at_cut(cut)
+    }
+
     fn vote_holds(&self) -> Vec<Frame> {
         self.inner.vote_holds()
     }

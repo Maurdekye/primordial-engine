@@ -850,6 +850,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.held.get(root).map(|h| (cut.at.frame, &h.world))
     }
 
+    /// My own held state at `cut`: the root I voted there, the one a finalize found I diverged with, a final one, or
+    /// the floor's, held at the cut's frame. It is `import_at_cut`'s base, and `saved_at_cut` answers it, so the two
+    /// can't name different states.
+    fn own_held_at(&self, cut: &Cut) -> Option<&Held<W::Saved>> {
+        let mine = (self.voted.get(&cut.at).copied())
+            .or(self.diverged.filter(|d| d.0 == cut.at).map(|d| d.1))
+            .or(self.finals.iter().find(|f| f.0 == cut.at).map(|f| f.1))
+            .or(self.floor.as_ref().filter(|f| f.cut.at == cut.at).map(|f| f.root));
+        mine.and_then(|r| self.held.get(&r)).filter(|h| h.frame == cut.at.frame)
+    }
+
     fn is_cut_frame(&self, f: Frame) -> bool {
         f.0.is_multiple_of(self.config.cut_every) || self.replay.as_ref().is_some_and(|r| r.cut.at.frame == f)
     }
@@ -2788,11 +2799,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if c < self.floor_frame() {
             return Err(ImportError::NotKept);
         }
-        let mine = (self.voted.get(&cut.at).copied())
-            .or(self.diverged.filter(|d| d.0 == cut.at).map(|d| d.1))
-            .or(self.finals.iter().find(|f| f.0 == cut.at).map(|f| f.1))
-            .or(self.floor.as_ref().filter(|f| f.cut.at == cut.at).map(|f| f.root));
-        let own = mine.and_then(|r| self.held.get(&r)).filter(|h| h.frame == c);
+        let own = self.own_held_at(&cut);
         let base = own.map_or_else(|| self.world.empty(), |h| h.world.clone());
         let own_physics = own.map(|h| (h.transfer.clone(), h.global));
         let patched = self.world.import(&base, &import)?;
@@ -2922,6 +2929,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn agreed_snapshot(&self) -> Option<(Frame, Arc<dyn std::any::Any + Send + Sync>)> {
         let (frame, saved) = self.agreed_state()?;
         W::snapshot_of(saved, frame).map(|s| (frame, s))
+    }
+
+    /// The base `import_at_cut` patches onto at `cut` ([`ReplicaImpl::own_held_at`]), opaque (S2 v1.13).
+    fn saved_at_cut(&self, cut: &Cut) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        if cut.at.frame < self.floor_frame() {
+            return None;
+        }
+        W::saved_any(&self.own_held_at(cut)?.world)
     }
 
     /// Its runner's identity (crate::logic), or `None` without one.

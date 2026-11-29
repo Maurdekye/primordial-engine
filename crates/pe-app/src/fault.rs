@@ -368,6 +368,9 @@ impl WorldModel for FaultWorld {
     fn snapshot_of(saved: &World, final_frame: Frame) -> Option<Arc<dyn Any + Send + Sync>> {
         <PeWorld as WorldModel>::snapshot_of(saved, final_frame)
     }
+    fn saved_any(saved: &World) -> Option<Arc<dyn Any + Send + Sync>> {
+        <PeWorld as WorldModel>::saved_any(saved)
+    }
     fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId> {
         self.inner.write_poses(poses)
     }

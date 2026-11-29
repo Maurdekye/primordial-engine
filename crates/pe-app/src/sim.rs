@@ -3692,6 +3692,33 @@ pub(crate) mod tests {
         assert_eq!(status.get(), None, "down after it");
     }
 
+    /// `saved_at_cut` answers through pe-app's own replica, a `ReplicaImpl<FaultWorld>` behind `Box<dyn Replica>`: the
+    /// state it holds at a cut it took its root at is pe-world's `World` with that root, so the S7 job's diff base is
+    /// there in the app, not only in pe-replica's mock (@design-reviewer's M1 on fa2cab365).
+    #[test]
+    fn saved_at_cut_answers_through_the_apps_fault_world_replica() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let world = pe_world::preset::ball_pit(7, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        let replica = crate::world::ball_pit_replica_over(world, &[me], me, RATE, clock.clone(), runner(), |w| {
+            crate::fault::FaultWorld::new(w, None)
+        })
+        .expect("pit");
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])));
+        for f in 1..=14 {
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+        }
+        let cut = Cut { at: CutRef { line: s.agree.line(), height: 1, frame: Frame(12) }, heads: Vec::new() };
+        let root = s.root_at(Frame(12)).expect("a root at 12");
+        let saved = s.replica.saved_at_cut(&cut).expect("my state at the cut I took a root at");
+        let w = saved.downcast_ref::<pe_world::World>().expect("pe-world's World");
+        assert_eq!(w.root_hash(pe_seams::DomainId(0)), root, "the state with that root");
+        let other = Cut { at: CutRef { height: 2, ..cut.at }, heads: Vec::new() };
+        assert!(s.replica.saved_at_cut(&other).is_none(), "a cut I hold no root for");
+    }
+
     /// `--slow-frame` ([`crate::slowframe`]) is on the status line while it is on, ahead of any other status, and in
     /// [`SimStats`] (the end line): its wait and the frames that paid it. `slow 0` takes it down at the next tick.
     #[test]
@@ -5863,6 +5890,9 @@ pub(crate) mod tests {
         }
         fn agreed_snapshot(&self) -> Option<(Frame, Arc<dyn std::any::Any + Send + Sync>)> {
             self.inner.agreed_snapshot()
+        }
+        fn saved_at_cut(&self, cut: &pe_seams::Cut) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            self.inner.saved_at_cut(cut)
         }
         fn vote_holds(&self) -> Vec<Frame> {
             self.inner.vote_holds()

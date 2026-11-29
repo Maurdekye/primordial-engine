@@ -1023,6 +1023,13 @@ ruling 3). The calls, and what the replica does behind each:
   and of the state at `Cv`, with its frame. pe-app hands them to pe-api once per published view: the first answers
   pe-api's live reads, the second its `final_()`, so it never lags the final frame and never shows a prediction
   (api.md 9.1; @coordinator-opus).
+- **`saved_at_cut(&cut)`** (S2 v1.13; the S7 merge job) is the world model's own saved state at a cut, opaque (pe-world's
+  COW `World` for PeWorld): exactly the base `import_at_cut` patches onto there, both found by one lookup (my voted,
+  diverged, final or floor root at the cut, held at its frame). The merge job takes it at `A` and diffs the merged
+  state against it off the simulation thread, then imports the diff, so the diff and the import start from the same
+  state and the import's root check closes it (divergence.md 9.3a). `None` below the floor, with no root of mine held
+  at the cut's frame (a joiner that started after it, a `Damaged` answer there), and by default: the job then sends
+  a whole state, which the import takes onto an empty base. A clone of a structurally shared state.
 - **`vote_holds()`** (S2 v1.7) is the frames from which this machine must not vote yet (8.2).
 - **`runner_identity()` and `module(&hash)`** (S2 v1.7) are the script runner's identity and the metered bytes of a
   module it holds (8.2), meant for the hello and the fault bundle (divergence.md 6). The hello compares the runner's

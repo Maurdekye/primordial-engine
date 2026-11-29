@@ -762,6 +762,20 @@ pub trait Replica: Send {
         None
     }
 
+    /// The world model's own saved state at `cut`, opaque here as for [`Replica::agreed_snapshot`] (pe-world's COW
+    /// `World` for pe-replica's PeWorld): exactly the base [`Replica::import_at_cut`] patches an import onto at that
+    /// cut. So a diff computed against it off this thread, and imported there, starts from the same state, and the
+    /// import's root check closes it. The S7 merge job takes it at `A` for its diff of the merged state (divergence.md
+    /// 9.3a). `None` when this replica holds no root of its own at the cut's frame (a joiner that started after it, a
+    /// replica that answered `Damaged` there), below its floor, and by default: the caller then sends a whole state.
+    /// So an implementation answers `None` only where its `import_at_cut` at that cut patches onto an empty base, or
+    /// refuses: a `None` where the import patches onto a held state would lose every leaf the sender's whole state
+    /// can't list as absent (@design-reviewer's M1 on fa2cab365). Cheap: a clone of a structurally shared state,
+    /// unchanged while held (S2 v1.13).
+    fn saved_at_cut(&self, _cut: &Cut) -> Option<Arc<dyn Any + Send + Sync>> {
+        None
+    }
+
     /// The frames from which this replica can't yet simulate as the author did, so this machine must not vote for a
     /// cut at or past them: the `activate_at` of each script activation whose module it lacks, or holds but has not
     /// yet replayed past `activate_at` (logic.md 6.2); and after a repair import, for each module the imported rows
