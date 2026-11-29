@@ -302,17 +302,17 @@ machine, or anything outside the domain.
 In `system!`, `reads: [Hand, Pose, MyComponent]` declares the cross-object reads. List those types in
 `script!` too. `ctx.get::<C>(id)` returns the row or `None` if it is absent. `ctx.near::<C>(radius, &mut records)`
 returns the populated part of the caller's buffer. Both SDK methods fault on an undeclared component. The
-query's centre pointer names the bound object for that row. Each result is 32 bytes: a 16-byte object id, three
-`f32` offset coordinates in the centre's own space, then the world-space distance as an `f32`. The runner
-compares squared world-space distances in `f64` before converting the results. Offset conversion uses the composed scale, whose
-magnitude is clamped by pe-sim to at least 2^-100 on each axis.
+query's centre pointer names the bound object for that row. Each 32-byte result contains a 16-byte object id, three
+`f32` offset coordinates in the centre's own space, and the world-space distance as an `f32`. The runner
+compares squared world-space distances in `f64` before converting the results. Offset conversion uses the composed
+scale, whose magnitude pe-sim clamps to at least 2^-100 on each axis.
 
 The runner builds a grid for each queried component on first use in a system, from the call's input snapshot.
 Buffered writes and commands from the same call are invisible to these reads. Fuel covers snapshot and index
 construction, candidates examined and results written. A read also pays for the row copied and any ancestors
 visited to compose a Pose. The ABI version stays at 1. The unused four-argument query is replaced by the
 five-argument signature with an explicit centre. SDK manifests at version 2 add the MemberKey and Hash field
-kinds; the host continues to decode version 1.
+kinds. The host continues to decode version 1.
 
 There is deliberately no host function for maths. Transcendental functions come from Rust's own library compiled
 into the module, so they are the same bytes on every machine [I; to check with the measurements of section 11].
@@ -1389,7 +1389,7 @@ coordinator 20:17Z). In M2 because the user put them there before the region sys
     the call.
   - It offers `pos()`, `to_world(Offset<Own>)`, `to_own(Offset<World>)` and `at(Offset<Own>) -> Pos`.
   - Binding it joins `Transform`. A system can also list it in `reads_other` and look it up by id. An object without
-    `Transform` has no Pose.'"
+    `Transform` has no Pose.
   - It is never stored or hashed. Its id is reserved below `FIRST_USER`, and no registry holds it.
   - **For skipping unchanged systems (M2):** a Pose row depends on the object's own `Transform` and every
     ancestor's, not only on the system's bound rows. A system that binds it must count those as its inputs, or never
