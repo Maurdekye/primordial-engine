@@ -7,7 +7,8 @@
 
 use super::insert::make_internal_node;
 use super::{
-    make_empty_node, DynamicTree, TreeNode, MOVED_NODE, NODE_INDEX_MASK, ROOT_NODE, TREE_STACK_SIZE,
+    make_empty_node, tree_height, DynamicTree, SpillStack, TreeNode, MOVED_NODE, NODE_INDEX_MASK,
+    ROOT_NODE,
 };
 use crate::core::NULL_INDEX;
 use crate::math_functions::{aabb_center, add, max, min, mul_sv, sub, Vec3};
@@ -156,8 +157,7 @@ impl DynamicTree {
             return;
         }
 
-        let mut stack = [CopyItem::default(); TREE_STACK_SIZE];
-        let mut stack_count = 0usize;
+        let mut stack = SpillStack::new(CopyItem::default(), tree_height(&self.nodes));
 
         let mut old_pair = node.left_child();
         let mut new_pair = self.bump_pair(new_index);
@@ -178,17 +178,13 @@ impl DynamicTree {
                 // Hook up proxy on right sibling.
                 let proxy_id = right.proxy_id();
                 self.proxies[proxy_id as usize].node = new_pair + 1;
-            } else if stack_count < TREE_STACK_SIZE {
+            } else {
                 // Push the left child of the right sibling.
                 let left_child = right.left_child();
-                stack[stack_count] = CopyItem {
+                stack.push(CopyItem {
                     old_pair: left_child,
                     new_index: new_pair + 1,
-                };
-                stack_count += 1;
-            } else {
-                // todo fail gracefully if the stack runs out in release
-                debug_assert!(stack_count < TREE_STACK_SIZE);
+                });
             }
 
             let left = self.swap_nodes[np];
@@ -204,13 +200,10 @@ impl DynamicTree {
             // Hook up proxy on left sibling.
             self.proxies[left.proxy_id() as usize].node = new_pair;
 
-            if stack_count == 0 {
-                break;
-            }
-
             // Descend a right subtree that was previously pushed.
-            stack_count -= 1;
-            let item = stack[stack_count];
+            let Some(item) = stack.pop() else {
+                break;
+            };
             old_pair = item.old_pair;
             new_pair = self.bump_pair(item.new_index);
             set_left_child(&mut self.swap_nodes[item.new_index as usize], new_pair);
@@ -241,21 +234,24 @@ impl DynamicTree {
             return;
         }
 
-        let mut stack = [RebuildItem::default(); TREE_STACK_SIZE];
-        let mut top = 0usize;
+        let mut stack = SpillStack::new(RebuildItem::default(), tree_height(&self.nodes));
 
-        stack[0].node_index = ROOT_NODE;
-        stack[0].pair = self.bump_pair(ROOT_NODE);
-        stack[0].child_count = -1;
-        stack[0].start_index = 0;
-        stack[0].end_index = leaf_count;
-        stack[0].split_index = partition_mid(
+        let pair = self.bump_pair(ROOT_NODE);
+        let split_index = partition_mid(
             &mut self.leaf_indices[..leaf_count as usize],
             &mut self.leaf_centers[..leaf_count as usize],
         );
+        stack.push(RebuildItem {
+            node_index: ROOT_NODE,
+            pair,
+            child_count: -1,
+            start_index: 0,
+            split_index,
+            end_index: leaf_count,
+        });
 
-        loop {
-            let item = &mut stack[top];
+        // The top item is the node being built; it pops once both its children are written.
+        while let Some(item) = stack.top_mut() {
             item.child_count += 1;
 
             if item.child_count == 2 {
@@ -263,11 +259,7 @@ impl DynamicTree {
                 let item = *item;
                 self.swap_nodes[item.node_index as usize] =
                     make_internal_node(&self.swap_nodes, item.pair);
-                if top == 0 {
-                    break;
-                }
-
-                top -= 1;
+                stack.pop();
                 continue;
             }
 
@@ -293,24 +285,20 @@ impl DynamicTree {
                 continue;
             }
 
-            // todo fail gracefully if the stack runs out in release
-            debug_assert!(top < TREE_STACK_SIZE - 1);
-
-            top += 1;
             let pair = self.bump_pair(node_index);
             let range = start_index as usize..end_index as usize;
             let split = partition_mid(
                 &mut self.leaf_indices[range.clone()],
                 &mut self.leaf_centers[range],
             );
-            stack[top] = RebuildItem {
+            stack.push(RebuildItem {
                 node_index,
                 pair,
                 child_count: -1,
                 start_index,
                 split_index: start_index + split,
                 end_index,
-            };
+            });
         }
     }
 
@@ -350,11 +338,9 @@ impl DynamicTree {
         // array. Everything else is a build leaf, kept subtrees included. A leaf root, or an
         // unmarked root on an unordered array, is the one build leaf.
         let mut leaf_count = 0usize;
-        let mut stack = [0i32; TREE_STACK_SIZE];
-        let mut stack_count = 0usize;
+        let mut stack = SpillStack::new(0i32, tree_height(&self.nodes));
         if !root.is_leaf() && (full_build || root.is_moved()) {
-            stack[stack_count] = root.left_child();
-            stack_count += 1;
+            stack.push(root.left_child());
         } else {
             let mut node = root;
             if !full_build {
@@ -366,16 +352,11 @@ impl DynamicTree {
             leaf_count = 1;
         }
 
-        while stack_count > 0 {
-            stack_count -= 1;
-            let pair = stack[stack_count];
+        while let Some(pair) = stack.pop() {
             for i in 0..2 {
                 let mut node = self.nodes[pair as usize + i];
                 if !node.is_leaf() && (full_build || node.is_moved()) {
-                    // todo fail gracefully if the stack runs out in release
-                    debug_assert!(stack_count < TREE_STACK_SIZE);
-                    stack[stack_count] = node.left_child();
-                    stack_count += 1;
+                    stack.push(node.left_child());
                     continue;
                 }
 

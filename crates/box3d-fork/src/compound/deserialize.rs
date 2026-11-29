@@ -190,7 +190,9 @@ pub fn validate_compound(bytes: &[u8]) -> Option<CompoundData> {
     //
     // It also bounds the tree depth. The query and cast stacks hold TREE_STACK_SIZE entries
     // and grow by at most one entry per level, so a validated tree may be at most
-    // MAX_COMPOUND_TREE_DEPTH (half the stack) levels deep. The median split rebuild C bakes
+    // MAX_COMPOUND_TREE_DEPTH (half the stack) levels deep. (Primordial Engine fork, F2: the
+    // stacks now continue on the heap past the array, so deeper would still walk exactly; the
+    // bound stays as a corruption check.) The median split rebuild C bakes
     // compounds with is balanced, so a real tree is about log2 of the child count deep (at
     // most 2^CHILD_POWER children), far below the bound. Depths are computed in one forward
     // pass, since every sibling pair comes after its parent.

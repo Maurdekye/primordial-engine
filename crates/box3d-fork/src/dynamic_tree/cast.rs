@@ -9,8 +9,8 @@
 use super::aabbv::overlap_node;
 use super::query::leaf_user_data;
 use super::{
-    get_root_pair, make_tree_view, BoxCastInput, DynamicTree, TreeStats, TreeView, ROOT_NODE,
-    TREE_STACK_SIZE,
+    get_root_pair, make_tree_view, tree_height, BoxCastInput, DynamicTree, SpillStack, TreeStats,
+    TreeView, ROOT_NODE,
 };
 use crate::geometry::RayCastInput;
 use crate::math_functions::{
@@ -52,16 +52,12 @@ pub(super) fn ray_cast_tree_view(
 
     let nodes = view.nodes;
 
-    let mut stack = [0i32; TREE_STACK_SIZE];
-    let mut stack_count = 0usize;
-    stack[stack_count] = get_root_pair(nodes);
-    stack_count += 1;
+    let mut stack = SpillStack::new(0i32, tree_height(nodes));
+    stack.push(get_root_pair(nodes));
 
     let mut sub_input = *input;
 
-    while stack_count > 0 {
-        stack_count -= 1;
-        let pair = stack[stack_count];
+    while let Some(pair) = stack.pop() {
         result.node_visits += 1;
 
         let mut hit = [0usize; 2];
@@ -128,11 +124,8 @@ pub(super) fn ray_cast_tree_view(
                     segment_aabb.upper_bound = max(p1, p2);
                     boxv = segment_aabb;
                 }
-            } else if stack_count < TREE_STACK_SIZE - 1 {
-                stack[stack_count] = node.left_child();
-                stack_count += 1;
             } else {
-                debug_assert!(stack_count < TREE_STACK_SIZE - 1);
+                stack.push(node.left_child());
             }
         }
     }
@@ -176,16 +169,12 @@ pub(super) fn box_cast_tree_view(
 
     let nodes = view.nodes;
 
-    let mut stack = [0i32; TREE_STACK_SIZE];
-    let mut stack_count = 0usize;
-    stack[stack_count] = get_root_pair(nodes);
-    stack_count += 1;
+    let mut stack = SpillStack::new(0i32, tree_height(nodes));
+    stack.push(get_root_pair(nodes));
 
     let mut sub_input = *input;
 
-    while stack_count > 0 {
-        stack_count -= 1;
-        let pair = stack[stack_count];
+    while let Some(pair) = stack.pop() {
         result.node_visits += 1;
 
         let mut hit = [0usize; 2];
@@ -254,11 +243,8 @@ pub(super) fn box_cast_tree_view(
                         max(origin_aabb.upper_bound, add(origin_aabb.upper_bound, t));
                     boxv = total_aabb;
                 }
-            } else if stack_count < TREE_STACK_SIZE - 1 {
-                stack[stack_count] = node.left_child();
-                stack_count += 1;
             } else {
-                debug_assert!(stack_count < TREE_STACK_SIZE - 1);
+                stack.push(node.left_child());
             }
         }
     }

@@ -8,8 +8,8 @@
 
 use super::aabbv::overlap_node;
 use super::{
-    get_root_pair, make_tree_view, test_category, DynamicTree, TreeNode, TreeStats, TreeView,
-    ROOT_NODE, TREE_STACK_SIZE,
+    get_root_pair, make_tree_view, test_category, tree_height, DynamicTree, SpillStack, TreeNode,
+    TreeStats, TreeView, ROOT_NODE,
 };
 use crate::math_functions::{clamp, dot, sub, Aabb, Vec3};
 
@@ -72,16 +72,12 @@ pub(super) fn query_tree_view(
 
     let nodes = view.nodes;
 
-    let mut stack = [0i32; TREE_STACK_SIZE];
-    let mut stack_count = 0usize;
-    stack[stack_count] = get_root_pair(nodes);
-    stack_count += 1;
+    let mut stack = SpillStack::new(0i32, tree_height(nodes));
+    stack.push(get_root_pair(nodes));
 
     let boxv = aabb;
 
-    while stack_count > 0 {
-        stack_count -= 1;
-        let pair = stack[stack_count];
+    while let Some(pair) = stack.pop() {
         result.node_visits += 1;
 
         for i in 0..2 {
@@ -104,11 +100,8 @@ pub(super) fn query_tree_view(
                 if !proceed {
                     return result;
                 }
-            } else if stack_count < TREE_STACK_SIZE - 1 {
-                stack[stack_count] = node.left_child();
-                stack_count += 1;
             } else {
-                debug_assert!(stack_count < TREE_STACK_SIZE - 1);
+                stack.push(node.left_child());
             }
         }
     }
@@ -134,11 +127,11 @@ pub(super) fn query_closest_tree_view(
     let nodes = view.nodes;
 
     let mut min_sqr = *min_distance_sqr;
-    let mut stack = [QueryClosestItem {
+    let fill = QueryClosestItem {
         node_index: 0,
         distance_to_node_sqr: 0.0,
-    }; TREE_STACK_SIZE];
-    let mut stack_count = 0usize;
+    };
+    let mut stack = SpillStack::new(fill, tree_height(nodes));
 
     let root_pair = get_root_pair(nodes);
     let seed1 = QueryClosestItem {
@@ -147,8 +140,7 @@ pub(super) fn query_closest_tree_view(
     };
 
     if root_pair == ROOT_NODE {
-        stack[stack_count] = seed1;
-        stack_count += 1;
+        stack.push(seed1);
     } else {
         let seed2 = QueryClosestItem {
             node_index: root_pair + 1,
@@ -157,21 +149,15 @@ pub(super) fn query_closest_tree_view(
 
         // Ensure we iterate the closest child first as we pop off the stack
         if seed2.distance_to_node_sqr < seed1.distance_to_node_sqr {
-            stack[stack_count] = seed1;
-            stack_count += 1;
-            stack[stack_count] = seed2;
-            stack_count += 1;
+            stack.push(seed1);
+            stack.push(seed2);
         } else {
-            stack[stack_count] = seed2;
-            stack_count += 1;
-            stack[stack_count] = seed1;
-            stack_count += 1;
+            stack.push(seed2);
+            stack.push(seed1);
         }
     }
 
-    while stack_count > 0 {
-        stack_count -= 1;
-        let item = stack[stack_count];
+    while let Some(item) = stack.pop() {
         let node = &nodes[item.node_index as usize];
         result.node_visits += 1;
 
@@ -197,11 +183,6 @@ pub(super) fn query_closest_tree_view(
             continue;
         }
 
-        if stack_count + 2 > TREE_STACK_SIZE {
-            debug_assert!(stack_count + 2 <= TREE_STACK_SIZE);
-            continue;
-        }
-
         let pair = node.left_child();
 
         // Store the distance to node in the stack instead of recomputing after pop
@@ -217,15 +198,11 @@ pub(super) fn query_closest_tree_view(
 
         // Ensure we iterate the closest child first as we pop off the stack
         if item2.distance_to_node_sqr < item1.distance_to_node_sqr {
-            stack[stack_count] = item1;
-            stack_count += 1;
-            stack[stack_count] = item2;
-            stack_count += 1;
+            stack.push(item1);
+            stack.push(item2);
         } else {
-            stack[stack_count] = item2;
-            stack_count += 1;
-            stack[stack_count] = item1;
-            stack_count += 1;
+            stack.push(item2);
+            stack.push(item1);
         }
     }
 

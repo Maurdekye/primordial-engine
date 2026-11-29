@@ -5,7 +5,7 @@
 
 use super::aabbv::{union_pair_v, union_v};
 use super::{
-    DynamicTree, TreeNode, LEAF_NODE, MOVED_NODE, NODE_INDEX_MASK, ROOT_NODE, TREE_STACK_SIZE,
+    tree_height, DynamicTree, SpillStack, TreeNode, LEAF_NODE, MOVED_NODE, NODE_INDEX_MASK, ROOT_NODE,
 };
 use crate::core::NULL_INDEX;
 use crate::math_functions::{aabb_contains, Aabb};
@@ -19,19 +19,13 @@ fn refit_subtree(nodes: &mut [TreeNode], root_index: i32) {
 
     // Negative entries indicate deferred unions. A parent is pushed before its children so
     // the LIFO order guarantees both children are finished when the union runs.
-    let mut stack = [0i32; TREE_STACK_SIZE];
-    let mut stack_count = 0usize;
+    let mut stack = SpillStack::new(0i32, tree_height(nodes));
     // ~0 == -1
-    stack[stack_count] = !root_index;
-    stack_count += 1;
-    stack[stack_count] = root.left_child();
-    stack_count += 1;
-    stack[stack_count] = root.left_child() + 1;
-    stack_count += 1;
+    stack.push(!root_index);
+    stack.push(root.left_child());
+    stack.push(root.left_child() + 1);
 
-    while stack_count > 0 {
-        stack_count -= 1;
-        let item = stack[stack_count];
+    while let Some(item) = stack.pop() {
         if item < 0 {
             let node_index = !item as usize;
             let pair = nodes[node_index].left_child() as usize;
@@ -44,17 +38,10 @@ fn refit_subtree(nodes: &mut [TreeNode], root_index: i32) {
             continue;
         }
 
-        if stack_count + 3 <= TREE_STACK_SIZE {
-            let pair = node.left_child();
-            stack[stack_count] = !item;
-            stack_count += 1;
-            stack[stack_count] = pair;
-            stack_count += 1;
-            stack[stack_count] = pair + 1;
-            stack_count += 1;
-        } else {
-            debug_assert!(stack_count + 3 <= TREE_STACK_SIZE);
-        }
+        let pair = node.left_child();
+        stack.push(!item);
+        stack.push(pair);
+        stack.push(pair + 1);
     }
 }
 
@@ -118,6 +105,7 @@ impl DynamicTree {
     /// Clear the moved flags from the entire tree. (b3DynamicTree_ClearMoved)
     pub fn clear_moved(&mut self) {
         let nodes = &mut self.nodes;
+        let height = tree_height(nodes);
 
         let root = &mut nodes[ROOT_NODE as usize];
         if !root.is_moved() {
@@ -129,26 +117,16 @@ impl DynamicTree {
             return;
         }
 
-        let mut stack = [0i32; TREE_STACK_SIZE];
-        let mut stack_count = 0usize;
-        stack[stack_count] = root.left_child();
-        stack_count += 1;
+        let mut stack = SpillStack::new(0i32, height);
+        stack.push(root.left_child());
 
-        while stack_count > 0 {
-            stack_count -= 1;
-            let pair = stack[stack_count];
+        while let Some(pair) = stack.pop() {
             for i in 0..2 {
                 let node = &mut nodes[pair as usize + i];
                 if node.flag_index & MOVED_NODE != 0 {
                     node.flag_index &= !MOVED_NODE;
                     if !node.is_leaf() {
-                        if stack_count < TREE_STACK_SIZE {
-                            stack[stack_count] = node.left_child();
-                            stack_count += 1;
-                        } else {
-                            // Bad stuff will happen if the moved flags don't get cleared.
-                            debug_assert!(stack_count < TREE_STACK_SIZE);
-                        }
+                        stack.push(node.left_child());
                     }
                 }
             }
@@ -170,14 +148,10 @@ impl DynamicTree {
         }
 
         let mut count = 0usize;
-        let mut stack = [0i32; TREE_STACK_SIZE];
-        let mut stack_count = 0usize;
-        stack[stack_count] = root.left_child();
-        stack_count += 1;
+        let mut stack = SpillStack::new(0i32, tree_height(nodes));
+        stack.push(root.left_child());
 
-        while stack_count > 0 {
-            stack_count -= 1;
-            let pair = stack[stack_count];
+        while let Some(pair) = stack.pop() {
             for i in 0..2 {
                 let node = &nodes[pair as usize + i];
                 if !node.is_moved() {
@@ -187,11 +161,8 @@ impl DynamicTree {
                 if node.is_leaf() {
                     proxy_ids[count] = node.proxy_id();
                     count += 1;
-                } else if stack_count < TREE_STACK_SIZE {
-                    stack[stack_count] = node.left_child();
-                    stack_count += 1;
                 } else {
-                    debug_assert!(stack_count < TREE_STACK_SIZE);
+                    stack.push(node.left_child());
                 }
             }
         }

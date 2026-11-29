@@ -23,8 +23,8 @@ use crate::compound::get_compound_tree_view;
 use crate::constants::{CHILD_MASK, SHAPE_MASK, SHAPE_POWER};
 use crate::core::NULL_INDEX;
 use crate::dynamic_tree::{
-    overlap_aabb_v, overlap_v, DynamicTree, TreeNode, DEFAULT_MASK_BITS, MOVED_NODE, ROOT_NODE,
-    TREE_STACK_SIZE,
+    overlap_aabb_v, overlap_v, tree_height, DynamicTree, SpillStack, TreeNode, DEFAULT_MASK_BITS,
+    MOVED_NODE, ROOT_NODE,
 };
 use crate::geometry::ShapeType;
 use crate::id::ShapeId;
@@ -330,21 +330,17 @@ fn test_pair(a: &TreeNode, b: &TreeNode) -> bool {
 fn collide_proxy_and_subtree(
     proxy: &TreeNode,
     nodes: &[TreeNode],
-    mut pair: i32,
+    pair: i32,
     context: &mut PairContext<'_>,
 ) {
     let proxy_mark = proxy.flag_index & MOVED_NODE;
     let boxv = proxy.aabb;
     let shape_id = proxy.shape_index();
 
-    let mut stack = [0i32; TREE_STACK_SIZE];
-    let mut stack_count = 0usize;
-    stack[stack_count] = pair;
-    stack_count += 1;
+    let mut stack = SpillStack::new(0i32, tree_height(nodes));
+    stack.push(pair);
 
-    while stack_count > 0 {
-        stack_count -= 1;
-        pair = stack[stack_count];
+    while let Some(pair) = stack.pop() {
         for i in 0..2 {
             let node = &nodes[pair as usize + i];
             if ((node.flag_index | proxy_mark) & MOVED_NODE) == 0 {
@@ -357,11 +353,8 @@ fn collide_proxy_and_subtree(
 
             if node.is_leaf() {
                 add_candidate_pair(shape_id, node.shape_index(), context);
-            } else if stack_count < TREE_STACK_SIZE {
-                stack[stack_count] = node.left_child();
-                stack_count += 1;
             } else {
-                debug_assert!(stack_count < TREE_STACK_SIZE);
+                stack.push(node.left_child());
             }
         }
     }
@@ -374,8 +367,7 @@ fn visit_pair(
     array_b: &[TreeNode],
     node_a: &TreeNode,
     node_b: &TreeNode,
-    stack: &mut [IndexPair; TREE_STACK_SIZE],
-    stack_count: &mut usize,
+    stack: &mut SpillStack<IndexPair>,
     context: &mut PairContext<'_>,
 ) {
     if !test_pair(node_a, node_b) {
@@ -390,14 +382,11 @@ fn visit_pair(
         collide_proxy_and_subtree(node_a, array_b, node_b.left_child(), context);
     } else if leaf_b {
         collide_proxy_and_subtree(node_b, array_a, node_a.left_child(), context);
-    } else if *stack_count < TREE_STACK_SIZE {
-        stack[*stack_count] = IndexPair {
+    } else {
+        stack.push(IndexPair {
             a: node_a.left_child(),
             b: node_b.left_child(),
-        };
-        *stack_count += 1;
-    } else {
-        debug_assert!(*stack_count < TREE_STACK_SIZE);
+        });
     }
 }
 
@@ -421,8 +410,8 @@ fn collide_cross_pairs(
     subtree_b: &TreeNode,
     context: &mut PairContext<'_>,
 ) {
-    let mut stack = [IndexPair::default(); TREE_STACK_SIZE];
-    let mut stack_count = 0usize;
+    let height = tree_height(array_a).max(tree_height(array_b));
+    let mut stack = SpillStack::new(IndexPair::default(), height);
 
     // Seed the stack.
     visit_pair(
@@ -431,13 +420,10 @@ fn collide_cross_pairs(
         subtree_a,
         subtree_b,
         &mut stack,
-        &mut stack_count,
         context,
     );
 
-    while stack_count > 0 {
-        stack_count -= 1;
-        let pair = stack[stack_count];
+    while let Some(pair) = stack.pop() {
         for i in 0..2 {
             for j in 0..2 {
                 visit_pair(
@@ -446,7 +432,6 @@ fn collide_cross_pairs(
                     &array_a[pair.a as usize + i],
                     &array_b[pair.b as usize + j],
                     &mut stack,
-                    &mut stack_count,
                     context,
                 );
             }

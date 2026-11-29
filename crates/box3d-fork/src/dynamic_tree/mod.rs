@@ -36,6 +36,10 @@ mod moved;
 mod query;
 mod rebuild;
 mod serialize;
+// Primordial Engine fork (F2): the walks' stack, which continues on the heap past the fixed array.
+mod spill_stack;
+#[cfg(test)]
+mod deep_tree_tests;
 mod validate;
 mod view;
 
@@ -43,6 +47,7 @@ pub(crate) use aabbv::{overlap_aabb_v, overlap_v, union_pair_v, union_v};
 pub(crate) use serialize::{read_tree_node, write_tree_node};
 pub use serialize::{DYNAMIC_TREE_SIZE, TREE_NODE_SIZE, TREE_PROXY_SIZE};
 pub use view::{make_tree_view, TreeView};
+pub(crate) use spill_stack::{tree_height, SpillStack};
 
 use crate::core::NULL_INDEX;
 use crate::math_functions::{Aabb, Vec3, VEC3_ZERO};
