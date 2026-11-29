@@ -2559,6 +2559,7 @@ dependencies = [
  "pe-render",
  "pe-replica",
  "pe-seams",
+ "pe-sim",
  "pe-voice",
  "pe-world",
  "pe-xr",
