@@ -689,11 +689,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.passes.skips
     }
 
-    /// The replica with its script runner (crate::logic): without one it refuses to step a world with scripts.
     /// S7 row 4b: an owned copy of this replica's present, for the off-loop copy ([`crate::offloop::OffLoop`]): the
     /// world model's state (copy-on-write), a new physics world built from this one's canonical transfer (as a
     /// joiner's is), the same settings, and `runner`. No history: its ring holds only a frame-0 key of no use, and it
-    /// never rolls back. Its frame and stale rows are this replica's.
+    /// never rolls back. Its frame and stale rows are this replica's. Its world model steps in scratch mode
+    /// ([`WorldModel::set_scratch`]): it never predicts.
     pub(crate) fn copy_present(&self, runner: Option<Box<dyn ScriptRunner>>) -> Result<ReplicaImpl<W>, PhysicsError>
     where
         W: Clone,
@@ -706,6 +706,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         r.physics = PhysicsWorld::from_transfer(config, &transfer, &transfer.check_hash())?;
         // `new` took a root at frame 0, which writes the physics rows into the world: put the world back as it was.
         r.world.restore(&saved);
+        // Off the live history for good, as `root_at_cut`'s re-step is: no prediction starts or runs in the copy, so
+        // its roots are every member's, never the local author's preview (@design-reviewer's F1).
+        r.world.set_scratch(true);
         r.frame = self.frame;
         r.reached = self.frame;
         r.stale_rows = self.stale_rows;
@@ -732,6 +735,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.scratch_checks.clear();
     }
 
+    /// The replica with its script runner (crate::logic): without one it refuses to step a world with scripts.
     pub fn with_runner(mut self, runner: Box<dyn ScriptRunner>) -> Self {
         self.runner = Some(runner);
         self

@@ -145,6 +145,14 @@ fn step_copy(copy: &mut OffLoop<PeWorld>, s: &Source, to: u64) -> Vec<(u64, pe_s
     roots
 }
 
+/// The merge moves each copy to its own thread (pe-diverge's `Line: Send`): checked here, at compile time.
+#[test]
+fn an_off_loop_copy_is_send() {
+    fn send<T: Send + 'static>() {}
+    send::<OffLoop<PeWorld>>();
+    send::<pe_replica::offloop::Snapshot>();
+}
+
 #[test]
 fn a_copy_forked_mid_session_has_the_live_root_at_every_cut() {
     let mut s = Source::default();

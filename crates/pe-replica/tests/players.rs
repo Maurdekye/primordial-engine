@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pe_replica::mock::MockClock;
+use pe_replica::offloop::OffLoop;
+use pe_replica::world::{WorldModel, apply_order};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
@@ -791,4 +793,52 @@ fn a_grab_just_after_jumping_off_your_platform_is_refused_and_a_later_one_takes_
     let f = feet(r.world().world(), body);
     assert!(held(&r), "off the platform for longer than 250 ms, the grab takes it (feet {f:?})");
     assert_eq!(r.faults(), 0);
+}
+
+/// S7 row 4b, piece 1 (@design-reviewer's T1): an off-loop copy forked while a player walks with a body held in its
+/// hand has the live replica's root at every cut from the fork on. That covers the parts of the replica's state a fresh
+/// copy rebuilds: the hold's joint from the transfer, the hand passes' cached lists, the mover's per-player state and
+/// the ground. Member 0's hand holds a crate from 5 while the body walks from 10. The copy forks at 24, the hand lets
+/// go at 40 and grips again at 50. The copy's active passes miss nothing (`check_active_passes`, on in debug).
+#[test]
+fn an_off_loop_copy_forked_while_a_player_walks_holding_a_body_has_the_live_root_at_every_cut() {
+    let mut world = plane();
+    let body = body_of(&world, 0);
+    let f0 = feet(&world, body);
+    let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
+    let offset = [0.3, 1.2, -0.4];
+    let at = [f0[0] + offset[0], f0[1] + offset[1], f0[2] + offset[2]];
+    let crate_box = add_box(&mut world, 0x0FF100, at, [0.08; 3], body_kind::DYNAMIC, 300.0);
+    let pose = BodyHandPose { offset: Offset(offset), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
+    s.add(input(&mut b, 5, &Input::Grab { object: crate_box, hand: Some(hand) }));
+    s.add(input(&mut b, 10, &walk(body, [0, 127], 0, 50)));
+    s.add(input(&mut b, 40, &Input::Release { object: crate_box }));
+    s.add(input(&mut b, 50, &Input::Grab { object: crate_box, hand: Some(hand) }));
+    let mut live = replica_of(world, Some(member(0)));
+    live.advance(Frame(24), &mut s);
+    let held = |r: &ReplicaImpl<PeWorld>| r.world().world().claims().any(|(o, _)| o == crate_box);
+    assert!(held(&live), "the hand holds the crate at the fork");
+    let mut copy = OffLoop::of_present(&live, None).expect("a copy");
+    live.advance(Frame(72), &mut s);
+    let want: Vec<(u64, Hash)> =
+        (32..=72).step_by(K as usize).map(|f| (f, live.grid_root(Frame(f)).expect("a live root"))).collect();
+    let mut got = Vec::new();
+    let mut released = false;
+    while copy.frame().0 < 72 {
+        let entries = s.entries_at(copy.frame()).unwrap_or_default();
+        for e in apply_order(entries.iter(), <PeWorld as WorldModel>::phase) {
+            copy.apply(e).expect("applied");
+        }
+        if let Some(root) = copy.end_frame().expect("stepped") {
+            got.push((copy.frame().0, root));
+        }
+        released |= !held(copy.replica());
+    }
+    assert!(released, "the copy stepped the release");
+    assert_eq!(got, want, "the copy's roots are live's at every cut from the fork on");
+    assert_eq!(copy.replica().active_misses(), 0, "the copy's active passes missed nothing");
+    assert_eq!((copy.faults(), live.faults()), (0, 0));
 }

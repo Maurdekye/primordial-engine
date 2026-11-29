@@ -1313,6 +1313,34 @@ fn an_off_loop_copy_forked_while_a_script_runs_has_the_live_root_at_every_cut() 
     assert_eq!((copy.faults(), live.faults()), (0, 0));
 }
 
+/// S7 row 4b (@design-reviewer's F1): an off-loop copy of the author's replica never predicts. A commits the mover at
+/// 5 and tags the ball at 6. B never attests, so the commit stays pending and A's live history runs A's preview. A copy
+/// forked from A's replica at 3, before the commit, steps the same entries and must have a plain replica's root (one
+/// that predicts nothing) at every cut, so that its merge roots are every member's.
+#[test]
+fn an_off_loop_copy_of_the_author_s_replica_never_predicts_its_commit() {
+    let keys = keys();
+    let mut a = EntryBuilder::new(&keys, 0);
+    let mut world = floor_and_ball();
+    world.set_member(keys.key(1), perm::EDIT);
+    let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball())];
+    let (mut s, mut ps) = (Source::default(), Source::default());
+    for e in &mine {
+        s.add(e.clone());
+        ps.add(e.clone());
+    }
+    let mut author = replica_for(world.clone(), Some(keys.key(0)));
+    let mut plain = replica_for(world, None);
+    author.advance(Frame(3), &mut s);
+    let mut copy = pe_replica::offloop::OffLoop::of_present(&author, Some(mover())).expect("a copy");
+    plain.advance(Frame(48), &mut ps);
+    author.advance(Frame(48), &mut s);
+    let want: Vec<(u64, Hash)> = (8..=48).step_by(K as usize).map(|f| (f, roots_at(&mut plain, f))).collect();
+    assert_ne!(author.live_root(Frame(16)), Some(want[1].1), "A's live history runs the preview");
+    assert_eq!(step_copy(&mut copy, &ps, 48), want, "the copy's roots are the plain replica's");
+    assert_eq!(copy.faults(), 0);
+}
+
 fn roots_at(r: &mut ReplicaImpl<PeWorld>, f: u64) -> Hash {
     r.grid_root(Frame(f)).expect("a live root")
 }
