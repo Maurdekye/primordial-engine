@@ -117,7 +117,10 @@ Per module:
   - `bound`: the components every bound object must have, each `read` or `write`;
   - `reads_other`: components it may read on objects other than the bound one, through queries (3.4);
   - `emits`: the event types it may emit, each `once_for_world` or `once_per_player` (file 11, 3.5);
-  - `creates`: whether it may create or destroy objects;
+  - `flags`, one byte: bit 0 `creates` (it may create, destroy and copy objects), bit 1 `physics` (it may set
+    velocities and place players, world-model.md 7.9). A manifest from before `physics` has 0 or 1 there and decodes
+    unchanged; any other bit refuses the manifest, so a later bit is never read silently as off. A command without
+    its flag faults the call, as a create without `creates` does (SDK_VERSION 2);
   - a fuel budget class (5.2).
 
 The declared sets are the contract the engine relies on: a system can touch nothing it did not declare. That gives
@@ -204,6 +207,19 @@ A trap or a bad status discards the whole call: no row and no command of it is a
     cannot be made a root, the store goes back to its copy-on-write snapshot from before the step, and the refusal
     is reported [V `tests/run.rs`, `a_destroy_the_world_refuses...`]. So the world's destroy must keep its effects
     in the store (N13).
+- **Physical commands** (world-model.md 7.9; v0.1.2): `copy` (record kind 4, a `creates` command),
+  `set_velocity` (5) and `place_player` (6), both `physics` commands, with fixed payloads (pe-sdk `COPY_LEN`,
+  `VELOCITY_LEN`, `PLACE_LEN`; positions as a `Pos`'s row, checked as the store checks a `Pos` field; `copy`'s 4
+  reserved bytes must be zero). The runner checks what it can see at parse (the flag, the payload, the position's
+  range, finite velocities within 400 m/s and
+  an eighth of a turn per frame, and, for `set_velocity`, the script's tag on an object that exists); the world's
+  side (`StageCtx::acts`, pe-world `StageActs`) checks the rest when the command applies. A refusal (gone, held, a
+  live source, past a limit) is reported in `StageReport::refused` and the call goes on; a wrong-kind target faults
+  it. With no `acts` given, a call that gives one faults (fail closed). The report lists what was copied
+  (`copied`), the velocities given (`launched`) and the bodies placed (`placed`). A copy's ids come from the same
+  per-spawner count as a create's.
+- **A `Transform` write on a held object is refused, not a fault** (D3): the runner drops the row before the
+  world's check, reports it, and leaves nothing of that batch resident, since the area no longer equals the store.
 - `pe_core::fpenv::check_and_reset()` runs before every `pe_run`; a `false` is counted in the stage's report
   (5.2b, N11).
 
@@ -305,16 +321,24 @@ world state.
 - **`touched`**: every system's bound objects. This includes systems that didn't run because the script is faulted,
   or faulted earlier in the frame, since whether a script is faulted can differ between two histories. It also
   includes every object the commands named or changed: creates, destroy targets (also one already gone, or one whose
-  tag check faulted the call), and what a destroy removed or orphaned. A faulted call's targets stay in it.
+  tag check faulted the call), and what a destroy removed or orphaned. It also includes every `set_velocity` and
+  `place_player` target (named, so also one gone, refused or faulted) and every id a `copy` drew (also for a copy then
+  refused, since its ids are drawn before the id check). A faulted call's targets stay in it.
 - **`reads`**: what was read without being bound or changed:
   - the ancestors of objects whose `pe.Pose` a system bound (the pose composes every ancestor's `Transform`);
   - the ancestors of destroy targets (an orphan keeps its world pose);
   - the whole subtree of every destroy, refused ones included (the tag and the guard);
   - the spawner's ancestors (the new object's `SimSize`, pe-world);
-  - a removed root's stage-start parent and its children (the tombstone's place, pe-world).
+  - a removed root's stage-start parent and its children (the tombstone's place, pe-world);
+  - a `copy`'s source, its subtree and its ancestors (the rows copied and checked, its world pose and scale, whether
+    it is a template's);
+  - the ancestors of `set_velocity` and `place_player` targets, at the command and after the stage (whether the
+    target is inert, or a root).
 - **`reads_other`**: some system with bound objects declares a non-empty `reads_other`. Every host path that reads
   another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list
-  reads no other object.
+  reads no other object. A script that gives a `copy` sets it too: a source with shapes is checked against the world's
+  shape limit, which counts every shape in the world (world-model.md 7.9), so its outcome depends on objects no list
+  bounds.
 - **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
   built: per-player fields read by a shared script (7.1), and a shared script's reads of a player's tracking. When
   they land, they set the flag, or are listed in `reads`.

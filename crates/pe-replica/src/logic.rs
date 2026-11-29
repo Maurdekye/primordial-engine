@@ -66,6 +66,9 @@ pub struct StageWorld<'a> {
     /// The assets the world's state marks faulted (logic.md 3.6): they do not run.
     pub faulted: &'a BTreeSet<AssetId>,
     pub check: &'a RowCheck<'a>,
+    /// The world's side of the physical commands (pe-world `StageActs`; world-model.md 7.9). None: a script that gives
+    /// one faults.
+    pub acts: Option<&'a pe_world::acts::StageActs>,
 }
 
 /// An event a script emitted (logic.md 3.2), for the frame's effects.
@@ -172,7 +175,8 @@ fn run_fixture_stage(
     let guard = |_: ObjectId| false;
     let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
     let frame = store.frame();
-    let world = StageWorld { frame, line: fx.line, rate_hz: fx.rate_hz, guard: &guard, faulted, check: &check };
+    let world =
+        StageWorld { frame, line: fx.line, rate_hz: fx.rate_hz, guard: &guard, faulted, check: &check, acts: None };
     r.run_stage(stage, &fx.scripts, store, &world)
 }
 

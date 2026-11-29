@@ -53,6 +53,11 @@ pub struct Footprint {
     /// What a script commit's re-key did (7.9): the objects, the row count and the fields zeroed or dropped. Always
     /// `None` for an entry since logic.md 6.2a: the re-key happens at activation, and [`World::end_frame`] reports it.
     pub rekey: Option<RekeyReport>,
+    /// Velocities a logic stage gave (7.9's `set_velocity` and a copy's launch), one per body, in id order: each live,
+    /// dynamic and still there at the stage's end.
+    pub velocities: Vec<crate::acts::Launch>,
+    /// Player bodies a logic stage placed (8.2's `place_player`), in order, each once.
+    pub placed: Vec<ObjectId>,
 }
 
 /// An applied throw (8.1): the velocity its author's hand gave the object as it let go, in the world frame, `linear`

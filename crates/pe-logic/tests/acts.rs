@@ -1,0 +1,360 @@
+//! A script's physical commands through the runner (world-model.md 7.9; logic.md 3.3), with `tests/scripts/cannon`
+//! over a store with pe-world's components and pe-world's side (`StageActs`): a copy's ids and tag, the velocities and
+//! places reported, a refusal that leaves the script running, a fault for a wrong-kind target, the velocity limits,
+//! the flags byte, fail-closed without a world, and a `Transform` write on a held object refused, not a fault.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use pe_core::{Frame, Hash, LineId, MemberKey, ObjectId, Offset, Pos};
+use pe_logic::run::{self, EngineComponent, Loaded, Logic, Refused, RunSettings, StageCtx, StageReport};
+use pe_logic::runtime::{self, Fault, Script, Settings};
+use pe_sdk::layout::Stage;
+use pe_sim::{ComponentDesc, ComponentId, SimStore, Transform};
+use pe_world::BlobRef;
+use pe_world::acts::{Launch, StageActs};
+use pe_world::components::{Body, Name, Player, Shape, body_kind, engine_registry, shape_kind};
+
+const KEY: Hash = Hash([11; 32]);
+const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
+const ENGINE: &[EngineComponent<'static>] =
+    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+
+fn big_stack(f: impl FnOnce() + Send + 'static) {
+    let s = Settings::default();
+    std::thread::Builder::new().stack_size(s.thread_stack()).spawn(f).unwrap().join().unwrap();
+}
+
+fn cannon() -> &'static [u8] {
+    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("scripts").join("cannon");
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+        pe_logic::build::build(
+            &pe_logic::build::Toolchain::current().unwrap(),
+            &dir,
+            &pe_logic::build::engine_sdk(),
+            &target,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+fn oid(n: u128) -> ObjectId {
+    ObjectId::from_u128(n)
+}
+
+fn pos(x: f64, y: f64, z: f64) -> Pos {
+    Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range")
+}
+
+const FOLDER: u128 = 10;
+const BALL: u128 = 11;
+const LIVE: u128 = 20;
+const UNTAGGED: u128 = 21;
+const BODY: u128 = 30;
+const SHOOTER: u128 = 40;
+const NUDGED: u128 = 50;
+
+struct World {
+    store: SimStore,
+    logic: Logic,
+    names: Vec<String>,
+    ids: Vec<ComponentId>,
+    line: LineId,
+}
+
+/// An order row: kind, pad, target, at, linear, angular.
+fn order(kind: u32, target: ObjectId, at: Pos, linear: [f32; 3], angular: [f32; 3]) -> Vec<u8> {
+    let mut b = kind.to_le_bytes().to_vec();
+    b.extend([0u8; 4]);
+    let v = target.to_u128();
+    b.extend(((v >> 64) as u64).to_le_bytes());
+    b.extend((v as u64).to_le_bytes());
+    // A `Pos`'s row: the chunk then the offset in it, as a root `Transform` splits it.
+    let t = Transform::at(at);
+    for k in 0..3 {
+        b.extend(t.chunk[k].to_le_bytes());
+    }
+    for k in 0..3 {
+        b.extend(t.pos[k].to_le_bytes());
+    }
+    for x in linear.iter().chain(&angular) {
+        b.extend(x.to_le_bytes());
+    }
+    b
+}
+
+impl World {
+    /// A template folder (10) holding a dynamic ball (11), a tagged live ball (20), an untagged one (21), a player body
+    /// (30), the shooter (40, tagged, no order yet) and a tagged object the `nudge` system moves (50).
+    fn new() -> World {
+        let s = Settings::default();
+        let e = runtime::engine(&s).unwrap();
+        let script = Script::load(&e, s, cannon()).unwrap_or_else(|e| panic!("{e}"));
+        let m = run::read_manifest(&script).unwrap();
+        let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+        let ids: Vec<ComponentId> =
+            (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
+        let mut registry = engine_registry();
+        registry.register(ComponentDesc::new(TAG, "pe.tag", Vec::new()).unwrap()).unwrap();
+        for (c, &id) in own.iter().zip(&ids) {
+            registry.register(run::component_desc(c, id).unwrap()).unwrap();
+        }
+        let names = own.iter().map(|c| c.name.clone()).collect();
+        let mut store = SimStore::new(Arc::new(registry), 0x5eed);
+        pe_world::components::register_player(&mut store);
+        let dynamic = Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() };
+        let sphere = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        store.create(oid(FOLDER)).unwrap();
+        store.insert(oid(FOLDER), Transform::at(pos(0.0, -50.0, 0.0))).unwrap();
+        store.insert(oid(FOLDER), Name { text: BlobRef::of(pe_world::templates::FOLDER.as_bytes()) }).unwrap();
+        store.create(oid(BALL)).unwrap();
+        store.set_parent(oid(BALL), Some(oid(FOLDER)), None).unwrap();
+        store.insert(oid(BALL), Transform::local([1.0, 0.0, 0.0])).unwrap();
+        store.insert(oid(BALL), dynamic).unwrap();
+        store.insert(oid(BALL), sphere).unwrap();
+        for (n, tagged) in [(LIVE, true), (UNTAGGED, false)] {
+            store.create(oid(n)).unwrap();
+            store.insert(oid(n), Transform::at(pos(n as f64, 1.0, 0.0))).unwrap();
+            store.insert(oid(n), dynamic).unwrap();
+            store.insert(oid(n), sphere).unwrap();
+            if tagged {
+                store.insert_raw(TAG, oid(n), &[]).unwrap();
+            }
+        }
+        store.create(oid(BODY)).unwrap();
+        store.insert(oid(BODY), Transform::at(pos(0.0, 0.0, 5.0))).unwrap();
+        store.insert(oid(BODY), Player { owner: MemberKey([5; 32]), ..Player::default() }).unwrap();
+        store.insert_raw(TAG, oid(BODY), &[]).unwrap();
+        for n in [SHOOTER, NUDGED] {
+            store.create(oid(n)).unwrap();
+            store.insert(oid(n), Transform::at(pos(0.0, 0.0, -(n as f64)))).unwrap();
+            store.insert_raw(TAG, oid(n), &[]).unwrap();
+        }
+        let loaded =
+            Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, store.registry()).unwrap_or_else(|e| panic!("{e}"));
+        let mut logic = Logic::new(RunSettings::default());
+        logic.insert(loaded);
+        let mut w = World { store, logic, names, ids, line: LineId::origin() };
+        let by = w.id("Nudge");
+        w.store.insert_raw(by, oid(NUDGED), &1.0f32.to_le_bytes()).unwrap();
+        w
+    }
+
+    fn id(&self, name: &str) -> ComponentId {
+        self.ids[self.names.iter().position(|n| n == name).unwrap()]
+    }
+
+    /// Give the shooter this order through the system `system` binds (Order, CreatesOnly or PhysicsOnly).
+    fn order(&mut self, system: &str, row: Vec<u8>) {
+        for c in ["Order", "CreatesOnly", "PhysicsOnly"] {
+            let _ = self.store.remove_raw(self.id(c), oid(SHOOTER));
+        }
+        let c = self.id(system);
+        self.store.insert_raw(c, oid(SHOOTER), &row).unwrap();
+    }
+
+    /// The pre-physics stage of frame `f` with the world's side and `held` held; `acts: false` gives none.
+    fn frame(&mut self, f: u64, held: &[ObjectId], acts: bool) -> StageReport {
+        self.store.set_frame(Frame(f));
+        let side = StageActs { held: held.iter().copied().collect(), shape_limit: 1000, ..StageActs::default() };
+        let guard = |o: ObjectId| held.contains(&o);
+        let none = BTreeSet::new();
+        let mut ctx = StageCtx::new(self.line, 60, Stage::PrePhysics, &none);
+        ctx.guard = Some(&guard);
+        ctx.validate = Some(&|_, _, _| Ok(()));
+        ctx.acts = acts.then_some(&side);
+        self.logic.run_stage(&mut self.store, &mut ctx)
+    }
+}
+
+fn faulted(r: &StageReport, why: &str) -> bool {
+    r.faults.iter().any(|f| matches!(&f.fault, Fault::BadCommand(m) if m.contains(why)))
+}
+
+const STILL: [f32; 3] = [0.0; 3];
+
+#[test]
+fn a_copy_takes_the_spawner_count_and_the_tag_and_reports_its_launch() {
+    big_stack(|| {
+        let mut w = World::new();
+        w.order("Order", order(1, oid(BALL), pos(3.0, 2.0, 1.0), [0.0, 0.0, -8.0], [0.0, 2.0, 0.0]));
+        let r = w.frame(1, &[], true);
+        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        let id = ObjectId::spawned(w.line, oid(SHOOTER), Frame(1), 0);
+        assert_eq!(r.copied, vec![id]);
+        assert!(w.store.get_raw(TAG, id).is_some(), "the copy carries the script's tag");
+        assert_eq!(r.launched, vec![Launch { object: id, linear: [0.0, 0.0, -8.0], angular: [0.0, 2.0, 0.0] }]);
+        assert_eq!((w.store.world_transform(id).unwrap().pos - pos(3.0, 2.0, 1.0)).0, [0.0; 3]);
+    });
+}
+
+#[test]
+fn a_velocity_and_a_place_are_reported_and_a_refusal_leaves_the_script_running() {
+    big_stack(|| {
+        let mut w = World::new();
+        w.order("Order", order(2, oid(LIVE), pos(0.0, 0.0, 0.0), [1.0, 2.0, 3.0], STILL));
+        let r = w.frame(1, &[], true);
+        assert_eq!(r.launched, vec![Launch { object: oid(LIVE), linear: [1.0, 2.0, 3.0], angular: STILL }]);
+        let r = w.frame(2, &[oid(LIVE)], true);
+        assert!(r.faults.is_empty() && r.launched.is_empty(), "held: {r:?}");
+        assert!(matches!(r.refused.as_slice(), [(o, Refused::Command(_))] if *o == oid(LIVE)));
+        w.order("Order", order(2, oid(999), pos(0.0, 0.0, 0.0), [1.0, 0.0, 0.0], STILL));
+        let r = w.frame(3, &[], true);
+        assert!(r.faults.is_empty() && r.refused.len() == 1, "gone: {r:?}");
+        w.order("Order", order(3, oid(BODY), pos(4.0, 1.0, -2.0), STILL, STILL));
+        let r = w.frame(4, &[], true);
+        assert_eq!(r.placed, vec![oid(BODY)]);
+        assert_eq!((w.store.world_transform(oid(BODY)).unwrap().pos - pos(4.0, 1.0, -2.0)).0, [0.0; 3]);
+        w.order("Order", order(3, oid(999), pos(4.0, 1.0, -2.0), STILL, STILL));
+        let r = w.frame(5, &[], true);
+        assert!(r.faults.is_empty() && r.refused.len() == 1 && r.placed.is_empty(), "gone: {r:?}");
+    });
+}
+
+/// Re-solve step 4's reach (logic.md 3.5a): a command's target, and every id a copy draws, is touched; a copy reads
+/// its source with its subtree and ancestors, and sets `reads_other` (the shape limit counts the whole world).
+#[test]
+fn each_command_reports_what_it_touched_and_read() {
+    big_stack(|| {
+        let mut w = World::new();
+        let touch = |r: &StageReport| {
+            assert_eq!(r.touches.len(), 1, "one script: {:?}", r.touches);
+            r.touches[0].clone()
+        };
+        w.order("Order", order(1, oid(BALL), pos(3.0, 2.0, 1.0), STILL, STILL));
+        let t = touch(&w.frame(1, &[], true));
+        let id = ObjectId::spawned(w.line, oid(SHOOTER), Frame(1), 0);
+        assert!(t.touched.contains(&id) && t.touched.contains(&oid(SHOOTER)), "the copy and its spawner: {t:?}");
+        assert!(t.reads.contains(&oid(BALL)) && t.reads.contains(&oid(FOLDER)), "the source and its folder: {t:?}");
+        assert!(t.reads_other, "a copy reads the world's shape count");
+        for (kind, target, held) in
+            [(2, LIVE, false), (2, LIVE, true), (2, 999, false), (3, BODY, false), (3, 999, false)]
+        {
+            let mut w = World::new();
+            w.order("Order", order(kind, oid(target), pos(0.0, 0.0, 0.0), STILL, STILL));
+            let held = if held { vec![oid(target)] } else { vec![] };
+            let t = touch(&w.frame(1, &held, true));
+            assert!(t.touched.contains(&oid(target)), "kind {kind}, target {target}, held {held:?}: {t:?}");
+            assert!(!t.reads_other, "kind {kind}: no other object read");
+        }
+    });
+}
+
+#[test]
+fn an_untagged_or_wrong_kind_target_faults() {
+    big_stack(|| {
+        let cases = [
+            (order(2, oid(UNTAGGED), pos(0.0, 0.0, 0.0), [1.0, 0.0, 0.0], STILL), "tag"),
+            (order(2, oid(BODY), pos(0.0, 0.0, 0.0), [1.0, 0.0, 0.0], STILL), "no Body"),
+            (order(3, oid(LIVE), pos(0.0, 0.0, 0.0), STILL, STILL), "not a player body"),
+            (order(1, oid(FOLDER), pos(0.0, 0.0, 0.0), STILL, STILL), "marker"),
+        ];
+        for (row, why) in cases {
+            let mut w = World::new();
+            w.order("Order", row);
+            let r = w.frame(1, &[], true);
+            assert!(faulted(&r, why), "{why}: {:?}", r.faults);
+            assert!(r.copied.is_empty() && r.launched.is_empty() && r.placed.is_empty());
+        }
+    });
+}
+
+#[test]
+fn a_velocity_past_the_limits_faults_and_nothing_is_clamped() {
+    big_stack(|| {
+        // A row can't hold a non-finite float, so the script makes the launch's z NaN (1) or infinite (2).
+        let cases: [([f32; 3], [f32; 3], u32, &str); 4] = [
+            ([401.0, 0.0, 0.0], STILL, 0, "faster"),
+            (STILL, STILL, 1, "not finite"),
+            (STILL, [0.0, 48.0, 0.0], 0, "eighth"),
+            (STILL, STILL, 2, "not finite"),
+        ];
+        for (linear, angular, poison, why) in cases {
+            for kind in [1, 2] {
+                let target = if kind == 1 { BALL } else { LIVE };
+                let mut w = World::new();
+                w.order("Order", order(kind | poison << 8, oid(target), pos(0.0, 1.0, 0.0), linear, angular));
+                let r = w.frame(1, &[], true);
+                assert!(faulted(&r, why), "{kind} {why}: {:?}", r.faults);
+            }
+        }
+        let mut w = World::new();
+        w.order("Order", order(2, oid(LIVE), pos(0.0, 0.0, 0.0), [399.0, 0.0, 0.0], [0.0, 47.0, 0.0]));
+        assert!(w.frame(1, &[], true).faults.is_empty(), "just inside both limits at 60 Hz");
+    });
+}
+
+#[test]
+fn each_command_needs_its_flag_and_a_world() {
+    big_stack(|| {
+        let copy = || order(1, oid(BALL), pos(0.0, 1.0, 0.0), STILL, STILL);
+        let velocity = || order(2, oid(LIVE), pos(0.0, 0.0, 0.0), [1.0, 0.0, 0.0], STILL);
+        let place = || order(3, oid(BODY), pos(0.0, 0.0, 0.0), STILL, STILL);
+        for (system, row, ok) in [
+            ("CreatesOnly", copy(), true),
+            ("CreatesOnly", velocity(), false),
+            ("CreatesOnly", place(), false),
+            ("PhysicsOnly", copy(), false),
+            ("PhysicsOnly", velocity(), true),
+            ("PhysicsOnly", place(), true),
+        ] {
+            let mut w = World::new();
+            w.order(system, row);
+            let r = w.frame(1, &[], true);
+            assert_eq!(r.faults.is_empty(), ok, "{system}: {:?}", r.faults);
+            if !ok {
+                assert!(faulted(&r, "does not declare"), "{system}: {:?}", r.faults);
+            }
+        }
+        let mut w = World::new();
+        w.order("Order", velocity());
+        assert!(faulted(&w.frame(1, &[], false), "no world"), "fail closed without StageCtx::acts");
+    });
+}
+
+#[test]
+fn a_transform_write_on_a_held_object_is_refused_not_a_fault() {
+    big_stack(|| {
+        let mut w = World::new();
+        let x = |w: &World| (w.store.world_transform(oid(NUDGED)).unwrap().pos - Pos::ORIGIN).0[0];
+        let r = w.frame(1, &[oid(NUDGED)], true);
+        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert_eq!(r.refused, vec![(oid(NUDGED), Refused::Guarded(oid(NUDGED)))]);
+        assert_eq!(x(&w), 0.0, "the holder's pose wins");
+        let r = w.frame(2, &[], true);
+        assert!(r.faults.is_empty() && r.refused.is_empty());
+        assert_eq!(x(&w), 1.0, "let go, the script moves it again: it never faulted");
+    });
+}
+
+#[test]
+fn the_flags_byte_decodes_both_bits_and_refuses_any_other() {
+    use pe_sdk::layout::{Access, Stage as S};
+    use pe_sdk::manifest::{SystemInfo, encode};
+    let sys = SystemInfo {
+        name: "s",
+        stage: S::PrePhysics,
+        bound: &[],
+        reads_other: &[],
+        emits: &[],
+        creates: true,
+        physics: true,
+    };
+    let mut buf = [0u8; 256];
+    let len = encode(&mut buf, 0, (0, 16), &[], &[sys]).unwrap();
+    let m = pe_logic::manifest::decode(&buf[..len]).unwrap();
+    assert!(m.systems[0].creates && m.systems[0].physics);
+    // magic, abi, sdk, addr, cap, component count, system count, then the name (u32 length and "s") and the stage.
+    let flags = 4 * 7 + 4 + 1 + 1;
+    assert_eq!(buf[flags], 3);
+    buf[flags] = 1;
+    let m = pe_logic::manifest::decode(&buf[..len]).unwrap();
+    assert!(m.systems[0].creates && !m.systems[0].physics, "a manifest from before physics decodes as it did");
+    buf[flags] = 4;
+    assert!(pe_logic::manifest::decode(&buf[..len]).is_err(), "an unknown bit refuses the manifest");
+    let _ = Access::Read;
+}

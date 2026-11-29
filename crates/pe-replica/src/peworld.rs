@@ -472,8 +472,8 @@ impl WorldModel for PeWorld {
         }
         let (line, rate_hz) = (self.world.line(), self.world.rate().hz());
         let before = self.world.clone();
-        let mut out = self.world.logic_stage(|store, guard, faulted, check| {
-            let world = StageWorld { frame, line, rate_hz, guard, faulted, check };
+        let mut out = self.world.logic_stage(|store, guard, faulted, check, acts| {
+            let world = StageWorld { frame, line, rate_hz, guard, faulted, check, acts: Some(acts) };
             runner.run_stage(stage, &scripts, store, &world)
         });
         let mut footprint = self.world.after_logic(frame, &out.report);
@@ -1039,6 +1039,16 @@ fn effects(before: &World, after: &World, footprint: &Footprint, shapes: &BlobSh
             }
             (Ok(None), Ok(None)) | (Err(_), Ok(None) | Err(_)) => {}
         }
+    }
+    // A logic stage's velocities (world-model.md 7.9), each after its body's own change, so a body created or rebuilt
+    // in the same stage takes it (a rebuild makes a body at rest); and its placed players (8.2), which have no `Body`.
+    // `changed` stays in id order: the sort is stable, so one body's changes keep their order (@vdw-physics).
+    if !footprint.velocities.is_empty() || !footprint.placed.is_empty() {
+        for v in &footprint.velocities {
+            changed.push((v.object, Change::Velocity { linear: v.linear, angular: v.angular }));
+        }
+        changed.extend(footprint.placed.iter().map(|&b| (b, Change::Placed)));
+        changed.sort_by_key(|&(id, _)| id);
     }
     let pushes = footprint.pushes.iter().map(|p| PushFx { object: p.object, impulse: p.impulse, at: p.at }).collect();
     let throws =

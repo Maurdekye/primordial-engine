@@ -2148,9 +2148,55 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
 - **Writes.** A script writes its own components and the engine components marked "scripts may write" in 3.2, only
   on objects carrying its tag; the owner's consent to the tag covers the writes, on protected objects they own too. Each written engine row passes `World::check_script_row(component, object, bytes)`, which runs
   the edit path's per-row checks with no author: row validity (`Light`'s angles, `Transform`'s range and
-  normalisation, field rules) and a held object's pose (`Held`). A refusal faults the script's call (the runner's
-  `InvalidRow`, code 11), never clamps. pe-world exports the table of engine components a script may name: the
+  normalisation, field rules). A refusal faults the script's call (the runner's
+  `InvalidRow`, code 11), never clamps. **A `Transform` write on a held object is refused, not a fault** (D3,
+  @coordinator-opus): the holder's pose wins, the row keeps its value, the runner reports it, and the script runs on,
+  since a script can't see holds and a fault would let any player kill it by grabbing. pe-world exports the table of
+  engine components a script may name: the
   manifest name (`pe.Transform`, `pe.Light`, `pe.Appearance`, and the read-only ones), the id and the mark.
+- **Physical commands** (G2, G3 of the tower world, v0.1.2; @ticket:primordial-engine/tower-gaps-g2-g3-logic-places-bodies-seat-return;
+  @coordinator-opus's rulings after @fable-reviewer, agreed with @world-model and @vdw-physics). A script places
+  bodies and makes physical objects only through three commands, never by writing `Body`, `Shape`, `BodyState` or a
+  player body's rows. Each goes through the world's side, `pe_world::acts::StageActs`, which takes its sets when the
+  stage starts and keeps every effect in the store, so a faulting call undoes them with the rest (9.2a).
+  - **Refused or faulted** (D3). A target or source that no longer exists (a leaver's body, a destroyed
+    cannonball), a held target, a live source, and a copy past the world's limits are **refused**: the command does
+    nothing, the runner reports it (`StageReport::refused`) and the script runs on, so a disconnect or a grab never
+    kills a game script. A target that exists but is the wrong kind **faults** the call (`BadCommand`, code 12).
+  - **`copy(source, at, rot, linear, angular)`** (a `creates` command) copies `source` and everything beneath it as
+    a new root at `at`, turned by `rot` (a unit quaternion within 1e-3, else a fault; nothing is normalised). The
+    root's `Transform` is the new pose with the source's world scale; every other object keeps its local
+    `Transform`. **The copy carries the source whole**: every row the edit `Copy` copies (7.1), other scripts' tags
+    and components included, `ObjectRef` fields verbatim, less `Node` and `BodyState`. As with the edit `Copy`, its
+    per-player field-mode rows (which live outside the store) are not copied; copying them for both is later. The
+    copying script's tag is added to every copied object, so the script can destroy the copy. Its `SimSize` is the
+    source's (not 3.5's spawner rule). The ids are `ObjectId::spawned(line, row's object, frame, n)` from the same
+    per-spawner count as a create's, one per object in subtree order; an id already taken, or with a tombstone (as
+    for the edit `Copy`), refuses the copy. A refused copy still uses its ids: the count only grows, so the next
+    create's ids don't depend on whether an earlier copy was refused.
+    Every dynamic body of the copy starts with `linear` (m/s) and `angular` (rad/s), world frame; **angular is per
+    body**: each copied body spins about its own centre of mass.
+    - **Its source, for now, is inert** (under a template folder or a `Folder`, 7.1): a live source is refused. That
+      is a v0.1.2 limit, not the contract: copying any object comes later (the parity principle).
+    - **A copy never makes a marker** (@world-model): the set of inert objects is fixed for a stage, and the destroy
+      guard relies on it. A source that is a template folder's root, or whose subtree (itself included) holds a
+      `Folder` row, faults. So does a source named as a template folder: its copy would be a root of that name.
+      (Only the copy's root becomes a root, so a name further down makes no marker.)
+    - A source whose subtree holds a `Hand`, `Player`, `Protection` or `Limits` row faults. For `Protection` this is
+      deliberately stricter than 7.8, which lets the owner copy: a script has no owner identity. A copied `Limits`
+      row could change the world's limits, which only an admin may (7.1).
+    - More than `MAX_COPY` (4,096) objects faults (host work fuel doesn't meter); past the world's shape limit is
+      refused.
+  - **`set_velocity(object, linear, angular)`** (a `physics` command) sets a body's velocity at its centre of mass,
+    world frame. The object must carry the script's tag and be a live dynamic body (else a fault); gone or held is
+    refused.
+  - **The velocity limits**, for both: finite, at most 400 m/s (box3d-fork's `maximum_linear_speed`, as a throw's,
+    8.1) and at most an eighth of a turn per frame; past them the call faults, nothing is clamped.
+  - **`place_player(body, feet)`** (a `physics` command) puts a player body's feet at `feet`: any player, by any
+    running script (D2; release note: "scripts can move players; whoever can edit a world can commit one", to
+    revisit before v0.2.0 for guests with `EDIT`). The target must have a `Player` row (else a fault); gone is
+    refused. pe-world writes the body's `Transform` (position only) and `Player.prev_feet` as world logic, so the
+    jump adds nothing to a grab's reach slack (`moved`); pe-replica then puts the player there at rest (8.2).
 - **A superseded version's ids** (@chunks-reviewer's M1). An edit that adds or writes a row, or adds a tag, of a
   script component whose asset's current version doesn't list it (an author who resolved names before a commit
   they hadn't received) is refused as `Stale { precondition: OWN_CHECK, current, winner }` with that asset's
@@ -2911,7 +2957,8 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
 - **A body is placed like a hand** (7.5, 7.6; @chunks-reviewer's I1 and M1): no edit writes or removes a `Player`
   row, and none writes a body's `Transform`, `Body` or `Shape`, reparents, deletes, copies or tags it, the owner's
   own edits included. Each is refused `Invalid` naming `Player`. No script writes a body's rows. Only world logic
-  and the mover place a body; a respawn or a teleport is a later logic action. The same holds for the drawn shape,
+  and the mover place a body: the void respawn, and a script's `place_player` (7.9), which is a world-logic command,
+  not a row write. The same holds for the drawn shape,
   whose look (`Appearance`) stays editable, as a hand's is. No edit creates, copies or reparents anything directly
   under a body, so every child of a body is logic's: its hands and its drawn shape. Under a hand is allowed.
 - **`Player`** holds the owner and the newest Move sample: the stick (i8 steps of 1/127 after the dead zone), the
@@ -2925,6 +2972,13 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   - `moved` and `prev_feet`, how far the feet moved over the last frame, at most `MAX_MOVED` (0.5 m [I]: about the
     mover's top speed plus a fall's over one step), so a respawn or a bad mover step can't open a hand's reach
     (`prev_feet` is `pos - ORIGIN`, 4.2).
+- **A placed body** (7.9's `place_player`): pe-replica puts its player at the new feet at rest, as the void
+  respawn does (`players::respawn`: velocity, ground, coyote time and press buffer start over), and its hands follow
+  as from any teleport, a held object with them (past the hand's teleport distance the hold moves with the hand; it
+  is not flung). Its heading is the owner's and doesn't change. **Order in one step:** a place from the pre-physics
+  logic is applied before the moves, the frame's walk then moves the player from there, and the void check runs after
+  the walk, so a place below the void depth is undone by the void respawn in the same step. A place from the
+  post-physics logic takes effect after the step; the next frame's move starts from it.
 - **`Input::Move { body, samples, hold }`** (tag 6): the owner's samples, packed and held like a hand pack (8.1),
   1-16 samples. Sample `j` is what the step reads at `stamp + j`; the last is held `hold` more frames, and after that
   the stick is zero (the body stops, the heading and head stay). Any other member's is refused `NotYourHand`
@@ -3029,7 +3083,7 @@ before physics, physics, logic after physics, events). pe-world gives it the sto
 and records what the runner reports. pe-world never depends on pe-logic.
 
 - **`World::logic_stage(frame, f)`** keeps the stage-start state (a copy-on-write clone of the store, which costs a
-  reference count per column) and calls `f(&mut SimStore, guard, &faulted, check)`, where
+  reference count per column) and calls `f(&mut SimStore, guard, &faulted, check, acts)`, where
   - `guard` names the objects a script may not remove now: those held by anyone (the claims table), and, once the
     owner's lock exists (8.1's agent powers, a later slice), those carrying it. The runner refuses a destroy if any
     object it would **remove** is guarded (an untagged descendant is orphaned, not removed, so it doesn't count:
@@ -3037,7 +3091,9 @@ and records what the runner reports. pe-world never depends on pe-logic.
     after the frame's inputs, so a grab stamped in this frame is already in it; nothing in a stage can hold or lock an
     object, since scripts write neither claims nor `Protection`;
   - `faulted` is the set of asset ids whose modules row has a faulted mark;
-  - `check` is `World::check_script_row` (7.9), for every changed engine row.
+  - `check` is `World::check_script_row` (7.9), for every changed engine row;
+  - `acts` is the world's side of the physical commands (7.9's `StageActs`): the held set and the shape limit,
+    taken when the stage starts.
 - **Destroys are the store's, then tombstoned.** The runner destroys through the store (`SimStore::destroy`, its
   default), because it undoes a refused destroy and every command of a faulting call by restoring the store. It
   reports the objects each surviving destroy removed and orphaned.
@@ -3052,8 +3108,12 @@ and records what the runner reports. pe-world never depends on pe-logic.
   - gives each created object its `SimSize`: 1 m times its spawner's world scale (3.5);
   - sets each faulting asset's faulted mark to `(frame, kind)`. The frame's first fault wins, a mark already set is
     kept, and the modules row's version does not move, so the author's next `base` still matches;
+  - adds every copied object to the created ones, keeping its copied `SimSize` (7.9);
   - returns the physics effects: written `Transform`s of bodies and removed or orphaned bodies, which pe-replica
-    acts on as it does for an edit's footprint.
+    acts on as it does for an edit's footprint; the velocities the stage gave (`Footprint::velocities`: the last per
+    body, only on a live dynamic body still there at the stage's end, in id order), which pe-replica applies after
+    the body's own change (a created or rebuilt body starts at rest; replica `Change::Velocity`); and the placed
+    player bodies (`Footprint::placed`, replica `Change::Placed`).
 - The runner's row writes and its restores mark leaf caches stale through pe-sim (6.4), as any write does.
 - **What runs** is pe-replica's to derive from the modules rows of the frame it simulates (@iter-bench): after a commit applies at frame F, or an import replaces the modules table, it builds and binds
   each listed version (`Loaded::bind` with the ids derived from V and the manifest, the tag's id, and the engine

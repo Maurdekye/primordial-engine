@@ -415,6 +415,7 @@ impl ScriptRunner for LogicRunner {
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
         ctx.guard = Some(world.guard);
         ctx.validate = Some(world.check);
+        ctx.acts = world.acts;
         let r = self.logic.run_stage(store, &mut ctx);
         let mut out = StageOutcome { missing, fp_resets: r.fp_resets, ..StageOutcome::default() };
         self.faults.retain(|a, _| world.faulted.contains(a));
@@ -430,6 +431,9 @@ impl ScriptRunner for LogicRunner {
         out.report.removed = r.removed;
         out.report.orphaned = r.orphaned;
         out.report.written = r.written;
+        out.report.copied = r.copied;
+        out.report.launched = r.launched;
+        out.report.placed = r.placed;
         out.report.scripts = (r.touches.into_iter())
             .map(|t| ScriptTouch { script: t.script.0, reads_other: t.reads_other, touched: t.touched, reads: t.reads })
             .collect();

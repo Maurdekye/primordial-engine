@@ -483,6 +483,13 @@ pub struct LogicReport {
     pub written: Vec<(ComponentId, ObjectId)>,
     /// Faulting assets with their fault's code, in order.
     pub faults: Vec<(AssetId, u8)>,
+    /// Every object the copies made (7.9), in order: unlike a create's, its `SimSize` is the source's.
+    pub copied: Vec<ObjectId>,
+    /// Velocities the stage gave, in order: each `set_velocity`, and each copied object with its copy's launch (only
+    /// those with a dynamic body take it).
+    pub launched: Vec<crate::acts::Launch>,
+    /// Player bodies placed (8.2), in order.
+    pub placed: Vec<ObjectId>,
     /// What each script of the stage touched and read, for re-solve step 4's reach: in the order the scripts ran,
     /// one per script that is bound to some object (faulted and skipped ones included).
     pub scripts: Vec<ScriptTouch>,
@@ -491,8 +498,9 @@ pub struct LogicReport {
 /// Adds to each of `report.scripts`' reads what [`World::after_logic`] reads for the script's commands, from the
 /// stage-start store `start` and the store after the stage `end`: the ancestors of each spawner of an object it
 /// created (the new object's `SimSize`), and the stage-start parent of each object it removed, with that parent's
-/// children (the tombstone's place). Then each script's reads are sorted, deduplicated and kept apart from its
-/// touched objects.
+/// children (the tombstone's place); and the ancestors of each object it gave a velocity or placed (whether it is
+/// inert, a template's, 7.9). Then each script's reads are sorted, deduplicated and kept apart from its touched
+/// objects.
 pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
     for t in &mut report.scripts {
         let mut reads: BTreeSet<ObjectId> = t.reads.iter().copied().collect();
@@ -500,6 +508,16 @@ pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
         for (id, spawner) in &report.created {
             if has(id) {
                 let mut at = end.parent(*spawner);
+                while let Some(p) = at {
+                    reads.insert(p);
+                    at = end.parent(p);
+                }
+            }
+        }
+        let moved = report.launched.iter().map(|l| &l.object).chain(&report.placed);
+        for o in moved {
+            if has(o) {
+                let mut at = end.parent(*o);
                 while let Some(p) = at {
                     reads.insert(p);
                     at = end.parent(p);
@@ -801,8 +819,8 @@ impl World {
     }
 
     /// Runs one logic stage (9.2a): keeps the stage-start state, then calls `f` with the store, the guard (objects a
-    /// script may not remove: held ones), the faulted assets and the row check. pe-replica builds pe-logic's
-    /// `StageCtx` from them and returns the runner's report through `f`.
+    /// script may not remove: held ones), the faulted assets, the row check and the world's side of the physical
+    /// commands (7.9). pe-replica builds pe-logic's `StageCtx` from them and returns the runner's report through `f`.
     pub fn logic_stage<R>(
         &mut self,
         f: impl FnOnce(
@@ -810,15 +828,21 @@ impl World {
             &dyn Fn(ObjectId) -> bool,
             &BTreeSet<AssetId>,
             &dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String>,
+            &crate::acts::StageActs,
         ) -> R,
     ) -> R {
         self.stage_start = Some(self.store.clone());
         let held: BTreeSet<ObjectId> = self.claims.keys().copied().collect();
+        let acts = crate::acts::StageActs {
+            held: held.clone(),
+            shape_limit: self.shape_limit(),
+            tombstones: Arc::clone(&self.tombstones),
+        };
         let guard = move |o: ObjectId| held.contains(&o);
         let faulted: BTreeSet<AssetId> =
             self.modules.iter().filter(|(_, m)| m.faulted.is_some()).map(|(a, _)| *a).collect();
         let check = self.script_row_checker();
-        f(&mut self.store, &guard, &faulted, &check)
+        f(&mut self.store, &guard, &faulted, &check, &acts)
     }
 
     /// Records what a logic stage did (9.2a): tombstones for the removed objects from the stage-start state, `SimSize`
@@ -872,6 +896,27 @@ impl World {
             let metres = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
             let _ = self.store.insert(id, SimSize { metres });
             fp.created.push(id);
+        }
+        // A copy's objects keep the source's `SimSize` (7.9); one copied and removed in this stage is skipped.
+        fp.created.extend(report.copied.iter().filter(|&&id| self.store.exists(id)).copied());
+        // The velocities, for pe-replica: the last one per body, on a live dynamic body that still exists, in id order
+        // (pe-replica orders it after the body's own change).
+        let mut launched: BTreeMap<ObjectId, crate::acts::Launch> = BTreeMap::new();
+        for l in &report.launched {
+            let dynamic =
+                self.store.get::<Body>(l.object).is_some_and(|b| b.kind == crate::components::body_kind::DYNAMIC);
+            if dynamic && !crate::templates::inert_in(&self.store, l.object) {
+                launched.insert(l.object, *l);
+            } else {
+                launched.remove(&l.object);
+            }
+        }
+        fp.velocities = launched.into_values().collect();
+        let mut placed: BTreeSet<ObjectId> = BTreeSet::new();
+        for &b in &report.placed {
+            if self.store.exists(b) && placed.insert(b) {
+                fp.placed.push(b);
+            }
         }
         for &(asset, code) in &report.faults {
             if let Some(m) = self.module_of(&asset)
@@ -929,6 +974,32 @@ mod tests {
         };
         stage_reads(&start, &end, &mut report);
         assert_eq!(report.scripts[0].reads, [o(1), o(2), o(4), o(6), o(9)]);
+        assert_eq!(report.scripts[1].reads, []);
+    }
+
+    /// `stage_reads` adds the ancestors of what a script gave a velocity or placed (whether it is inert, 7.9), and
+    /// nothing for one it didn't touch.
+    #[test]
+    fn stage_reads_add_a_launched_or_placed_objects_ancestors() {
+        let o = ObjectId::from_u128;
+        let mut start = SimStore::new(Arc::new(pe_sim::Registry::new()), 1);
+        for k in 1..=5 {
+            start.create(o(k)).unwrap();
+        }
+        // 1 > 2, launched; 3 > 4, placed; 5 alone.
+        for (child, parent) in [(2, 1), (4, 3)] {
+            start.set_parent(o(child), Some(o(parent)), None).unwrap();
+        }
+        let end = start.clone();
+        let script = |k: u8, touched: Vec<ObjectId>| ScriptTouch { script: [k; 32], touched, ..ScriptTouch::default() };
+        let mut report = LogicReport {
+            launched: vec![crate::acts::Launch { object: o(2), linear: [1.0; 3], angular: [0.0; 3] }],
+            placed: vec![o(4)],
+            scripts: vec![script(1, vec![o(2), o(4)]), script(2, vec![o(5)])],
+            ..LogicReport::default()
+        };
+        stage_reads(&start, &end, &mut report);
+        assert_eq!(report.scripts[0].reads, [o(1), o(3)]);
         assert_eq!(report.scripts[1].reads, []);
     }
 

@@ -32,8 +32,14 @@ pub enum Change {
     Rebuilt,
     /// An edit set its `Transform` (a teleport): exactly the new pose, velocities kept, awake, history reset.
     Teleported,
-    /// An edit op set its velocity.
+    /// A logic stage set its velocity (world-model.md 7.9's `set_velocity`, or a copy's launch), in m/s at its centre
+    /// of mass and rad/s about it, world frame: after the body's own `Created`, `Rebuilt` or `Teleported` in the same
+    /// change set, if it has one.
     Velocity { linear: [f32; 3], angular: [f32; 3] },
+    /// A logic stage placed this player body (world-model.md 8.2's `place_player`): its player is put at the row's
+    /// feet, at rest, as from the void respawn ([`crate::players::respawn`]). A player body has no `Body` row, so
+    /// `Teleported` can't say it.
+    Placed,
     /// Reparented: its world pose is kept, and nothing changes in the physics, unless it is static and an ancestor
     /// moved it (then `Rebuilt`).
     Reparented,
@@ -64,7 +70,8 @@ pub struct ThrowFx {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Effects {
     /// In id order, at most one per object, except `Rebuilt` then `Teleported` for a body whose shapes or fields
-    /// and whose world pose an entry both changed: a rebuild keeps a moving body's physics pose.
+    /// and whose world pose an entry both changed (a rebuild keeps a moving body's physics pose), and a logic stage's
+    /// `Velocity` after the body's own change (a created or rebuilt body starts at rest).
     pub changed: Vec<(ObjectId, Change)>,
     pub pushes: Vec<PushFx>,
     /// The holder's throws, in op order (world-model.md 8.1).

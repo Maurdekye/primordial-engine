@@ -1426,6 +1426,7 @@ mod lamp {
                 guard: &guard,
                 faulted: &faulted,
                 check: &check,
+                acts: None,
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -1675,6 +1676,7 @@ mod lamp {
                 guard: &guard,
                 faulted: &faulted,
                 check: &check,
+                acts: None,
             };
             assert!(inbox.load(b"not a module").is_err());
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world(0));
@@ -1710,6 +1712,7 @@ mod lamp {
                 guard: &guard,
                 faulted: &faulted,
                 check: &check,
+                acts: None,
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -1831,6 +1834,7 @@ mod lamp {
                 guard: &guard,
                 faulted: &faulted,
                 check: &check,
+                acts: None,
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -1882,6 +1886,7 @@ mod lamp {
                 guard: &guard,
                 faulted: &faulted,
                 check: &check,
+                acts: None,
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);

@@ -6,7 +6,7 @@
 pub const MANIFEST_MAGIC: [u8; 4] = *b"PEM1";
 
 /// pe-sdk's version, recorded in the manifest and pinned under the SDK hash in `CommitScript`.
-pub const SDK_VERSION: u32 = 1;
+pub const SDK_VERSION: u32 = 2;
 
 /// The most components one system may bind.
 pub const MAX_BOUND: usize = 8;
@@ -204,7 +204,33 @@ pub enum Command {
     /// Payload: the emitting row's index in the batch (u32), the event type's index in the system's `emits` list
     /// (u32), then its bytes.
     Emit = 3,
+    /// Copy an object's subtree as a new root (a `creates` command; world-model.md 7.9). Payload: the copying row's
+    /// index in the batch (u32, which names the spawner the new ids derive from), 4 zero bytes, the source's id (16),
+    /// the new root's position (a `Pos`'s row: chunk `[i64; 3]` then local `[f64; 3]`), its rotation (`[f32; 4]`, a
+    /// unit quaternion `[x, y, z, w]`), then the linear (m/s) and angular (rad/s) velocity every dynamic body of the
+    /// copy starts with (`[f32; 3]` each, world frame; angular about each body's own centre of mass). [`COPY_LEN`]
+    /// bytes.
+    Copy = 4,
+    /// Set an existing dynamic body's velocity (a `physics` command). Payload: the object's id (16), then its linear
+    /// (m/s) and angular (rad/s) velocity (`[f32; 3]` each, world frame, at its centre of mass). [`VELOCITY_LEN`]
+    /// bytes.
+    SetVelocity = 5,
+    /// Put a player body's feet at a position, at rest (a `physics` command; world-model.md 8.2). Payload: the
+    /// body's id (16), then the feet's position (a `Pos`'s row). [`PLACE_LEN`] bytes.
+    PlacePlayer = 6,
 }
+
+/// The payload length of a [`Command::Copy`] record.
+pub const COPY_LEN: usize = 8 + 16 + 48 + 16 + 12 + 12;
+/// The payload length of a [`Command::SetVelocity`] record.
+pub const VELOCITY_LEN: usize = 16 + 12 + 12;
+/// The payload length of a [`Command::PlacePlayer`] record.
+pub const PLACE_LEN: usize = 16 + 48;
+
+/// A system's flags byte in the manifest (logic.md 3.2): bit 0 `creates` (create, destroy and copy), bit 1 `physics`
+/// (set a velocity, place a player). A manifest from before `physics` has 0 or 1 there, so it decodes unchanged.
+pub const FLAG_CREATES: u8 = 1;
+pub const FLAG_PHYSICS: u8 = 2;
 
 pub const COMMAND_HEADER: usize = 8;
 

@@ -1220,12 +1220,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// One logic stage (crate::logic): the runner over the world's scripts, then the physics effects of what they
     /// changed, acted on as an entry's are. Only a live step adds to the script counts.
-    /// A reconcile of `changed` as the shadow replays it: the changes and the world model's body rows now.
+    /// A reconcile of `changed` as the shadow replays it: the changes and the world model's body rows now, with a
+    /// placed player body's feet.
     fn shadow_reconcile(&self, changed: &[(ObjectId, crate::world::Change)]) -> reach_probe::ShadowOp {
         let rows = changed.iter().map(|&(id, _)| (id, self.world.body(id))).collect();
+        let feet = (changed.iter())
+            .filter(|(_, c)| matches!(c, crate::world::Change::Placed))
+            .filter_map(|&(id, _)| Some((id, bodies::BodyRows::player_feet(&self.world, id)?)))
+            .collect();
         reach_probe::ShadowOp::Reconcile(Arc::new(reach_probe::ShadowReconcile {
             changed: changed.to_vec(),
-            rows: bodies::RecordedRows(rows),
+            rows: bodies::RecordedRows { rows, feet },
         }))
     }
 

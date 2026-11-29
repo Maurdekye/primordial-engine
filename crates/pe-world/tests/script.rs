@@ -384,8 +384,9 @@ fn the_logic_hooks_guard_check_tombstone_size_and_fault() {
     f.w.set_claim(oid(200), Claim { hand: oid(HAND), member: kb, since: Frame(0), until: Frame(1000) }).unwrap();
     let spawned = oid(300);
     let before = f.w.root();
-    f.w.logic_stage(|store, guard, faulted, check| {
+    f.w.logic_stage(|store, guard, faulted, check, acts| {
         assert!(guard(oid(200)) && !guard(oid(LAMP)), "held objects are guarded");
+        assert!(acts.held.contains(&oid(200)) && !acts.held.contains(&oid(LAMP)), "and held for the physical commands");
         assert!(faulted.is_empty());
         let t = bytemuck::bytes_of(&Transform::at(Pos::ORIGIN)).to_vec();
         assert!(check(ComponentId::TRANSFORM, oid(LAMP), &t).is_ok());
@@ -405,7 +406,7 @@ fn the_logic_hooks_guard_check_tombstone_size_and_fault() {
         orphaned: vec![],
         written: vec![],
         faults: vec![(asset(), 1)],
-        scripts: vec![],
+        ..LogicReport::default()
     };
     let fp = f.w.after_logic(Frame(1), &report);
     assert_eq!(fp.created, vec![spawned]);
@@ -417,7 +418,7 @@ fn the_logic_hooks_guard_check_tombstone_size_and_fault() {
     ok(&run(&mut f.w, &mut f.a, &tx(vec![Op::Undelete { id: oid(LAMP) }])));
     assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])));
     // A later fault keeps the first; the next commit clears it.
-    f.w.logic_stage(|_, _, faulted, _| assert!(faulted.contains(&asset())));
+    f.w.logic_stage(|_, _, faulted, _, _| assert!(faulted.contains(&asset())));
     f.w.after_logic(Frame(2), &LogicReport { faults: vec![(asset(), 2)], ..LogicReport::default() });
     assert_eq!(f.w.modules()[&asset()].faulted, Some((Frame(1), 1)));
     let base = f.w.modules()[&asset()].version;

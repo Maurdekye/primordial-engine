@@ -1,6 +1,9 @@
 //! The manifest, decoded and checked (docs/spec/logic.md 3.2). The encoding is pe-sdk's [`pe_sdk::manifest`].
 
-use pe_sdk::layout::{Access, BATCH_ALIGN, ColorSpace, FieldKind, MANIFEST_MAGIC, MAX_BOUND, Stage, split_field_byte};
+use pe_sdk::layout::{
+    Access, BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, MAX_BOUND, Stage,
+    split_field_byte,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -24,7 +27,10 @@ pub struct Component {
 pub struct System {
     pub name: String,
     pub stage: Stage,
+    /// It may create, destroy and copy objects.
     pub creates: bool,
+    /// It may set velocities and place players (logic.md 3.2).
+    pub physics: bool,
     pub bound: Vec<(String, Access)>,
     pub reads_other: Vec<String>,
     pub emits: Vec<(String, bool)>,
@@ -136,11 +142,13 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             2 => Stage::PostPhysics,
             s => return Err(ManifestError(format!("system {name}: unknown stage {s}"))),
         };
-        let creates = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(ManifestError(format!("system {name}: creates is not a boolean"))),
-        };
+        // The flags byte: bit 0 `creates`, bit 1 `physics` (pe-sdk `FLAG_*`); a manifest from before `physics` has 0
+        // or 1, so it decodes as it did. Any other bit is refused.
+        let flags = r.u8()?;
+        if flags & !(FLAG_CREATES | FLAG_PHYSICS) != 0 {
+            return Err(ManifestError(format!("system {name}: unknown flags {flags:#04x}")));
+        }
+        let (creates, physics) = (flags & FLAG_CREATES != 0, flags & FLAG_PHYSICS != 0);
         let mut bound = Vec::new();
         for _ in 0..r.count(MAX_BOUND as u32, "bound components")? {
             let c = r.component_name()?;
@@ -167,7 +175,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
         if systems.iter().any(|s: &System| s.name == name) {
             return Err(ManifestError(format!("system {name} declared twice")));
         }
-        systems.push(System { name, stage, creates, bound, reads_other, emits });
+        systems.push(System { name, stage, creates, physics, bound, reads_other, emits });
     }
     if r.at != b.len() {
         return Err(ManifestError("trailing bytes".into()));

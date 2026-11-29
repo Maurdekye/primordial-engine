@@ -112,22 +112,35 @@ pub struct Reconciled {
 /// from it ([`RecordedRows`], track R's shadow group replay).
 pub trait BodyRows {
     fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable>;
+    /// A player body's feet, from its `Player` row (a placed player lands there, world-model.md 8.2).
+    fn player_feet(&self, id: ObjectId) -> Option<Pos>;
 }
 
 impl<W: WorldModel + ?Sized> BodyRows for W {
     fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
         WorldModel::body(self, id)
     }
+
+    fn player_feet(&self, id: ObjectId) -> Option<Pos> {
+        self.players().into_iter().find(|r| r.body == id).map(|r| r.feet)
+    }
 }
 
 /// Body rows as the world model gave them when a reconcile read them (crate::reach_probe's shadow): an object not
-/// recorded has none.
+/// recorded has none. It also holds each placed player body's feet.
 #[derive(Clone, Debug, Default)]
-pub struct RecordedRows(pub std::collections::BTreeMap<ObjectId, Result<Option<BodyRow>, Unbuildable>>);
+pub struct RecordedRows {
+    pub rows: std::collections::BTreeMap<ObjectId, Result<Option<BodyRow>, Unbuildable>>,
+    pub feet: std::collections::BTreeMap<ObjectId, Pos>,
+}
 
 impl BodyRows for RecordedRows {
     fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
-        self.0.get(&id).cloned().unwrap_or(Ok(None))
+        self.rows.get(&id).cloned().unwrap_or(Ok(None))
+    }
+
+    fn player_feet(&self, id: ObjectId) -> Option<Pos> {
+        self.feet.get(&id).copied()
     }
 }
 
@@ -149,6 +162,7 @@ pub fn reconcile<W: BodyRows + ?Sized>(
                 physics.set_velocity(id, linear, angular).map_err(Fault::from)
             }
             Change::Velocity { .. } | Change::Reparented => Ok(()),
+            Change::Placed => place(world, physics, origin, id),
         };
         match done {
             Ok(()) => {}
@@ -157,6 +171,16 @@ pub fn reconcile<W: BodyRows + ?Sized>(
         }
     }
     out
+}
+
+/// A placed player body (world-model.md 8.2): its player at the row's feet, at rest ([`crate::players::respawn`]). A
+/// body the rows no longer list, or with no player yet, is left to `players::sync` before the moves.
+fn place<W: BodyRows + ?Sized>(world: &W, physics: &mut PhysicsWorld, origin: Pos, id: ObjectId) -> Result<(), Fault> {
+    if !physics.is_player(id) {
+        return Ok(());
+    }
+    let Some(feet) = world.player_feet(id) else { return Ok(()) };
+    crate::players::respawn(physics, id, (feet - origin).0).map_err(Fault::from)
 }
 
 /// Created, or became physical: a body at its world transform, at rest. One the world model cannot build gets none.

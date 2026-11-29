@@ -6,6 +6,7 @@
 use crate::component::{Component, ObjectId};
 use crate::layout::{Access, BATCH_ALIGN, BatchHeader, COMMAND_HEADER, Command, HEADER_BYTES, MAX_BOUND, status};
 use crate::manifest::{self, SystemInfo};
+use crate::space::Pos;
 
 /// The batch area's size. The host splits a system's objects into batches that fit.
 pub const BATCH_BYTES: usize = 256 << 10;
@@ -223,6 +224,65 @@ impl Ctx<'_, '_> {
         let parts: [&[u8]; 3] = [&self.row.to_le_bytes(), &index.to_le_bytes(), bytes];
         if self.batch.push_command(Command::Emit, &parts) { Ok(()) } else { Err(Full) }
     }
+
+    /// Copy `source` and everything beneath it as a new root at `at`, turned by `rot` (a unit quaternion `[x, y, z,
+    /// w]`), every dynamic body of the copy starting with `linear` (m/s) and `angular` (rad/s), in the world frame
+    /// (the `creates` command; world-model.md 7.9). Each body spins about its own centre of mass. The copy carries the
+    /// script's tag, so the script can destroy it. For now the source must be inert (under a template folder); a
+    /// source that is gone, held or live, or a copy past the world's limits, is refused without a fault.
+    pub fn copy(
+        &mut self,
+        source: ObjectId,
+        at: Pos,
+        rot: [f32; 4],
+        linear: [f32; 3],
+        angular: [f32; 3],
+    ) -> Result<(), Full> {
+        let (chunk, local) = at.to_root_row();
+        let mut p = [0u8; crate::layout::COPY_LEN];
+        p[..4].copy_from_slice(&self.row.to_le_bytes());
+        p[8..24].copy_from_slice(&source.0);
+        put_pos(&mut p[24..72], chunk, local);
+        put_f32s(&mut p[72..88], &rot);
+        put_f32s(&mut p[88..100], &linear);
+        put_f32s(&mut p[100..112], &angular);
+        if self.batch.push_command(Command::Copy, &[&p]) { Ok(()) } else { Err(Full) }
+    }
+
+    /// Set dynamic body `object`'s velocity: `linear` in m/s and `angular` in rad/s, world frame, at its centre of
+    /// mass (the `physics` command). Its speed must stay within 400 m/s and its spin within an eighth of a turn per
+    /// frame. An object that is gone or held is refused without a fault.
+    pub fn set_velocity(&mut self, object: ObjectId, linear: [f32; 3], angular: [f32; 3]) -> Result<(), Full> {
+        let mut p = [0u8; crate::layout::VELOCITY_LEN];
+        p[..16].copy_from_slice(&object.0);
+        put_f32s(&mut p[16..28], &linear);
+        put_f32s(&mut p[28..40], &angular);
+        if self.batch.push_command(Command::SetVelocity, &[&p]) { Ok(()) } else { Err(Full) }
+    }
+
+    /// Put player body `body`'s feet at `feet`, at rest, its hands with it and its heading unchanged (the `physics`
+    /// command; world-model.md 8.2). A body that is gone is refused without a fault.
+    pub fn place_player(&mut self, body: ObjectId, feet: Pos) -> Result<(), Full> {
+        let (chunk, local) = feet.to_root_row();
+        let mut p = [0u8; crate::layout::PLACE_LEN];
+        p[..16].copy_from_slice(&body.0);
+        put_pos(&mut p[16..64], chunk, local);
+        if self.batch.push_command(Command::PlacePlayer, &[&p]) { Ok(()) } else { Err(Full) }
+    }
+}
+
+/// A `Pos`'s row into 48 bytes: the chunk then the local offset, little-endian.
+fn put_pos(dst: &mut [u8], chunk: [i64; 3], local: [f64; 3]) {
+    for k in 0..3 {
+        dst[8 * k..8 * k + 8].copy_from_slice(&chunk[k].to_le_bytes());
+        dst[24 + 8 * k..32 + 8 * k].copy_from_slice(&local[k].to_le_bytes());
+    }
+}
+
+fn put_f32s(dst: &mut [u8], v: &[f32]) {
+    for (k, x) in v.iter().enumerate() {
+        dst[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
+    }
 }
 
 /// The host functions (ABI v0, pe-logic `abi`). Off wasm32 they are stand-ins, for the SDK's own tests.
@@ -259,6 +319,7 @@ pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[Syste
         reads_other: &[],
         emits: &[],
         creates: false,
+        physics: false,
     }; 64];
     for (i, s) in systems.iter().enumerate() {
         list[i] = s.info;
@@ -293,8 +354,9 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// once per bound object with `ctx` ([`Ctx`]) and `me` (a row with a shared reference per read component and a
 /// mutable one per written component).
 ///
-/// Optional, in this order after `write`: `creates: true` lets the body create and destroy objects; `emits: ["name",
-/// ...]` lists the event types it may emit (once for the world), which `ctx.emit` names by index.
+/// Optional, in this order after `write`: `creates: true` lets the body create, destroy and copy objects; `physics:
+/// true` lets it set velocities and place players; `emits: ["name", ...]` lists the event types it may emit (once for
+/// the world), which `ctx.emit` names by index.
 ///
 /// ```ignore
 /// pe_sdk::system! {
@@ -305,7 +367,7 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($rn:ident : $rt:ty),* $(,)?], write: [$($wn:ident : $wt:ty),* $(,)?] $(, creates: $creates:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($rn:ident : $rt:ty),* $(,)?], write: [$($wn:ident : $wt:ty),* $(,)?] $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -330,6 +392,7 @@ macro_rules! system {
                     reads_other: &[],
                     emits: &[$($(($ev, false),)*)?],
                     creates: false $(|| $creates)?,
+                    physics: false $(|| $physics)?,
                 },
                 run,
             };

@@ -1,0 +1,17 @@
+# A test script for pe-logic (docs/spec/logic.md 8): the physical commands (copy, set_velocity, place_player) and the flags byte,
+# and a Transform write on a held object. Its own workspace, so the root workspace never builds it for the host;
+# pe-logic's tests build it for wasm32 through the build service.
+[package]
+name = "cannon"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pe-sdk = { path = "../../../../pe-sdk" }

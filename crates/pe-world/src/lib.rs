@@ -11,6 +11,7 @@
 //! * [`tree`]: the hash tree (6): object records, the world tables, the trie, and the S2 `Tree` calls.
 //! * [`input`]: the input payload (8.1); [`World::apply_input`] applies one, and [`World::end_frame`] expires claims.
 
+pub mod acts;
 mod apply;
 pub mod branch;
 pub mod components;

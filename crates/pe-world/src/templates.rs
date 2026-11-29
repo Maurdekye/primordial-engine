@@ -36,12 +36,36 @@ pub fn is_folder_name(name: &str) -> bool {
     is_folder_name_ref(&BlobRef::of(name.as_bytes()))
 }
 
+/// Whether `id` is a template folder in `store`: a root (no parent) named [`FOLDER`]. [`World::is_template_folder`]
+/// over a bare store, for a logic stage's copy (world-model.md 7.9), which has the store and not the world.
+pub fn is_template_folder_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
+    store.exists(id) && store.parent(id).is_none() && store.get::<Name>(id).is_some_and(|n| is_folder_name_ref(&n.text))
+}
+
+/// Whether `id` is inert in `store` (module doc): [`World::inert`] over a bare store.
+pub fn inert_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
+    if !store.exists(id) {
+        return false;
+    }
+    let mut at = id;
+    for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
+        match store.parent(at) {
+            Some(p) => {
+                if store.has::<Folder>(p) {
+                    return true;
+                }
+                at = p;
+            }
+            None => return is_template_folder_in(store, at),
+        }
+    }
+    false
+}
+
 impl World {
     /// Whether `id` is a template folder: a root (no parent) named [`FOLDER`].
     pub fn is_template_folder(&self, id: ObjectId) -> bool {
-        self.store.exists(id)
-            && self.store.parent(id).is_none()
-            && self.store.get::<Name>(id).is_some_and(|n| is_folder_name_ref(&n.text))
+        is_template_folder_in(&self.store, id)
     }
 
     /// Whether `id` is a folder: it carries a [`Folder`] row.
@@ -57,21 +81,6 @@ impl World {
     /// Whether `id` is inert: it exists, and its root is a template folder or one of its ancestors is a folder
     /// (module doc).
     pub fn inert(&self, id: ObjectId) -> bool {
-        if !self.store.exists(id) {
-            return false;
-        }
-        let mut at = id;
-        for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
-            match self.store.parent(at) {
-                Some(p) => {
-                    if self.is_folder(p) {
-                        return true;
-                    }
-                    at = p;
-                }
-                None => return self.is_template_folder(at),
-            }
-        }
-        false
+        inert_in(&self.store, id)
     }
 }

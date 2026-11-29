@@ -5,11 +5,12 @@
 //! - `MANIFEST_MAGIC`, `u32 abi`, `u32 sdk`, `u32 batch_addr`, `u32 batch_cap`;
 //! - `u32` components, each: name, `u32 size`, `u32 align`, `u32` fields, each: name, `u8 kind` (the kind's code,
 //!   and a colour's space in the high three bits: [`crate::layout::field_byte`]), `u32 count`, `u32 offset`;
-//! - `u32` systems, each: name, `u8 stage`, `u8 creates`, `u32` bound, each: component name, `u8 access`; `u32`
-//!   reads_other, each a component name; `u32` emits, each: event name, `u8 once_per_player`.
+//! - `u32` systems, each: name, `u8 stage`, `u8 flags` ([`crate::layout::FLAG_CREATES`],
+//!   [`crate::layout::FLAG_PHYSICS`]), `u32` bound, each: component name, `u8 access`; `u32` reads_other, each a
+//!   component name; `u32` emits, each: event name, `u8 once_per_player`.
 
 use crate::component::ComponentInfo;
-use crate::layout::{Access, MANIFEST_MAGIC, SDK_VERSION, Stage, field_byte};
+use crate::layout::{Access, FLAG_CREATES, FLAG_PHYSICS, MANIFEST_MAGIC, SDK_VERSION, Stage, field_byte};
 
 /// One system's declaration.
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +23,8 @@ pub struct SystemInfo {
     /// Event types it may emit, and whether each is once per player (else once for the world).
     pub emits: &'static [(&'static str, bool)],
     pub creates: bool,
+    /// It may set velocities and place players (logic.md 3.2's `physics`).
+    pub physics: bool,
 }
 
 /// Writes into a byte slice; reports overflow instead of panicking.
@@ -91,7 +94,7 @@ pub fn encode(
     for s in systems {
         w.str(s.name);
         w.u8(s.stage as u8);
-        w.u8(s.creates as u8);
+        w.u8(if s.creates { FLAG_CREATES } else { 0 } | if s.physics { FLAG_PHYSICS } else { 0 });
         w.u32(s.bound.len() as u32);
         for (name, a) in s.bound {
             w.str(name);

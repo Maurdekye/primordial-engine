@@ -171,7 +171,7 @@ mod tests {
         assert!(watch.not_running().is_empty());
 
         // It faults: world state, with the runner's detail.
-        w.logic_stage(|_, _, _, _| ());
+        w.logic_stage(|_, _, _, _, _| ());
         w.after_logic(Frame(10), &LogicReport { faults: vec![(ASSET, 5)], ..LogicReport::default() });
         let snap = w.snapshot(Frame(10));
         let what = "system blink faulted at frame 10: DivideByZero";

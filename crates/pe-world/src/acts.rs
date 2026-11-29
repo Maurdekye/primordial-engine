@@ -1,0 +1,418 @@
+//! The world's side of a script's physical commands (world-model.md 7.9, 8.2): `copy`, `set_velocity` and
+//! `place_player`. pe-logic parses a command and checks what it can see (the system's flags, the script's tag, finite
+//! values in range); [`StageActs`] checks and applies what is the world's, over the stage's store. Every effect lives
+//! in the store, so the runner undoes a faulting call's commands by restoring the store, as for a destroy.
+//!
+//! **Refused or faulted** (D3, @coordinator-opus): a target or source that no longer exists, a held target, a live
+//! source and a copy past the world's limits are refused ([`ActError::Refused`]): the command does nothing and the
+//! script runs on, so a disconnect or a grab never kills a game script. A target that exists but is the wrong kind
+//! faults the call ([`ActError::Fault`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use pe_core::{ObjectId, Pos};
+use pe_sim::{ComponentId, SimStore, Transform};
+
+use crate::components::Name;
+use crate::components::{Body, Folder, Player, body_kind, ids};
+use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in};
+use crate::world::Tombstone;
+
+/// The most objects one copy may make: host work fuel doesn't meter, so a copy past it faults.
+pub const MAX_COPY: usize = 4096;
+
+/// How far a copy's rotation may be from unit length (`| |q| - 1 |`) before it faults: nothing is normalized.
+pub const ROT_TOLERANCE: f32 = 1e-3;
+
+/// Why a physical command did nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActError {
+    /// Not a fault: the command does nothing and the script runs on.
+    Refused(String),
+    /// The call faults (logic.md 3.6).
+    Fault(String),
+}
+
+/// A velocity a logic stage gave a body (a `set_velocity`, or a copy's launch): `linear` in m/s at the centre of
+/// mass and `angular` in rad/s about it, world frame. Equal when every float has the same bits, so a report compares
+/// as the replay compares it.
+#[derive(Clone, Copy, Debug)]
+pub struct Launch {
+    pub object: ObjectId,
+    pub linear: [f32; 3],
+    pub angular: [f32; 3],
+}
+
+impl PartialEq for Launch {
+    fn eq(&self, o: &Launch) -> bool {
+        let bits = |v: &[f32; 3]| v.map(f32::to_bits);
+        self.object == o.object && bits(&self.linear) == bits(&o.linear) && bits(&self.angular) == bits(&o.angular)
+    }
+}
+
+impl Eq for Launch {}
+
+/// What the world's side of a stage's physical commands needs from the world besides the store, taken when the stage
+/// starts (`World::logic_stage`), so it borrows nothing of the world.
+#[derive(Clone, Debug, Default)]
+pub struct StageActs {
+    /// Held objects (the world's claims).
+    pub held: BTreeSet<ObjectId>,
+    /// The world's shape limit (`World::shape_limit`).
+    pub shape_limit: usize,
+    /// The world's tombstones: a copy's new id may not have one, as for the edit `Copy`.
+    pub tombstones: Arc<BTreeMap<ObjectId, Tombstone>>,
+}
+
+fn refused<T>(why: &str) -> Result<T, ActError> {
+    Err(ActError::Refused(why.into()))
+}
+
+fn fault<T>(why: impl Into<String>) -> Result<T, ActError> {
+    Err(ActError::Fault(why.into()))
+}
+
+impl StageActs {
+    /// Copy `source` and its subtree as a new root at `at`, turned by `rot` (world-model.md 7.9). The new ids come from
+    /// `next_id`, one per object in subtree order (the runner's per-spawner count, as for a create). Returns them, in
+    /// that order.
+    ///
+    /// The copy carries the source whole: every row the edit `Copy` copies (other scripts' tags and components
+    /// included; `ObjectRef` fields verbatim; not its per-player field-mode rows, which live outside the store, as for
+    /// the edit `Copy`), less `Node` (rebuilt) and `BodyState` (a new body has none). Its root's `Transform` is the
+    /// new pose, with the source's world scale; every other object keeps its local `Transform`. The caller adds the
+    /// copying script's tag.
+    ///
+    /// Refused: a source that is gone or live (v0.1.2 copies inert objects only), past the world's shape limit, or an
+    /// id already taken or tombstoned (a refused copy has still drawn its ids). Faults: a source that is or would make
+    /// a marker (a template folder's root, a source named as a template folder, whose copy would be a root of that
+    /// name, or a `Folder` row anywhere in it: a copy never makes a marker, world-model.md 7.9), one that holds a Hand,
+    /// Player, Protection or Limits row (stricter than 7.8's owner copy, deliberately: a script has no owner identity,
+    /// and the world's limits are ADMIN's), more than [`MAX_COPY`] objects, or a rotation that is not a unit
+    /// quaternion.
+    pub fn copy(
+        &self,
+        store: &mut SimStore,
+        source: ObjectId,
+        at: Pos,
+        rot: [f32; 4],
+        next_id: &mut dyn FnMut() -> ObjectId,
+    ) -> Result<Vec<ObjectId>, ActError> {
+        let len = rot.iter().map(|c| c * c).sum::<f32>().sqrt();
+        if !rot.iter().all(|c| c.is_finite()) || (len - 1.0).abs() > ROT_TOLERANCE {
+            return fault("copy: the rotation is not a unit quaternion");
+        }
+        if !store.exists(source) {
+            return refused("copy: the source is gone");
+        }
+        if !inert_in(store, source) {
+            return refused("copy: the source is live (for now a copy's source is inert, under a template folder)");
+        }
+        let subtree = store.subtree(source);
+        if subtree.len() > MAX_COPY {
+            return fault(format!("copy: {} objects, past {MAX_COPY}", subtree.len()));
+        }
+        // Only the copy's root becomes a root, so only the source's own `Name` could make a template folder.
+        if store.get::<Name>(source).is_some_and(|n| is_folder_name_ref(&n.text)) {
+            return fault("copy: the source is named as a template folder (a copy never makes a marker)");
+        }
+        let has_folder = store.registry().get(ids::FOLDER).is_some();
+        for &x in &subtree {
+            if x == source && is_template_folder_in(store, x) {
+                return fault("copy: the source is a template folder (a copy never makes a marker)");
+            }
+            if has_folder && store.has::<Folder>(x) {
+                return fault("copy: the source holds a Folder row (a copy never makes a marker)");
+            }
+            for (c, what) in
+                [(ids::HAND, "Hand"), (ids::PLAYER, "Player"), (ids::PROTECTION, "Protection"), (ids::LIMITS, "Limits")]
+            {
+                if store.registry().get(c).is_some() && store.get_raw(c, x).is_some() {
+                    return fault(format!("copy: the source holds a {what} row"));
+                }
+            }
+        }
+        let shapes = subtree.iter().filter(|&&x| store.get_raw(ids::SHAPE, x).is_some()).count();
+        if shapes > 0 && store.count(ids::SHAPE).saturating_add(shapes) > self.shape_limit {
+            return refused("copy: past the world's shape limit");
+        }
+        let scale = store.world_transform(source).map_or([1.0; 3], |t| t.scale);
+        let root = Transform::at(at).with_rot(rot).with_scale(scale);
+        // Every id first, so a taken one refuses the copy before anything is made.
+        let new: Vec<ObjectId> = subtree.iter().map(|_| next_id()).collect();
+        if new.iter().any(|&id| id.is_none() || store.exists(id) || self.tombstones.contains_key(&id)) {
+            return refused("copy: a new id is already taken");
+        }
+        let new_of: BTreeMap<ObjectId, ObjectId> = subtree.iter().copied().zip(new.iter().copied()).collect();
+        let registry = store.registry().clone();
+        let skip = |c: ComponentId| c == ComponentId::NODE || c == ids::BODY_STATE;
+        let other = |e: pe_core::Error| ActError::Fault(format!("copy: {e}"));
+        for (j, &x) in subtree.iter().enumerate() {
+            let id = new[j];
+            store.create(id).map_err(other)?;
+            if j > 0 {
+                let p = store.parent(x).expect("below the source");
+                store.set_parent(id, Some(new_of[&p]), None).map_err(other)?;
+            }
+            for desc in registry.iter().filter(|d| !skip(d.id())) {
+                let c = desc.id();
+                let Some(row) = store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
+                if j == 0 && c == ComponentId::TRANSFORM {
+                    store.insert(id, root).map_err(other)?;
+                } else {
+                    store.insert_raw(c, id, &row).map_err(other)?;
+                }
+            }
+            if j == 0 && store.get_raw(ComponentId::TRANSFORM, id).is_none() {
+                store.insert(id, root).map_err(other)?;
+            }
+        }
+        Ok(new)
+    }
+
+    /// The world's checks for a `set_velocity` on `object` (the runner has checked the tag and the values): refused
+    /// if it is gone or held; faults unless it has a dynamic `Body` and is live (not inert).
+    pub fn velocity(&self, store: &SimStore, object: ObjectId) -> Result<(), ActError> {
+        if !store.exists(object) {
+            return refused("set_velocity: the object is gone");
+        }
+        if self.held.contains(&object) {
+            return refused("set_velocity: held");
+        }
+        match store.get::<Body>(object) {
+            Some(b) if b.kind == body_kind::DYNAMIC && !inert_in(store, object) => Ok(()),
+            Some(_) => fault("set_velocity: not a live dynamic body"),
+            None => fault("set_velocity: the object has no Body"),
+        }
+    }
+
+    /// Put player body `body`'s feet at `feet` (world-model.md 8.2): its root `Transform`'s position, rotation and
+    /// scale kept, written as world logic, and `Player.prev_feet` with it, so the jump adds nothing to a grab's reach
+    /// slack (`Player.moved`). pe-replica then puts the player there at rest. Refused if the body is gone; faults if it
+    /// is not a player body.
+    pub fn place(&self, store: &mut SimStore, body: ObjectId, feet: Pos) -> Result<(), ActError> {
+        if !store.exists(body) {
+            return refused("place_player: the body is gone");
+        }
+        let player =
+            (store.registry().get(ids::PLAYER).is_some()).then(|| store.get::<Player>(body).copied()).flatten();
+        let Some(player) = player else { return fault("place_player: not a player body") };
+        // A player body is a root (8.2), so its local `Transform` is its world pose.
+        debug_assert!(store.parent(body).is_none(), "a player body is a root");
+        let old = store.get::<Transform>(body).copied().unwrap_or_default();
+        let at = Transform::at(feet);
+        let other = |e: pe_core::Error| ActError::Fault(format!("place_player: {e}"));
+        store.insert(body, Transform { chunk: at.chunk, pos: at.pos, ..old }).map_err(other)?;
+        store.insert(body, Player { prev_feet: (feet - Pos::ORIGIN).0, ..player }).map_err(other)?;
+        Ok(())
+    }
+}
+
+/// A `Pos`'s row (48 bytes: chunk `[i64; 3]` then local `[f64; 3]`, little-endian), as a script's command carries
+/// it, validated as the store validates a `Pos` field; `None` if out of range.
+pub fn pos_from_row(b: &[u8]) -> Option<Pos> {
+    let row: pe_core::coords::PosRow = bytemuck::try_pod_read_unaligned(b.get(..48)?).ok()?;
+    Pos::from_row(row).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Each rule of the world's side, refused or faulted as 7.9 says; each test goes red if its guard is removed.
+
+    use pe_core::{MemberKey, Offset};
+
+    use super::*;
+    use crate::BlobStore;
+    use crate::components::{Hand, Name, Protection, Shape, shape_kind};
+    use crate::world::{GENESIS, World};
+
+    fn oid(n: u128) -> ObjectId {
+        ObjectId::from_u128(n)
+    }
+
+    fn pos(x: f64, y: f64, z: f64) -> Pos {
+        Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range")
+    }
+
+    const FOLDER_ROOT: u128 = 10;
+    const BALL: u128 = 11;
+    const PART: u128 = 12;
+    const LIVE: u128 = 20;
+    const BODY: u128 = 30;
+
+    /// A template folder (10) holding a dynamic ball (11) with a child shape (12), a live dynamic ball (20), and a
+    /// player body (30).
+    fn world() -> World {
+        let mut w = World::new(1, BlobStore::default());
+        crate::components::register_player(&mut w.store);
+        crate::components::register_folder(&mut w.store);
+        let logic = MemberKey::LOGIC;
+        let text = w.blobs().put(crate::templates::FOLDER.as_bytes());
+        w.create(oid(FOLDER_ROOT), None, logic, GENESIS).unwrap();
+        w.insert(oid(FOLDER_ROOT), Transform::at(pos(0.0, -50.0, 0.0))).unwrap();
+        w.insert(oid(FOLDER_ROOT), Name { text }).unwrap();
+        let dynamic = Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() };
+        let sphere = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        w.create(oid(BALL), Some(oid(FOLDER_ROOT)), logic, GENESIS).unwrap();
+        w.insert(oid(BALL), Transform::local([1.0, 0.0, 0.0])).unwrap();
+        w.insert(oid(BALL), dynamic).unwrap();
+        w.insert(oid(BALL), sphere).unwrap();
+        w.create(oid(PART), Some(oid(BALL)), logic, GENESIS).unwrap();
+        w.insert(oid(PART), Transform::local([0.0, 0.2, 0.0])).unwrap();
+        w.insert(oid(PART), sphere).unwrap();
+        w.create(oid(LIVE), None, logic, GENESIS).unwrap();
+        w.insert(oid(LIVE), Transform::at(pos(0.0, 1.0, 0.0))).unwrap();
+        w.insert(oid(LIVE), dynamic).unwrap();
+        w.insert(oid(LIVE), sphere).unwrap();
+        w.create(oid(BODY), None, logic, GENESIS).unwrap();
+        w.insert(oid(BODY), Transform::at(pos(0.0, 0.0, 0.0))).unwrap();
+        w.insert(oid(BODY), Player { owner: MemberKey([5; 32]), ..Player::default() }).unwrap();
+        w
+    }
+
+    fn acts() -> StageActs {
+        StageActs { shape_limit: 1000, ..StageActs::default() }
+    }
+
+    fn ids(from: u128) -> impl FnMut() -> ObjectId {
+        let mut n = from;
+        move || {
+            n += 1;
+            oid(n)
+        }
+    }
+
+    const UNIT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+    fn copy(w: &mut World, a: &StageActs, source: u128) -> Result<Vec<ObjectId>, ActError> {
+        a.copy(&mut w.store, oid(source), pos(3.0, 2.0, 1.0), UNIT, &mut ids(100))
+    }
+
+    fn is_fault<T>(r: Result<T, ActError>) -> bool {
+        matches!(r, Err(ActError::Fault(_)))
+    }
+
+    fn is_refused<T>(r: Result<T, ActError>) -> bool {
+        matches!(r, Err(ActError::Refused(_)))
+    }
+
+    #[test]
+    fn a_copy_is_the_subtree_whole_as_a_live_root_at_the_new_pose() {
+        let mut w = world();
+        let made = copy(&mut w, &acts(), BALL).expect("copied");
+        assert_eq!(made, vec![oid(101), oid(102)]);
+        let s = &w.store;
+        assert_eq!(s.parent(oid(101)), None, "a root");
+        assert_eq!(s.parent(oid(102)), Some(oid(101)));
+        assert!(!inert_in(s, oid(101)), "live");
+        let t = s.world_transform(oid(101)).unwrap();
+        assert_eq!((t.pos - pos(3.0, 2.0, 1.0)).0, [0.0; 3]);
+        assert_eq!(s.get::<Transform>(oid(102)).unwrap().pos, [0.0, 0.2, 0.0], "a child keeps its local pose");
+        assert_eq!(s.get::<Body>(oid(101)), s.get::<Body>(oid(BALL)));
+        assert_eq!(s.get::<Shape>(oid(102)), s.get::<Shape>(oid(PART)));
+        assert!(s.exists(oid(BALL)), "the source stays");
+    }
+
+    #[test]
+    fn a_copy_of_a_gone_or_live_source_is_refused() {
+        let mut w = world();
+        assert!(is_refused(copy(&mut w, &acts(), 999)), "gone");
+        assert!(is_refused(copy(&mut w, &acts(), LIVE)), "live: v0.1.2 copies inert objects only");
+    }
+
+    #[test]
+    fn a_copy_never_makes_a_marker() {
+        let mut w = world();
+        assert!(is_fault(copy(&mut w, &acts(), FOLDER_ROOT)), "the template folder itself");
+        let text = w.blobs().put(crate::templates::FOLDER.as_bytes());
+        w.insert(oid(BALL), Name { text }).unwrap();
+        assert!(is_fault(copy(&mut w, &acts(), BALL)), "a source named as a template folder: its copy would be one");
+        let mut w = world();
+        w.insert(oid(PART), Name { text }).unwrap();
+        assert!(copy(&mut w, &acts(), BALL).is_ok(), "the name below the root makes no root");
+        let mut w = world();
+        w.insert(oid(PART), crate::components::Folder::default()).unwrap();
+        assert!(is_fault(copy(&mut w, &acts(), BALL)), "a Folder row below");
+    }
+
+    #[test]
+    fn a_copy_of_a_hand_player_protection_or_limits_faults() {
+        let hand = |w: &mut World| w.store.insert(oid(PART), <Hand as bytemuck::Zeroable>::zeroed()).unwrap();
+        let player = |w: &mut World| w.store.insert(oid(PART), Player::default()).unwrap();
+        let protection = |w: &mut World| w.store.insert(oid(PART), Protection { owner: MemberKey([9; 32]) }).unwrap();
+        let limits = |w: &mut World| {
+            crate::components::register_limits(&mut w.store);
+            w.store.insert(oid(PART), crate::components::Limits { max_shapes: 9 }).unwrap();
+        };
+        type Setup = dyn Fn(&mut World);
+        let cases: [(&str, &Setup); 4] =
+            [("hand", &hand), ("player", &player), ("protection", &protection), ("limits", &limits)];
+        for (what, f) in cases {
+            let mut w = world();
+            f(&mut w);
+            assert!(is_fault(copy(&mut w, &acts(), BALL)), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_copy_past_the_shape_limit_is_refused_and_a_bad_rotation_faults() {
+        let mut w = world();
+        let full = StageActs { shape_limit: w.store.count(ids::SHAPE) + 1, ..acts() };
+        assert!(is_refused(copy(&mut w, &full, BALL)), "two shapes over a room for one");
+        let bad = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), [0.0, 0.0, 0.0, 2.0], &mut ids(100));
+        assert!(is_fault(bad), "not a unit quaternion");
+        let taken = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), UNIT, &mut ids(LIVE - 1));
+        assert!(is_refused(taken), "an id already taken");
+        assert!(!w.store.exists(oid(LIVE + 1)), "nothing made");
+        let gone = Tombstone {
+            by: pe_core::EntryRef::default(),
+            frame: pe_core::Frame(0),
+            expires: pe_core::Frame(9),
+            parent: None,
+            place: 0,
+            world: None,
+            node: pe_sim::Node::default(),
+            rows: vec![],
+            modes: vec![],
+        };
+        let tombstoned = StageActs { tombstones: Arc::new(BTreeMap::from([(oid(102), gone)])), ..acts() };
+        assert!(is_refused(copy(&mut w, &tombstoned, BALL)), "an id with a tombstone, as the edit Copy refuses");
+        assert!(!w.store.exists(oid(101)), "nothing made");
+    }
+
+    #[test]
+    fn a_velocity_needs_a_live_dynamic_body_and_a_held_one_is_refused() {
+        let w = world();
+        assert_eq!(acts().velocity(&w.store, oid(LIVE)), Ok(()));
+        assert!(is_refused(acts().velocity(&w.store, oid(999))), "gone");
+        let held = StageActs { held: BTreeSet::from([oid(LIVE)]), ..acts() };
+        assert!(is_refused(held.velocity(&w.store, oid(LIVE))), "held");
+        assert!(is_fault(acts().velocity(&w.store, oid(BODY))), "no Body");
+        assert!(is_fault(acts().velocity(&w.store, oid(BALL))), "inert");
+        let mut w = world();
+        w.store.insert(oid(LIVE), Body { kind: body_kind::STATIC, ..Body::default() }).unwrap();
+        assert!(is_fault(acts().velocity(&w.store, oid(LIVE))), "static");
+    }
+
+    #[test]
+    fn a_place_moves_only_a_player_body_and_its_prev_feet_with_it() {
+        let mut w = world();
+        let feet = pos(4.0, 1.0, -2.0);
+        assert_eq!(acts().place(&mut w.store, oid(BODY), feet), Ok(()));
+        assert_eq!((w.store.world_transform(oid(BODY)).unwrap().pos - feet).0, [0.0; 3]);
+        assert_eq!(w.store.get::<Player>(oid(BODY)).unwrap().prev_feet, (feet - Pos::ORIGIN).0, "no reach slack");
+        assert!(is_refused(acts().place(&mut w.store, oid(999), feet)), "gone");
+        assert!(is_fault(acts().place(&mut w.store, oid(LIVE), feet)), "not a player body");
+    }
+
+    #[test]
+    fn a_pos_row_out_of_range_is_none() {
+        let row = bytemuck::bytes_of(&pos(1.0, 2.0, 3.0).to_row()).to_vec();
+        assert_eq!(pos_from_row(&row), Some(pos(1.0, 2.0, 3.0)));
+        let mut bad = row.clone();
+        bad[24..32].copy_from_slice(&(-1.0f64).to_le_bytes());
+        assert_eq!(pos_from_row(&bad), None);
+        assert_eq!(pos_from_row(&row[..40]), None);
+    }
+}

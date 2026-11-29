@@ -22,9 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use pe_core::rng::{Rng, mix64};
 use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_sdk::layout::{
-    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, ColorSpace, Command, FieldKind, HEADER_BYTES, Stage,
+    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, FieldKind,
+    HEADER_BYTES, PLACE_LEN, Stage, VELOCITY_LEN,
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
+use pe_world::acts::{ActError, Launch, StageActs, pos_from_row};
 
 use crate::manifest::{self, Manifest};
 use crate::pose;
@@ -186,6 +188,7 @@ struct Plan {
     name: String,
     stage: Stage,
     creates: bool,
+    physics: bool,
     emits: usize,
     bound: Vec<Bound>,
     reads_other: Vec<(ComponentId, usize)>,
@@ -374,6 +377,7 @@ impl Loaded {
                 name: s.name.clone(),
                 stage: s.stage,
                 creates: s.creates,
+                physics: s.physics,
                 emits: s.emits.len(),
                 bound,
                 reads_other,
@@ -470,8 +474,16 @@ pub struct StageReport {
     /// Objects beneath a destroyed one that did not carry the script's tag: made roots in place, with what is
     /// beneath them.
     pub orphaned: Vec<ObjectId>,
-    /// Destroys that did not happen (a hold or a lock on the subtree, 3.3): not faults; the object stays.
+    /// Commands and writes that did not happen, each with the object it named: not faults (3.3). A destroy the guard
+    /// or the world refused (the object stays), a copy, velocity or place the world refused (world-model.md 7.9), and
+    /// a `Transform` write on a held object (the holder's pose wins; the row keeps its value).
     pub refused: Vec<(ObjectId, Refused)>,
+    /// Every object the copies made, in order (world-model.md 7.9).
+    pub copied: Vec<ObjectId>,
+    /// Velocities given, in order: each `set_velocity`, and each copied object with its copy's launch.
+    pub launched: Vec<Launch>,
+    /// Player bodies placed, in order (world-model.md 8.2).
+    pub placed: Vec<ObjectId>,
     pub events: Vec<Event>,
     /// Faults, in order. Every one except [`Fault::HostStack`] is world state: the caller records it.
     pub faults: Vec<FaultReport>,
@@ -565,19 +577,26 @@ impl StageReport {
         self.removed.extend(part.removed);
         self.orphaned.extend(part.orphaned);
         self.refused.extend(part.refused);
+        self.copied.extend(part.copied);
+        self.launched.extend(part.launched);
+        self.placed.extend(part.placed);
         self.events.extend(part.events);
     }
 }
 
-/// Why a destroy did not happen.
+/// Why a command or a write did not happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// The world's guard said no for this object of the subtree: held, or locked.
+    /// The world's guard said no for this object of the subtree: held, or locked. For a `Transform` write, the
+    /// object itself is held.
     Guarded(ObjectId),
     /// An object to keep could not be made a root in place (the store's transform limits).
     Orphan(ObjectId, String),
     /// The world's own destroy refused it.
     World(String),
+    /// The world refused a copy, a velocity or a place (pe-world `ActError::Refused`): gone, held, live, or past a
+    /// limit.
+    Command(String),
 }
 
 /// The world's own destroy of an object and its subtree.
@@ -600,11 +619,14 @@ pub struct StageCtx<'a> {
     /// The world's edit checks for engine rows a script wrote (3.3). None: a call that writes an engine row faults
     /// (fail closed).
     pub validate: Option<Validate<'a>>,
+    /// The world's side of the physical commands, copy, set_velocity and place_player (world-model.md 7.9). None: a
+    /// call that gives one faults (fail closed).
+    pub acts: Option<&'a StageActs>,
 }
 
 impl<'a> StageCtx<'a> {
     pub fn new(line: LineId, rate_hz: u32, stage: Stage, faulted: &'a BTreeSet<ScriptKey>) -> StageCtx<'a> {
-        StageCtx { line, rate_hz, stage, faulted, guard: None, destroy: None, validate: None }
+        StageCtx { line, rate_hz, stage, faulted, guard: None, destroy: None, validate: None, acts: None }
     }
 }
 
@@ -671,6 +693,9 @@ enum Cmd {
     Create { spawner: ObjectId, component: ComponentId, row: Vec<u8> },
     Destroy(ObjectId),
     Emit { index: u32, object: ObjectId, bytes: Vec<u8> },
+    Copy { spawner: ObjectId, source: ObjectId, at: pe_core::Pos, rot: [f32; 4], linear: [f32; 3], angular: [f32; 3] },
+    Velocity { object: ObjectId, linear: [f32; 3], angular: [f32; 3] },
+    Place { body: ObjectId, feet: pe_core::Pos },
 }
 
 /// A world's scripts.
@@ -752,19 +777,23 @@ impl Logic {
                     store,
                     rate_hz,
                     settings,
-                    ctx.validate,
+                    Checks { validate: ctx.validate, guard: ctx.guard },
                     &mut report,
                     &mut gather,
                 );
                 let fault = match outcome {
-                    Ok((rows, cmds)) if rows.is_empty() && cmds.is_empty() => None,
-                    Ok((rows, cmds)) => {
+                    Ok((rows, cmds, held)) if rows.is_empty() && cmds.is_empty() => {
+                        report.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
+                        None
+                    }
+                    Ok((rows, cmds, held)) => {
                         // A fault while applying discards the whole call too (3.6): the store and the spawn counts go
                         // back to the copy-on-write snapshot, and the call reports nothing it did.
                         let snapshot = store.clone();
-                        let creates = cmds.iter().any(|c| matches!(c, Cmd::Create { .. }));
+                        let creates = cmds.iter().any(|c| matches!(c, Cmd::Create { .. } | Cmd::Copy { .. }));
                         let spawns = creates.then(|| self.spawns.clone());
                         let mut part = StageReport::default();
+                        part.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
                         let tag = (script.tag, script.tag_size);
                         let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part, gather: &mut gather };
                         match a.apply(key, &plan, store, ctx, rows, cmds) {
@@ -798,9 +827,18 @@ impl Logic {
 
 type Rows = Vec<(ComponentId, ObjectId, Vec<u8>)>;
 
+/// The world's checks on a call's written rows.
+#[derive(Clone, Copy)]
+struct Checks<'a> {
+    validate: Option<Validate<'a>>,
+    /// Held objects: a `Transform` write on one is refused, not a fault (D3, @coordinator-opus): scripts can't see
+    /// holds, so a fault would let any player kill a script by grabbing.
+    guard: Option<&'a dyn Fn(ObjectId) -> bool>,
+}
+
 /// Run every batch of one system call over its bound objects (from [`Loaded::join`]). Returns the changed rows,
-/// validated, and the commands, checked; nothing is applied yet. The destroy targets it parses go into `gather`,
-/// even if the call faults.
+/// validated, the commands, checked, and the held objects whose `Transform` writes were dropped; nothing is applied
+/// yet. The objects its commands name or read go into `gather`, even if the call faults.
 #[allow(clippy::too_many_arguments)]
 fn call_system(
     script: &mut Loaded,
@@ -809,12 +847,14 @@ fn call_system(
     store: &SimStore,
     rate_hz: u32,
     settings: RunSettings,
-    validate: Option<Validate<'_>>,
+    checks: Checks<'_>,
     report: &mut StageReport,
     gather: &mut Gather,
-) -> Result<(Rows, Vec<Cmd>), Fault> {
+) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
+    let validate = checks.validate;
+    let mut held = Vec::new();
     if objects.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     // Each bound object's row index in each bound column, by one merge walk per column per call; each batch takes its
     // slice (the store does not change during the call). A walk per batch from row 0 would grow with the square of
@@ -913,6 +953,7 @@ fn call_system(
 
         // Read back: the changed rows of the write columns, each validated, and the commands.
         let area = &script.inst.memory()[base..base + script.manifest.batch_cap as usize];
+        let mut skipped = false;
         for ((b, &at), pl) in plan.bound.iter().zip(&plan.columns).zip(&places) {
             if b.access != Access::Write {
                 continue;
@@ -953,6 +994,13 @@ fn call_system(
                 if new == old_row(k) {
                     continue;
                 }
+                // A held object's pose is the holder's: the write is dropped and reported, and the area no longer
+                // equals the store there, so this batch leaves nothing resident.
+                if b.id == ComponentId::TRANSFORM && checks.guard.is_some_and(|g| g(chunk[k])) {
+                    held.push(chunk[k]);
+                    skipped = true;
+                    continue;
+                }
                 if let Some(field) = desc.invalid_field(new) {
                     return Err(Fault::InvalidRow { component: desc.name().into(), field: field.into() });
                 }
@@ -975,11 +1023,14 @@ fn call_system(
             return Err(Fault::BadCommand(format!("command length {len} of {}", plan.cmd_cap)));
         }
         let buf = &area[plan.cmd_at as usize..][..len as usize];
-        parse_commands(script, plan, store, chunk, buf, &mut cmds, gather)?;
+        parse_commands(script, plan, store, chunk, buf, rate_hz, &mut cmds, gather)?;
 
         // The write columns, compared row by row above, now equal the store for these ids once the call's rows are
         // written (all or none of them). The read columns are not trusted: nothing stops a script from writing
         // there in safe code (shader-reviewer, logic.md 3.3a (c)), so they are copied in again.
+        if skipped {
+            continue;
+        }
         script.resident_ids = chunk.to_vec();
         script.resident = plan
             .bound
@@ -989,7 +1040,7 @@ fn call_system(
             .map(|(b, &at)| Resident { at, id: b.id, bytes: b.size * chunk.len() })
             .collect();
     }
-    Ok((rows, cmds))
+    Ok((rows, cmds, held))
 }
 
 /// The write-back's comparison block (logic.md 3.3a, measured: 256 B blocks against 0.62-0.68 ms by row).
@@ -1050,16 +1101,39 @@ fn bound_objects(store: &SimStore, bound: &[ComponentId], steps: &mut u64) -> Ve
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_commands(
     script: &Loaded,
     plan: &Plan,
     store: &SimStore,
     chunk: &[ObjectId],
     mut buf: &[u8],
+    rate_hz: u32,
     out: &mut Vec<Cmd>,
     gather: &mut Gather,
 ) -> Result<(), Fault> {
     let bad = |m: String| Err(Fault::BadCommand(m));
+    // The velocity limits (world-model.md 7.9): Box3D's top linear speed and an eighth of a turn a frame, as a throw's
+    // (pe-replica `hands::throw`). Past them the call faults; nothing is clamped.
+    let top_spin = 0.25 * std::f32::consts::PI * rate_hz.max(1) as f32;
+    let velocity = |p: &[u8], what: &str| -> Result<([f32; 3], [f32; 3]), Fault> {
+        let v = |at: usize| -> [f32; 3] {
+            std::array::from_fn(|k| f32::from_le_bytes(p[at + 4 * k..at + 4 * k + 4].try_into().unwrap()))
+        };
+        let (linear, angular) = (v(0), v(12));
+        let len = |x: &[f32; 3]| (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+        if !linear.iter().chain(&angular).all(|c| c.is_finite()) {
+            return Err(Fault::BadCommand(format!("{what}: a velocity is not finite")));
+        }
+        if len(&linear) > MAX_LAUNCH_SPEED {
+            return Err(Fault::BadCommand(format!("{what}: faster than {MAX_LAUNCH_SPEED} m/s")));
+        }
+        if len(&angular) > top_spin {
+            return Err(Fault::BadCommand(format!("{what}: spins more than an eighth of a turn a frame")));
+        }
+        Ok((linear, angular))
+    };
+    let id_at = |p: &[u8], at: usize| object_of(p[at..at + 16].try_into().unwrap());
     let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     while !buf.is_empty() {
         let (Some(kind), Some(len)) = (u32_at(buf, 0), u32_at(buf, 4)) else { return bad("truncated record".into()) };
@@ -1119,11 +1193,81 @@ fn parse_commands(
                 }
                 out.push(Cmd::Emit { index, object, bytes: p[8..].to_vec() });
             }
+            k if k == Command::Copy as u32 => {
+                if !plan.creates {
+                    return bad(format!("system {} does not declare creates", plan.name));
+                }
+                if p.len() != COPY_LEN {
+                    return bad("copy: payload".into());
+                }
+                // Reserved, so zero (as the flags byte's unknown bits): a later layout may give them a meaning.
+                if p[4..8] != [0; 4] {
+                    return bad("copy: the reserved bytes are not zero".into());
+                }
+                let row_index = u32_at(p, 0).expect("length checked");
+                let Some(&spawner) = chunk.get(row_index as usize) else { return bad("copy: no such row".into()) };
+                let source = id_at(p, 8);
+                // The copy reads its source (its subtree and ancestors, at apply), and a source with shapes reads the
+                // whole world's shape count (the shape limit), which no object set bounds: as `reads_other` (3.5a).
+                gather.reads.insert(source);
+                gather.reads_other = true;
+                let Some(at) = pos_from_row(&p[24..72]) else {
+                    return bad("copy: the position is out of range".into());
+                };
+                let rot: [f32; 4] =
+                    std::array::from_fn(|k| f32::from_le_bytes(p[72 + 4 * k..76 + 4 * k].try_into().unwrap()));
+                let (linear, angular) = velocity(&p[88..112], "copy")?;
+                out.push(Cmd::Copy { spawner, source, at, rot, linear, angular });
+            }
+            k if k == Command::SetVelocity as u32 => {
+                if !plan.physics {
+                    return bad(format!("system {} does not declare physics", plan.name));
+                }
+                if p.len() != VELOCITY_LEN {
+                    return bad("set_velocity: payload".into());
+                }
+                let object = id_at(p, 0);
+                // Named, so touched, before its tag is checked (as a destroy); its ancestors decide whether it is
+                // inert (a template's, 7.9).
+                gather.touched.insert(object);
+                gather.ancestors(store, object);
+                // As a destroy: only an object carrying the script's tag; one already gone is left to the apply step.
+                if store.exists(object) && store.get_raw(script.tag, object).is_none() {
+                    return bad("set_velocity: the object does not carry the script's tag".into());
+                }
+                let (linear, angular) = velocity(&p[16..40], "set_velocity")?;
+                out.push(Cmd::Velocity { object, linear, angular });
+            }
+            k if k == Command::PlacePlayer as u32 => {
+                if !plan.physics {
+                    return bad(format!("system {} does not declare physics", plan.name));
+                }
+                if p.len() != PLACE_LEN {
+                    return bad("place_player: payload".into());
+                }
+                let body = id_at(p, 0);
+                // Named, so touched, before it is checked; its ancestors decide whether it is a root.
+                gather.touched.insert(body);
+                gather.ancestors(store, body);
+                let Some(feet) = pos_from_row(&p[16..64]) else {
+                    return bad("place_player: the position is out of range".into());
+                };
+                out.push(Cmd::Place { body, feet });
+            }
             k => return bad(format!("unknown command kind {k}")),
         }
         buf = &buf[rec..];
     }
     Ok(())
+}
+
+/// Box3D's top linear speed, m/s (box3d-fork `WorldDef::maximum_linear_speed`): the most a copy or a `set_velocity`
+/// may give (world-model.md 7.9), as a throw (pe-replica `hands::throw`).
+pub const MAX_LAUNCH_SPEED: f32 = 400.0;
+
+/// A physical command with no world to take it (`StageCtx::acts` is None): the call faults (fail closed).
+fn no_world() -> Fault {
+    Fault::BadCommand("no world for a physical command (StageCtx::acts)".into())
 }
 
 /// Applying one call's rows and commands.
@@ -1171,9 +1315,65 @@ impl Apply<'_> {
                     let e = Event { script: key, system: plan.name.clone(), index, object, bytes };
                     self.report.events.push(e);
                 }
+                Cmd::Copy { spawner, source, at, rot, linear, angular } => {
+                    let acts = ctx.acts.ok_or_else(no_world)?;
+                    // The ids come from the same per-spawner count as a create's, so a system that creates and copies
+                    // in one frame never derives one twice (@world-model).
+                    // It reads the source's subtree (its rows, what it may not carry) and ancestors (its world pose and
+                    // scale, whether it is a template's), whether or not it goes ahead.
+                    if store.exists(source) {
+                        self.gather.reads.extend(store.subtree(source));
+                        self.gather.ancestors(store, source);
+                    }
+                    let (spawns, gather, line) = (&mut *self.spawns, &mut *self.gather, ctx.line);
+                    // Each id is touched as it is drawn: a copy refused for a taken id was so by its state.
+                    let mut next = || {
+                        let n = spawns.entry(spawner).or_insert(0);
+                        *n += 1;
+                        let drawn = ObjectId::spawned(line, spawner, frame, *n - 1);
+                        gather.touched.insert(drawn);
+                        drawn
+                    };
+                    match acts.copy(store, source, at, rot, &mut next) {
+                        Ok(ids) => {
+                            for id in ids {
+                                let other = |e: pe_core::Error| Fault::Other(format!("copy: {e}"));
+                                store.insert_raw(self.tag.0, id, &vec![0; self.tag.1]).map_err(other)?;
+                                self.report.copied.push(id);
+                                self.report.launched.push(Launch { object: id, linear, angular });
+                            }
+                        }
+                        Err(e) => self.act_failed(source, e)?,
+                    }
+                }
+                Cmd::Velocity { object, linear, angular } => {
+                    let acts = ctx.acts.ok_or_else(no_world)?;
+                    match acts.velocity(store, object) {
+                        Ok(()) => self.report.launched.push(Launch { object, linear, angular }),
+                        Err(e) => self.act_failed(object, e)?,
+                    }
+                }
+                Cmd::Place { body, feet } => {
+                    let acts = ctx.acts.ok_or_else(no_world)?;
+                    match acts.place(store, body, feet) {
+                        Ok(()) => self.report.placed.push(body),
+                        Err(e) => self.act_failed(body, e)?,
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// A physical command the world did not take: a refusal is reported and the call goes on; a fault ends it.
+    fn act_failed(&mut self, object: ObjectId, e: ActError) -> Result<(), Fault> {
+        match e {
+            ActError::Refused(why) => {
+                self.report.refused.push((object, Refused::Command(why)));
+                Ok(())
+            }
+            ActError::Fault(why) => Err(Fault::BadCommand(why)),
+        }
     }
 
     /// Destroy what carries the script's tag at and beneath `id` (3.3). Refused whole if the guard holds any object
