@@ -892,7 +892,8 @@ ruling that merges run in the background for as long as they take, and existing 
   automatic retry: the pin stays until `End` or an admin's retry. Void cases and the rest are agreement.md 8a's (row
   4a). `D` (9.3a) is only the estimate shown to the admins and the returner. While the landing waits, the pending
   display names the electorate key or keys whose `Ready` it is waiting on [R 11-29, @coordinator-opus after
-  @fable-reviewer; agreement.md 8a.3]. Short automatic merges use the same rule [world-chunks, row 4a].
+  @fable-reviewer; agreement.md 8a.3]. Short merges (9.7) younger than `T_ready` skip this rule: the next cut's
+  ordinary root vote checks them [R 11-29, @coordinator-opus].
 - **`S_A` is a diff:** `W`'s records that differ from main's own state just before the landing at `A`, on the live
   replica, installed through `import_at_cut` like a rung-2 import (4.2). It carries the motion state and the physics
   image of each body it changes (putback-api.md 3, `copy_motion`). The same diff is the merge's **change set** that a
@@ -1190,17 +1191,19 @@ stamped at it are taken once, in apply order (phase, then the agreed order, as i
     returning entry created. The creating entry is known for every object the pass sees. An entry **names** an object
     when its id is in the entry's operation: its target, a create's parent, a reparent's new parent, a grab's object
     or hand, an attach target. **A W-only object the entry names keeps all its records, its claim and cooldown rows
-    included, and is not detached** [R 11-29, @coordinator-opus after @fable-reviewer; design-reviewer F2, F3]: the
-    re-apply treats it as absent, as `O` did, takes `O`'s verdict, and reads none of its structure (below). The
-    `Exists` collision is the one exception. For any other object `O` lacks, a claim or cooldown row becomes `O`'s, so
-    it goes, and its holder is told (R-M2), unless the detach below takes that object out of the entry's reach: then B
-    keeps the hold [design-reviewer]. Any other record of an object `O` lacks stays as `W`'s (B's work), except an
-    O-removed object's removal, the `Exists` collision and the detach of a W-only descendant, below. Each copy applies
-    its own earlier entries, and `W`'s include B's. Then the entry is applied to `W` again, taking any count it
-    consults, and the existence of a W-only object it names (treated as absent), from `O` (below). Both attempts in
-    `W` run under `O`'s caps, so a difference only in a count never triggers a put-back. Its outcome must now be `o`:
-    the rules are a function of what they consulted in either copy, and that is now `O`'s. If it is not, the recorder
-    missed a read: a **merge fault**, the same on every member (P-M2), handled as below;
+    included, and is not detached** (its own records, its parent link included; a W-only ancestor reached through
+    structure is still detached, carrying it [R 11-29, @coordinator-opus, reading (i)]) [R 11-29, @coordinator-opus
+    after @fable-reviewer; design-reviewer F2, F3]: the re-apply treats it as absent, as `O` did, takes `O`'s verdict,
+    and reads none of its structure (below). The `Exists` collision is the one exception. For any other object `O`
+    lacks, a claim or cooldown row becomes `O`'s, so it goes, and its holder is told (R-M2), unless the detach below
+    takes that object out of the entry's reach: then B keeps the hold [design-reviewer]. Any other record of an object
+    `O` lacks stays as `W`'s (B's work), except an O-removed object's removal, the `Exists` collision and the detach
+    of a W-only descendant, below. Each copy applies its own earlier entries, and `W`'s include B's. Then the entry is
+    applied to `W` again, taking any count it consults, and the existence of a W-only object it names (treated as
+    absent), from `O` (below). Both attempts in `W` run under `O`'s caps, so a difference only in a count never
+    triggers a put-back. Its outcome must now be `o`: the rules are a function of what they consulted in either copy,
+    and that is now `O`'s. If it is not, the recorder missed a read: a **merge fault**, the same on every member
+    (P-M2), handled as below;
 - **an unwitnessed returning entry** is applied to `W` only, by the ordinary rules. Its outcome is its merge outcome.
 
 **A merge fault** can only come from a recorder that missed a read, a bug. Its outcome is deterministic and visible
@@ -1283,8 +1286,14 @@ one [design-reviewer]. Without witnessed entries, `O` is main's own line.
   it. `X` is detached from `P`: B keeps `X` and `P` and loses only the link, its nest stays `MergedIn`, and the detach
   is reported in `PutBack::detached`. Detaching the copied object itself was rejected: a final entry that read its
   parent link (a reparent of `C`, a delete of `X`) would re-apply against a `C` no longer under `X`, which is a merge
-  fault or a main object left where no present player saw it. **The both-copies records go back first, then the
-  detach, then only the claim and cooldown rows of W-only objects that the re-apply would still reach are removed**
+  fault or a main object left where no present player saw it. **A named W-only object left past the limit** [R 11-29,
+  @coordinator-opus on @world-model's decision]: if the only object that would qualify is one the entry names, which
+  is never detached (above), it stays past the world's `depth_limit` and the put-back lists it in `PutBack::too_deep`,
+  as a lowered limit leaves deeper objects legal (world-model.md 3.3); the merge report names it. Only past
+  `DEPTH_LIMIT_MAX` (4096, the bound every tree walk relies on) does the depth rule detach it as before r14, as a last
+  resort: it loses its link alone, reported in `detached`. [I] It lands at most about twice `depth_limit` deep, so the
+  last resort needs a world whose limit is above 2048. **The both-copies records go back first, then the detach, then
+  only the claim and cooldown rows of W-only objects that the re-apply would still reach are removed**
   [design-reviewer]: a W-only object read only as an ancestor needs none. If B moved `y`, which both copies have,
   under `p`, which only `W` has, `y`'s `Node` row is in `R ∪ R_W`, so `y` returns to `O`'s parent and `p` is off the
   path.
@@ -1323,12 +1332,14 @@ added until it is under" (R-M2).
 @fable-reviewer; @harness-eng's model v5]. W-only and "names" are as defined in the put-back rule above. This holds
 for every entry in both copies, final or witnessed. Example: C's unwitnessed `Create(D)`, then B's witnessed
 `Paint(D)` or a final `Paint(D)`. `O` refuses the paint `NotFound`, so `W` refuses it `NotFound` too, and `D` stays as
-C made it: its records, its claim (B's hold on `D`, if any) and its place in the tree. Copying `O`'s absence would
-remove C's object with no delete of anyone's. Re-applying against `D` without the imposed verdict would still differ,
-which is a merge fault. Three cases are different. In the `Exists` collision (a create of an id `W` already has), the
-removal below still applies, so that the create can make its object. An O-removed object (`S_b` had it or an entry in
-both copies created it, and `O` destroyed it) has its absence copied as a removal (below), whatever its tombstone's
-age. An object `O` has and `W` lacks comes back (below).
+C made it: its records, its claim (B's hold on `D`, if any) and its parent link. An ancestor may still be detached by
+the structure rule or the depth rule, carrying `D` with it, and the report lists that ancestor [R 11-29,
+@coordinator-opus after @fable-reviewer, reading (i)]. Copying `O`'s absence would remove C's object with no delete of
+anyone's. Re-applying against `D` without the imposed verdict would still differ, which is a merge fault. Three cases
+are different. In the `Exists` collision (a create of an id `W` already has), the removal below still applies, so that
+the create can make its object. An O-removed object (`S_b` had it or an entry in both copies created it, and `O`
+destroyed it) has its absence copied as a removal (below), whatever its tombstone's age. An object `O` has and `W`
+lacks comes back (below).
 
 **Scripts** behave like physics [C 11-28, after @fable-reviewer]. pe-world's apply decides every verdict from rows,
 so the exact read set covers scripts already: a row a script wrote is a row the entry read, copied from `O` if it
@@ -1342,7 +1353,8 @@ would need the runner's recorded reads for that call; none is known.
   is the newest unwitnessed returning entry, stamped before the final one, whose write set holds one of those objects,
   or "through physics" if none does. It is a likely cause, not a proven one. The line's `PutBack::detached` lists
   every object the put-back made a root in `W`, with its world pose. All three detach kinds of 9.3 use it: a W-only
-  object reached through structure, the depth variant, and the children of a removal copied from `O`;
+  object reached through structure, the depth variant, and the children of a removal copied from `O`. Its
+  `PutBack::too_deep` lists every named W-only object the put-back left past the world's `depth_limit`;
 - each `Overridden { hint }` from a witnessed entry;
 - **each put-back a witnessed returning entry triggered**, on its own line naming that entry [R 11-29,
   @coordinator-opus after @fable-reviewer]. There the returning side yields to a returning entry, not to a final one,
@@ -1532,7 +1544,8 @@ contacts can take other ids and colours, and its pose can drift.
 
 - **v1 (M2): one branch against main.** `theirs` is one machine's line: a long compile (Q3b), or a bad link past
   2 s (plan M3, thin links, which use the same engine). Below `T_merge = 2 s` no merge is needed: the ordinary
-  rollback replays the change from its agreed frame. Above it, the machine keeps playing on the old code; when its
+  rollback replays the change from its agreed frame. A member's late entries past the exact window take the short path
+  up to the gap (9.7). Above it, the machine keeps playing on the old code; when its
   compile ends it submits the merge entry, and every member runs the single pass (9.3) off the frame loop. [I]
   - A lone returner has no other member on its line, so its own entries are unwitnessed in practice. They keep their
     effect, except that a final entry whose outcome they would change has its reads put back [design-reviewer;
@@ -1641,6 +1654,147 @@ spec (section 2.2, `WorldId` as the genesis hash, "a fork gets a new genesis") n
 
 **The fault bundle under these rules:** a bundle holds world state, so on a non-admin's machine it is discarded
 with the world when they leave, unless they export it on purpose [I].
+
+### 9.7 Short merges: late entries up to the gap (M2, plan A1-A2)
+
+[R 11-29, the user's Q2 (a) via @coordinator-opus: the short path's limit follows the gap, not 2 s; the landing delay
+scales with the action's age; the batching interval widens with lag. The design is @engine-architect's (plan,
+refound-plan.md M2, pieces A1 and A2). The landing check is @coordinator-opus's ruling of 11-29 on @fable-reviewer's
+split, with @world-chunks's and @design-reviewer's conditions. Every constant below is [I] until measured.]
+
+**Which path an entry takes** is decided from the record alone, by agreement.md 3's verdict at the final cut `C` that
+includes it, and by its stamp's age there, `age = g(C) - s` in frames, never by how long anything took to compute
+[design-reviewer F1]:
+- **The exact window:** an entry that isn't `Late` (stamped at or above the previous final cut's frame, agreement.md
+  3) is applied at its stamp, by the ordinary rollback, as today. No merge.
+- **The short path:** a `Late` entry with `age <= G_short` is kept in the log as a late entry instead of being lost.
+  Its verdict stays `Late` for ever, as every final verdict does (9.2); what the short merge does with it is reported
+  in its outcome. `G_short` is `G`, the gap, or less until the sustained-cost condition below is met; both are
+  constants of the world's rules version (section 14). The measured distance from the player furthest ahead only sets
+  `G`'s default, about 100 s.
+- **Past it:** the player takes a snapshot from a faster player and merges its own changes since as one package, the
+  long path (9.2-9.3a). The package leaves out every entry already in a short batch, by id, so that nothing takes
+  effect twice (P-M7).
+
+**A short merge** is the single pass (9.3), with no merge entry and no package: the late entries are in the log
+already.
+- Its batch `E_r` is every short-path entry, of every author, that the batch's cuts voided as `Late`. One pass
+  carries all of them. The batch's first cut `C_1` opens it, and it closes at its last cut `C_b` (A2, below);
+  `F_M` is `C_b`'s frame, and `age_max` is the oldest entry's age at the cut that included it.
+- `fb` is the earliest stamp in the batch. `S_b`, `E_o` and `E_o2` are as in 9.2, from `fb`. `S_b` comes from the
+  restore store (replica.md, row 4b piece 2) and is bounded by its `HistoryBudget`. So `keep_s` must cover `G_short`
+  plus the batch span and the largest landing delay: about 125 s at a `G` of 100 s for one batch, against 70 s today
+  [@world-chunks], and more for a steady laggard (below); @engine-architect sizes the memory in the plan. Start
+  validation refuses a smaller `keep_s`. Witnessed and unwitnessed are as in 9.3, closed per author; the copies,
+  put-backs, report and merge faults are 9.3's, and 9.3a carries the pass from `F_M` to `A`.
+- **The delay** is `d = D_short(T)`, with `T = g(C_b) - fb` the span the pass replays to the batch's last cut: the
+  oldest entry's age plus the batch's span after its cut [design-reviewer F2]. `D_short` is 9.3a's catch-up condition
+  `L + T / ρ + d / ρ <= d` solved, `d = (T + ρ L) / (ρ - 1)`, with `ρ` the world's `R_merge` (section 14), rounded up
+  to whole cuts, with a floor `d0` = 0.5 s [R 11-29, @coordinator-opus]. It is a step table in the rules version, so
+  every member gets the same whole number of cuts. Examples at `ρ` = 5 and `L` = 0.5 s: a `T` of 2 s gives about
+  1.1 s, 10 s about 3.1 s, and 100 s about 25.6 s.
+- **Two landings, split by age** [R 11-29, @coordinator-opus on @fable-reviewer's split], read from the record:
+  - **young** (`age_max < T_ready`, about 8 s, provisional until measured, below): `A = g(C_b) + d`. No `Ready`
+    round: the next cut's ordinary root vote checks the landing (below);
+  - **old** (`age_max >= T_ready`): 9.2's `Ready` landing, with `A` placed by the `Ready` rule at or after
+    `g(C_b) + d`. A member below `R_merge` signs nothing, and nobody waits for it.
+- **One author's landings never reorder against its stamps** [@engine-architect; @fable-reviewer; design-reviewer F4]:
+  no landing that carries an author's entries, short (young or old) or long, lands before that author's earlier
+  pending landing. A young batch behind a pending old one waits for it and lands at `max(A, that landing)` or later,
+  on a whole cut. An old batch's or a long package's `A` is the first final cut that meets 9.2's `Ready` rule at or
+  after it.
+- **Across other merges:** a short landing inside an open long merge's `[F_M, A)` is an earlier landing for that
+  merge, crossed by 9.2's two-merge rule. So is a long or short landing inside a short merge's `[fb, A)`. Two short
+  merges whose spans overlap cross each other the same way, in landing order.
+
+**A young landing's check: the root vote, with the carry** [R 11-29, @coordinator-opus]:
+- Every member installs `S_A` at `A`, as 9.3a, and the cut after `A` is rooted with it. That cut's vote covers the
+  carry too: it signs `H(world root, carry digest)`, the carry as 9.2's (the returning entries, the re-issue links,
+  the joined and nest frames and the delete records of 9.2), so that what a later merge would read is checked at the
+  landing, not discovered by that merge [@world-chunks].
+- A member whose root differs is a root disagreement like any other: detection (section 3) and the repair ladder
+  (section 4) handle it, and its bundle carries the batch. A merge fault is the same on every member (P-M2), so
+  nothing needs stopping before `A`.
+- **A member not done by `A`** holds its vote on every cut at or past `A` and never votes a root without the merge.
+  **Once `q` members have voted the cut after `A`,** it fetches the landing diff, `S_A` and the carry, checks them
+  against that cut's root, installs them and votes [@fable-reviewer; design-reviewer F5]. A hold lasts a fetch, not a
+  compute, while `q` members finish by `A`. If fewer do (at `n = 2`, both not done), every holder waits until `q`
+  members have computed: the hold is then bounded by the slowest of the first `q`, and is counted the same way
+  [design-reviewer N2]. The same covers a member that can't run the pass (it lacks `S_b`, having joined or imported a
+  cut in `[fb, A)`, or it restarted mid-pass), and its own pass may run on in the background as a check (at `n = 2` it
+  must, below). Holds are counted, with their durations (`short_merge_holds`).
+- **At `n = 2`** no cut past `A` reaches `q` without the holder. The holder fetches the landing diff from the other
+  member and checks it against that member's signed vote on the cut after `A`. At `n = 2`, `t = 0` (section 5), so one
+  member's signed root is all the quorum rule assumes. Its own vote then completes the cut, and the hold lasts a fetch
+  there too. That installs the other member's diff on one signature, so at `n = 2` the holder's own pass is
+  **required**, run on in the background to the landing [design-reviewer N3]. If its background pass, or a later
+  check, then finds a different root, that is a root split with no majority (section 5). It is handled as every `n =
+  2` split is, by a line switch (4.7), and its bundle carries the batch [I].
+- **A hold must not turn anyone's on-time entries `Late`** [R 11-29, @coordinator-opus]: entries stamped while
+  finality waited on a hold are delayed, never void, as agreement.md's outage rule has it ("an outage's entries are
+  delayed, never void as late"). [I, @world-chunks, from the code: pe-agree does this today while the backlog stays
+  under the pending cap, since a hold only withholds roots and `Late` is measured from the previous final cut, which a
+  stalled line doesn't move. Past the pending cap and the queue, about 85 s at 60 Hz with two hands moving
+  (agreement.md 2), the overflow ends void as `Late`. A young hold lasts a fetch, far below that.] [V, @world-chunks,
+  pe-agree sim, release, `n` = 2, 60 Hz, hands moving and edits: a 10 s and a 60 s hold each voided nothing as `Late`,
+  and finality passed the release frame 360 ms after the release; node_tests/hold.rs at 83c97fa9.] A hold stalls
+  finality only when more than `n - q` members hold: one at `n = 2`, two at `n = 3`.
+- **The late author's own machine** takes the landing diff, as a holder does: it doesn't run the two copies, since it
+  is behind by definition, and a replay of `T` would add to its lag [R 11-29, @coordinator-opus]. Under an
+  old batch it signs no `Ready` and catches up from a signed `X` (9.2).
+
+**Measured before M2 ships a `G_short` of about 100 s** [R 11-29, @coordinator-opus]: how often a young landing holds,
+and for how long, in a release build on the slowest supported machine (the laptop), at ages up to the gap. If holds
+aren't rare, lower `T_ready` or cap the short path's age; the split stays.
+
+**A2, batching** [@engine-architect]: a batch spans one cut, or several, by a deterministic function of the late
+authors' lag, never of a machine's measured cost: `I_short(lag)` cuts, from a step table in the rules version that
+widens as lag grows, with `lag` the oldest stamp's age at `C_1`. The batch closes at the first cut at least
+`I_short(lag)` cuts after `C_1`. Measured cost only tunes the tables offline, and decides where a member spreads the
+pass in its own background (E13); that local choice never moves a frame.
+
+**The sustained cost, and where the short path hands off** [I, arithmetic; design-reviewer F3, corrected for `d`'s
+dependence on `I`]: a player that stays `lag` behind sends a batch every `I = I_short(lag)`, and each replays `[fb,
+A)`, about `lag + I + d`, in each of the pass's `c` copies (`c` = 2, `O` and `W`; `c` = 1 for a lone late player under
+plan A6's one copy). Once `lag > I + d`, every batch crosses earlier landings. With `σ` the pass's replay speed over
+real time on the slowest member and `b` the plan's cell budget for the merge's whole work (under about a fifth of a
+tick at p95, `b` = 0.2), the condition is `c (lag + I + d) / (σ I) <= b` [design-reviewer N1]. Since `d = (lag + I + ρ
+L) / (ρ - 1)` grows with `I` too, a long enough `I` exists only if `σ b > c ρ / (ρ - 1)`: at `ρ` = 5, `σ > 12.5` with
+two copies and `σ > 6.25` with one. Whole-world replay, about 5.9x at 500 balls, is below both, so with it no
+`I_short` keeps a steady laggard within the budget at any lag; even keeping one copy level with the present costs `1 /
+σ`, about 17 % of a core. Group replay's `σ` is unmeasured [R 11-29, @coordinator-opus]: the form (i) timings so far
+skipped replica stages (entries, hand sync, frame end, keyframes, digests, scans) rather than doing group-sized work,
+and in one shared pile the late player's merge reached the whole awake pile [V, @iter-bench's same-pit row]. A
+whole-world replay trimmed of the stages a replay may legally skip is being measured too [@coordinator-opus]. Where
+the condition does hold, it gives `I >= c ρ (lag + L) / ((ρ - 1) σ b - c ρ)`, and the history must reach back `lag + I
++ d` (`keep_s`, above), both to be sized from the measured `σ`. So:
+- **a `G_short` of about 100 s needs a replay that meets the condition**: group replay (re-solve step 4's L4, form (i)
+  first, which plan A3-A4 make usable inside a merge pass [@engine-architect]), its `σ` measured on a
+  production-shaped group replay that includes the group's share of those stages, and the measurement above. In a
+  shared pile it saves nothing on today's runs, so A3's pinned reach must make it pay there;
+- **until then, `G_short` is `T_ready`** [R 11-29, @coordinator-opus: this sequences the user's Q2 (a), it doesn't
+  change its end state]: only young batches take the short path, and a player steadily further behind takes the long
+  path. One late batch, not a steady stream, costs one pass and needs none of this.
+
+**What changes elsewhere:** 9.2's `Ready` rule is for long merges, old short batches and the gap's package. 9.4's
+`T_merge` is the divergence bound for a line that diverged (a long compile, a branch); late entries take the short
+path first, and the long path only past it.
+
+**For the model** (WS-model; @harness-eng sizes it from this text):
+- the split: a young batch landing by the root vote and an old one by `Ready`, chosen by `age_max` (control:
+  `SplitByComputeTime`);
+- an age-scaled landing: two batches of different spans land at their `D_short` frames, and a member at exactly
+  `R_merge` doesn't hold;
+- the holder's fetch: a member not done by `A` holds, then fetches once `q` voted, and never votes a root without the
+  merge (control: `VoteWithoutShortMerge`); the same at `n = 2`, from the other member's signed vote;
+- the carry digest: a carry that differs at one member is caught at the cut after `A` (control: `RootWithoutCarry`);
+- a hold that would turn on-time entries `Late` (control: `HoldMakesLate`, which must fail);
+- the reorder rule: an author's young batch behind its pending old batch, and its long package behind its pending
+  short landing, wait (control: `LandOutOfOrder`);
+- a short landing inside a long merge's span, which is crossed (control: `ShortLandingIgnored`);
+- an entry both in a short batch and in its author's later package, applied once (control: `PackageRepeatsBatch`);
+- a path chosen by compute time instead of the record (control: `PathByComputeTime`, which splits members' landing
+  frames).
 
 ### 9.5 What the model must check (WS-model v2, before merge v1 is built)
 
@@ -2045,7 +2199,12 @@ mid-session never moves a bound that is already running [design-reviewer].
 | `E_merge` | Pose tolerance within which a body only one side touched counts as unchanged after a merge (9.3b) | Set from the M1 headset tuning: at most the display layer's sub-visible threshold. 5 cm or 10° is visible in VR at arm's length [design-reviewer] |
 | `R_merge` | `ρ`, the whole-world replay speed over real time, on one thread, every member must reach; the merge's two copies run on two threads, so it sets `D = (T + ρ L) / (ρ - 1)` (9.3a). **A per-world setting, fixed at genesis**, set by the preset from measurement with margin. Must exceed 1. A machine slower than its world's `R_merge` holds its vote at `A` until it holds the merged state, computed or imported as a snapshot (9.3a) [C] | 15 for the 200-ball pit, 5 up to 500 balls [I, the main PC only: measured `ρ` 20 at 200 balls and 5.9 at 500, idle priority, shared slots (9.3a)]. Final once the second PC is measured |
 | `B` | Witness bound: a back-dated entry is witnessed if another member first held it at most this far past its stamp (9.3). WS-agree's | The acknowledgement interval plus slack: about 70-170 ms, 4-10 frames at 60 Hz [V design 8.2] |
-| `T_merge` | Divergence past which a merge replaces the ordinary rollback | 2 s [R] |
+| `T_merge` | Divergence of a line (a long compile, a branch) past which a merge replaces the ordinary rollback; late entries take the short path (9.7) | 2 s [R] |
+| `G` | The gap: past it a player behind takes a snapshot and a package (9.7). A constant of the world's rules version | Per world, default about 100 s, the floor's distance on the starting curve [R 11-29] |
+| `D_short` | Short-merge landing delay by the replayed span `T` (9.7), a step table in the rules version | `(T + ρ L) / (ρ - 1)` with `ρ` = `R_merge`, rounded up to whole cuts, floor `d0` = 0.5 s [R 11-29; design-reviewer F2] |
+| `T_ready` | Batch age below which a short merge lands by the next cut's root vote, not by `Ready` (9.7) | About 8 s, provisional until the hold measurement (9.7) [R 11-29] |
+| `G_short` | The largest age that takes the short path (9.7) | `T_ready` until group replay is measured to meet 9.7's sustained-cost condition, then `G` [R 11-29] |
+| `I_short` | Short-merge batch length in cuts, by the late authors' lag (9.7), a step table in the rules version | Widening with lag; values unset until tuned [I] |
 | `T_diverge` | Unconfirmed play after which the lines diverge | 60 s [R] |
 | `E_cue` | Correction in view above which a visible cue is required | a hand's width, about 10 cm [R] |
 
