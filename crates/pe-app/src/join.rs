@@ -7,23 +7,26 @@
 //!     pending commit not voided), each with its source archive and its agreed module, then their count;
 //!   - `JoinBuilding`, B to A, while B builds them, and `JoinCantBuild`, B to A, if one doesn't build here;
 //!   - `JoinReady`, B to A, once B's checks on the welcome passed, its clock is ready and it built every script;
+//!   - `JoinBusy`, A to B, when another joiner holds the join slot: B asks again with `JoinReady` after a backoff;
 //!   - `JoinStart`, A to B: pe-agree's start record, once E is final at A;
 //!   - `JoinImported`, B to A, once B holds E's state.
 //!
 //!   pe-agree's wire messages start with a one-byte tag from 1 up, far below the tag's first byte, so neither can be
 //!   read as the other. The simulation thread offers each Protocol message to the hook first
 //!   ([`crate::sim::NetHook::claim`]), so agreement never sees pe-app's.
-//! - **The inviter** ([`Inviter`]) runs one join at a time, on the simulation thread through
-//!   [`crate::net::MemberHook`]. Its steps ([`Step`]):
+//! - **The inviter** ([`Inviter`]) runs one join at a time past `JoinReady` (the join slot), on the simulation thread
+//!   through [`crate::net::MemberHook`]; joiners still building hold no slot and wait beside it (the builders, at most
+//!   [`MAX_ADDRESS_BUILDERS`] by address, one per source address, and the invite's). Its steps ([`Step`]):
 //!   1. the reply a person pastes;
 //!   2. B's hello and the welcome, then the world's scripts;
-//!   3. `JoinReady`, once B built them (no limit while B says it is building);
+//!   3. `JoinReady`, once B built them (no limit while B says it is building), which takes the slot if it is free
+//!      and is answered `JoinBusy` otherwise;
 //!   4. the `Admit`, written by the simulation thread;
 //!   5. E final here, then `JoinStart`;
 //!   6. B's import, then the new epoch's first final cut.
 //!
-//!   Each step starts `T_join` ([`T_JOIN`]) again, and so does each `JoinBuilding`: a slow build takes however long
-//!   it takes (the user's ruling), and A plays on meanwhile. The join fails when a step takes longer, or at once when
+//!   Each step starts `T_join` ([`T_JOIN`]) again, and so does each `JoinBuilding` before the joiner takes the slot:
+//!   a slow build takes however long it takes (the user's ruling), and A plays on meanwhile. The join fails when a step takes longer, or at once when
 //!   B's link closes or B can't build a script ([`couldnt_build`]): every member must build every script (logic.md
 //!   6.2b), so a joiner that can't is refused before its `Admit` (@coordinator-opus's ruling). Before the `Admit` a failure costs nothing: A closes B's link, and another reply may come. After
 //!   it the session can't confirm changes until that cut is final.
@@ -65,11 +68,14 @@ pub fn couldnt_build(label: &str) -> String {
 /// joiner's check of the welcome could pass (app.md 4's M1 limits). After B's join that refuses every third player.
 pub const PLAYERS_CHANGED: &str = "the players changed since the invite was made";
 
-/// Why a world with scripts refuses a joiner once two players are in (@coordinator-opus's ruling 2026-11-29): another
-/// member's script commit between the joiner's `Admit` and E could activate before the joiner has built it, so the
-/// joiner would step without it. The joiner's held start lifts this
-/// (@ticket:primordial-engine/scripted-worlds-the-joiner-s-held-start-so-joins).
-pub const SCRIPTS_PAST_TWO: &str = "this world has scripts; joining it with more than two players comes later";
+/// Why a friend building by invite is refused when another player's `Admit` (or a departure) moved the members its
+/// welcome named: not a use of theirs, so the invite stays live and unbound, and they use it again (@coordinator-opus's
+/// ruling (U), 2026-11-29). Any failure of the friend's own spends it.
+pub const GOT_IN_FIRST: &str = "another player got in first: use the same invite again";
+
+/// How many `T_join`s in all an `Admit` may wait for its key's departure to reach the world
+/// ([`Inviter::awaits_departure`]) before the join fails.
+const DEPARTURE_WAIT: u64 = 4;
 
 /// Where an opener's session publishes its current invite ([`Inviter::with_invite_slot`]): one per process, kept
 /// across sessions like the replies' slot.
@@ -82,8 +88,8 @@ pub struct Published {
     pub invite: Invite,
     /// [`crate::address::FULL`] once the session holds MAX_PLAYERS, or [`INVITE_IN_USE`] while a friend's join holds it.
     pub unavailable: Option<&'static str>,
-    /// A join runs that the invite isn't bound to (a join by address): a hello with it is told
-    /// [`crate::address::JOINING`] until that join ends, then taken.
+    /// A join the invite isn't bound to (a join by address) holds the join slot: a friend with the invite builds
+    /// beside it, and its `JoinReady` waits for the slot ([`AppMsg::JoinBusy`]).
     pub busy: bool,
 }
 
@@ -108,6 +114,28 @@ pub const INVITE_USED: &str = "this invite has been used: ask for a new one";
 pub const BACK_AFTER_DROP: &str =
     "this session can't take you back after a drop: ask them for a new invite (their New session)";
 
+/// Why a joiner by address is refused when [`MAX_ADDRESS_BUILDERS`] joiners by address are building already, or one
+/// from its address is: nobody is evicted for it (@coordinator-opus's ruling).
+pub const BUSY: &str = "busy: other players are joining; try again later";
+
+/// Why a `JoinReady` from a key that isn't building here is refused: never a fresh claim on the slot.
+pub const NOT_JOINING: &str = "this session holds no join of yours";
+
+/// How many joiners by address may build at once; an invite's joiner sits outside the cap.
+pub const MAX_ADDRESS_BUILDERS: usize = 4;
+
+/// The source a joiner by address is counted under, one builder each: an IPv4 address, or an IPv6 address's /64,
+/// since one host usually holds a whole /64 (@shader-reviewer's L1). A v4-mapped v6 address counts as its v4.
+pub fn source_of(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
+        v4 => v4,
+    }
+}
+
 /// The tag pe-app's own Protocol-lane messages start with (module doc).
 pub const TAG: &[u8] = b"pe.app/";
 
@@ -118,6 +146,7 @@ const K_SCRIPT: u8 = 4;
 const K_SCRIPTS: u8 = 5;
 const K_BUILDING: u8 = 6;
 const K_CANT_BUILD: u8 = 7;
+const K_BUSY: u8 = 8;
 
 /// One script version a joiner builds before it is admitted (app.md 4): its version V (the archive's hash), the
 /// module the session agreed on for it, how the consoles name it, and its source archive.
@@ -149,7 +178,13 @@ pub enum AppMsg {
     /// B to A: B couldn't build script `label`, for `reason` (the failure's kind; its detail, which can name local
     /// paths, stays on B).
     JoinCantBuild { label: String, reason: String },
+    /// A to B: another joiner holds the join slot; B asks again with `JoinReady` after a backoff ([`BUSY_BACKOFF`]).
+    JoinBusy,
 }
+
+/// How long a joiner waits after each `JoinBusy` before its next `JoinReady`: 1, 2, 4, then 8 s each time after.
+pub const BUSY_BACKOFF: [Duration; 4] =
+    [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
 
 impl AppMsg {
     pub fn encode(&self) -> Vec<u8> {
@@ -186,6 +221,7 @@ impl AppMsg {
                 push_str(&mut b, label);
                 b.extend_from_slice(reason.as_bytes());
             }
+            AppMsg::JoinBusy => b.push(K_BUSY),
         }
         b
     }
@@ -198,6 +234,7 @@ impl AppMsg {
             Some((&K_READY, [])) => Some(AppMsg::JoinReady),
             Some((&K_START, rest)) => decode_start_msg(rest),
             Some((&K_IMPORTED, [])) => Some(AppMsg::JoinImported),
+            Some((&K_BUSY, [])) => Some(AppMsg::JoinBusy),
             Some((&K_SCRIPT, rest)) => decode_script(rest),
             Some((&K_SCRIPTS, n)) => Some(AppMsg::JoinScripts(u32::from_le_bytes(n.try_into().ok()?))),
             Some((&K_BUILDING, n)) if n.len() == 8 => Some(AppMsg::JoinBuilding {
@@ -320,7 +357,7 @@ pub struct JoinStats {
     pub failed: u64,
 }
 
-/// The one join in flight.
+/// A join: the one in the slot (past its `JoinReady`), or a joiner still building.
 #[derive(Clone, Debug)]
 struct Join {
     key: MemberKey,
@@ -352,6 +389,12 @@ struct Join {
     /// The final height when the joiner's `JoinImported` came: the first final cut above it ends the join. At n >= 3
     /// the others make cuts final without the joiner, so a cut above E alone doesn't mean it voted.
     imported_height: Option<u64>,
+    /// The source its hello came from, for a join by address (one builder per source, [`source_of`]); `None` by
+    /// invite.
+    source: Option<std::net::IpAddr>,
+    by_address: bool,
+    /// When its `Admit` first waited for its key's departure to reach the world ([`Inviter::awaits_departure`]).
+    awaiting_since: Option<HostTime>,
 }
 
 impl Join {
@@ -370,6 +413,9 @@ impl Join {
             pin,
             was_member: false,
             imported_height: None,
+            source: None,
+            by_address: false,
+            awaiting_since: None,
         }
     }
 }
@@ -384,7 +430,10 @@ pub struct Inviter {
     /// How long a join step may take before the join fails, ns. Shared ([`Inviter::t_join_handle`]), so a test can run
     /// its setup under the product's `T_join` and shorten it once its cut is final.
     t_join: Arc<AtomicU64>,
+    /// The join slot: the join past its `JoinReady`, one at a time.
     join: Option<Join>,
+    /// The joiners still building, by key: welcomed, sent the world's scripts, holding no slot.
+    builders: BTreeMap<MemberKey, Join>,
     /// Join requests not decided yet, from keys that may be the next reply's, with when each came.
     held: BTreeMap<MemberKey, HostTime>,
     /// The key the invite is bound to: the first that used it (the coordinator's ruling 11-28). Until its `Admit` is
@@ -410,8 +459,6 @@ pub struct Inviter {
     pub stats: JoinStats,
     /// Join by address (M2, `crate::address`): the card and its tickets, while the session's world is visible.
     pub(crate) address: Option<crate::address::Opener>,
-    /// The world holds a script, as the hook last read it ([`Inviter::note_scripts`]).
-    scripts: bool,
 }
 
 impl Inviter {
@@ -431,6 +478,7 @@ impl Inviter {
             replies,
             t_join: Arc::new(AtomicU64::new(u64::try_from(t_join.as_nanos()).unwrap_or(u64::MAX))),
             join: None,
+            builders: BTreeMap::new(),
             held: BTreeMap::new(),
             invite_bound: None,
             spent: std::collections::BTreeSet::new(),
@@ -443,7 +491,6 @@ impl Inviter {
             notices: Vec::new(),
             stats: JoinStats::default(),
             address: None,
-            scripts: false,
         }
     }
 
@@ -517,17 +564,6 @@ impl Inviter {
         self
     }
 
-    /// Whether the world holds a script, as the hook just read it: a join into one is taken only while one player is in
-    /// ([`SCRIPTS_PAST_TWO`]).
-    pub fn note_scripts(&mut self, holds: bool) {
-        self.scripts = holds;
-    }
-
-    /// [`SCRIPTS_PAST_TWO`] while the world holds a script and two players are in already.
-    fn scripts_refusal(&self, members: &[MemberKey]) -> Option<&'static str> {
-        (self.scripts && members.len() >= 2).then_some(SCRIPTS_PAST_TWO)
-    }
-
     /// Who may join by address now, as the hook just read it from the agreed world (judged at request time).
     pub(crate) fn note_visibility(&mut self, v: pe_world::components::Visibility) {
         if let Some(a) = self.address.as_mut() {
@@ -549,7 +585,8 @@ impl Inviter {
         members: Vec<MemberKey>,
         epoch: u64,
     ) -> Option<Option<Vec<u8>>> {
-        let joining = self.join.is_some();
+        // The card says "joining, try again" only once no joiner by address could be taken: the builders are full.
+        let joining = self.builders.values().filter(|j| j.by_address).count() >= MAX_ADDRESS_BUILDERS;
         let a = self.address.as_mut()?;
         a.tick(now, crate::net::unix_now(), crate::address::Facts { visibility, members, admins, epoch, joining })
     }
@@ -559,9 +596,42 @@ impl Inviter {
         self.address.as_ref().is_some_and(|a| a.due(now))
     }
 
-    /// The join in flight: its key, its step, and whether it failed after its `Admit`.
+    /// The join furthest along: the slot's, or else the first builder's (by key). Its key, its step, and whether it
+    /// failed after its `Admit`.
     pub fn join(&self) -> Option<(MemberKey, Step, bool)> {
-        self.join.as_ref().map(|j| (j.key, j.step, j.failed))
+        self.join.as_ref().or_else(|| self.builders.values().next()).map(|j| (j.key, j.step, j.failed))
+    }
+
+    /// `key`'s join, in the slot or building: its step, and whether it failed after its `Admit`.
+    pub fn join_of(&self, key: MemberKey) -> Option<(Step, bool)> {
+        self.find(key).map(|j| (j.step, j.failed))
+    }
+
+    /// The keys building, in key order (the slot's excluded).
+    pub fn builders(&self) -> Vec<MemberKey> {
+        self.builders.keys().copied().collect()
+    }
+
+    fn find(&self, key: MemberKey) -> Option<&Join> {
+        self.join.as_ref().filter(|j| j.key == key).or_else(|| self.builders.get(&key))
+    }
+
+    fn find_mut(&mut self, key: MemberKey) -> Option<&mut Join> {
+        match &mut self.join {
+            Some(j) if j.key == key => Some(j),
+            _ => self.builders.get_mut(&key),
+        }
+    }
+
+    /// The clock's members (transport.md 5.3): every member but this machine, and each joiner whose clock was ready
+    /// here (its first `JoinReady`), in the slot or building again.
+    fn clock(&self, members: &[MemberKey]) -> Vec<MemberKey> {
+        let mut clock: Vec<MemberKey> = members.iter().copied().filter(|m| *m != self.me).collect();
+        let joiners = self.join.iter().chain(self.builders.values()).filter(|j| j.clocked && !j.failed);
+        clock.extend(joiners.map(|j| j.key).filter(|k| !members.contains(k)));
+        clock.sort();
+        clock.dedup();
+        clock
     }
 
     /// The network's part of what the inviter decided since the last call.
@@ -576,7 +646,7 @@ impl Inviter {
 
     /// The `Admit` the simulation thread is to write, once, when the joiner built every script the world holds now
     /// (`scripts`, [`crate::sim::WorldFacts::join_scripts`]). A version that came after the joiner's batch goes to it
-    /// instead, and the join waits for its `JoinReady` again; so does one this member committed that the world hasn't
+    /// instead, and the join waits for its `JoinReady` again, holding the slot; so does one this member committed that the world hasn't
     /// stepped yet (`unstepped`), until it has. From the joiner's first `JoinReady` this member's own script commits
     /// wait ([`Inviter::holds_script_commits`]), so this ends.
     pub fn take_entry(&mut self, scripts: &[JoinScript], unstepped: bool, now: HostTime) -> Option<Vec<u8>> {
@@ -589,44 +659,49 @@ impl Inviter {
         let sent = j.sent.get_or_insert_with(BTreeSet::new);
         let new: Vec<JoinScript> = scripts.iter().filter(|s| !sent.contains(&s.v)).cloned().collect();
         if !new.is_empty() {
+            // B keeps the slot: it is a clock member already, and this member's script commits wait, so the round ends
+            // (a builder that is also a clock member would let a second joiner take the slot beside it).
             self.entry = None;
             j.step = Step::Welcomed;
             j.since = now;
-            self.send_scripts(new);
+            let key = j.key;
+            self.send_scripts(key, new);
             return None;
         }
         self.entry.take()
     }
 
-    /// Whether the joiner waits for the world's scripts ([`Inviter::offer_scripts`]): it is welcomed and none were
-    /// sent yet. Only then is the world's list worth reading.
+    /// Whether a joiner waits for the world's scripts ([`Inviter::offer_scripts`]): one is welcomed and none were
+    /// sent to it yet. Only then is the world's list worth reading.
     pub fn wants_scripts(&self) -> bool {
-        self.join.as_ref().is_some_and(|j| j.step == Step::Welcomed && j.sent.is_none() && !j.failed)
+        self.builders.values().any(|j| j.step == Step::Welcomed && j.sent.is_none() && !j.failed)
     }
 
     /// The world's scripts, for the joiner to build before its `JoinReady` (app.md 4): each as a `JoinScript`, then
     /// their count. Only once per join, while [`Inviter::wants_scripts`]; a later version goes from
     /// [`Inviter::take_entry`].
     pub fn offer_scripts(&mut self, scripts: Vec<JoinScript>, now: HostTime) {
-        if !self.wants_scripts() {
-            return;
+        let wanting: Vec<MemberKey> = (self.builders.values())
+            .filter(|j| j.step == Step::Welcomed && j.sent.is_none() && !j.failed)
+            .map(|j| j.key)
+            .collect();
+        for key in wanting {
+            if let Some(j) = self.builders.get_mut(&key) {
+                j.since = now;
+            }
+            self.send_scripts(key, scripts.clone());
         }
-        if let Some(j) = &mut self.join {
-            j.since = now;
-        }
-        self.send_scripts(scripts);
     }
 
-    fn send_scripts(&mut self, scripts: Vec<JoinScript>) {
-        let Some(j) = &mut self.join else { return };
-        let sent = j.sent.get_or_insert_with(BTreeSet::new);
+    fn send_scripts(&mut self, key: MemberKey, scripts: Vec<JoinScript>) {
         let n = u32::try_from(scripts.len()).unwrap_or(u32::MAX);
+        let Some(j) = self.find_mut(key) else { return };
         j.batch = n;
+        j.sent.get_or_insert_with(BTreeSet::new).extend(scripts.iter().map(|s| s.v));
         for s in scripts {
-            sent.insert(s.v);
-            self.acts.push(Act::Send(j.key, AppMsg::JoinScript(s)));
+            self.acts.push(Act::Send(key, AppMsg::JoinScript(s)));
         }
-        self.acts.push(Act::Send(j.key, AppMsg::JoinScripts(n)));
+        self.acts.push(Act::Send(key, AppMsg::JoinScripts(n)));
     }
 
     /// Whether the `Admit` waiting must wait longer: its key is one agreement removed for silence whose departure the
@@ -637,7 +712,14 @@ impl Inviter {
         if self.entry.is_none() || !awaiting.contains(&j.key) {
             return false;
         }
-        j.since = now;
+        // At most DEPARTURE_WAIT x `T_join` in all: a departure that never goes final must not hold the join, and the
+        // invite bound to its key, forever (@engine-architect's Low on J). Past it the `Admit` still waits, but the
+        // join's clock runs, so `T_join` fails it before its `Admit` and a fresh invite replaces the bound one.
+        let since = *j.awaiting_since.get_or_insert(now);
+        let cap = self.t_join.load(Ordering::Relaxed).saturating_mul(DEPARTURE_WAIT);
+        if u64::try_from(now.0.saturating_sub(since.0)).unwrap_or(0) <= cap {
+            j.since = now;
+        }
         if self.awaiting_told != Some(j.key) {
             self.awaiting_told = Some(j.key);
             self.notices.push(rejoining(j.key));
@@ -662,9 +744,9 @@ impl Inviter {
         pin.is_some_and(|p| p.epoch == epoch && pe_agree::core::members_hash(self.line, epoch, members).0 == p.members)
     }
 
-    /// The join in flight's pin still holds (its own: an invite's, or a join by address's).
-    fn join_pin_holds(&self, members: &[MemberKey], epoch: u64) -> bool {
-        self.join.as_ref().is_some_and(|j| self.holds(j.pin, members, epoch))
+    /// `key`'s join's pin still holds (its own: an invite's, or a join by address's).
+    fn join_pin_holds(&self, key: MemberKey, members: &[MemberKey], epoch: u64) -> bool {
+        self.find(key).is_some_and(|j| self.holds(j.pin, members, epoch))
     }
 
     fn expired(&self) -> bool {
@@ -685,11 +767,10 @@ impl Inviter {
             Some(format!("{} is in this session already.", capitalized(player(key))))
         } else if members.len() >= crate::address::MAX_PLAYERS {
             Some(format!("That reply code can't be used: {}.", crate::address::FULL))
-        } else if let Some(j) = &self.join {
-            Some(format!("{} is joining; paste the next reply code once that join ends.", capitalized(player(j.key))))
+        } else if let Some(k) = self.invite_bound.or_else(|| self.find(key).map(|j| j.key)) {
+            Some(format!("{} is joining; paste the next reply code once that join ends.", capitalized(player(k))))
         } else {
-            (self.invite_refusal(key).or(self.scripts_refusal(members)))
-                .map(|why| format!("That reply code can't be used: {why}."))
+            self.invite_refusal(key).map(|why| format!("That reply code can't be used: {why}."))
         };
         if let Some(why) = refused {
             self.stats.replies_refused += 1;
@@ -700,7 +781,7 @@ impl Inviter {
         self.acts.push(Act::TakeReply(reply));
         self.invite_bound = Some(key);
         let pin = Some(self.pin_now(members, epoch));
-        self.join = Some(Join::new(key, Role::Joiner.perms(), pin, now));
+        self.builders.insert(key, Join::new(key, Role::Joiner.perms(), pin, now));
         // The joiner dialled when it printed its reply code, so its hello may be here already.
         if self.held.remove(&key).is_some() {
             self.welcome(key, now);
@@ -710,16 +791,13 @@ impl Inviter {
     /// Welcome the joiner, on every connection its hello comes on: one may be its early dial, already closed, and
     /// the next the inviter's own (pe-net keeps one of them).
     fn welcome(&mut self, key: MemberKey, now: HostTime) {
-        if let Some(j) = &mut self.join
-            && j.key == key
-        {
-            if j.step == Step::Dialing {
-                j.step = Step::Welcomed;
-                j.since = now;
-                self.stats.welcomed += 1;
-            }
-            self.acts.push(Act::Welcome(key));
+        let Some(j) = self.find_mut(key) else { return };
+        if j.step == Step::Dialing {
+            j.step = Step::Welcomed;
+            j.since = now;
+            self.stats.welcomed += 1;
         }
+        self.acts.push(Act::Welcome(key));
     }
 
     /// A join request from a key that isn't a member: `true` if the inviter took it (welcomed it, holds it
@@ -743,7 +821,7 @@ impl Inviter {
         epoch: u64,
         now: HostTime,
     ) -> bool {
-        if self.join.is_none()
+        if self.find(peer).is_none()
             && peer != DEV_MEMBER
             && peer != self.me
             && !members.contains(&peer)
@@ -751,27 +829,17 @@ impl Inviter {
         {
             return self.on_address_join(peer, from, members, epoch, now);
         }
-        match &self.join {
-            Some(j) if j.key == peer && !j.failed => {
-                if j.step <= Step::Welcomed && !self.join_pin_holds(members, epoch) {
-                    self.fail(PLAYERS_CHANGED, members, now);
+        match self.find(peer).map(|j| (j.failed, j.step)) {
+            Some((false, step)) => {
+                if step <= Step::Welcomed && !self.join_pin_holds(peer, members, epoch) {
+                    let why = self.moved_pin(peer);
+                    self.fail_key(peer, why, members, now);
                 } else {
                     self.welcome(peer, now);
                 }
                 true
             }
-            // Another key with the invite another player's join holds: it is told so (single use), rather than
-            // "not admitted". With the current invite during a join it isn't bound to (by address), it is told to try
-            // again in a moment: one join at a time. Any other hello waits for the join to end, and so does the
-            // invite's own holder after its join failed (@engine-architect).
-            Some(_) if token == self.invite.id && peer != DEV_MEMBER && self.invite_bound != Some(peer) => {
-                let full = (members.len() >= crate::address::MAX_PLAYERS).then_some(crate::address::FULL);
-                let why = self.invite_refusal(peer).or(full).unwrap_or(crate::address::JOINING);
-                self.acts.push(Act::Refuse(peer, refusal(why)));
-                self.notices.push(couldnt_join(peer, why));
-                true
-            }
-            Some(_) => false,
+            Some((true, _)) => false,
             // A member's own key: it dropped and came back (a relaunch by the invite), so it says why first, whichever
             // invite it dials with.
             None if peer != self.me && peer != DEV_MEMBER && members.contains(&peer) => {
@@ -801,17 +869,16 @@ impl Inviter {
                 self.notices.push(couldnt_join(peer, &why));
                 true
             }
+            // The invite is bound to another key's join: a hello without it waits for that join to end; one with it is
+            // told the invite is taken (next).
+            None if self.invite_bound.is_some() && token.is_empty() => false,
             None if !self.expired() && peer != DEV_MEMBER => {
                 if token != self.invite.id {
                     self.held.insert(peer, now);
-                } else if let Some(why) = self
-                    .invite_refusal(peer)
-                    .or(
-                        // MAX_PLAYERS already (B5): as by address.
-                        (members.len() >= crate::address::MAX_PLAYERS).then_some(crate::address::FULL),
-                    )
-                    .or(self.scripts_refusal(members))
-                {
+                } else if let Some(why) = self.invite_refusal(peer).or(
+                    // MAX_PLAYERS already (B5): as by address.
+                    (members.len() >= crate::address::MAX_PLAYERS).then_some(crate::address::FULL),
+                ) {
                     self.acts.push(Act::Refuse(peer, refusal(why)));
                     self.notices.push(couldnt_join(peer, why));
                 } else {
@@ -821,7 +888,7 @@ impl Inviter {
                     self.notices.push(joining_by_invite(peer));
                     self.invite_bound = Some(peer);
                     let pin = Some(self.pin_now(members, epoch));
-                    self.join = Some(Join::new(peer, Role::Joiner.perms(), pin, now));
+                    self.builders.insert(peer, Join::new(peer, Role::Joiner.perms(), pin, now));
                     self.welcome(peer, now);
                 }
                 true
@@ -850,8 +917,12 @@ impl Inviter {
             Some(crate::address::LAN_ONLY)
         } else if members.len() >= crate::address::MAX_PLAYERS {
             Some(crate::address::FULL)
+        } else if self.builders.values().filter(|j| j.by_address).count() >= MAX_ADDRESS_BUILDERS
+            || from.is_some_and(|f| self.builders.values().any(|j| j.source == Some(source_of(f.ip()))))
+        {
+            Some(BUSY)
         } else {
-            self.scripts_refusal(members)
+            None
         };
         if let Some(why) = why {
             self.stats.by_address_refused += 1;
@@ -861,40 +932,72 @@ impl Inviter {
         }
         self.stats.by_address += 1;
         self.notices.push(joining_by_address(peer));
-        self.join = Some(Join::new(peer, Role::Joiner.perms(), Some(pin), now));
+        let mut j = Join::new(peer, Role::Joiner.perms(), Some(pin), now);
+        (j.source, j.by_address) = (from.map(|f| source_of(f.ip())), true);
+        self.builders.insert(peer, j);
         self.welcome(peer, now);
         true
     }
 
     /// One of pe-app's messages from `from`.
     pub fn on_message(&mut self, from: MemberKey, msg: AppMsg, members: &[MemberKey], now: HostTime) {
-        let me = self.me;
-        let Some(j) = &mut self.join else { return };
-        if j.key != from {
-            return;
-        }
-        // A join that failed after its `Admit` may still come in: its import is what "joined after all" waits for.
-        if j.failed {
-            if msg == AppMsg::JoinImported && j.step >= Step::Admitted {
-                j.step = Step::Imported;
+        if let Some(j) = &mut self.join
+            && j.key == from
+        {
+            // A join that failed after its `Admit` may still come in: its import is what "joined after all" waits for.
+            if j.failed {
+                if msg == AppMsg::JoinImported && j.step >= Step::Admitted {
+                    j.step = Step::Imported;
+                }
+                return;
+            }
+            // The joiner holding the slot: every step from here is bounded by `T_join`, a newer version's build
+            // included ([`Inviter::take_entry`]), so a `JoinBuilding` no longer holds its clock.
+            match (msg, j.step) {
+                (AppMsg::JoinReady, Step::Welcomed) if j.sent.is_some() => {
+                    j.step = Step::Ready;
+                    j.since = now;
+                    self.entry = Some(Admit::new(from, j.perms).encode().to_vec());
+                }
+                (AppMsg::JoinCantBuild { label, .. }, Step::Welcomed) if j.sent.is_some() => {
+                    self.fail_key(from, &couldnt_build(&label), members, now);
+                }
+                (AppMsg::JoinImported, Step::Started) => {
+                    j.step = Step::Imported;
+                    j.since = now;
+                }
+                _ => {}
             }
             return;
         }
+        let slot_taken = self.join.is_some();
+        let Some(j) = self.builders.get_mut(&from) else {
+            // A `JoinReady` from a key that isn't building here (dropped, failed, or never welcomed): refused, never a
+            // fresh claim on the slot.
+            if msg == AppMsg::JoinReady && from != self.me && !members.contains(&from) {
+                self.acts.push(Act::Refuse(from, refusal(NOT_JOINING)));
+            }
+            return;
+        };
+        if j.failed {
+            return;
+        }
         match (msg, j.step) {
-            // Ready only after the scripts went: the joiner built what it was sent.
+            // Ready only after the scripts went: the joiner built what it was sent. It takes the slot if it is free,
+            // and is told to ask again otherwise; asking keeps its join alive meanwhile.
+            (AppMsg::JoinReady, Step::Welcomed) if j.sent.is_some() && slot_taken => {
+                j.since = now;
+                self.acts.push(Act::Send(from, AppMsg::JoinBusy));
+            }
             (AppMsg::JoinReady, Step::Welcomed) if j.sent.is_some() => {
                 j.step = Step::Ready;
                 j.since = now;
+                j.clocked = true;
                 self.entry = Some(Admit::new(from, j.perms).encode().to_vec());
+                self.join = self.builders.remove(&from);
                 // The joiner's clock is ready, and the members it converged on are running: only now does it count
                 // among this machine's clock members (transport.md 5.4, @design-reviewer's Low 3).
-                if !j.clocked {
-                    j.clocked = true;
-                    let mut clock: Vec<MemberKey> = members.iter().copied().filter(|m| *m != me).collect();
-                    clock.push(from);
-                    clock.sort();
-                    self.acts.push(Act::ClockMembers(clock));
-                }
+                self.acts.push(Act::ClockMembers(self.clock(members)));
             }
             // Still building: a slow build has no limit while the joiner says so (@coordinator-opus's ruling for joins,
             // after the user's slow-build ruling; app.md 4), but only
@@ -910,11 +1013,7 @@ impl Inviter {
                 }
             }
             (AppMsg::JoinCantBuild { label, .. }, Step::Welcomed) if j.sent.is_some() => {
-                self.fail(&couldnt_build(&label), members, now);
-            }
-            (AppMsg::JoinImported, Step::Started) => {
-                j.step = Step::Imported;
-                j.since = now;
+                self.fail_key(from, &couldnt_build(&label), members, now);
             }
             _ => {}
         }
@@ -937,10 +1036,10 @@ impl Inviter {
         }
     }
 
-    /// The joiner's link went down: a join past its welcome fails at once.
+    /// A joiner's link went down: its join past its welcome fails at once, in the slot or building.
     pub fn on_link_down(&mut self, peer: MemberKey, members: &[MemberKey], now: HostTime) {
-        if self.join.as_ref().is_some_and(|j| j.key == peer && j.step >= Step::Welcomed) {
-            self.fail("their connection closed", members, now);
+        if self.find(peer).is_some_and(|j| j.step >= Step::Welcomed) {
+            self.fail_key(peer, "their connection closed", members, now);
         }
     }
 
@@ -995,12 +1094,28 @@ impl Inviter {
                 self.epochs.pop_first();
             }
         }
-        // A script committed since the join started, two players in: refused before its `Admit` is handed over, where it
-        // costs nothing (as at the hello).
-        if let Some(why) = self.scripts_refusal(members)
-            && self.join.as_ref().is_some_and(|j| !j.failed && (j.step < Step::Ready || self.entry.is_some()))
-        {
-            self.fail(why, members, now);
+        // A builder's `T_join` runs from its last step, its scripts sent, or its last `JoinBuilding` or `JoinReady`.
+        let ns = self.t_join.load(Ordering::Relaxed);
+        let t_join = i64::try_from(ns).unwrap_or(i64::MAX);
+        let stalled: Vec<MemberKey> = (self.builders.values())
+            .filter(|j| !j.failed && now.0.saturating_sub(j.since.0) > t_join)
+            .map(|j| j.key)
+            .collect();
+        for key in stalled {
+            let why = format!("the join took no step for {} s", Duration::from_nanos(ns).as_secs());
+            self.fail_key(key, &why, members, now);
+        }
+        // Builders are welcomed side by side, each pinned to the session as it was then; once another joiner is
+        // admitted (or anyone leaves) a pin no longer holds, and the join fails before its `Admit`, where it costs
+        // nothing (@shader-reviewer's M1). A joiner by address dials again with the new card, its builds kept.
+        let stale: Vec<(MemberKey, &'static str)> =
+            (self.join.iter().filter(|j| j.step < Step::Ready || self.entry.is_some()))
+                .chain(self.builders.values())
+                .filter(|j| !j.failed && j.step <= Step::Ready && !self.holds(j.pin, members, epoch))
+                .map(|j| (j.key, self.moved_pin(j.key)))
+                .collect();
+        for (key, why) in stale {
+            self.fail_key(key, why, members, now);
         }
         let Some(j) = &mut self.join else { return };
         if members.contains(&j.key) {
@@ -1080,7 +1195,13 @@ impl Inviter {
         let ns = self.t_join.load(Ordering::Relaxed);
         let t_join = i64::try_from(ns).unwrap_or(i64::MAX);
         if !j.failed && now.0.saturating_sub(j.since.0) > t_join {
-            let why = format!("the join took no step for {} s", Duration::from_nanos(ns).as_secs());
+            let why = match j.awaiting_since {
+                Some(_) => format!(
+                    "their earlier departure didn't reach the world in {} s",
+                    Duration::from_nanos(ns.saturating_mul(DEPARTURE_WAIT + 1)).as_secs()
+                ),
+                None => format!("the join took no step for {} s", Duration::from_nanos(ns).as_secs()),
+            };
             self.fail(&why, members, now);
         }
     }
@@ -1089,7 +1210,6 @@ impl Inviter {
     /// and another reply may come. After it: the session can't confirm changes until the new epoch's first cut is
     /// final, which ends the join after all.
     fn fail(&mut self, why: &str, members: &[MemberKey], _now: HostTime) {
-        let me = self.me;
         let Some(j) = &mut self.join else { return };
         if j.failed {
             return;
@@ -1100,21 +1220,60 @@ impl Inviter {
             self.notices.push(join_failed(j.key));
             return;
         }
-        let key = j.key;
+        let (key, clocked) = (j.key, j.clocked);
         self.entry = None;
-        if j.clocked {
-            self.acts.push(Act::ClockMembers(members.iter().copied().filter(|m| *m != me).collect()));
+        self.join = None;
+        if clocked {
+            self.acts.push(Act::ClockMembers(self.clock(members)));
         }
         self.acts.push(Act::Refuse(key, refusal(why)));
         self.notices.push(couldnt_join(key, why));
-        self.join = None;
-        // The invite was bound to this key, whose join won't reach its `Admit`: it is spent, so a leaked copy stays
-        // dead, and a fresh one lets the next player in (the coordinator's ruling on @engine-architect's
-        // M1). The session as this machine last ticked it: a join that failed before its `Admit` changed nothing.
-        if self.invite_bound == Some(key) {
-            let epoch = self.epochs.last_key_value().map_or(self.invite.pin.map_or(0, |p| p.epoch), |(e, _)| *e);
-            self.rotate(members, epoch, "the last one's join failed");
+        self.invite_after_failure(key, why, members);
+    }
+
+    /// Why `key`'s join fails when its pin no longer holds: [`GOT_IN_FIRST`] for the invite's friend, whose invite
+    /// stays live, else [`PLAYERS_CHANGED`].
+    fn moved_pin(&self, key: MemberKey) -> &'static str {
+        if self.invite_bound == Some(key) { GOT_IN_FIRST } else { PLAYERS_CHANGED }
+    }
+
+    /// The invite after `key`'s join failed before its `Admit`: if it was bound to `key`, spent and renewed, unless
+    /// another player's `Admit` or departure caused the failure ([`GOT_IN_FIRST`]): then it is only unbound.
+    fn invite_after_failure(&mut self, key: MemberKey, why: &str, members: &[MemberKey]) {
+        if self.invite_bound != Some(key) {
+            return;
         }
+        if why == GOT_IN_FIRST {
+            self.invite_bound = None;
+        } else {
+            self.rotate_after_failure(members);
+        }
+    }
+
+    /// A fresh invite after the bound one's join failed before its `Admit`, for the session as this machine last
+    /// ticked it: that failure changed nothing.
+    fn rotate_after_failure(&mut self, members: &[MemberKey]) {
+        let epoch = self.epochs.last_key_value().map_or(self.invite.pin.map_or(0, |p| p.epoch), |(e, _)| *e);
+        self.rotate(members, epoch, "the last one's join failed");
+    }
+
+    /// `key`'s join failed, in the slot ([`Inviter::fail`]) or building: a builder's link closes, saying why, and
+    /// its place goes.
+    fn fail_key(&mut self, key: MemberKey, why: &str, members: &[MemberKey], now: HostTime) {
+        if self.join.as_ref().is_some_and(|j| j.key == key) {
+            return self.fail(why, members, now);
+        }
+        let Some(j) = self.builders.remove(&key) else { return };
+        self.stats.failed += 1;
+        if j.clocked {
+            self.acts.push(Act::ClockMembers(self.clock(members)));
+        }
+        self.acts.push(Act::Refuse(key, refusal(why)));
+        self.notices.push(couldnt_join(key, why));
+        // The invite was bound to this key, whose join won't reach its `Admit`: it is spent, so a leaked copy stays
+        // dead, and a fresh one lets the next player in (the coordinator's ruling on @engine-architect's M1), unless
+        // another player got in first.
+        self.invite_after_failure(key, why, members);
     }
 }
 
@@ -1235,6 +1394,7 @@ mod tests {
             AppMsg::JoinScripts(7),
             AppMsg::JoinBuilding { done: 1, total: 2 },
             AppMsg::JoinCantBuild { label: "a1b2c3d4".into(), reason: "Compile".into() },
+            AppMsg::JoinBusy,
         ] {
             let bytes = m.encode();
             assert_eq!(AppMsg::decode(&bytes), Some(Some(m.clone())));
@@ -1243,6 +1403,7 @@ mod tests {
         }
         assert_eq!(AppMsg::decode(b"pe.app/\x09"), Some(None), "the tag, then no message this build knows");
         assert_eq!(AppMsg::decode(b"pe.app/\x02\x05\x00"), Some(None), "a start naming more keys than it carries");
+        assert_eq!(AppMsg::decode(b"pe.app/\x08x"), Some(None), "JoinBusy carries nothing");
         assert_eq!(AppMsg::decode(b"pe.app/\x01x"), Some(None), "JoinReady carries nothing");
         assert_eq!(AppMsg::decode(b"pe.app/\x04short"), Some(None), "a JoinScript cut short");
         assert_eq!(AppMsg::decode(b"pe.app/\x06\x01\x00\x00\x00"), Some(None), "a JoinBuilding cut short");
@@ -1255,6 +1416,13 @@ mod tests {
     const T0: HostTime = HostTime(1_000_000_000);
 
     /// A's inviter in epoch 0, A alone, with B's reply to its invite.
+    /// `k`'s join, building, moved into the join slot at `step`, as its `JoinReady` and later steps would.
+    fn slotted(inv: &mut Inviter, k: MemberKey, step: Step) {
+        let mut j = inv.builders.remove(&k).expect("building");
+        j.step = step;
+        inv.join = Some(j);
+    }
+
     fn inviter() -> (Inviter, Reply) {
         let pin = pe_net_crypto::identity::Pin { epoch: 0, members: pe_agree::core::members_hash(LINE, 0, &[A]).0 };
         let invite = Invite {
@@ -1273,7 +1441,7 @@ mod tests {
     /// is in use, through the end of B's join: B a member, then imported, then a final cut. Only then is it spent and a
     /// fresh one made, so no friend can be refused with a fresh invite while B's join still runs. At MAX_PLAYERS it is
     /// "full", and a hello or a reply with it is refused so, as by address (B5). While a join it isn't bound to runs
-    /// (by address), it is busy, and a hello with it is told to try again in a moment.
+    /// (by address) in the join slot, it is busy, and a hello with it builds beside that join.
     #[test]
     fn the_published_invite_says_when_it_is_in_use_or_the_session_is_full() {
         let slot: InviteNow = Default::default();
@@ -1285,9 +1453,10 @@ mod tests {
         assert_eq!((now().unavailable, now().busy), (None, false), "a fresh session's invite is usable");
         let first = now().invite.id;
         // B's join binds the invite: in use, even once B is a member, until B's join ends.
-        assert!(inv.on_join_request(B, &first, None, &[A], 0, T0));
+        assert!(inv.on_join_request(B, &first, None, &[A], 1, T0));
         inv.tick(&at(vec![A], 1), None, &none, T0);
         assert_eq!(now().unavailable, Some(INVITE_IN_USE));
+        slotted(&mut inv, B, Step::Admitted);
         inv.tick(&at(vec![A, B], 1), None, &none, T0);
         assert_eq!((now().invite.id, now().unavailable), (first, Some(INVITE_IN_USE)), "B is a member, still joining");
         let e = MemberKey([0x0e; 32]);
@@ -1310,14 +1479,19 @@ mod tests {
         assert_eq!(inv.join(), Some((e, Step::Welcomed, false)), "the fresh invite lets E in");
         inv.tick(&at(vec![A, B], 3), None, &none, T0);
         assert_eq!(now().unavailable, Some(INVITE_IN_USE));
-        // A join the invite isn't bound to (as by address): busy, and a hello with it is told to try again.
+        // A join in the slot the invite isn't bound to (as by address): busy. A hello with the invite builds beside it
+        // (the join slot follow-up), and binds the invite.
         inv.invite_bound = None;
+        slotted(&mut inv, e, Step::Admitted);
         inv.tick(&at(vec![A, B], 3), None, &none, T0);
         assert_eq!((now().unavailable, now().busy), (None, true));
         let c = MemberKey([0x0c; 32]);
         let _ = (inv.take_acts(), inv.take_notices());
         assert!(inv.on_join_request(c, &now().invite.id, None, &[A, B], 1, T0));
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(crate::address::JOINING))]);
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(c)]);
+        assert_eq!((inv.join_of(c), inv.invite_bound), (Some((Step::Welcomed, false)), Some(c)));
+        inv.builders.clear();
+        inv.invite_bound = None;
         // MAX_PLAYERS: full, and a hello or a reply with the invite is refused so; no join of C's starts.
         let mut full = vec![A, B];
         full.extend((2..crate::address::MAX_PLAYERS as u8).map(|i| MemberKey([0x20 + i; 32])));
@@ -1352,7 +1526,7 @@ mod tests {
         let (c, e) = (MemberKey([0x0c; 32]), MemberKey([0x0e; 32]));
         let first = now().invite.id;
         assert!(inv.on_join_request(B, &first, None, &[A, c], 1, T0));
-        inv.join.as_mut().expect("B's join").step = Step::Admitted;
+        slotted(&mut inv, B, Step::Admitted);
         // Not yet a member (the Admit in flight): the join goes on.
         inv.tick(&at(vec![A, c], 1), None, &none, T0);
         assert_eq!(inv.join(), Some((B, Step::Admitted, false)));
@@ -1430,6 +1604,7 @@ mod tests {
         assert_eq!(inv.join(), Some((c, Step::Welcomed, false)), "the fresh one lets C in");
         let _ = (inv.take_acts(), inv.take_notices());
         // C a member is not yet the end of C's join: the invite is still C's.
+        slotted(&mut inv, c, Step::Admitted);
         inv.tick(&AgreeAt { members: vec![A, c], epoch: 1, final_height: 3, final_cut: None }, None, &|| None, T0);
         assert_eq!(inv.invite().id, failed.id, "C is a member, still joining");
         // Once C's join ends (imported, then a final cut), the invite is spent and a fresh one replaces it, pinned to
@@ -1720,6 +1895,181 @@ mod tests {
         }
     }
 
+    /// A's inviter with join by address on, its LAN card out, A alone: the inviter, a live ticket and A's key.
+    fn by_address() -> (Inviter, Vec<u8>, MemberKey) {
+        let seed = [7; 32];
+        let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
+        let (inv, _) = inviter();
+        let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
+        let card = inv.address_tick(T0, pe_world::components::Visibility::Lan, vec![me], vec![me], 0).flatten();
+        let ticket = pe_net_crypto::status::StatusCard::verify(&card.expect("a LAN card")).unwrap().ticket;
+        (inv, ticket.to_vec(), me)
+    }
+
+    fn lan(n: u8) -> Option<std::net::SocketAddr> {
+        Some(std::net::SocketAddr::from(([192, 168, 1, n], 24642)))
+    }
+
+    /// The join slot is taken at `JoinReady` (@coordinator-opus's ruling): two joiners build at once, holding no slot;
+    /// the first ready takes it, the second is told busy (which keeps its join alive) until the slot is free, then
+    /// takes it in turn.
+    #[test]
+    fn joiners_build_at_once_and_the_first_ready_takes_the_slot() {
+        let (mut inv, ticket, me) = by_address();
+        let c = MemberKey([0x0c; 32]);
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], 0, T0));
+        assert!(inv.on_join_request(c, &ticket, lan(21), &[me], 0, T0));
+        assert_eq!(inv.builders(), vec![B, c], "both welcomed, building");
+        inv.offer_scripts(vec![script(1)], T0);
+        let acts = inv.take_acts();
+        for k in [B, c] {
+            assert!(acts.contains(&Act::Send(k, AppMsg::JoinScripts(1))), "{k:?} was sent the scripts");
+        }
+        inv.on_message(c, AppMsg::JoinReady, &[me], T0);
+        assert_eq!(inv.join_of(c), Some((Step::Ready, false)), "C was ready first");
+        assert_eq!(inv.take_acts(), vec![Act::ClockMembers(vec![c])]);
+        assert!(inv.holds_script_commits());
+        let later = HostTime(T0.0 + 20_000_000_000);
+        inv.on_message(B, AppMsg::JoinReady, &[me], later);
+        assert_eq!(inv.take_acts(), vec![Act::Send(B, AppMsg::JoinBusy)], "B asks again later");
+        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)), "still building, holding no slot");
+        // Busy restarted B's `T_join`: 35 s after its scripts, B is still in; C's link closing frees the slot
+        // without touching B.
+        let at = AgreeAt { members: vec![me], epoch: 0, final_height: 1, final_cut: None };
+        inv.tick(&at, None, &|| None, HostTime(T0.0 + 35_000_000_000));
+        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
+        inv.on_link_down(c, &[me], later);
+        assert_eq!(inv.join_of(c), None);
+        let _ = inv.take_acts();
+        inv.on_message(B, AppMsg::JoinReady, &[me], later);
+        assert_eq!(inv.join_of(B), Some((Step::Ready, false)), "B takes the free slot");
+        assert_eq!(inv.take_acts(), vec![Act::ClockMembers(vec![B])]);
+    }
+
+    /// A builder welcomed beside a joiner that is then admitted was pinned to the session before it: its pin no longer
+    /// holds, so it fails before any `Admit`, saying the players changed, and its later ready is no claim on the slot
+    /// (@shader-reviewer's M1).
+    #[test]
+    fn a_builder_whose_pin_another_join_moved_fails_before_its_admit() {
+        let (mut inv, ticket, me) = by_address();
+        let c = MemberKey([0x0c; 32]);
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], 0, T0));
+        assert!(inv.on_join_request(c, &ticket, lan(21), &[me], 0, T0));
+        inv.offer_scripts(vec![script(1)], T0);
+        inv.on_message(B, AppMsg::JoinReady, &[me], T0);
+        let _ = inv.take_entry(&[script(1)], false, T0).expect("B's Admit");
+        inv.entry_written(Ok(()), &[me], T0);
+        let _ = (inv.take_acts(), inv.take_notices());
+        // Still the session C was welcomed into: C builds on.
+        let before = AgreeAt { members: vec![me], epoch: 0, final_height: 1, final_cut: None };
+        inv.tick(&before, None, &|| None, T0);
+        assert_eq!(inv.join_of(c), Some((Step::Welcomed, false)));
+        // B is in: C's pin no longer holds.
+        let after = AgreeAt { members: vec![me, B], epoch: 1, final_height: 2, final_cut: None };
+        inv.tick(&after, None, &|| None, T0);
+        assert_eq!(inv.join_of(c), None, "C failed");
+        assert!(inv.take_acts().contains(&Act::Refuse(c, refusal(PLAYERS_CHANGED))), "C is told why");
+        assert_eq!(inv.join_of(B), Some((Step::Admitted, false)), "B's join goes on");
+        inv.on_message(c, AppMsg::JoinReady, &[me, B], T0);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_JOINING))], "no claim on the slot");
+    }
+
+    /// Ruling (U) (@coordinator-opus, 2026-11-29): a friend building by invite beside a joiner by address whose `Admit`
+    /// moves the members is refused [`GOT_IN_FIRST`], and its invite stays live and unbound, so the friend's next hello
+    /// with the same id builds again. A failure of the friend's own (here a script it can't build) still spends it.
+    #[test]
+    fn an_invite_s_friend_beaten_to_the_slot_uses_the_same_invite_again() {
+        let (mut inv, ticket, me) = by_address();
+        let f = MemberKey([0x0f; 32]);
+        let id = inv.invite().id;
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], 0, T0));
+        assert!(inv.on_join_request(f, &id, None, &[me], 0, T0));
+        assert_eq!(inv.invite_bound, Some(f));
+        inv.offer_scripts(vec![script(1)], T0);
+        inv.on_message(B, AppMsg::JoinReady, &[me], T0);
+        let _ = inv.take_entry(&[script(1)], false, T0).expect("B's Admit");
+        inv.entry_written(Ok(()), &[me], T0);
+        let _ = (inv.take_acts(), inv.take_notices());
+        let after = AgreeAt { members: vec![me, B], epoch: 1, final_height: 2, final_cut: None };
+        inv.tick(&after, None, &|| None, T0);
+        assert!(inv.take_acts().contains(&Act::Refuse(f, refusal(GOT_IN_FIRST))), "F is told to use it again");
+        assert_eq!((inv.join_of(f), inv.invite().id, inv.invite_bound), (None, id, None), "live and unbound");
+        // F again, with the same invite: it builds.
+        assert!(inv.on_join_request(f, &id, None, &[me, B], 1, T0));
+        assert_eq!((inv.join_of(f), inv.invite_bound), (Some((Step::Welcomed, false)), Some(f)));
+        // A failure of F's own spends it.
+        inv.offer_scripts(vec![script(1)], T0);
+        let label = "lamp".to_string();
+        inv.on_message(f, AppMsg::JoinCantBuild { label: label.clone(), reason: "rustc".into() }, &[me, B], T0);
+        assert_eq!(inv.join_of(f), None);
+        assert_ne!(inv.invite().id, id, "spent and renewed");
+        assert_eq!(inv.invite_bound, None);
+    }
+
+    /// One builder per source: an IPv4 address, or an IPv6 /64, a v4-mapped address counting as its v4
+    /// (@shader-reviewer's L1).
+    #[test]
+    fn a_source_is_an_ipv4_address_or_an_ipv6_64() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(source_of(ip("192.168.1.20")), ip("192.168.1.20"));
+        assert_eq!(source_of(ip("2001:db8:1:2:aaaa::1")), source_of(ip("2001:db8:1:2:bbbb::9")), "one /64");
+        assert_ne!(source_of(ip("2001:db8:1:2::1")), source_of(ip("2001:db8:1:3::1")), "another /64");
+        assert_eq!(source_of(ip("::ffff:192.168.1.20")), ip("192.168.1.20"));
+    }
+
+    /// At most [`MAX_ADDRESS_BUILDERS`] joiners by address build at once, one per source address; the next is refused
+    /// busy and nobody is evicted. An invite's joiner sits outside the cap.
+    #[test]
+    fn builders_by_address_are_capped_one_per_address_and_none_is_evicted() {
+        let (mut inv, ticket, me) = by_address();
+        let keys: Vec<MemberKey> = (0..MAX_ADDRESS_BUILDERS as u8).map(|n| MemberKey([0x40 + n; 32])).collect();
+        for (n, k) in keys.iter().enumerate() {
+            assert!(inv.on_join_request(*k, &ticket, lan(30 + n as u8), &[me], 0, T0));
+        }
+        let _ = (inv.take_acts(), inv.take_notices());
+        let (late, twin) = (MemberKey([0x50; 32]), MemberKey([0x51; 32]));
+        assert!(inv.on_join_request(late, &ticket, lan(60), &[me], 0, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(late, refusal(BUSY))], "past the cap: busy");
+        assert_eq!(inv.builders(), keys, "nobody evicted");
+        // One builder per address, under the cap too.
+        let (mut inv, ticket, me) = by_address();
+        assert!(inv.on_join_request(keys[0], &ticket, lan(30), &[me], 0, T0));
+        assert!(inv.on_join_request(twin, &ticket, lan(30), &[me], 0, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(keys[0]), Act::Refuse(twin, refusal(BUSY))]);
+        assert_eq!(inv.stats.by_address_refused, 1);
+        // The invite's joiner beside a full table of builders by address.
+        let (mut inv, ticket, me) = by_address();
+        for (n, k) in keys.iter().enumerate() {
+            assert!(inv.on_join_request(*k, &ticket, lan(30 + n as u8), &[me], 0, T0));
+        }
+        let pin = pe_net_crypto::identity::Pin { epoch: 0, members: pe_agree::core::members_hash(LINE, 0, &[me]).0 };
+        inv.invite.pin = Some(pin);
+        let id = inv.invite.id;
+        assert!(inv.on_join_request(B, &id, None, &[me], 0, T0));
+        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)), "the invite's joiner is welcomed");
+        assert_eq!(inv.builders().len(), MAX_ADDRESS_BUILDERS + 1);
+    }
+
+    /// A `JoinReady` from a key that isn't building here (never welcomed, or whose join failed) is refused, never a
+    /// fresh claim on the slot.
+    #[test]
+    fn a_join_ready_from_a_key_not_building_here_is_refused() {
+        let (mut inv, _) = inviter();
+        let d = MemberKey([0x0d; 32]);
+        inv.on_message(d, AppMsg::JoinReady, &[A], T0);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(d, refusal(NOT_JOINING))]);
+        assert_eq!(inv.join(), None);
+        let mut inv = building_join();
+        inv.on_message(B, AppMsg::JoinCantBuild { label: script(1).label, reason: "Compile".into() }, &[A], T0);
+        let _ = inv.take_acts();
+        inv.on_message(B, AppMsg::JoinReady, &[A], T0);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_JOINING))], "its join failed");
+        assert_eq!(inv.join(), None);
+        // A member's own JoinReady is nobody's claim: ignored.
+        inv.on_message(A, AppMsg::JoinReady, &[A], T0);
+        assert_eq!(inv.take_acts(), vec![]);
+    }
+
     /// A script that came after B's batch (committed by another before B's ready) goes to B, and the `Admit` waits for
     /// B's `JoinReady` again; one this member committed that its world hasn't stepped yet waits too. B stays a clock
     /// member, and from its first ready this member's script commits wait, so the round ends.
@@ -1737,11 +2087,23 @@ mod tests {
             vec![Act::Send(B, AppMsg::JoinScript(script(5))), Act::Send(B, AppMsg::JoinScripts(1))],
             "only the new one"
         );
-        assert!(inv.holds_script_commits(), "still held");
+        assert!(inv.holds_script_commits(), "still held, B keeping the slot");
         inv.on_message(B, AppMsg::JoinReady, &[A], T0);
         assert_eq!(inv.take_acts(), vec![], "B counts among the clock members already");
         let entry = inv.take_entry(&[script(1), script(3), script(5)], false, T0).expect("the Admit");
         assert_eq!(Admit::decode(&entry), Some(Some(Admit::new(B, Role::Joiner.perms()))));
+        // The newer version's build is bounded by T_join: B holds the slot, so a `JoinBuilding` doesn't restart it.
+        let t_join = i64::try_from(T_JOIN.as_nanos()).unwrap();
+        let at = AgreeAt { members: vec![A], epoch: 0, final_height: 1, final_cut: None };
+        let mut inv = building_join();
+        inv.on_message(B, AppMsg::JoinReady, &[A], T0);
+        let _ = inv.take_entry(&[script(1), script(3), script(5)], false, T0);
+        for k in 1..=3 {
+            let now = HostTime(T0.0 + k * t_join / 2);
+            inv.on_message(B, AppMsg::JoinBuilding { done: 0, total: 1 }, &[A], now);
+            inv.tick(&at, None, &|| None, HostTime(now.0 + 1));
+        }
+        assert_eq!(inv.join(), None, "T_join failed it");
         // A failure from here sets the clock members back.
         let mut inv = building_join();
         inv.on_message(B, AppMsg::JoinReady, &[A], T0);
@@ -1752,54 +2114,68 @@ mod tests {
         assert_eq!((inv.join(), inv.holds_script_commits()), (None, false));
     }
 
-    /// A world with scripts takes a join only while one player is in (@coordinator-opus's ruling 2026-11-29): with two
-    /// or more, a joiner by invite, by reply or by address is refused [`SCRIPTS_PAST_TWO`], and so is one whose world
-    /// gained a script after its join started, before its `Admit`. A world without scripts takes it at any n.
+    /// The held start lifted the interim refusal (@coordinator-opus's ruling 2026-11-29, SCRIPTS_PAST_TWO): a world with
+    /// scripts takes a join at any n, by invite or by address. A join whose replica lacks a module waits after its import
+    /// instead (sim.rs's held start).
     #[test]
-    fn a_world_with_scripts_takes_a_join_only_at_one_player() {
-        use pe_world::components::Visibility;
+    fn a_world_with_scripts_takes_a_join_with_two_players_in() {
         let c = MemberKey([0x0c; 32]);
-        let refused = |inv: &mut Inviter, k: MemberKey| {
-            assert_eq!(inv.take_acts(), vec![Act::Refuse(k, refusal(SCRIPTS_PAST_TWO))]);
-            assert_eq!(inv.take_notices(), vec![couldnt_join(k, SCRIPTS_PAST_TWO)]);
-            assert_eq!(inv.join(), None);
-        };
-        // One player in: taken.
-        let (mut inv, _) = inviter();
-        inv.note_scripts(true);
-        assert!(inv.on_join_request(B, &[4; 8], None, &[A], 0, T0));
-        assert_eq!(inv.join(), Some((B, Step::Welcomed, false)));
-        // Two in, by invite: refused, and the invite stays unbound for the next player.
-        let (mut inv, reply) = inviter();
-        inv.note_scripts(true);
-        assert!(inv.on_join_request(B, &[4; 8], None, &[A, c], 1, T0));
-        refused(&mut inv, B);
-        assert_eq!(inv.invite().id, [4; 8], "not spent");
-        // By a pasted reply.
-        inv.on_reply(reply.clone(), &[A, c], 1, T0);
-        assert_eq!((inv.join(), inv.stats.replies_refused), (None, 1));
-        // No scripts: taken at n = 2 as J takes it.
         let (mut inv, _) = inviter();
         assert!(inv.on_join_request(B, &[4; 8], None, &[A, c], 1, T0));
-        assert_eq!(inv.join(), Some((B, Step::Welcomed, false)));
-        // A script since the join started, before its `Admit`: refused at the next tick.
+        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
+        let (mut inv, ticket, me) = by_address();
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me, c], 1, T0));
+        assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
+    }
+    /// The join slot on J and session-full: a builder by invite holds the invite as J's join did, and its failure
+    /// before its `Admit` (here its link closing) renews the invite. An `Admit` waiting for its key's departure holds the join at most DEPARTURE_WAIT x `T_join`;
+    /// past it, `T_join` fails the join and the invite is renewed (@engine-architect's Low on J).
+    #[test]
+    fn a_builder_by_invite_holds_the_invite_and_a_departure_that_never_comes_ends_its_join() {
+        let c = MemberKey([0x0c; 32]);
+        let at = AgreeAt { members: vec![A, c], epoch: 1, final_height: 1, final_cut: None };
+        let (mut inv, _) = inviter();
+        assert!(inv.on_join_request(B, &[4; 8], None, &[A, c], 1, T0));
+        assert_eq!(
+            (inv.join_of(B), inv.invite_bound, inv.join.is_none()),
+            (Some((Step::Welcomed, false)), Some(B), true)
+        );
         let _ = (inv.take_acts(), inv.take_notices());
-        inv.note_scripts(true);
-        inv.tick(&AgreeAt { members: vec![A, c], epoch: 1, final_height: 1, final_cut: None }, None, &|| None, T0);
+        inv.on_link_down(B, &[A, c], T0);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal("their connection closed"))]);
+        assert_eq!(inv.join_of(B), None);
+        assert_ne!(inv.invite().id, [4; 8], "renewed");
+        assert_eq!(inv.invite_bound, None);
+        // The departure wait, capped.
+        let (mut inv, _) = inviter();
+        let t_join: i64 = 1_000;
+        inv.t_join_handle().store(t_join as u64, Ordering::Relaxed);
+        let first = inv.invite().id;
+        assert!(inv.on_join_request(B, &first, None, &[A, c], 1, T0));
+        slotted(&mut inv, B, Step::Ready);
+        inv.entry = Some(vec![1]);
+        let _ = (inv.take_acts(), inv.take_notices());
+        let wait = t_join * DEPARTURE_WAIT as i64;
+        for k in 0..=4 {
+            let now = HostTime(T0.0 + k * wait / 4);
+            assert!(inv.awaits_departure(&[B], now), "the Admit waits");
+            inv.tick(&at, None, &|| None, now);
+            assert_eq!(inv.join(), Some((B, Step::Ready, false)), "held within the cap ({k})");
+        }
+        let past = HostTime(T0.0 + wait + t_join / 2);
+        assert!(inv.awaits_departure(&[B], past), "still waits, but its clock runs");
+        inv.tick(&at, None, &|| None, past);
+        assert_eq!(inv.join(), Some((B, Step::Ready, false)), "not yet T_join since the last reset");
+        let late = HostTime(T0.0 + wait + 2 * t_join);
+        assert!(inv.awaits_departure(&[B], late));
+        inv.tick(&at, None, &|| None, late);
+        assert_eq!(inv.join(), None, "T_join failed it");
         let acts = inv.take_acts();
-        assert!(acts.contains(&Act::Refuse(B, refusal(SCRIPTS_PAST_TWO))), "{acts:?}");
-        assert_eq!(inv.join(), None);
-        // By address.
-        let seed = [7; 32];
-        let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
-        let (inv, _) = inviter();
-        let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
-        let card = inv.address_tick(T0, Visibility::Internet, vec![me], vec![me, c], 1).flatten();
-        let ticket = pe_net_crypto::status::StatusCard::verify(&card.expect("a card")).unwrap().ticket;
-        inv.note_scripts(true);
-        assert!(inv.on_join_request(B, &ticket, Some("192.168.1.20:24642".parse().unwrap()), &[me, c], 1, T0));
-        refused(&mut inv, B);
-        assert_eq!(inv.stats.by_address_refused, 1);
+        assert!(
+            acts.iter().any(|a| matches!(a, Act::Refuse(k, r) if *k == B && r.detail.contains("departure"))),
+            "{acts:?}"
+        );
+        assert_ne!(inv.invite().id, first, "renewed");
     }
 
     /// Only B's reply to this invite starts a join, one at a time, and nobody else's hello is taken meanwhile.

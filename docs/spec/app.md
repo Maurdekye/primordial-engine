@@ -583,40 +583,53 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   (@coordinator-opus's ruling for joins, after the user's slow-build ruling); A plays on meanwhile, and its console
   says "<player> is building this world's N scripts before joining…" once. A `JoinBuilding` counts only for the batch
   B was sent: one of at least one script, with its count, not yet done; any other is ignored, and `T_join` runs on [V:
-  crate::join's `a_joiner_says_building_only_for_the_scripts_it_was_sent`]. **A known gap** [I]: a joiner that
-  reports building, by invite or by address from anyone the visibility admits, holds A's single join slot for as long
-  as it stays connected (A takes no other joiner meanwhile), and from its first ready it holds A's script commits too
-  (below). **The follow-up that closes it** (@coordinator-opus's ruling, @shader-reviewer reviews it; on
-  @item:primordial-engine/joiner-import-carries-the-script-archive-so-scri): the slot is taken at `JoinReady`, not at
-  the welcome. Builders hold no slot and sit outside it, one per source address; joiners by address are capped at 4
-  builders at once (an invite's joiner sits outside the cap), and a new builder past the cap is refused ("busy, try
-  again later"), nobody evicted. A `JoinReady` while the slot is taken is answered busy and B asks again after 1, 2,
-  4, then 8 s; one from a builder A doesn't hold is refused, never a fresh claim. From `JoinReady` on, every step
-  stays bounded by `T_join`. It must land before any kit cut that ships joins by address. A's player has no way yet
-  to cancel a join after its `Admit`: a separate follow-up. The
+  crate::join's `a_joiner_says_building_only_for_the_scripts_it_was_sent`]. **The join slot is taken at `JoinReady`**,
+  not at the welcome (@coordinator-opus's ruling): a joiner still building holds no slot, so a build that never ends
+  keeps nobody else out. A holds the builders beside the slot: an invite's joiner (an invite takes one), and joiners
+  by address, at most 4 at once (`crate::join::MAX_ADDRESS_BUILDERS`) and one per source (an IPv4 address, or an IPv6
+  /64, since one host usually holds a whole /64: `crate::join::source_of`); a joiner by address
+  past either is refused "busy: other players are joining; try again later", and nobody is evicted for it. Every
+  builder is welcomed and sent the world's scripts at once. The first `JoinReady` takes the slot; one while the slot
+  is taken is answered `JoinBusy`, which restarts that joiner's `T_join`, and B asks again after 1, 2, 4, then every
+  8 s (`crate::join::BUSY_BACKOFF`); a `JoinReady` from a key not building here is refused ("this session holds no
+  join of yours"), never a fresh claim. From `JoinReady` on, every step stays bounded by `T_join`, as before, a newer script's build included (below;
+  a `JoinBuilding` from the joiner holding the slot doesn't restart its clock) [V:
+  crate::join's `joiners_build_at_once_and_the_first_ready_takes_the_slot`,
+  `builders_by_address_are_capped_one_per_address_and_none_is_evicted`,
+  `a_join_ready_from_a_key_not_building_here_is_refused`, `a_source_is_an_ipv4_address_or_an_ipv6_64`]. Each builder
+  is pinned to the session as it was at its welcome; once another joiner is admitted, or anyone leaves, a builder whose
+  pin no longer holds fails before any `Admit` ("the players changed"), and a joiner by address dials again with the
+  new card, its builds kept, after 0.5 s and at most 3 times (`session::ADDRESS_REDIALS`; batch 8's D, @provenance-eng).
+  The joiner reads the opener's refusal before its link's close, so it knows why [V:
+  `a_builder_whose_pin_another_join_moved_fails_before_its_admit`,
+  `a_join_by_address_refused_as_the_players_changed_dials_again_a_few_times`]. The invite's
+  friend, beaten so, is refused "another player got in first: use the same invite again" (`crate::join::GOT_IN_FIRST`):
+  that failure isn't a use of theirs, so the invite stays live and unbound, and a hello with the same id builds again
+  (@coordinator-opus's ruling (U), 2026-11-29, inside the user's "single-use, 60-min life"; the same at the hello's
+  own pin check). Any failure of the friend's own (a script it can't build, a stalled join, a closed link, the
+  departure cap) spends the invite, and a fresh one replaces it [V:
+  `an_invite_s_friend_beaten_to_the_slot_uses_the_same_invite_again`]. An `Admit` that waits for its key's departure
+  to reach the world waits at most 4 x `T_join` in all (`DEPARTURE_WAIT`), then the join fails before it [V:
+  `a_builder_by_invite_holds_the_invite_and_a_departure_that_never_comes_ends_its_join`]. A's script commits wait only while a join holds the slot
+  (below). A's player has no way yet to cancel a join after its `Admit`: a separate follow-up. The
   builds are kept (logic.md 4.2's saved modules), so B's session finds them built. [V: crate::join's
   `a_joiner_builds_the_world_s_scripts_first_with_no_limit_and_one_it_can_t_build_refuses_it`.] After the `Admit` the
   ordinary member rule applies: a member whose build fails splits (logic.md 6.2 step 3).
-  From B's first ready until the new epoch's first final cut, or the join's end if it fails after its `Admit`, A's
+  From B's first ready that takes the slot until the new epoch's first final cut, or the join's end if it fails after its `Admit`, A's
   pe-api answers a live script commit `unavailable` ("a player is joining") before it builds or submits anything;
   `code_check` and dry runs still answer (api.md 7) [V: pe-api's `a_script_commit_waits_out_a_join`, crate::join's
   `Inviter::holds_script_commits`]. pe-api's flag is set in step 2, after step 1 may have made B ready, and step 2's
   drain holds back a script commit pe-api checked before that, so none is stamped with or after the `Admit` [V:
   `a_script_commit_drained_while_a_join_holds_commits_is_held_back`]. A version that reached A's world after B's batch
   (a commit made before B's ready) goes to B in the tick that would write the `Admit`, which then waits for B's next
-  `JoinReady`; one of A's own commits stamped ahead and not yet stepped holds the `Admit` until it is stepped [V:
+  `JoinReady`, B keeping the slot; one of A's own commits stamped ahead and not yet stepped holds the `Admit` until it is stepped [V:
   crate::join's `a_script_newer_than_the_joiner_s_batch_goes_to_it_before_the_admit`;
   `the_admit_s_check_counts_a_script_commit_stamped_ahead_and_not_yet_stepped`]. At n = 1 → 2 only A can commit;
   another member's commit in flight, at n > 2, is not counted [I: its archive then reaches B in its entry, and B
-  builds it as any member does]. Not yet at n >= 3 (@coordinator-opus, 2026-11-28 and 2026-11-29): a third
-  member's commit stamped between the `Admit` and E reaches B pending in E's state, and could activate before B's
-  build ends, so B would step without it. That join needs B's start after its import held until its runner holds
-  every version active at E or activating next (option (a) of the ruling, "the held start";
-  @ticket:primordial-engine/scripted-worlds-the-joiner-s-held-start-so-joins). Until then **a world with scripts
-  takes a join only while one player is in**: with two or more, A refuses the joiner, by invite, reply or address,
-  "this world has scripts; joining it with more than two players comes later" (`crate::join::SCRIPTS_PAST_TWO`), at
-  its hello and again before its `Admit` if a script came since. A world without scripts takes joins at any n [V:
-  crate::join's `a_world_with_scripts_takes_a_join_only_at_one_player`].
+  builds it as any member does]. At n >= 3 a third member's commit stamped between the `Admit` and E reaches B
+  pending in E's state, and could activate before B's build ends; B then holds its start until it has it (the held
+  start, next). So a world with scripts takes joins at any n, as one without does (the interim refusal of
+  2026-11-29, `SCRIPTS_PAST_TWO`, is gone) [V: crate::join's `a_world_with_scripts_takes_a_join_with_two_players_in`].
 - **The held start** (divergence.md 4.5; @coordinator-opus's ruling (b) 2026-11-29, semantics agreed with
   @diverge-eng): after its import, B steps nothing while its replica's `vote_holds()` names a frame at or below E, a
   module active there that its runner lacks. Its imported world is published meanwhile, so the build service loads
@@ -776,8 +789,8 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   - **Only the opener invites,** as before: if the opener has left, nobody can invite (a follow-up).
   - [V: pe-app's `a_third_and_fourth_player_join_and_every_member_takes_their_links`, four sessions over loopback:
     B by invite, C by the fresh invite, D by address.]
-- **M1's limits:** one join at a time; a world with scripts is joined once B has built them, and only by a second
-  player (above).
+- **M1's limits:** one join at a time past its `JoinReady` (the slot, above; joiners build beside it); a world
+  with scripts is joined once B has built them (above).
   Display blobs over 256 B another member made before the join reach B by fetch, after B's import (W7, blobs.md;
   [V `net::tests::a_joiner_fetches_the_display_blobs_made_before_it_joined`]); until then B draws stand-ins.
 
@@ -1214,8 +1227,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   visibility takes.
 - **The ticket** (B6): 8 random bytes, replaced every 60 s, each taken for 2 minutes (the newest two). A join by address
   carries it as its hello's token, as an invite's id: the card is an invite you fetch instead of paste.
-- **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while no join is in flight,
-  starts the join at once, before any of the invite's checks: it is welcomed if the visibility takes the address the
+- **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while fewer than 4 joiners
+  by address are building and none from its address (4, "the join slot"), starts the join at once, before any of the invite's checks: it is welcomed if the visibility takes the address the
   hello's connection completed its handshake from (`JoinRequest.from`, transport.md 6.8; none after a migration counts
   as no address) and fewer than two players are in. Until S1's joins at n >= 3, two
   players make the card say "full" and refuse the hello. The join then runs as an invite's (4, "Joining from a
@@ -1223,7 +1236,9 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   started, and its `Admit` makes the joiner an **admin** who may edit and act through an agent (the user's
   ruling "by default all players in a session are admins", ruled for join by address on 11-29; B4's Guest went
   with the invites). A refusal says why to both players: "this domain takes joins from its LAN and VPN only", "full:
-  …", "this domain is closed: nobody can join it now".
+  …", "this domain is closed: nobody can join it now", "busy: other players are joining; try again later". While 4
+  joiners by address are building, the card itself says "a player is joining: try again in a moment"
+  (`crate::address::JOINING`).
 - **Joining by address** (`Want::JoinAddress`; the console's `join <address>`, the Sessions page later): the manager asks
   the address for its card first, from a socket of its own, while the running session goes on: three queries 0.6 s
   apart within 2 s. Then it checks the card's signature (pe-net-crypto `StatusCard::verify`), the build against this

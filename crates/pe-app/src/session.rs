@@ -536,6 +536,49 @@ pub fn start_with(
     Ok(running)
 }
 
+/// How many times a join by address dials again after its opener's players changed ([`dial_again_by_address`]).
+const ADDRESS_REDIALS: u32 = 3;
+/// How long it waits first: the change that refused it (another joiner's admission) settles meanwhile.
+const ADDRESS_REDIAL_AFTER: Duration = Duration::from_millis(500);
+
+/// Whether a join by address that ended with `failure` dials again, after `redials` already: when the opener refused
+/// it because its players changed between the welcome and the `Admit` ([`still_counted`]'s case, which the joiner can't
+/// fix and the next card already names), or its link closed before it got in ([`LINK_CLOSED`]); at most
+/// [`ADDRESS_REDIALS`] times.
+fn dial_again_by_address(failure: Option<&str>, redials: u32) -> bool {
+    redials < ADDRESS_REDIALS && failure.is_some_and(|f| f.contains(STILL_COUNTED_MARK) || f.contains(LINK_CLOSED))
+}
+
+/// A join's failure when the opener's link closed before it got in, without a refusal this machine read: under load
+/// (J's D in a loaded debug run) a link drop. A join by address dials again then too, as for a changed pin.
+const LINK_CLOSED: &str = "the inviter's link closed";
+
+/// What a join by address does after its redial's wait ([`ADDRESS_REDIAL_AFTER`]): `got`, what the manager's queue
+/// gave meanwhile; `stopped`, whether a Cancel or a quit is set.
+enum RedialStep {
+    /// Nothing came and nothing stopped it: dial again, keeping the count.
+    Redial(Want),
+    /// The player asked for something meanwhile: that comes first, and the redials end.
+    Handle(Want),
+    /// A Cancel or a quit is set: the redials end, and the loop goes on to its want.
+    End,
+    /// The manager's queue closed: the manager stops.
+    Closed,
+}
+
+fn after_redial_wait(got: Result<Want, std::sync::mpsc::RecvTimeoutError>, stopped: bool, redial: Want) -> RedialStep {
+    match got {
+        Ok(w) => RedialStep::Handle(w),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !stopped => RedialStep::Redial(redial),
+        // A Cancel's flag set without its want (Asker::ask sets the flag, then queues the want) waits in the queue.
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => RedialStep::End,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => RedialStep::Closed,
+    }
+}
+
+/// The words [`counted_still`]'s line always carries, by which a failure is told to be its case.
+const STILL_COUNTED_MARK: &str = "still counts you as a player";
+
 /// A join refused because the opener still counts this machine as a player (design d3, M2), since it left moments
 /// ago or the invite is from before it left: a welcome that names this machine, a welcome whose members aren't the
 /// invite's pin, or the opener's own refusal of an invite whose players changed (join.rs, `NotAdmitted`).
@@ -963,10 +1006,32 @@ fn manage(
 ) {
     let mut ordinal = first.ordinal;
     let mut current = Some(first);
-    while let Ok(w) = rx.recv() {
+    // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
+    // waiting (a redial, or what arrived while one waited); and whether it is the manager's own redial.
+    let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
+    loop {
+        let w = match pending.take() {
+            Some(w) => w,
+            None => match rx.recv() {
+                Ok(w) => w,
+                Err(_) => break,
+            },
+        };
         if quitting.load(Ordering::Acquire) {
             break;
         }
+        // Only the manager's own redial keeps the count; any other want starts it over, and a player's own join by
+        // address starts with no failure line, so its first failure is new (@shader-reviewer's L1).
+        if !std::mem::take(&mut redialling) {
+            redials = 0;
+            if matches!(w, Want::JoinAddress(..)) {
+                set_view(view, |v| v.failure = None);
+            }
+        }
+        let by_address = match &w {
+            Want::JoinAddress(addr, pinned) => Some((addr.clone(), *pinned)),
+            _ => None,
+        };
         let next = match w {
             // Nothing is under way between wants: a stray Cancel only clears the flag.
             Want::Cancel => {
@@ -1034,7 +1099,55 @@ fn manage(
         };
         cancel.store(false, Ordering::Release);
         ordinal += 1;
+        let before = view.lock().unwrap_or_else(|e| e.into_inner()).failure.clone();
         current = swap_in(spec, kept, &next, view, cancel, quitting, tx, &mut ordinal);
+        // A join by address the opener refused because its players changed meanwhile (another joiner admitted first,
+        // or a member gone): dial again with the card as it is now, its builds kept in the cache (app.md 4.3).
+        // This attempt's failure only: the line stays until dismissed, and a joiner that got in has none new.
+        let failure =
+            view.lock().unwrap_or_else(|e| e.into_inner()).failure.clone().filter(|f| before.as_ref() != Some(f));
+        let joined = current.as_ref().is_some_and(|r| matches!(r.role, Role::Joiner { .. }));
+        if let Some((addr, pinned)) = by_address
+            && !joined
+            && dial_again_by_address(failure.as_deref(), redials)
+            && !quitting.load(Ordering::Acquire)
+        {
+            // Still joining, as far as the menu is concerned, while it waits: the line this attempt set waits for the
+            // last one. Whatever the player asks meanwhile, Cancel included, comes first and ends the redials
+            // (@shader-reviewer's M1).
+            if let Start::Join(invite) = &next {
+                let step = Step::Joining { who: MemberKey(invite.key), since: Instant::now(), ready: false };
+                set_view(view, |v| {
+                    v.failure = before.clone();
+                    v.step = Some(step);
+                });
+            }
+            crate::out!(
+                "address: {addr}'s players changed during the join; dialling again ({} of {ADDRESS_REDIALS})",
+                redials + 1
+            );
+            let got = rx.recv_timeout(ADDRESS_REDIAL_AFTER);
+            let stopped = cancel.load(Ordering::Acquire) || quitting.load(Ordering::Acquire);
+            match after_redial_wait(got, stopped, Want::JoinAddress(addr, pinned)) {
+                RedialStep::Redial(w) => {
+                    redials += 1;
+                    redialling = true;
+                    pending = Some(w);
+                }
+                step => {
+                    // Not redialled: the menu shows this attempt as it ended.
+                    set_view(view, |v| {
+                        v.failure = failure.clone();
+                        v.step = None;
+                    });
+                    match step {
+                        RedialStep::Handle(w) => pending = Some(w),
+                        RedialStep::Closed => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
         if quitting.load(Ordering::Acquire) {
             break;
         }
@@ -1088,6 +1201,11 @@ fn swap_in(
     });
     // The join's last chance to be cancelled (L2): under the view's lock, as Asker::ask's Cancel.
     let mut ready = || {
+        // A test's hold of this joiner just before its `JoinReady`, so the session can move meanwhile.
+        #[cfg(test)]
+        if let Some(gate) = ready_gate::take(spec.listen.port()) {
+            gate();
+        }
         let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
         if cancel.load(Ordering::Acquire) {
             return false;
@@ -1132,6 +1250,25 @@ fn swap_in(
         v.role = running.as_ref().map(|r| r.role.clone());
     });
     running
+}
+
+/// Tests' holds of a joiner just before its `JoinReady`, by the joiner's listen port: one at a time, each used once
+/// (the next attempt, a redial, isn't held).
+#[cfg(test)]
+pub(crate) mod ready_gate {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    type Gate = Box<dyn FnOnce() + Send>;
+    static GATES: Mutex<BTreeMap<u16, Gate>> = Mutex::new(BTreeMap::new());
+
+    pub(crate) fn set(port: u16, gate: Gate) {
+        GATES.lock().unwrap_or_else(|e| e.into_inner()).insert(port, gate);
+    }
+
+    pub(crate) fn take(port: u16) -> Option<Gate> {
+        GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&port)
+    }
 }
 
 #[cfg(test)]
@@ -1522,6 +1659,75 @@ mod tests {
         let _ = a.stop(&AtomicBool::new(false));
     }
 
+    /// Batch 8's D, made deterministic (@provenance-eng, @integrator-1): a joiner by address is held just before its
+    /// `JoinReady` while another joiner, C by invite, is admitted, so A's pin of D moves between its welcome and its
+    /// ready and A refuses it, "the players changed". D dials again with the card as it is now and gets in.
+    #[test]
+    fn a_join_by_address_whose_session_moved_before_its_ready_dials_again_and_gets_in() {
+        use pe_world::components::Visibility;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let port_a = free_port();
+        let (mut spec_a, kept_a) = (spec(91, port_a), kept());
+        spec_a.preset = pe_world::preset::Preset::Plane;
+        let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
+        let a_key = a.me.expect("A's member");
+        let at_a = SocketAddr::from(([127, 0, 0, 1], port_a));
+        let manager = |seed: u8, port: u16| {
+            let (spec, kept) = (spec(seed, port), kept());
+            let own = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
+            Manager::spawn(spec, kept, own).expect("its manager")
+        };
+        let joined = |ask: &Asker, who: &str| {
+            assert!(
+                until(Duration::from_secs(90), || {
+                    let v = ask.view();
+                    v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+                }),
+                "{who}'s join ended: {:?}",
+                ask.view()
+            );
+            let v = ask.view();
+            assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "{who} joined A's session");
+        };
+        // A open to the LAN, pressed again if pe-api refuses the change under load, as in J's test.
+        let access = a.access.as_ref().expect("A's access handle");
+        access.set(Visibility::Lan);
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Lan);
+                }
+                crate::address::query(at_a, Duration::from_millis(300))
+                    .is_ok_and(|f| f.card.players == 1 && f.card.not_joinable.is_none())
+            }),
+            "A's card answers, joinable: {:?}",
+            access.status()
+        );
+        // D, by address, held at its first ready until C is in.
+        let port_d = free_port();
+        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            port_d,
+            Box::new(move || {
+                let _ = at_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(120));
+            }),
+        );
+        let md = manager(94, port_d);
+        assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
+        at_rx.recv_timeout(Duration::from_secs(90)).expect("D welcomed and at its ready");
+        // C, by A's invite, builds beside D and takes the slot: its Admit moves A's session under D's welcome.
+        let mc = manager(93, free_port());
+        assert!(mc.asker().ask(Want::Join(Invite::decode(a.invite().expect("A's invite")).unwrap())));
+        joined(&mc.asker(), "C");
+        let _ = go_tx.send(());
+        joined(&md.asker(), "D");
+        md.quit();
+        mc.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
     /// A join to an invite nobody answers, cancelled (design d3, test 3): B is back in a session of its own within a
     /// second, the failure says it was cancelled, and the join's network thread is gone (its port binds again).
     #[test]
@@ -1698,6 +1904,38 @@ mod tests {
         assert!(still_counted("its members are not the ones the invite pins (epoch 0)"));
         assert!(still_counted("refused: NotAdmitted: not admitted: the players changed since the invite was made"));
         assert!(!still_counted("the inviter is not among its members"));
+    }
+
+    /// D's failure in batch 8 (@provenance-eng): a join by address refused because the opener's players changed between
+    /// its welcome and its `Admit` dials again, at most ADDRESS_REDIALS times; any other failure doesn't.
+    #[test]
+    fn a_join_by_address_refused_as_the_players_changed_dials_again_a_few_times() {
+        let opener = MemberKey([3; 32]);
+        let changed = format!("Couldn't join: {}", counted_still(opener));
+        assert!(changed.contains(STILL_COUNTED_MARK), "the mark is in counted_still's line");
+        assert!(still_counted(&format!("refused: NotAdmitted: not admitted: {}", crate::join::PLAYERS_CHANGED)));
+        for n in 0..ADDRESS_REDIALS {
+            assert!(dial_again_by_address(Some(&changed), n), "dial {n}");
+        }
+        assert!(!dial_again_by_address(Some(&changed), ADDRESS_REDIALS), "bounded");
+        let dropped = "Couldn't join: couldn't join the session: refused: the inviter's link closed";
+        assert!(dial_again_by_address(Some(dropped), 0), "a link dropped before it got in: J's D under load");
+        assert!(!dial_again_by_address(Some("Couldn't join: refused: NotAdmitted: not admitted: full"), 0));
+        assert!(!dial_again_by_address(None, 0), "joined");
+    }
+
+    /// @shader-reviewer's M1: during a join by address's redial wait, whatever the player asks comes first and ends the
+    /// redials, a Cancel included; only a quiet wait with nothing stopping it dials again.
+    #[test]
+    fn a_want_during_the_redial_wait_comes_first_and_ends_the_redials() {
+        use std::sync::mpsc::RecvTimeoutError;
+        let addr: std::net::SocketAddr = "127.0.0.1:24642".parse().unwrap();
+        let redial = || Want::JoinAddress(addr.into(), None);
+        assert!(matches!(after_redial_wait(Err(RecvTimeoutError::Timeout), false, redial()), RedialStep::Redial(_)));
+        assert!(matches!(after_redial_wait(Ok(Want::Cancel), false, redial()), RedialStep::Handle(Want::Cancel)));
+        assert!(matches!(after_redial_wait(Ok(Want::New), false, redial()), RedialStep::Handle(Want::New)));
+        assert!(matches!(after_redial_wait(Err(RecvTimeoutError::Timeout), true, redial()), RedialStep::End));
+        assert!(matches!(after_redial_wait(Err(RecvTimeoutError::Disconnected), false, redial()), RedialStep::Closed));
     }
 
     /// Cancel is refused once the join told the inviter it is ready (L2), and doesn't touch the swap's flag.

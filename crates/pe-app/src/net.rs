@@ -934,6 +934,8 @@ impl Endpoint {
         }
         self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: AppMsg::JoinReady.encode().into() })?;
         let mut start_by = Instant::now() + t_join;
+        // Another joiner holds A's join slot: ask again after each `JoinBusy`, backing off (crate::join::BUSY_BACKOFF).
+        let (mut busy, mut ask_at) = (0usize, None::<Instant>);
         let start = 'wait: loop {
             // Only a quit, after `JoinReady` (the manager refuses Cancel from here).
             if cancel.load(Ordering::Acquire) {
@@ -942,9 +944,8 @@ impl Endpoint {
             if Instant::now() >= start_by {
                 return self.fail(NetError::Timeout("the inviter's start record"));
             }
-            if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
-                return self.fail(NetError::Refused("the inviter's link closed".into()));
-            }
+            // The inviter's refusal before its link's close: a refusal closes the link, and its reason is what B says
+            // (and what decides a join by address's dial again, session.rs).
             while let Some(l) = self.handle.poll_lifecycle() {
                 match l {
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
@@ -953,11 +954,23 @@ impl Endpoint {
                     other => log_lifecycle(&other),
                 }
             }
+            if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
+                return self.fail(NetError::Refused("the inviter's link closed".into()));
+            }
             let mut later = None;
             while let Some(r) = self.handle.poll() {
                 match AppMsg::decode(&r.bytes) {
                     Some(Some(AppMsg::JoinStart { start, ended })) if r.lane == Lane::Protocol && r.from == opener => {
                         break 'wait (start, ended);
+                    }
+                    Some(Some(AppMsg::JoinBusy)) if r.lane == Lane::Protocol && r.from == opener => {
+                        let wait = crate::join::BUSY_BACKOFF[busy.min(crate::join::BUSY_BACKOFF.len() - 1)];
+                        if busy == 0 {
+                            crate::out!("Another player is joining; waiting for my turn…");
+                        }
+                        busy += 1;
+                        ask_at = Some(Instant::now() + wait);
+                        start_by = Instant::now() + wait + t_join;
                     }
                     // A script newer than the first batch (app.md 4): built, then ready again.
                     Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
@@ -975,6 +988,10 @@ impl Endpoint {
                 if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
                     return self.fail(e);
                 }
+                ask_at = Some(Instant::now());
+            }
+            if ask_at.is_some_and(|at| Instant::now() >= at) {
+                ask_at = None;
                 let ready = AppMsg::JoinReady.encode().into();
                 self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: ready })?;
                 start_by = Instant::now() + t_join;
@@ -1116,9 +1133,7 @@ impl Endpoint {
 
     /// B, while it waits on the inviter: an error if its link closed or it refused this machine.
     fn watch_opener(&mut self, opener: MemberKey) -> Result<(), NetError> {
-        if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
-            return Err(NetError::Refused("the inviter's link closed".into()));
-        }
+        // The refusal first: it closes the link, and its reason is the one to report.
         while let Some(l) = self.handle.poll_lifecycle() {
             match l {
                 Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
@@ -1126,6 +1141,9 @@ impl Endpoint {
                 }
                 other => log_lifecycle(&other),
             }
+        }
+        if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
+            return Err(NetError::Refused("the inviter's link closed".into()));
         }
         Ok(())
     }
@@ -1613,13 +1631,12 @@ impl NetHook for MemberHook {
                     if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now())) {
                         i.note_visibility(world.access().0);
                     }
-                    i.note_scripts(world.holds_scripts());
                     i.on_join_request(peer, token, *from, &members, agree.epoch(), now)
                 }) {
                     self.offer_scripts(world);
                     // Only for a join that started (by invite), not for a hello refused or held: a held one's
                     // addresses come with its reply (@engine-architect's L2 on e7dff1eb).
-                    let started = self.inviter.as_ref().and_then(|i| i.join()).is_some_and(|(k, _, _)| k == peer);
+                    let started = self.inviter.as_ref().and_then(|i| i.join_of(peer)).is_some();
                     if let Some(h) = hello.as_ref().filter(|_| started) {
                         self.book.insert(peer, h.addrs.clone());
                     }
@@ -1669,10 +1686,6 @@ impl NetHook for MemberHook {
         }
         self.tick_joiners(introduced, &*agree, world);
         if let Some(i) = &mut self.inviter {
-            // The world's scripts, read only while a join is in flight (a snapshot).
-            if i.join().is_some() {
-                i.note_scripts(world.holds_scripts());
-            }
             i.on_tick(&*agree, world.verified_cut(), now);
             self.offer_scripts(world);
             let members = agree.members();
