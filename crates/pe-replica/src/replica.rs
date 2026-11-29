@@ -139,6 +139,35 @@ pub struct ReplicaConfig {
     /// counted in [`ReplicaImpl::active_misses`] (and a debug assertion fails on the first one). It costs the full
     /// passes and more, so it is on by default only in debug builds, where every test that steps a replica runs it.
     pub check_active_passes: bool,
+    /// The final cuts kept for a merge's restore at an old final cut (S7 row 4b, piece 2; [`KeptPolicy`]).
+    pub kept: KeptPolicy,
+}
+
+/// Which final cuts the replica keeps for a merge's restore at an old final cut `Cb` (divergence.md 9.2, "M2's
+/// bound": the merge window, within the in-memory history). One is kept every `every` frames at most, when the floor
+/// moves onto it; none older than `window` frames behind the floor; and the oldest go first past `max_bytes` of
+/// transfers. A restore replays at most `every` frames of final entries from the newest kept cut at or below `Cb`.
+///
+/// Measured on the M1 ball pit, 200 balls with four members pushing [V, 2026-11-29, release, loaded machine]: a kept
+/// cut is its transfer, about 0.38-0.43 MB, plus about 30 KB of world columns it doesn't share with the cut 10 s
+/// before (copy-on-write). A copy builds in about 6 ms and replays 10 s of frames in about 1 s. So the default, a cut
+/// every 10 s over 600 s, keeps about 60 cuts, about 25 MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptPolicy {
+    /// The fewest frames between two kept cuts (at least 1).
+    pub every: u64,
+    /// How many frames behind the floor a kept cut stays (`merge_window_s` at the world's rate).
+    pub window: u64,
+    /// The most transfer bytes kept; the newest kept cut always stays.
+    pub max_bytes: usize,
+}
+
+impl KeptPolicy {
+    /// A cut every 10 s over 600 s (pe-agree's default `merge_window_s`), within 64 MiB.
+    pub fn at(rate: SimRate) -> KeptPolicy {
+        let hz = u64::from(rate.hz());
+        KeptPolicy { every: 10 * hz, window: 600 * hz, max_bytes: 64 << 20 }
+    }
 }
 
 impl ReplicaConfig {
@@ -156,6 +185,7 @@ impl ReplicaConfig {
             skip_replay_roots: true,
             active_passes: true,
             check_active_passes: cfg!(debug_assertions),
+            kept: KeptPolicy::at(rate),
         }
     }
 }
@@ -214,6 +244,15 @@ struct Held<S> {
     /// What a vote's re-step stepped this state from, so a later one may resume from it; `None` for a root no vote
     /// computed.
     mark: Option<Mark>,
+}
+
+/// A kept final cut (S7 row 4b, piece 2; [`KeptPolicy`]): the floor's held, certified state when the floor moved onto
+/// it, exactly the cut's entries and never a prediction's preview, with its canonical transfer.
+struct Kept<S> {
+    root: Hash,
+    world: S,
+    transfer: Bytes,
+    global: Hash,
 }
 
 /// What a held root's state was stepped from (5.3): the lineage it was computed on (`ReplicaImpl::lineage`) and the
@@ -329,6 +368,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     stepped: BTreeMap<Frame, Vec<EntryRef>>,
     outcomes: BTreeMap<EntryRef, (Frame, Outcome)>,
     held: BTreeMap<Hash, Held<W::Saved>>,
+    /// The kept final cuts, by frame (S7 row 4b, piece 2), and their transfers' bytes.
+    kept: BTreeMap<Frame, Kept<W::Saved>>,
+    kept_bytes: usize,
     /// My roots at cuts not final yet, by cut.
     voted: BTreeMap<CutRef, Hash>,
     /// Final cuts within `T_keep`, oldest first, with my root at each.
@@ -596,6 +638,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stepped: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             held: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            kept_bytes: 0,
             voted: BTreeMap::new(),
             finals: VecDeque::new(),
             diverged: None,
@@ -689,6 +733,84 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.passes.skips
     }
 
+    /// The floor moved onto the final cut at `at` with root `root`: keep it if [`KeptPolicy`] says so, from its held
+    /// state (the certified one, never the live history's keyframe, which may carry a preview), and trim.
+    fn keep_final(&mut self, at: Frame, root: Hash) {
+        let policy = self.config.kept;
+        let due = self.kept.last_key_value().is_none_or(|(f, _)| at.0 >= f.0.saturating_add(policy.every.max(1)));
+        if due && let Some(h) = self.held_here(&root) {
+            let kept = Kept { root, world: h.world.clone(), transfer: h.transfer.clone(), global: h.global };
+            self.kept_bytes += kept.transfer.len();
+            self.kept.insert(at, kept);
+        }
+        let oldest = Frame(at.0.saturating_sub(policy.window));
+        while self.kept.len() > 1
+            && self.kept.first_key_value().is_some_and(|(f, _)| *f < oldest || self.kept_bytes > policy.max_bytes)
+        {
+            let (_, k) = self.kept.pop_first().expect("not empty");
+            self.kept_bytes -= k.transfer.len();
+        }
+    }
+
+    /// The frames of the kept final cuts, oldest first (S7 row 4b, piece 2).
+    pub fn kept_cuts(&self) -> Vec<Frame> {
+        self.kept.keys().copied().collect()
+    }
+
+    /// S7 row 4b, piece 2: an off-loop copy at the newest kept final cut at or below `fb`, and that cut's frame `k`.
+    /// The merge job replays the final entries in `[k, fb)` on its own thread ([`OffLoop::replay_to`]). Cheap: a
+    /// copy-on-write world and one physics world built from the kept transfer. `runner`: a fork of the live runner
+    /// over the same modules, for a world with scripts.
+    ///
+    /// [`OffLoop::replay_to`]: crate::offloop::OffLoop::replay_to
+    pub fn restore_final(
+        &self,
+        fb: Frame,
+        runner: Option<Box<dyn ScriptRunner>>,
+    ) -> Result<(crate::offloop::OffLoop<W>, Frame), crate::offloop::RestoreError>
+    where
+        W: Clone,
+    {
+        use crate::offloop::{OffLoop, RestoreError};
+        let Some((&k, kept)) = self.kept.range(..=fb).next_back() else {
+            return Err(RestoreError::TooOld { oldest: self.kept.keys().next().copied() });
+        };
+        let transfer = Transfer::from_bytes(&kept.transfer)?;
+        let r = self.copy_at(&kept.world, &transfer, kept.global, k, None, runner)?;
+        Ok((OffLoop::at_cut(r, k, kept.root), k))
+    }
+
+    /// An off-loop copy of a saved state: this replica's settings, `saved`'s world, a physics world built from
+    /// `transfer` (check hash `global`), stepping `frame` next, in scratch mode, with no history.
+    fn copy_at(
+        &self,
+        saved: &W::Saved,
+        transfer: &Transfer,
+        global: Hash,
+        frame: Frame,
+        stale_rows: Option<Frame>,
+        runner: Option<Box<dyn ScriptRunner>>,
+    ) -> Result<ReplicaImpl<W>, PhysicsError>
+    where
+        W: Clone,
+    {
+        let mut r = ReplicaImpl::new(self.world.clone(), self.config.clone())?;
+        // `new` took a root at frame 0 of the present, which writes the physics rows into the world: put the saved
+        // world in its place.
+        r.world.restore(saved);
+        let settings = r.world.settings();
+        let config = physics_config(r.config.physics, &settings, settings.rate)?;
+        r.physics = PhysicsWorld::from_transfer(config, transfer, &CheckHash(global.0))?;
+        // Off the live history for good, as `root_at_cut`'s re-step is: no prediction starts or runs in the copy, so
+        // its roots are every member's, never the local author's preview (@design-reviewer's F1).
+        r.world.set_scratch(true);
+        r.frame = frame;
+        r.reached = frame;
+        r.stale_rows = stale_rows;
+        r.runner = runner;
+        Ok(r)
+    }
+
     /// S7 row 4b: an owned copy of this replica's present, for the off-loop copy ([`crate::offloop::OffLoop`]): the
     /// world model's state (copy-on-write), a new physics world built from this one's canonical transfer (as a
     /// joiner's is), the same settings, and `runner`. No history: its ring holds only a frame-0 key of no use, and it
@@ -698,22 +820,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     where
         W: Clone,
     {
-        let saved = self.world.save();
         let transfer = self.physics.save_transfer()?;
-        let mut r = ReplicaImpl::new(self.world.clone(), self.config.clone())?;
-        let settings = r.world.settings();
-        let config = physics_config(r.config.physics, &settings, settings.rate)?;
-        r.physics = PhysicsWorld::from_transfer(config, &transfer, &transfer.check_hash())?;
-        // `new` took a root at frame 0, which writes the physics rows into the world: put the world back as it was.
-        r.world.restore(&saved);
-        // Off the live history for good, as `root_at_cut`'s re-step is: no prediction starts or runs in the copy, so
-        // its roots are every member's, never the local author's preview (@design-reviewer's F1).
-        r.world.set_scratch(true);
-        r.frame = self.frame;
-        r.reached = self.frame;
-        r.stale_rows = self.stale_rows;
-        r.runner = runner;
-        Ok(r)
+        let global = Hash(transfer.check_hash().0);
+        self.copy_at(&self.world.save(), &transfer, global, self.frame, self.stale_rows, runner)
     }
 
     /// The world model, for the off-loop copy's recorded apply (S7 row 4b). Never between an apply and its effects.
@@ -2237,6 +2346,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.ring.insert(at, key);
         }
         self.floor = Some(Floor { cut: cut.clone(), root });
+        self.keep_final(at, root);
         let cv = self.cv.as_ref().map(|c| c.0.at.frame);
         self.ring.pin([Some(at), cv].into_iter().flatten());
         self.ring.trim(self.config.policy, self.frame, at);

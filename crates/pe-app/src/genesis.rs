@@ -729,6 +729,8 @@ pub(crate) fn replica_config(node: &NodeConfig, rate: SimRate, clock: Arc<dyn Fr
     config.cut_every = node.cut_every(rate.hz());
     config.physics = config.physics.with_workers(physics_workers());
     config.skip_replay_roots = skip_replay_roots();
+    // A merge restores at a final cut up to the merge window back (S7 row 4b): the replica keeps final cuts that far.
+    config.kept.window = (node.merge_window_s.max(0.0) * f64::from(rate.hz())).ceil() as u64;
     config
 }
 

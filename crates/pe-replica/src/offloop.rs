@@ -27,6 +27,38 @@ pub enum OffLoopError {
     NotStepped(Frame),
 }
 
+/// Why a restore at an old final cut failed (S7 row 4b, piece 2). Never a verdict: the merge refuses or faults.
+#[derive(Debug)]
+pub enum RestoreError {
+    /// No kept final cut at or below `Cb`: it is older than the merge window here. `oldest`: the oldest kept.
+    TooOld { oldest: Option<Frame> },
+    /// The final log lacks the entries of this frame.
+    Missing(Frame),
+    /// The caller's keep-going callback said stop.
+    Cancelled,
+    /// The replayed state's root at `Cb` is not `Rb` (`got`: `None` if `fb` is not a cut frame).
+    RootMismatch { frame: Frame, got: Option<Hash>, want: Hash },
+    /// The physics refused to rebuild or step.
+    Physics(PhysicsError),
+    /// A frame couldn't be stepped: a scripted world with no runner.
+    NotStepped(Frame),
+}
+
+impl From<PhysicsError> for RestoreError {
+    fn from(e: PhysicsError) -> Self {
+        RestoreError::Physics(e)
+    }
+}
+
+impl From<OffLoopError> for RestoreError {
+    fn from(e: OffLoopError) -> Self {
+        match e {
+            OffLoopError::Physics(e) => RestoreError::Physics(e),
+            OffLoopError::NotStepped(f) => RestoreError::NotStepped(f),
+        }
+    }
+}
+
 impl From<PhysicsError> for OffLoopError {
     fn from(e: PhysicsError) -> Self {
         OffLoopError::Physics(e)
@@ -47,6 +79,44 @@ impl<W: WorldModel + Clone> OffLoop<W> {
     /// the same modules, pe-replica's `LogicRunner::fork`; `None` for a world without scripts).
     pub fn of_present(live: &ReplicaImpl<W>, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
         Ok(OffLoop { r: live.copy_present(runner)?, open: None, root: None })
+    }
+
+    /// A copy built from a kept final cut at frame `k` with root `root` ([`ReplicaImpl::restore_final`]).
+    pub(crate) fn at_cut(r: ReplicaImpl<W>, k: Frame, root: Hash) -> Self {
+        OffLoop { r, open: None, root: Some((k, root)) }
+    }
+
+    /// S7 row 4b, piece 2: replays the final entries from this copy's frame to `fb` (`Cb`'s frame) and checks the
+    /// root there against `rb`. `entries(f)` gives frame `f`'s final entries in any order (they apply in apply order),
+    /// `None` if the final log lacks them; `go()` is asked once a frame, and `false` cancels. On success the copy is
+    /// exactly at `fb` with root `rb`. On any error it is consumed, so no copy short of `fb` is ever forked.
+    pub fn replay_to(
+        mut self,
+        entries: &mut dyn FnMut(Frame) -> Option<Vec<SignedEntry>>,
+        fb: Frame,
+        rb: Hash,
+        go: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, RestoreError> {
+        assert!(self.open.is_none(), "replay between frames only");
+        while self.frame() < fb {
+            if !go() {
+                return Err(RestoreError::Cancelled);
+            }
+            let f = self.frame();
+            let frame_entries = entries(f).ok_or(RestoreError::Missing(f))?;
+            for e in crate::world::apply_order(frame_entries.iter(), W::phase) {
+                self.apply(e)?;
+            }
+            self.end_frame()?;
+        }
+        match self.root {
+            Some((f, h)) if f == fb && h == rb => Ok(self),
+            got => Err(RestoreError::RootMismatch {
+                frame: fb,
+                got: got.filter(|(f, _)| *f == fb && self.frame() == fb).map(|(_, h)| h),
+                want: rb,
+            }),
+        }
     }
 
     /// A second copy at the same frame (`O` and `W` from one restore). Only between frames.

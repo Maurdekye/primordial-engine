@@ -1354,6 +1354,7 @@ mod lamp {
     use pe_logic::run::{self, RunSettings};
     use pe_logic::runtime::{self, Script, Settings};
     use pe_replica::logic::LogicRunner;
+    use pe_replica::offloop::RestoreError;
     use pe_sim::ComponentDesc;
     use pe_world::script::script_component_id;
 
@@ -1609,6 +1610,71 @@ mod lamp {
             assert_eq!(step_copy(&mut copy, &s, 72), want);
             assert_eq!(LAMPS.map(|n| intensity(copy.replica(), n)), LAMPS.map(|n| intensity(&live, n)));
             assert_eq!((copy.faults(), live.faults()), (0, 0));
+        });
+    }
+
+    /// S7 row 4b, piece 2 (@design-reviewer's T1 on 8c709c6d): a restore across a code commit. The lamp is committed
+    /// at 20, after the replica's only kept cut (8, one every 10 s by default), and three lamps are made at 22. A
+    /// restore at the final cut at 48 starts at 8, before the commit, with a runner holding the lamp's module, as a
+    /// fork of the live runner does (the runner never drops a module it holds). Its replay activates the lamp at 20's
+    /// end, runs it from 21, and has the final root at 48.
+    #[test]
+    fn a_restore_across_a_code_commit_activates_it_in_the_replay_and_has_the_final_root() {
+        big_stack(|| {
+            let (module, descs) = parts();
+            let keys = keys();
+            let mut b = EntryBuilder::new(&keys, 0);
+            let mut components = vec![tag_desc(&v())];
+            components.extend(descs.iter().cloned());
+            let commit = tx(vec![
+                Op::Register { components },
+                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), *module, 20),
+            ]);
+            let mut s = Source::default();
+            let mut entries = vec![b.next(Class::Edit, Frame(20), Bytes::from(commit.encode()))];
+            for (k, &phase) in PHASES.iter().enumerate() {
+                let blink: Vec<u8> = [1.0f32, phase, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+                let row = |component, bytes| Row { component, instance: 0, bytes };
+                let rows = vec![
+                    row(Transform::ID, bytemuck::bytes_of(&Transform::at(pos(k as f64, 2.0, 0.0))).to_vec()),
+                    row(descs[0].id(), blink),
+                    row(descs[1].id(), vec![0; 16]),
+                    row(tag_desc(&v()).id(), vec![]),
+                ];
+                entries.push(edit(&mut b, 22, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]));
+            }
+            entries.iter().for_each(|e| s.add(e.clone()));
+            let mut live = replica_of(floor_and_ball()).with_runner(Box::new(runner(true)));
+            let mut finals = BTreeMap::new();
+            for (height, f) in (K..=48).step_by(K as usize).enumerate() {
+                live.advance(Frame(f), &mut s);
+                let cut = cut_at(&entries, height as u64 + 1, f);
+                let root = live.root_at_cut(&cut, &mut s).expect("a root");
+                assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+                finals.insert(f, root);
+            }
+            assert_eq!(live.faults(), 0);
+            assert_eq!(live.world().world().modules().len(), 1, "the lamp is active on the live line");
+            assert_eq!(live.kept_cuts(), [Frame(8)], "the only kept cut is before the commit");
+            let (copy, k) = live.restore_final(Frame(48), Some(Box::new(runner(true)))).expect("kept");
+            assert_eq!(k, Frame(8));
+            assert!(copy.replica().world().world().modules().is_empty(), "no script at the kept cut");
+            let mut get = |f: Frame| s.entries_at(f).map(<[SignedEntry]>::to_vec);
+            let copy = copy.replay_to(&mut get, Frame(48), finals[&48], &mut || true).expect("the final root at 48");
+            assert_eq!(copy.root(), Some((Frame(48), finals[&48])));
+            assert_eq!(copy.replica().world().world().modules().len(), 1, "activated in the replay");
+            assert_eq!(copy.replica().script_counts().missing, 0);
+            assert_eq!(copy.faults(), 0);
+            // The control: a runner without the lamp's module pauses the script in the replay, so the replay misses
+            // the final root (the merge then refuses; it never forks a wrong base).
+            let (copy, _) = live.restore_final(Frame(48), Some(Box::new(runner(false)))).expect("kept");
+            match copy.replay_to(&mut get, Frame(48), finals[&48], &mut || true) {
+                Err(RestoreError::RootMismatch { frame, got, .. }) => {
+                    assert_eq!(frame, Frame(48));
+                    assert!(got.is_some_and(|g| g != finals[&48]), "a root, not the final one: {got:?}");
+                }
+                other => panic!("a root mismatch without the module: {:?}", other.map(|c| c.frame())),
+            }
         });
     }
 
