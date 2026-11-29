@@ -449,6 +449,7 @@ fn a_pose_reader_reports_its_objects_ancestors_as_reads() {
         // `walk` binds Where and Transform; `locate` binds pe.Pose too.
         assert_eq!(pre.touches, touch(vec![]));
         assert_eq!(post.touches, touch(vec![g, p]));
+    });
 }
 
 #[test]
