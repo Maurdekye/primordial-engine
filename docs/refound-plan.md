@@ -54,7 +54,7 @@ calendar time, not writing.
   - M4, regions under the Open World Orchestrator's loading rule;
   - M5, the platform.
 - **The MVP (draft amendment, section 10).** The user put programmable physics, character controllers, health,
-  brought code, avatars with fallbacks, GPU particles and details, and deterministic animation in the MVP. The MVP is M2, M3, M4 and M5, in that order, and ends with M5: M4 stays in it. Section 10 places the new pieces in M2-M5.
+  brought code, avatars with light versions, GPU particles and details, and deterministic animation in the MVP. The MVP is M2, M3, M4 and M5, in that order, and ends with M5: M4 stays in it. Section 10 places the new pieces in M2-M5.
 - **M0 comes before M1, and it is short.** It lays the ground every workstream needs: the archive, one small interface
   crate (the seams), the gate on hosted runners, the first model of agreed cuts, and four feasibility checks.
 - **What is kept, ported and archived.**
@@ -345,15 +345,16 @@ whole slows only when a player falls far behind.
   - A machine that stops reporting, or stops advancing, for about a second isn't waited for. It counts again once it
     is within 1 s of the front.
   - An admin can switch the slowdown off for the world, or stop waiting for a named player.
-- **Merges are the normal path past the exact window.** A slow player stays where the curve puts it, about 1-2 s
-  behind, so its actions arrive past the ~0.5 s window. They merge by the single-pass clash rule (divergence.md 9.3)
+- **Merges are the normal path past the exact window.** A slow player stays where the curve puts it, a few seconds
+  behind (about 2 s at half speed and 4 s at quarter speed [I]), so its actions arrive past the ~0.5 s window. They merge by the single-pass clash rule (divergence.md 9.3)
   rather than being refused or delayed.
   - The target: continuous merging, with no slowdown or pause, in about 90% of scenarios. The slowdown and the
     snapshot jump cover the rest.
   - Most of the 90% is carried by the exact window made cheap: re-solve steps 2-4, batching, and E13's background
     replay, so that a long re-run never holds a tick. The short-merge path (A1 below) serves actions that arrive
-    past the window, up to a bound, and slow players resting on the curve. The merge engine's long path serves the
-    rest.
+    past the window, out to G_short (about 8 s at first, the gap once group replay is measured to sustain it; the user's
+    ruling of 11-29, "Q2 a"), and slow players resting on the curve. Past it the merge engine's long path serves the
+    rest, and past the gap the snapshot jump.
   - The measure: a fixed table of cells on the replay-cost harness. It covers 2, 4 and 8 players; links of 20, 80
     and 150 ms plus one at 0.4 s; and the 11-27 kit's scenes up to 500 balls. Each is run with every machine at
     full rate, then with one or two slow machines, then with one freezing. A cell passes with no slowdown, no jump,
@@ -371,12 +372,14 @@ whole slows only when a player falls far behind.
 
 | Piece | What | Size |
 |---|---|---|
-| A1. A short-merge path | A late entry is kept in the log as a late entry instead of being refused. Every member merges it by the clash rule at a fixed landing frame, d after the cut that includes it (d starts at 0.5 s, to be measured). The merge carries every late author in one pass. The next cut's ordinary root vote checks the result, and a machine not done by the landing holds its vote. Which path an action takes is decided from the record alone, by its stamp's age at the including cut (short up to 2 s at first), never by compute time. A short landing during a long merge counts as a prior landing for it. Model v2 checks all of this, with short landings arriving often, before it is built. The merge engine's vote round stays for long merges only. | 7-12 |
-| A2. Adaptive batching | One merge per cut, or one per several cuts when the measured merge cost passes a budget | 1-2 |
+| A1. A short-merge path | A late entry is kept in the log as a late entry instead of being refused. Every member merges it by the clash rule at a landing frame d(age) after the cut that includes it. d grows with the action's age at that cut: a floor of about 0.5 s, then a share of the age set by the world's measured merge rate (R_merge), in whole cuts, so a deep merge has time to run. One author's landings never reorder against its stamps, so a younger batch waits behind a pending older one. The merge carries every late author in one pass. The check splits by the batch's age, read from the record (the coordinator's ruling of 11-29 on divergence.md 9.7). A young batch, below T_ready (about 8 s, provisional), skips the Ready round: the next cut's ordinary root vote checks the landing, and covers the carry's digest. A member not done by then fetches the landing's diff once q members have voted, and checks it against that root, so a hold lasts a fetch, not a compute. An older batch uses 9.2's Ready landing, where a slow member signs nothing and nobody waits. A hold never turns on-time entries late. Which path an action takes is decided from the record alone, by its stamp's age at the including cut, never by compute time. Short runs out to G_short: T_ready (about 8 s) at first, then the gap once group replay is measured to sustain a steady laggard (the Order below; the user's "Q2 a" of 11-29, sequenced by the coordinator's ruling on r16; the 2 s first drafted came from an outdated gap). A short landing during a long merge counts as a prior landing for it. The merge model checks all of this, with short landings arriving often, before it is built (row A8). The rules are @diverge-eng's, as divergence.md 9.7, with n = 2 and the late author's own machine stated there. The model is A8's, not counted here | 9-15 |
+| A2. Adaptive batching | One merge per cut, widening to one per several cuts as the late author's lag grows. The interval comes from the record (the stamp's age), by a table tuned offline on measured merge cost to the cell rule's budget. A machine's own measured cost only spreads the work in the background; it never moves a frame | 2-4 |
 | A3. A pinned reach | Step 4's reach inside the merge pass. An object a present player touched since the late action returns to the present line, so the replay's reach doesn't grow through it. This widens the clash rule's put-back from "where a final outcome would change" to "everything a present player touched". So "touched" gets a definition for physical contact (a claim, a hold, a recorded hand contact) in the spec, and model v2 checks it. | 5-8 |
 | A4. Image depth | The old line's images cover the merge depth (the lag) through the per-group copy-on-write images (re-solve E10), not whole keyframes | 3-5 |
-| A5. The 90% measure | The table of cells above on the replay-cost harness, with their runs | 4-7 |
+| A5. The 90% measure | The table of cells above on the replay-cost harness, with their runs. Before M2 ships the limit at the gap: how often short merges hold, and for how long, in a release build on the slowest supported machine (the laptop), at ages out to the gap. If holds aren't rare, T_ready comes down or the short path's age is capped. And the σ run that lifts G_short (the Order below) | 5-9 |
 | A6. One copy, not two | For a lone late player the old line is the live line. The live line records each final entry's outcome and read values, so only the merged copy is re-run, and pinned bodies play back from the live line's images. | 2-4 |
+| A7. The log kept to the gap | pe-agree keeps final entries `keep_s` behind the final frame, 70 s today. It becomes what a steady laggard's batches reach back to: the lag plus the batch interval plus the landing delay, about 190 s at a 100 s lag (divergence.md 9.7's arithmetic), read from world settings. At the hand rate (about 120 entries a second per player, ~270 B each) that is ~6 MB per player, against ~2.3 MB today; at the per-author rate budget (~260 a second) ~13 MB per author [I]. Script archives add their own bytes. `keep_bytes` (64 MiB, below the replica's floor) rises with it | 0.5-1 |
+| A8. The merge model's short layer (v6) | Seven rows beside the model's layer 2: the age split, the holder's fetch, the carry digest, a hold that would make on-time entries late (a control), the reorder rule, and the late author's own copy. Built by @merge-app, designed and reviewed row by row by @harness-eng, from r16's final text, in parallel with the merge engine v1 | 4.5 |
 | B. The gap trigger | Each machine's reached frame is shared (a progress report, which C2 also uses), plus the distance from the front and the per-world setting. On top of the slow-machine catch-up's own 6-11. | 1-2 |
 | C1. Pace in the clock | The shared clock's map from time to frame becomes piecewise, one pace per block. The stamp, the display lead and fast-forward follow it. | 4-6 |
 | C2. The curve | Its shape, smoothing, the floor and the ceiling | 3-4.5 |
@@ -385,9 +388,33 @@ whole slows only when a player falls far behind.
 | C5. Throws | A throw's speed in game time | 0.5-1 |
 | C6. Tests and runs | An emulated slow machine at 2-4 players, convergence on one pace, the guard's controls | 4-6 |
 | C7. A pace readout | Beside the lag readout | 1 |
-| **Total** | | **42.5-69.5** |
+| **Total** | | **51.5-82** |
 
 **Order:**
+- Re-solve step 4's L3 and L4 stay in M2, built after S7, in the in-place form (ii) with a step mask in the fork: the
+  user's ruling of 11-29, "Q1 1", which keeps 11-26's "plan all 4 for m2". Nothing has measured form (ii) yet, so an
+  early go/no-go (step 4's G4: a throwaway step mask) comes before its build. G4 compares like with like: the
+  replica's own re-step with the mask and without it, observer off, in paired runs on the same seeds. It passes when
+  the time saved is at least 0.8 of the body-frame saving. If it fails, the step mask comes off and L4 stays in the
+  scratch-world form (i), which it uses for deep replays (merges) until then.
+- No group-sized saving is measured yet. The spike's shadow skips replica stages the full replay runs (entries, hand
+  sync, the frame's end, keyframes, digests, scans). So in a shared pile, the usual ball pit, it took a third of the
+  time while saving no body-frames at all [V, @iter-bench's merge rows, dev timings]. The user accepts that there:
+  "in a shared pile thats fine, that re-simulation is unavoidable as far as i can surmise. we will simply go with
+  that" (2026-11-29 11:42Z). A3's pinned reach is still what can make group replay pay in a pile.
+- A1 is built with its short path's age limit at T_ready (about 8 s). A3, A4 and step 4's L4, the group replay for
+  merges, come before A1 runs out to the gap. Whole-world replay (about 5.9x real time at 500 balls [V, release])
+  can't keep a player who stays behind within the cell rule at any lag. The pass's replay speed σ has to beat
+  c·ρ/((ρ-1)·b), where c is the copies the pass runs and b covers the merge's whole work: at ρ = 5 and b = 0.2, 12.5
+  with two copies (old and merged) and 6.25 with A6's one copy for a lone late player [I, divergence.md 9.7, N1].
+- **The σ run that lifts G_short** (in A5): @iter-bench, on the replay-cost harness, in a release build on the slowest
+  supported machine (the laptop). It times a production-shaped replay: L4's group replay, with the group's share of
+  entries, hands, keyframes and digests, not the spike's shadow; and the whole-world replay trimmed of the stages a
+  replay may skip, which might clear the bar alone. Each run states its c. Scenes: the 11-27 kit's 500-ball pit, the four-pit spread
+  and the shared pile, each with one player kept 10, 30 and 100 s behind and the others on time. It measures σ per
+  merge pass, and the holds. G_short rises to the gap when σ beats the bar for its c (12.5, or 6.25 with
+  A6) in every scene. If it doesn't, steady
+  laggards keep the long path past about 8 s, and that goes back to the user with the run.
 - A1-A6 follow the merge engine v1 and need re-solve step 4's group replay and E10. Those are the enablers. Without
   them the 90% target holds only in light scenes.
 - The snapshot jump at the gap lands before the slowdown.
@@ -674,7 +701,11 @@ Each track writes its short specification before its code.
   Received avatars and objects get simple Resonite-style protections (V1).
 - **Player voice.** No design exists yet; it meets the Rust ruling at the codec.
 - **Avatars:** standard formats first (VRM, glTF), then Resonite import as far as the licence research allows.
-- **Engine releases and updates.** No design exists yet.
+- **Engine releases and updates.** No design exists yet. Before 1.0 no old engine version, or subset of one, is kept to
+  replay old history: "there's no need to save earlier engine versions to retain old replay ability until we hit 1.0.
+  all replays of worlds are considered unstable and potentially unrecoverable before then" (the user, 2026-11-29
+  11:42Z). That defers the 11-27 ruling on keeping the minimum old-version subset to 1.0 onward. Before 1.0 a saved
+  world opens from its saved state, and its log is only sure to replay on the build that wrote it [I].
 - **The world line tool** (file 19; @item:primordial-engine/world-line-visualization-tool-braided-glowing-li):
   any admin can take it out in the world. It draws each player's recorded actions as braided, glowing lines
   travelling one way; a player who diverges leaves the braid, darker and dimmer the further they go. It reads the
@@ -1333,20 +1364,20 @@ The thread, 2026-11-17 19:01-20:28Z with @fable-reviewer, is verbatim in `<notes
     object restriction go hand in hand. object restriction implies trinket and tool restriction automstically"):
     trinkets and tools are objects, so whatever restricts the objects a player may bring restricts them, with no
     separate trinket setting. [I, file 23 v4, 7] The two are one level, set together, at every level, including a
-    world's own set of avatars, not only at the strictest (where "fallbacks only also refuses code on items a
+    world's own set of avatars, not only at the strictest (where "light avatars only also refuses code on items a
     player spawns" already says so). A trinket the world placed or locked wraps outside the player's own. The
     override stops at the engine's own controls, the pose and voice feeds, the world's rules, and what the shared
     rules grant at the ordered step.
 - **Health for players and objects**: a "player and object health system", built in and off by
   default, a template and a common interface for showing health, dealing damage and receiving it, not a fixed system.
 - **Brought code runs**: "just like resonite, any player bringing in custom code can run that code".
-- **Fallback avatars**:
-  - every player has a primary avatar (anything) and a lightweight fallback: humanoid, a fixed number of skinned
+- **Light avatars** (called fallbacks until 2026-11-29, when the user's avatar rulings gave "fallback" to a middle level for 1.0):
+  - every player has a primary avatar (anything) and a light avatar: humanoid, a fixed number of skinned
     meshes, a fixed set of materials and texture sizes, no logic, one strict format under a size limit;
-  - a world may restrict players to their fallbacks;
-  - the game offers to generate a missing fallback from the player's avatar, best effort, for about 90% of humanoid
+  - a world may restrict players to their light avatars;
+  - the game offers to generate a missing light avatar from the player's avatar, best effort, for about 90% of humanoid
     avatars;
-  - each player may show others' fallbacks locally.
+  - each player may show others' light avatars locally.
 - **GPU particles and instanced details**: fully programmable, like shaders, for
   particles and for details such as grass, hair and terrain detail. They are visual only, since particle impacts in
   game logic would need a host. GPU code needn't be Rust. @fable-reviewer reads that
@@ -1369,7 +1400,7 @@ The thread, 2026-11-17 19:01-20:28Z with @fable-reviewer, is verbatim in `<notes
     and objects included, but not the world's rules (roles, bans, join rules, which avatars may run), which take an
     authorized member's signed entry (piece 11);
   - a new world's avatar setting: "(a) Any avatar". Visitors' code runs by default, and an authorized admin can
-    restrict it (this plan has no sole world owner, M3). Fallbacks only also refuses code on items a player spawns
+    restrict it (this plan has no sole world owner, M3). Light avatars only also refuses code on items a player spawns
     (piece 10);
   - deterministic animation: "Yes, in the MVP" (piece 14);
   - comfort: "could be built into the particular logic of whatever character controller they're using, perhaps
@@ -1382,9 +1413,10 @@ The thread, 2026-11-17 19:01-20:28Z with @fable-reviewer, is verbatim in `<notes
     it was made for; adapting stock clips to an avatar at import is deferred, not ruled out (piece 14);
   - a write aimed at a frozen place: "Keep and apply later", option (a) with its two separate limits (10.7 point 10;
     M4).
-- **A post-MVP idea, not authorized**: three avatar levels. Full is Resonite-like. Fallback is
+- **The user's three avatar levels** (11-29, product goal #7; for 1.0, not yet scheduled in this plan; before
+  11-29 a post-MVP idea): full, fallback and light. Full is Resonite-like. Fallback is
   VRChat-like: limited state-machine logic, particles, shaders, animations, a humanoid skeleton and no custom logic.
-  Light is this plan's fallback. The MVP doesn't close that door: a world's avatar restriction is a level, not an
+  Light is this plan's light avatar. The MVP doesn't close that door: a world's avatar restriction is a level, not an
   on/off switch (piece 10).
 
 ### 10.2 How hooks work: semantics, which S1 checks first
@@ -1583,15 +1615,15 @@ From @fable-reviewer's analysis of draft 1 [I, not yet measured], with the user'
 9. **Health, for players and objects:** the template and the common interface (damage, healing, death and display
    events), off by default. A player's health is carried by its controller, and an object's by a health component.
    Owners: WS-logic, WS-world.
-10. **Avatars and fallbacks:**
+10. **Avatars and light avatars:**
     - an avatar becomes a player's saved object, controller included, imported first from glTF and VRM (M5's
       avatars track);
-    - fallbacks: the format and limits (not yet chosen); showing others' fallbacks locally; the automatic converter,
+    - light avatars: the format and limits (not yet chosen); showing others' light avatars locally; the automatic converter,
       which runs locally and outside the simulation, and whose output passes the same format check;
     - **the world's avatar setting is a level, not a switch:** how much a visiting avatar may carry, from "any
-      avatar" (a new world's default) down to "fallbacks only". A level leaves room for the user's
-      middle level (not authorized). A world may also offer its own set of avatars;
-    - **fallbacks only refuses all brought code:** a brought avatar's modules, and modules on items a player spawns. A brought controller never activates on any member.
+      avatar" (a new world's default) down to "light avatars only". A level leaves room for the user's
+      middle level (fallback, 11-29, for 1.0). A world may also offer its own set of avatars;
+    - **light avatars only refuses all brought code:** a brought avatar's modules, and modules on items a player spawns. A brought controller never activates on any member.
 
     Needs:
     - blob transport, so meshes reach other machines
@@ -1614,7 +1646,7 @@ From @fable-reviewer's analysis of draft 1 [I, not yet measured], with the user'
       in the game world through gameplay, other players' health and objects included. It can't change the world's
       rules: roles, bans, join rules and the avatar level. Those take an authorized member's signed entry, and logic
       is no member [V, pe-world preset.rs:100]. A world that wants no arbitrary code sets its avatar level to
-      fallbacks only (piece 10).
+      light avatars only (piece 10).
 
     Owner: WS-logic.
 12. **GPU particles and instanced details:** player-programmed compute and drawing, visual only. Needs player shaders
@@ -1747,7 +1779,7 @@ differs.
 | M2, authoring in depth | S1 and S5; pieces 1-5 (physics as state, step hooks, collision hooks with the custom-against-stock rule, world queries, joints, motors and colliders moved by logic); S3, then piece 6 (player shaders) | 20-31 |
 | M3, sessions that survive real life | S2; piece 7 (the per-player input with the head, root-relative hands, and held and one-shot values), pieces 8, 9 and 13 (the default avatar, its controller with a root-motion input and a pose output, its view and comfort, health for players and objects); piece 12 (GPU particles and details), by WS-render in parallel; hooks with eight members, as acceptance | 13-21 |
 | M4, regions | D58's local physics origins, which M4's section now names: origins per group in agreed state and through rollback, write-back and queries per group, re-centring, the rule for which origin wins and the refusal when none fits (4-6; file 11's estimate for regions doesn't itemise origins [V]); a write aimed at a frozen place, kept and applied in its catch-up under two limits (1-2; the user's answer, 10.7 point 10); what M2 and M3 add, as region cases, fuel per group and the catch-up's rules included (1-2). A wording change: a world limits locomotion by limiting avatars | 6-10 |
-| M5, the platform | Pieces 10 and 11 (avatars as saved objects, fallbacks and the world's avatar level, the converter after S4, brought code with its build cap and cache, and custom controllers with health logic); piece 14, deterministic animation; region cases for its own pieces | 18-28 |
+| M5, the platform | Pieces 10 and 11 (avatars as saved objects, light avatars and the world's avatar level, the converter after S4, brought code with its build cap and cache, and custom controllers with health logic); piece 14, deterministic animation; region cases for its own pieces | 18-28 |
 
 Against draft 4: S5 moves from M3 to M2 (1-2), piece 5 gains the target verb (about 1), M4 gains D58's origins and
 the frozen-place write, and M5 gains its region cases (about 1). Against draft 5, D58's origins grow from 2-3 to 4-6,
@@ -1759,7 +1791,7 @@ option (d), which would add about 2-3 if it's taken up later.
 - **M3:** eight players walk and jump with the default controller, and fly with the stock flight trinket, through
   rollback over thin links.
 - **M5:** a friend brings an avatar with its own controller into a world that allows it. In a world that allows only
-  fallbacks, the same friend appears as their fallback. Two players fight in third person with animated avatars, and
+  light avatars, the same friend appears as their light avatar. Two players fight in third person with animated avatars, and
   a swing's bone hitbox lands the same on both machines and in the replay.
 
 **Acceptance**, each with a red control that must fail:
@@ -1777,8 +1809,8 @@ option (d), which would add about 2-3 if it's taken up later.
 - when a custom object hits a stock one, the stock one moves as the solve gives it, and the custom one's hook gets
   its solved result and each contact's impulse each step while they touch;
 - particle and detail programs can't change the simulation: they have no path that writes to it;
-- a player restricted to fallbacks shows others only the fallback;
-- in a world set to fallbacks only, a module on an item a player spawns is refused, and no brought controller
+- a player restricted to light avatars shows others only the light avatar;
+- in a world set to light avatars only, a module on an item a player spawns is refused, and no brought controller
   activates on any member;
 - brought code that tries to change a role, a ban, a join rule or the avatar level is refused on every machine;
 - one requested snap turn turns exactly once through prediction and rollback, on every member and in the replay
@@ -1813,7 +1845,7 @@ option (d), which would add about 2-3 if it's taken up later.
   transfer.
 
 **Regions, in M5**, for M5's own pieces: a brought controller crossing a region boundary, animation across a freeze
-and a thaw, and fallbacks under avatar culling.
+and a thaw, and light avatars under avatar culling.
 
 ### 10.6 The MVP boundary
 
@@ -1875,7 +1907,7 @@ are the user's; the rest are the coordinator's rulings.
 
 **For the plan, settled by the spikes or later:**
 - R15 is superseded (5.2).
-- Fallback limits aren't chosen: skinned meshes, materials, texture sizes, the file size, and whether the skeleton
+- Light avatar limits aren't chosen: skinned meshes, materials, texture sizes, the file size, and whether the skeleton
   is the stock one.
 - Per-player budgets for brought code (fuel), world-authored hooks' budget and GPU programs' budgets: values after S1
   and S3.
