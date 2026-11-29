@@ -928,7 +928,12 @@ landing counts as one final entry in the pass (9.3), the first at `A1`, before t
   - if the key-1 row is equal in main's state just before the landing at `A1`, in main's state just after it (the
     former with `S_A1` applied), in `O2` and in `W2`, then at `A1` exactly the sealed rows `M1` used up (present
     before the landing, absent after it) are removed from `O2` and `W2`, and `O2`'s table must then equal main's
-    post-landing table. A mismatch is an engine error, not a merge outcome;
+    post-landing table less the sealed rows `O2`'s own witnessed re-issues used up. A mismatch is an engine error,
+    not a merge outcome. Those rows are `B2`'s: `B2` was on the line at the branch, re-issued an original in the gap
+    before `A1`, and a member of main witnessed it. The re-issue applies in `O2` (its original is sealed, so never in
+    main's final log, and 9.2's pairing doesn't skip it), and main never re-issues it, since only its author may. They
+    are disjoint from `M1`'s used-up rows, whose author is `M1`'s returner [I, @harness-eng's question; the model
+    gives a re-issue no witness yet];
   - if the key-1 row differs anywhere among those four, the merge is refused: one side saw a branch the other did
     not;
   - `W2`'s own used-up rows stay. Only an original's author may re-issue it, so `B2` has nothing to be told.
@@ -1181,18 +1186,19 @@ one [design-reviewer]. Without witnessed entries, `O` is main's own line.
   entry in `W`, which is correct under the rule. The report names it as a settings put-back;
 - **a removal copied from `O` removes that object alone** [@harness-eng's model, ff2b80a0a]. This covers an object
   `O` lacks but `W` has (B created it, and a final create of the same id came out `Exists`) and a tombstone the
-  put-back copies from `O`. A tombstone reaches `W` this way whenever `O` removed an object `W` still has [V,
-  @design-reviewer F1]. That is common, the ordinary build-and-delete clash: B, unwitnessed, moves shared object `X`
-  from `P` to `Q`, and a later final delete of `P` destroys `X` in `O` only. Both copies give that delete the same
-  outcome, so nothing is put back yet. But a final create under `X` after it comes out `Orphaned` in `O` and plain
-  `Applied` in `W`, so its put-back copies `X`'s tombstone into `W`: B's move of `X` is lost, and the report names
-  `X`. The copies can also settle a witnessed entry differently. For example, B created `D` under `X`, B's witnessed
-  nest of `X` under `P` was `TooDeep` in `W` only, and a landing that deletes `P` then destroys `X` in `O` alone. Each
-  object `W` holds under the removed object becomes a root at its world pose, is kept and goes into
-  `PutBack::detached`, so B is told, as the delete-first rule orphans add-ons. Destroying a W-only child such as `D`
-  with `X` was rejected: it would remove B's work without a delete of B's. A shared child, one the others have too and
-  `O` destroyed with `X`, is copied only as far as it was read, like every put-back: it stays a root in `W`, reported
-  the same way, until a later put-back reads it and copies its own tombstone [@design-reviewer F3];
+  put-back copies from `O`. A tombstone reaches `W` this way whenever `O` removed an object `W` still has [I,
+  @design-reviewer F1, from the rules; the merge model can't reach it yet]. That is common, the ordinary
+  build-and-delete clash: B, unwitnessed, moves shared object `X` from `P` to `Q`, and a later final delete of `P`
+  destroys `X` in `O` only. Both copies give that delete the same outcome, so nothing is put back yet. But a final
+  create under `X` after it comes out `Orphaned` in `O` and plain `Applied` in `W`, so its put-back copies `X`'s
+  tombstone into `W`: B's move of `X` is lost, and the report names `X`. The copies can also settle a witnessed entry
+  differently. For example, B created `D` under `X`, B's witnessed nest of `X` under `P` was `TooDeep` in `W` only,
+  and a landing that deletes `P` then destroys `X` in `O` alone. Each object `W` holds under the removed object
+  becomes a root at its world pose, is kept and goes into `PutBack::detached`, so B is told, as the delete-first rule
+  orphans add-ons. Destroying a W-only child such as `D` with `X` was rejected: it would remove B's work without a
+  delete of B's. A shared child, one the others have too and `O` destroyed with `X`, is copied only as far as it was
+  read, like every put-back: it stays a root in `W`, reported the same way, until a later put-back reads it and copies
+  its own tombstone [@design-reviewer F3];
 - **a W-only object reached through structure is detached** [R 11-28, @coordinator-opus]. When W's attempt reached an
   object only `W` has as a descendant of an object both copies have (any structural read of its `Node` row: a subtree
   walk, a depth check, or a grab's walk up from a held object), its topmost W-only ancestor becomes a root at its
