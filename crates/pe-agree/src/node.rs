@@ -1,9 +1,10 @@
 //! The member's agreement node: seam S3 ([`Agreement`]) and the replica's [`EntrySource`], over the consensus core
 //! ([`crate::core`]), the cut rules ([`crate::cuts`]) and the chains ([`pe_log::ChainLog`]).
 //!
-//! - **Entries:** a member's own go to every member at once; an entry first received from its author is relayed once
-//!   to the rest (the fast path). Entries a cut names that this member lacks are fetched by name from every member,
-//!   and asked again after a while.
+//! - **Entries:** a member's own go to every member at once. They are not relayed (scale fix 5.1: a relay copies each
+//!   entry onto about n² links); [`NodeConfig::relay`] turns the old fast path back on. Entries a cut names, or that a
+//!   vote's heads or a gap show, that this member lacks are fetched by name from every member, and asked again after a
+//!   while.
 //! - **Voting:** the core says which proposal its rules allow; the node checks the cut (entries held and linked, the
 //!   frame above the parent's and at most its present plus the tolerance) and offers it through
 //!   [`Agreement::wants_roots`], unless a hold covers its frame. The driver answers with [`Agreement::vote`].
@@ -85,7 +86,9 @@ pub struct NodeConfig {
     pub keep_s: f64,
     /// The byte limit on final entries kept below the replica's floor.
     pub keep_bytes: usize,
-    /// Relay each entry first received from its author once (the fast path).
+    /// Relay each entry first received from its author once to every other member (the old fast path). Off by default
+    /// (scale fix 5.1): each entry then crosses n - 1 links instead of about n², and one an author's link to this
+    /// member doesn't carry comes by fetch (heads in votes, gaps, the cuts). Local: members may differ.
     pub relay: bool,
     /// The per-author rate budget (world settings; see [`NodeConfig::rate_budget`]): it follows the world's frame
     /// rate, so an honest player's per-frame inputs pass at any rate. Entries this member asked for (a cut names them)
@@ -170,7 +173,7 @@ impl NodeConfig {
             fetch_retry_ns: 500_000_000,
             keep_s: 60.0 + 10.0,
             keep_bytes: 64 << 20,
-            relay: true,
+            relay: false,
             entries_per_frame: 3,
             extra_per_s: 30,
             budget_slack: 1.25,
@@ -276,7 +279,9 @@ impl NodeConfig {
         // v13: voter_rule joined the set; non-voters (S3 v1.16): the voter bit, `Voter` entries, start v3.
         // v14: merge_window_s and history_budget_bytes joined the set; packages and `M` (S3 v1.17): the merge
         // verdicts, checkpoint cuts, Wire::FetchPackage and Wire::Package, holder hints on Progress, start v4.
-        let mut h = Hasher::new("pe.agree.consensus.v14");
+        // v15: no new setting, but entries aren't relayed by default and a dead pair is bridged by RelayFor
+        // (Wire::RelayFor, Wire::RelayRefused, Wire::Relayed; scale fix 5.1), a wire change.
+        let mut h = Hasher::new("pe.agree.consensus.v15");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(pending_s.to_bits());
@@ -494,8 +499,26 @@ pub struct Node {
     lateness_dirty: bool,
     /// Per author: the samples taken and the arrivals left out (fetched or hinted, or a claimed backlog).
     lateness_counts: BTreeMap<MemberKey, LatenessCounts>,
-    /// When this member last received anything from each peer.
+    /// When this member last received anything from each peer (directly: a forwarded message counts for its
+    /// forwarder, not its origin).
     heard: BTreeMap<MemberKey, HostTime>,
+    /// When this member first ticked (host ns): a peer never heard from counts as silent since then (scale fix 5.1).
+    started: Option<i64>,
+    /// (A'), scale fix 5.1: per author, until when its link to this member counts as lossy (host ns).
+    lossy_until: BTreeMap<MemberKey, i64>,
+    /// (B), scale fix 5.1: per voter and author, the chain and highest seq of the author's that the voter's latest
+    /// verified vote or timeout names as held: whose votes show an author's newest head.
+    vote_heads: BTreeMap<(MemberKey, MemberKey), (ChainId, u64)>,
+    /// (B): the relays this member forwards for: per author, the members it sends what it gets first-hand from the
+    /// author to.
+    relay_subs: BTreeMap<MemberKey, std::collections::BTreeSet<MemberKey>>,
+    /// (B): the relays this member holds: per author it hears nothing directly from, the peer forwarding to it.
+    relay_asks: BTreeMap<MemberKey, RelayAsk>,
+    /// (B): per (author, peer), until when that peer isn't asked to relay the author (host ns).
+    relay_avoid: BTreeMap<(MemberKey, MemberKey), i64>,
+    /// (B): while a forwarded core message is processed, its forwarder: faults are charged to it, never to the
+    /// message's origin, and the origin's link isn't marked heard.
+    relaying: Option<MemberKey>,
     /// Per author, the outage mark: this member's present frame at the first arrival after silence from that peer
     /// longer than `NodeConfig::outage_silence_s`. Its entries stamped below the mark waited out the outage, so they are an outage's
     /// backlog and go unsampled, whatever order they come in (@design-reviewer: a transport that queues
@@ -517,7 +540,9 @@ pub struct Node {
     /// The outage rule's leader side: per chain whose claimed head is ahead of what this member holds, when it began
     /// capping its cuts for it and how long it waits. Kept once the wait runs out, so a chain is waited for once,
     /// until it reaches its claim.
-    cap_wait: BTreeMap<ChainKey, (i64, i64)>,
+    /// (b), scale fix 5.1: also the linked seq last seen and when it last advanced, so the wait runs on while the
+    /// chain drains.
+    cap_wait: BTreeMap<ChainKey, CapWait>,
     /// The epoch before this one, while it may still be needed (agreement.md 8).
     old_epoch: Option<OldEpoch>,
     /// The current epoch's governance state (agreement.md 8): who may admit.
@@ -838,6 +863,56 @@ const MAX_VOTE_CHAINS: usize = 4;
 const RANGE_GIVE_UP: u32 = 5;
 /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
 const GAP_WAIT_NS: i64 = 150_000_000;
+/// (A'), scale fix 5.1: the gap wait for an author whose link to this member is silent or lossy. Nothing relays its
+/// entries, so a hole there is a loss, not a reorder.
+const GAP_WAIT_DEGRADED_NS: i64 = 40_000_000;
+/// (A'): an author's link counts as lossy for this long after a gap on one of its chains needed a range ask.
+const LOSSY_NS: i64 = 5_000_000_000;
+/// (A'): the peers asked besides the author on each try for a degraded author's gap.
+const ASK_PEERS: usize = 3;
+/// (B), scale fix 5.1: the most (author, requester) pairs this member forwards for at once; past it, it refuses.
+const RELAY_SERVE_MAX: usize = 16;
+/// (B): an author others' votes show sending, and that has sent this member nothing for this long, gets a relay:
+/// more than one cut interval (0.1 s), so a gap between its votes doesn't, and less than `outage_silence_s` (0.3 s), so
+/// an outage's first entries aren't cut past (measured at n = 3: 38 of them void as late with 0.3 s).
+const RELAY_QUIET_NS: i64 = 120_000_000;
+/// (B): a requester repeats its `RelayFor{on}` this often while it holds the relay (it is idempotent).
+const RELAY_RESEND_NS: i64 = 1_000_000_000;
+/// (B): the direct link must deliver cleanly (heard, no gap) this long before the relay is turned off.
+const RELAY_OFF_CLEAN_NS: i64 = 3_000_000_000;
+/// (B): a new relay isn't judged for trailing until it has run this long: its first claim includes the hole from
+/// before it started, which comes by range ask.
+const RELAY_GRACE_NS: i64 = 1_000_000_000;
+/// (B): the least a relay may trail a claimed head before it's left (about one cut lag, at least this).
+const RELAY_TRAIL_MIN_NS: i64 = 500_000_000;
+/// (B): a peer that refused, or was left for trailing, isn't asked again for that author for this long.
+const RELAY_AVOID_NS: i64 = 10_000_000_000;
+
+/// The leader's wait for one chain's claimed backlog (agreement.md 3, "The leader caps its cut"; (b), scale fix 5.1).
+#[derive(Clone, Copy, Debug)]
+struct CapWait {
+    /// When it began, and its sized length (the claimed backlog at the author's rate, plus the extra), host ns.
+    since: i64,
+    wait: i64,
+    /// The chain's linked seq when last looked at, and when it last advanced (host ns).
+    linked: u64,
+    advanced: i64,
+}
+
+/// (B), scale fix 5.1: a relay this member holds for an author it hears nothing directly from.
+#[derive(Clone, Debug)]
+struct RelayAsk {
+    /// The member forwarding the author's messages to this one.
+    peer: MemberKey,
+    /// When this relay was asked for (host ns).
+    began: i64,
+    /// When `RelayFor{on}` was last sent to it (host ns).
+    sent: i64,
+    /// Since when the direct link has delivered cleanly (host ns), if it has.
+    clean_since: Option<i64>,
+    /// A head of the author's that others' votes claim and this member hasn't linked yet, and since when.
+    waiting: Option<(ChainId, u64, i64)>,
+}
 
 fn tie_rank(line: LineId, frame: Frame, author: &MemberKey) -> u64 {
     let mut h = Hasher::new("pe.log.tie");
@@ -1026,6 +1101,13 @@ impl Node {
             lateness_counts: BTreeMap::new(),
             reported: BTreeMap::new(),
             heard: BTreeMap::new(),
+            started: None,
+            lossy_until: BTreeMap::new(),
+            vote_heads: BTreeMap::new(),
+            relay_subs: BTreeMap::new(),
+            relay_asks: BTreeMap::new(),
+            relay_avoid: BTreeMap::new(),
+            relaying: None,
             outage_mark: BTreeMap::new(),
             outage_allow: BTreeMap::new(),
             abstained: AbstainBook::default(),
@@ -1125,6 +1207,8 @@ impl Node {
     }
 
     fn fault(&mut self, from: PeerId, author: Option<MemberKey>, kind: FaultKind, detail: String) -> Fault {
+        // A forwarded message's fault is its forwarder's (scale fix 5.1): a relay can't get its origin blamed.
+        let from = self.relaying.unwrap_or(from);
         let f = Fault { from, author, kind, detail };
         self.events.push(AgreeEvent::Fault(f.clone()));
         f
@@ -1267,10 +1351,9 @@ impl Node {
                 // Inserted as of its arrival, not now: this member's own deferral is no lateness of the author's
                 // (coordinator; a slow member pays its own excess).
                 if let Ok(true) = self.insert_checked(e.clone(), from, arrived)
-                    && self.cfg.relay
                     && from == a
                 {
-                    self.send_all(Lane::Action, &Wire::Entries(vec![e]), &[from]);
+                    self.relay_entry(e, from);
                 }
             }
         }
@@ -1293,13 +1376,235 @@ impl Node {
         i.map(|i| self.final_heads.heads[i]).filter(|h| h.author == key.author).map_or(0, |h| h.seq)
     }
 
+    // ---- dissemination without a relay (scale fix 5.1) ----
+
+    /// An entry this member just held first-hand from its author: forward it to the members it relays that author
+    /// for ((B)), or to everyone with the old relay on.
+    fn relay_entry(&mut self, e: SignedEntry, from: MemberKey) {
+        if self.cfg.relay {
+            self.send_all(Lane::Action, &Wire::Entries(vec![e]), &[from]);
+            return;
+        }
+        let Some(subs) = self.relay_subs.get(&from).filter(|s| !s.is_empty()) else { return };
+        let b = Bytes::from(codec::encode(&Wire::Entries(vec![e])));
+        for c in subs.iter().filter(|c| **c != from) {
+            self.out.push(Outgoing { to: *c, lane: Lane::Action, bytes: b.clone() });
+        }
+    }
+
+    /// How long nothing has come directly from `m`, ns: since this member started if never.
+    fn silent_ns(&self, m: &MemberKey) -> i64 {
+        let since = self.heard.get(m).map(|t| t.0).or(self.started).unwrap_or(self.now.0);
+        self.now.0.saturating_sub(since)
+    }
+
+    /// Whether `m`'s link to this member is silent past `outage_silence_s` (0.3 s by default).
+    fn link_silent(&self, m: &MemberKey) -> bool {
+        self.silent_ns(m) > outage_silence_ns(self.cfg.outage_silence_s)
+    }
+
+    /// (A'): whether `author`'s link to this member is silent or lossy, so a hole in its chain is a loss.
+    fn degraded(&self, author: &MemberKey) -> bool {
+        self.link_silent(author) || self.lossy_until.get(author).is_some_and(|t| *t > self.now.0)
+    }
+
+    /// The wait before a gap is asked for: short when the author's link is degraded, or when only a vote claims the
+    /// gap (`vote_only`: nothing beyond it has come from anyone, so the author's own stream isn't reaching this member).
+    fn gap_wait_ns(&self, author: MemberKey, vote_only: bool) -> i64 {
+        if vote_only || self.degraded(&author) { GAP_WAIT_DEGRADED_NS } else { GAP_WAIT_NS }
+    }
+
+    /// A peer's link quality, lower is better: the least of its recent ack delays (how long its votes take to name
+    /// this member's entries), unknown last.
+    fn link_rank(&self, m: &MemberKey) -> i64 {
+        self.ack_delay.get(m).and_then(|d| d.iter().min().copied()).unwrap_or(i64::MAX / 2)
+    }
+
+    /// The other members but `author`, those whose latest votes hold `author`'s `chain` up to `seq` first, best
+    /// linked first within each group.
+    fn holders_by_link(&self, author: MemberKey, chain: ChainId, seq: u64) -> Vec<MemberKey> {
+        let mut v: Vec<(bool, i64, MemberKey)> = self
+            .cfg
+            .members
+            .iter()
+            .filter(|m| **m != self.me && **m != author)
+            .map(|m| {
+                let holds = self.vote_heads.get(&(*m, author)).is_some_and(|(c, s)| *c == chain && *s >= seq);
+                (!holds, self.link_rank(m), *m)
+            })
+            .collect();
+        v.sort();
+        v.into_iter().map(|x| x.2).collect()
+    }
+
+    /// Who a range ask for `key` from `next` goes to on try `tries` ((A')): the author alone while its link is
+    /// healthy and something beyond the gap came; else (and on a retry) the author and `ASK_PEERS` holders, the next
+    /// ones on each retry.
+    fn ask_targets(&self, key: ChainKey, next: u64, tries: u32, vote_only: bool) -> Vec<MemberKey> {
+        // A hole only votes claim asks peers too only while the author is also quiet here: a reachable author's own
+        // answer comes from its own-chain serving bucket, while peers serve a requester at one author's rate across
+        // every chain it asks them for (@design-reviewer), which after a blackout of everyone drained backlogs too
+        // slowly for the leader's cap wait.
+        let quiet = self.silent_ns(&key.author) > RELAY_QUIET_NS;
+        let mut to = vec![key.author];
+        if tries > 0 || (vote_only && quiet) || self.degraded(&key.author) {
+            let peers = self.holders_by_link(key.author, key.chain, next);
+            if !peers.is_empty() {
+                let k = peers.len();
+                let start = (tries as usize).saturating_mul(ASK_PEERS) % k;
+                to.extend((0..ASK_PEERS.min(k)).map(|i| peers[(start + i) % k]));
+            }
+        }
+        to
+    }
+
+    /// A verified vote or timeout of `voter` names `seq` on `key` as held: whose votes show an author's newest head.
+    fn note_vote_head(&mut self, voter: MemberKey, key: ChainKey, seq: u64) {
+        if voter == self.me || voter == key.author {
+            return;
+        }
+        let e = self.vote_heads.entry((voter, key.author)).or_insert((key.chain, 0));
+        if e.0 != key.chain || seq > e.1 {
+            *e = (key.chain, seq);
+        }
+    }
+
+    /// The newest head of `author`'s that another member's votes show, if beyond what this member has linked:
+    /// (chain, seq).
+    fn claimed_ahead(&self, author: MemberKey) -> Option<(ChainId, u64)> {
+        self.vote_heads
+            .iter()
+            .filter(|((v, a), _)| *a == author && *v != self.me)
+            .map(|(_, h)| *h)
+            .filter(|(c, s)| *s > self.linked_seq(&ChainKey { author, chain: *c }))
+            .max_by_key(|(_, s)| *s)
+    }
+
+    /// (B), the forwarder's side: `from` asks this member to forward `author`'s messages to it, or to stop.
+    fn serve_relay(&mut self, from: MemberKey, author: MemberKey, on: bool) {
+        if !on {
+            if let Some(s) = self.relay_subs.get_mut(&author) {
+                s.remove(&from);
+            }
+            self.relay_subs.retain(|_, s| !s.is_empty());
+            return;
+        }
+        if self.relay_subs.get(&author).is_some_and(|s| s.contains(&from)) {
+            return;
+        }
+        let total: usize = self.relay_subs.values().map(|s| s.len()).sum();
+        let ok = author != from
+            && author != self.me
+            && self.cfg.members.contains(&author)
+            && !self.link_silent(&author)
+            && total < RELAY_SERVE_MAX;
+        if ok {
+            self.relay_subs.entry(author).or_default().insert(from);
+        } else {
+            let b = Bytes::from(codec::encode(&Wire::RelayRefused { author }));
+            self.out.push(Outgoing { to: from, lane: Lane::Protocol, bytes: b });
+        }
+    }
+
+    fn send_relay_for(&mut self, to: MemberKey, author: MemberKey, on: bool) {
+        let b = Bytes::from(codec::encode(&Wire::RelayFor { author, on }));
+        self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: b });
+    }
+
+    /// (B), each tick: keep this member's relays, as forwarder and as requester.
+    fn manage_relays(&mut self) {
+        let now = self.now.0;
+        self.started.get_or_insert(now);
+        if self.cfg.relay {
+            return;
+        }
+        let members = self.cfg.members.clone();
+        self.relay_avoid.retain(|_, t| *t > now);
+        // Forwarder: stop for an author this member no longer hears itself, or one that left, and say so.
+        let stale: Vec<MemberKey> =
+            self.relay_subs.keys().filter(|a| !members.contains(a) || self.link_silent(a)).copied().collect();
+        for a in stale {
+            for c in self.relay_subs.remove(&a).unwrap_or_default() {
+                if members.contains(&c) {
+                    let b = Bytes::from(codec::encode(&Wire::RelayRefused { author: a }));
+                    self.out.push(Outgoing { to: c, lane: Lane::Protocol, bytes: b });
+                }
+            }
+        }
+        for s in self.relay_subs.values_mut() {
+            s.retain(|c| members.contains(c));
+        }
+        self.relay_subs.retain(|_, s| !s.is_empty());
+        // Requester.
+        self.relay_asks.retain(|a, r| members.contains(a) && members.contains(&r.peer));
+        let lag_ns = (self.cut_lag_frames() as i64).saturating_mul(1_000_000_000) / i64::from(self.rate_hz.max(1));
+        let me = self.me;
+        for a in members.iter().copied().filter(|a| *a != me) {
+            let silent = self.link_silent(&a);
+            // Only an author that is quiet here, or already relayed, is looked at further: the claims scan is over
+            // every voter's heads, so doing it for every author each tick cost O(n³) (measured at n = 32).
+            if !self.relay_asks.contains_key(&a) && self.silent_ns(&a) <= RELAY_QUIET_NS {
+                continue;
+            }
+            let ahead = self.claimed_ahead(a);
+            let lossy = self.lossy_until.get(&a).is_some_and(|t| *t > now);
+            if let Some(mut r) = self.relay_asks.remove(&a) {
+                // Off only once the direct link has delivered cleanly for a while.
+                if silent || lossy {
+                    r.clean_since = None;
+                } else if now.saturating_sub(*r.clean_since.get_or_insert(now)) >= RELAY_OFF_CLEAN_NS {
+                    self.send_relay_for(r.peer, a, false);
+                    continue;
+                }
+                // Trailing: a head others' votes claim, not linked within about one cut lag while the direct link is
+                // silent, means the relay is slow: leave it for the next best.
+                let reached =
+                    r.waiting.is_some_and(|(c, s, _)| self.linked_seq(&ChainKey { author: a, chain: c }) >= s);
+                if reached || !silent {
+                    r.waiting = None;
+                }
+                if let Some((_, _, since)) = r.waiting
+                    && now.saturating_sub(r.began) > RELAY_GRACE_NS
+                    && now.saturating_sub(since) > lag_ns.max(RELAY_TRAIL_MIN_NS)
+                {
+                    self.relay_avoid.insert((a, r.peer), now.saturating_add(RELAY_AVOID_NS));
+                    self.send_relay_for(r.peer, a, false);
+                    continue;
+                }
+                if r.waiting.is_none() && silent {
+                    r.waiting = ahead.map(|(c, s)| (c, s, now));
+                }
+                if now.saturating_sub(r.sent) >= RELAY_RESEND_NS {
+                    r.sent = now;
+                    self.send_relay_for(r.peer, a, true);
+                }
+                self.relay_asks.insert(a, r);
+                continue;
+            }
+            // A new relay: the author is quiet here while its chain moves in others' votes. Quiet is a shorter silence
+            // than the outage mark's, since others' votes show it is sending (`RELAY_QUIET_NS`).
+            let Some((chain, seq)) = ahead else { continue };
+            let quiet = silent || self.silent_ns(&a) > RELAY_QUIET_NS;
+            if !quiet || self.relay_asks.len() >= members.len().saturating_sub(1) {
+                continue;
+            }
+            let peer = self
+                .holders_by_link(a, chain, seq)
+                .into_iter()
+                .find(|p| !self.relay_avoid.contains_key(&(a, *p)) && !self.link_silent(p));
+            let Some(peer) = peer else { continue };
+            self.relay_asks.insert(a, RelayAsk { peer, began: now, sent: now, clean_since: None, waiting: None });
+            self.send_relay_for(peer, a, true);
+        }
+    }
+
     /// The range refetch (coordinator): for each chain with a hole (a seq beyond its linked head seen,
     /// the next one neither held nor waiting), ask for just the gap, the author first and everyone on a retry, with
     /// the retry doubling. The answer is charged to the author's budget like any entry (it waits if over), so a
     /// refusal, an unchecked drop and a network loss all heal the same way, a gap per round trip.
     fn ask_ranges(&mut self) {
         let now = self.now.0;
-        let mut asks: Vec<(ChainKey, u64, u32, u32)> = Vec::new();
+        let mut asks: Vec<(ChainKey, u64, u32, u32, bool)> = Vec::new();
         let mut give_up: Vec<ChainKey> = Vec::new();
         let mut new_gaps: Vec<(ChainKey, u64)> = Vec::new();
         let keys: std::collections::BTreeSet<ChainKey> =
@@ -1338,7 +1643,11 @@ impl Node {
                     t + 1
                 }
                 _ => match self.gap_since.get(key) {
-                    Some(&(f, since)) if f == next && now.saturating_sub(since) >= GAP_WAIT_NS => 0,
+                    Some(&(f, since))
+                        if f == next && now.saturating_sub(since) >= self.gap_wait_ns(key.author, checked < next) =>
+                    {
+                        0
+                    }
                     Some(&(f, _)) if f == next => continue,
                     _ => {
                         new_gaps.push((*key, next));
@@ -1346,7 +1655,7 @@ impl Node {
                     }
                 },
             };
-            asks.push((*key, next, count, tries));
+            asks.push((*key, next, count, tries, checked < next));
         }
         for key in give_up {
             if let Some((seq, voter)) = self.vote_high.remove(&key) {
@@ -1358,15 +1667,18 @@ impl Node {
         for (key, next) in new_gaps {
             self.gap_since.insert(key, (next, now));
         }
-        for (key, next, count, tries) in asks {
+        for (key, next, count, tries, vote_only) in asks {
+            // A gap that needed asking for: this author's link to this member drops entries ((A'), scale fix 5.1).
+            self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
             self.gap_since.remove(&key);
             self.range_asked.insert(key, (next, now, tries));
             let w = Wire::FetchRange { author: key.author, chain: key.chain, from_seq: next, count };
-            if tries == 0 {
-                let b = Bytes::from(codec::encode(&w));
-                self.out.push(Outgoing { to: key.author, lane: Lane::Protocol, bytes: b });
-            } else {
-                self.send_all(Lane::Protocol, &w, &[]);
+            // (A'), scale fix 5.1: the author alone first, unless its link to this member is silent or lossy; then
+            // the author and the best-linked peers whose votes hold the gap, a few more on each retry. Never everyone:
+            // a congested downlink would get n - 1 answers.
+            let b = Bytes::from(codec::encode(&w));
+            for to in self.ask_targets(key, next, tries, vote_only) {
+                self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: b.clone() });
             }
         }
         let done: Vec<ChainKey> =
@@ -3240,9 +3552,24 @@ impl Node {
             // The wait is sized once, from the backlog claimed when it begins, at most the author's pending cap: a
             // growing or inflated claim can't stretch it.
             let backlog = ((claim - held) as usize).min(budget.pending);
-            let (since, wait) =
-                *self.cap_wait.entry(key).or_insert((now, (backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS));
-            if now.saturating_sub(since) > wait {
+            let w = self.cap_wait.entry(key).or_insert(CapWait {
+                since: now,
+                wait: (backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS,
+                linked: held,
+                advanced: now,
+            });
+            if held > w.linked {
+                w.linked = held;
+                w.advanced = now;
+            }
+            // (b), scale fix 5.1: past its sized wait, the cap still holds while the chain keeps advancing (it moved in
+            // the last `CAP_WAIT_EXTRA_NS`), up to today's bound, the pending cap's worth at the author's rate plus the
+            // extra. Without the relay a backlog drains by fetch, slower than the author's rate after a blackout of
+            // everyone; a drip-feeding author holds cuts back no longer than the bound already allowed.
+            let bound = (budget.pending as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
+            let age = now.saturating_sub(w.since);
+            let draining = now.saturating_sub(w.advanced) <= CAP_WAIT_EXTRA_NS;
+            if age > bound || (age > w.wait && !draining) {
                 continue;
             }
             let stamp = match self.pred_head.get(&key) {
@@ -3749,7 +4076,9 @@ impl Agreement for Node {
         // without a token up to the silence's length at the author's rate (F3 K8): a flush taken at the token rate
         // spread over seconds, and each tick's batch rolled the replica back by the outage's length (6.2-6.6 s
         // without a view after a 10 s blackout at 500 balls, @engine-architect).
-        let silence = self.heard.insert(from, at).map(|t| at.0.saturating_sub(t.0));
+        // A forwarded message says nothing of its origin's link to this member (scale fix 5.1).
+        let silence =
+            if self.relaying.is_some() { None } else { self.heard.insert(from, at).map(|t| at.0.saturating_sub(t.0)) };
         if let Some(ns) = silence.filter(|ns| *ns > outage_silence_ns(self.cfg.outage_silence_s))
             && let Some(p) = self.frame_of(at)
         {
@@ -3765,6 +4094,29 @@ impl Agreement for Node {
             // more than the silence at the author's rate, however often it goes quiet.
             let allow = (ns as f64 / 1e9 * b.per_s - b.burst as f64).max(0.0).ceil().min(b.pending as f64) as u64;
             self.outage_allow.insert(from, allow);
+        }
+        // (B), scale fix 5.1: a core message another member forwarded from its origin, processed as the origin's (its
+        // signature is checked as ever), once: a forwarded message is never forwarded again.
+        if let Wire::Relayed { origin, inner } = w {
+            if self.relaying.is_some() || origin == from || origin == self.me || !self.cfg.members.contains(&origin) {
+                return Ok(());
+            }
+            self.relaying = Some(from);
+            let r = self.receive(origin, lane, &inner, at);
+            self.relaying = None;
+            return r;
+        }
+        // (B): what this member gets first-hand from a member others hear nothing from goes on to them. Core messages
+        // here, entries once held (`relay_entry`).
+        if self.relaying.is_none()
+            && let Some(subs) = self.relay_subs.get(&from).filter(|s| !s.is_empty())
+            && let Wire::Core(m) | Wire::Epoch(_, m) = &w
+            && !matches!(m, core::Msg::Fetch(_))
+        {
+            let b = Bytes::from(codec::encode(&Wire::Relayed { origin: from, inner: bytes.to_vec() }));
+            for c in subs.iter().filter(|c| **c != from) {
+                self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
+            }
         }
         // A core message counts only in its own epoch (agreement.md 8): the current one, or the previous one while its
         // core is kept to finish E's suffix. Any other epoch's is dropped, without a fault: honest members lag.
@@ -3827,6 +4179,7 @@ impl Agreement for Node {
                             }
                             if self.cfg.members.contains(&h.author) && h.author != self.me {
                                 self.claim_from_vote(voter, key, h.seq);
+                                self.note_vote_head(voter, key, h.seq);
                             }
                             if self.cfg.members.contains(&h.author) && !self.by_ref.contains_key(&h.entry) {
                                 self.hint(voter, h.author, h.entry);
@@ -3838,7 +4191,18 @@ impl Agreement for Node {
                 }
             }
             // Routed above: never reaches here.
-            Wire::Epoch(..) => Ok(()),
+            Wire::Epoch(..) | Wire::Relayed { .. } => Ok(()),
+            Wire::RelayFor { author, on } => {
+                self.serve_relay(from, author, on);
+                Ok(())
+            }
+            Wire::RelayRefused { author } => {
+                if self.relay_asks.get(&author).is_some_and(|a| a.peer == from) {
+                    self.relay_asks.remove(&author);
+                    self.relay_avoid.insert((author, from), self.now.0.saturating_add(RELAY_AVOID_NS));
+                }
+                Ok(())
+            }
             Wire::EpochFinal { epoch } => {
                 // Kept for a few epochs at most: a stray or forged one costs nothing more.
                 if epoch > self.core.epoch().saturating_sub(1) && epoch <= self.core.epoch() + 4 {
@@ -3913,8 +4277,8 @@ impl Agreement for Node {
                 for e in es {
                     let author = e.entry.author;
                     match self.hold(e.clone(), from, at) {
-                        Ok(true) if self.cfg.relay && from == author => {
-                            self.send_all(Lane::Action, &Wire::Entries(vec![e]), &[from]);
+                        Ok(true) if from == author => {
+                            self.relay_entry(e, from);
                         }
                         Ok(_) => {}
                         Err(f) => {
@@ -3939,6 +4303,7 @@ impl Agreement for Node {
         self.end_import();
         self.admit_deferred(now);
         self.ask_ranges();
+        self.manage_relays();
         self.note_abstention();
         let heads = self.heads_beyond_final();
         self.core.set_timeout_heads(heads);

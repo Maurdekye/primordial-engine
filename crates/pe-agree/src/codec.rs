@@ -52,7 +52,20 @@ pub enum Wire {
     /// (S3 v1.17) A package's signed commitment and its intents from `from` on, at most [`MAX_FETCH`]: an answer to a
     /// fetch. Checked against the commitment once complete, whoever served it.
     Package { p: SignedCommitment, from: u32, intents: Vec<SignedIntent> },
+    /// (scale fix 5.1) Ask the receiver to forward what it gets first-hand from `author` to the sender (`on`), or to
+    /// stop (`!on`): the sender hears nothing directly from `author`. Entries come as [`Wire::Entries`], core
+    /// messages as [`Wire::Relayed`].
+    RelayFor { author: MemberKey, on: bool },
+    /// (scale fix 5.1) The receiver of a `RelayFor{author, on}` won't, or no longer will, forward `author`'s messages.
+    RelayRefused { author: MemberKey },
+    /// (scale fix 5.1) A core message (a proposal, vote, timeout or self-test report) that `origin` sent the
+    /// forwarder, as [`encode`] gave it, possibly in its epoch envelope. Signed by its own signer, so a forwarder can
+    /// only withhold or delay it. Never nested, and never a block fetch.
+    Relayed { origin: MemberKey, inner: Vec<u8> },
 }
+
+/// The most bytes a [`Wire::Relayed`] message carries (a proposal with every head is about 110 kB).
+pub const MAX_RELAYED: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeError;
@@ -72,6 +85,9 @@ const T_EPOCH_CERT: u8 = 12;
 const T_PROGRESS: u8 = 13;
 const T_FETCH_PACKAGE: u8 = 14;
 const T_PACKAGE: u8 = 15;
+const T_RELAY_FOR: u8 = 16;
+const T_RELAY_REFUSED: u8 = 17;
+const T_RELAYED: u8 = 18;
 
 struct W(Vec<u8>);
 
@@ -551,6 +567,21 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             w.u64(*from_seq);
             w.u32(*count);
         }
+        Wire::RelayFor { author, on } => {
+            w.u8(T_RELAY_FOR);
+            w.b32(&author.0);
+            w.u8(u8::from(*on));
+        }
+        Wire::RelayRefused { author } => {
+            w.u8(T_RELAY_REFUSED);
+            w.b32(&author.0);
+        }
+        Wire::Relayed { origin, inner } => {
+            w.u8(T_RELAYED);
+            w.b32(&origin.0);
+            w.u32(inner.len() as u32);
+            w.0.extend_from_slice(inner);
+        }
         Wire::Entries(es) => {
             w.u8(T_ENTRIES);
             w.u32(es.len() as u32);
@@ -693,6 +724,33 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
             }
             Wire::Entries(es)
         }
+        T_RELAY_FOR => {
+            let author = MemberKey(r.b32()?);
+            let on = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(DecodeError),
+            };
+            Wire::RelayFor { author, on }
+        }
+        T_RELAY_REFUSED => Wire::RelayRefused { author: MemberKey(r.b32()?) },
+        T_RELAYED => {
+            let origin = MemberKey(r.b32()?);
+            let len = r.u32()? as usize;
+            if len > MAX_RELAYED {
+                return Err(DecodeError);
+            }
+            let inner = r.take(len)?.to_vec();
+            // Only a forwardable core message: a proposal, vote, timeout or report, maybe in its epoch envelope.
+            let core = match decode(&inner)? {
+                Wire::Core(m) | Wire::Epoch(_, m) => m,
+                _ => return Err(DecodeError),
+            };
+            if matches!(core, Msg::Fetch(_)) {
+                return Err(DecodeError);
+            }
+            Wire::Relayed { origin, inner }
+        }
         _ => return Err(DecodeError),
     };
     if !r.0.is_empty() {
@@ -794,7 +852,7 @@ mod tests {
         };
         let tc = Tc { view: 6, timeouts: vec![(MemberKey([2; 32]), 5, Signature([8; 64]))] };
         let block = Block { view: 7, parent: BlockId(h(b"b")), proposer: MemberKey([3; 32]), cut };
-        vec![
+        let mut v = vec![
             Wire::Core(Msg::Propose(Proposal {
                 block: block.clone(),
                 parent_qc: qc.clone(),
@@ -874,7 +932,20 @@ mod tests {
             Wire::FetchEntries(vec![EntryRef(h(b"1")), EntryRef(h(b"2"))]),
             Wire::Entries(Vec::new()),
             Wire::FetchRange { author: MemberKey([3; 32]), chain: ChainId(h(b"c")), from_seq: 7, count: 12 },
-        ]
+            Wire::RelayFor { author: MemberKey([3; 32]), on: true },
+            Wire::RelayFor { author: MemberKey([4; 32]), on: false },
+            Wire::RelayRefused { author: MemberKey([5; 32]) },
+        ];
+        // A relayed vote and a relayed proposal of a later epoch (scale fix 5.1).
+        let vote = v.iter().find(|w| matches!(w, Wire::Core(Msg::Vote(_)))).cloned().unwrap();
+        let prop = match v.iter().find(|w| matches!(w, Wire::Core(Msg::Propose(_)))).cloned().unwrap() {
+            Wire::Core(m) => Wire::Epoch(2, m),
+            _ => unreachable!(),
+        };
+        for inner in [vote, prop] {
+            v.push(Wire::Relayed { origin: MemberKey([6; 32]), inner: encode(&inner) });
+        }
+        v
     }
 
     #[test]

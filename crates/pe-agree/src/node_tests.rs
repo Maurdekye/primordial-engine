@@ -57,10 +57,22 @@ fn root(cut: &Cut) -> Hash {
     h.finish()
 }
 
+/// Proposals seen (each block's proposer and view) and the certificates they carried (no_relay.rs).
+/// And every vote delivered: (to, voter, block, whether forwarded).
+type Certified = (
+    BTreeMap<crate::core::BlockId, (MemberKey, u64)>,
+    Vec<crate::core::Qc>,
+    Vec<(usize, MemberKey, crate::core::BlockId, bool)>,
+);
+
 /// A cut handed out for roots, with what `entries_for_cut` answered for each frame below it.
 type Rooted = (Cut, Vec<(Frame, Vec<EntryRef>)>);
 
 struct Sim {
+    /// scale-eval: per sender, (kind -> (messages, bytes)) of everything put on the network.
+    tally: Vec<BTreeMap<&'static str, (u64, u64)>>,
+    /// scale-eval: per member, ns spent in receive and act.
+    cpu: Vec<u64>,
     keys: TestKeys,
     nodes: Vec<Node>,
     builders: Vec<EntryBuilder>,
@@ -96,6 +108,19 @@ struct Sim {
     link_down: Option<(usize, usize, i64, i64)>,
     /// (from, to, extra ms, jitter ms): one direction of one link is slower by extra plus up to jitter ms.
     slow_link: Option<(usize, usize, i64, i64)>,
+    /// More links down, as `link_down` (scale fix 5.1's dead-link gates: both directions of a pair).
+    links_down: Vec<(usize, usize, i64, i64)>,
+    /// (member, per mille): each message to or from it is lost with this chance (no_relay.rs's lossy member).
+    loss: Option<(usize, i64)>,
+    /// (member, first arrival ns): when each entry first reached the watched member in a `Wire::Entries` message.
+    arrivals: Option<(usize, BTreeMap<EntryRef, i64>)>,
+    /// (member, bytes per second): its downlink carries at most this, first come first served (no_relay.rs's
+    /// congested member); and when that downlink is next free, ns.
+    downlink: Option<(usize, i64)>,
+    down_free: i64,
+    /// Every proposal delivered (its block's proposer and view) and every certificate a proposal carried, directly or
+    /// forwarded (no_relay.rs: whether a voter's votes count in views across a dead pair).
+    qcs: Option<Certified>,
     /// (member, from ms, until ms): everything it sends then is lost (it can receive but not send).
     mute: Option<(usize, i64, i64)>,
     /// (member, from ms, until ms): everything sent to it then is lost (it can send but not receive).
@@ -224,6 +249,8 @@ impl Sim {
             .collect();
         let builders = (0..n as usize).map(|i| EntryBuilder::new(&keys, i)).collect();
         Sim {
+            tally: vec![BTreeMap::new(); n as usize],
+            cpu: vec![0; n as usize],
             nodes,
             builders,
             net: BTreeMap::new(),
@@ -233,6 +260,12 @@ impl Sim {
             down_from: vec![i64::MAX; n as usize],
             link_down: None,
             slow_link: None,
+            links_down: Vec::new(),
+            loss: None,
+            arrivals: None,
+            downlink: None,
+            down_free: 0,
+            qcs: None,
             mute: None,
             deaf: None,
             drive_protocol: false,
@@ -338,6 +371,19 @@ impl Sim {
             {
                 continue;
             }
+            if self
+                .links_down
+                .iter()
+                .any(|&(a, b, from, until)| i == a && j == b && self.now >= from * MS && self.now < until * MS)
+            {
+                continue;
+            }
+            if let Some((k, pm)) = self.loss
+                && (i == k || j == k)
+                && self.rng.range(0, 1000) < pm
+            {
+                continue;
+            }
             let within = |w: Option<(usize, i64, i64)>, k: usize| {
                 // Saturating: a window open to i64::MAX (ms) would wrap negative and never apply.
                 w.is_some_and(|(m, a, b)| m == k && self.now >= a.saturating_mul(MS) && self.now < b.saturating_mul(MS))
@@ -388,9 +434,50 @@ impl Sim {
             {
                 at += (extra + self.rng.range(0, jitter)) * MS;
             }
+            if let Some((k, rate)) = self.downlink
+                && j == k
+            {
+                let start = at.max(self.down_free);
+                self.down_free = start + o.bytes.len() as i64 * 1_000_000_000 / rate.max(1);
+                at = self.down_free;
+            }
+            self.count(i, &o.bytes);
             self.seq += 1;
             self.net.insert((at, self.seq), (i, j, o.lane, o.bytes));
         }
+    }
+
+    /// scale-eval: tally one message member `i` puts on the network.
+    fn count(&mut self, i: usize, bytes: &Bytes) {
+        use crate::codec::{Wire, decode};
+        let me = self.keys.key(i);
+        let k: &'static str = match decode(bytes) {
+            Ok(Wire::Core(m)) | Ok(Wire::Epoch(_, m)) => match m {
+                crate::core::Msg::Propose(_) => "propose",
+                crate::core::Msg::Vote(_) => "vote",
+                crate::core::Msg::Timeout(_) => "timeout",
+                crate::core::Msg::Fetch(_) => "fetch-block",
+                crate::core::Msg::Report(_) => "report",
+            },
+            Ok(Wire::Entries(es)) => {
+                if es.iter().all(|e| e.entry.author == me) {
+                    "entries-own"
+                } else {
+                    "entries-relay/fetched"
+                }
+            }
+            Ok(Wire::FetchEntries(_)) | Ok(Wire::FetchRange { .. }) => "fetch-entries",
+            Ok(Wire::Progress { .. }) => "progress",
+            Ok(Wire::RelayFor { on: true, .. }) => "relay-for-on",
+            Ok(Wire::RelayFor { on: false, .. }) => "relay-for-off",
+            Ok(Wire::RelayRefused { .. }) => "relay-refused",
+            Ok(Wire::Relayed { .. }) => "relayed-core",
+            Ok(_) => "other",
+            Err(_) => "undecodable",
+        };
+        let t = self.tally[i].entry(k).or_insert((0, 0));
+        t.0 += 1;
+        t.1 += bytes.len() as u64;
     }
 
     /// Send everything the held member queued, each with a fresh delay.
@@ -641,9 +728,38 @@ impl Sim {
                 if self.absent[to] {
                     continue;
                 }
+                if let Some((blocks, qcs, fwd)) = self.qcs.as_mut() {
+                    use crate::codec::{Wire, decode};
+                    let mut w = decode(&bytes).ok();
+                    let mut relayed = false;
+                    if let Some(Wire::Relayed { inner, .. }) = &w {
+                        w = decode(inner).ok();
+                        relayed = true;
+                    }
+                    if let Some(Wire::Core(crate::core::Msg::Vote(v)) | Wire::Epoch(_, crate::core::Msg::Vote(v))) = &w
+                    {
+                        fwd.push((to, v.voter, v.block, relayed));
+                    }
+                    if let Some(
+                        Wire::Core(crate::core::Msg::Propose(p)) | Wire::Epoch(_, crate::core::Msg::Propose(p)),
+                    ) = w
+                    {
+                        blocks.insert(p.block.id(), (p.block.proposer, p.block.view));
+                        qcs.push(p.parent_qc);
+                    }
+                }
+                if let Some((w, seen)) = self.arrivals.as_mut()
+                    && *w == to
+                    && let Ok(crate::codec::Wire::Entries(es)) = crate::codec::decode(&bytes)
+                {
+                    for e in es {
+                        seen.entry(e.id()).or_insert(k.0);
+                    }
+                }
                 let fk = self.keys.key(from);
                 let started = std::time::Instant::now();
                 let r = self.nodes[to].receive(fk, lane, &bytes, HostTime(k.0));
+                self.cpu[to] += started.elapsed().as_nanos() as u64;
                 if let Some(log) = self.receive_cost.as_mut() {
                     let ns = started.elapsed().as_nanos() as u64;
                     let present = self.clock.frame_at(HostTime(k.0)).map_or(0, |f| f.0);
@@ -659,7 +775,9 @@ impl Sim {
             self.now = step;
             for i in 0..self.nodes.len() {
                 if !self.absent[i] {
+                    let t0 = std::time::Instant::now();
                     self.act(i);
+                    self.cpu[i] += t0.elapsed().as_nanos() as u64;
                 }
             }
         }
@@ -1432,7 +1550,7 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("fetch_retry_ns", Box::new(|c| c.fetch_retry_ns += 1)),
         ("keep_s", Box::new(|c| c.keep_s = 1.0)),
         ("keep_bytes", Box::new(|c| c.keep_bytes = 1)),
-        ("relay", Box::new(|c| c.relay = false)),
+        ("relay", Box::new(|c| c.relay = !c.relay)),
         // Carried by the genesis record itself, not the hash (@engine-architect).
         ("line", Box::new(|c| c.line = LineId(Hash::of("l", b"other")))),
         ("members", Box::new(|c| c.members.truncate(1))),
@@ -4218,8 +4336,11 @@ fn receive_cost_by_finality_lag() {
     }
 }
 
+/// Scale fix 5.1: no relay, dead and lossy links.
+mod no_relay;
 /// Agreement at 3 to 8 members (M2 S1/S3).
 mod scale;
+mod scale_eval;
 
 /// Packages and `M` (S3 v1.17).
 mod merges;

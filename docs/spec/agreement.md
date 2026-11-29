@@ -16,7 +16,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - **pe-agree's node** owns the rest of the entry side: the per-author rate budget, pending entries, the final log in
   agreed order and its retention window (`kept_from`), and each chain's highest final stamp for back-stamp verdicts.
 - **pe-agree:** cuts. Proposals, votes over the voter's root, certificates, timeouts, finality, verdicts at cuts,
-  dissemination (relay and fetch by name), holds on votes, and `EntrySource` for the replica. It decodes only
+  dissemination (direct sends and fetch by name), holds on votes, and `EntrySource` for the replica. It decodes only
   `Class::Protocol` payloads.
 - Both are sans-IO: time comes in through `tick(now, clock)`, messages through `receive`, keys and the seed through
   the configuration. No wall clock, no unseeded randomness, no iteration order that reaches an output. Neither ever
@@ -45,7 +45,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - **Pending, never applied.** A held entry no final cut includes yet is pending on every member. The replica may
   predict it locally, flagged unvalidated; that prediction is a display hint only, never a trace event and never
   part of a vote or a verdict.
-- **The rate budget** counts every entry an author makes this member hold: received, relayed, and held while
+- **The rate budget** counts every entry an author makes this member hold: received from the author or fetched, and held while
   pending, including those that end up void, with a small cap on pending entries per author. Only entries a cut this
   member is checking or finalizing names are solicited and pass without a token; entries named only by a vote's heads
   are not (section 4).
@@ -79,7 +79,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     good. Now:
     - **Defer, don't refuse.** An entry that passes every check but is over its author's budget waits in the author's
       queue, in chain order, capped at the pending cap in entries and `defer_bytes` in bytes. It is admitted as the
-      budget refills, and relayed only then. While an author has entries waiting, a new one waits behind them. A full
+      budget refills (and, with the old relay on, relayed only then). While an author has entries waiting, a new one waits behind them. A full
       queue makes room by dropping its latest entry, with no fault (the refetch brings it back); only an entry later
       than all of them is refused, `RateExceeded`, the one fault the budget reports, and only if the author made its
       entries faster than its rate. Waiting entries are never named in a vote's heads, since only held entries are.
@@ -164,7 +164,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
         what a member knows of a chain for good. A seq named only by a vote's heads is asked for, and forgotten once
         its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored until the
         chain's checked seq reaches the forgotten claim. An honest voter answers its own claim, so only an
-        unreachable or lying voter is ignored, and the entries still come by relay and cuts. At most four chains per
+        unreachable or lying voter is ignored, and the entries still come by other voters' heads and cuts. At most four chains per
         author are tracked from votes alone, given-up ones included, so fabricated chain ids can't grow the maps
         (@design-reviewer's Low 1). Measured [V]: a claim of seq 2^60 on an honest chain is asked for 13 times
         (one ask, then four retries to three peers) and never again.
@@ -470,10 +470,26 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     view then times out, its timeout doesn't grow the leader's next one ("no cut possible" isn't a failed leader).
     The view isn't given up at once, since the backlog may arrive within it (measured: giving it up at once tripled
     the longest stand-still on a 1.2 s one-way link); and if the leader proposes in it after all, its timeout grows
-    as usual (@design-reviewer's L1 on b4b8bedb). The leader waits for each chain once: for its backlog when the
-    wait begins (at most the author's pending cap) at the author's rate, plus 1 s, and not again until the chain reaches what was claimed, so a member that claims
-    entries and never sends them holds cuts back once (measured: 5.5 s at 120 Hz when written; 1.7 s on 6f9b37a2, with
-    the four- or the forty-second cap). "Once" is per chain and claimant (@design-reviewer's L3): when a claim's asks
+    as usual (@design-reviewer's L1 on b4b8bedb). The leader waits for each chain once, and not again until the chain
+    reaches what was claimed (scale fix 5.1's rule (b), @coordinator-opus with @design-reviewer): for its backlog when
+    the wait begins (at most the author's pending cap) at the author's rate, plus 1 s; past that while the chain
+    still advances here (it moved in the last 1 s), up to the bound the pending cap's worth at the author's rate plus
+    1 s (about 41 s with the forty-second cap). A chain that stops advancing is waited for no longer than before, so a
+    member that claims entries and never sends them holds cuts back once (measured: 5.5 s at 120 Hz when written; 1.7
+    s on 6f9b37a2, with the four- or the forty-second cap), and a drip-feeding author no longer than the bound
+    already allowed. Why: without the relay (scale fix 5.1, section 4), a backlog after a blackout of everyone drains
+    by fetch, more slowly than the author's rate, and the sized wait ran out under it [V, pe-agree sim, release,
+    `outage_run_with(4, 10 s, 30 s)`, seeds 81-100, seeds with Late voids, summed over members]:
+
+    | build | relay off | relay on |
+    |---|---|---|
+    | before 5.1's (b) | 4 of 20: 82: 380, 89: 256, 92: 204, 93: 136 | 1 of 20: 88: 60 |
+    | (c), the author's own Progress heads as fetch hints | 7 of 20, 4-432 each | 1 of 20: 88: 144 |
+    | (c) and (b) | 0 of 20 | 0 of 20 |
+    | (b) | 0 of 20 | 0 of 20 |
+
+    Seed 88 with the relay on was a defect of the sized wait already (main before 5.1); (b) fixes it. (c) alone made
+    it worse, unexplained, so it isn't built (coordinator). "Once" is per chain and claimant (@design-reviewer's L3): when a claim's asks
     run out unanswered it is dropped with its wait, and another member's claim on the chain starts a fresh one; a
     claimant whose claim went unanswered is ignored on that chain until the chain reaches it, so a chain is waited for
     at most f + 1 times. Past the wait the cap no longer holds for that chain, even for entries waiting in the
@@ -583,7 +599,63 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 
 ## 4. Dissemination
 
-- **Fast path.** Each new entry is relayed once to every member.
+- **Direct only** (scale fix 5.1, @design-reviewer's scale evaluation; rulings by @coordinator-opus with
+  @fable-reviewer and @design-reviewer). An author sends each new entry to every member, and nobody relays it as a
+  rule: with a relay, each entry crossed about n² links, about 190 Mbit/s up per member at 32 players with two hands a
+  frame, against 35 without [V, pe-agree's scale_eval]. The old relay (`NodeConfig::relay`, local) is off by default.
+  Equivocation proofs and self-test verdicts are still relayed once: they're rare, and must reach everyone. Without
+  the relay, two things cover what it covered:
+  - **Holes on a bad link** (A'). An entry the author's link doesn't carry shows as a hole: a gap below an entry
+    held, or a head that a vote names. A hole is asked for by range after 150 ms, from the author alone, as long as
+    the author's link to this member is healthy. Once that link is silent (nothing from the author for
+    `outage_silence_s`, 0.3 s by default) or lossy (a hole on one of its chains needed asking for in the last 5 s),
+    the wait is 40 ms and the ask goes to the author and the three best-linked members whose votes hold the hole,
+    three more on each retry: never everyone, so a congested downlink isn't sent n - 1 answers. A link ranks by its
+    member's ack delay (how long its votes take to name this member's entries). pe-net's Action lane is reliable
+    (transport.md 3.3), so in the app a lost datagram costs a retransmission, not a hole; holes come from an outage
+    past pe-net's idle limit, entries dropped unchecked or over budget, and dead pairs.
+  - **A dead pair** (B): two members with no working link between them, as two machines whose NATs don't let them
+    connect. **A dead pair is bridged by a RelayFor peer for entries and core messages alike.** When a member C has
+    heard nothing directly from A for `outage_silence_s` (since it started, if never), while other members' votes
+    name a head of A's that C hasn't linked, C sends `RelayFor{A, on}` to the best-linked member whose votes show
+    A's newest head, and repeats it every second. That member forwards to C what it gets first-hand from A: A's
+    entries as `Entries`, and A's proposals, votes, timeouts and self-test reports as `Relayed{A, message}`, which C
+    takes as A's (once: a forwarded message is never forwarded again, and a block fetch isn't forwarded). A, which
+    hears nothing from C either, does the same for C, so votes cross the pair both ways: C's votes count in views A
+    leads, and A's in C's [V, `across_a_dead_pair_each_ones_votes_count_in_the_others_views`]. Without the bridge a
+    dead pair only costs the pair's own votes while q of n still forms, but a member with many dead pairs would
+    become a non-voter, and votes sent only to the next leader (scale fix 5.2) would be lost across one.
+    - *Switching:* a head others' votes claim that C hasn't linked within about one cut lag, while A is still
+      silent, means the relay is slow: C leaves it (and doesn't ask it again for A for 10 s) for the next best.
+    - *Off is slow:* C sends `RelayFor{A, off}` only after the direct link has delivered cleanly (heard, no hole)
+      for 3 s.
+    - *Caps:* a requester holds at most one relay per author, so n - 1 in all. A forwarder serves at most 16
+      (author, requester) pairs, and refuses past that, or for an author it doesn't hear itself
+      (`RelayRefused{A}`); a refused requester tries the next best. A forwarder that stops hearing A drops A's
+      requesters and tells them so.
+    - *A lying relay is harmless:* everything it forwards is signed by its origin and checked as if it had come
+      directly, so a relay can only withhold or delay, which the switch and the timeouts cover. A forwarded
+      message's fault is charged to the forwarder, never to its origin, and it doesn't mark the origin's link heard.
+    - *Not yet a seam:* pe-agree doesn't see the transport's link state, so "no link at join" is "nothing heard from
+      A within `outage_silence_s` of starting".
+  - *Measured* [V, pe-agree sim, release, `node_tests/no_relay.rs`; 120 Hz, two hands a frame; Late counts the
+    author's Late voids at any member; delay is arrival at the watched member less the stamp, p50/p95/max ms]:
+
+    | gate | relay off (5.1) | the old relay |
+    |---|---|---|
+    | the A-C link dead both ways for 10 s, n = 3 (2 seeds) | 0 Late; 34 / 46-47 / 204-294 | 0; 33-34 / 45-46 / 56-57 |
+    | the same for 60 s, n = 3 | 0 Late; 33 / 45 / 313 | 0; 33 / 45 / 57 |
+    | 10 s, n = 4 (2 seeds) | 0 Late; 33-34 / 46-47 / 302-333 | 0; 29-30 / 39 / 47-50 |
+    | 10 s, n = 8 (2 seeds) | 0 Late; 34 / 46 / 254-298 | 0; 24-25 / 31-32 / 39-40 |
+    | one member +100 ms and 5% loss on its links, n = 8 (2 seeds) | 0 Late; 117 / 128-176 / 385-483 | 0; 117 / 125 / 136 |
+    | the last 50 ms before a pause lost to one member, n = 8 (3 seeds) | 0 Late; max 149-250 | 0; max 35-46 |
+    | one member's downlink at 5.4 MB/s and 2% loss, n = 32 | 0 Late; 32 / 57 / 237 | |
+    | votes across the dead pair, n = 4 | every vote cast crossed (14/14, 11/11) | |
+
+    Before (A') and (B) (the relay off, nothing else), the same dead links voided 964-2,832 entries and held the
+    final cut up to 11 s, and the lossy member's 19,237. Upload per member with two hands a frame falls from 12.44 /
+    50.88 / 189.51 Mbit/s at 8 / 16 / 32 to 3.27 / 10.22 / 34.59 (`scale_eval`); healthy links send no more than
+    with the relay off and nothing else.
 - **Fetch by name.** A member does not report a cut through `final_cut`, issue a verdict under it, or offer it through
   `wants_roots`, until it holds every entry the cut names, void ones included. It fetches what it lacks from any
   voter; at least one honest voter holds each (model: the per-cut void-set property; d1 skips the fetch).
