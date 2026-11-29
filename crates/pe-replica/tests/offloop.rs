@@ -226,3 +226,65 @@ fn a_recorded_apply_steps_as_the_plain_one_and_snapshots_the_world_before_the_en
     assert_eq!(got, want, "recording changes nothing the copy computes");
     assert_eq!(copy.faults(), 0);
 }
+
+/// S7 row 4b, piece 5: a `Branch` main took inside the gap, applied to an off-loop copy at the top of a frame. The copy
+/// switches to the new line and records the branch. Its rows read back, a sealed original is used up once, and two
+/// copies that take the same record step to the same roots, which differ from the unbranched line's (the root hashes
+/// the line). A record naming another parent, or one pe-world refuses, leaves the copy as it was.
+#[test]
+fn a_branch_applied_to_a_copy_switches_its_line_and_records_the_branch() {
+    use pe_replica::offloop::{ApplyBranchError, BranchRecord};
+    use pe_world::branch::{BranchError, Sealed, Tail};
+    let mut s = Source::default();
+    let entries = scene();
+    entries.iter().cloned().for_each(|e| s.add(e));
+    let mut live = replica();
+    live.advance(Frame(24), &mut s);
+    let mut copy = OffLoop::of_present(&live, None).expect("a copy");
+    // For the mid-frame check below: a copy at 24, whose next entries are the drops at 40.
+    let mut mid = OffLoop::of_present(&live, None).expect("a copy");
+    let line = copy.replica().world().world().line();
+    let (first, second) = (&entries[0].entry, &entries[1]);
+    let tail = Tail { chain: first.chain, member: first.author, head: first.seq };
+    let sealed =
+        Sealed { chain: first.chain, seq: first.seq + 1, entry: second.id(), payload: pe_seams::Hash([9; 32]) };
+    let to = pe_seams::LineId(pe_seams::Hash([0x42; 32]));
+    let record = BranchRecord { line: to, parent: line, tails: vec![tail], sealed: vec![sealed] };
+    let before = copy.replica().world().world().root();
+    // Refusals leave the copy as it was.
+    let other = BranchRecord { parent: to, ..record.clone() };
+    assert_eq!(copy.apply_branch(&other), Err(ApplyBranchError::WrongLine { at: line }));
+    let twice = BranchRecord { tails: vec![tail, tail], ..record.clone() };
+    assert_eq!(copy.apply_branch(&twice), Err(ApplyBranchError::Refused(BranchError::DuplicateChain(first.chain))));
+    assert_eq!((copy.replica().world().world().line(), copy.replica().world().world().root()), (line, before));
+    assert_eq!(copy.branch_row(), Ok(None), "never branched");
+    // The branch.
+    let mut fork = copy.fork(None).expect("a fork");
+    copy.apply_branch(&record).expect("applied");
+    fork.apply_branch(&record).expect("applied");
+    assert_eq!(copy.replica().world().world().line(), to);
+    assert!(copy.branch_row().expect("rows").is_some(), "the key-1 row");
+    assert_eq!(copy.sealed(), Ok(vec![sealed]));
+    let want = live_roots(&mut live, &mut s, 32, 64);
+    let (got, forked) = (step_copy(&mut copy, &s, 64), step_copy(&mut fork, &s, 64));
+    assert_eq!(got, forked, "two copies that take the same branch agree");
+    assert!(got.iter().zip(&want).all(|(a, b)| a.0 == b.0 && a.1 != b.1), "the new line's roots: {got:?}");
+    assert_eq!(copy.remove_sealed(sealed.chain, sealed.seq), Ok(true));
+    assert_eq!(copy.remove_sealed(sealed.chain, sealed.seq), Ok(false), "used up once");
+    assert_eq!(copy.sealed(), Ok(vec![]));
+    // Mid-frame: a `Branch` takes effect at the top of its frame only.
+    while mid.frame().0 < 64 && s.entries_at(mid.frame()).unwrap_or_default().is_empty() {
+        mid.end_frame().expect("stepped");
+    }
+    let e = s.entries_at(mid.frame()).unwrap_or_default()[0].clone();
+    mid.apply(&e).expect("applied");
+    let at = mid.replica().world().world().line();
+    assert_eq!(mid.apply_branch(&BranchRecord { parent: at, ..record }), Err(ApplyBranchError::MidFrame));
+    assert_eq!((copy.faults(), fork.faults()), (0, 0));
+}
+
+/// The live replica's roots at the cut frames in `from..=to`.
+fn live_roots(live: &mut ReplicaImpl<PeWorld>, s: &mut Source, from: u64, to: u64) -> Vec<(u64, pe_seams::Hash)> {
+    live.advance(Frame(to), s);
+    (from..=to).step_by(K as usize).map(|f| (f, live.grid_root(Frame(f)).expect("a live root"))).collect()
+}

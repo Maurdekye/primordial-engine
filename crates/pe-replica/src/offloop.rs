@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 
 use pe_physics::PhysicsError;
+use pe_seams::{ChainId, LineId};
 use pe_seams::{Frame, Hash, ObjectId, Outcome, SignedEntry};
+use pe_world::branch::{BranchError, LineListPresent, Sealed, Tail};
 use pe_world::{Read, World};
 
 use crate::logic::ScriptRunner;
@@ -207,5 +209,67 @@ impl OffLoop<PeWorld> {
             }
         });
         Ok((outcome, reads, Snapshot { world, motion }))
+    }
+}
+
+/// An agreed `Branch` record's parts (divergence.md 4.7; F3's n = 2 branch): the line the world continues on, the line it
+/// branched from, each chain's head at the branch's frame, and the originals above those heads that may be re-issued.
+/// The merge job's adapter builds it from the agreed record (pe-diverge's `Line::Branch`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchRecord {
+    pub line: LineId,
+    pub parent: LineId,
+    pub tails: Vec<Tail>,
+    pub sealed: Vec<Sealed>,
+}
+
+/// Why [`OffLoop::apply_branch`] refused a record. The copy is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyBranchError {
+    /// Not between frames: a `Branch` takes effect at the top of its frame, before any entry of it.
+    MidFrame,
+    /// The record names the copy's own line, or a parent other than the copy's line.
+    WrongLine { at: LineId },
+    /// pe-world refused the record.
+    Refused(BranchError),
+}
+
+impl OffLoop<PeWorld> {
+    /// S7 row 4b, piece 5 (pe-diverge's `Line::apply_branch`): a `Branch` main took inside the gap, at the top of its
+    /// frame, as the live line took it: the world switches to `b.line` (`World::switch_line`), then records the
+    /// branch at the new line's genesis (`World::begin_branch`). Its parent must be the copy's line. Atomic: on a
+    /// refusal the copy is as it was.
+    pub fn apply_branch(&mut self, b: &BranchRecord) -> Result<(), ApplyBranchError> {
+        if self.open.is_some() {
+            return Err(ApplyBranchError::MidFrame);
+        }
+        let at = self.r.world().world().line();
+        if b.parent != at || b.line == at {
+            return Err(ApplyBranchError::WrongLine { at });
+        }
+        let w = self.r.world_mut().world_mut();
+        let before = w.clone();
+        w.switch_line(b.line);
+        if let Err(e) = w.begin_branch(b.parent, &b.tails, &b.sealed) {
+            *w = before;
+            return Err(ApplyBranchError::Refused(e));
+        }
+        Ok(())
+    }
+
+    /// The branch record's key-1 row (`Line::branch_row`): `None` for a world that never branched.
+    pub fn branch_row(&self) -> Result<Option<Vec<u8>>, LineListPresent> {
+        Ok(self.r.world().world().branch_rows()?.branch)
+    }
+
+    /// The branch record's sealed rows, in key order (`Line::sealed`).
+    pub fn sealed(&self) -> Result<Vec<Sealed>, LineListPresent> {
+        Ok(self.r.world().world().branch_rows()?.sealed)
+    }
+
+    /// Removes one sealed original from the branch record, as an applied re-issue of it would (`Line::remove_sealed`).
+    /// Whether it was there.
+    pub fn remove_sealed(&mut self, chain: ChainId, seq: u64) -> Result<bool, LineListPresent> {
+        self.r.world_mut().world_mut().remove_sealed(chain, seq)
     }
 }
