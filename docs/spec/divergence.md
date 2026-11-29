@@ -327,10 +327,16 @@ equals the quorum's root. Throughout, the machine keeps simulating and drawing: 
 - **Script modules** [C, with @fable-reviewer's conditions]: an import can bring rows that name modules
   the importer does not hold. Modules are never sent (logic.md 2, Q3c): the importer fetches the script's source
   blobs on the bulk lane and builds the module itself, over the same polled path as an activation (logic.md 6.2).
-  - **Holds.** An import resets the replica's holds to what the imported state itself requires: a hold from before
-    the import, for an activation the import jumped past, would sit at or below `C.frame` and never clear
-    [design-reviewer, Low 1]. Each module the importer lacks holds this machine's votes (S2 `Replica::vote_holds`)
-    from `C.frame`, or from the row's `activate_at` if that is later. pe-diverge never needs the missing set.
+  - **Holds** (S2 `Replica::vote_holds`; semantics agreed with @logic-eng, who builds them, 11-29). The list is
+    computed from the replica's state on each call, never from an event log, so a rollback, a partial advance or a
+    rebuilt replica leaves no hold behind. For each module row that is active or scheduled (an `activate_at` set; an
+    unattested commit holds nothing): a module the runner lacks holds this machine's votes from `max(activate_at,
+    base)`, with `base` the last import's `C.frame` (genesis if none); a module it holds, but stepped live frames past
+    `activate_at` without (its `missing_from`), holds from `activate_at` until the replica has rolled back and re-run
+    them with it, which it does by itself, counted as its own lateness and never as a fault. So an import resets the
+    holds to what the imported state requires: a hold for an activation the import jumped past moves up to `C.frame`
+    instead of sitting below it for ever [design-reviewer, Low 1]. The list is sorted and deduplicated. pe-diverge
+    never needs the missing set.
   - **Finished.** The repair is finished only when `vote_holds()` names no frame at or below `C.frame`. Until then
     pe-diverge asks again on each tick, as for `Pending`, and counts the cure when the holds clear. Holds above
     `C.frame` are ordinary pending activations, not the repair's. Activation itself never waits: the module is
@@ -345,24 +351,14 @@ equals the quorum's root. Throughout, the machine keeps simulating and drawing: 
     189 s at 1 KB/s, 47 s at 4 KB/s (16,595 bytes gzipped, if the bulk lane compresses). Its clean build takes
     1.3 s, and a physics-sized module's 15-20 s (logic.md 6.3). So `W_fg` covers only the smallest scripts.
   - **`T_module`, from the modules the repair lacks:** `T_module = W_fg + ΣS / R_thin + n T_build`, over the `n`
-    modules the repair lacks, with `S` the bytes of each script's source tree, `R_thin` = 1 KB/s (the thin links'
-    floor) and `T_build` = 20 s (the measured top). The sizes add because the sources share one thin link, and the
-    builds add because v0 builds one at a time, in order (logic.md 6.5); taking the largest instead would time out
-    an honest repair whose modules were arriving, and count a false `ModuleMissing` [design-reviewer, r2 Medium].
-    The benchmark guest alone gets 2 + 189 + 20 = 211 s, two of them 2 + 378 + 40 = 420 s, and the lamp 23 s. It
-    is computed from sizes because the world sets no cap on a script's source: the bounds are a blob's 64 MiB and a
-    transaction's 256 MiB (world-model.md 3.4), which at 1 KB/s take 18.6 hours and 3 days. R-L1 (10) asks WS-logic
-    for a cap, and for the source tree's total size in the row.
-  - **Until R-L1, a deadline that grows as sizes become known** [design-reviewer, r2 Low and r3 Medium]: the row
-    names only the source tree's root, by hash (logic.md 6.1), and a large tree's own nodes do not fit in 2 s (about
-    20 KB for a 301-file tree, 20 s at 1 KB/s [I]). So the deadline, from the import, is
-    `W_fg (1 + d) + B_known / R_thin + n T_build`, where `B_known` is every byte known so far, nodes and blobs, and
-    `d` the deepest tree level reached. It is recomputed each time a node arrives naming more, from the lengths it
-    gives [I: that nodes name each child by hash and length, as a `BlobRef` does (world-model.md 3.4), is for
-    WS-logic to confirm]. The repair restarts and counts `ModuleMissing` when the clock passes the current deadline.
-    Each level then gets its transfer time once its size is known, and `W_fg` is a latency allowance per level,
-    since the row's ref gives no length for the root. Once every blob is known, it equals `T_module` plus the
-    levels' latency.
+    modules the repair lacks, with `S` the bytes of each script's source (its blob's length in the row), `R_thin` = 1
+    KB/s (the thin links' floor) and `T_build` = 20 s (the measured top). The sizes add because the sources share one
+    thin link, and the builds add because v0 builds one at a time, in order (logic.md 6.5); taking the largest instead
+    would time out an honest repair whose modules were arriving, and count a false `ModuleMissing` [design-reviewer,
+    r2 Medium]. The benchmark guest alone gets 2 + 189 + 20 = 211 s, two of them 2 + 378 + 40 = 420 s, and the lamp 23
+    s. Each row gives its source's length (logic.md 4.1a, R-L1: the source is one blob, named with its `u64` length in
+    `ModuleRow::source`), so `T_module` is known from the rows before any byte is fetched. One pure function computes
+    it, `pe_replica::module_wait`, which the rung-2 repair and the join wait (4.5) both call.
 
 ### 4.2a Physics: one canonical image per domain
 
@@ -652,6 +648,7 @@ per divergence, is not measured yet; the M1 run measures it.] The tables are num
   (600 by default). A state at `Cv` that does not check against its root is refused, not replayed.
 - **Modules on replay** [C]: the replay hands the bundle's module bytes to this build's runner and
   activates each at its row's frame, as the live world does.
+  - It compares the runner's identity with the bundle's before loading any module (below).
   - It checks each module's bytes against the hash they are filed under (`Hash::of("pe.logic.module", bytes)`,
     logic.md 6.2) before the runner sees them, and refuses a mismatch by name: a bundle is evidence, not trusted
     [design-reviewer, Low 3].
@@ -1022,8 +1019,10 @@ landing counts as one final entry in the pass (9.3), the first at `A1`, before t
     `Late` `Delete(P)` reaches `W` first, applied unwitnessed by the returner, and then the returner's own witnessed
     `Delete(P)` is applied in `O`. `W`'s record names the unwitnessed entry, yet `O` lacks `P`, so the delete counts
     as witnessed, and the mirror case roots `X` instead of restoring `P` [V, model v5, 21,752 inputs]. `M1`'s record
-    rides in `M1`'s carry, so `M1`'s `Ready` digest covers it, and is kept with
-  `S_A1`. Each copy of this merge records `B2`'s own deletes the same way as it steps. That record rides in this
+    rides in `M1`'s carry, so `M1`'s `Ready` digest covers it, and is kept with `S_A1`. \1 Joined frames and delete
+    records cover every tree change in the pass, scripts' and `end_frame`'s included; a scripted change's entry is the
+    zero `EntryRef` (\"no entry: a frame's script or end-of-frame step\"), and the report says \"by a script\" [R
+    11-29, @coordinator-opus]. That record rides in this
   merge's carry too, under its `Ready` digest, like the `W`-only set: a member that resumes mid-pass before `A1` needs
   it for the landing, and it becomes this merge's own record for a later merge [design-reviewer's N2]. The tombstone
   is the fallback only when neither has the delete. Why: tombstones expire after 1 min, while the gaps a merge absorbs
@@ -1949,11 +1948,9 @@ pe-diverge's `merge` replays the model's traces (plan 4.1, rule 2).
   live replica installs `S_A` by the staged switch first, then runs `switch_line` and `begin_branch`, then the frame's
   entries: the order the pass uses (9.2, "A `Branch` inside the gap"). Otherwise `O2` differs from main and the
   post-landing branch-record check fires an engine error on a correct merge (P-M1).
-- **R-L1, a script's source has a size the repair can see (WS-logic, WS-world).** A rung-2 repair that lacks a
-  module waits up to `T_module`, computed from the bytes of the script's source tree (4.2). The `modules` row
-  should carry that total, or a cap on it should hold per world, so that a machine can size the wait before it
-  fetches. Today the only bounds are a blob's 64 MiB and a transaction's 256 MiB, which at the thin links' 1 KB/s
-  take 18.6 hours and 3 days [I].
+- **R-L1, a script's source has a size the repair can see (WS-logic, WS-world). MET** by logic.md 4.1a: the source is
+  one blob whose length the `modules` row names (`ModuleRow::source`), under a cap, so `T_module` (4.2) is known from
+  the rows before any fetch.
 
 ## 11. Seams: what pe-diverge needs
 
@@ -2188,7 +2185,7 @@ mid-session never moves a bound that is already running [design-reviewer].
 |---|---|---|
 | `T_keep` | Age of the final cuts whose roots are kept and served (and at least the last 2 cuts) | 1.5 s |
 | `W_fg` | Deepest replay run in the foreground | 2 s: the old speculation window, `2 * hz` frames at any rate [V `spikes/session-sim/src/r18.rs:108`] |
-| `T_module` | How long a rung-2 repair waits for a module it lacks before it restarts and counts `ModuleMissing` (4.2) | Over the `n` modules a repair lacks: `W_fg + ΣS / R_thin + n T_build`, with `R_thin` = 1 KB/s and `T_build` = 20 s; 211 s for the 6.4k-line benchmark guest alone, 23 s for the lamp. Until R-L1, a deadline recomputed as the source trees' nodes name lengths, with `W_fg` per tree level (4.2) [C; sizes V, times I] |
+| `T_module` | How long a rung-2 repair waits for a module it lacks before it restarts and counts `ModuleMissing` (4.2) | Over the `n` modules a repair lacks: `W_fg + ΣS / R_thin + n T_build`, with `R_thin` = 1 KB/s and `T_build` = 20 s; 211 s for the 6.4k-line benchmark guest alone, 23 s for the lamp. From the rows' source lengths (R-L1, logic.md 4.1a), by `pe_replica::module_wait` (4.2) [C; sizes V, times I] |
 | `T_peer` | Wait for a repair source's node reply before trying the next (record replies and the physics image wait `T_join_peer`, 4.2) | 1 s [C]: a round trip on an internet path with jitter; 250 ms failed every repair at about 240 ms of RTT (K4 R4') |
 | `T_join_peer` | A join's wait for its source (4.5), and the least time before a donor serves one peer the same physics image again | 5 s [V: the two-process demo joined with it, @engine-architect] |
 | `T_join` | A join's deadline from its start: until then its sources are asked again in turn (4.5) | 25 s, inside pe-app's 30 s `T_join` step (app.md 4) |
