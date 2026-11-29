@@ -355,6 +355,15 @@ pub enum AgreeEvent {
         final_frame: Frame,
         outcome: crate::package::MergeOutcome,
     },
+    /// (S3 v1.17; divergence.md 9.2, the hold's bound.) A deferred merge's hold ([`Agreement::hold_merge`])
+    /// lapsed before the driver released it: at the first final cut past `at`, twice `merge_window_s` (in final-log
+    /// frames) past the merge's final cut, alike at every member that held it. The merge layer refuses the merge
+    /// then (`MergeLapsed`, @diverge-eng's proposal), and the package and its history may go. The merge layer decides
+    /// by `at`, the same at every member, never by when the event arrives (which trim pass first saw it).
+    MergeLapsed {
+        package: crate::package::PackageId,
+        at: Frame,
+    },
     /// Play paused. Must never fire (P8): it is in the vocabulary so the harness can prove it never appears.
     Paused {
         at: Frame,
@@ -467,6 +476,12 @@ pub trait Agreement: EntrySource + Send {
     /// The members of the current epoch, sorted by key (S3 v1.7: they change when a reconfiguring cut is final).
     fn members(&self) -> Vec<MemberKey>;
 
+    /// (S3 v1.16; agreement.md 8, "Non-voters".) The members of the current epoch that vote, sorted by key: q, the
+    /// proposer rotation and timeouts count these only. Every member votes unless a `Voter` entry said otherwise.
+    fn voters(&self) -> Vec<MemberKey> {
+        self.members()
+    }
+
     /// (S3 v1.15; package.rs.) A package this member holds, verified against its commitment: what merge.rs reads a
     /// merge's intents from. `None` until it has been fetched.
     fn package(
@@ -475,6 +490,48 @@ pub trait Agreement: EntrySource + Send {
     ) -> Option<(crate::package::SignedCommitment, Vec<crate::package::SignedIntent>)> {
         let _ = id;
         None
+    }
+
+    /// (S3 v1.17; agreement.md 8a.2; row 4a Part 3.) Keep the final log from `from` on under `key` (the driver's
+    /// choice, a segment's hash for example), past the time and byte caps, until [`Agreement::unpin_history`] or
+    /// until `from` falls out of the merge window. B pins its base from the trigger; a voter needs no pin of its own
+    /// while a member doesn't vote or a merge is pending (S3 pins the window then). A pin below what is already
+    /// trimmed keeps from [`EntrySource::kept_from`].
+    fn pin_history(&mut self, key: Hash, from: Frame) {
+        let _ = (key, from);
+    }
+
+    /// (S3 v1.17.) Drop the pin under `key`, once the merge is applied or given up.
+    fn unpin_history(&mut self, key: &Hash) {
+        let _ = key;
+    }
+
+    /// (S3 v1.17; divergence.md 9.2, "A merge across an earlier landing".) Hold an accepted merge's package and the
+    /// final log from `base` on past the merge window, while its pass is deferred, until
+    /// [`Agreement::release_merge`]. A hold lapses at twice `merge_window_s` past the merge's final cut, and is
+    /// counted then, so a driver that never releases can't grow memory. While held, the package is never evicted: a
+    /// third package from its author is refused as [`OfferError::Busy`](crate::package::OfferError::Busy), unless
+    /// it is needed itself. Returns whether it holds: `false` when the merge's record is no longer in the window here
+    /// (not accepted, or already past it), so the merge layer refuses the merge at once rather than finding the
+    /// history missing at the deferred pass (@design-reviewer's L1). `false` from a source without holds.
+    fn hold_merge(&mut self, package: crate::package::PackageId, base: Frame) -> bool {
+        let _ = (package, base);
+        false
+    }
+
+    /// (S3 v1.17.) Drop the hold on `package`, once the deferred pass ran and its `S_A` is fixed.
+    fn release_merge(&mut self, package: &crate::package::PackageId) {
+        let _ = package;
+    }
+    /// (S3 v1.17; agreement.md 8a.) B stores its own sealed package, so it can serve it and submit `M`: B journals
+    /// the signed commitment before it submits `M` (pe-app). Verified as a fetched one is.
+    fn offer_package(
+        &mut self,
+        p: crate::package::SignedCommitment,
+        intents: Vec<crate::package::SignedIntent>,
+    ) -> Result<crate::package::PackageId, crate::package::OfferError> {
+        let _ = (p, intents);
+        Err(crate::package::OfferError::Unsupported)
     }
 
     /// (S3 v1.11; agreement.md 8, app.md 4 "Joining from a cut".) The epoch this member is in: 0 from genesis, one

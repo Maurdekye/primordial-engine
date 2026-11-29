@@ -18,9 +18,10 @@ pub mod cuts;
 pub mod epoch;
 pub mod journal;
 pub mod node;
+pub mod packages;
 pub mod store;
 
-pub use node::{LEAVE, Node, NodeConfig, RateBudget, is_leave};
+pub use node::{LEAVE, Node, NodeConfig, RateBudget, VoterRule, is_leave};
 
 #[cfg(test)]
 mod core_tests;

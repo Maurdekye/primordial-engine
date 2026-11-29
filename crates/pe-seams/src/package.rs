@@ -269,6 +269,27 @@ pub enum PackageError {
     Top,
     /// The intents' hash isn't the commitment's.
     Root,
+    /// (S3 v1.17) An intent of a class that never travels in a package: only `Input` and `Edit` do. Governance and
+    /// agreement's own entries stay out of the gameplay carry (r2 Q1(b); @design-reviewer's M1 on Part 0).
+    Class(u32),
+}
+
+/// (S3 v1.17) Why [`crate::agree::Agreement::offer_package`] refused a package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferError {
+    /// The intents don't match the commitment.
+    Package(PackageError),
+    /// The segment's author isn't this member (only B offers its own; others fetch).
+    NotMine,
+    /// The segment's author isn't a member of the epoch.
+    NotMember,
+    /// Over the store's size cap.
+    TooLarge,
+    /// The author already has as many packages stored as the store keeps, and a pending or accepted merge needs each
+    /// of them: none can make room.
+    Busy,
+    /// This agreement doesn't store packages.
+    Unsupported,
 }
 
 /// Whether `intents` are exactly the package `p` commits to: what a member checks a fetched package by, whoever
@@ -288,6 +309,9 @@ pub fn verify_package(
     for (k, i) in intents.iter().enumerate() {
         if i.intent.segment != seg || i.intent.seq as usize != k || !i.verify(&p.p.segment.author, verifier) {
             return Err(PackageError::BadIntent(k as u32));
+        }
+        if !matches!(i.intent.class, Class::Input | Class::Edit) {
+            return Err(PackageError::Class(k as u32));
         }
     }
     let top = intents.iter().map(|i| i.intent.stamp).max().unwrap_or(Frame(0));
@@ -516,6 +540,14 @@ mod tests {
         assert_eq!(verify_package(&p, &forged, &keys), Err(PackageError::BadIntent(0)));
         let by_other = p.p.sign(&keys.signer(1));
         assert_eq!(verify_package(&by_other, &intents, &keys), Err(PackageError::BadCommitment));
+        // Only Input and Edit intents travel (r2 Q1(b)).
+        for class in [Class::Governance, Class::Protocol] {
+            let mut gov = intents.clone();
+            gov[3] = PackageIntent { class, ..gov[3].intent.clone() }.sign(&keys.signer(0));
+            let root = intents_root(&gov);
+            let q = Commitment { intents: root, ..p.p }.sign(&keys.signer(0));
+            assert_eq!(verify_package(&q, &gov, &keys), Err(PackageError::Class(3)), "{class:?}");
+        }
     }
 
     #[test]

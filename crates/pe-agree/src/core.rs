@@ -429,6 +429,9 @@ pub struct Lead {
 pub struct Core {
     cfg: Config,
     me: MemberKey,
+    /// The epoch's members that don't vote (agreement.md 8, "Non-voters"), sorted: their messages are taken (a fetch,
+    /// a relayed proposal or report), but nothing they sign counts.
+    followers: Vec<MemberKey>,
     q: usize,
     offset: u64,
     genesis: Block,
@@ -598,6 +601,7 @@ impl Core {
             view: 1,
             view_entered: now,
             high_qc: gqc,
+            followers: Vec::new(),
             last_voted: 0,
             timed_out: 0,
             recent_timeouts: BTreeMap::new(),
@@ -656,6 +660,11 @@ impl Core {
 
     pub fn view(&self) -> u64 {
         self.view
+    }
+
+    /// Whether `voter`'s vote in `view` reached this member (kept while that view is at or above the committed one).
+    pub fn voted_in(&self, view: u64, voter: &MemberKey) -> bool {
+        self.votes_by_voter.contains_key(&(view, *voter))
     }
 
     pub fn quorum(&self) -> usize {
@@ -890,6 +899,19 @@ impl Core {
 
     fn is_member(&self, k: &MemberKey) -> bool {
         self.cfg.members.binary_search(k).is_ok()
+    }
+
+    /// Whether this member votes in this epoch (agreement.md 8, "Non-voters"): the core's members are the epoch's
+    /// voters. A non-voter's core follows the certificates but never votes, times out, proposes or reports.
+    pub fn voting(&self) -> bool {
+        self.is_member(&self.me)
+    }
+
+    /// The epoch's non-voting members, whose messages are taken but whose signatures never count.
+    pub fn set_followers(&mut self, mut followers: Vec<MemberKey>) {
+        followers.sort();
+        followers.dedup();
+        self.followers = followers;
     }
 
     // ---- leaders ----
@@ -1215,7 +1237,7 @@ impl Core {
         now: HostTime,
         verifier: &dyn Verifier,
     ) -> Result<(), CoreFault> {
-        if !self.is_member(&from) {
+        if !self.is_member(&from) && self.followers.binary_search(&from).is_err() {
             return Err(CoreFault::NotMember);
         }
         match msg {
@@ -1293,6 +1315,9 @@ impl Core {
     /// is final, and a different second one from its driver is refused. False when nothing was sent.
     pub fn report(&mut self, verdict: SelfTest, signer: &dyn Signer) -> bool {
         let Some(cut) = verdict.split() else { return false };
+        if !self.voting() {
+            return false;
+        }
         if self.verdicts.get(&cut).is_some_and(|m| m.contains_key(&self.me)) {
             return false;
         }
@@ -1511,6 +1536,10 @@ impl Core {
     }
 
     fn on_timeout(&mut self, t: Timeout, now: HostTime, verifier: &dyn Verifier) -> Result<(), CoreFault> {
+        // Only a voter's counts: a non-voter's own timeout passes the sender check, not this one.
+        if !self.is_member(&t.voter) {
+            return Err(CoreFault::NotMember);
+        }
         if !verifier.verify(&t.voter, &timeout_bytes(self.domain(), t.view, t.high_qc.view), &t.sig) {
             return Err(CoreFault::BadSignature);
         }
@@ -1558,6 +1587,9 @@ impl Core {
     /// Advance on time: time out the view when its deadline passes.
     pub fn tick(&mut self, now: HostTime, signer: &dyn Signer) {
         self.refetch_due(now);
+        if !self.voting() {
+            return;
+        }
         let due = now >= self.deadline() || self.quick_views.contains(&self.view) || self.join_view == self.view;
         if self.timed_out < self.view && due && !self.mutated(Mutation::NoTimeouts) {
             self.timed_out = self.view;
@@ -1703,6 +1735,9 @@ impl Core {
         now: HostTime,
         signer: &dyn Signer,
     ) -> Option<Vote> {
+        if !self.voting() {
+            return None;
+        }
         let p = self.votable()?;
         if p.block.id() != block {
             return None;

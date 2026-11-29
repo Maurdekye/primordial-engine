@@ -933,12 +933,62 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
       back fresh, after its leave. The awaiting set carries over epochs and is in `EpochStart` (start record v2), so
       a joiner decides the same. pe-app's inviter holds its `Admit` back while the key awaits departure (S3
       `awaiting_departure`), saying "… is rejoining…", so that, stamped after the departure is final, it follows it.
+    - *A non-voter (S3 v1.17; the coordinator's ruling on case 1, after @design-reviewer's M2 on Part 1).* In
+      package mode a non-voter signs no chain entries and no votes, so the clock above would remove it after
+      `silence_s` even with its links alive, and its `M` would then be refused `NotAuthorized`. The user's rule is
+      no automatic removal for a slow or lost connection, only after total silence. So:
+      - *Voter side:* a `Progress` from k, a non-voter, whose stepped frame advances, received on k's own link
+        (Progress is never relayed), also counts as hearing k. An honest voter signs no `Remove{k, Silent}` while it
+        hears k so; once that stops, `silence_s` applies as for anyone.
+      - *Tally side:* k's final entries can't make votes against it stale, so a vote against a non-voter counts only
+        while it is stamped within `silence_s` (in frames) of the newest counted vote against k; older ones drop.
+        Votes from separate link blips, each toward one voter and more than `silence_s` apart, never add up to q
+        (blips within `silence_s` of each other do, as ruled). A truly silent k still goes: each
+        voter signs about `silence_s` after it last heard k, so their votes land within a few seconds of each other,
+        and a voter whose vote dropped signs again `silence_s` later. Consensus hash v14 (with the packages).
     - *What it can't tell apart:* a member that receives but can't send is silent to the others and is removed after
       `silence_s`; it still receives, so it sees itself out. One that sends but can't receive is heard, and is never
       removed automatically (admin-only, as a slow or one-way link is).
     - Consensus hash v12. Tests: pe-agree node_tests/silence.rs (a crash at 4 after 30 s; two down at 7; 3 -> 2; never
       at 2; votes before a return; receive-only and send-only links; a removed member's late entries after the drop; a
       replay of old entries; the voids; the early rejoin and its retry), pe-replica tests/peworld.rs.
+  - **Non-voters (S3 v1.16; S7 row 4a Part 1; the coordinator's ruling A).** A member can stay a member without
+    voting: a slow member at n >= 3 that the merge path stops counting, or B on L' after a `Branch` (row 4a Part 4).
+    The epoch's voters are its members less `non_voters` (`NodeConfig`, start record v3).
+    - *What a non-voter is:* a member like any other for entries. Its entries are cut, judged and become final, it
+      receives every cut and certificate, and its driver roots and compares them. But q, t, the proposer rotation,
+      timeouts, the reputation window, the progress watermark and the silence tally count voters only. A non-voter's
+      core never votes, times out, proposes or reports (`Core::voting`), and a voter refuses a vote or timeout of a
+      non-voter as `NotMember`.
+    - *`Voter{k, votes}`* (pe-seams `Voter`, tag `pe.agree.voter/`) changes k's vote at the next epoch, through a
+      final cut like any change. A promotion (`votes`) is k's own only: another member's promotion of k would turn
+      k's crash into a voter fault, so one faulty voter promoting a hung non-voter could stall the session within t
+      (@design-reviewer's H1 on Part 1). k signing it is the evidence that k is alive; pe-app's dwell decides when
+      k asks. A demotion follows `voter_rule`, a
+      world setting in the consensus hash (v13). Its default, `SelfOrTally`: k's own `Voter{k, false}` takes effect
+      at once, and otherwise the voters' demotions of k count in the epoch's tally. The one that brings it to q of
+      the epoch's voters, none of them k, takes effect (@design-reviewer's M1: q of the old voters, the same count as
+      any of the epoch's certificates). Each demotion vote is stamped, like a silence vote: one stamped at or below
+      k's newest final entry is void (`NoChange`), and a counted one drops once k has a final entry stamped at or
+      after it, so votes from a lag k has since caught up from never add up to q (M1 on Part 1). Stamps follow the
+      frame clock, not k's simulation frontier, so a k that is slow but still sending entries keeps making the
+      voters' demotions stale: the tally demotes only a k that has stopped being heard (a hung one), and a slow but
+      live k is demoted only by itself. Such a k that never demotes itself is one voter fault, within t
+      (@design-reviewer's note on Part 1). `SelfOnly` and `AnyVoter` exist for tests and controls.
+    - *Voids:* `NotAuthorized` for a promotion of another member, a non-voter's demotion, or another voter's
+      demotion where the rule allows none.
+      `NoChange` if k isn't a member, is leaving, already votes as asked, or this epoch's end already changes its
+      vote: a second valid demotion is a no-op, not a refusal. `LastMember` for a change (a demotion, a `Leave`, a
+      `Remove` or a silence removal) that would leave the next epoch with no voter.
+    - *The threshold:* 60 s behind the faster frontier (F3's trigger) is judged in pe-app and pe-diverge, never
+      here. Consensus checks only who signed. k normally signs its own demotion. The voters sign a few seconds
+      past 60 s, so a hung k is still demoted.
+    - *Safety* holds while faulty voters are at most t(voters). A demotion can lower t, as a `Leave` can: 4 voters
+      becoming 3 takes t from 1 to 0 (@design-reviewer's L3).
+    - Tests: pe-agree node_tests/voters.rs (a self-demotion at 4, then two down go on, with a control that stalls;
+      n = 2 with a lone voter; a self-promotion counted again; the tally's q; a non-voter's demotion and a voter's
+      promotion of another, both void; one faulty voter and a hung non-voter at 5 don't stall; the last voter; the
+      rules); node.rs tally_tests (a demotion goes stale once k is heard after it); codec's start record v3.
   - **Assumption: governance never authorizes a Byzantine member.** The authorized run breaks agreement, as
     expected (model v1's remove-auth-byz): removing an honest member at n = 4 leaves n = 3 with t = 0 and the
     Byzantine member still in. Agreement holds only while every key that may sign `Admit` or `Remove` is honest
@@ -1046,6 +1096,105 @@ with S7 row 4a's Part 2 (@ticket:primordial-engine/s7-row-4a-pe-agree-pe-seams-t
   (@ticket:primordial-engine/s7-row-4a-pe-agree-pe-seams-the-merge-back-seams). `D` is only an estimate shown to the
   admins and the returner (divergence.md 9.3a), and the order of application is pe-diverge's and pe-app's.
 - **`Agreement::package(id)`** returns a held package, verified, or `None`.
+
+### 8a.1 pe-agree's rules (S3 v1.17; row 4a Part 2; consensus v14, start v4)
+
+- **The store** (pe-agree `packages`). A package is held only once `verify_package` passed, whoever served it: the
+  intents are exactly the ones the commitment names, all signed by the segment's author, a member (rules 1 and 8),
+  and all of class `Input` or `Edit`: governance and agreement's own entries stay out of the gameplay carry (r2
+  Q1(b); @design-reviewer's M1 on Part 0). An empty package (no intents) is allowed: it only uses up B's segment.
+  At most two per author (a package and its predecessor), each at most 16 MiB of intents [I]. Past two, the
+  author's oldest generation goes, but never one that a pending `M`, or an `M` accepted within the window, names:
+  if each of the author's packages is so needed, the new one is refused as `OfferError::Busy` (@design-reviewer's
+  H1 on Parts 2-3: otherwise an author could push two empty packages after its `M` was accepted and evict it from
+  every holder, and the members still fetching it could never apply the merge). B stores its own with
+  `Agreement::offer_package`. A pending `M`'s package that is neither held nor being fetched is fetched again.
+- **The fetch.** `Wire::FetchPackage { id, from }` asks for the intents from `from` on; `Wire::Package { p, from,
+  intents }` answers with the signed commitment and at most 256 intents, within the asker's serve budget. Chunks
+  arrive in order, and a chunk is taken only from the holder the fetch last asked, or from the author (M2: a member
+  racing junk chunks into another's fetch would otherwise restart it for good). Each intent is checked as it
+  arrives: its segment, its `seq` in order, its class and the author's signature. A bad one drops the partial at
+  once, and the fetch moves to the next holder. The intents' hash is flat, so a server that sends B's real intents in
+  the wrong set shows only once the package is complete; that partial is then dropped the same way. The fetch starts before `M` exists: after
+  `offer_package`, B pushes the first chunk, unasked, to every voter that doesn't hint it holds the package, again
+  each second until q voters hold it. A voter takes an unasked first chunk only from the author itself, a member,
+  with a commitment that verifies, and while that author has fewer than 2 packages wanted there. A newer
+  generation's push replaces the author's older unasked ones, and an unasked fetch that no `M` names lapses after
+  60 s [I] (L1: a B that crashed mid-push and offers anew isn't refused for good). The voter then asks for the
+  rest. An `M` arriving in the log also starts the fetch (rule 7's pre-fetch), from its author first,
+  then from the members that hint they hold it.
+- **Holder hints** (the coordinator's ruling B). `Progress` carries `holds`, at most 8 ids of packages the sender
+  holds. They are unsigned and link-authenticated, as the rest of `Progress` is. They are kept for any member, but
+  count only while that member votes.
+- **`M` is offered, not submitted** (found by the first test run: a waiting `M` went late). Like any entry, `M` is
+  void as late once a final cut's parent frame passes its stamp. An `M` that waited at a leader until q voters held
+  its package was therefore void, with no verdict. So S3 offers `M` through `take_protocol`, as it offers silence
+  votes: once q voters hold the package (B's own view: itself plus holder hints), at most once a second, until an
+  `M` of it is in the log. If that `M` goes void as late (a leader's hints lagged B's, or a voter blipped), it is
+  offered again, until a verdict names the package (M1); a second `M` that is final is `AlreadyMerged`, a no-op. The driver signs what it is offered, and pe-app never submits `M` by hand. `M` is then
+  stamped at the present, above the intents' `top`, and goes into the next cut.
+- **Inclusion** (rule 7, amendment 1). A leader's cut stops each chain before a pending `M` until q voters (the
+  leader included) are known to hold its package. Only that chain waits. It's a guard: an offered `M` doesn't wait.
+  An `M` signed by hand before q voters hold its package waits, and once a cut passes its stamp it is void as late,
+  with no verdict. Entries behind it on its chain may be late too. An `M` that is past the merge window from its
+  base no longer waits (L2).
+- **The vote gate** (rule 7; L5). A voter offers no root for a candidate that includes an unexpired `M` whose
+  package it doesn't hold (`wants_roots` withholds the cut). So a final cut that includes `M` means q voters hold
+  its package, and a silent B blocks nothing (rule 8).
+- **Checkpoints and the running byte count** (the coordinator's ruling (e), with @fable-reviewer's fixes). Every
+  member counts the effective final entries' bytes, each entry as its payload plus 200, through each final cut. A
+  final cut is a checkpoint when it is the first final cut in its 1 s bucket of frames (frame / rate), and so are
+  genesis and every reconfiguring cut. Each checkpoint is kept with its frame and its running count, for the merge
+  window (`merge_window_s`, a world setting fixed at genesis, 600 s by default). A joiner takes the window's rows,
+  the running count at E and the accepted packages from its start record (start v4), unchecked, as it takes the
+  members (epoch.rs).
+- **The verdicts**, at `M`'s final cut, in the final log's order, by every member alike. A malformed merge payload is
+  void as `NotAuthorized`. A well-formed `M` stays effective whatever its verdict, which is the first of:
+  1. `Refused(NotAuthorized)`: `M`'s author isn't the segment's, the commitment's head names another author, `M`'s
+     author isn't a member, or the commitment's signature doesn't verify against the segment's author (the id
+     doesn't cover the signature, so a badly signed commitment has the good one's id);
+  2. `AlreadyMerged`: the same package was accepted within the window (a retry; a no-op);
+  3. `Refused(MBelowIntents)`: `M` is stamped at or below the commitment's `top`;
+  4. `Refused(SecondPackage)`: another package was accepted for the segment;
+  5. `Refused(PredecessorNotMerged)`: the commitment names a predecessor not accepted at or below this cut;
+  6. `Refused(BaseNotKept)`: age first: the segment's line or base isn't this line's, the base is above `F_M`, or
+     `F_M` is more than the window past the base. Then the base must be a kept checkpoint, at the height and frame
+     it names. A final cut that isn't a checkpoint is refused, by old members and joiners alike;
+  7. `Refused(HistoryBudget)`: the running count at `M`'s cut less the base's is over `history_budget_bytes` (512
+     MiB by default [I], above 8 members at 255 entries a second over the window plus the checkpoint's 1 s of
+     rounding);
+  8. else `Accepted`.
+- **B's base** is therefore its newest verified checkpoint before the trigger: at most 1 s more replay than its last
+  final cut.
+
+### 8a.2 History pins (S3 v1.17; row 4a Part 3)
+
+An accepted merge is applied from the final log between its base and `F_M` (`final_entries`, with each entry's
+verdict: `Late` applies at its stamp, `BackStamped` and `Fork` never). So the members that apply it must still keep
+that range, past the usual time cap (`keep_s`) and byte cap (`keep_bytes`).
+
+- **Automatic.** While a member of the epoch doesn't vote, or a merge entry is pending, every member keeps the final
+  log from the merge window's start (the final frame less `merge_window_s`): the oldest base a later `M` can name
+  and still be accepted (@design-reviewer's M2).
+- **The driver's pins.** `Agreement::pin_history(key, from)` keeps from `from` under a key of the driver's choice
+  until `unpin_history(key)`, or until `from` falls out of the window. B pins its base from the trigger.
+- **Over the cap** (the coordinator's ruling C): a pin holds past `keep_bytes`. Each trim it stops is counted
+  (`Node::pinned_over_cap`, a count of trim passes, one per tick, not of entries; not yet in `AgreeStats`, whose
+  literals other crates spell out). The window, and so
+  `history_budget_bytes`, bounds how much a pin keeps.
+- **Held merges** (divergence.md 9.2, "A merge across an earlier landing"; the coordinator's go, 2026-11-28). A
+  merge that becomes final while an earlier accepted merge's `S_A` is provisional is deferred, and its pass may run
+  past the window. pe-app then calls `Agreement::hold_merge(package, base)` when it defers the pass, and
+  `release_merge(package)` once its `S_A` is fixed. While held, the package is in the store's kept set, so it is
+  never evicted (a third package from its author is refused as `Busy`, unless it is needed itself, which goes past
+  the cap: @design-reviewer's M1), and the log is kept from `base` past the window. `hold_merge` returns whether it
+  holds: `false` once the merge's record has left the window, and the merge layer then refuses the merge at once. A hold lapses at twice `merge_window_s` past the merge's final cut, counted (`Node::merges_lapsed`) and reported as
+  `AgreeEvent::MergeLapsed` at the first final cut past it. The bound is in final-log frames from the merge's own
+  final cut, so every member that held it lapses alike (the merge layer then refuses the merge, 9.2), and a hold is
+  taken only while the merge's record is in the window. The merge layer decides by the event's `at`, the same at
+  every member, never by when the event arrives (whichever trim pass first sees it). So a driver that never releases can't grow memory: per author, the packages its pending and in-window `M`s and held merges need (two beyond those), each at most 16 MiB, and the
+  log from the oldest held base, reported over `keep_bytes` as pins are.
+- A pin never restores what was already trimmed: `kept_from` says truthfully where the kept log starts.
 
 ## 9. Not in v0
 

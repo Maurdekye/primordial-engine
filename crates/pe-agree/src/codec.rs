@@ -5,6 +5,8 @@ use pe_seams::{
     ChainHead, ChainId, Cut, CutRef, EntryRef, Frame, Hash, LineId, MemberKey, SelfTest, Signature, SignedEntry,
 };
 
+use pe_seams::package::{PackageId, SignedCommitment, SignedIntent};
+
 use crate::core::{Block, BlockId, Lateness, Msg, Proposal, Qc, Report, Tc, Timeout, Vote};
 
 /// Most heads in a cut: one per chain, and a member has one chain per line (a few more over restarts).
@@ -13,6 +15,8 @@ pub const MAX_HEADS: usize = 1024;
 pub const MAX_SIGNERS: usize = 256;
 /// Most entries named in one fetch, or carried in one reply.
 pub const MAX_FETCH: usize = 256;
+/// Most package ids in one `Progress` hint (the coordinator's ruling B).
+pub const MAX_HOLDS: usize = 8;
 
 /// Everything pe-agree sends.
 #[allow(clippy::large_enum_variant)] // decoded one at a time, never stored in bulk
@@ -40,8 +44,14 @@ pub enum Wire {
     EpochCert { epoch: u64, proposals: Vec<Proposal>, top: Qc },
     /// Unsigned, once a cut interval (F3 S2): the frame the sender's replica has stepped to, and the linked chain heads
     /// it holds beyond its final cut. The link authenticates the sender; a member that lies can only slow the cuts it
-    /// could already stall by not voting.
-    Progress { stepped: Frame, heads: Vec<ChainHead> },
+    /// could already stall by not voting. (S3 v1.17) `holds`: the packages the sender holds, at most [`MAX_HOLDS`]; an
+    /// unsigned hint that only a current voter's counts (the coordinator's ruling B).
+    Progress { stepped: Frame, heads: Vec<ChainHead>, holds: Vec<PackageId> },
+    /// (S3 v1.17) Ask for a package's intents from `from` on (agreement.md 8a).
+    FetchPackage { id: PackageId, from: u32 },
+    /// (S3 v1.17) A package's signed commitment and its intents from `from` on, at most [`MAX_FETCH`]: an answer to a
+    /// fetch. Checked against the commitment once complete, whoever served it.
+    Package { p: SignedCommitment, from: u32, intents: Vec<SignedIntent> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +70,8 @@ const T_EPOCH_FINAL: u8 = 10;
 const T_FETCH_EPOCH_CERT: u8 = 11;
 const T_EPOCH_CERT: u8 = 12;
 const T_PROGRESS: u8 = 13;
+const T_FETCH_PACKAGE: u8 = 14;
+const T_PACKAGE: u8 = 15;
 
 struct W(Vec<u8>);
 
@@ -272,8 +284,9 @@ impl W {
 
 /// The tag a start record begins with, and its version.
 const START_TAG: &[u8] = b"pe.agree.start";
-/// 2 (S3 v1.14): the keys awaiting departure follow `final_high`.
-const START_VERSION: u8 = 2;
+/// 2 (S3 v1.14): the keys awaiting departure follow `final_high`. 3 (S3 v1.16): the non-voters. 4 (S3 v1.17): the
+/// merge records (checkpoints, the running byte count at E, the accepted packages).
+const START_VERSION: u8 = 4;
 
 /// A joiner's start record ([`crate::epoch::EpochStart`]): tag, version, the epoch, the certificate (count, then each
 /// block as a proposal encodes it, and its certificate), the members, the governance state, the head entries and the
@@ -316,6 +329,25 @@ pub fn encode_start(s: &crate::epoch::EpochStart) -> Vec<u8> {
     w.u32(s.awaiting.len() as u32);
     for k in &s.awaiting {
         w.b32(&k.0);
+    }
+    w.u32(s.non_voters.len() as u32);
+    for k in &s.non_voters {
+        w.b32(&k.0);
+    }
+    assert!(s.checkpoints.len() <= crate::epoch::MAX_CHECKPOINTS, "{} checkpoint rows", s.checkpoints.len());
+    w.u32(s.checkpoints.len() as u32);
+    for (height, frame, total) in &s.checkpoints {
+        w.u64(*height);
+        w.u64(frame.0);
+        w.u64(*total);
+    }
+    w.u64(s.total);
+    assert!(s.merged.len() <= crate::epoch::MAX_MERGED, "{} accepted packages", s.merged.len());
+    w.u32(s.merged.len() as u32);
+    for (id, seg, f) in &s.merged {
+        w.b32(&id.0.0);
+        w.b32(&seg.0);
+        w.u64(f.0);
     }
     w.0
 }
@@ -363,10 +395,46 @@ pub fn decode_start(bytes: &[u8]) -> Result<crate::epoch::EpochStart, DecodeErro
     for _ in 0..n {
         awaiting.push(MemberKey(r.b32()?));
     }
-    if !r.0.is_empty() {
+    let n = r.count(MAX_SIGNERS)?;
+    let mut non_voters = Vec::with_capacity(n);
+    for _ in 0..n {
+        non_voters.push(MemberKey(r.b32()?));
+    }
+    let n = r.count(crate::epoch::MAX_CHECKPOINTS)?;
+    let mut checkpoints = Vec::with_capacity(n);
+    for _ in 0..n {
+        checkpoints.push((r.u64()?, Frame(r.u64()?), r.u64()?));
+    }
+    let total = r.u64()?;
+    let n = r.count(crate::epoch::MAX_MERGED)?;
+    let mut merged = Vec::with_capacity(n);
+    for _ in 0..n {
+        merged.push((PackageId(r.hash()?), r.hash()?, Frame(r.u64()?)));
+    }
+    // Sorted, distinct, members only, and at least one voter left: else no core could run. Rows by height, packages
+    // by id.
+    if !r.0.is_empty()
+        || checkpoints.windows(2).any(|w| w[0].0 >= w[1].0)
+        || merged.windows(2).any(|w| w[0].0 >= w[1].0)
+        || non_voters.windows(2).any(|w| w[0] >= w[1])
+        || non_voters.iter().any(|k| !members.contains(k))
+        || non_voters.len() >= members.len()
+    {
         return Err(DecodeError);
     }
-    Ok(crate::epoch::EpochStart { epoch, chain, members, gov, heads, final_high, awaiting })
+    Ok(crate::epoch::EpochStart {
+        epoch,
+        chain,
+        members,
+        gov,
+        heads,
+        final_high,
+        awaiting,
+        non_voters,
+        checkpoints,
+        total,
+        merged,
+    })
 }
 
 pub fn encode(m: &Wire) -> Vec<u8> {
@@ -437,12 +505,34 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             w.u8(T_FETCH_EPOCH_CERT);
             w.u64(*epoch);
         }
-        Wire::Progress { stepped, heads } => {
+        Wire::Progress { stepped, heads, holds } => {
             w.u8(T_PROGRESS);
             w.u64(stepped.0);
             w.u32(heads.len() as u32);
             for h in heads {
                 w.head(h);
+            }
+            w.u32(holds.len() as u32);
+            for id in holds {
+                w.b32(&id.0.0);
+            }
+        }
+        Wire::FetchPackage { id, from } => {
+            w.u8(T_FETCH_PACKAGE);
+            w.b32(&id.0.0);
+            w.u32(*from);
+        }
+        Wire::Package { p, from, intents } => {
+            w.u8(T_PACKAGE);
+            let b = p.encode();
+            w.u32(b.len() as u32);
+            w.0.extend_from_slice(&b);
+            w.u32(*from);
+            w.u32(intents.len() as u32);
+            for i in intents {
+                let b = i.encode();
+                w.u32(b.len() as u32);
+                w.0.extend_from_slice(&b);
             }
         }
         Wire::EpochCert { epoch, proposals, top } => {
@@ -532,7 +622,35 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
             for _ in 0..n {
                 heads.push(r.head()?);
             }
-            Wire::Progress { stepped, heads }
+            let n = r.count(MAX_HOLDS)?;
+            let mut holds = Vec::with_capacity(n);
+            for _ in 0..n {
+                holds.push(PackageId(r.hash()?));
+            }
+            Wire::Progress { stepped, heads, holds }
+        }
+        T_FETCH_PACKAGE => {
+            let id = PackageId(r.hash()?);
+            let from = r.u32()?;
+            Wire::FetchPackage { id, from }
+        }
+        T_PACKAGE => {
+            let len = r.u32()? as usize;
+            let p = match SignedCommitment::decode(r.take(len)?) {
+                Some((p, [])) => p,
+                _ => return Err(DecodeError),
+            };
+            let from = r.u32()?;
+            let n = r.count(MAX_FETCH)?;
+            let mut intents = Vec::with_capacity(n);
+            for _ in 0..n {
+                let len = r.u32()? as usize;
+                match SignedIntent::decode(r.take(len)?) {
+                    Some((i, [])) => intents.push(i),
+                    _ => return Err(DecodeError),
+                }
+            }
+            Wire::Package { p, from, intents }
         }
         T_EPOCH_CERT => {
             let epoch = r.u64()?;
@@ -586,6 +704,32 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pe_seams::package::{Commitment, PackageIntent, SegmentId};
+
+    fn sample_commitment() -> SignedCommitment {
+        let segment = SegmentId {
+            author: MemberKey([2; 32]),
+            line: LineId(Hash::of("l", b"")),
+            base: CutRef { line: LineId(Hash::of("l", b"")), height: 4, frame: Frame(60) },
+            generation: 1,
+            pred: None,
+        };
+        let p = Commitment { segment, head: None, count: 1, top: Frame(70), intents: Hash::of("i", b"") };
+        SignedCommitment { p, sig: Signature([3; 64]) }
+    }
+
+    fn sample_intent() -> SignedIntent {
+        SignedIntent {
+            intent: PackageIntent {
+                segment: sample_commitment().p.segment.hash(),
+                seq: 0,
+                stamp: Frame(70),
+                class: pe_seams::Class::Input,
+                payload: bytes::Bytes::from_static(b"act"),
+            },
+            sig: Signature([4; 64]),
+        }
+    }
 
     fn start_awaiting(n: usize) -> crate::epoch::EpochStart {
         crate::epoch::EpochStart {
@@ -596,6 +740,24 @@ mod tests {
             heads: Vec::new(),
             final_high: Vec::new(),
             awaiting: (0..n).map(|i| MemberKey(Hash::of("k", &(i as u64).to_le_bytes()).0)).collect(),
+            non_voters: Vec::new(),
+            checkpoints: vec![(0, Frame(0), 0), (4, Frame(60), 900)],
+            total: 900,
+            merged: vec![(PackageId(Hash::of("p", b"")), Hash::of("s", b""), Frame(60))],
+        }
+    }
+
+    #[test]
+    fn a_start_record_keeps_its_non_voters_and_refuses_a_bad_set() {
+        let (a, b, c) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let mut s = start_awaiting(0);
+        s.members = vec![a, b, c];
+        s.non_voters = vec![b, c];
+        assert_eq!(decode_start(&encode_start(&s)).unwrap().non_voters, vec![b, c]);
+        // Unsorted, not a member, or no voter left.
+        for bad in [vec![c, b], vec![MemberKey([9; 32])], vec![a, b, c]] {
+            s.non_voters = bad;
+            assert_eq!(decode_start(&encode_start(&s)), Err(DecodeError));
         }
     }
 
@@ -704,7 +866,11 @@ mod tests {
                     seq: 9,
                     entry: EntryRef(h(b"e")),
                 }],
+                holds: vec![PackageId(h(b"p"))],
             },
+            Wire::FetchPackage { id: PackageId(h(b"p")), from: 3 },
+            Wire::Package { p: sample_commitment(), from: 0, intents: vec![sample_intent()] },
+            Wire::Package { p: sample_commitment(), from: 5, intents: Vec::new() },
             Wire::FetchEntries(vec![EntryRef(h(b"1")), EntryRef(h(b"2"))]),
             Wire::Entries(Vec::new()),
             Wire::FetchRange { author: MemberKey([3; 32]), chain: ChainId(h(b"c")), from_seq: 7, count: 12 },
