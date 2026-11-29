@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,26 +6,107 @@ use std::time::Duration;
 use pe_diverge::{Action, Diverge};
 use pe_harness::clock::SessionClock;
 use pe_harness::seamnode::agree_config;
-use pe_replica::mock::MockWorld;
-use pe_replica::{Driver, ReplicaConfig, ReplicaImpl};
+use pe_replica::world::{BodyRow, BodyStateRow, ClaimRow, Effects, HandRow, PhysicsSettings, Unbuildable};
+use pe_replica::{Driver, PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
 use pe_seams::test_util::TestKeys;
 use pe_seams::{
-    AgreeEvent, Agreement, Cut, CutRef, DivergeEvent, DomainId, EntrySource, Finalized, Frame, FrameClock, HostTime,
-    Lane, MemberKey, Outgoing, SelfTest, SimRate,
+    Activation, AgreeEvent, Agreement, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Finalized, Frame,
+    FrameClock, Hash, HostTime, ImportError, Lane, MemberKey, ObjectId, Outcome, Outgoing, Pos, SelfTest, SignedEntry,
+    SimRate, Tree,
 };
 
+use pe_sim::Transform;
+use pe_world::{GENESIS, World};
+
 const CUT_INTERVAL: Duration = Duration::from_millis(100);
+
+const BODY: ObjectId = ObjectId::from_u128(1);
+
+// The real Merkle tree and import path are required for rung 2. Only fault injection is test-local.
+struct Faulty {
+    inner: PeWorld,
+    glitch: Cell<Option<Frame>>,
+}
+
+impl WorldModel for Faulty {
+    type Saved = World;
+
+    fn domain(&self) -> DomainId {
+        self.inner.domain()
+    }
+    fn phase(entry: &SignedEntry) -> pe_replica::Phase {
+        <PeWorld as WorldModel>::phase(entry)
+    }
+    fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
+        self.inner.apply(frame, entry)
+    }
+    fn end_frame(&mut self, frame: Frame) -> Vec<Activation> {
+        let acts = self.inner.end_frame(frame);
+        // Fire on every replay of this frame. An imported cut starts later and leaves this frame behind.
+        if self.glitch.get() == Some(frame) {
+            let world = self.inner.world_mut();
+            let mut transform = *world.store().get::<Transform>(BODY).expect("test object's transform");
+            transform.pos[0] += 0.001;
+            world.insert(BODY, transform).expect("change test object's transform");
+        }
+        acts
+    }
+    fn saved_any(saved: &World) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        <PeWorld as WorldModel>::saved_any(saved)
+    }
+    fn body(&self, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
+        self.inner.body(id)
+    }
+    fn physical(&self) -> Vec<ObjectId> {
+        self.inner.physical()
+    }
+    fn hands(&self) -> Vec<HandRow> {
+        self.inner.hands()
+    }
+    fn claims(&self) -> Vec<ClaimRow> {
+        self.inner.claims()
+    }
+    fn settings(&self) -> PhysicsSettings {
+        self.inner.settings()
+    }
+    fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId> {
+        self.inner.write_poses(poses)
+    }
+    fn maintain_transforms(&mut self) -> u32 {
+        self.inner.maintain_transforms()
+    }
+    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
+        self.inner.write_physics(rows, global)
+    }
+    fn root(&self) -> Hash {
+        self.inner.root()
+    }
+    fn save(&self) -> World {
+        self.inner.save()
+    }
+    fn restore(&mut self, saved: &World) {
+        self.inner.restore(saved)
+    }
+    fn tree<'a>(&'a self, saved: &'a World) -> Box<dyn Tree + 'a> {
+        self.inner.tree(saved)
+    }
+    fn empty(&self) -> World {
+        self.inner.empty()
+    }
+    fn import(&self, saved: &World, import: &CutImport) -> Result<World, ImportError> {
+        self.inner.import(saved, import)
+    }
+}
 
 struct Peer {
     key: MemberKey,
     agree: pe_agree::Node,
-    replica: ReplicaImpl<MockWorld>,
+    replica: ReplicaImpl<Faulty>,
     drive: Driver,
     diverge: Diverge,
     cuts: BTreeMap<CutRef, Cut>,
     self_test: SelfTest,
     self_test_fails: bool,
-    recurring_glitch: Option<Frame>,
     revotes: Vec<CutRef>,
     votes: BTreeMap<CutRef, pe_seams::Hash>,
     first_split_views: BTreeMap<CutRef, u64>,
@@ -41,7 +123,11 @@ impl Peer {
             HostTime(0),
         );
         let config = ReplicaConfig::new(SimRate::DEFAULT, CUT_INTERVAL, clock);
-        let replica = ReplicaImpl::new(MockWorld::new(DomainId(0), SimRate::DEFAULT), config).expect("test replica");
+        let mut world = World::new(1, Default::default());
+        world.create(BODY, None, keys.key(0), GENESIS).expect("test object");
+        world.insert(BODY, Transform::at(Pos::ORIGIN)).expect("test transform");
+        let model = Faulty { inner: PeWorld::new(world, DomainId(0)), glitch: Cell::new(None) };
+        let replica = ReplicaImpl::new(model, config).expect("test replica");
         Self {
             key,
             agree,
@@ -51,7 +137,6 @@ impl Peer {
             cuts: BTreeMap::new(),
             self_test: SelfTest::NotRun,
             self_test_fails: false,
-            recurring_glitch: None,
             revotes: Vec::new(),
             votes: BTreeMap::new(),
             first_split_views: BTreeMap::new(),
@@ -60,9 +145,6 @@ impl Peer {
     }
 
     fn step(&mut self, frame: Frame, clock: &SessionClock) -> Vec<Outgoing> {
-        if let Some(glitch) = self.recurring_glitch {
-            self.replica.world().glitch_at(glitch);
-        }
         let now = clock.host_time_of(frame);
         let mut out = self.agree.tick(now, clock);
         self.cuts.extend(self.agree.wants_roots().into_iter().map(|cut| (cut.at, cut)));
@@ -94,9 +176,6 @@ impl Peer {
                 {
                     let proposal = self.cuts.get(&cut).expect("voted split cut");
                     self.first_split_views.entry(cut).or_insert_with(|| self.agree.stats().view);
-                    if let Some(glitch) = self.recurring_glitch {
-                        self.replica.world().glitch_at(glitch);
-                    }
                     self.diverge.on_root_split(proposal, &roots, &mut self.replica, &mut self.agree, now, clock);
                 }
                 _ => {}
@@ -118,7 +197,7 @@ impl Peer {
                 }
                 Action::Revote { cut, root } => {
                     self.revotes.push(cut);
-                    self.agree.vote(&cut, root, self.self_test);
+                    let _ = self.agree.vote(&cut, root, self.self_test);
                 }
                 _ => {}
             }
@@ -148,19 +227,7 @@ impl Session {
     fn new(seed: u64) -> Self {
         let keys = TestKeys::new(seed, 2);
         let clock = Arc::new(SessionClock { rate: SimRate::DEFAULT, start: HostTime(0) });
-        let mut peers = std::array::from_fn(|i| Peer::new(&keys, i, Arc::clone(&clock)));
-        let spawn = pe_replica::mock::MockOp::Spawn {
-            id: pe_seams::ObjectId::from_u128(1),
-            kind: pe_replica::world::BodyKind::Static,
-            shape: pe_replica::world::ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
-            pos: [0.0, 0.0, 0.0],
-        };
-        let entry = pe_seams::test_util::EntryBuilder::new(&keys, 0).next(
-            pe_seams::Class::Edit,
-            Frame(1),
-            pe_replica::mock::encode(&[spawn]).into(),
-        );
-        peers[0].agree.submit(entry.entry).expect("spawn test body");
+        let peers = std::array::from_fn(|i| Peer::new(&keys, i, Arc::clone(&clock)));
         Self { clock, peers, frame: Frame(0), pending: Vec::new() }
     }
 
@@ -207,7 +274,7 @@ fn a_late_failed_verdict_never_makes_the_healthy_member_import() {
     assert_eq!(Some(prior), b.agree.final_cut().map(|cut| cut.cut.at));
 
     // Re-arm the same corruption during replay, to make the split outlast rung 1.
-    b.recurring_glitch = Some(session.frame);
+    b.replica.world().glitch.set(Some(session.frame));
     b.self_test_fails = true;
     let faulted = b.key;
     let mut delayed = false;
@@ -243,6 +310,9 @@ fn a_late_failed_verdict_never_makes_the_healthy_member_import() {
             return;
         }
     }
+    let [a, b] = &session.peers;
+    eprintln!("A: {:?}, B: {:?}", a.agree.final_cut().map(|c| c.cut.at), b.agree.final_cut().map(|c| c.cut.at));
+    eprintln!("B counters: {:?}; repairs: {:?}", b.diverge.counters(), b.repairs);
     panic!(
         "late verdict did not exercise the split and final repair: delayed={delayed}, released={released}, split_seen={split_seen}"
     );
@@ -268,7 +338,7 @@ fn distinct_first_split_views_still_pick_one_reference() {
         session.step(|_, _| false);
     }
     let faulted = session.peers[1].key;
-    session.peers[1].recurring_glitch = Some(session.frame);
+    session.peers[1].replica.world().glitch.set(Some(session.frame));
     let mut hidden_through = None;
     let mut chosen = BTreeMap::new();
     for _ in 0..300 {
