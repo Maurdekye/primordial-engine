@@ -3,6 +3,10 @@
 //! alone without a menu), so it counts the frames the UI is asked for: every drawn frame, in the window and the
 //! headset. The label's image changes at most once a second; pe-render writes it into the same texture.
 //!
+//! It also beats the stall watch's frame loop ([`crate::stall::FRAME`]): the UI's phase while it runs, pe-render's
+//! between its calls. In the window, every [`TIMING_PERIOD_S`] it writes one line of the frame timing (v0.1.1, like
+//! pe-xr's phase line in VR): the interval between frames and the UI's share, p50/p95/max.
+//!
 //! Under the count, while it is on, the lag readout ([`crate::lag`]): TPS, MSPT, sim busy, ticks behind, input delay and, past
 //! 2 s, the unconfirmed time, each in its traffic-light colour. Its figures also change once a second.
 
@@ -13,6 +17,9 @@ use glam::DVec3;
 use pe_render::menu::{MenuPanel, PanelSpec, Tone, Ui, UiInput, UiOutput, wrist_place};
 use pe_render::pose::WorldPose;
 use pe_seams::HostTime;
+use std::time::Instant;
+
+use crate::stall::{FRAME, frame_phase};
 
 /// How often the count is renewed.
 const PERIOD_S: f64 = 1.0;
@@ -25,6 +32,52 @@ const BELOW_WRIST: f64 = 0.028;
 const WINDOW_AHEAD: f64 = 0.5;
 const WINDOW_UP: f64 = 0.22;
 const WINDOW_SCALE: f64 = 0.4;
+
+/// How often the window writes its frame-timing line, s.
+pub const TIMING_PERIOD_S: f64 = 5.0;
+
+/// The window's frame timing over each [`TIMING_PERIOD_S`]: each frame's interval from the one before and the
+/// time pe-app's UI took, ms.
+#[derive(Clone, Debug, Default)]
+pub struct FrameTiming {
+    since: Option<Instant>,
+    last: Option<Instant>,
+    intervals: Vec<f32>,
+    ui: Vec<f32>,
+}
+
+impl FrameTiming {
+    /// A frame that started at `start` and whose UI took `ui_ms`: the line to write when a period has passed.
+    pub fn frame(&mut self, start: Instant, ui_ms: f32) -> Option<String> {
+        let since = *self.since.get_or_insert(start);
+        if let Some(last) = self.last.replace(start) {
+            self.intervals.push(start.duration_since(last).as_secs_f32() * 1e3);
+        }
+        self.ui.push(ui_ms);
+        if start.duration_since(since).as_secs_f64() < TIMING_PERIOD_S {
+            return None;
+        }
+        let line = format!(
+            "frames: {} in {:.1} s, interval ms {}, ui ms {}",
+            self.intervals.len(),
+            start.duration_since(since).as_secs_f64(),
+            spread(&mut self.intervals),
+            spread(&mut self.ui)
+        );
+        (self.since, self.intervals, self.ui) = (Some(start), Vec::new(), Vec::new());
+        Some(line)
+    }
+}
+
+/// "p50 a p95 b max c" of `v` (sorted in place), or "-" for none.
+fn spread(v: &mut [f32]) -> String {
+    if v.is_empty() {
+        return "-".into();
+    }
+    v.sort_by(f32::total_cmp);
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    format!("p50 {:.2} p95 {:.2} max {:.2}", at(0.5), at(0.95), v[v.len() - 1])
+}
 
 /// Frames counted over each second.
 #[derive(Clone, Debug, Default)]
@@ -55,9 +108,17 @@ pub struct FpsUi {
     inner: Option<Box<dyn Ui>>,
     counter: FpsCounter,
     label: Option<MenuPanel>,
+    timing: FrameTiming,
     /// The readout's figures, and whether it is on.
     lag: Arc<crate::lag::LagReadout>,
     lag_shown: &'static AtomicBool,
+}
+
+impl Drop for FpsUi {
+    /// The frame loop has ended (the window closed, or VR's try over): the stall watch stops watching it.
+    fn drop(&mut self) {
+        FRAME.off();
+    }
 }
 
 impl FpsUi {
@@ -71,7 +132,7 @@ impl FpsUi {
         lag: Arc<crate::lag::LagReadout>,
         lag_shown: &'static AtomicBool,
     ) -> FpsUi {
-        FpsUi { inner, counter: FpsCounter::default(), label: None, lag, lag_shown }
+        FpsUi { inner, counter: FpsCounter::default(), label: None, timing: FrameTiming::default(), lag, lag_shown }
     }
 
     /// Where the label goes this frame: under the wrist button while the left wrist is tracked, at the top of the
@@ -94,6 +155,23 @@ impl FpsUi {
 
 impl Ui for FpsUi {
     fn frame(&mut self, input: &UiInput) -> UiOutput {
+        let start = Instant::now();
+        FRAME.enter(frame_phase::UI);
+        let out = self.frame_ui(input);
+        // The window only: VR has pe-xr's phase line.
+        if !input.draw_rays {
+            let ui_ms = start.elapsed().as_secs_f32() * 1e3;
+            if let Some(line) = self.timing.frame(start, ui_ms) {
+                crate::err!("{line}");
+            }
+        }
+        FRAME.enter(frame_phase::DRAW);
+        out
+    }
+}
+
+impl FpsUi {
+    fn frame_ui(&mut self, input: &UiInput) -> UiOutput {
         let mut out = self.inner.as_mut().map(|u| u.frame(input)).unwrap_or_default();
         let fps = self.counter.frame(input.now);
         match (fps, Self::place(input)) {
@@ -127,6 +205,26 @@ mod tests {
 
     fn ms(t: i64) -> HostTime {
         HostTime::from_millis(t)
+    }
+
+    /// The window's timing line: none before the period, then one with the intervals' and the UI's spread.
+    #[test]
+    fn the_window_writes_one_timing_line_each_period() {
+        let mut t = FrameTiming::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        // 60 Hz-ish frames, one 100 ms hitch, the UI 1 ms each.
+        let mut lines = Vec::new();
+        let mut ms = 0;
+        while ms <= 5_050 {
+            lines.extend(t.frame(at(ms), 1.0));
+            ms += if ms == 992 { 100 } else { 16 };
+        }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("frames: "), "{lines:?}");
+        assert!(lines[0].contains("interval ms p50 16.00 p95 16.00 max 100.00"), "{lines:?}");
+        assert!(lines[0].contains("ui ms p50 1.00 p95 1.00 max 1.00"), "{lines:?}");
+        assert_eq!(t.frame(at(5_100), 1.0), None, "a new period starts");
     }
 
     #[test]
