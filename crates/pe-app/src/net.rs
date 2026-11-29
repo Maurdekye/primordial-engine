@@ -2030,11 +2030,16 @@ mod tests {
             pe_agree::codec::encode_start(&pe_agree::epoch::EpochStart {
                 epoch,
                 chain: Vec::new(),
-                members: Vec::new(),
+                // At least one voter: a start with no members doesn't decode (S3 v1.16).
+                members: vec![a],
                 gov: pe_seams::GovState::default(),
                 heads: Vec::new(),
                 final_high: Vec::new(),
                 awaiting: Vec::new(),
+                non_voters: Vec::new(),
+                checkpoints: Vec::new(),
+                total: 0,
+                merged: Vec::new(),
             })
         };
         let line = g.line();

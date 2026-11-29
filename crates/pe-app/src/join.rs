@@ -1238,6 +1238,10 @@ mod tests {
             heads: Vec::new(),
             final_high: Vec::new(),
             awaiting: Vec::new(),
+            non_voters: Vec::new(),
+            checkpoints: Vec::new(),
+            total: 0,
+            merged: Vec::new(),
         })
     }
 
