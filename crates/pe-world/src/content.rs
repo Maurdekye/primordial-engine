@@ -383,6 +383,58 @@ impl Builder {
     }
 }
 
+/// What a map of content shows of a top-level item (pe-app's My Domain).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopView {
+    pub name: String,
+    /// Its position from the content's origin, in metres.
+    pub pos: [f64; 3],
+    /// Its `Shape.kind`, if it has a shape.
+    pub shape: Option<u32>,
+    /// Whether it is a folder (its contents are stored, not played).
+    pub folder: bool,
+}
+
+impl Content {
+    fn row_of(&self, item: u32, c: ComponentId) -> Option<&[u8]> {
+        self.items.get(item as usize)?.rows.iter().find(|r| r.0 == c).map(|r| r.1.as_slice())
+    }
+
+    /// What a map shows of top-level item `top`; `None` if it isn't one.
+    pub fn top_view(&self, top: u32) -> Option<TopView> {
+        if self.items.get(top as usize)?.parent.is_some() {
+            return None;
+        }
+        let pos = self
+            .row_of(top, ComponentId::TRANSFORM)
+            .and_then(|b| bytemuck::try_pod_read_unaligned::<Transform>(b).ok())
+            .map_or([0.0; 3], |t| t.pos);
+        let shape = self
+            .row_of(top, ids::SHAPE)
+            .and_then(|b| bytemuck::try_pod_read_unaligned::<crate::components::Shape>(b).ok())
+            .map(|s| s.kind);
+        let name = self
+            .row_of(top, ids::NAME)
+            .and_then(|b| bytemuck::try_pod_read_unaligned::<Name>(b).ok())
+            .and_then(|n| self.blobs.get(&n.text.hash))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        Some(TopView { name, pos, shape, folder: self.row_of(top, ids::FOLDER).is_some() })
+    }
+
+    /// Moves top-level item `top` to `x`, `z` from the origin, keeping its height, rotation and scale. Whether it
+    /// moved: an index that isn't a top-level item with a transform doesn't.
+    pub fn move_top(&mut self, top: u32, x: f64, z: f64) -> bool {
+        let Some(it) = self.items.get_mut(top as usize).filter(|it| it.parent.is_none()) else { return false };
+        let Some(row) = it.rows.iter_mut().find(|r| r.0 == ComponentId::TRANSFORM) else { return false };
+        let Ok(mut t) = bytemuck::try_pod_read_unaligned::<Transform>(&row.1) else { return false };
+        t.pos[0] = x;
+        t.pos[2] = z;
+        row.1 = bytemuck::bytes_of(&t).to_vec();
+        true
+    }
+}
+
 impl crate::WorldSnapshot {
     /// [`Content::from_world`] of the world this snapshot shows (a running session's save, off the simulation thread).
     pub fn content(&self, roots: &[ObjectId], origin: Pos) -> Result<Content, ContentError> {

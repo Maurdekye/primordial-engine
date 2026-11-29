@@ -20,7 +20,7 @@ Optional, without the headset: `./run.sh --headless --seconds 20` checks that th
 Send the logs back afterwards (below).
 
 `run.sh` opens the flat plane, which has the spawn panel. A `pe-app` started by hand without `--preset plane` opens
-the ball pit instead, which has no spawn panel.
+My Domain instead (the ball pit with `--headless`), and neither has a spawn panel.
 
 ## Joining the session
 

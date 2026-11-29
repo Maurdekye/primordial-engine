@@ -373,6 +373,8 @@ pub struct OpenParams {
     pub epoch_lead: Duration,
     /// B's delay for the whole session, in whole milliseconds (genesis.rs `display_delay_ms`; app.md 3).
     pub display_delay_ms: u32,
+    /// The content a home starts from (preset `home`; crate::home).
+    pub home: Option<Arc<pe_world::content::Content>>,
 }
 
 /// A session, started: the pieces the simulation thread takes.
@@ -694,6 +696,7 @@ impl Endpoint {
             preset: p.preset,
             origin: pe_seams::Pos::ORIGIN,
             epoch_ns,
+            home: p.home.clone(),
         };
         // The clock first: genesis refuses a frame clock that doesn't run at the record's rate.
         self.command(Command::StartFirstMember { epoch_ns, rate: p.rate })?;
@@ -741,6 +744,7 @@ impl Endpoint {
             preset: p.preset,
             origin: pe_seams::Pos::ORIGIN,
             epoch_ns,
+            home: p.home.clone(),
         };
         let (genesis, replica, cfg) = Genesis::ball_pit(&params, frames.clone(), runner).map_err(NetError::Genesis)?;
         let members = genesis.keys();
@@ -1946,6 +1950,7 @@ mod tests {
             rate: RATE,
             epoch_lead: Duration::from_millis(1500),
             display_delay_ms: 0,
+            home: None,
         }
     }
 
@@ -2108,6 +2113,7 @@ mod tests {
         let host = crate::clock::shared();
         let frames: Arc<dyn FrameClock> = Arc::new(crate::clock::LocalClock::new(host(), RATE));
         let p = Params {
+            home: None,
             nonce: [7; 32],
             build: build_id().to_vec(),
             opener,
@@ -2175,6 +2181,7 @@ mod tests {
         let host = crate::clock::shared();
         let frames: Arc<dyn FrameClock> = Arc::new(crate::clock::LocalClock::new(host(), RATE));
         let p = Params {
+            home: None,
             nonce: [7; 32],
             build: build_id().to_vec(),
             opener: a,

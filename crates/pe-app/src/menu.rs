@@ -156,6 +156,19 @@ pub trait MenuHost: Send {
     }
     /// The player read the last failure (D3): it leaves the menu.
     fn dismiss(&mut self) {}
+    /// My Domain's page now (crate::mydomain), `None` to show the plain page instead.
+    fn my_domain(&self) -> Option<crate::mydomain::Page> {
+        None
+    }
+    /// Whether this session is the built-ins sandbox (crate::mydomain::BUILTINS).
+    fn in_builtins(&self) -> bool {
+        false
+    }
+    /// Do what the page asked for (`ahead`: the spot in front of the head, from the world's origin); the line for
+    /// the page, if any.
+    fn my_domain_act(&mut self, _act: crate::mydomain::Act, _ahead: Option<[f64; 3]>) -> Option<String> {
+        None
+    }
     /// What the session says about a member's link (app.md 4.1): it dropped, or it closed and nobody can come back.
     fn link_note(&self) -> Option<crate::leave::LinkNote> {
         None
@@ -231,6 +244,8 @@ pub struct Menu {
     /// belongs to the menu, or not, from its start to its release, so a held grab sweeping across a panel isn't
     /// dropped, and a press dragged off a panel doesn't start one.
     latch: [Option<bool>; 3],
+    /// My Domain's map: its selection and the page the dash draws (crate::mydomain).
+    my_domain: crate::mydomain::Screen,
     /// The Sessions page with the server browser (M2 F2, crate::sessions_page).
     sessions_page: crate::sessions_page::SessionsPage,
 }
@@ -308,6 +323,7 @@ impl Menu {
             head: None,
             hands: Vec::new(),
             latch: [None; 3],
+            my_domain: Default::default(),
             sessions_page: Default::default(),
         }
     }
@@ -339,8 +355,8 @@ impl Menu {
         self.page_of(self.section, now_unix)
     }
 
-    /// The open section's own page (`PageView`), if it draws one: Sessions with the server browser (M2 F2). My
-    /// Domain's map takes its own arm here.
+    /// The open section's own page (`PageView`), if it draws one: Sessions with the server browser (M2 F2), or My
+    /// Domain's map while the host has one (crate::mydomain).
     fn sync_custom(&mut self, now_unix: u64, scale: f64) -> Option<Box<dyn pe_render::gnomon::PageView>> {
         let browser = self.host.browser();
         if let Some(b) = &browser {
@@ -365,6 +381,12 @@ impl Menu {
                     now_unix,
                 };
                 Some(self.sessions_page.view(&ctx, scale))
+            }
+            Section::MyDomain => {
+                let p = self.host.my_domain()?;
+                let note = p.status.clone().or_else(|| self.message.clone());
+                self.my_domain.show(&p, note.as_deref());
+                Some(self.my_domain.view())
             }
             _ => None,
         }
@@ -537,13 +559,14 @@ impl Menu {
                 b.push(Button::new(id::JOIN, "Join a session"));
                 b.push(Button::new(id::NEW_SESSION, "New session"));
                 let left = expires_unix_s.saturating_sub(now_unix);
+                let yours = if self.host.in_builtins() { crate::mydomain::BUILTINS_NOTE } else { "Your session" };
                 let unavailable = view.as_ref().and_then(|v| v.invite_unavailable);
                 lines.push(if let Some(why) = unavailable {
                     unavailable_line(why)
                 } else if left == 0 {
                     "Your invite has expired: New session makes another".into()
                 } else {
-                    format!("Your session. Invite valid for {} min", left.div_ceil(60))
+                    format!("{yours}. Invite valid for {} min", left.div_ceil(60))
                 });
             }
             Role::Joiner { .. } => {
@@ -586,6 +609,13 @@ impl Menu {
         if crate::sessions_page::owns(b) {
             return self.press_sessions(b);
         }
+        if self.section == Section::MyDomain
+            && self.dash.as_ref().is_some_and(Gnomon::has_custom)
+            && crate::mydomain::bid::is_mine(b)
+        {
+            self.my_domain_hit(PageHit::Button(b));
+            return;
+        }
         let now = self.host.unix_now();
         // The second press of a button that asked first; any other press takes the question back.
         let confirmed = self.confirm.take().is_some_and(|(c, until)| c == b && now <= until);
@@ -599,11 +629,16 @@ impl Menu {
                 Role::Opener { .. } if unavailable.is_some() => unavailable.map(unavailable_line),
                 Role::Opener { invite, expires_unix_s } if *expires_unix_s > now => {
                     let left = (expires_unix_s - now).div_ceil(60);
+                    let to = if self.host.in_builtins() {
+                        format!(" to {}", crate::mydomain::BUILTINS_NOTE)
+                    } else {
+                        String::new()
+                    };
                     // Another player's join runs: the invite works once it ends.
                     let busy = if view.as_ref().is_some_and(|v| v.invite_busy) { BUSY } else { "" };
                     Some(match self.host.copy_out("invite", &invite.clone()) {
-                        Ok(Copied::Both(p)) => format!("Invite copied ({left} min left); also saved to {p}{busy}"),
-                        Ok(Copied::FileOnly(p)) => format!("Invite saved to {p} ({left} min left){busy}"),
+                        Ok(Copied::Both(p)) => format!("Invite{to} copied ({left} min left); also saved to {p}{busy}"),
+                        Ok(Copied::FileOnly(p)) => format!("Invite{to} saved to {p} ({left} min left){busy}"),
                         Err(e) => format!("Couldn't copy the invite: {e}"),
                     })
                 }
@@ -733,6 +768,16 @@ impl Menu {
         }
     }
 
+    /// A hit on My Domain's map: the screen's answer, done by the host.
+    fn my_domain_hit(&mut self, h: PageHit) {
+        let Some(p) = self.host.my_domain() else { return };
+        if let Some(act) = self.my_domain.hit(&p, h) {
+            self.host.log(&format!("my domain: {act:?}"));
+            let ahead = self.head.map(|h| (place_in_front(&h, 0.5, 0.0, 1.0).pos - pe_seams::Pos::ORIGIN).0);
+            self.message = self.host.my_domain_act(act, ahead);
+        }
+    }
+
     /// The spawn panel: a button per template, Clear, and the last result.
     fn side_spec(&self) -> PanelSpec {
         let mut buttons: Vec<Button> = crate::spawn::Kind::ALL
@@ -848,6 +893,7 @@ impl Ui for Menu {
         let (mut dial_held, mut page_held, mut wrist_held) = (false, false, false);
         let mut grip = if self.drag.is_some() { Grip::Held } else { Grip::Plain };
         let mut presses = Vec::new();
+        let mut points = Vec::new();
         let mut hits = Vec::new();
         let mut seen = [false; 3];
         for r in &input.rays {
@@ -916,10 +962,11 @@ impl Ui for Menu {
                             page_held |= held && b.is_some();
                             presses.extend(b.filter(|_| click));
                         }
-                        // A custom page's point (`PageView`): no section sets one yet; My Domain's map will take it.
+                        // A custom page's point (`PageView`): My Domain's map takes it (below, in its section only).
                         On::Dash(Part::PageAt(uv)) => {
                             page_hover = page_hover.or(Some(PageHit::Point(uv)));
                             page_held |= held;
+                            points.extend(click.then_some(uv));
                         }
                         On::Dash(Part::Dial(n)) => {
                             dial_hover = dial_hover.or(n);
@@ -946,6 +993,11 @@ impl Ui for Menu {
         }
         for b in presses {
             self.press(b);
+        }
+        if self.section == Section::MyDomain {
+            for uv in points {
+                self.my_domain_hit(PageHit::Point(uv));
+            }
         }
         // A press may have changed the page or the dial.
         let (dial, page) = (self.dial(), self.page(now));
@@ -1190,6 +1242,29 @@ impl MenuHost for AppHost {
         crate::spawn::installed().and_then(|s| s.status())
     }
 
+    fn my_domain(&self) -> Option<crate::mydomain::Page> {
+        crate::mydomain::installed().map(|s| s.page())
+    }
+
+    fn in_builtins(&self) -> bool {
+        crate::mydomain::installed().is_some_and(|s| s.is_builtins())
+    }
+
+    fn my_domain_act(&mut self, act: crate::mydomain::Act, ahead: Option<[f64; 3]>) -> Option<String> {
+        let enter = match act {
+            crate::mydomain::Act::Enter => Some((crate::session::Want::New, "Going to My Domain…")),
+            crate::mydomain::Act::EnterBuiltins => Some((crate::session::Want::Builtins, "Going to Built-ins…")),
+            _ => None,
+        };
+        if let Some((want, line)) = enter {
+            return Some(match &self.sessions {
+                Some((a, _)) if a.ask(want) => line.into(),
+                _ => "Enter needs in-game sessions (they're off in this run)".into(),
+            });
+        }
+        crate::mydomain::installed().map(|s| s.act(act, ahead))
+    }
+
     fn link_note(&self) -> Option<crate::leave::LinkNote> {
         self.notes.as_ref().and_then(|n| n.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
@@ -1344,9 +1419,14 @@ mod tests {
         /// The world takes spawns (S4's panel shows).
         spawns: bool,
         note: Option<crate::leave::LinkNote>,
+        /// This session is the built-ins sandbox.
+        builtins: bool,
     }
 
     impl MenuHost for FakeHost {
+        fn in_builtins(&self) -> bool {
+            self.builtins
+        }
         fn copy_out(&mut self, what: &str, text: &str) -> Result<Copied, String> {
             self.log.0.lock().unwrap().push(format!("copy {what} {text}"));
             let path = format!("/tmp/{what}.txt");
@@ -1390,7 +1470,8 @@ mod tests {
 
     fn opener(paste: Result<String, String>, clipboard: bool) -> (Menu, Log) {
         let log = Log::default();
-        let host = FakeHost { log: log.clone(), clipboard, paste, now: 1_000, spawns: false, note: None };
+        let host =
+            FakeHost { log: log.clone(), clipboard, paste, now: 1_000, spawns: false, note: None, builtins: false };
         (Menu::new(Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 1_000 + 52 * 60 }, Box::new(host)), log)
     }
 
@@ -1470,7 +1551,15 @@ mod tests {
     /// A menu in-game: the manager's view says it is in its own session, whose invite is `pe1:mine`.
     fn in_game(paste: Result<String, String>) -> (Menu, Log, Arc<Mutex<crate::session::View>>) {
         let log = Log::default();
-        let inner = FakeHost { log: log.clone(), clipboard: true, paste, now: 1_000, spawns: false, note: None };
+        let inner = FakeHost {
+            log: log.clone(),
+            clipboard: true,
+            paste,
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
         let view = Arc::new(Mutex::new(crate::session::View {
             role: Some(crate::session::Role::Opener {
                 invite: "pe1:mine".into(),
@@ -1628,6 +1717,7 @@ mod tests {
             now: 1_000,
             spawns: false,
             note: Some(n),
+            builtins: false,
         };
         let role = Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 1_000 + 52 * 60 };
         let ids = |s: &PanelSpec| s.buttons.iter().map(|b| b.id).collect::<Vec<u32>>();
@@ -1640,6 +1730,29 @@ mod tests {
         let joiner = Menu::new(Role::Joiner { reply: "pe1r:x".into() }, Box::new(host(note(true)))).spec(1_000);
         assert_eq!(ids(&joiner), [id::LEAVE]);
         assert_eq!(joiner.lines.last().map(String::as_str), Some("note true"));
+    }
+
+    /// In the built-ins sandbox the Sessions page and the copied invite name it, so a guest knows nothing there is kept
+    /// (@gnosarium-ux; @coordinator-opus).
+    #[test]
+    fn the_sandbox_says_so_beside_its_invite() {
+        let log = Log::default();
+        let host = FakeHost {
+            log,
+            clipboard: true,
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: true,
+        };
+        let mut m =
+            Menu::new(Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 1_000 + 52 * 60 }, Box::new(host));
+        let first = m.spec(1_000).lines[0].clone();
+        assert_eq!(first, format!("{}. Invite valid for 52 min", crate::mydomain::BUILTINS_NOTE));
+        m.press(id::INVITE);
+        let last = m.spec(1_000).lines.last().unwrap().clone();
+        assert!(last.starts_with("Invite to Built-ins (a sandbox, nothing saves) copied (52 min left)"), "{last}");
     }
 
     #[test]
@@ -1761,6 +1874,7 @@ mod tests {
             now: 2_000,
             spawns: false,
             note: None,
+            builtins: false,
         };
         let mut m = Menu::new(Role::Alone, Box::new(host));
         m.confirm = Some((id::QUIT, 2_000 - 1));
@@ -1801,8 +1915,15 @@ mod tests {
     #[test]
     fn a_joiner_copies_its_reply_and_leaves_into_a_new_session() {
         let log = Log::default();
-        let host =
-            FakeHost { log: log.clone(), clipboard: true, paste: Err("x".into()), now: 0, spawns: false, note: None };
+        let host = FakeHost {
+            log: log.clone(),
+            clipboard: true,
+            paste: Err("x".into()),
+            now: 0,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
         let mut m = Menu::new(Role::Joiner { reply: "pe1r:me".into() }, Box::new(host));
         let ids: Vec<u32> = m.spec(0).buttons.iter().map(|b| b.id).collect();
         // No reply to copy: the invite let it in. The press still works, for the fallback.
@@ -1997,6 +2118,7 @@ mod tests {
             now: 1_000,
             spawns: true,
             note: None,
+            builtins: false,
         };
         let mut m = Menu::new(Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 9_000 }, Box::new(host));
         m.press(Section::MyDomain.node());

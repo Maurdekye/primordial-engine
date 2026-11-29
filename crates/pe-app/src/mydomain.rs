@@ -1,0 +1,939 @@
+//! My Domain's map (design domain-eng d1, 1.5; the user's rulings, 11-27, and C11 "first one"): the
+//! dash's My Domain page is a continuous top-down map of the home's floor. Each top-level object is an icon at its
+//! x and z; moving an icon moves the object, and an object moved in the world moves its icon. One layout, two views.
+//!
+//! - **The projection:** the page's square is the floor, [`MAP_SIDE`] m on a side, centred on the home's origin. Up
+//!   on the page is ahead (-z, where players face when they arrive), right is +x. An object off the floor sits on the
+//!   map's edge.
+//! - **Two sources:** in the home session the map reads the live world (its newest snapshot, [`live_items`]);
+//!   anywhere else it reads the home's saved content ([`offline_items`]), and a move edits that content
+//!   ([`move_offline`]) so the next time the home opens the object is there.
+//! - **A move in the home is an edit** ([`move_tx`]): the object's position, relative to the world's origin, at the
+//!   map's x and z and a little above the floor, from where it falls and settles (physics on by default).
+//!
+//! The page is drawn by pe-render's `page_map` (a Gnomon `PageView`); [`Screen`] here holds its selection, builds
+//! what it shows from the host's [`Page`] and turns its hits into [`Act`]s for the host (crate::menu).
+
+use pe_seams::world_api::Transaction;
+use pe_seams::{ObjectId, Pos};
+use pe_world::WorldSnapshot;
+use pe_world::components::{ids, shape_kind};
+use pe_world::content::Content;
+use serde_json::json;
+
+/// The map's side, in metres: the home's floor.
+pub const MAP_SIDE: f64 = pe_world::preset::home::HOME_SIDE;
+/// How high above the floor a moved object is put down, in metres, before it falls.
+pub const DROP_HEIGHT: f64 = 0.3;
+
+/// What an icon shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Box,
+    Sphere,
+    Capsule,
+    /// A folder (its contents are stored, not played).
+    Folder,
+    /// Anything else: a group of parts, or an object without a shape.
+    Other,
+}
+
+/// Which object an icon stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// A root of the running home.
+    Live(ObjectId),
+    /// A top-level item of the saved content (its index).
+    Saved(u32),
+    /// A top-level item of the built-ins (its index in pe-world's `preset::home::starter`).
+    Builtin(u32),
+}
+
+/// The built-ins domain's name as players see it: a local, read-only domain that ships with the game, which a player
+/// enters as a sandbox that never saves (the user's ruling, 11-28).
+pub const BUILTINS: &str = "Built-ins";
+/// What the Sessions page calls the built-ins sandbox beside its invite, so a guest isn't surprised that nothing they
+/// do there is kept (@gnosarium-ux; @coordinator-opus).
+pub const BUILTINS_NOTE: &str = "Built-ins (a sandbox, nothing saves)";
+
+/// The built-ins' icons: every top-level object that ships with the game, in its order.
+pub fn builtin_items(builtins: &Content) -> Vec<MapItem> {
+    offline_items(builtins)
+        .into_iter()
+        .map(|i| match i.key {
+            Key::Saved(t) => MapItem { key: Key::Builtin(t), ..i },
+            _ => i,
+        })
+        .collect()
+}
+
+/// One icon on the map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapItem {
+    pub key: Key,
+    pub name: String,
+    /// x and z relative to the home's origin, in metres.
+    pub at: [f64; 2],
+    pub glyph: Glyph,
+}
+
+/// The page position of `at` (x, z in metres): `u` from the left, `v` from the top, both in 0..1, clamped to the
+/// map's edge.
+pub fn to_uv(at: [f64; 2]) -> [f32; 2] {
+    let u = (at[0] / MAP_SIDE + 0.5).clamp(0.0, 1.0);
+    let v = (at[1] / MAP_SIDE + 0.5).clamp(0.0, 1.0);
+    [u as f32, v as f32]
+}
+
+/// The floor position (x, z in metres) of page position `uv`.
+pub fn from_uv(uv: [f32; 2]) -> [f64; 2] {
+    let c = |t: f32| (f64::from(t.clamp(0.0, 1.0)) - 0.5) * MAP_SIDE;
+    [c(uv[0]), c(uv[1])]
+}
+
+fn glyph_of_shape(kind: u32) -> Glyph {
+    match kind {
+        shape_kind::BOX => Glyph::Box,
+        shape_kind::SPHERE => Glyph::Sphere,
+        shape_kind::CAPSULE => Glyph::Capsule,
+        _ => Glyph::Other,
+    }
+}
+
+/// The running home's icons: every content root (not the scenery `exclude`, not a member's hand or body), in id order.
+pub fn live_items(snap: &WorldSnapshot, exclude: &[ObjectId], origin: Pos) -> Vec<MapItem> {
+    snap.content_roots(exclude)
+        .into_iter()
+        .filter_map(|id| {
+            let wt = snap.world_transform(id)?;
+            let d = wt.pos - origin;
+            let comps = snap.components_on(id);
+            let glyph = if comps.contains(&ids::FOLDER) {
+                Glyph::Folder
+            } else if comps.contains(&ids::SHAPE) {
+                match snap.fields(id, "Shape").and_then(|f| f.into_iter().find(|(k, _)| k == "kind")) {
+                    Some((_, pe_world::Value::U(k))) => glyph_of_shape(u32::try_from(k).unwrap_or(u32::MAX)),
+                    _ => Glyph::Other,
+                }
+            } else {
+                Glyph::Other
+            };
+            Some(MapItem { key: Key::Live(id), name: snap.name(id).unwrap_or_default(), at: [d.0[0], d.0[2]], glyph })
+        })
+        .collect()
+}
+
+/// The saved home's icons: every top-level item of `content`, in its order.
+pub fn offline_items(content: &Content) -> Vec<MapItem> {
+    content
+        .tops()
+        .filter_map(|t| {
+            let v = content.top_view(t)?;
+            let glyph = match (v.folder, v.shape) {
+                (true, _) => Glyph::Folder,
+                (false, Some(k)) => glyph_of_shape(k),
+                (false, None) => Glyph::Other,
+            };
+            Some(MapItem { key: Key::Saved(t), name: v.name, at: [v.pos[0], v.pos[2]], glyph })
+        })
+        .collect()
+}
+
+/// The edit that moves root `id` of the running home to `at` (x, z in metres from the origin), [`DROP_HEIGHT`] above
+/// the floor.
+pub fn move_tx(id: ObjectId, at: [f64; 2]) -> Transaction {
+    let id = pe_seams::world_api::ObjectId::from(id).to_string();
+    serde_json::from_value(json!({"label": "Move in My Domain", "ops": [{
+        "op": "set", "id": id, "if_version": "any",
+        "fields": {"Transform.position": {"relative_to": "world_origin", "offset": [at[0], DROP_HEIGHT, at[1]]}}
+    }]}))
+    .expect("a move is a transaction")
+}
+
+/// Moves top-level item `top` of the saved `content` to `at` (x, z in metres), keeping its height, rotation and
+/// scale. Returns whether it moved (an index that isn't a top-level item with a transform doesn't).
+pub fn move_offline(content: &mut Content, top: u32, at: [f64; 2]) -> bool {
+    content.move_top(top, at[0], at[1])
+}
+
+// ---- the screen (crate::menu's My Domain section) --------------------------------------------------------------
+
+/// The page's buttons (crate::menu's ids for them; below `page_map::ICON_BASE`).
+pub mod bid {
+    pub const ENTER: u32 = 60;
+    pub const TAKE_OUT: u32 = 61;
+    pub const KEEP: u32 = 62;
+    /// Switches between the My Domain and Built-ins tabs.
+    pub const TAB: u32 = 63;
+    /// "Add to My Domain" on the Built-ins tab.
+    pub const ADD: u32 = 64;
+
+    /// Whether a press is the page's: one of its buttons, or an icon.
+    pub fn is_mine(b: u32) -> bool {
+        (ENTER..=ADD).contains(&b) || b >= pe_render::page_map::ICON_BASE
+    }
+}
+
+/// What the host shows on the page now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Page {
+    /// Whether this machine is in its home: the map then shows the live world, and its moves are edits.
+    pub here: bool,
+    /// Whether this machine is in the built-ins sandbox.
+    pub in_builtins: bool,
+    pub items: Vec<MapItem>,
+    /// The Built-ins tab's icons ([`builtin_items`]).
+    pub builtins: Vec<MapItem>,
+    /// The name of the object a hand holds, if any: what "Keep in My Domain" would keep (C9).
+    pub holding: Option<String>,
+    /// The last write to the saved home: "…" while it runs, then its result (an act's line comes back at once; a write
+    /// away from home runs off the menu's thread and reports here).
+    pub status: Option<String>,
+}
+
+/// What the player asked for on the page: the host does it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    /// Go to the home (app.md 4.1a).
+    Enter,
+    /// Go to the built-ins, a sandbox that never saves.
+    EnterBuiltins,
+    /// Put this icon's object at x, z.
+    Move(Key, [f64; 2]),
+    /// Insert this saved top-level item into the domain this machine is in (C8).
+    TakeOut(u32),
+    /// Copy the held object into the saved home (C9).
+    Keep,
+    /// Insert this built-in into the domain this machine is in (in the home, that adds it to the home).
+    TakeOutBuiltin(u32),
+    /// Copy this built-in into the saved home: a plain copy that never updates.
+    AddBuiltin(u32),
+}
+
+/// Which tab the page shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    /// The home: its map, Take out and Keep.
+    #[default]
+    Home,
+    /// The built-ins that ship with the game: Enter (the sandbox), Take out and Add to My Domain.
+    Builtins,
+}
+
+/// The page's state: its selection, and the page the Gnomon draws.
+pub struct Screen {
+    selected: Option<Key>,
+    tab: Tab,
+    page: std::sync::Arc<std::sync::Mutex<pe_render::page_map::MapPage>>,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        let page = pe_render::page_map::MapPage::new(pe_render::page_map::MapContent::default());
+        Screen { selected: None, tab: Tab::Home, page: std::sync::Arc::new(std::sync::Mutex::new(page)) }
+    }
+}
+
+fn map_glyph(g: Glyph) -> pe_render::page_map::MapGlyph {
+    use pe_render::page_map::MapGlyph as M;
+    match g {
+        Glyph::Box => M::Box,
+        Glyph::Sphere => M::Sphere,
+        Glyph::Capsule => M::Capsule,
+        Glyph::Folder => M::Folder,
+        Glyph::Other => M::Other,
+    }
+}
+
+impl Screen {
+    /// The page for the Gnomon (`Gnomon::set_custom`): it shows what [`Screen::show`] last set.
+    pub fn view(&self) -> Box<dyn pe_render::gnomon::PageView> {
+        Box::new(pe_render::page_map::SharedPage(self.page.clone()))
+    }
+
+    pub fn selected(&self) -> Option<Key> {
+        self.selected
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// The icons the current tab shows.
+    fn items<'p>(&self, p: &'p Page) -> &'p [MapItem] {
+        match self.tab {
+            Tab::Home => &p.items,
+            Tab::Builtins => &p.builtins,
+        }
+    }
+
+    /// What the page shows for `p`, the selection dropped if its object is gone.
+    pub fn content(&mut self, p: &Page) -> pe_render::page_map::MapContent {
+        use pe_render::menu::Button;
+        let items = self.items(p);
+        if self.selected.is_some_and(|k| !items.iter().any(|i| i.key == k)) {
+            self.selected = None;
+        }
+        let picked = self.selected.is_some();
+        let header = match (self.tab, &p.holding) {
+            (Tab::Builtins, _) if p.in_builtins => "You're in Built-ins · changes here aren't saved".to_string(),
+            (Tab::Builtins, _) => "Built-ins ship with the game · pick one to take out or add".to_string(),
+            (Tab::Home, _) if items.is_empty() => "My Domain is empty · add objects from Built-ins".to_string(),
+            (Tab::Home, _) if p.here => "You're in My Domain · pick an object, then a spot".to_string(),
+            (Tab::Home, Some(n)) => format!("Holding {n}"),
+            (Tab::Home, None) => "Pick an object, then a spot to move it".to_string(),
+        };
+        let enable = |b: Button, on: bool| Button { enabled: on, ..b };
+        let buttons = match self.tab {
+            // The tab button names what it shows, not a place to go (@gnosarium-ux's M1); Take out is hidden where it
+            // can't apply, in the home (L1).
+            Tab::Home => {
+                let mut b =
+                    vec![enable(Button::new(bid::ENTER, if p.here { "You're here" } else { "Enter" }), !p.here)];
+                if !p.here {
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                }
+                b.push(enable(Button::new(bid::KEEP, "Keep in My Domain"), !p.here && p.holding.is_some()));
+                b.push(Button::new(bid::TAB, "Show Built-ins"));
+                b
+            }
+            Tab::Builtins => {
+                let enter = if p.in_builtins { "You're here" } else { "Enter" };
+                let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.in_builtins)];
+                // In the home, taking a built-in out is adding it: one button.
+                if !p.here {
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                }
+                b.push(enable(Button::new(bid::ADD, "Add to My Domain"), picked));
+                b.push(Button::new(bid::TAB, "Show My Domain"));
+                b
+            }
+        };
+        pe_render::page_map::MapContent {
+            header,
+            note: None,
+            icons: items
+                .iter()
+                .map(|i| pe_render::page_map::MapIcon {
+                    glyph: map_glyph(i.glyph),
+                    name: i.name.clone(),
+                    uv: to_uv(i.at),
+                })
+                .collect(),
+            selected: self.selected.and_then(|k| items.iter().position(|i| i.key == k)),
+            buttons,
+        }
+    }
+
+    /// Updates the page the Gnomon draws to `p`, with `note` (the last act's result) in place of the header while set.
+    pub fn show(&mut self, p: &Page, note: Option<&str>) {
+        let mut c = self.content(p);
+        c.note = note.map(str::to_string);
+        self.page.lock().unwrap_or_else(|e| e.into_inner()).set(c);
+    }
+
+    /// A hit on the page: an icon (de)selects, a spot moves the selection there (not on the Built-ins tab, which is
+    /// read-only), the tab button switches tabs, another button asks for its act.
+    pub fn hit(&mut self, p: &Page, h: pe_render::gnomon::PageHit) -> Option<Act> {
+        use pe_render::gnomon::PageHit;
+        use pe_render::page_map::ICON_BASE;
+        let builtins = self.tab == Tab::Builtins;
+        match h {
+            PageHit::Button(bid::TAB) => {
+                self.tab = if builtins { Tab::Home } else { Tab::Builtins };
+                self.selected = None;
+                None
+            }
+            PageHit::Button(b) if b >= ICON_BASE => {
+                let k = self.items(p).get((b - ICON_BASE) as usize)?.key;
+                self.selected = if self.selected == Some(k) { None } else { Some(k) };
+                None
+            }
+            PageHit::Point(_) if builtins => None,
+            PageHit::Point(uv) => {
+                let k = self.selected?;
+                Some(Act::Move(k, from_uv([uv[0] as f32, uv[1] as f32])))
+            }
+            PageHit::Button(bid::ENTER) if builtins => (!p.in_builtins).then_some(Act::EnterBuiltins),
+            PageHit::Button(bid::ENTER) => (!p.here).then_some(Act::Enter),
+            PageHit::Button(bid::TAKE_OUT) if p.here => None,
+            PageHit::Button(bid::TAKE_OUT) => match self.selected? {
+                Key::Saved(i) if !builtins => Some(Act::TakeOut(i)),
+                Key::Builtin(i) if builtins => Some(Act::TakeOutBuiltin(i)),
+                _ => None,
+            },
+            PageHit::Button(bid::KEEP) if !builtins && !p.here && p.holding.is_some() => Some(Act::Keep),
+            PageHit::Button(bid::ADD) if builtins => match self.selected? {
+                Key::Builtin(i) => Some(Act::AddBuiltin(i)),
+                _ => None,
+            },
+            PageHit::Button(_) => None,
+        }
+    }
+}
+
+// ---- the session's service (crate::session installs it; crate::menu's AppHost reads it) -------------------------
+
+/// How often the page re-reads the world or the saved home.
+const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// My Domain for the session running now: whether it is the home, the home's files, and the session's newest
+/// snapshots (for the live map and a take-out's layouts).
+pub struct Service {
+    here: bool,
+    /// Whether this session is the built-ins sandbox.
+    in_builtins: bool,
+    /// The built-ins (pe-world's `preset::home::starter`) and their icons.
+    builtins: Content,
+    builtin_items: Vec<MapItem>,
+    store: crate::home::Store,
+    shared: std::sync::Arc<crate::api::ApiShared>,
+    /// The home's fixed scenery, never on the map (empty elsewhere).
+    exclude: Vec<ObjectId>,
+    /// This machine's member, whose held object "Keep" keeps.
+    me: Option<pe_seams::MemberKey>,
+    cache: std::sync::Mutex<Option<(std::time::Instant, Vec<MapItem>)>>,
+    /// The saved home as last read, with its file's modification time: read again only when the file changes.
+    saved: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Content)>>,
+    /// What [`Page::status`] says.
+    status: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// A standing warning, shown when there's no status (the home session runs unsaved).
+    warning: std::sync::Mutex<Option<String>>,
+    /// The one write to the saved home that may be running (off the menu's thread; @shader-reviewer's M2).
+    writer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+static INSTALLED: std::sync::Mutex<Option<std::sync::Arc<Service>>> = std::sync::Mutex::new(None);
+
+/// Make `s` the current session's service.
+pub fn install(s: Service) -> std::sync::Arc<Service> {
+    let s = std::sync::Arc::new(s);
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+    s
+}
+
+/// Remove `mine` if it is still the current one (a test's two sessions in one process each remove their own).
+pub fn uninstall_if(mine: &std::sync::Arc<Service>) {
+    let mut slot = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, mine)) {
+        *slot = None;
+    }
+}
+
+/// The current session's service, if any.
+pub fn installed() -> Option<std::sync::Arc<Service>> {
+    INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+impl Service {
+    pub fn new(
+        here: bool,
+        store: crate::home::Store,
+        shared: std::sync::Arc<crate::api::ApiShared>,
+        exclude: Vec<ObjectId>,
+        me: Option<pe_seams::MemberKey>,
+    ) -> Service {
+        let builtins = pe_world::preset::home::starter();
+        let builtin_items = builtin_items(&builtins);
+        Service {
+            here,
+            in_builtins: false,
+            builtins,
+            builtin_items,
+            store,
+            shared,
+            exclude,
+            me,
+            cache: std::sync::Mutex::new(None),
+            saved: std::sync::Mutex::new(None),
+            status: std::sync::Arc::default(),
+            warning: std::sync::Mutex::new(None),
+            writer: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The first object this machine's hands hold, if any.
+    fn held(&self, snap: &WorldSnapshot) -> Option<ObjectId> {
+        snap.held_by_member(self.me?, snap.frame()).into_iter().next()
+    }
+
+    fn snapshot(&self) -> std::sync::Arc<WorldSnapshot> {
+        self.shared.wait_newer(0, std::time::Duration::ZERO).1
+    }
+
+    /// Shows `line` on the page whenever no act's result is showing (the session's lasting state, such as a home
+    /// that isn't being saved).
+    pub fn warn(&self, line: String) {
+        *self.warning.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+    }
+
+    /// Whether this session is the built-ins sandbox.
+    pub fn is_builtins(&self) -> bool {
+        self.in_builtins
+    }
+
+    /// The service of the built-ins sandbox.
+    pub fn in_builtins(self) -> Service {
+        Service { in_builtins: true, ..self }
+    }
+
+    /// The saved home, read without writing ([`crate::home::Store::peek`]) and kept until its file changes, so the
+    /// page's refresh costs a stat, not a decode (@shader-reviewer's M2).
+    fn saved(&self) -> Content {
+        let mut c = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.store.modified();
+        if !c.as_ref().is_some_and(|(at, _)| at.is_some() && *at == now) {
+            *c = Some(self.store.peek());
+        }
+        c.as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
+    }
+
+    /// Runs `write` (a change to the saved home) on its own thread, one at a time; its result goes to
+    /// [`Page::status`]. The line for the page now.
+    fn write(
+        &self,
+        what: &str,
+        write: impl FnOnce(&crate::home::Store) -> Result<String, String> + Send + 'static,
+    ) -> Result<String, String> {
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if w.as_ref().is_some_and(|t| !t.is_finished()) {
+            return Err("Still saving My Domain; try again in a moment".into());
+        }
+        let line = format!("{what}…");
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
+        let (store, status) = (self.store.clone(), self.status.clone());
+        let t = std::thread::Builder::new().name("pe-mydomain-write".into()).spawn(move || {
+            // One writer of the home at a time (crate::home::LOCK): another instance's home session saves over
+            // anything written here.
+            let done = match store.try_lock() {
+                Ok(Some(_lock)) => write(&store).unwrap_or_else(|e| e),
+                Ok(None) => format!("My Domain wasn't changed: {}", crate::home::LOCKED),
+                Err(e) => format!("My Domain wasn't saved: {e}"),
+            };
+            *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
+        });
+        *w = Some(t.map_err(|e| format!("My Domain wasn't saved: {e}"))?);
+        Ok(line)
+    }
+
+    /// Waits for a write to the saved home that is still running (the session's stop).
+    pub fn finish(&self) {
+        if let Some(t) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = t.join();
+        }
+    }
+
+    fn forget(&self) {
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The page now: the live home's roots while here, else the saved home's; re-read at most every [`REFRESH`].
+    pub fn page(&self) -> Page {
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = c.as_ref().is_some_and(|(at, _)| at.elapsed() < REFRESH);
+        if !fresh {
+            let items = if self.here {
+                live_items(&self.snapshot(), &self.exclude, Pos::ORIGIN)
+            } else {
+                offline_items(&self.saved())
+            };
+            *c = Some((std::time::Instant::now(), items));
+        }
+        let holding = if self.here {
+            None
+        } else {
+            let snap = self.snapshot();
+            self.held(&snap).map(|id| snap.name(id).unwrap_or_else(|| "an object".into()))
+        };
+        let items = c.as_ref().map(|(_, i)| i.clone()).unwrap_or_default();
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let status = status.or_else(|| self.warning.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        Page {
+            here: self.here,
+            in_builtins: self.in_builtins,
+            items,
+            builtins: self.builtin_items.clone(),
+            holding,
+            status,
+        }
+    }
+
+    /// Do `act` (all but Enter, which is the session manager's); `ahead` is the spot in front of the head, relative
+    /// to the world's origin, where a take-out goes. The line for the page.
+    pub fn act(&self, act: Act, ahead: Option<[f64; 3]>) -> String {
+        let queue = |what: String, tx: Transaction| match crate::spawn::installed() {
+            Some(s) if s.ask(crate::spawn::Job::Tx(what.clone(), tx)) => format!("{what}…"),
+            _ => format!("{what}: this session takes no changes"),
+        };
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let r = match act {
+            Act::Enter | Act::EnterBuiltins => Err("Enter is the session manager's".to_string()),
+            Act::Move(Key::Live(id), at) if self.here => Ok(queue("Move".into(), move_tx(id, at))),
+            Act::Move(Key::Saved(i), at) if !self.here => self.write("Moving", move |store| {
+                let mut s = store.load().map_err(|e| format!("My Domain couldn't be read: {e}"))?.content;
+                if !move_offline(&mut s, i, at) {
+                    return Err("That object has no place to move".into());
+                }
+                store.save(&s).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
+                Ok("Moved in My Domain".into())
+            }),
+            Act::Move(..) => Err("That object isn't on this map any more".into()),
+            Act::TakeOut(i) if !self.here => {
+                let snap = self.snapshot();
+                let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
+                let at = ahead.unwrap_or([0.0, 1.0, -0.5]);
+                take_out_tx(&self.saved(), i, &snap, parent, at)
+                    .map(|tx| queue("Take out".into(), tx))
+                    .ok_or_else(|| "That object isn't in My Domain any more".into())
+            }
+            Act::TakeOut(_) => Err("You're in My Domain: everything here is already out".into()),
+            Act::Keep if !self.here => {
+                let snap = self.snapshot();
+                match self.held(&snap) {
+                    None => Err("Hold the object you want to keep".into()),
+                    Some(id) => {
+                        let name = snap.name(id).unwrap_or_else(|| "The object".into());
+                        let piece =
+                            snap.content(&[id], Pos::ORIGIN).map_err(|e| format!("{name} can't be kept: {e:?}"));
+                        piece.and_then(|piece| {
+                            self.write(&format!("Keeping {name}"), move |store| {
+                                keep(store, &piece).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
+                                Ok(format!("{name}: kept in My Domain{}", scripts_note(&piece)))
+                            })
+                        })
+                    }
+                }
+            }
+            Act::Keep => Err("You're in My Domain: it keeps what's here by itself".into()),
+            Act::TakeOutBuiltin(i) => self.take_out_builtin(i, ahead, "Take out", &queue),
+            // In the home, adding a built-in is taking it out there.
+            Act::AddBuiltin(i) if self.here => {
+                let name = self.builtin_name(i);
+                self.take_out_builtin(i, ahead, &format!("Adding {name} in front of you"), &queue)
+            }
+            Act::AddBuiltin(i) => {
+                let snap = self.snapshot();
+                match self.builtins.subtree(i, snap.registry()) {
+                    None => Err("That isn't a built-in".into()),
+                    Some(piece) => {
+                        let name = offline_items(&piece).first().map(|i| i.name.clone()).unwrap_or_default();
+                        self.write(&format!("Adding {name}"), move |store| {
+                            keep(store, &piece).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
+                            Ok(format!("{name}: added to My Domain"))
+                        })
+                    }
+                }
+            }
+        };
+        self.forget();
+        r.unwrap_or_else(|e| e)
+    }
+
+    /// Built-in `i`'s name.
+    fn builtin_name(&self, i: u32) -> String {
+        let item = self.builtin_items.iter().find(|b| b.key == Key::Builtin(i));
+        item.map_or_else(|| "The object".into(), |b| b.name.clone())
+    }
+
+    /// Built-in `i` inserted into the domain this machine is in, ahead of the head (`ahead`), as `what`.
+    fn take_out_builtin(
+        &self,
+        i: u32,
+        ahead: Option<[f64; 3]>,
+        what: &str,
+        queue: &dyn Fn(String, Transaction) -> String,
+    ) -> Result<String, String> {
+        let snap = self.snapshot();
+        let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
+        let at = ahead.unwrap_or([0.0, 1.0, -0.5]);
+        take_out_tx(&self.builtins, i, &snap, parent, at)
+            .map(|tx| queue(what.into(), tx))
+            .ok_or_else(|| "That isn't a built-in".into())
+    }
+
+    fn has_spawned(&self, snap: &WorldSnapshot) -> bool {
+        snap.roots().iter().any(|&r| snap.name(r).as_deref() == Some(crate::spawn::SPAWNED.trim_start_matches('/')))
+    }
+}
+
+// ---- taking out and keeping (C8, C9) --------------------------------------------------------------------------
+
+/// The z of the row where kept objects are put down in the saved home, relative to its origin.
+pub const KEPT_ROW_Z: f64 = -2.5;
+/// The spacing of that row.
+pub const KEPT_STEP: f64 = 0.6;
+
+/// "Take out": the change that inserts top-level item `top` of `content` (with its subtree) under `parent` (a path,
+/// such as `/Spawned` on the plane; `None` makes it a new root, as in a home), its top at `at` relative to the world's
+/// origin. `None` if `top`
+/// isn't a top-level item. `snap` (the destination's) gives the rows' layouts, so only the subtree's own blobs travel.
+pub fn take_out_tx(
+    content: &Content,
+    top: u32,
+    snap: &WorldSnapshot,
+    parent: Option<&str>,
+    at: [f64; 3],
+) -> Option<Transaction> {
+    let one = content.subtree(top, snap.registry())?;
+    let name = offline_items(&one).first().map(|i| i.name.clone()).unwrap_or_default();
+    let mut op = json!({
+        "op": "insert", "content": one.to_text(), "as": "$t",
+        "components": {"Transform": {"position": {"relative_to": "world_origin", "offset": at}}}
+    });
+    if let Some(p) = parent {
+        op["parent"] = json!(p);
+    }
+    serde_json::from_value(json!({"label": format!("Take out {name}"), "ops": [op]})).ok()
+}
+
+/// Where the next kept object goes in `content`: along [`KEPT_ROW_Z`], one step past the kept objects already there,
+/// wrapping onto a further row each time the map's width is used up.
+pub fn next_kept_spot(content: &Content) -> [f64; 2] {
+    let on_row = |z: f64| offline_items(content).iter().filter(|i| (i.at[1] - z).abs() < KEPT_STEP / 2.0).count();
+    let per_row = ((MAP_SIDE - 2.0) / KEPT_STEP) as usize;
+    let mut z = KEPT_ROW_Z;
+    loop {
+        let n = on_row(z);
+        if n < per_row {
+            return [-(MAP_SIDE / 2.0 - 1.0) + n as f64 * KEPT_STEP, z];
+        }
+        z -= KEPT_STEP;
+        if z < -MAP_SIDE / 2.0 {
+            return [0.0, KEPT_ROW_Z];
+        }
+    }
+}
+
+/// What a kept line adds when the object's scripts weren't kept (content v1 keeps engine components only;
+/// @shader-reviewer's L1).
+fn scripts_note(piece: &Content) -> &'static str {
+    if piece.skipped_rows > 0 { " (its scripts aren't kept yet)" } else { "" }
+}
+
+/// "Keep in My Domain" (C9, from any domain): `piece` (one object and its subtree, from the domain this machine is
+/// in) appended to the saved home at [`next_kept_spot`]. Returns where it went.
+pub fn keep(store: &crate::home::Store, piece: &Content) -> std::io::Result<[f64; 2]> {
+    let mut home = store.load()?.content;
+    let at = next_kept_spot(&home);
+    let base = u32::try_from(home.items.len()).unwrap_or(u32::MAX);
+    for (k, it) in piece.items.iter().enumerate() {
+        let mut it = it.clone();
+        it.parent = it.parent.map(|p| p + base);
+        home.items.push(it);
+        if k == 0 {
+            let top = base;
+            if !move_offline(&mut home, top, at) {
+                return Err(std::io::Error::other("the kept object has no transform"));
+            }
+        }
+    }
+    home.blobs.extend(piece.blobs.iter().map(|(h, b)| (*h, b.clone())));
+    store.save(&home)?;
+    Ok(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pe_world::preset::home::{STARTER_ROW_Z, starter};
+
+    #[test]
+    fn the_map_is_the_floor_ahead_is_up_and_off_the_floor_is_the_edge() {
+        assert_eq!(to_uv([0.0, 0.0]), [0.5, 0.5]);
+        let ahead = to_uv([0.0, -4.0]);
+        assert!(ahead[1] < 0.5, "ahead (-z) is up the page: {ahead:?}");
+        assert_eq!(to_uv([100.0, -100.0]), [1.0, 0.0]);
+        for at in [[1.5, -2.25], [-7.0, 3.0], [0.0, 0.0]] {
+            let back = from_uv(to_uv(at));
+            assert!((back[0] - at[0]).abs() < 1e-4 && (back[1] - at[1]).abs() < 1e-4, "{at:?} {back:?}");
+        }
+    }
+
+    #[test]
+    fn the_saved_starter_set_shows_each_top_level_object_on_its_row() {
+        let c = starter();
+        let items = offline_items(&c);
+        assert_eq!(items.len(), c.tops().count());
+        assert_eq!(items[0].name, pe_world::preset::plane_names::BOX);
+        assert_eq!(items[0].glyph, Glyph::Box);
+        // Every top-level object stands on the starter row, except the pool table on its own spot ahead of it.
+        let pool = pe_world::preset::pool::names::ROOT;
+        assert!(items.iter().filter(|i| i.name != pool).all(|i| (i.at[1] - STARTER_ROW_Z).abs() < 1e-9), "{items:?}");
+        let table = items.iter().find(|i| i.name == pool).expect("the starter pool table");
+        let spot = pe_world::preset::home::POOL_TABLE_AT;
+        assert!((table.at[0] - spot[0]).abs() < 1e-9 && (table.at[1] - spot[2]).abs() < 1e-9, "{table:?}");
+        let stack = items.iter().find(|i| i.name == pe_world::preset::plane_names::STACK).unwrap();
+        assert_eq!(stack.glyph, Glyph::Other, "a group of parts");
+    }
+
+    #[test]
+    fn the_screen_selects_moves_and_offers_only_what_fits_where_you_are() {
+        use pe_render::gnomon::PageHit;
+        use pe_render::page_map::ICON_BASE;
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-screen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::home::Store::at(dir.clone());
+        store.save(&starter()).unwrap();
+        let items = offline_items(&store.load().unwrap().content);
+        let _ = std::fs::remove_dir_all(dir);
+        let builtins = builtin_items(&starter());
+        let away = Page { items: items.clone(), builtins: builtins.clone(), ..Page::default() };
+        let mut s = Screen::default();
+        let c = s.content(&away);
+        assert_eq!(c.icons.len(), items.len());
+        let on = |c: &pe_render::page_map::MapContent, id| c.buttons.iter().find(|b| b.id == id).unwrap().enabled;
+        assert!(on(&c, bid::ENTER) && !on(&c, bid::TAKE_OUT) && !on(&c, bid::KEEP) && on(&c, bid::TAB));
+        assert_eq!(s.hit(&away, PageHit::Point([0.5, 0.5])), None, "nothing selected");
+        assert_eq!(s.hit(&away, PageHit::Button(ICON_BASE + 1)), None);
+        assert_eq!(s.selected(), Some(items[1].key));
+        assert!(on(&s.content(&away), bid::TAKE_OUT));
+        assert_eq!(s.hit(&away, PageHit::Point([0.5, 0.5])), Some(Act::Move(items[1].key, [0.0, 0.0])));
+        let Key::Saved(i) = items[1].key else { panic!("a saved item") };
+        assert_eq!(s.hit(&away, PageHit::Button(bid::TAKE_OUT)), Some(Act::TakeOut(i)));
+        assert_eq!(s.hit(&away, PageHit::Button(bid::KEEP)), None, "nothing held");
+        let holding = Page { holding: Some("Ball".into()), ..away.clone() };
+        assert_eq!(s.hit(&holding, PageHit::Button(bid::KEEP)), Some(Act::Keep));
+        // In the home: no Enter, no Take out, no Keep; the selection goes when its object does.
+        let here = Page { here: true, items: items[..1].to_vec(), builtins: builtins.clone(), ..Page::default() };
+        let c = s.content(&here);
+        assert!(!on(&c, bid::ENTER) && c.selected.is_none());
+        let ids: Vec<u32> = c.buttons.iter().map(|b| b.id).collect();
+        assert_eq!(ids, [bid::ENTER, bid::KEEP, bid::TAB], "no Take out in the home");
+        assert_eq!(s.hit(&here, PageHit::Button(bid::ENTER)), None);
+        assert!(bid::is_mine(ICON_BASE) && bid::is_mine(bid::ADD) && !bid::is_mine(crate::menu::id::QUIT));
+    }
+
+    /// The Built-ins tab (the user's ruling, 11-28): read-only icons; Enter goes to the sandbox, Take out puts a built-in into the
+    /// world you're in, Add to My Domain copies it into the home (in the home, one button does both).
+    #[test]
+    fn the_built_ins_tab_enters_the_sandbox_takes_out_and_adds() {
+        use pe_render::gnomon::PageHit;
+        use pe_render::page_map::ICON_BASE;
+        let builtins = builtin_items(&starter());
+        assert_eq!(builtins.len(), starter().tops().count());
+        assert!(builtins.iter().all(|i| matches!(i.key, Key::Builtin(_))));
+        let away = Page { builtins: builtins.clone(), ..Page::default() };
+        let mut s = Screen::default();
+        let c = s.content(&away);
+        assert!(c.header.contains("empty"), "an empty home points at Built-ins: {}", c.header);
+        assert_eq!(s.hit(&away, PageHit::Button(bid::TAB)), None);
+        assert_eq!(s.tab(), Tab::Builtins);
+        let c = s.content(&away);
+        assert_eq!(c.icons.len(), builtins.len());
+        let ids: Vec<u32> = c.buttons.iter().map(|b| b.id).collect();
+        assert_eq!(ids, [bid::ENTER, bid::TAKE_OUT, bid::ADD, bid::TAB]);
+        assert_eq!(s.hit(&away, PageHit::Button(bid::ENTER)), Some(Act::EnterBuiltins));
+        assert_eq!(s.hit(&away, PageHit::Button(bid::ADD)), None, "nothing picked");
+        assert_eq!(s.hit(&away, PageHit::Button(ICON_BASE + 2)), None);
+        let Key::Builtin(i) = builtins[2].key else { panic!() };
+        assert_eq!(s.hit(&away, PageHit::Point([0.5, 0.5])), None, "the built-ins don't move");
+        assert_eq!(s.hit(&away, PageHit::Button(bid::TAKE_OUT)), Some(Act::TakeOutBuiltin(i)));
+        assert_eq!(s.hit(&away, PageHit::Button(bid::ADD)), Some(Act::AddBuiltin(i)));
+        // In the home: no separate Take out.
+        let here = Page { here: true, ..away.clone() };
+        let ids: Vec<u32> = s.content(&here).buttons.iter().map(|b| b.id).collect();
+        assert_eq!(ids, [bid::ENTER, bid::ADD, bid::TAB]);
+        assert_eq!(s.hit(&here, PageHit::Button(bid::TAKE_OUT)), None);
+        // In the sandbox: Enter is "You're here".
+        let sandbox = Page { in_builtins: true, ..away.clone() };
+        let c = s.content(&sandbox);
+        assert!(!c.buttons[0].enabled && c.header.contains("aren't saved"), "{}", c.header);
+        assert_eq!(s.hit(&sandbox, PageHit::Button(bid::ENTER)), None);
+        // Switching back drops the selection.
+        assert_eq!(s.hit(&away, PageHit::Button(bid::TAB)), None);
+        assert_eq!((s.tab(), s.selected()), (Tab::Home, None));
+    }
+
+    #[test]
+    fn a_kept_object_lands_on_the_kept_row_and_the_next_one_beside_it() {
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::home::Store::at(dir.clone());
+        store.save(&starter()).unwrap();
+        let home = store.load().unwrap().content;
+        let snap = pe_world::preset::home::home_on(
+            pe_seams::LineId(pe_seams::Hash([1; 32])),
+            1,
+            pe_world::BlobStore::default(),
+            Pos::ORIGIN,
+            &Content::default(),
+        )
+        .unwrap()
+        .world
+        .snapshot(pe_seams::Frame(0));
+        let sphere = home.subtree(1, snap.registry()).unwrap();
+        let a = keep(&store, &sphere).unwrap();
+        let b = keep(&store, &sphere).unwrap();
+        assert_eq!(a[1], KEPT_ROW_Z);
+        assert!((b[0] - a[0] - KEPT_STEP).abs() < 1e-9, "{a:?} {b:?}");
+        let after = offline_items(&store.load().unwrap().content);
+        assert_eq!(after.len(), home.tops().count() + 2);
+        let tx = take_out_tx(&home, 1, &snap, Some("/Spawned"), [0.0, 1.0, -0.5]).unwrap();
+        assert_eq!(tx.ops.len(), 1);
+        assert!(take_out_tx(&home, 9999, &snap, None, [0.0; 3]).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_move_on_the_page_moves_the_saved_object_and_nothing_else() {
+        let mut c = starter();
+        let before = offline_items(&c);
+        let Key::Saved(t) = before[1].key else { panic!() };
+        assert!(move_offline(&mut c, t, [3.0, -5.0]));
+        let after = offline_items(&c);
+        assert_eq!(after[1].at, [3.0, -5.0]);
+        assert_eq!((&after[0], &after[2]), (&before[0], &before[2]));
+        assert!(!move_offline(&mut c, t + 100, [0.0, 0.0]));
+        let tx = move_tx(ObjectId::from_u128(5), [1.0, 2.0]);
+        assert_eq!(tx.ops.len(), 1);
+    }
+
+    /// Away from home, the page reads the saved home without writing anything, and a move is written off the
+    /// caller's thread, reporting on the page when done (@shader-reviewer's M2).
+    #[test]
+    fn away_from_home_the_page_only_reads_and_a_move_reports_when_written() {
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-service-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::home::Store::at(dir.clone());
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let facts = crate::api::Facts {
+            world_name: "Plane".into(),
+            line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: None,
+        };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let s = Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), None);
+        let page = s.page();
+        assert!(page.items.is_empty(), "no home on disk yet: an empty one");
+        assert_eq!(page.builtins.len(), starter().tops().count());
+        assert!(!dir.exists(), "reading the page wrote nothing");
+        // Adding a built-in away from home writes a plain copy into the saved home, off the caller's thread.
+        let Key::Builtin(b) = page.builtins[1].key else { panic!("a built-in") };
+        assert!(s.act(Act::AddBuiltin(b), None).starts_with("Adding "));
+        s.finish();
+        let added = store.load().unwrap().content;
+        assert_eq!(added.tops().count(), 1);
+        // While another instance holds the home, a write is refused and says why (@shader-reviewer's L4).
+        let held = store.try_lock().unwrap().expect("the lock");
+        s.act(Act::AddBuiltin(b), None);
+        s.finish();
+        assert!(s.page().status.unwrap().contains(crate::home::LOCKED));
+        assert_eq!(store.load().unwrap().content.tops().count(), 1, "nothing written");
+        drop(held);
+        assert_eq!(offline_items(&added)[0].name, page.builtins[1].name);
+        assert_eq!(offline_items(&added)[0].at[1], KEPT_ROW_Z);
+        store.save(&starter()).unwrap();
+        s.forget(); // the page above cached the one-object home for REFRESH
+        let Key::Saved(t) = s.page().items[1].key else { panic!("a saved object") };
+        let line = s.act(Act::Move(Key::Saved(t), [3.0, -5.0]), None);
+        assert_eq!(line, "Moving…");
+        s.finish();
+        assert_eq!(s.page().status.as_deref(), Some("Moved in My Domain"));
+        assert_eq!(offline_items(&store.load().unwrap().content)[1].at, [3.0, -5.0]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(s.page().items[1].at, [3.0, -5.0], "the page sees the written file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

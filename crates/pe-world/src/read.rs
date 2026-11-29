@@ -197,6 +197,11 @@ impl WorldSnapshot {
         self.world.members.get(&who).copied()
     }
 
+    /// The components' layouts at this frame (content's rows read through them, crate::content).
+    pub fn registry(&self) -> &pe_sim::Registry {
+        self.store.registry()
+    }
+
     pub fn name(&self, id: ObjectId) -> Option<String> {
         let n = self.store.get::<Name>(id)?;
         let bytes = self.blobs.get(&n.text)?;
@@ -232,6 +237,16 @@ impl WorldSnapshot {
     }
 
     /// The objects `hand` holds at `now`: those whose unexpired claim names it (7.2), in id order.
+    /// What `owner`'s hands hold at `now`, either hand (My Domain's "Keep", pe-app), sorted.
+    pub fn held_by_member(&self, owner: MemberKey, now: Frame) -> Vec<ObjectId> {
+        let hands: Vec<ObjectId> =
+            self.store.iter::<crate::components::Hand>().filter(|(_, h)| h.owner == owner).map(|(id, _)| id).collect();
+        let mut held: Vec<ObjectId> = hands.iter().flat_map(|&h| self.held_by_hand(h, now)).collect();
+        held.sort();
+        held.dedup();
+        held
+    }
+
     pub fn held_by_hand(&self, hand: ObjectId, now: Frame) -> Vec<ObjectId> {
         self.claims.iter().filter(|(_, c)| c.hand == hand && c.until > now).map(|(&o, _)| o).collect()
     }

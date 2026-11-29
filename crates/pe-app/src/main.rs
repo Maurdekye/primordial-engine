@@ -193,8 +193,9 @@ struct Options {
     /// B's delay setting (the user's, app.md 3): how much of the display lead the shown present does
     /// not cover, so the world is drawn that long before the moment shown. 0 by default.
     display_delay: Duration,
-    /// `--preset ball-pit|plane|tower`: the world an `--open` session starts (genesis.rs `PRESET`, `PLANE`); the ball pit
-    /// with 500 balls when not given. Only the opener's choice counts: a joiner builds the world its imported record
+    /// `--preset home|ball-pit|plane|tower`: the world an `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`,
+    /// `TOWER`). When not given: My Domain in VR or in a window (C1, @coordinator-opus), the ball pit with 500
+    /// balls headless, as the scripts expect. Only the opener's choice counts: a joiner builds the world its imported record
     /// names, and says so if it was given one (@engine-architect).
     preset: Option<pe_world::preset::Preset>,
     /// `--inject-fault-at`: the frame at which this machine injects a deliberate test fault (pe-app's `fault`).
@@ -266,6 +267,7 @@ fn options() -> Options {
                 o.preset = Some(match args.next().as_deref() {
                     Some("ball-pit") => pe_world::preset::Preset::BallPit { balls: 500 },
                     Some("plane") => pe_world::preset::Preset::Plane,
+                    Some("home") => pe_world::preset::Preset::Home,
                     Some("tower") => pe_world::preset::Preset::Tower,
                     _ => usage(),
                 })
@@ -714,7 +716,11 @@ fn main() {
         advertise: options.advertise.clone(),
         identity: identity.clone(),
         seed,
-        preset: options.preset.unwrap_or(pe_world::preset::Preset::BallPit { balls: 500 }),
+        preset: options.preset.unwrap_or(if options.headless {
+            pe_world::preset::Preset::BallPit { balls: 500 }
+        } else {
+            pe_world::preset::Preset::Home
+        }),
         display_delay: options.display_delay,
         check_replay: options.check_replay,
         mcp,
@@ -1066,7 +1072,7 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--display-delay <ms>] [--preset ball-pit|plane|tower] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--display-delay <ms>] [--preset home|ball-pit|plane|tower] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

@@ -481,8 +481,8 @@ impl Component for Folder {
     }
 }
 
-/// Which starter object an object came from (design domain-eng d1, C7: "Restore starter set" adds back the starter
-/// objects a home no longer has). Provenance only: nothing in play reads it, and a copy keeps it.
+/// Which built-in an object was copied from (design domain-eng d1): a label only. Nothing in play reads it, a copy
+/// keeps it, and nothing follows a built-in's later versions through it (the user's ruling, 11-28).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Starter {

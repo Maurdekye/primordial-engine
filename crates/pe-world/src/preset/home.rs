@@ -3,9 +3,11 @@
 //! - **A home is an ordinary world** built at frame 0 from two parts: its **scenery** (a static floor, a lamp and the
 //!   `World settings` root holding its limits), which genesis always makes and the save never keeps, and its
 //!   **content** ([`crate::content::Content`]), the player's own objects, which the save keeps.
-//! - **The starter set** ([`starter`]) is the content of a new home: the objects shipped with the game, each a
-//!   ready physical object (physics on by default), laid out in a row ahead of where players stand.
-//!   Later starter objects (artifacts, the pool table) are added here.
+//! - **The built-ins** ([`starter`]): the objects shipped with the game, each a ready physical object (physics on by
+//!   default), laid out in a row ahead of where players stand. They are the content of the built-ins domain, a local
+//!   read-only domain the game ships with (pe-app's sandbox); a new home starts empty, and an object added to it from
+//!   the built-ins is a plain copy that never follows the built-in's later versions (the user's ruling, 11-28). Later
+//!   built-ins (artifacts, the pool table) are added here.
 //! - **Built through the edit path:** the scenery is one transaction by world logic, as for the plane; the content
 //!   follows as further transactions ([`crate::content::Content::transactions`]) on the same chain, so every row is
 //!   checked as an edit's would be, and the objects' ids derive from the session's line (2.1).
@@ -133,7 +135,7 @@ fn scenery(blobs: &BlobStore, origin: Pos) -> Transaction {
     }
 }
 
-/// The starter set: the content of a new home (module doc). Each object is top-level, physical and grabbable: the box,
+/// The built-ins: the content of the built-ins domain (module doc). Each object is top-level, physical and grabbable: the box,
 /// sphere and capsule of the plane's templates, its stack of boxes, and its three heavy objects, in one row along
 /// [`STARTER_ROW_Z`], each resting on the floor.
 pub fn starter() -> Content {
@@ -191,30 +193,4 @@ pub const POOL_TABLE_AT: [f64; 3] = [0.0, 0.0, -4.0];
 
 fn starter_row(name: &str) -> crate::edit::Row {
     row(Starter { key: starter_key(name) })
-}
-
-/// "Restore starter set" (C7): the starter objects `world` no longer holds, as content to put back. An object counts
-/// as held while any object anywhere in the world carries its [`Starter`] key (moved, renamed or put in a folder).
-pub fn missing_starters(world: &World) -> Content {
-    let have: std::collections::BTreeSet<u64> = world.store().iter::<Starter>().map(|(_, s)| s.key).collect();
-    let all = starter();
-    let tops: Vec<u32> = all.tops().collect();
-    let mut out = Content { blobs: all.blobs.clone(), ..Content::default() };
-    for (t, &top) in tops.iter().enumerate() {
-        let end = tops.get(t + 1).copied().unwrap_or(all.items.len() as u32);
-        let key = all.items[top as usize].rows.iter().find(|r| r.0 == crate::components::ids::STARTER).map(|r| {
-            let s: Starter = bytemuck::pod_read_unaligned(&r.1);
-            s.key
-        });
-        if key.is_some_and(|k| have.contains(&k)) {
-            continue;
-        }
-        let base = out.items.len() as u32;
-        for i in top..end {
-            let mut it = all.items[i as usize].clone();
-            it.parent = it.parent.map(|p| p - top + base);
-            out.items.push(it);
-        }
-    }
-    out
 }

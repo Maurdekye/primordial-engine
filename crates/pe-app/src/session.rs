@@ -60,8 +60,12 @@ pub const REBIND_WAIT: Duration = Duration::from_secs(2);
 /// What a session starts as.
 #[derive(Clone, Debug)]
 pub enum Start {
-    /// A session of this machine's own (`--open`, New session, Leave).
+    /// A session of this machine's own (`--open`, New session, Leave): My Domain when the spec's preset is the home
+    /// (C1, the default in VR and in a window), else the preset's world.
     Open,
+    /// The built-ins (crate::mydomain::BUILTINS): a session of this machine's own on the home's scenery with the
+    /// objects that ship with the game, a sandbox that never saves (the user's ruling, 11-28).
+    Builtins,
     /// Join the session this invite names.
     Join(Invite),
     /// The world alone, with no session (`--alone`, tests).
@@ -157,6 +161,12 @@ pub struct Running {
     spawner: Option<Arc<crate::spawn::Spawner>>,
     /// The Index's reader for this session's world (pe_app::index).
     index: Option<Arc<crate::index::Index>>,
+    /// My Domain's page for this session (crate::mydomain).
+    my_domain: Option<Arc<crate::mydomain::Service>>,
+    /// My Domain's saver, while this session is this machine's home (crate::home).
+    home: Option<crate::home::Saver>,
+    /// The domain's name as players see it: the home's label, else the preset's world.
+    pub label: String,
     /// Who may join (M2): the console's `visibility` and the Sessions page change it through this.
     access: Option<Arc<crate::address::AccessEdit>>,
     /// An opener's current invite: a fresh one replaces each one used (joins at n >= 3).
@@ -270,6 +280,22 @@ pub fn start_with(
     let runner: Box<dyn ScriptRunner> = Box::new(runner);
     let wake = WakeLater::default();
     let first = ordinal <= 1;
+    // My Domain (C1): its content and settings, when this machine opens its own session on the home preset.
+    let mut home: Option<(crate::home::Store, Arc<pe_world::content::Content>, crate::home::Settings)> = None;
+    let mut home_line = None;
+    if matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home {
+        let store = crate::home::Store::beside(&spec.identity);
+        let loaded =
+            store.load().map_err(|e| Failed(format!("My Domain didn't open ({}): {e}", store.dir().display())))?;
+        crate::out!("home: {} ({})", loaded.note, store.dir().display());
+        home = Some((store, Arc::new(loaded.content), loaded.settings));
+    }
+    // The built-ins: the home's scenery and the shipped objects, never saved.
+    let builtins = matches!(start, Start::Builtins);
+    let content = match &home {
+        Some(h) => Some(h.1.clone()),
+        None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
+    };
     let mut voice_end = None;
     let (sim, role, networked, invite_now) = match start {
         Start::Alone => {
@@ -288,19 +314,21 @@ pub fn start_with(
             .with_display_delay(spec.display_delay);
             (sim, Role::Alone, false, None)
         }
-        Start::Open => {
+        Start::Open | Start::Builtins => {
             let (ep, warning) = bind(spec, true, &kept.host, &wake)?;
             let display_delay_ms = u32::try_from(spec.display_delay.as_millis()).unwrap_or(u32::MAX);
             let p = OpenParams {
                 seed: WORLD_SEED,
-                preset: spec.preset,
+                preset: if builtins { pe_world::preset::Preset::Home } else { spec.preset },
                 rate,
                 epoch_lead: Duration::ZERO,
                 display_delay_ms,
+                home: content,
             };
             let opened = ep
                 .open_alone(&p, INVITE_VALID, T_JOIN, runner)
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
+            home_line = Some(opened.genesis.line());
             let mut s = opened.session;
             if kept.voice.is_some() {
                 voice_end = s.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
@@ -391,9 +419,14 @@ pub fn start_with(
     };
     let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?;
     let me = sim.local_member();
+    let label = match &home {
+        Some(h) => h.2.label.clone(),
+        None if builtins => crate::mydomain::BUILTINS.to_string(),
+        None => WORLD_NAME.to_string(),
+    };
     let ports = {
         let arrival = wake.arrival();
-        sim.ports(WORLD_NAME, move || arrival())
+        sim.ports(&label, move || arrival())
     };
     let sim = match &ports {
         Some(p) => sim.with_api(p.clone()),
@@ -429,10 +462,36 @@ pub fn start_with(
         builder: None,
         spawner: None,
         index: None,
+        my_domain: None,
+        home: None,
+        label,
         access: None,
         tower: None,
     };
     let Some(ports) = ports else { return Ok(running) };
+    let exclude = match (&home, home_line) {
+        (Some(_), Some(line)) => Some(pe_world::preset::home::scenery_ids(line, WORLD_SEED).to_vec()),
+        _ => None,
+    };
+    let service = crate::mydomain::Service::new(
+        exclude.is_some(),
+        crate::home::Store::beside(&spec.identity),
+        ports.shared.clone(),
+        exclude.unwrap_or_default(),
+        me,
+    );
+    running.my_domain = Some(crate::mydomain::install(if builtins { service.in_builtins() } else { service }));
+    if let (Some((store, content, _)), Some(line)) = (home, home_line) {
+        match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content) {
+            Ok(s) => running.home = Some(s),
+            Err(e) => {
+                crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
+                if let Some(md) = &running.my_domain {
+                    md.warn(format!("{e}: changes here won't be saved"));
+                }
+            }
+        }
+    }
     #[cfg(test)]
     {
         *kept.api.lock().unwrap_or_else(|e| e.into_inner()) = Some(ports.shared.clone());
@@ -600,6 +659,10 @@ impl Running {
         if let Some(p) = &self.ports {
             p.close();
         }
+        if let Some(d) = self.my_domain.take() {
+            crate::mydomain::uninstall_if(&d);
+            d.finish();
+        }
         if let Some(a) = self.access.take() {
             crate::address::uninstall_access_if(&a);
         }
@@ -658,6 +721,10 @@ impl Running {
                 None => report.left_behind.push("pe-sim"),
             }
         }
+        // My Domain's last save, of the state the simulation last published.
+        if let Some(h) = self.home.take() {
+            h.stop();
+        }
         crate::replay::clear_request();
         if self.ordinal <= 1 && crate::fault::disarm() {
             crate::out!("FAULT INJECTION: the test fault ended with session 1; later sessions run without it");
@@ -689,6 +756,8 @@ impl Running {
 pub enum Want {
     /// Leave this session for a new one of this machine's own (New session, Leave).
     New,
+    /// Leave this session for the built-ins sandbox (My Domain's Built-ins tab).
+    Builtins,
     /// Leave this session and join the one this invite names.
     Join(Invite),
     /// Join the domain at this address (M2, `crate::address`): its status card is asked first, from the running session,
@@ -897,6 +966,7 @@ fn manage(
             }
             Want::Quit => break,
             Want::New => Start::Open,
+            Want::Builtins => Start::Builtins,
             Want::Join(invite) => Start::Join(invite),
             Want::JoinAddress(addr, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
@@ -1017,9 +1087,10 @@ fn swap_in(
             crate::out!("pe-app: {e}; quitting");
             None
         }
-        (Err(e), Start::Join(_)) => {
+        (Err(e), Start::Join(_) | Start::Builtins) => {
             crate::err!("pe-app: {e}; starting a session of your own");
-            set_view(view, |v| v.failure = Some(format!("Couldn't join: {e}")));
+            let what = if matches!(next, Start::Builtins) { "Built-ins didn't open" } else { "Couldn't join" };
+            set_view(view, |v| v.failure = Some(format!("{what}: {e}")));
             *ordinal += 1;
             cancel.store(false, Ordering::Release);
             match start(spec, kept, &Start::Open, cancel, *ordinal) {
@@ -1123,6 +1194,43 @@ mod tests {
     /// New session twice in one process (design d3, test 3): each new session binds the same port again (no D8
     /// fallback), makes a new invite, publishes its world into the same slot as world n + 1, and the last session's
     /// threads are joined (nothing left behind). The quit ends the manager.
+    #[test]
+    fn my_domain_opens_empty_saves_at_the_end_and_opens_again() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(71, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept = kept();
+        let first = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("My Domain");
+        assert_eq!(first.label, crate::home::DEFAULT_LABEL);
+        assert!(first.home.is_some(), "a home session saves");
+        let report = first.stop(&AtomicBool::new(false));
+        assert!(report.left_behind.is_empty(), "{:?}", report.left_behind);
+        let saved = pe_world::content::Content::decode(&std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap())
+            .expect("the save decodes");
+        assert_eq!(saved.tops().count(), 0, "a new home starts empty (the user's ruling, 11-28)");
+        let second = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("My Domain again");
+        assert_eq!(second.label, crate::home::DEFAULT_LABEL);
+        second.stop(&AtomicBool::new(false));
+        // A plane session is no home: it saves nothing.
+        spec.preset = pe_world::preset::Preset::Plane;
+        let plane = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 3).expect("the plane");
+        assert!(plane.home.is_none());
+        plane.stop(&AtomicBool::new(false));
+        // The built-ins: the home's scenery with the shipped objects, whatever the spec's preset; never saved.
+        let before = std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap();
+        let sandbox = start(&spec, &kept, &Start::Builtins, &AtomicBool::new(false), 4).expect("the built-ins");
+        assert_eq!(sandbox.label, crate::mydomain::BUILTINS);
+        assert!(sandbox.home.is_none(), "the built-ins never save");
+        let page = sandbox.my_domain.as_ref().expect("My Domain's service").page();
+        assert!(page.in_builtins && !page.here);
+        assert_eq!(page.builtins.len(), pe_world::preset::home::starter().tops().count());
+        sandbox.stop(&AtomicBool::new(false));
+        assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), before, "the home is untouched");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
     #[test]
     fn new_session_twice_rebinds_the_same_port_and_leaves_nothing_behind() {
         let _slot = crate::spawn::test_slot::checks_the_slot();

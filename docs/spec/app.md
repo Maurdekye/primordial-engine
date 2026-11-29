@@ -1037,6 +1037,58 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   instead. A session's figures come down when its simulation ends, so a session change shows no stall. The status
   line's "Behind by" is unchanged.
 
+### 4.1a My Domain, the home domain (M2; design domain-eng d1)
+
+The player's own domain, kept on this machine (@ticket:primordial-engine/m2-my-domain-local-home-domain-with-the-starter-o;
+the user's rulings, 11-27; @coordinator-opus).
+
+- **The default launch** (C1): with no `--preset`, a run in VR or in a window opens My Domain as its own session
+  (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
+  headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower` chooses.
+- **Its files** (crate::home): `domains/home/` beside the identity file. `content.bin` is pe-world's encoded content
+  (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
+  modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
+  chooses what goes in it (the user's rulings, 11-28). A home with no save that decodes starts over
+  empty.
+- **Entering it** builds the home at frame 0 from its scenery and that content (pe-world's `preset::home`), on the
+  session's line, so a joiner imports it at a cut like any world. The genesis record names preset `home` v1; the
+  content isn't in the record's bytes, the frame-0 root covers it.
+- **Saving** (C3): only this machine saves its home, and only while it is in it. A thread (`pe-home-save`) saves the
+  newest published snapshot every 30 s when its content changed, and the session's stop saves its last state. A
+  save is atomic (a temporary file renamed over `content.bin`) and keeps the 5 saves before it. The save the session
+  opened from is also written once, as `content.bin.opened`, and never rotated, since 5 changed saves are only
+  minutes of play: at worst a session's changes are lost, never the home (@shader-reviewer). A file that doesn't
+  decode opens the newest older save that does (`.1` to `.5`, then `.opened`), and is kept beside it as
+  `content.bin.damaged-<unix seconds>`.
+- **Everyone's changes count:** the home is saved as it stands, so whatever another player in it leaves, moves or
+  deletes is saved too, like the owner's own changes.
+- **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World
+  settings`) and members' hands and bodies. Script rows are not saved yet (content v1): a script attached in the
+  home is gone at the next session. The log says how many rows were left out, and Keep in My Domain says "its
+  scripts aren't kept yet" on the page.
+- **Away from home** the page reads the saved file only when it changes, and never writes while reading. Move, Keep
+  and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
+- **The built-ins** (@ticket:primordial-engine/my-domain-part-4-built-ins-as-a-local-read-only-d; the user's
+  ruling, 11-28): the objects that ship with the game (pe-world's `preset::home::starter`) are a local, read-only
+  domain, "Built-ins", a tab on the My Domain page.
+  - **Enter** opens it as a session of this machine's own (`Start::Builtins`: the `home` preset's scenery with the
+    built-ins as its content). It's a sandbox: nothing in it is ever saved, and the next visit starts fresh.
+  - **Take out** puts a built-in into the domain you're in, as Take out does from the home.
+  - **Add to My Domain** copies it into the saved home, at the next kept spot. In the home, Take out is adding it, so
+    the tab shows that one button.
+  - **A copy is plain and pinned:** it never follows the built-in's later versions. Its `Starter { key }` row is
+    only a label. Following updates, and built-ins hosted on GitHub, are M3+.
+  - **Others may join it** with its invite. On this machine, the Sessions page and the copied-invite line call it
+    "Built-ins (a sandbox, nothing saves)". The invite itself carries no world name, so a guest's join line can't
+    say it yet.
+  - **Restore starter set** is gone: the tab replaces it.
+- **One writer at a time:** a home session's saver holds `home.lock` (an OS file lock, released if the process
+  dies), and a write away from home takes it for that write. A second pe-app instance with the same identity can't
+  save over the first. If it enters the home, that session runs unsaved, and the page says "My Domain is open in
+  another pe-app with this identity: changes here won't be saved". Its writes away from home are refused with the
+  same reason (@shader-reviewer's L4).
+- **The session's label** is the home's, else the world's name, for pe-api's `session` and the status card.
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second

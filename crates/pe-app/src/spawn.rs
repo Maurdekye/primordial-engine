@@ -163,6 +163,9 @@ pub enum Job {
     /// Set the world's shape limit (`/World settings`' `Limits.max_shapes`, world-model.md 7.1): an ordinary edit,
     /// so every member switches at its frame.
     Limit(u32),
+    /// Any change, named for the status line (My Domain's moves and take-outs, crate::mydomain): in any world, with
+    /// or without `/Spawned`.
+    Tx(String, Transaction),
 }
 
 /// How often the worker looks for `/Spawned` while it hasn't found it.
@@ -321,6 +324,7 @@ impl Spawner {
             Job::Spawn(k, _) => format!("{}: spawning…{queued}", k.name()),
             Job::Clear => format!("Clearing…{queued}"),
             Job::Limit(n) => format!("Shape limit {n}: setting…{queued}"),
+            Job::Tx(what, _) => format!("{what}…{queued}"),
         });
         true
     }
@@ -634,12 +638,18 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let said = if !look(&mut found) {
+        let said = if let Job::Tx(what, tx) = &job {
+            match api.apply(c, tx.clone(), &ApplyOpts::default()) {
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => format!("{what}: done"),
+                r => said(what, r),
+            }
+        } else if !look(&mut found) {
             "This world has no Spawned folder: spawning needs the plane (--preset plane)".to_string()
         } else {
             match &job {
                 Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
                 Job::Clear => clear(api, c),
+                Job::Tx(..) => unreachable!("run above"),
                 Job::Limit(n) => match api.apply(c, limit_tx(*n), &ApplyOpts::default()) {
                     Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
                         format!("Shape limit {n}: set (every member switches at this change's frame)")

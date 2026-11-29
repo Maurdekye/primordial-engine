@@ -446,10 +446,10 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   only: every root except the scenery (`home::scenery_ids`, a function of the line and seed) and members' hands and
   bodies (`World::content_roots`). Ids re-derive in each session; a save and reopen keeps every object and row, and
   its placement to within rounding [V `crates/pe-world/tests/content.rs`].
-- **The starter set** (`home::starter`): a new home's content, the objects that ship with the game, each top-level,
-  dynamic and grabbable (physics on by default). Each carries a `Starter { key }` row (id 15,
-  provenance only), so "Restore starter set" (`home::missing_starters`, C7) adds back exactly the starter objects a
-  home no longer holds anywhere.
+- **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable
+  (physics on by default). They are the content of the built-ins domain (app.md 4.1a), and a new home starts empty.
+  Each carries a `Starter { key }` row (id 15). It is only a label: a copy keeps it, and nothing follows a built-in's
+  later versions through it.
 - **Swappable.** The home's files (pe-app's `home`) hold encoded content; @fable-reviewer's git layout (M3+) replaces
   them, one object per file then, with the same rows.
 

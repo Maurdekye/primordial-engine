@@ -6660,6 +6660,7 @@ pub(crate) mod tests {
         let keys = TestKeys::new(17, 2);
         let (a, b) = (keys.key(0), keys.key(1));
         let params = crate::genesis::Params {
+            home: None,
             nonce: [7; 32],
             build: b"pe test build".to_vec(),
             opener: a,

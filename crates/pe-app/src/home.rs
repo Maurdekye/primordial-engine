@@ -2,8 +2,8 @@
 //! `domains/home/` beside the identity file (the per-user data folder, app.md 4 step 2).
 //!
 //! - **`content.bin`**: the home's content (pe-world's `content::Content`), the player's own objects. The first run
-//!   finds none and writes the starter set (pe-world's `preset::home::starter`), so a new home holds what ships with
-//!   the game (C7: first run only; Restore starter set adds the rest later).
+//!   finds none and writes an empty home: the player chooses what goes in it, from the built-ins that ship with the
+//!   game (crate::mydomain's Built-ins tab; the user's rulings, 11-28).
 //! - **`domain.toml`**: the home's label and settings, a few `key = value` lines (strings quoted, `true`/`false`).
 //!   Keys this build doesn't know are kept as they are, so an older build never drops a newer one's settings.
 //! - **Saving is atomic and bounded** ("as long as it doesnt break the disk"): the new bytes go to a
@@ -11,7 +11,11 @@
 //!   (`content.bin.1` is the newest older one). Nothing else is kept: the full history is the M3+ store's.
 //! - **A damaged file never loses the home:** if `content.bin` doesn't decode, the newest older save that does is
 //!   used, and the damaged file is kept beside it as `content.bin.damaged-<unix seconds>` for a person to look at.
-//!   Only when nothing decodes does the home start over from the starter set.
+//!   Only when nothing decodes does the home start over, empty.
+//! - **One writer at a time** ([`LOCK`]): a home session's saver holds `home.lock` (an OS file lock, so a crash
+//!   releases it) while it runs, and a write away from home takes it for that write. A second pe-app instance with the
+//!   same identity then can't save over the first: its home session runs unsaved and says so, and its writes are
+//!   refused (@shader-reviewer's L4).
 //! - **Swappable:** @fable-reviewer's git layout (M3+) replaces these files; nothing outside this module knows them.
 
 use std::fs;
@@ -29,6 +33,18 @@ pub const CONTENT: &str = "content.bin";
 pub const SETTINGS: &str = "domain.toml";
 /// How many older saves are kept beside the current one.
 pub const KEEP: usize = 5;
+/// The save a home session opened from, written once when it starts and never rotated, so a session's changes can
+/// at worst lose that session, never the home (@shader-reviewer's M1): the rotation covers only minutes of changes.
+pub const OPENED: &str = "content.bin.opened";
+/// The file whose OS lock marks the one writer of the home (module doc).
+pub const LOCK: &str = "home.lock";
+
+/// The home's write lock, held until dropped ([`Store::try_lock`]).
+#[derive(Debug)]
+pub struct Lock(#[allow(dead_code)] fs::File);
+
+/// What a refused lock says.
+pub const LOCKED: &str = "My Domain is open in another pe-app with this identity";
 /// The home's label until a player renames it.
 pub const DEFAULT_LABEL: &str = "My Domain";
 
@@ -166,8 +182,8 @@ impl Store {
         self.dir.join(format!("{CONTENT}.{k}"))
     }
 
-    /// The home's content and settings. With no content file (the first run) it is the starter set, which is written
-    /// at once so the home exists from now on.
+    /// The home's content and settings. With no content file (the first run) it is an empty home, which is written at
+    /// once so the home exists from now on.
     pub fn load(&self) -> io::Result<Loaded> {
         fs::create_dir_all(&self.dir)?;
         let settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
@@ -187,36 +203,32 @@ impl Store {
         };
         let (content, note) = match first {
             None => {
-                let c = pe_world::preset::home::starter();
+                let c = Content::default();
                 self.save(&c)?;
-                (c, "new home: the starter set".to_string())
+                (c, "new home: empty".to_string())
             }
             Some(Ok(c)) => (c, "opened".to_string()),
             Some(Err(why)) => {
                 let kept = self.dir.join(format!("{CONTENT}.damaged-{}", unix_s()));
                 fs::rename(&path, &kept)?;
-                let older = (1..=KEEP).find_map(|k| {
-                    let b = fs::read(self.older(k)).ok()?;
-                    Content::decode(&b).ok().map(|c| (k, c))
-                });
-                match older {
-                    Some((k, c)) => {
+                match self.fallback() {
+                    Some((name, c)) => {
                         self.write_current(&c)?;
                         (
                             c,
                             format!(
-                                "{CONTENT} didn't open ({why}); opened the save before it ({CONTENT}.{k}); kept the damaged file as {}",
+                                "{CONTENT} didn't open ({why}); opened the save before it ({name}); kept the damaged file as {}",
                                 kept.display()
                             ),
                         )
                     }
                     None => {
-                        let c = pe_world::preset::home::starter();
+                        let c = Content::default();
                         self.write_current(&c)?;
                         (
                             c,
                             format!(
-                                "{CONTENT} didn't open ({why}) and no older save did; started over from the starter set; kept the damaged file as {}",
+                                "{CONTENT} didn't open ({why}) and no older save did; started over, empty; kept the damaged file as {}",
                                 kept.display()
                             ),
                         )
@@ -225,6 +237,50 @@ impl Store {
             }
         };
         Ok(Loaded { content, settings, note })
+    }
+
+    /// The newest older save that decodes, by file name: `content.bin.1` to `.5`, then the one the last home session
+    /// opened from ([`OPENED`]).
+    fn fallback(&self) -> Option<(String, Content)> {
+        let names = (1..=KEEP).map(|k| format!("{CONTENT}.{k}")).chain([OPENED.to_string()]);
+        names.into_iter().find_map(|n| {
+            let b = fs::read(self.dir.join(&n)).ok()?;
+            Content::decode(&b).ok().map(|c| (n, c))
+        })
+    }
+
+    /// The saved home without writing anything (the page's read; @shader-reviewer's M2): `content.bin` if it
+    /// decodes, else the newest older save that does, else an empty home. With the file's modification time, so a
+    /// caller can keep it until the file changes (`None` with no file).
+    pub fn peek(&self) -> (Option<std::time::SystemTime>, Content) {
+        let path = self.content_path();
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let c = fs::read(&path).ok().and_then(|b| Content::decode(&b).ok());
+        let c = c.or_else(|| self.fallback().map(|(_, c)| c)).unwrap_or_default();
+        (mtime, c)
+    }
+
+    /// The current file's modification time, if there is one.
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(self.content_path()).and_then(|m| m.modified()).ok()
+    }
+
+    /// The home's write lock, if no one else holds it (`None`: another instance does). It is the OS's lock on
+    /// [`LOCK`], so it goes with the process that held it.
+    pub fn try_lock(&self) -> io::Result<Option<Lock>> {
+        fs::create_dir_all(&self.dir)?;
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join(LOCK))?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(Lock(f))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// Writes [`OPENED`]: the content a home session opened from.
+    pub fn keep_opened(&self, opened: &Content) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        atomic_write(&self.dir.join(OPENED), &opened.encode())
     }
 
     /// Saves `content` as the current home: the older saves move down one (the oldest beyond [`KEEP`] goes), then the
@@ -266,6 +322,108 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+// ---- saving a running home -----------------------------------------------------------------------------------
+
+/// How often a running home saves while anything changed (design d1, 1.2).
+pub const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a running home saves from: the session's newest snapshot, less the home's scenery (pe-world's
+/// `preset::home::scenery_ids`) and the members' hands and bodies (`content_roots`).
+struct Job {
+    store: Store,
+    shared: std::sync::Arc<crate::api::ApiShared>,
+    exclude: Vec<pe_seams::ObjectId>,
+    /// The bytes last saved, so an unchanged home writes nothing.
+    last: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl Job {
+    fn save_latest(&self, why: &str) {
+        let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
+        let roots = snap.content_roots(&self.exclude);
+        let content = match snap.content(&roots, pe_seams::Pos::ORIGIN) {
+            Ok(c) => c,
+            Err(e) => {
+                crate::err!("home: not saved ({why}): {e:?}");
+                return;
+            }
+        };
+        let bytes = content.encode();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+        match self.store.save(&content) {
+            Ok(()) => {
+                let skipped = match content.skipped_rows {
+                    0 => String::new(),
+                    n => format!("; {n} script row(s) not saved yet (content v1 keeps engine components only)"),
+                };
+                crate::out!("home: saved {} top-level object(s) ({why}){skipped}", roots.len());
+                *last = Some(bytes);
+            }
+            Err(e) => crate::err!("home: not saved ({why}): {e}"),
+        }
+    }
+}
+
+/// A running home's saver: a thread that saves every [`SAVE_EVERY`] while anything changed, and a last save when the
+/// session stops.
+pub struct Saver {
+    /// The home's write lock, released after the last save.
+    _lock: Lock,
+    job: std::sync::Arc<Job>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    /// Starts saving the home on `line` (built with `seed`) from `shared`'s snapshots into `store`. `opened` is the
+    /// content the session started from, which counts as saved. Refused while another instance holds the home's
+    /// lock ([`LOCKED`]).
+    pub fn start(
+        store: Store,
+        shared: std::sync::Arc<crate::api::ApiShared>,
+        line: pe_seams::LineId,
+        seed: u64,
+        opened: &Content,
+    ) -> std::io::Result<Saver> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lock = store.try_lock()?.ok_or_else(|| io::Error::other(LOCKED))?;
+        store.keep_opened(opened)?;
+        let exclude = pe_world::preset::home::scenery_ids(line, seed).to_vec();
+        let job =
+            std::sync::Arc::new(Job { store, shared, exclude, last: std::sync::Mutex::new(Some(opened.encode())) });
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (j, s) = (job.clone(), stop.clone());
+        let thread = std::thread::Builder::new().name("pe-home-save".into()).spawn(move || {
+            let mut next = std::time::Instant::now() + SAVE_EVERY;
+            while !s.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if std::time::Instant::now() >= next {
+                    j.save_latest("autosave");
+                    next = std::time::Instant::now() + SAVE_EVERY;
+                }
+            }
+        })?;
+        Ok(Saver { _lock: lock, job, stop, thread: Some(thread) })
+    }
+
+    /// Saves now (a Leave, a Quit, a "Keep in My Domain").
+    pub fn save_now(&self, why: &str) {
+        self.job.save_latest(why);
+    }
+
+    /// Stops the thread, then saves the session's last state.
+    pub fn stop(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.job.save_latest("session end");
+    }
+}
+
 fn unix_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -281,11 +439,11 @@ mod tests {
     }
 
     #[test]
-    fn the_first_run_writes_the_starter_set_and_default_settings() {
+    fn the_first_run_writes_an_empty_home_and_default_settings() {
         let dir = temp("first");
         let store = Store::at(dir.clone());
         let l = store.load().unwrap();
-        assert_eq!(l.content, pe_world::preset::home::starter());
+        assert_eq!(l.content, Content::default(), "a new home starts empty (the user's ruling, 11-28)");
         assert_eq!(l.settings, Settings::default());
         assert!(l.note.starts_with("new home"), "{}", l.note);
         assert!(dir.join(CONTENT).exists() && dir.join(SETTINGS).exists());
@@ -298,7 +456,8 @@ mod tests {
     fn a_save_keeps_the_last_five_older_saves() {
         let dir = temp("keep");
         let store = Store::at(dir.clone());
-        let starter = store.load().unwrap().content;
+        let starter = pe_world::preset::home::starter();
+        store.save(&starter).unwrap();
         for k in 0..8 {
             let mut c = starter.clone();
             c.items.truncate(k + 1);
@@ -314,11 +473,43 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// The save a session opened from outlives the rotation, and a damaged file falls back to it when every rotated
+    /// save is gone or damaged too (@shader-reviewer's M1).
+    #[test]
+    fn the_opened_save_outlives_six_changed_saves() {
+        let dir = temp("opened");
+        let store = Store::at(dir.clone());
+        store.save(&pe_world::preset::home::starter()).unwrap();
+        let opened = store.load().unwrap().content;
+        store.keep_opened(&opened).unwrap();
+        for k in 0..6 {
+            let mut c = opened.clone();
+            c.items.truncate(k + 1);
+            store.save(&c).unwrap();
+        }
+        assert!((1..=KEEP).all(|k| {
+            let b = fs::read(dir.join(format!("{CONTENT}.{k}"))).unwrap();
+            Content::decode(&b).unwrap() != opened
+        }));
+        assert_eq!(Content::decode(&fs::read(dir.join(OPENED)).unwrap()).unwrap(), opened);
+        for k in 1..=KEEP {
+            fs::write(dir.join(format!("{CONTENT}.{k}")), b"damaged").unwrap();
+        }
+        fs::write(dir.join(CONTENT), b"damaged").unwrap();
+        assert_eq!(store.peek().1, opened, "peek falls back to it too, writing nothing");
+        assert!(fs::read(dir.join(CONTENT)).unwrap() == b"damaged", "peek wrote nothing");
+        let l = store.load().unwrap();
+        assert_eq!(l.content, opened);
+        assert!(l.note.contains(OPENED), "{}", l.note);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_damaged_file_opens_the_save_before_it_and_is_kept() {
         let dir = temp("damaged");
         let store = Store::at(dir.clone());
-        let starter = store.load().unwrap().content;
+        let starter = pe_world::preset::home::starter();
+        store.save(&starter).unwrap();
         let mut smaller = starter.clone();
         smaller.items.truncate(1);
         store.save(&smaller).unwrap();
@@ -326,11 +517,33 @@ mod tests {
         let l = store.load().unwrap();
         assert_eq!(l.content, starter, "the save before the damaged one");
         assert!(l.note.contains("content.bin.1"), "{}", l.note);
+        // With every save damaged, the home starts over, empty.
+        for k in 1..=KEEP {
+            fs::write(dir.join(format!("{CONTENT}.{k}")), b"damaged").unwrap();
+        }
+        fs::write(dir.join(CONTENT), b"not content").unwrap();
+        let empty = store.load().unwrap();
+        assert_eq!(empty.content, Content::default());
+        assert!(empty.note.contains("started over, empty"), "{}", empty.note);
+        assert!(l.note.contains("content.bin.1"), "{}", l.note);
         let damaged = fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().starts_with("content.bin.damaged-"));
         assert!(damaged);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// One writer at a time (@shader-reviewer's L4): a second lock on the same home is refused until the first goes.
+    #[test]
+    fn the_home_lock_admits_one_holder_at_a_time() {
+        let dir = temp("lock");
+        let store = Store::at(dir.clone());
+        let first = store.try_lock().unwrap().expect("the first lock");
+        assert!(store.try_lock().unwrap().is_none(), "a second holder is refused");
+        assert!(Store::at(dir.clone()).try_lock().unwrap().is_none(), "through another Store too");
+        drop(first);
+        assert!(store.try_lock().unwrap().is_some(), "free again once dropped");
         let _ = fs::remove_dir_all(dir);
     }
 

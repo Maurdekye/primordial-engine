@@ -228,36 +228,6 @@ fn large_content_splits_into_edits_that_each_fit_one_entry() {
 }
 
 #[test]
-fn restore_starter_set_puts_back_only_what_the_home_lost() {
-    let first = home(&starter());
-    assert_eq!(home::missing_starters(&first.world).items.len(), 0, "a new home lacks nothing");
-    // Save without the box and the stack: those two come back, with the stack's boxes.
-    let keep: Vec<_> = first
-        .world
-        .content_roots(&first.scenery)
-        .into_iter()
-        .filter(|&r| ![find(&first.world, plane_names::BOX), find(&first.world, plane_names::STACK)].contains(&Some(r)))
-        .collect();
-    let saved = Content::from_world(&first.world, &keep, origin()).unwrap();
-    let lost = home(&saved);
-    let missing = home::missing_starters(&lost.world);
-    let names: Vec<String> = missing.tops().map(|i| name_of(&missing, &missing.items[i as usize])).collect();
-    assert_eq!(names, [plane_names::BOX, plane_names::STACK]);
-    assert_eq!(missing.items.len(), 2 + plane_names::STACK_BOXES);
-    let restored = home(&{
-        let mut c = saved.clone();
-        let base = c.items.len() as u32;
-        c.items.extend(missing.items.iter().cloned().map(|mut it| {
-            it.parent = it.parent.map(|p| p + base);
-            it
-        }));
-        c.blobs.extend(missing.blobs.clone());
-        c
-    });
-    assert_eq!(home::missing_starters(&restored.world).items.len(), 0);
-}
-
-#[test]
 fn the_text_form_round_trips_and_a_subtree_stands_alone() {
     let c = starter();
     let text = c.to_text();

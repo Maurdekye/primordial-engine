@@ -44,6 +44,7 @@ pub mod leave;
 pub mod local;
 pub mod log;
 pub mod menu;
+pub mod mydomain;
 pub mod net;
 pub mod phases;
 pub mod replay;

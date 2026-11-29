@@ -146,6 +146,9 @@ pub struct Genesis {
     pub root: Hash,
     /// The replica's root at frame 0: the same world after the replica writes its physics into it.
     pub replica_root: Hash,
+    /// A home's content (preset `home`), which the frame-0 root covers: the opener's, so its frame-0 world can be built
+    /// again (a replay). Not in the record's bytes: a joiner never builds the world, it imports it at a cut.
+    pub home: Option<Arc<pe_world::content::Content>>,
 }
 
 /// What A chooses; the record follows from it ([`Genesis::ball_pit`]).
@@ -166,6 +169,8 @@ pub struct Params {
     pub preset: preset::Preset,
     pub origin: Pos,
     pub epoch_ns: i64,
+    /// The content a home starts from (preset `home`; `None`: an empty home). Other presets ignore it.
+    pub home: Option<Arc<pe_world::content::Content>>,
 }
 
 /// Why a record is refused, naming the field.
@@ -315,6 +320,7 @@ impl Genesis {
             epoch_ns: params.epoch_ns,
             root: Hash([0; 32]),
             replica_root: Hash([0; 32]),
+            home: params.home.clone(),
         };
         genesis.bounds()?;
         let world = genesis.world()?;
@@ -574,6 +580,7 @@ impl Genesis {
             epoch_ns,
             root,
             replica_root,
+            home: None,
         })
     }
 
@@ -644,7 +651,8 @@ impl Genesis {
             agree: self.agree.0.to_vec(),
             members: self.members.iter().map(|&(key, role)| (key, role.perms())).collect(),
         };
-        preset::m1_session(&session, BlobStore::default()).map_err(|e| GenesisError::World(format!("{e:?}")))
+        preset::m1_session_with(&session, BlobStore::default(), self.home.as_deref())
+            .map_err(|e| GenesisError::World(format!("{e:?}")))
     }
 
     /// The replica over `world` with `me` local (none for a replay) and `runner` running its scripts, its root at frame
@@ -849,6 +857,7 @@ mod tests {
             preset: preset::Preset::BallPit { balls: 24 },
             origin: Pos::ORIGIN,
             epoch_ns: 2_000_000_000,
+            home: None,
         }
     }
 
