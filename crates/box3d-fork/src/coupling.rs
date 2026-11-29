@@ -52,10 +52,13 @@ pub fn disable_couplings(world: &mut World) {
     world.couplings = None;
 }
 
+/// Coupled body pairs, as body indices `(a, b)` with `a < b`.
+pub type Pairs = Vec<(i32, i32)>;
+
 /// The pairs that began and the pairs that ended since the last call (or since [`enable_couplings`]), each in the
 /// order it happened. A pair can be in both when it began and ended in between, or the other way round: it was coupled
 /// for part of the time. Empty when off.
-pub fn take_couplings(world: &mut World) -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
+pub fn take_couplings(world: &mut World) -> (Pairs, Pairs) {
     match world.couplings.as_mut() {
         Some(log) => (std::mem::take(&mut log.began), std::mem::take(&mut log.ended)),
         None => (Vec::new(), Vec::new()),
