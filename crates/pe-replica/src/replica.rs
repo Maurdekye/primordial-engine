@@ -830,6 +830,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         &mut self.world
     }
 
+    /// The domain this replica's physics is (S7 row 4b's staged switch).
+    pub(crate) fn domain(&self) -> DomainId {
+        self.domain
+    }
+
     /// The frame this replica steps next (S7 row 4b's off-loop copy).
     pub(crate) fn next_frame(&self) -> Frame {
         self.frame

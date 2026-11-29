@@ -9,8 +9,9 @@
 
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
 use pe_physics::PhysicsError;
-use pe_seams::{ChainId, LineId};
+use pe_seams::{ChainId, Cut, CutImport, LeafKey, LineId, PhysicsImage};
 use pe_seams::{Frame, Hash, ObjectId, Outcome, SignedEntry};
 use pe_world::branch::{BranchError, LineListPresent, Sealed, Tail};
 use pe_world::{Read, World};
@@ -271,5 +272,67 @@ impl OffLoop<PeWorld> {
     /// Whether it was there.
     pub fn remove_sealed(&mut self, chain: ChainId, seq: u64) -> Result<bool, LineListPresent> {
         self.r.world_mut().world_mut().remove_sealed(chain, seq)
+    }
+}
+
+/// Why [`OffLoop::cut_import`] couldn't build the staged switch's import.
+#[derive(Debug)]
+pub enum InstallError {
+    /// The copy isn't exactly at the cut's frame between frames, with its root there.
+    NotAtCut { frame: Frame, cut: Frame },
+    /// The physics refused its transfer.
+    Physics(PhysicsError),
+}
+
+impl From<PhysicsError> for InstallError {
+    fn from(e: PhysicsError) -> Self {
+        InstallError::Physics(e)
+    }
+}
+
+impl OffLoop<PeWorld> {
+    /// pe-world's difference between this copy and `live` (pe-diverge's `Line::diff`): the objects, records and
+    /// tables in which they differ (`World::changed_since`), by the hash tree.
+    pub fn diff_from(&self, live: &World) -> pe_world::tree::StateDiff {
+        self.r.world().world().changed_since(live)
+    }
+
+    /// S7 row 4b, piece 4, the staged switch: the import that makes the live replica's state at `cut` (`A`) this
+    /// copy's, `S_A`, through `import_at_cut` (its root check, epoch and ring reset, then the re-simulation to the
+    /// present). The copy must be at `A` between frames, with its root there, which is the import's target root.
+    ///
+    /// With `live` (the live replica's own state at `A`, `saved_at_cut`'s), the import carries only the objects that
+    /// differ: each one this copy has, with its proof, and each one it lacks as `absent`. Without it (a member with no
+    /// state of its own at `A`: a joiner, or one that answered `Damaged` there), it carries every object, which is
+    /// the import from empty. Either way it carries every table and the config record (small, and a table is one leaf
+    /// whatever row of it differs), and the whole physics image.
+    pub fn cut_import(&self, cut: &Cut, live: Option<&World>) -> Result<CutImport, InstallError> {
+        let a = cut.at.frame;
+        let root = match self.root {
+            Some((f, h)) if f == a && self.frame() == a && self.open.is_none() => h,
+            _ => return Err(InstallError::NotAtCut { frame: self.frame(), cut: a }),
+        };
+        let w = self.r.world().world();
+        let objects: Vec<ObjectId> = match live {
+            Some(l) => w.changed_since(l).objects,
+            None => w.store().objects().to_vec(),
+        };
+        let (mine, gone): (Vec<ObjectId>, Vec<ObjectId>) = objects.into_iter().partition(|&x| w.store().exists(x));
+        let mut keys: Vec<LeafKey> = mine.into_iter().map(LeafKey::Object).collect();
+        keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
+        keys.push(LeafKey::Config);
+        let saved = self.r.world().save();
+        let tree = self.r.world().tree(&saved);
+        let records = tree.export(&keys);
+        let blobs = tree.export_blobs(&keys);
+        let transfer = self.r.physics().save_transfer()?;
+        let physics = Some(PhysicsImage {
+            domain: self.r.domain(),
+            frame: a,
+            global: Hash(transfer.check_hash().0),
+            bytes: Bytes::from(transfer.to_bytes()),
+        });
+        let absent = gone.into_iter().map(LeafKey::Object).collect();
+        Ok(CutImport { cut: cut.clone(), target_root: root, records, absent, physics, blobs })
     }
 }
