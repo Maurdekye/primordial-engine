@@ -9,13 +9,14 @@
 //! - root splits with no quorum root, with a sticky reference member (spec 5);
 //! - fault bundles (spec 6), counters (spec 7), and the repair lane's messages (spec 11.3).
 //!
-//! Sans-IO: no thread, socket, clock or randomness. The merge engine (spec 9) is not built until WS-model's model v2
-//! has checked it.
+//! Sans-IO: no thread, socket, clock or randomness. The merge engine (spec 9; M2 S7, @harness-eng) is in [`merge`]:
+//! its interface for now (Part 0), checked first by the merge model (models/merge).
 
 pub mod bundle;
 pub mod counters;
 pub mod evidence;
 pub mod ladder;
+pub mod merge;
 pub mod msg;
 pub mod split;
 
