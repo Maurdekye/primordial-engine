@@ -416,15 +416,16 @@ fn diverge(sim: Sim, identity: &std::path::Path) -> Result<Sim, Failed> {
         .map_err(|e| Failed(format!("pe-diverge did not start: {e}")))
 }
 
-/// The options every session's simulation takes from the process: the shown present, the status line, the hand feel,
-/// the moves, the link note, the slowdown, the coalescing window, and this session's tick trace and cut log (D5: one
-/// file per session).
+/// The options every session's simulation takes from the process: the shown present, the status line, the lag readout,
+/// the hand feel, the moves, the link note, the slowdown, the coalescing window, and this session's tick trace and cut
+/// log (D5: one file per session).
 fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) -> Result<Sim, Failed> {
     // The last session's note about a link isn't this one's.
     *kept.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let sim = sim
         .with_shown(kept.display_lead.clone())
         .with_status(kept.status.clone())
+        .with_lag(crate::lag::readout())
         .with_hand_feel(crate::handfeel::console())
         .with_moves(kept.moves.clone())
         .with_link_notes(kept.link_notes.clone(), opener)

@@ -87,8 +87,37 @@ const PRESSED: f32 = 0.38;
 const TEXT: [f32; 3] = CHALK;
 const DIM: [f32; 3] = [0.20, 0.19, 0.17];
 
+/// A line's text colour (pe-app's lag readout, render.md 8.2): the panel's own text colour, or a traffic light for
+/// how good a value is. Linear RGB, as the canvas takes it; distinct from the inspector's purple and the agents' teal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    #[default]
+    Plain,
+    Good,
+    Fair,
+    Bad,
+}
+
+impl Tone {
+    pub fn rgb(self) -> [f32; 3] {
+        match self {
+            Tone::Plain => TEXT,
+            Tone::Good => [0.10, 0.78, 0.16],
+            Tone::Fair => [0.95, 0.76, 0.05],
+            // Lifted from 0.09/0.06 for contrast on the veil, about 7:1: small saturated red smears in a headset's
+            // lenses (@gnosarium-ux's L1).
+            Tone::Bad => [0.95, 0.22, 0.16],
+        }
+    }
+}
+
 /// The panel's image with `hover` and `pressed` (button ids) shown.
 pub fn render(spec: &PanelSpec, hover: Option<u32>, pressed: Option<u32>) -> OverlayImage {
+    render_toned(spec, &[], hover, pressed)
+}
+
+/// As [`render`], each line `i` in `tones[i]`'s colour ([`Tone::Plain`] past the end).
+pub fn render_toned(spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, pressed: Option<u32>) -> OverlayImage {
     let l = layout(spec);
     let mut c = Canvas::new(l.size);
     let (w, h) = (l.size[0] as f32, l.size[1] as f32);
@@ -117,8 +146,8 @@ pub fn render(spec: &PanelSpec, hover: Option<u32>, pressed: Option<u32>) -> Ove
         c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
         c.text_centred(*r, &b.label, TEXT_PX, if b.enabled { TEXT } else { DIM });
     }
-    for (t, r) in spec.lines.iter().zip(&l.lines) {
-        c.text_centred(*r, t, TEXT_PX * 0.8, TEXT);
+    for (i, (t, r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+        c.text_centred(*r, t, TEXT_PX * 0.8, tones.get(i).copied().unwrap_or_default().rgb());
     }
     c.image()
 }
@@ -149,14 +178,16 @@ pub struct MenuPanel {
     pub pose: WorldPose,
     /// The rig's scale: the panel is `METRES_PER_PX` per pixel times this.
     pub scale: f64,
+    /// Each line's colour ([`render_toned`]); none means the panel's text colour.
+    pub tones: Vec<Tone>,
     /// The content the images were made for, and the images, newest last.
-    cached_spec: Option<PanelSpec>,
+    cached_spec: Option<(PanelSpec, Vec<Tone>)>,
     cache: Vec<Cached>,
 }
 
 impl MenuPanel {
     pub fn new(spec: PanelSpec, pose: WorldPose, scale: f64) -> MenuPanel {
-        MenuPanel { spec, pose, scale, cached_spec: None, cache: Vec::new() }
+        MenuPanel { spec, pose, scale, tones: Vec::new(), cached_spec: None, cache: Vec::new() }
     }
 
     /// Its size in metres.
@@ -167,14 +198,14 @@ impl MenuPanel {
 
     /// The overlay this frame, with `hover` and `pressed` shown.
     pub fn overlay(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Overlay {
-        if self.cached_spec.as_ref() != Some(&self.spec) {
-            self.cached_spec = Some(self.spec.clone());
+        if self.cached_spec.as_ref().is_none_or(|(s, t)| *s != self.spec || *t != self.tones) {
+            self.cached_spec = Some((self.spec.clone(), self.tones.clone()));
             self.cache.clear();
         }
         let image = match self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
             Some((_, _, img)) => img.clone(),
             None => {
-                let img = Arc::new(render(&self.spec, hover, pressed));
+                let img = Arc::new(render_toned(&self.spec, &self.tones, hover, pressed));
                 if self.cache.len() == CACHED_STATES {
                     self.cache.remove(0);
                 }
@@ -482,6 +513,93 @@ mod tests {
         let long = "pe1:0123456789abcdef/0123456789abcdef0123456789abcdef/1767225600/192.168.1.20:4433";
         let t = fit(long, 30.0, 400.0);
         assert!(t.ends_with('…') && text_width(&t, 30.0) <= 400.0 && t.chars().count() > 5, "{t}");
+    }
+
+    /// A toned line draws in its colour, the others in the panel's text colour (the lag readout, render.md 8.2); a
+    /// change of tone alone makes a new image.
+    #[test]
+    fn a_toned_line_is_drawn_in_its_colour() {
+        let spec = PanelSpec { lines: vec!["60 TPS".into(), "9 ms".into()], ..Default::default() };
+        let l = layout(&spec);
+        // The text's most saturated pixel in a line's row: its colour, against the dark veil.
+        let ink = |img: &OverlayImage, row: [u32; 4]| {
+            let w = img.width as usize;
+            let mut best = [0u8; 4];
+            for y in row[1] as usize..row[3] as usize {
+                for x in row[0] as usize..row[2] as usize {
+                    let p = &img.rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                    if u16::from(p[0]) + u16::from(p[1]) > u16::from(best[0]) + u16::from(best[1]) {
+                        best.copy_from_slice(p);
+                    }
+                }
+            }
+            best
+        };
+        let toned = render_toned(&spec, &[Tone::Bad], None, None);
+        let (red, plain) = (ink(&toned, l.lines[0]), ink(&toned, l.lines[1]));
+        // The lifted red (about #F98170 here): red well above green and blue.
+        assert!(red[0] > 230 && red[1] < 160 && red[2] < 160 && red[0] > red[1] + 80, "the Bad line is red: {red:?}");
+        assert!(plain[0] > 180 && plain[1] > 160, "the next line keeps the text colour: {plain:?}");
+        let good = ink(&render_toned(&spec, &[Tone::Good], None, None), l.lines[0]);
+        assert!(good[1] > 180 && good[0] < 140, "the Good line is green: {good:?}");
+        assert_eq!(render(&spec, None, None).rgba, render_toned(&spec, &[], None, None).rgba);
+        let mut p = MenuPanel::new(spec, WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }, 1.0);
+        let first = p.overlay(None, None).image;
+        p.tones = vec![Tone::Fair];
+        assert!(!Arc::ptr_eq(&first, &p.overlay(None, None).image), "a new tone, a new image");
+    }
+
+    /// The lag readout's look (pe-app's crate::lag lines, written out here), all good and all bad, as PNGs for a
+    /// legibility check over the scene's dark backdrop. Run by hand with PE_MENU_PREVIEW set to a folder. The PNGs
+    /// blend straight alpha in sRGB values, not linear, so glyph edges come out a little darker than the GPU draws them
+    /// (@ballpit-viz's Low 1).
+    #[test]
+    #[ignore = "writes files; run by hand with PE_MENU_PREVIEW set"]
+    fn lag_readout_preview() {
+        let Ok(dir) = std::env::var("PE_MENU_PREVIEW") else { return };
+        let save = |name: &str, img: &OverlayImage| {
+            let mut rgb = Vec::with_capacity(img.rgba.len());
+            for px in img.rgba.chunks(4) {
+                let a = px[3] as f32 / 255.0;
+                let bg = [13.0, 23.0, 36.0];
+                rgb.extend((0..3).map(|k| (px[k] as f32 * a + bg[k] * (1.0 - a)).round() as u8));
+                rgb.push(255);
+            }
+            let f = std::fs::File::create(format!("{dir}/{name}.png")).unwrap();
+            let mut e = png::Encoder::new(std::io::BufWriter::new(f), img.width, img.height);
+            e.set_color(png::ColorType::Rgba);
+            e.write_header().unwrap().write_image_data(&rgb).unwrap();
+        };
+        let panel = |lines: &[&str], tones: &[Tone]| {
+            let spec = PanelSpec { lines: lines.iter().map(|l| l.to_string()).collect(), ..Default::default() };
+            render_toned(&spec, tones, None, None)
+        };
+        let good = ["90 fps", "60 TPS", "4.1 MSPT", "24% sim busy", "2 ticks behind", "33 ms input delay"];
+        save("lag-good", &panel(&good, &[Tone::Plain, Tone::Good, Tone::Good, Tone::Good, Tone::Good, Tone::Good]));
+        let bad = [
+            "45 fps",
+            "45 TPS !",
+            "26.0 MSPT !",
+            "97% sim busy !",
+            "41 ticks behind !",
+            "230 ms input delay !",
+            "12.5 s unconfirmed !",
+        ];
+        save("lag-bad", &panel(&bad, &[Tone::Plain, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad, Tone::Bad]));
+        let mixed = [
+            "72 fps",
+            "57 TPS",
+            "12.3 MSPT",
+            "71% sim busy",
+            "8 ticks behind",
+            "117 ms input delay",
+            "3.4 s unconfirmed",
+        ];
+        save(
+            "lag-fair",
+            &panel(&mixed, &[Tone::Plain, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair, Tone::Fair]),
+        );
+        save("lag-stalled", &panel(&["90 fps", "sim stalled 3 s !"], &[Tone::Plain, Tone::Bad]));
     }
 
     #[test]

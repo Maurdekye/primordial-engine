@@ -176,6 +176,8 @@ pub mod id {
     /// In-game sessions (app.md 4.1): stop the swap under way, and take the failure line down.
     pub const CANCEL: u32 = 9;
     pub const DISMISS: u32 = 10;
+    /// Settings: the lag readout on or off (crate::lag).
+    pub const LAG: u32 = 11;
     /// The spawn panel's (S4): one per template, in `spawn::Kind::ALL`'s order, then Clear.
     pub const SPAWN: u32 = 20;
     pub const CLEAR: u32 = 30;
@@ -240,6 +242,11 @@ pub const JOIN_FIRST: &str = "Joining restarts the game: VR goes off,\n\
 pub const JOIN_FIRST_INGAME: &str = "Joining leaves this session: the world stands still\n\
     for a few seconds, then you're in theirs. VR stays on.\n\
     Press Join again to go.";
+/// The Settings page's switch for the lag readout, saying what it is now.
+fn lag_label() -> &'static str {
+    if crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed) { "Lag readout: on" } else { "Lag readout: off" }
+}
+
 /// A button's name for the log.
 fn button_name(b: u32) -> String {
     match b {
@@ -255,6 +262,7 @@ fn button_name(b: u32) -> String {
         id::DISMISS => "OK".into(),
         id::CLEAR => "Clear".into(),
         id::MIC => "Mic".into(),
+        id::LAG => "Lag readout".into(),
         b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
             format!("section {}", Section::ALL[(b - id::SECTION) as usize].name())
         }
@@ -432,7 +440,7 @@ impl Menu {
             },
             Section::Settings => PanelSpec {
                 title: None,
-                buttons: Vec::new(),
+                buttons: vec![Button::new(id::LAG, lag_label())],
                 lines: vec!["Settings will be here: volume, voice,".into(), "comfort, controls, graphics".into()],
             },
         };
@@ -671,6 +679,7 @@ impl Menu {
                 None
             }
             id::MIC => Some("Voice chat isn't built yet: this switch will mute you".into()),
+            id::LAG => Some(crate::lag::set_shown(!crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed))),
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
                 self.message = None;
@@ -1359,6 +1368,23 @@ mod tests {
     /// What the menu did to its host, without its log lines.
     fn calls(l: &Log) -> Vec<String> {
         l.0.lock().unwrap().iter().filter(|c| !c.starts_with("menu: ")).cloned().collect()
+    }
+
+    /// The Settings page's switch for the lag readout (crate::lag): each press flips it, and its label and the
+    /// message say what it is now. (The only test that touches the process's switch; it leaves it as it found it.)
+    #[test]
+    fn the_settings_page_switches_the_lag_readout() {
+        use std::sync::atomic::Ordering;
+        let (mut m, _) = opener(Ok(String::new()), true);
+        let was = crate::lag::shown().load(Ordering::Relaxed);
+        let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[0].label.clone();
+        assert_eq!(label(&m), if was { "Lag readout: on" } else { "Lag readout: off" });
+        m.press(id::LAG);
+        assert_eq!(crate::lag::shown().load(Ordering::Relaxed), !was);
+        assert_eq!(label(&m), if was { "Lag readout: off" } else { "Lag readout: on" });
+        assert_eq!(m.message.as_deref(), Some(if was { "Lag readout off" } else { "Lag readout on" }));
+        m.press(id::LAG);
+        assert_eq!(crate::lag::shown().load(Ordering::Relaxed), was);
     }
 
     /// The menu's log lines.

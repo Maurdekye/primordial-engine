@@ -37,6 +37,7 @@ pub mod genesis;
 pub mod handfeel;
 pub mod home;
 pub mod join;
+pub mod lag;
 pub mod leave;
 pub mod local;
 pub mod log;

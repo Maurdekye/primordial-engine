@@ -478,6 +478,14 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                 }
                 continue;
             }
+            // `lag on|off`: the lag readout under the frame rate (pe_app::lag).
+            if let Some(said) = pe_app::lag::on_command(line) {
+                match said {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
             // `hand-mode closed|reach` and `draw latched|simulated` (the headset test's hand feel, pe_app::handfeel).
             if let Some(said) = pe_app::handfeel::console().command(line) {
                 match said {
@@ -492,7 +500,7 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                     "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <invite>`, `cancel`, \
                      `hands <routine|file|stop>`, `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with \
                      --arm-fault), `slow <ms>` (with --slow-frame), `replay` (--check-replay), \
-                     `hand-mode closed|reach` or `draw latched|simulated`"
+                     `hand-mode closed|reach`, `draw latched|simulated` or `lag on|off`"
                 );
                 continue;
             };
