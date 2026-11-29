@@ -22,7 +22,8 @@ const CUT_INTERVAL: Duration = Duration::from_millis(100);
 
 const BODY: ObjectId = ObjectId::from_u128(1);
 
-// The real Merkle tree and import path are required for rung 2. Only fault injection is test-local.
+// Rung 2 uses the real PeWorld tree and import path. The fixture has no scripts, players, or predictions
+// and uses the trait defaults for their hooks and optional view features.
 struct Faulty {
     inner: PeWorld,
     glitch: Cell<Option<Frame>>,
@@ -279,7 +280,7 @@ fn a_late_failed_verdict_never_makes_the_healthy_member_import() {
     let faulted = b.key;
     let mut delayed = false;
     let mut released = false;
-    let mut split_seen = false;
+    let mut selected_split = None;
     for _ in 0..300 {
         let [a, _] = &session.peers;
         // Leave the failed verdict undelivered for a full tick after A has revoted.
@@ -292,18 +293,19 @@ fn a_late_failed_verdict_never_makes_the_healthy_member_import() {
         let [a, b] = &session.peers;
         if let Some(reference) = a.diverge.split_reference() {
             assert_eq!(reference, a.key, "A chose the member whose self-test failed");
-            split_seen = true;
+            let (&cut, _) = a.first_split_views.last_key_value().expect("reference follows a split");
+            selected_split.get_or_insert(cut);
         }
         assert!(
             !a.repairs.iter().any(|event| matches!(event, DivergeEvent::RungStarted { rung: Rung(2), .. })),
             "A attempted an import"
         );
         if released
-            && split_seen
+            && let Some(split) = selected_split
             && b.diverge.counters().cured_by_rung[1] > 0
             && let (Some(a_final), Some(b_final)) = (a.agree.final_cut(), b.agree.final_cut())
             && a_final.cut.at == b_final.cut.at
-            && a_final.cut.at.frame > prior.frame
+            && a_final.cut.at.frame >= split.frame
         {
             assert_eq!(a_final.root, b_final.root);
             assert_eq!(a.votes.get(&a_final.cut.at), Some(&a_final.root));
@@ -314,7 +316,7 @@ fn a_late_failed_verdict_never_makes_the_healthy_member_import() {
     eprintln!("A: {:?}, B: {:?}", a.agree.final_cut().map(|c| c.cut.at), b.agree.final_cut().map(|c| c.cut.at));
     eprintln!("B counters: {:?}; repairs: {:?}", b.diverge.counters(), b.repairs);
     panic!(
-        "late verdict did not exercise the split and final repair: delayed={delayed}, released={released}, split_seen={split_seen}"
+        "late verdict did not exercise the split and final repair: delayed={delayed}, released={released}, selected_split={selected_split:?}"
     );
 }
 
