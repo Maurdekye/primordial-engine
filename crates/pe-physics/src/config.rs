@@ -39,7 +39,7 @@ pub struct PhysicsConfig {
     /// Box3D sub-steps per tick, 1 to [`crate::limits::MAX_SUB_STEPS`]: [`SUBSTEPS`] by default, and
     /// [`sub_steps_for_rate`] of the world's tick rate through [`PhysicsConfig::with_tick_rate`].
     pub sub_steps: i32,
-    /// The most distance queries a sub-step spends sweeping bullets (world-model.md 3.2, "The budget is a count"), 1
+    /// The most distance queries a sub-step spends sweeping bullets, per connected island under canonical rules, 1
     /// to [`crate::limits::MAX_SWEPT_BUDGET`]: [`SWEPT_BUDGET`], a constant of the build, which the build id's source
     /// hash covers. Passed into every step; a later world setting defaults old worlds to this value
     /// (@coordinator-opus).

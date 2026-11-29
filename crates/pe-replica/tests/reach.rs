@@ -52,6 +52,64 @@ impl EntrySource for Source {
 
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_234_567_891) };
 
+#[test]
+fn reach_grows_through_a_sweep_bridge_in_the_frame_it_is_discovered() {
+    use pe_physics::{BodyDesc, BodyKind, Geometry, PhysicsConfig, PhysicsWorld, ShapeDesc};
+    use pe_replica::reach::{CouplingLog, Reach};
+
+    let mut config = PhysicsConfig::engine();
+    config.gravity = [0.0; 3];
+    config.sub_steps = 1;
+    let mut full = PhysicsWorld::new(config).unwrap();
+    let shape = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.01 })
+        .with_density(1.0)
+        .with_restitution(1.0)
+        .with_friction(0.0);
+    let a = ObjectId::from_u128(1);
+    let b = ObjectId::from_u128(2);
+    let deflector = ObjectId::from_u128(3);
+    let far = ObjectId::from_u128(4);
+    for (id, at, speed, spin, swept) in [
+        (a, [0.0, 0.0, 0.0], [120.0, 0.0, 0.0], [0.0, 0.0, 40.0], true),
+        (b, [f64::from(0.465_f32), f64::from(0.1_f32), 0.0], [0.0; 3], [0.0; 3], false),
+        (
+            deflector,
+            [f64::from(0.465_f32), f64::from(0.1_f32 + 0.01 + 0.01 + 0.05), 0.0],
+            [0.0, -40.0, 0.0],
+            [0.0; 3],
+            true,
+        ),
+        (far, [30.0, 30.0, 0.0], [0.0, -40.0, 0.0], [0.0; 3], true),
+    ] {
+        let mut desc = BodyDesc::new(BodyKind::Dynamic, at).with_shape(shape.clone()).with_velocity(speed, spin);
+        desc.bullet = swept;
+        full.add_body(id, &desc).unwrap();
+    }
+    full.set_canonical_rules(true);
+    full.set_couplings(true);
+    let frame = Frame(1);
+    let mut log = CouplingLog::starting(frame, full.couplings_active());
+    let start = full.save_transfer().unwrap();
+    let hash = full.check_hash().unwrap();
+    full.step(1.0 / 240.0).unwrap();
+    let changes = full.couplings_changed();
+    assert!(changes.read.contains(&(a, b)));
+    assert!(log.record(frame, &changes.began, &changes.ended));
+    log.record_reads(frame, &changes.read);
+    let mut reach = Reach::default();
+    reach.seed(frame, [a]);
+    assert!(reach.grow(frame, &log.active_at(frame), []).is_empty());
+    assert_eq!(reach.grow(frame, &log.during(frame), []), [b, deflector]);
+    assert!(!reach.contains(&far));
+
+    let mut replay = PhysicsWorld::from_transfer(config, &start, &hash).unwrap();
+    replay.remove_body(far).unwrap();
+    replay.set_canonical_rules(true);
+    replay.step(1.0 / 240.0).unwrap();
+    let expected: Vec<_> = full.body_digests().unwrap().into_iter().filter(|(id, _)| reach.contains(id)).collect();
+    assert_eq!(replay.body_digests().unwrap(), expected);
+}
+
 fn keys() -> TestKeys {
     TestKeys::new(5, 2)
 }

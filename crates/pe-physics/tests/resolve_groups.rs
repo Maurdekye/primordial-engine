@@ -483,6 +483,62 @@ fn compare(x: &Run, y: &Run) -> (Option<u64>, usize) {
 }
 
 #[test]
+fn a_distant_pile_cannot_spend_this_piles_sweep_budget() {
+    RICH.with(|rich| rich.set(true));
+    let mut config = PhysicsConfig::engine();
+    config.swept_budget = 16;
+    let mut full = with_rules(world(config, Order::Interleaved, &[0, 1]));
+    let mut alone = with_rules(world(config, Order::Interleaved, &[0]));
+    let pile_a = |pw: &PhysicsWorld| {
+        pw.body_digests().unwrap().into_iter().filter(|(id, _)| id.to_u128() / 1000 == 1).collect::<Vec<_>>()
+    };
+    // The piles fall onto the same static ground. The old world budget holds A at frame 18 only when B is present.
+    for frame in 0..30 {
+        full.step(DT).unwrap();
+        alone.step(DT).unwrap();
+        assert!(pile_a(&full) == pile_a(&alone), "pile A diverged at frame {frame}");
+    }
+}
+
+#[test]
+fn overloaded_canonical_sweeps_match_across_workers_and_after_restore() {
+    RICH.with(|rich| rich.set(true));
+    let mut config = PhysicsConfig::engine();
+    config.swept_budget = 1;
+    let mut expected = Vec::new();
+    for workers in [1, 4, 8] {
+        let config = config.with_workers(workers);
+        let mut full = with_rules(world(config, Order::Interleaved, &[0, 1]));
+        let mut restored = None;
+        let mut first_exhaustion = None;
+        let mut exhausted_again = false;
+        for frame in 0..40 {
+            full.step(DT).unwrap();
+            let exhausted = full.raw().swept_counters.exhausted;
+            let state = (full.body_digests().unwrap(), exhausted);
+            if workers == 1 {
+                expected.push(state.clone());
+            } else {
+                assert_eq!(state, expected[frame], "{workers} workers at frame {frame}");
+            }
+            if let Some(replay) = &mut restored {
+                let replay: &mut PhysicsWorld = replay;
+                replay.step(DT).unwrap();
+                assert_eq!(state, (replay.body_digests().unwrap(), replay.raw().swept_counters.exhausted));
+                exhausted_again |= exhausted > 0;
+            } else if exhausted > 0 {
+                first_exhaustion = Some(frame);
+                let image = full.save_transfer().unwrap();
+                let hash = full.check_hash().unwrap();
+                restored = Some(with_rules(PhysicsWorld::from_transfer(config, &image, &hash).unwrap()));
+            }
+        }
+        assert!(first_exhaustion.is_some() && exhausted_again, "the scene must exhaust before and after restore");
+        println!("RESULT canonical swept overload workers={workers} hash={:016x}", full.box3d_hash().unwrap());
+    }
+}
+
+#[test]
 #[ignore = "spike measurement; prints RESULT lines"]
 fn a_far_group_s_change_and_what_it_does_to_this_group() {
     let mut config = PhysicsConfig::engine();
@@ -1000,7 +1056,18 @@ fn couplings_cover_every_contact_joint_and_island_and_change_nothing() {
                     );
                 }
             }
-            assert!(c.read.iter().all(|&(a, b)| a == player || b == player), "frame {f}: a read not of the player");
+            for &(a, b) in &c.read {
+                assert!(a < b, "frame {f}: unordered read edge");
+                if a == player || b == player {
+                    continue;
+                }
+                let (a, b) = (pw.body_id(a).unwrap(), pw.body_id(b).unwrap());
+                assert!(!fixed(a.index1 - 1) && !fixed(b.index1 - 1), "frame {f}: static sweep read");
+                assert!(
+                    box3d_rust::body::body_is_swept(w, a) || box3d_rust::body::body_is_swept(w, b),
+                    "frame {f}: read without a player or swept body"
+                );
+            }
         }
         (pw.state_hash().unwrap(), began, ended, reads)
     };
@@ -1011,4 +1078,31 @@ fn couplings_cover_every_contact_joint_and_island_and_change_nothing() {
     );
     assert!(began > 0 && ended > 0 && reads > 0, "the scene must exercise every kind");
     assert_eq!(on, off, "the coupling log changed the physics");
+}
+#[test]
+fn canonical_rich_sweep_without_exhaustion_matches_the_reference() {
+    RICH.with(|rich| rich.set(true));
+    let config = PhysicsConfig::engine();
+    let piles = [0, 1];
+    let mut pw = world(config, Order::AFirst, &piles);
+    pw.raw_mut().canonical_contact_order = true;
+    pw.set_canonical_keys();
+    let mut trace = blake3::Hasher::new();
+    let mut swept_queries = 0;
+    for frame in 0..FRAMES {
+        for pile in piles {
+            if let Some((id, impulse)) = pushes(pile, frame) {
+                pw.push(id, Push::Impulse(impulse)).unwrap();
+            }
+        }
+        pw.step(DT).unwrap();
+        let counters = pw.raw().swept_counters;
+        assert_eq!(counters.exhausted, 0, "frame {frame}");
+        swept_queries += counters.iterations;
+        trace.update(&pw.box3d_hash().unwrap().to_le_bytes());
+    }
+    assert!(swept_queries > 0);
+    // Captured with the canonical sweep and the world-wide budget.
+    let expected = blake3::Hash::from_hex("665819e45ea13a62fa06b8e7819ed12878e8a1547e1c106b97e9acc8b416adfd").unwrap();
+    assert_eq!(trace.finalize(), expected);
 }

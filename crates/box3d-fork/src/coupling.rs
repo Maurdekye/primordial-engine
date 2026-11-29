@@ -32,6 +32,19 @@ pub struct CouplingLog {
     began: Vec<(i32, i32)>,
     /// Pairs whose last link went, since the last [`take_couplings`], in order.
     ended: Vec<(i32, i32)>,
+    /// Cross-island swept candidates, which share query spend in the frame they are admitted.
+    sweep_reads: Vec<(i32, i32)>,
+}
+
+/// Takes the transient swept-pair dependencies since the last call. Empty when coupling logging is off.
+pub fn take_sweep_reads(world: &mut World) -> Vec<(i32, i32)> {
+    world.couplings.as_mut().map_or_else(Vec::new, |log| std::mem::take(&mut log.sweep_reads))
+}
+
+pub(crate) fn note_sweep_reads(world: &mut World, reads: &[(i32, i32)]) {
+    if let Some(log) = &mut world.couplings {
+        log.sweep_reads.extend_from_slice(reads);
+    }
 }
 
 /// Starts logging couplings, from the world as it is: every contact and joint between two non-static bodies, and for

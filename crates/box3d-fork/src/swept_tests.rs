@@ -34,6 +34,80 @@ fn x_of(world: &World, id: BodyId) -> f32 {
     body_get_position(world, id).x as f32
 }
 
+fn separate_sweep_islands(budget: i32, shapes_per_wall: usize) -> (World, Vec<BodyId>) {
+    let mut world = World::new(&no_gravity());
+    world.swept_iteration_budget = budget;
+    let mut ids = Vec::new();
+    let wall_shape = make_box_hull(0.005, 0.5, 0.5);
+    for lane in 0..64 {
+        let y = lane as f32 * 3.0;
+        let mut def = default_body_def();
+        def.position = pos(0.805, y, 0.0);
+        let id = create_body(&mut world, &def);
+        for _ in 0..shapes_per_wall {
+            create_hull_shape(&mut world, id, &default_shape_def(), &wall_shape.base);
+        }
+        ids.push(ball(&mut world, pos(0.0, y, 0.0), 0.005, v3(400.0, 0.0, 0.0), true));
+    }
+    (world, ids)
+}
+
+#[test]
+fn separate_islands_can_spend_more_than_a_single_budget() {
+    let (mut world, ids) = separate_sweep_islands(16, 1);
+    world.canonical_contact_order = true;
+    world.step(DT / SUB_STEPS as f32, 1);
+    assert!(world.swept_counters.iterations > 16);
+    assert_eq!(world.swept_counters.exhausted, 0);
+    assert!(ids.iter().all(|&id| x_of(&world, id) < 0.805));
+}
+
+#[test]
+fn every_one_of_64_islands_can_exhaust_the_default_budget() {
+    let budget = crate::solver::SWEPT_ITERATION_BUDGET;
+    // Coincident wall shapes make enough candidates to exhaust each lane's cap, without joining the lanes.
+    let (mut world, _) = separate_sweep_islands(budget, 384);
+    world.canonical_contact_order = true;
+    world.step(DT / SUB_STEPS as f32, 1);
+    assert_eq!(world.swept_counters.iterations, 64 * budget);
+    assert_eq!(world.swept_counters.exhausted, 1);
+}
+
+#[test]
+#[ignore = "timing; run only in a clean window"]
+fn measure_64_separate_sweep_islands() {
+    let (scene, _) = separate_sweep_islands(16, 1);
+    measure_sweep_scene("64 islands", &scene, 31);
+
+    let (scene, _) = separate_sweep_islands(crate::solver::SWEPT_ITERATION_BUDGET, 384);
+    measure_sweep_scene("64 islands exhausting at 1024", &scene, 5);
+
+    let mut scene = World::new(&no_gravity());
+    for lane in 0..32 {
+        deflection_lane(&mut scene, 0.465, lane as f32 * 3.0, 0.0);
+    }
+    measure_sweep_scene("32 late-deflection lanes", &scene, 31);
+}
+
+fn measure_sweep_scene(label: &str, scene: &World, samples: usize) {
+    for canonical in [false, true] {
+        let mut elapsed = Vec::new();
+        let mut counters = scene.swept_counters;
+        for _ in 0..samples {
+            let mut world = clone_world_via_snapshot(scene).unwrap();
+            world.swept_iteration_budget = scene.swept_iteration_budget;
+            world.canonical_contact_order = canonical;
+            let start = std::time::Instant::now();
+            world.step(DT / SUB_STEPS as f32, 1);
+            elapsed.push(start.elapsed());
+            counters = world.swept_counters;
+        }
+        elapsed.sort_unstable();
+        println!("MEASURED {label} canonical={canonical}: {:.3} ms per step, {} queries, {} hits, {} reconsidered, {} exhausting sub-steps",
+            elapsed[elapsed.len() / 2].as_secs_f64() * 1000.0, counters.iterations, counters.hits, counters.reconsidered, counters.exhausted);
+    }
+}
+
 fn no_gravity() -> WorldDef {
     let mut def = default_world_def();
     def.gravity = VEC3_ZERO;
@@ -907,18 +981,23 @@ fn a_bullet_deflected_after_the_reach_grew_finds_a_body_the_smaller_reach_missed
 /// 120 m/s along +x from the origin. A's first search found n beside its path and turned it away: n was at rest,
 /// 9 cm off A's line. Returns A and n.
 fn knocked_into_a_bullet(world: &mut World, x: f32) -> (BodyId, BodyId) {
-    let a = elastic_ball(world, pos(0.0, 0.0, 0.0), 0.01, 1.0, v3(120.0, 0.0, 0.0));
+    deflection_lane(world, x, 0.0, 0.0)
+}
+
+fn deflection_lane(world: &mut World, x: f32, z: f32, deflector_height_offset: f32) -> (BodyId, BodyId) {
+    let a = elastic_ball(world, pos(0.0, 0.0, z), 0.01, 1.0, v3(120.0, 0.0, 0.0));
     body_set_angular_velocity(world, a, v3(0.0, 0.0, 40.0));
     let mut def = default_body_def();
     def.type_ = BodyType::Dynamic;
-    def.position = pos(x, 0.1, 0.0);
+    def.position = pos(x, 0.1, z);
     let n = create_body(world, &def);
     let mut shape = default_shape_def();
     shape.density = 1.0;
     shape.base_material.restitution = 1.0;
     shape.base_material.friction = 0.0;
     create_sphere_shape(world, n, &shape, &Sphere { center: VEC3_ZERO, radius: 0.01 });
-    elastic_ball(world, pos(x, 0.1 + 0.01 + 0.01 + 0.05, 0.0), 0.01, 1.0, v3(0.0, -40.0, 0.0));
+    elastic_ball(world, pos(x, 0.1 + 0.01 + 0.01 + 0.05 + deflector_height_offset, z),
+        0.01, 1.0, v3(0.0, -40.0, 0.0));
     (a, n)
 }
 
@@ -933,6 +1012,67 @@ fn a_ball_knocked_into_a_bullet_s_path_is_met() {
     let (va, vn) = (body_get_linear_velocity(&world, a), body_get_linear_velocity(&world, n));
     // The ball comes down across the bullet's line as the bullet arrives: the hit turns the bullet downward.
     assert!(va.y < -10.0, "the bullet passed the ball: the bullet moving {va:?}, the ball {vn:?}");
+}
+
+#[test]
+fn a_late_sweep_bridge_is_reported_in_its_own_frame() {
+    fn scene(with_far_bullet: bool) -> ([f32; 2], [(f32, f32); 2]) {
+        let mut world = World::new(&no_gravity());
+        let (a, n) = knocked_into_a_bullet(&mut world, 0.465);
+        if with_far_bullet {
+            elastic_ball(&mut world, pos(30.0, 30.0, 0.0), 0.01, 1.0, v3(0.0, -40.0, 0.0));
+        }
+        world.canonical_contact_order = true;
+        crate::coupling::enable_couplings(&mut world);
+        let edge = (a.index1 - 1, n.index1 - 1);
+        assert!(!crate::coupling::active_couplings(&world).contains(&edge));
+        world.step(DT / SUB_STEPS as f32, 1);
+        let reads = crate::coupling::take_sweep_reads(&mut world);
+        assert!(reads.contains(&edge), "the deflected ball's bridge was absent from its frame");
+        let velocities = [a, n].map(|id| {
+            let v = body_get_linear_velocity(&world, id);
+            (v.x, v.y)
+        });
+        assert!(velocities[0].1 < -10.0);
+        ([x_of(&world, a), x_of(&world, n)], velocities)
+    }
+    assert_eq!(scene(true), scene(false));
+}
+
+#[test]
+fn a_pending_sweep_hold_survives_an_unrelated_late_pair() {
+    fn run(with_bridge: bool) -> (Pos, Vec3) {
+        let mut world = World::new(&no_gravity());
+        world.canonical_contact_order = true;
+        world.swept_iteration_budget = 4;
+        let mover = elastic_ball(&mut world, pos(0.0, 10.0, 0.0), 0.05, 1.0, v3(120.0, 0.0, 0.0));
+        body_set_angular_velocity(&mut world, mover, v3(0.0, 0.0, 180.0));
+        let mut obstacle = default_body_def();
+        obstacle.position = pos(0.5942, 10.0, 0.0);
+        let obstacle = create_body(&mut world, &obstacle);
+        create_sphere_shape(&mut world, obstacle, &default_shape_def(), &Sphere { center: VEC3_ZERO, radius: 0.05 });
+        let bridge = with_bridge.then(|| {
+            // Raise the deflector so its own path ends short of A's. Only the deflected ball
+            // enters A's path, and the earlier hit needs to prove just one pair.
+            let (a, b) = deflection_lane(&mut world, 0.465, 0.0, 0.028);
+            (a.index1 - 1, b.index1 - 1)
+        });
+        crate::coupling::enable_couplings(&mut world);
+
+        // The spinning ball exhausts just short of the end. The other component admits a pair
+        // after a hit near the middle of the step, before the spinning ball's hold is applied.
+        world.step(DT / SUB_STEPS as f32, 1);
+        assert_eq!(world.swept_counters.exhausted, 1);
+        if let Some(edge) = bridge {
+            let reads = crate::coupling::take_sweep_reads(&mut world);
+            assert!(reads.contains(&edge), "missing bridge {edge:?} in {reads:?}: {:?}", world.swept_counters);
+        }
+        (body_get_position(&world, mover), body_get_linear_velocity(&world, mover))
+    }
+
+    let alone = run(false);
+    assert!(alone.0.x > 0.49 && alone.0.x < 0.5, "expected a late hold, got {alone:?}");
+    assert_eq!(run(true), alone, "the earlier deflection changed the other island's pending hold");
 }
 
 /// One 1/240 s step: a ball knocked toward a bullet's line is met on the bullet's way back from a wall (it turns at

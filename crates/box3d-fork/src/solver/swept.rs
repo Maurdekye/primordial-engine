@@ -15,9 +15,10 @@
 //!    and restitution), and their pairs are swept again on the rest of the sub-step. A swept body deflected out of
 //!    every box a search covered is searched again, and every one again when a body's reach grows. A candidate a
 //!    search turned away because the two paths didn't meet is looked at again when either body's piece changes.
-//! 3. A fixed number of distance queries per sub-step ([`World::swept_iteration_budget`]) bounds the work. When it
-//!    runs out, every body connected through candidate pairs to a pair not yet proven safe is held at the set's last
-//!    time proven safe.
+//! 3. The legacy path has a world-wide limit on distance queries per sub-step
+//!    ([`World::swept_iteration_budget`]). Under the canonical rules (D-S1), each sweep-connected island has that
+//!    allowance. The world total can grow by one allowance for each independent component, with no world-wide
+//!    ceiling. When a component exhausts its allowance, its swept pairs are held at the last time proven safe.
 //!
 //! A pair that begins a piece within its contact distance (resting, sliding, or just answered) is swept by the
 //! touching rule on its cores, the shapes moved inward by a share of their inner size ([`core_proxy`]): resting and
@@ -30,6 +31,8 @@
 //! Serial on worker 0 between stages, in body-id, shape-id and pair order, with the fork's own arithmetic, so the
 //! results don't depend on the worker count (fork invariant D2). With no swept body nothing here runs, so such a world
 //! steps bit-identically to one built without this file.
+
+use std::collections::BTreeMap;
 
 use super::StepContext;
 use crate::body::{body_flags, should_bodies_collide, wake_body, BodyState};
@@ -59,7 +62,7 @@ use crate::solver_set::{AWAKE_SET, DISABLED_SET, FIRST_SLEEPING_SET};
 use crate::types::BodyType;
 use crate::world::World;
 
-/// The most distance queries one sub-step may spend on all its swept pairs, the same on every machine. A constant of
+/// The distance-query limit per sub-step, per sweep-connected island under the canonical rules. A constant of
 /// the build for now; pe-physics passes it in before each step (`World::swept_iteration_budget`), so a later world
 /// setting can default old worlds to this value (@coordinator-opus, Q3).
 pub const SWEPT_ITERATION_BUDGET: i32 = 1024;
@@ -399,6 +402,33 @@ struct Culled {
 /// The end of a mover's list of [`Culled`] entries.
 const NO_ENTRY: u32 = u32::MAX;
 
+#[derive(Default)]
+struct IslandSweep {
+    pairs: Vec<usize>,
+    first: usize,
+    spent: i32,
+    exhausted: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SweepProgress {
+    spent: i32,
+    pending_hold: bool,
+}
+
+fn sweep_root(parents: &mut [usize], mut mover: usize) -> usize {
+    while parents[mover] != mover {
+        parents[mover] = parents[parents[mover]];
+        mover = parents[mover];
+    }
+    mover
+}
+
+fn join_sweep_roots(parents: &mut [usize], a: usize, b: usize) {
+    let (a, b) = (sweep_root(parents, a), sweep_root(parents, b));
+    parents[a.max(b)] = a.min(b);
+}
+
 /// The pass of one step: [`SweptPass::find`] and [`SweptPass::resolve`] around each sub-step's `integrate positions`,
 /// then [`finish`] after the step.
 pub(super) struct SweptPass {
@@ -442,6 +472,7 @@ pub(super) struct SweptPass {
     hit_threshold: f32,
     /// The step's impacts that were hard enough to report, in the order they were answered ([`finish`]).
     hits: Vec<ContactHitEvent>,
+    bridge_reads: Vec<(i32, i32)>,
     counters: SweptCounters,
 }
 
@@ -466,6 +497,7 @@ impl SweptPass {
             restitution_threshold: world.restitution_threshold,
             hit_threshold: world.hit_event_threshold,
             hits: Vec::new(),
+            bridge_reads: Vec::new(),
             counters: SweptCounters::default(),
             left: 0,
         }
@@ -955,6 +987,25 @@ impl SweptPass {
             }
         }
 
+        if world.canonical_contact_order {
+            self.resolve_islands(world, states);
+        } else {
+            self.resolve_world(world, states);
+        }
+
+        for mv in &self.movers {
+            if !mv.changed || mv.state_index == NULL_INDEX {
+                continue;
+            }
+            let s = &mut states[mv.state_index as usize];
+            s.delta_position = mv.d2;
+            s.delta_rotation = mul_quat(mv.q2, conjugate(mv.q_step));
+            s.linear_velocity = mv.v;
+            s.angular_velocity = mv.w;
+        }
+    }
+
+    fn resolve_world(&mut self, world: &World, states: &[BodyState]) {
         loop {
             let mut exhausted = false;
             // Swept from `start` round the list. Each pair's sweep reads and writes only its own state, and the event
@@ -995,17 +1046,149 @@ impl SweptPass {
             let Some((t, p)) = next else { break };
             self.respond(world, states, p, t);
         }
+    }
 
-        for mv in &self.movers {
-            if !mv.changed || mv.state_index == NULL_INDEX {
-                continue;
+    /// Primordial Engine fork (re-solve L5): one query allowance per sweep-connected island. Each pair keeps its
+    /// spend and any pending hold for this sub-step. A deflection can add a bridge, so rebuild the components when
+    /// candidate pairs grow.
+    /// Both components' already-spent queries count toward the single allowance from then on.
+    fn resolve_islands(&mut self, world: &World, states: &[BodyState]) {
+        let mut progress = Vec::new();
+        let mut islands = Vec::new();
+        let mut exhausted = false;
+        loop {
+            if self.pairs.len() != progress.len() {
+                progress.resize(self.pairs.len(), SweepProgress::default());
+                islands = self.sweep_islands(world, &progress);
             }
-            let s = &mut states[mv.state_index as usize];
-            s.delta_position = mv.d2;
-            s.delta_rotation = mul_quat(mv.q2, conjugate(mv.q_step));
-            s.linear_velocity = mv.v;
-            s.angular_velocity = mv.w;
+
+            let mut pending_hold: Option<(f32, usize, usize)> = None;
+            for (i, island) in islands.iter_mut().enumerate() {
+                if island.pairs.is_empty() {
+                    continue;
+                }
+                if !island.exhausted {
+                    let count = island.pairs.len();
+                    self.budget = world.swept_iteration_budget.saturating_sub(island.spent).max(0);
+                    for k in 0..count {
+                        let p = island.pairs[(island.first + k) % count];
+                        if self.pairs[p].done || self.pairs[p].event.is_some() {
+                            continue;
+                        }
+                        let before = self.budget;
+                        let stop = self.sweep(p);
+                        let queries = before - self.budget;
+                        progress[p].spent = progress[p].spent.saturating_add(queries);
+                        island.spent = island.spent.saturating_add(queries);
+                        if let Stop::Exhausted = stop {
+                            // An earlier event can rebuild the components before this hold is answered.
+                            progress[p].pending_hold = true;
+                            island.exhausted = true;
+                            exhausted = true;
+                            break;
+                        }
+                    }
+                }
+                if island.exhausted {
+                    let safe = island.pairs.iter().fold(1.0, |safe, &p| {
+                        let pair = &self.pairs[p];
+                        let proof = match pair.event {
+                            Some((time, _)) => time,
+                            None if pair.done => 1.0,
+                            None => pair.proven,
+                        };
+                        min_float(safe, proof)
+                    });
+                    let first_pair = island.pairs[0];
+                    if pending_hold.map_or(true, |(t, p, _)| (safe, first_pair) < (t, p)) {
+                        pending_hold = Some((safe, first_pair, i));
+                    }
+                }
+            }
+
+            // Process events and exhaustion in time order. An earlier hit in another component may admit a
+            // bridge to this one before its hold is visible. Within a component the exhaustion supersedes hits.
+            let next = islands.iter().filter(|island| !island.exhausted)
+                .flat_map(|island| island.pairs.iter().copied())
+                .filter_map(|p| self.pairs[p].event.map(|(t, _)| (t, p)))
+                .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+            if let Some((t, p, i)) = pending_hold {
+                if next.map_or(true, |event| (t, p) <= event) {
+                    let island = &mut islands[i];
+                    for &p in &island.pairs {
+                        let (a, b) = (self.pairs[p].a, self.pairs[p].b);
+                        self.hold(a, t);
+                        self.hold(b, t);
+                        self.pairs[p].event = None;
+                        self.pairs[p].done = true;
+                        progress[p].pending_hold = false;
+                    }
+                    island.exhausted = false;
+                    continue;
+                }
+            }
+            let Some((t, p)) = next else { break };
+            self.respond(world, states, p, t);
         }
+        if exhausted {
+            self.counters.exhausted += 1;
+        }
+        if world.couplings.is_some() {
+            for pair in &self.pairs {
+                let a = self.movers[pair.a].body_id;
+                let b = self.movers[pair.b].body_id;
+                let (body_a, body_b) = (&world.bodies[a as usize], &world.bodies[b as usize]);
+                if body_a.type_ == BodyType::Static || body_b.type_ == BodyType::Static {
+                    continue;
+                }
+                let same_island = body_a.type_ == BodyType::Dynamic && body_b.type_ == BodyType::Dynamic
+                    && body_a.island_id != NULL_INDEX && body_a.island_id == body_b.island_id;
+                if !same_island {
+                    self.bridge_reads.push((a.min(b), a.max(b)));
+                }
+            }
+        }
+    }
+
+    fn sweep_islands(&self, world: &World, progress: &[SweepProgress]) -> Vec<IslandSweep> {
+        let mut parents: Vec<_> = (0..self.movers.len()).collect();
+        let mut island_members = BTreeMap::new();
+        let body = |m: usize| &world.bodies[self.movers[m].body_id as usize];
+        for m in 0..self.movers.len() {
+            let body = body(m);
+            // Re-solve's reach is closed over every current island, including ones awaiting a lazy split.
+            if body.type_ == BodyType::Dynamic && body.island_id != NULL_INDEX {
+                if let Some(other) = island_members.insert(body.island_id, m) {
+                    join_sweep_roots(&mut parents, other, m);
+                }
+            }
+        }
+        for pair in &self.pairs {
+            // A proof hold can stop an awake kinematic partner; give it a singleton to join the moving bodies.
+            // A static shape is a budget consumer on the moving side, never a bridge between components.
+            if body(pair.a).type_ != BodyType::Static && body(pair.b).type_ != BodyType::Static {
+                join_sweep_roots(&mut parents, pair.a, pair.b);
+            }
+        }
+        let mut islands: Vec<_> = parents.iter().map(|_| IslandSweep::default()).collect();
+        for (p, pair) in self.pairs.iter().enumerate() {
+            let m = if body(pair.a).type_ == BodyType::Static { pair.b } else { pair.a };
+            let island = &mut islands[sweep_root(&mut parents, m)];
+            island.pairs.push(p);
+            island.spent = island.spent.saturating_add(progress[p].spent);
+            island.exhausted |= progress[p].pending_hold;
+        }
+        for island in islands.iter_mut().filter(|island| !island.pairs.is_empty()) {
+            let key = island.pairs.iter()
+                .flat_map(|&p| [self.pairs[p].a, self.pairs[p].b])
+                .filter(|&m| body(m).type_ != BodyType::Static)
+                .map(|m| body_key(world, self.movers[m].body_id))
+                .min()
+                .expect("a swept pair has a non-static endpoint");
+            let count = island.pairs.len() as u128;
+            island.first = ((u128::from(world.step_index) % count + key % count) % count) as usize;
+        }
+        islands
     }
 
     /// Conservative advancement of pair `p` from where it's proven to: one distance query per iteration, each a step
@@ -1675,6 +1858,7 @@ impl SweptPass {
 /// After the step: each sleeping body an impact reached wakes with its island, the normal way, and takes the
 /// pending velocity once, before the step publishes.
 pub(super) fn finish(world: &mut World, pass: &SweptPass) {
+    crate::coupling::note_sweep_reads(world, &pass.bridge_reads);
     for p in &pass.pending {
         let body_id = p.body_id;
         if world.bodies[body_id as usize].id == NULL_INDEX {

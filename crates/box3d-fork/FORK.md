@@ -21,6 +21,7 @@ Every change is marked in the source with a `Primordial Engine fork` comment.
 
 | File | Change |
 | --- | --- |
+| `src/solver/swept.rs`, `src/coupling.rs` | Re-solve L5 (D-S1): the canonical swept pass gives each solver island a fresh distance-query budget per sub-step. The world can spend one budget per independent component, with no world-wide ceiling. A nonstatic pair joins its endpoints' components and their spent queries under one cap. Awake kinematic partners can be held and start as singleton components. Statics consume the moving side's budget without joining components. Queries rotate in canonical pair order using the absolute step index and the component's smallest participating body key. Exhaustion holds the affected sweep movers at their earliest proven time. Cross-island candidates are logged as dependencies in the same frame. |
 | `src/recycle_scale.rs` (new) | `ContactRecycleScaling` parameters, `RecycleLengthCombine` (HarmonicMean by default), `RecyclePairInput`, the `ContactRecycleRadiusFn` hook and the default formula |
 | `src/lib.rs` | `pub mod recycle_scale` |
 | `src/types/world.rs` | `WorldDef::contact_recycle_scaling`, disabled by default (upstream behavior; Primordial Engine worlds turn it on in `pe_sim_core::engine_world_def`) |

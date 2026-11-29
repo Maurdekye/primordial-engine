@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use box3d_rust::coupling::{active_couplings, disable_couplings, enable_couplings, take_couplings};
+use box3d_rust::coupling::{active_couplings, disable_couplings, enable_couplings, take_couplings, take_sweep_reads};
 use box3d_rust::math_functions::Aabb;
 use box3d_rust::types::BodyType;
 use box3d_rust::world::world_overlap_aabb;
@@ -59,7 +59,7 @@ pub struct Couplings {
     /// Pairs whose last link went, in the order they went. A pair can be in both `began` and `ended`: it was coupled
     /// for part of the time between the two calls.
     pub ended: Vec<(ObjectId, ObjectId)>,
-    /// Pairs coupled by a read during the time (a player's move), sorted, each once. They don't stay coupled.
+    /// Transient dependencies from player moves and swept pairs, sorted, each once.
     pub read: Vec<(ObjectId, ObjectId)>,
     /// Each player's move area during the time, in the order the moves ran: the box its reads covered (see `read`).
     /// For the reach's box record (track R, L4), which needs where a move could read, not only what it met.
@@ -118,6 +118,7 @@ impl PhysicsWorld {
             return;
         }
         let (began, ended) = take_couplings(&mut self.world);
+        let sweep_reads = take_sweep_reads(&mut self.world);
         let objects = &self.objects;
         let name = |pairs: Vec<(i32, i32)>| -> Vec<(ObjectId, ObjectId)> {
             pairs
@@ -129,6 +130,7 @@ impl PhysicsWorld {
         let log = self.couplings.as_mut().unwrap();
         log.began.extend(began);
         log.ended.extend(ended);
+        log.read.extend(name(sweep_reads));
     }
 
     /// A player's move read the world inside `area` (Box3D's broad-phase boxes) and the players in `players` (those its
