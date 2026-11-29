@@ -1,0 +1,31 @@
+{
+  "about": "The tower game's install (ruling 2026-11-28): two edits the opener signs after genesis, each all-or-nothing. {source} is script/src/lib.rs; {script} the id phase 1's code op made; {root_version} and {root_rotation} the game root's version and rotation as the installer read them (the guard write rewrites the rotation as read, so it moves only the version); {ids.<path>} an object's id. Every path names exactly one object or pe-api refuses the whole phase (not_found, ambiguous).",
+  "label": "Tower game install",
+  "phase1": [
+    {"op": "code", "id": "$tower", "source": "{source}"},
+    {"op": "set", "id": "/Tower game", "field": "Transform.rotation_quat", "value": "{root_rotation}", "if_version": "{root_version}"}
+  ],
+  "phase2": [
+    {"op": "set", "id": "/Tower game", "field": "Transform.rotation_quat", "value": "{root_rotation}", "if_version": "{root_version}"},
+    {"op": "attach", "script": "{script}", "mode": "linked", "to": [
+      "/Tower game",
+      "/Tower game/Lobby/Start button/Start cap",
+      "/Tower game/Lobby/Pedestal: Jenga",
+      "/Tower game/Lobby/Pedestal: Scaffolding",
+      "/Tower game/Lobby/Pedestal: Crate pyramid",
+      "/Tower game/Lobby/Pedestal: Jenga/Pedestal lamp",
+      "/Tower game/Lobby/Pedestal: Scaffolding/Pedestal lamp",
+      "/Tower game/Lobby/Pedestal: Crate pyramid/Pedestal lamp",
+      "/Tower game/Base platform/Result lamp"
+    ]},
+    {"op": "add", "id": "/Tower game", "component": "Round", "fields": {"phase": 0, "pick": 0, "since": 0, "rounds": 0, "winner": 0, "jenga": "{ids./Templates/Jenga}", "scaffold": "{ids./Templates/Scaffolding}", "pyramid": "{ids./Templates/Crate pyramid}", "ball": "{ids./Templates/Cannonball}"}},
+    {"op": "add", "id": "/Tower game/Lobby/Start button/Start cap", "component": "Button", "fields": {"root": "{ids./Tower game}", "armed": 0, "spare": 0}},
+    {"op": "add", "id": "/Tower game/Lobby/Pedestal: Jenga", "component": "Pedestal", "fields": {"root": "{ids./Tower game}", "kind": 0, "spare": 0}},
+    {"op": "add", "id": "/Tower game/Lobby/Pedestal: Scaffolding", "component": "Pedestal", "fields": {"root": "{ids./Tower game}", "kind": 1, "spare": 0}},
+    {"op": "add", "id": "/Tower game/Lobby/Pedestal: Crate pyramid", "component": "Pedestal", "fields": {"root": "{ids./Tower game}", "kind": 2, "spare": 0}},
+    {"op": "add", "id": "/Tower game/Lobby/Pedestal: Jenga/Pedestal lamp", "component": "Lamp", "fields": {"root": "{ids./Tower game}", "role": 0, "kind": 0}},
+    {"op": "add", "id": "/Tower game/Lobby/Pedestal: Scaffolding/Pedestal lamp", "component": "Lamp", "fields": {"root": "{ids./Tower game}", "role": 0, "kind": 1}},
+    {"op": "add", "id": "/Tower game/Lobby/Pedestal: Crate pyramid/Pedestal lamp", "component": "Lamp", "fields": {"root": "{ids./Tower game}", "role": 0, "kind": 2}},
+    {"op": "add", "id": "/Tower game/Base platform/Result lamp", "component": "Lamp", "fields": {"root": "{ids./Tower game}", "role": 1, "kind": 0}}
+  ]
+}

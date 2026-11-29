@@ -161,6 +161,8 @@ pub struct Running {
     access: Option<Arc<crate::address::AccessEdit>>,
     /// An opener's current invite: a fresh one replaces each one used (joins at n >= 3).
     invite_now: Option<crate::join::InviteNow>,
+    /// The tower game's installer (pe-world `preset::tower`): the opener's, or a world alone's; a joiner's never.
+    tower: Option<crate::tower::Installer>,
 }
 
 /// How a session's stop went: each thread left behind past its bound, and the leave's outcome.
@@ -428,6 +430,7 @@ pub fn start_with(
         spawner: None,
         index: None,
         access: None,
+        tower: None,
     };
     let Some(ports) = ports else { return Ok(running) };
     #[cfg(test)]
@@ -451,6 +454,9 @@ pub fn start_with(
         running.spawner = crate::spawn::install(ports.api(), me);
         running.index = crate::index::install(ports.api(), me);
         running.access = Some(crate::address::install_access(ports.api(), me));
+        if !matches!(running.role, Role::Joiner { .. }) {
+            running.tower = crate::tower::Installer::start(ports.shared.clone(), ports.api(), me);
+        }
     }
     if let (Some(opts), Some(me)) = (&spec.mcp, me) {
         match api::spawn_mcp(ports.api(), opts(me)) {
@@ -609,6 +615,11 @@ impl Running {
             if !l.stop(INDEX_STOP) {
                 report.left_behind.push("pe-index");
             }
+        }
+        if let Some(t) = self.tower.take()
+            && !t.stop(SPAWN_STOP)
+        {
+            report.left_behind.push("pe-tower");
         }
         if let Some(m) = self.mcp.take() {
             match m.stop_within(MCP_STOP) {

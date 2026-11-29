@@ -64,6 +64,7 @@ pub mod spawn;
 pub mod stall;
 pub mod stamp;
 pub mod standin;
+pub mod tower;
 pub mod trace;
 pub mod vr;
 pub mod world;

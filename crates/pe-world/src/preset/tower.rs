@@ -111,6 +111,8 @@ pub const CRATE: f32 = 400.0;
 /// The cannonball: radius, m, and density, kg/m³ (cast iron), about 99 kg.
 pub const BALL_R: f32 = 0.15;
 pub const IRON: f32 = 7000.0;
+/// The darker shade's factor on the tower's colour.
+const DARK: f32 = 0.7;
 /// Tower friction: wood on wood.
 pub const TOWER_FRICTION: f32 = 0.7;
 
@@ -120,6 +122,8 @@ pub struct Piece {
     pub at: [f64; 3],
     pub half: [f32; 3],
     pub density: f32,
+    /// Drawn in the darker of the tower's two shades, so neighbouring pieces read apart.
+    pub dark: bool,
 }
 
 impl Piece {
@@ -155,7 +159,7 @@ pub fn pieces(kind: Kind) -> Vec<Piece> {
                     } else {
                         ([off, y, 0.0], [wide, tall, long])
                     };
-                    out.push(Piece { at, half, density: WOOD });
+                    out.push(Piece { at, half, density: WOOD, dark: (layer * 3 + k) % 2 == 1 });
                 }
             }
         }
@@ -170,12 +174,14 @@ pub fn pieces(kind: Kind) -> Vec<Piece> {
                         at: [sx * corner, y0 + f64::from(post), sz * corner],
                         half: [beam, post, beam],
                         density: BEAM,
+                        dark: true,
                     });
                 }
                 out.push(Piece {
                     at: [0.0, y0 + 2.0 * f64::from(post) + f64::from(slab), 0.0],
                     half: [floor, slab, floor],
                     density: WOOD,
+                    dark: false,
                 });
             }
         }
@@ -190,6 +196,7 @@ pub fn pieces(kind: Kind) -> Vec<Piece> {
                             at: [start + 2.0 * c * i as f64, y, start + 2.0 * c * j as f64],
                             half: [CRATE_HALF; 3],
                             density: CRATE,
+                            dark: (level + i + j) % 2 == 1,
                         });
                     }
                 }
@@ -246,7 +253,12 @@ fn tower(
     let frame = create(ops, parent, vec![row(Transform::local(at)), name(blobs, used, label)]);
     for p in pieces(kind) {
         let shape = Shape { kind: shape_kind::BOX, density: p.density, size: p.half, ..Shape::default() };
-        let rows = vec![row(Transform::local(p.at)), colour(kind.rgb()), piece_body(), row(shape)];
+        let rows = vec![
+            row(Transform::local(p.at)),
+            colour(if p.dark { kind.rgb().map(|c| c * DARK) } else { kind.rgb() }),
+            piece_body(),
+            row(shape),
+        ];
         create(ops, Target::New(frame), rows);
     }
 }
@@ -375,3 +387,10 @@ pub(super) fn ops(
 pub(super) fn parked(origin: pe_core::Pos) -> pe_core::Pos {
     origin.checked_add(Offset([0.0, -TEMPLATES_DEPTH, 0.0])).expect("the template folder fits")
 }
+
+/// The game's world script (one file, `src/lib.rs`; pe-api's `code` op commits it), which the install attaches to the
+/// fixtures by their [`names`].
+pub const SCRIPT: &str = include_str!("../../assets/tower/script/src/lib.rs");
+/// The install as data: the two edits' ops with placeholders (the file's `about` says which), filled and applied by
+/// the opener's app.
+pub const INSTALL: &str = include_str!("../../assets/tower/install.json");

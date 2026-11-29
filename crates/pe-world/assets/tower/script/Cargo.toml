@@ -1,0 +1,17 @@
+# The tower-and-cannon game's world script (pe-world preset::tower; installed by the opener's first two edits, the
+# install in ../install.json). Its own workspace, so the root workspace never builds it for the host. The install
+# commits only src/lib.rs (pe-api's code op takes one file); this manifest is for building it by hand and in tests.
+[package]
+name = "tower-game"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pe-sdk = { path = "../../../../pe-sdk" }
