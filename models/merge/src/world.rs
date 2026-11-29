@@ -47,8 +47,15 @@ impl Obj {
         self as usize
     }
 
+    /// Whether the object is a hand or a player's body, which a landing detaches instead of destroying (the
+    /// coordinator's deleted-parent ruling). The toy has none: its bodies are physics bodies (P's and X's heights), so
+    /// a landing destroys them like any object. pe-world's `settle_landing` tests the logic-placed case.
+    pub fn placed_by_logic(self) -> bool {
+        false
+    }
+
     /// The body index of a body object (`P` and `X` have bodies; `C` has none).
-    fn body(self) -> Option<usize> {
+    pub fn body(self) -> Option<usize> {
         match self {
             Obj::P => Some(0),
             Obj::X => Some(1),
@@ -68,7 +75,7 @@ pub struct ObjState {
 }
 
 impl ObjState {
-    const GONE: ObjState = ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None };
+    pub const GONE: ObjState = ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None };
     const NEW: ObjState = ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None };
 }
 
@@ -82,6 +89,13 @@ pub struct World {
     pub admins: u8,
     /// Each body's height (0 = resting), `P`'s then `X`'s.
     pub pos: [u8; 2],
+    /// The branch record's key-1 row (divergence.md 4.7), as a counter: which branch the world is on. Put-backs never
+    /// copy the record; a two-merge landing applies the coordinator's rule to it (merge.rs).
+    pub branch: u8,
+    /// The branch record's sealed originals not yet re-issued, as a bit set.
+    pub sealed: u8,
+    /// The depth limit: an object may have at most this many ancestors ([`MAX_DEPTH`] unless a profile says).
+    pub limit: u8,
 }
 
 /// The heights a body can take.
@@ -91,14 +105,28 @@ impl World {
     /// The base state `S_b`: `P` and `X` exist and rest, `C` and `D` do not exist yet, gravity is off, and the three
     /// seated members are admins.
     pub fn base() -> World {
-        World { objs: [ObjState::NEW, ObjState::GONE, ObjState::NEW, ObjState::GONE], g: 0, admins: 0b111, pos: [0, 0] }
+        World::base_at(MAX_DEPTH)
+    }
+
+    /// The base state under a depth limit (the landing profile takes 2, so a returner's slot can sit two below a
+    /// deleted object).
+    pub fn base_at(limit: u8) -> World {
+        World {
+            objs: [ObjState::NEW, ObjState::GONE, ObjState::NEW, ObjState::GONE],
+            g: 0,
+            admins: 0b111,
+            pos: [0, 0],
+            branch: 1,
+            sealed: 0b11,
+            limit,
+        }
     }
 
     pub fn obj(&self, o: Obj) -> &ObjState {
         &self.objs[o.i()]
     }
 
-    fn obj_mut(&mut self, o: Obj) -> &mut ObjState {
+    pub fn obj_mut(&mut self, o: Obj) -> &mut ObjState {
         &mut self.objs[o.i()]
     }
 }
@@ -116,11 +144,18 @@ pub enum Op {
     Create(Obj),
     /// Moves the author's slot under the object (an object add-on too).
     Reparent(Obj),
+    /// Moves `X`, with its subtree, under the object: a structural edit of an object both lines have (r8's "a final
+    /// reparent of X"). It reads `X`'s descendants, for the depth limit.
+    NestX(Obj),
     /// Attaches a component to the object (a component add-on).
     Attach(Obj),
     WriteG(u8),
     AddAdmin(Member),
     RemoveAdmin(Member),
+    /// A `Branch` main took inside the gap (r8): the line switch and a new branch record. Not an entry in the design;
+    /// the toy carries it as main's op that applies first in its frame, reads nothing and is never refused, so main's
+    /// line, `O`, `W` and the definitions all take it at the top of its frame.
+    Branch,
 }
 
 /// Why the ordinary rules refused an entry.
@@ -138,6 +173,8 @@ pub enum Reason {
     Exists,
     /// A seat or admin change by a member that is not an admin.
     NotAdmin,
+    /// An add or a move that would put an object below the depth limit ([`MAX_DEPTH`]).
+    TooDeep,
     /// A grab of a body in motion (raised above its rest): out of the hand's reach, as pe-world's reach rule refuses
     /// a grab of a ball that has moved away. It makes a final grab's outcome depend on the physics, so a returning
     /// push that moves a body by contact can change it (9.5's example: a push that hits a resting ball a final grab
@@ -159,10 +196,38 @@ pub enum Outcome {
     Refused(Reason),
 }
 
+/// The depth limit: an object may have at most this many ancestors (one level of children below a root).
+pub const MAX_DEPTH: u8 = 1;
+
+/// An existing object's ancestors in `w`, nearest first.
+pub fn ancestors(w: &World, o: Obj) -> Vec<Obj> {
+    let mut v = Vec::new();
+    let mut at = o;
+    while let Some(p) = w.obj(at).parent.filter(|p| w.obj(*p).exists && !v.contains(p) && *p != o) {
+        v.push(p);
+        at = p;
+    }
+    v
+}
+
+/// An object's existing descendants in `w`, in id order.
+pub fn descendants(w: &World, o: Obj) -> Vec<Obj> {
+    OBJS.iter().copied().filter(|c| *c != o && w.obj(*c).exists && ancestors(w, *c).contains(&o)).collect()
+}
+
+fn depth(w: &World, o: Obj) -> u8 {
+    ancestors(w, o).len() as u8
+}
+
 /// The ordinary rules: `op` by `author` on `w`, in place, with its outcome.
 pub fn apply(w: &mut World, author: Member, op: Op, moved: &mut [bool; 2]) -> Outcome {
     let held_by_other = |s: &ObjState| s.hold.is_some_and(|h| h != author);
     match op {
+        Op::Branch => {
+            w.branch = w.branch.wrapping_add(1);
+            w.sealed = 0b11;
+            Outcome::Applied
+        }
         Op::Grab(o) => {
             if o.body().is_some_and(|b| w.pos[b] > 0) && w.obj(o).exists {
                 return Outcome::Refused(Reason::Moving);
@@ -229,6 +294,10 @@ pub fn apply(w: &mut World, author: Member, op: Op, moved: &mut [bool; 2]) -> Ou
                     *w.obj_mut(c) = ObjState::GONE;
                 }
             }
+            // A nested X is not an add-on: it is orphaned, not deleted.
+            if o != Obj::X && w.obj(Obj::X).parent == Some(o) {
+                w.obj_mut(Obj::X).parent = None;
+            }
             Outcome::Applied
         }
         Op::Create(under) => {
@@ -241,6 +310,9 @@ pub fn apply(w: &mut World, author: Member, op: Op, moved: &mut [bool; 2]) -> Ou
             }
             // The user's rule: if the delete came first, the add-on is orphaned.
             let parent_there = w.obj(under).exists;
+            if parent_there && depth(w, under) + 1 > w.limit {
+                return Outcome::Refused(Reason::TooDeep);
+            }
             *w.obj_mut(c) = ObjState { parent: parent_there.then_some(under), ..ObjState::NEW };
             if parent_there { Outcome::Applied } else { Outcome::Orphaned }
         }
@@ -258,7 +330,30 @@ pub fn apply(w: &mut World, author: Member, op: Op, moved: &mut [bool; 2]) -> Ou
                 w.obj_mut(c).parent = None;
                 return Outcome::Orphaned;
             }
+            if depth(w, under) + 1 > w.limit {
+                return Outcome::Refused(Reason::TooDeep);
+            }
             w.obj_mut(c).parent = Some(under);
+            Outcome::Applied
+        }
+        Op::NestX(under) => {
+            let s = *w.obj(Obj::X);
+            if !s.exists || under == Obj::X || created(under) {
+                return Outcome::Refused(Reason::Gone);
+            }
+            if held_by_other(&s) {
+                return Outcome::Refused(Reason::Held);
+            }
+            if !w.obj(under).exists {
+                w.obj_mut(Obj::X).parent = None;
+                return Outcome::Orphaned;
+            }
+            // X goes one below `under`, and its subtree with it: the rule reads X's descendants.
+            let below = u8::from(!descendants(w, Obj::X).is_empty());
+            if depth(w, under) + 1 + below > w.limit {
+                return Outcome::Refused(Reason::TooDeep);
+            }
+            w.obj_mut(Obj::X).parent = Some(under);
             Outcome::Applied
         }
         Op::Attach(o) => {
@@ -286,6 +381,109 @@ pub fn apply(w: &mut World, author: Member, op: Op, moved: &mut [bool; 2]) -> Ou
             Outcome::Applied
         }
     }
+}
+
+/// The single-pass merge's put-back (@world-model's pe-world operation in miniature): copy object `o` from `src`
+/// into `w` whole, existence included (a deleted object comes back), with its body's height and this frame's motion
+/// (`moved`) when it has one and `with_body` is set. An object whose parent is gone in `w` comes back orphaned, the
+/// user's delete rule (the delete came first); the parent itself returns only if the entry read it (the
+/// coordinator's ruling B, 2026-11-28).
+pub fn copy_obj(w: &mut World, moved: &mut [bool; 2], src: &World, src_moved: &[bool; 2], o: Obj, with_body: bool) {
+    let mut s = *src.obj(o);
+    if s.parent.is_some_and(|p| !w.obj(p).exists) {
+        s.parent = None;
+    }
+    *w.obj_mut(o) = s;
+    if let Some(b) = o.body()
+        && with_body
+    {
+        w.pos[b] = src.pos[b];
+        moved[b] = src_moved[b];
+    }
+}
+
+/// One change an earlier merge made, as the toy states it: a merge can leave any state, and these cover an object's
+/// field, its existence, its body's height, the settings row and an admin bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Edit {
+    /// The object's field flipped, under a new version (if it exists).
+    Field(Obj),
+    /// The object gone, with the frame of its tombstone in `S_A1` (`None`: expired); a child of it on main's line is
+    /// orphaned.
+    Gone(Obj, Option<u8>),
+    /// The object and its subtree on main's line gone (merge 1 applied a delete that came second), each with the
+    /// tombstone's frame.
+    GoneTree(Obj, Option<u8>),
+    /// `X` moved under the object (merge 1 applied a nesting), if both exist, with its nest frame: the frame at which
+    /// the create or reparent that took effect in merge 1's W pass brought `X` there, ancestors included (merge 1's
+    /// joined frames, kept with `S_A1` in its carry); `None`: not found.
+    Nest(Obj, Option<u8>),
+    /// The body raised one unit (if it exists).
+    Raise(Obj),
+    /// The settings row flipped.
+    G,
+    /// The member's admin bit cleared.
+    DropAdmin(Member),
+    /// A sealed original used up (merge 1 applied its re-issue).
+    UseSealed(u8),
+    /// A new branch record: merge 1's landing carries a branch main's state before it lacks (a branch seen by one side).
+    Branch,
+}
+
+/// Applies one edit to `w`.
+pub fn edit_state(w: &mut World, e: Edit) {
+    match e {
+        Edit::Field(o) => {
+            let s = w.obj_mut(o);
+            if s.exists {
+                s.field ^= 1;
+                s.version = s.version.saturating_add(1);
+            }
+        }
+        Edit::Gone(o, _) => {
+            *w.obj_mut(o) = ObjState::GONE;
+            if let Some(b) = o.body() {
+                w.pos[b] = 0;
+            }
+            for c in OBJS {
+                if w.obj(c).parent == Some(o) {
+                    w.obj_mut(c).parent = None;
+                }
+            }
+        }
+        Edit::GoneTree(o, _) => {
+            for d in descendants(w, o).into_iter().chain([o]) {
+                *w.obj_mut(d) = ObjState::GONE;
+                if let Some(b) = d.body() {
+                    w.pos[b] = 0;
+                }
+            }
+        }
+        Edit::Nest(under, _) => {
+            if under != Obj::X && w.obj(Obj::X).exists && w.obj(under).exists {
+                w.obj_mut(Obj::X).parent = Some(under);
+            }
+        }
+        Edit::Raise(o) => {
+            if let Some(b) = o.body()
+                && w.obj(o).exists
+            {
+                w.pos[b] = (w.pos[b] + 1).min(MAX_POS);
+            }
+        }
+        Edit::G => w.g ^= 1,
+        Edit::DropAdmin(a) => w.admins &= !(1 << a),
+        Edit::UseSealed(b) => w.sealed &= !(1 << b),
+        Edit::Branch => {
+            w.branch = w.branch.wrapping_add(1);
+            w.sealed = 0b11;
+        }
+    }
+}
+
+/// The put-back of member `a`'s admin bit from `src` into `w`.
+pub fn copy_admin(w: &mut World, src: &World, a: Member) {
+    w.admins = (w.admins & !(1 << a)) | (src.admins & (1 << a));
 }
 
 /// One physics step at the end of a frame, after its entries: reads every body and `g`, writes the bodies that move.

@@ -1,6 +1,6 @@
-P-M1: 4 inputs
-  Adm {}, the definition's {(0, 1)}
-  Input { e_o: [(Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }, Late)], e_o2: [], e_t: [Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }], witnessed: [], contact: None, tie: 0 }
+P-M1: 3 inputs
+  (0, 1): None, the definition's MergedIn(Granted)
+  Input { e_o: [(Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }, Late)], e_o2: [], e_t: [Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }], witnessed: [], contact: Some(0), tie: 0, reissues: [], landing: None, limit: 1 }
 P-M6: 2 inputs
-  returning (0, 1) has no outcome
-  Input { e_o: [(Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }, Late)], e_o2: [], e_t: [Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }], witnessed: [], contact: None, tie: 0 }
+  returning (0, 1): None, not applied
+  Input { e_o: [(Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }, Late)], e_o2: [], e_t: [Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }], witnessed: [], contact: Some(0), tie: 0, reissues: [], landing: None, limit: 1 }

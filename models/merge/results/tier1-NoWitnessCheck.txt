@@ -1,6 +1,6 @@
-P-M1: 6 inputs
-  Adm {(2, 1)}, the definition's {}
-  Input { e_o: [(Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }, Valid)], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [], contact: None, tie: 1 }
+P-M1: 3 inputs
+  put-backs {}, the definition's {(0, 1)}
+  Input { e_o: [], e_o2: [Entry { stamp: 4, author: 0, seq: 1, op: Grab(P) }], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [], contact: Some(1), tie: 0, reissues: [], landing: None, limit: 1 }
 P-M4: 2 inputs
-  final Some((0, 1)) changed by an unwitnessed admitted entry
-  Input { e_o: [(Entry { stamp: 0, author: 0, seq: 1, op: Grab(P) }, Valid)], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [], contact: None, tie: 1 }
+  final (0, 1): Some(Refused(Held)) in W, Some(Granted) in O
+  Input { e_o: [], e_o2: [Entry { stamp: 4, author: 0, seq: 1, op: Grab(P) }], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [], contact: Some(1), tie: 0, reissues: [], landing: None, limit: 1 }

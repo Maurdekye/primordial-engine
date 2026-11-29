@@ -1,0 +1,6 @@
+P-M1: 4 inputs
+  (2, 2): Some(MergedIn(Granted)), the definition's Refused(Moving)
+  Input { e_o: [], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Write(P, 1) }, Entry { stamp: 1, author: 2, seq: 2, op: Grab(P) }], witnessed: [(2, 2)], contact: None, tie: 0, reissues: [], landing: None, limit: 1 }
+P-M6: 1 inputs
+  fast-forward (2, 2): Some(MergedIn(Granted)), theirs Some(Refused(Moving))
+  Input { e_o: [], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Write(P, 1) }, Entry { stamp: 1, author: 2, seq: 2, op: Grab(P) }], witnessed: [(2, 2)], contact: None, tie: 0, reissues: [], landing: None, limit: 1 }

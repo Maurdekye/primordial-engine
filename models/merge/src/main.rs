@@ -1,4 +1,5 @@
-//! merge-model: run model v2's checks. `merge-model [tier1|full] [layer2] [--threads N]`. Exits non-zero if any outcome
+//! merge-model: run the merge model's checks. `merge-model [tier1|full] [layer2] [--threads N]`, or `merge-model traces
+//! [file]` to write merge engine v1's traces. Exits non-zero if any outcome
 //! differs from its expectation: the unmutated merge must hold every property and reach every example of 9.5; each
 //! control must give a counterexample to the property 9.5 names for it. The first counterexample of each is printed
 //! and written to results/<profile>-<control>.txt, for merge engine v1's tests to replay.
@@ -14,7 +15,7 @@ use merge_model::merge::{Input, Mutation, merge};
 use merge_model::props::{EXAMPLES, Violation, check, expected};
 use stateright::{Checker, Model};
 
-const CONTROLS: [Mutation; 9] = [
+const CONTROLS: [Mutation; 19] = [
     Mutation::None,
     Mutation::MergeByArrival,
     Mutation::ApplyAtStamp,
@@ -24,6 +25,16 @@ const CONTROLS: [Mutation; 9] = [
     Mutation::VoidSplitEntries,
     Mutation::NoDedupe,
     Mutation::UnionAdminsAlways,
+    Mutation::NoPutBack,
+    Mutation::NoReapply,
+    Mutation::NarrowReadSet,
+    Mutation::PutBackWorld,
+    Mutation::ReadSetMissesOne,
+    Mutation::WitnessedInWOnly,
+    Mutation::Stage2Unprotected,
+    Mutation::NoDetach,
+    Mutation::RemoveReached,
+    Mutation::UnclosedWitness,
 ];
 
 type First<T> = (u64, Option<T>);
@@ -108,28 +119,110 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|t| t.parse().ok())
         .unwrap_or(4usize);
+    if args.first().is_some_and(|a| a == "traces") {
+        // `merge-model traces <file>`: merge engine v1's traces (traces.rs).
+        let path = args.get(1).map_or("results/traces.txt", String::as_str);
+        let (lines, kinds) = merge_model::traces::sample(40_009, 251);
+        std::fs::write(
+            path,
+            lines.join(
+                "
+",
+            ) + "
+",
+        )
+        .expect("the traces file");
+        println!("traces: {} lines to {path}; kinds {kinds:?}", lines.len());
+        return;
+    }
     let profile = if args.iter().any(|a| a == "full") { Profile::full() } else { Profile::tier1() };
     let mut ok = true;
     std::fs::create_dir_all("results").ok();
-    // Layer 1: the profile under every control, then step 2's profile under its two controls. `layer2` alone skips
-    // layer 1.
+    // Layer 1: the profile under every control, then the chains profile unmutated and under the re-issue control
+    // (only chains enumerates re-issues). `layer2` alone skips layer 1; `chains` runs only the chains part.
     let mut plan: Vec<(Profile, Mutation)> = CONTROLS.iter().map(|&m| (profile.clone(), m)).collect();
-    for m in [Mutation::None, Mutation::GlobalBudget, Mutation::StaleAdmSoFar] {
-        plan.push((Profile::step2(), m));
+    if args.iter().any(|a| a == "chains") {
+        plan.clear();
+    }
+    if args.iter().any(|a| a == "two") {
+        plan.clear();
+    } else {
+        plan.push((Profile::chains(), Mutation::None));
+        plan.push((Profile::chains(), Mutation::NoReissueLink));
+    }
+    // The two-merge profile (the only one with landings), unmutated and under its controls.
+    for m in [
+        Mutation::None,
+        Mutation::NoLandingPutBack,
+        Mutation::LandingWhole,
+        Mutation::LandingB2Wins,
+        Mutation::LandingVsO,
+    ] {
+        plan.push((Profile::two_merge(), m));
+    }
+    // The branch-in-gap profile (the branch record in a two-merge), unmutated and under its controls; `branch` runs
+    // only it.
+    if args.iter().any(|a| a == "branch") {
+        plan.clear();
+    }
+    for m in [Mutation::None, Mutation::NoBranchReplay, Mutation::KeepUsedUp] {
+        plan.push((Profile::branch(), m));
+    }
+    // The restart profile (r14: the witness closure across a restart's chains, and existence from O); `restart` runs
+    // only it.
+    for m in [Mutation::None, Mutation::UnclosedWitness, Mutation::ClosurePerChain, Mutation::RemoveWOnly] {
+        plan.push((Profile::restart(), m));
+    }
+    // The landing profiles (the deleted-parent rule and merge 1's nesting); `landing` runs only them.
+    if args.iter().any(|a| a == "landing") {
+        plan.clear();
+    }
+    for m in [
+        Mutation::None,
+        Mutation::LandingNoSettle,
+        Mutation::SettleAlwaysOrphan,
+        Mutation::SettleOwnFrame,
+        Mutation::NoMirror,
+        Mutation::TombstoneOnly,
+        Mutation::SettleBumpsKept,
+    ] {
+        plan.push((Profile::landing(2), m));
+    }
+    for m in [Mutation::None, Mutation::LandingNoSettle, Mutation::DetachMoved] {
+        plan.push((Profile::landing(1), m));
+    }
+    // `only-tier1`: the tier-1 profile's rows alone (a rerun after a property change).
+    if args.iter().any(|a| a == "only-tier1") {
+        plan.retain(|(p, _)| p.name == "tier1");
+    }
+    if args.iter().any(|a| a == "restart") {
+        plan.retain(|(p, _)| p.name == "restart");
     }
     if args.iter().any(|a| a == "layer2") {
         plan.clear();
     }
+    let loose = args.iter().any(|a| a == "loose");
+    if loose {
+        // The ruling's condition 5: where the loose comparison disagrees with the strict one; data, not a check.
+        plan = vec![(profile.clone(), Mutation::LooseOutcomes), (Profile::chains(), Mutation::LooseOutcomes)];
+    }
     for (profile, m) in plan {
         let started = Instant::now();
         let f = run(&profile, m, threads);
-        // Step 2's profile is for its controls; the examples are the main profile's.
-        let examples = profile.name != "step2";
+        // The chains profile adds longer returning chains; the examples are the main profile's.
+        let examples =
+            !["chains", "two_merge", "branch", "restart", "landing", "landing_depth"].contains(&profile.name);
         let secs = started.elapsed().as_secs_f64();
         let want = expected(m);
         let broke: Vec<&str> = f.by_property.keys().copied().collect();
         let pass = if m == Mutation::None {
-            broke.is_empty() && (!examples || EXAMPLES.iter().all(|(n, _)| f.examples.contains_key(n)))
+            // A diagnostic example (its name starts "diagnostic") only reports whether the toy reaches a case.
+            broke.is_empty()
+                && (!examples
+                    || EXAMPLES
+                        .iter()
+                        .filter(|(n, _)| !n.starts_with("diagnostic"))
+                        .all(|(n, _)| f.examples.contains_key(n)))
         } else {
             want.iter().all(|p| broke.contains(p))
         };
@@ -161,7 +254,21 @@ fn main() {
                 }
             }
         }
+        if m == Mutation::LooseOutcomes {
+            let n: Vec<(&str, u64)> = f.by_property.iter().map(|(p, (n, _))| (*p, *n)).collect();
+            println!("  loose against strict, inputs that break each property: {n:?}");
+            if let Some((_, Some((input, viol)))) = f.by_property.get("P-M1") {
+                println!(
+                    "  first: {}
+    {input:?}",
+                    viol.detail
+                );
+            }
+        }
         std::fs::write(format!("results/{}-{m:?}.txt", profile.name), text).ok();
+    }
+    if loose {
+        std::process::exit(0);
     }
     ok &= witnesses();
     ok &= layer2(threads);

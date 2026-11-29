@@ -1,0 +1,6 @@
+P-M1: 1 inputs
+  (2, 1): Some(MergedIn(Granted)), the definition's Reissued((2, 9))
+  Input { e_o: [(Entry { stamp: 0, author: 2, seq: 9, op: Grab(P) }, Valid)], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [], contact: None, tie: 0, reissues: [((2, 9), (2, 1))], landing: None, limit: 1 }
+P-M7: 1 inputs
+  (2, 1) and its re-issue (2, 9) took effect 2 times
+  Input { e_o: [(Entry { stamp: 0, author: 2, seq: 9, op: Grab(P) }, Valid)], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [], contact: None, tie: 0, reissues: [((2, 9), (2, 1))], landing: None, limit: 1 }

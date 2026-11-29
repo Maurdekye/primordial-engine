@@ -1,0 +1,6 @@
+P-M1: 3 inputs
+  put-backs {(0, 1)}, the definition's {}
+  Input { e_o: [], e_o2: [Entry { stamp: 4, author: 0, seq: 1, op: Grab(P) }], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [(2, 1)], contact: Some(0), tie: 0, reissues: [], landing: None, limit: 1 }
+P-M4: 1 inputs
+  final (0, 1): Some(Granted) in W, Some(Refused(Held)) in O
+  Input { e_o: [], e_o2: [Entry { stamp: 4, author: 0, seq: 1, op: Grab(P) }], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Grab(P) }], witnessed: [(2, 1)], contact: Some(0), tie: 0, reissues: [], landing: None, limit: 1 }
