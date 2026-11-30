@@ -566,6 +566,8 @@ impl World {
         if !self.store.exists(object) {
             return Err(self.absent(object));
         }
+        // Read for the put-back (divergence.md 9.3), as `World::permits` notes it.
+        self.note_table(crate::putback::Read::Member(author));
         if !self.members.contains_key(&author) {
             return Err(Reason::NoPermission);
         }
