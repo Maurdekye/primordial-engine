@@ -254,6 +254,23 @@ pub trait EntrySource {
     fn keep_final_from(&mut self, cv: Frame, floor: Frame);
     /// The earliest frame whose entries changed since the last call, if any.
     fn take_changed_from(&mut self) -> Option<Frame>;
+    /// The history horizon (v0.1.3 design note 2.3), in the replica's terms, where a state at frame `k` has stepped
+    /// the frames below `k`: every entry with an effect stamped below `h` is already known here, so a state at a frame
+    /// at or below `h` is complete and no change can reach it. `None`, the default, is today's S3: nothing at or below
+    /// the final cut changes, and the replica keeps no history below its floor. It should never go back; a replica
+    /// clamps to the largest it has been given and counts each lower one. A source may give `None` until it knows:
+    /// the replica keeps the world's first state whatever the horizon.
+    fn horizon(&self) -> Option<Frame> {
+        None
+    }
+    /// What the replica's history below its floor needs (v0.1.3 part (1), P2): the entries from `tail` on, which can
+    /// be below the frames [`EntrySource::keep_final_from`] names. Called only while [`EntrySource::horizon`] is
+    /// `Some`, and it only moves forward, except after an import, which starts a new history: the replica never drops
+    /// the state at the tail, even for a change below it, which breaks the horizon's promise and is counted. The
+    /// default keeps nothing extra.
+    fn keep_from(&mut self, tail: Frame) {
+        let _ = tail;
+    }
     /// S3's verdict on an entry a final cut it has reported voided: [`crate::AgreeEvent::Voided`]'s reason. The
     /// replica's [`Outcome::Dropped`] record copies it, so every honest member gives one entry the same reason (S2
     /// v1.5; @design-reviewer's Medium on f13cd045). `None` for an entry no final cut has voided (yet): a pending one

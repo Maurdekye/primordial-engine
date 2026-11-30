@@ -581,6 +581,34 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     `a_keyframe_of_the_author_s_own_preview_is_no_base`; and the vector after rung 1
     (`rung_one_repairs_a_transient_fault`) and after an import (`rung_2_imports_the_quorum_s_state_and_finalize_agrees`).
   - Nothing reads it yet: the re-run job (P3) picks its base by it, and rung 1 will (pe-diverge, after P3).
+- **History below the floor** (v0.1.3 part (1), P2; the note's 2.2-2.3) [V `replica.rs`, `ring.rs`]. It only
+  keeps history for the background re-run (P3); the live rollback stays clamped at the floor until the swap (P4), so
+  P2 changes no root, view or rollback (test: `keeping_history_below_the_floor_changes_no_root_view_or_rollback`).
+  - **The horizon** (`EntrySource::horizon`, default `None`, today's S3): every entry with an effect stamped below h
+    is known, so a state at k <= h is complete. The replica clamps to the largest it has been given and counts each
+    lower one (`horizon_seen`). With `None` none of what follows happens, and the ring's trim is the one before P2.
+  - **The tail:** the newest kept state at or below min(h, floor) (a kept final cut's, a derived one, or the first
+    state). The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
+    within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`).
+  - **Derived states:** a keyframe the trim lets go becomes one, at most one per `KeptPolicy` slot, unless a kept
+    final cut holds the slot (a certified state replaces a derived one in its slot) or the keyframe lacks a grid
+    frame's rows (E3's `stale`, whose source keyframe may be gone by a re-run). They are made above the floor too, from
+    keys the age policy thins in a stall. Over the byte cap the derived states go before the certified ones. They keep the keyframe's world save,
+    image and vector, with no canonical transfer, since they are never used for votes, imports or joins
+    (@engine-architect). Their image bytes count against the kept byte cap.
+  - **The first state** (frame 0, or my last import's cut) stays whatever the horizon, the last resort of 2.3, so a
+    source may say `None` until it knows (one world save and image). It and the state at the tail are exempt from the
+    window, the byte cap and a certified state's slot. The tail told to the source never goes back outside an import:
+    a change below it breaks the horizon's promise, is counted (`horizon_seen`), and leaves the tail's state, whose
+    vector then fails the base rule. Derived states' bytes are their images'; the world saves aren't counted.
+  - **What makes them stale:** a change at f drops the derived states above f and the tail's keyframes in (f, floor)
+    (never the tail's own),
+    as the end of my own prediction does from its first frame (C4: none is made while my preview covers its frame), and
+    a rung-1 replay from `Cv`. An import starts a new first state and drops the derived ones.
+  - Tests [V]: `with_a_horizon_below_the_floor_the_ring_keeps_a_thinned_tail_no_rollback_reaches`,
+    `in_a_stall_the_trim_keeps_derived_states_and_a_late_push_drops_those_above_it`,
+    `the_state_at_or_below_the_horizon_outlives_the_window_and_regressions_are_counted` and
+    `no_derived_state_holds_the_author_s_preview`.
 - **Not built:** compacting pe-physics's geometry registry after a trim, which the old loop did (review P22-12)
   [V: pe-replica never calls `compact_images`].
 

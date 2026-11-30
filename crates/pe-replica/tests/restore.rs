@@ -49,6 +49,11 @@ fn pit() -> World {
 struct Source {
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     changed: Option<Frame>,
+    /// The history horizon it gives (P2), and the tail the replica last asked it to keep entries from.
+    horizon: Option<Frame>,
+    tail: Option<Frame>,
+    /// Every tail it was told, in order.
+    tails: Vec<Frame>,
 }
 
 impl Source {
@@ -74,6 +79,13 @@ impl EntrySource for Source {
     fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
+    }
+    fn horizon(&self) -> Option<Frame> {
+        self.horizon
+    }
+    fn keep_from(&mut self, tail: Frame) {
+        self.tail = Some(tail);
+        self.tails.push(tail);
     }
 }
 
@@ -293,6 +305,180 @@ fn each_kept_state_has_its_vector_and_a_late_change_invalidates_those_above_it()
     assert_eq!(copy.replica().vector(), &want, "the copy's vector after stepping 56 to 64");
     // The late push sits in a's chain below entries the kept state at 88 already has: its count says one is missing.
     assert!(behind.count < behind.seq, "a hole in a's chain at 88: {behind:?}");
+}
+
+/// The 24-ball pushed pit, and a replica over it keeping a cut every `every` frames within `window`, its source giving
+/// the history horizon `horizon` (P2), with the push stamped at `held` held back.
+fn small_pit(
+    to: u64,
+    every: u64,
+    window: u64,
+    horizon: Option<u64>,
+    held: Option<u64>,
+) -> (ReplicaImpl<PeWorld>, Source, Option<SignedEntry>) {
+    let keys = keys();
+    let session = Session {
+        seed: 11,
+        origin: Pos::ORIGIN,
+        preset: Preset::BallPit { balls: 24 },
+        line: LINE,
+        rate: pe_seams::SimRate::DEFAULT,
+        gravity: pe_world::GRAVITY,
+        agree: b"pe-agree's settings".to_vec(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+    };
+    let world = m1_session(&session, BlobStore::default()).expect("the pit");
+    let (mut s, late) = pushes_holding(&world, to + 16, held);
+    s.horizon = horizon.map(Frame);
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    config.kept = KeptPolicy { every, window, max_bytes: usize::MAX };
+    let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    (live, s, late)
+}
+
+/// One cut's advance as [`drive`] records it: the frame, the rollback and change it reported, my root at the cut, and
+/// the view's frame.
+type Step = (u64, Option<Frame>, Option<Frame>, Hash, Frame);
+
+/// Step `live` to `to` a cut at a time, two frames short of each cut first, voting at each cut, and finalizing each
+/// cut `lag` cuts later when `lag` is given; `late` is added between the two advances to its cut's frame.
+fn drive(
+    live: &mut ReplicaImpl<PeWorld>,
+    s: &mut Source,
+    to: u64,
+    lag: Option<usize>,
+    mut late: Option<(u64, SignedEntry)>,
+) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut voted = std::collections::VecDeque::new();
+    for (height, f) in (K..=to).step_by(K as usize).enumerate() {
+        let first = live.advance(Frame(f - 2), s);
+        if late.as_ref().is_some_and(|(at, _)| *at == f) {
+            s.add(late.take().expect("checked").1);
+        }
+        let out = live.advance(Frame(f), s);
+        steps.push((f - 2, first.rolled_back_to, first.changed_from, Hash([0; 32]), live.view().frame));
+        let cut = cut_at(s, height as u64 + 1, f);
+        let root = live.root_at_cut(&cut, s).expect("a root");
+        steps.push((f, out.rolled_back_to, out.changed_from, root, live.view().frame));
+        let Some(lag) = lag else { continue };
+        voted.push_back(FinalCut { cut, root, voters: vec![] });
+        if voted.len() > lag {
+            let fc = voted.pop_front().expect("one");
+            assert_eq!(live.finalize(&fc, s), Finalized::Agreed);
+        }
+    }
+    steps
+}
+
+/// v0.1.3 part (1), P2 changes no root, view or rollback (@fable-reviewer, @engine-architect): the pushed pit,
+/// finalized every 8 frames, with a push stamped at 60 arriving at frame 62 (above the floor at 56, below the frame),
+/// gives the same advances,
+/// roots, views, faults and live vector with the horizon at 0 (all history below the floor kept) as with none.
+#[test]
+fn keeping_history_below_the_floor_changes_no_root_view_or_rollback() {
+    let run = |horizon| {
+        let (mut live, mut s, late) = small_pit(200, 16, 10_000, horizon, Some(60));
+        let steps = drive(&mut live, &mut s, 200, Some(0), late.map(|e| (64, e)));
+        (steps, live.faults(), live.vector().clone(), live.kept_cuts())
+    };
+    let (none, some) = (run(None), run(Some(0)));
+    assert!(none.0.iter().any(|s| s.1.is_some()), "the late push rolls back");
+    assert_eq!(none, some);
+}
+
+/// P2: with the horizon at 0, the ring keeps a log-thinned tail of keyframes below the floor, down to frame 0, and the
+/// source is told to keep entries from there. A push stamped at 300 that arrives once the floor is at 400 is today's
+/// protocol fault (counted, no rollback below the floor: the tail is for P3's re-run only, @engine-architect), and the
+/// tail above 300 goes.
+#[test]
+fn with_a_horizon_below_the_floor_the_ring_keeps_a_thinned_tail_no_rollback_reaches() {
+    let (mut live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(300));
+    drive(&mut live, &mut s, 400, Some(0), None);
+    let floor = live.floor_frame();
+    assert_eq!(floor, Frame(400));
+    let tail: Vec<Frame> = live.ring_frames().into_iter().filter(|f| *f < floor).collect();
+    assert_eq!(tail.first(), Some(&Frame(0)), "down to the first state: {tail:?}");
+    assert!(tail.len() > 3 && tail.len() < 24, "log-thinned: {tail:?}");
+    assert_eq!(s.tail, Some(Frame(0)), "the source keeps entries from the tail");
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    let out = live.advance(Frame(400), &mut s);
+    assert_eq!(live.faults(), faults + 1, "below the floor, still a protocol fault");
+    assert!(out.rolled_back_to.is_none_or(|k| k >= floor), "no rollback below the floor: {out:?}");
+    let left: Vec<Frame> = live.ring_frames().into_iter().filter(|f| *f < floor).collect();
+    assert!(left.iter().all(|f| f.0 <= 300), "the tail above 300 went: {left:?}");
+}
+
+/// P2: in a finality stall, the keyframes the ring's trim lets go become derived states, at most one per kept slot of
+/// 16 frames, each with the vector of what was stepped below it. A push stamped at 300 then arriving late drops those
+/// above 300, and the re-step's own come back: every derived state is a base for the set as it is.
+#[test]
+fn in_a_stall_the_trim_keeps_derived_states_and_a_late_push_drops_those_above_it() {
+    let (mut live, mut s, late) = small_pit(600, 16, 10_000, Some(0), Some(300));
+    drive(&mut live, &mut s, 600, None, None);
+    let derived = live.derived_states();
+    assert!(derived.len() >= 10, "{derived:?}");
+    assert!(derived.windows(2).all(|w| w[0].0 / 16 != w[1].0 / 16), "one per slot: {derived:?}");
+    for &k in &derived {
+        assert!(live.valid_base(k, &vector_below(&s, k.0)), "the derived state at {k:?}");
+    }
+    s.add(late.expect("held back"));
+    let mut without_rows = false;
+    for _ in 0..100 {
+        let done = live.advance(Frame(600), &mut s).caught_up;
+        without_rows |= !live.ring_without_rows().is_empty();
+        if done {
+            break;
+        }
+    }
+    // The re-step after the late push leaves cut frames' rows to the votes (E3), and no such keyframe becomes a derived
+    // state: its row source may be gone by a re-run (@fable-reviewer, @engine-architect's M2).
+    assert!(without_rows, "the re-step left some grid frame's rows unwritten");
+    assert_eq!(live.derived_without_rows(), 0);
+    let after = live.derived_states();
+    assert!(after.iter().any(|k| k.0 <= 300), "those at or below 300 stay: {after:?}");
+    for &k in &after {
+        assert!(live.valid_base(k, &vector_below(&s, k.0)), "the derived state at {k:?} after the late push");
+    }
+    assert_eq!(live.faults(), 0);
+}
+
+/// P2: after a stall leaves derived states, finality returns, the first cut final at 24 and the rest each 8 frames on,
+/// with the horizon at 36. Certified states land in the derived states' slots, which never takes the tail's state, so
+/// the tail told to the source never goes back (@engine-architect's M3), and a state at or below 36 stays a base.
+#[test]
+fn the_tail_told_to_the_source_never_goes_back_as_finality_returns() {
+    let (mut live, mut s, _) = small_pit(200, 16, 10_000, Some(36), None);
+    drive(&mut live, &mut s, 200, None, None);
+    assert!(!live.derived_states().is_empty());
+    for (height, f) in (24..=192).step_by(K as usize).enumerate() {
+        let cut = cut_at(&s, height as u64 + 3, f);
+        let root = live.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        live.advance(Frame(200), &mut s);
+    }
+    assert!(s.tails.windows(2).all(|w| w[0] <= w[1]), "the tails: {:?}", s.tails);
+    assert!((0..=36).any(|k| live.valid_base(Frame(k), &vector_below(&s, k))), "a base at or below the horizon");
+    assert_eq!(live.horizon_seen(), (Some(Frame(36)), 0, 0));
+    assert_eq!(live.faults(), 0);
+}
+
+/// P2: the kept state at or below the horizon outlives the window (@fable-reviewer): with the horizon pinned at 8 and
+/// a 64-frame window, the cut kept at 8 stays while the others go, and it stays a base. A lower horizon is counted and
+/// never lowers the one kept (@engine-architect).
+#[test]
+fn the_state_at_or_below_the_horizon_outlives_the_window_and_regressions_are_counted() {
+    let (mut live, mut s, _) = small_pit(400, 16, 64, Some(8), None);
+    drive(&mut live, &mut s, 400, Some(0), None);
+    let kept = live.kept_cuts();
+    assert_eq!(kept.first(), Some(&Frame(8)), "the cut at the horizon stays past the window: {kept:?}");
+    assert!(kept[1..].iter().all(|f| f.0 >= 400 - 64), "{kept:?}");
+    assert!(live.valid_base(Frame(8), &vector_below(&s, 8)));
+    s.horizon = Some(Frame(4));
+    live.advance(Frame(400), &mut s);
+    assert_eq!(live.horizon_seen(), (Some(Frame(8)), 1, 0));
 }
 
 /// P1: a rollback restores the vector of the keyframe it goes back to, so the re-step folds each frame once. A push

@@ -363,6 +363,27 @@ pub struct ReplicaImpl<W: WorldModel> {
     reached: Frame,
     /// What the live state stepped ([`Vector`]): the entries stamped below `frame` its history applied.
     vector: Vector,
+    /// The largest history horizon the source has given ([`EntrySource::horizon`]; v0.1.3 P2), and how many times it
+    /// gave a lower one, which never lowers it here: history trimmed below the old horizon is gone.
+    horizon: Option<Frame>,
+    horizon_regressions: u64,
+    /// Changes reported below the tail while the horizon is `Some`: the source broke its promise (a protocol fault
+    /// too, below the floor). The tail's state stays; its vector then fails the base rule.
+    horizon_violations: u64,
+    /// The tail last reported to the source ([`EntrySource::keep_from`]): it never goes back while the horizon is
+    /// `Some`, outside an import, which starts a new history (@engine-architect's M3).
+    reported_tail: Option<Frame>,
+    /// Derived states (P2): ring keyframes kept when the trim lets them go, at most one per [`KeptPolicy`] slot, while
+    /// the horizon is `Some`. Bases for re-runs only, never for votes, imports or joins, so they keep the keyframe's
+    /// world save and image and need no canonical transfer (@engine-architect). Their image bytes count against the
+    /// kept states' byte cap; the world save's own bytes (its state tree, shared copy-on-write) aren't counted, so the
+    /// cap undercounts them.
+    derived: BTreeMap<Frame, Key<W::Saved>>,
+    derived_bytes: usize,
+    /// The world's first state (frame 0, or my last import's cut), the last resort of the note's 2.3: kept whatever
+    /// the horizon (one world save and image), so a source may say `None` until it knows (@engine-architect's M1), and
+    /// exempt from every cap.
+    first: Option<(Frame, Key<W::Saved>)>,
     /// `None` until the first finalize; frame 0 is the floor until then.
     floor: Option<Floor>,
     /// My last agreed cut, and my root there.
@@ -644,6 +665,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             frame: Frame(0),
             reached: Frame(0),
             vector: Vector::default(),
+            horizon: None,
+            horizon_regressions: 0,
+            horizon_violations: 0,
+            reported_tail: None,
+            derived: BTreeMap::new(),
+            derived_bytes: 0,
+            first: None,
             floor: None,
             cv: None,
             ring: Ring::new(),
@@ -720,6 +748,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             r.keep_live_transfer();
         }
         r.ring.pin([Frame(0)]);
+        r.first = r.ring.get(Frame(0)).cloned().map(|k| (Frame(0), k));
         r.publish();
         Ok(r)
     }
@@ -766,14 +795,143 @@ impl<W: WorldModel> ReplicaImpl<W> {
             };
             self.kept_bytes += kept.transfer.len();
             self.kept.insert(at, kept);
+            // One state per slot (@fable-reviewer): a certified state replaces a derived one in its slot, except the
+            // state at the tail, which the source keeps entries from (@engine-architect's M3).
+            let every = policy.every.max(1);
+            let slot = Frame(at.0 / every * every);
+            let tail = self.tail();
+            let gone: Vec<Frame> =
+                self.derived.range(slot..Frame(slot.0 + every)).map(|(f, _)| *f).filter(|f| *f != tail).collect();
+            for f in gone {
+                self.drop_derived(f);
+            }
         }
         let oldest = Frame(at.0.saturating_sub(policy.window));
-        while self.kept.len() > 1
-            && self.kept.first_key_value().is_some_and(|(f, _)| *f < oldest || self.kept_bytes > policy.max_bytes)
-        {
-            let (_, k) = self.kept.pop_first().expect("not empty");
+        // While the horizon is `Some`, the newest state at or below it stays whatever the window and the cap say
+        // (@fable-reviewer): a long silence pins it older than the window.
+        // Over the byte cap, the derived states go first: the certified ones serve votes, rung 1 and joins.
+        self.trim_derived();
+        let tail = self.horizon.is_some().then(|| self.tail());
+        while self.kept.len() > 1 {
+            let Some(f) = self.kept.keys().copied().find(|f| Some(*f) != tail) else { break };
+            if f >= oldest && self.kept_bytes + self.derived_bytes <= policy.max_bytes {
+                break;
+            }
+            let k = self.kept.remove(&f).expect("present");
             self.kept_bytes -= k.transfer.len();
         }
+    }
+
+    /// The oldest frame the history keeps below the floor (P2): the newest state at or below the horizon (a kept
+    /// final cut's, a derived one, or the first state), or the floor while the horizon is `None`.
+    fn tail(&self) -> Frame {
+        let floor = self.floor_frame();
+        let Some(h) = self.horizon else { return floor };
+        let h = h.min(floor);
+        let kept = self.kept.range(..=h).next_back().map(|(f, _)| *f);
+        let derived = self.derived.range(..=h).next_back().map(|(f, _)| *f);
+        let first = self.first.as_ref().map(|(f, _)| *f);
+        let at_or_below = first.filter(|f| *f <= h);
+        [kept, derived, at_or_below].into_iter().flatten().max().or(first).unwrap_or(floor).min(floor)
+    }
+
+    /// Keyframes the ring's trim let go (P2): while the horizon is `Some`, one per [`KeptPolicy`] slot from the tail
+    /// up becomes a derived state, unless a kept final cut or a derived state already holds the slot, my own
+    /// predicted code commit covers its frame (C4: such a keyframe holds the preview), or its world model lacks a grid
+    /// frame's rows (`Key::stale`, E3): the keyframe `catch_up_rows` would write them from may be gone by the time a
+    /// re-run starts there (@fable-reviewer). Derived states are made above the floor too, from keys the age policy
+    /// thins in a stall.
+    fn derive(&mut self, dropped: Vec<(Frame, Key<W::Saved>)>) {
+        if self.horizon.is_none() {
+            return;
+        }
+        let every = self.config.kept.every.max(1);
+        let tail = self.tail();
+        for (k, key) in dropped {
+            if k < tail || self.preview_at_or_below(k) || key.stale.is_some() {
+                continue;
+            }
+            let slot = Frame(k.0 / every * every)..Frame(k.0 / every * every + every);
+            if self.derived.range(slot.clone()).next().is_some() || self.kept.range(slot).next().is_some() {
+                continue;
+            }
+            self.derived_bytes += key.image.world_bytes().len();
+            self.derived.insert(k, key);
+        }
+        self.trim_derived();
+    }
+
+    /// The kept policy's window, from the present, and its byte cap, applied to the derived states; the one at the
+    /// tail stays.
+    fn trim_derived(&mut self) {
+        let policy = self.config.kept;
+        let tail = self.tail();
+        let oldest = Frame(self.frame.0.saturating_sub(policy.window));
+        let old: Vec<Frame> = self.derived.keys().copied().filter(|&k| k != tail && k < oldest).collect();
+        for k in old {
+            self.drop_derived(k);
+        }
+        while self.kept_bytes + self.derived_bytes > policy.max_bytes {
+            let Some(k) = self.derived.keys().copied().find(|&k| k != tail) else { break };
+            self.drop_derived(k);
+        }
+    }
+
+    fn drop_derived(&mut self, k: Frame) {
+        if let Some(key) = self.derived.remove(&k) {
+            self.derived_bytes -= key.image.world_bytes().len();
+        }
+    }
+
+    /// History below the floor that is stale from `f` up (P2): a change reported at `f`, or my own prediction ending
+    /// with its first frame above `f`. The derived states above `f` and the ring's tail keyframes in `(f, floor)` go
+    /// (their vectors would fail the base rule anyway); the kept final cuts keep their states (P1's hint says what
+    /// they lack). Nothing while the horizon is `None`, so the trim before P2 is untouched. Never the tail's state:
+    /// the source keeps entries from it, and its vector fails the base rule if it lacks one (@engine-architect's L3
+    /// and M3). The ring's keyframe at the tail's frame is the live history's, so it goes like the rest (it can hold
+    /// my own preview; @fable-reviewer). `reported`: a change the source reported, which below the tail breaks the
+    /// horizon's promise and is counted (`horizon_violations`); the end of a prediction and a rung-1 rewind are not.
+    fn drop_history_above(&mut self, f: Frame, reported: bool) {
+        if self.horizon.is_none() {
+            return;
+        }
+        let tail = self.tail();
+        if reported && f < tail {
+            self.horizon_violations += 1;
+        }
+        let from = Frame(f.max(tail).0 + 1);
+        let gone: Vec<Frame> = self.derived.range(from..).map(|(k, _)| *k).collect();
+        for k in gone {
+            self.drop_derived(k);
+        }
+        self.ring.drop_range(Frame(f.0 + 1), self.floor_frame());
+    }
+
+    /// The frames of the derived states, oldest first (P2).
+    pub fn derived_states(&self) -> Vec<Frame> {
+        self.derived.keys().copied().collect()
+    }
+
+    /// The frames of the ring's keyframes, oldest first: from the floor up, and while the horizon is `Some`, the tail
+    /// below it too (P2).
+    pub fn ring_frames(&self) -> Vec<Frame> {
+        self.ring.frames().collect()
+    }
+
+    /// The largest history horizon the source gave, how many times it gave a lower one, and how many changes came
+    /// below the tail (P2).
+    pub fn horizon_seen(&self) -> (Option<Frame>, u64, u64) {
+        (self.horizon, self.horizon_regressions, self.horizon_violations)
+    }
+
+    /// How many derived states lack a grid frame's rows (E3's `stale`): none is ever made (P2's review).
+    pub fn derived_without_rows(&self) -> usize {
+        self.derived.values().filter(|k| k.stale.is_some()).count()
+    }
+
+    /// The frames of the ring's keyframes whose world model lacks a grid frame's rows (E3's `stale`).
+    pub fn ring_without_rows(&self) -> Vec<Frame> {
+        self.ring.frames().filter(|f| self.ring.get(*f).is_some_and(|k| k.stale.is_some())).collect()
     }
 
     /// What the live state stepped: the entries stamped below its frame ([`Vector`]).
@@ -796,8 +954,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// set without the late entry. So `set` must be the vector of what a step would apply below `k`, not of what the
     /// source holds there (@engine-architect).
     pub fn valid_base(&self, k: Frame, set: &Vector) -> bool {
-        let ring = !self.preview_at_or_below(k) && self.ring.get(k).is_some_and(|key| key.vector == *set);
-        ring || self.kept.get(&k).is_some_and(|s| s.vector == *set)
+        let live = |key: Option<&Key<W::Saved>>| !self.preview_at_or_below(k) && key.is_some_and(|s| s.vector == *set);
+        live(self.ring.get(k))
+            || live(self.derived.get(&k))
+            || self.kept.get(&k).is_some_and(|s| s.vector == *set)
+            || self.first.as_ref().is_some_and(|(f, s)| *f == k && s.vector == *set)
     }
 
     /// The frames of the kept final cuts, oldest first (S7 row 4b, piece 2).
@@ -2326,6 +2487,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.frame = k;
         self.stale_rows = stale;
         self.vector = vector;
+        debug_assert!(
+            self.horizon.is_none()
+                || matches!(start, Start::Held(_))
+                || k >= self.base_frame()
+                || self.replay.is_some(),
+            "a vote's re-step starts at {k:?}, below the base {:?}: the tail is for re-runs only",
+            self.base_frame()
+        );
         let mut root = None;
         while self.frame < at {
             let entries = source.entries_for_cut(cut, self.frame).ok_or(RootError::NotKept)?;
@@ -2435,7 +2604,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.keep_final(at, root);
         let cv = self.cv.as_ref().map(|c| c.0.at.frame);
         self.ring.pin([Some(at), cv].into_iter().flatten());
-        self.ring.trim(self.config.policy, self.frame, at);
+        let tail = self.tail();
+        let dropped = self.ring.trim(self.config.policy, self.frame, at, tail);
+        self.derive(dropped);
         self.live.retain(|f, _| *f >= at);
         self.live_transfers.retain(|f, _| *f >= at);
         self.stepped.retain(|f, _| *f >= at);
@@ -2851,11 +3022,25 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let mut budget = self.budget;
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
+        // The history horizon (P2): clamped to the largest given, a lower one counted.
+        let given = source.horizon();
+        if let (Some(old), Some(new)) = (self.horizon, given)
+            && new < old
+        {
+            self.horizon_regressions += 1;
+        }
+        self.horizon = given.map(|new| self.horizon.map_or(new, |old| old.max(new)));
+        if self.horizon.is_none() {
+            self.derived.clear();
+            self.derived_bytes = 0;
+            self.reported_tail = None;
+        }
         if let Some(f) = source.take_changed_from() {
             // Every state kept above `f` now lacks an entry held below its frame: no base for the present set.
             for (_, k) in self.kept.range_mut(Frame(f.0 + 1)..) {
                 k.valid = false;
             }
+            self.drop_history_above(f, true);
             let expected = excused.iter().any(|&(g, floor)| (g..floor).contains(&f));
             if f < self.base_frame() && !expected {
                 // A protocol fault (4.2): reported, and not acted on below the floor, or below my last import, whose
@@ -2880,6 +3065,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // still names the preview's first frame.
         let preview = self.world.predicted_from();
         if let Some(c) = self.world.take_replay_from() {
+            // The preview's history below the floor goes with the rest of it (C4; @fable-reviewer).
+            if let Some(p) = preview {
+                self.drop_history_above(Frame(p.0.saturating_sub(1)), false);
+            }
             let to = c.max(self.rollback_floor());
             let forced = preview.is_some_and(|p| self.unpreview_base(p));
             let t = self.costs.is_some().then(std::time::Instant::now);
@@ -2894,7 +3083,19 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.run(present, &*source, &mut budget, &mut out);
         }
         // The ring's policy holds without a finalize too, so memory stays logarithmic in the unconfirmed span.
-        self.ring.trim(self.config.policy, self.frame, self.floor_frame());
+        let tail = self.tail();
+        let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
+        self.derive(dropped);
+        if self.horizon.is_some() {
+            let tail = self.tail();
+            debug_assert!(
+                self.reported_tail.is_none_or(|t| tail >= t),
+                "the tail went back from {:?} to {tail:?}",
+                self.reported_tail
+            );
+            self.reported_tail = Some(tail);
+            source.keep_from(tail);
+        }
         let (back, floor) = (self.frame >= self.reached, self.rollback_floor());
         if let Some(p) = self.costs.as_deref_mut() {
             if back {
@@ -3075,6 +3276,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.frame = cv_frame;
         self.vector = held_vector.clone();
         self.ring.rewind_to(cv_frame);
+        self.drop_history_above(cv_frame, false);
         if let Some(active) = self.reach_restore() {
             let reached = self.reached;
             let start = self.shadow_start();
@@ -3215,6 +3417,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.ring = Ring::new();
         let image = Arc::new(image);
         let key = Key { world: self.world.save(), vector: self.vector.clone(), image: image.clone(), stale: None };
+        self.first = Some((c, key.clone()));
+        self.reported_tail = None;
+        self.derived.clear();
+        self.derived_bytes = 0;
         self.ring.insert(c, key);
         self.ring.pin([c]);
         self.forget_after(c);

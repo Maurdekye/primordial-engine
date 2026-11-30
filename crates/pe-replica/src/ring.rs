@@ -5,6 +5,10 @@
 //! the newest `k` spacings, then about two per doubling of age, so memory grows with the logarithm of the unconfirmed
 //! span. The floor's and `Cv`'s keyframes are pinned and never trimmed.
 //!
+//! Below the floor (v0.1.3 part (1), P2): while the source gives a history horizon, the same age-based policy keeps a
+//! tail of keyframes from `tail` (the newest kept state at or below the horizon) up to the floor, for the background
+//! re-run of a late entry. Nothing on the loop rolls back to them: the live rollback stays clamped at the floor.
+//!
 //! Held roots are not keyframes. A held root is the state with exactly its cut's entries (`root_at_cut`), which the
 //! history's keyframe at that frame need not share, and a rollback below it must not take it away. The replica keeps
 //! each as its own snapshot, by root (replica.md 8: `save() -> Saved`).
@@ -174,21 +178,48 @@ impl<K> Ring<K> {
         self.pinned = frames.into_iter().collect();
     }
 
-    /// Apply the policy at `present` ([`Policy::keeps`]), and drop everything below `floor` that is not pinned. The
-    /// newest keyframe at or below the floor is kept too, so a re-simulation can always start at or below any frame
-    /// above it.
-    pub fn trim(&mut self, policy: Policy, present: Frame, floor: Frame) {
+    /// Apply the policy at `present` ([`Policy::keeps`]) from `tail` up, and drop everything below `tail.min(floor)`
+    /// that is not pinned. The newest keyframe at or below the floor is kept too, so a re-simulation can always start
+    /// at or below any frame above it, and so is the one at `tail`. With `tail` at the floor this is the trim the
+    /// replica had before P2. Returns the keyframes dropped, oldest first, for the replica's derived states.
+    pub fn trim(&mut self, policy: Policy, present: Frame, floor: Frame, tail: Frame) -> Vec<(Frame, K)> {
         let base = self.at_or_before(floor).map(|(f, _)| f);
+        let low = tail.min(floor);
         self.owed.retain(|f, _| *f >= floor);
         let (pinned, owed) = (&self.pinned, &self.owed);
         let keep = |f: Frame| {
-            pinned.contains(&f) || owed.contains_key(&f) || Some(f) == base || (f >= floor && policy.keeps(f, present))
+            pinned.contains(&f)
+                || owed.contains_key(&f)
+                || Some(f) == base
+                || f == tail
+                || (f >= low && policy.keeps(f, present))
         };
         let mut kept: BTreeSet<Frame> = self.keys.keys().copied().filter(|&f| keep(f)).collect();
         // A kept keyframe keeps the one it depends on (`depend`): one level, since that one depends on none.
         let deps: Vec<Frame> = kept.iter().filter_map(|f| self.deps.get(f).copied()).collect();
         kept.extend(deps);
-        self.keys.retain(|f, _| kept.contains(f));
+        let mut dropped = Vec::new();
+        for (f, k) in std::mem::take(&mut self.keys) {
+            if kept.contains(&f) {
+                self.keys.insert(f, k);
+            } else {
+                dropped.push((f, k));
+            }
+        }
+        let keys = &self.keys;
+        self.deps.retain(|f, _| keys.contains_key(f));
+        dropped
+    }
+
+    /// Drop the keyframes in `[from, to)` that are not pinned: the tail below the floor that a change at a lower frame,
+    /// or the end of my own prediction, made stale (P2).
+    pub fn drop_range(&mut self, from: Frame, to: Frame) {
+        if from >= to {
+            return;
+        }
+        let pinned = &self.pinned;
+        self.keys.retain(|f, _| !(from..to).contains(f) || pinned.contains(f));
+        self.owed.retain(|f, _| !(from..to).contains(f));
         let keys = &self.keys;
         self.deps.retain(|f, _| keys.contains_key(f));
     }
@@ -221,7 +252,7 @@ mod tests {
     fn young_keyframes_stay_and_old_ones_thin_logarithmically() {
         let p = Policy::log4(60);
         let mut r = filled(p, 4000);
-        r.trim(p, Frame(4000), Frame(0));
+        r.trim(p, Frame(4000), Frame(0), Frame(0));
         let frames: Vec<u64> = r.frames().map(|f| f.0).collect();
         // Everything in the newest 16 frames is kept.
         for f in (4000 - 16..4000).filter(|f| f % 4 == 0) {
@@ -243,9 +274,9 @@ mod tests {
             if p.takes(Frame(f)) {
                 each.insert(Frame(f), f);
             }
-            each.trim(p, Frame(f + 1), Frame(0));
+            each.trim(p, Frame(f + 1), Frame(0), Frame(0));
         }
-        once.trim(p, Frame(1000), Frame(0));
+        once.trim(p, Frame(1000), Frame(0), Frame(0));
         let frames: Vec<u64> = each.frames().map(|f| f.0).collect();
         assert_eq!(frames, once.frames().map(|f| f.0).collect::<Vec<_>>());
         // Band 2 (ages 64 to 127, frames 873 to 936) keeps the multiples of 32 there: 896 and 928.
@@ -259,7 +290,7 @@ mod tests {
         let mut r = filled(p, 400);
         r.pin([Frame(100), Frame(7)]);
         r.insert(Frame(7), 7);
-        r.trim(p, Frame(400), Frame(200));
+        r.trim(p, Frame(400), Frame(200), Frame(200));
         let frames: Vec<u64> = r.frames().map(|f| f.0).collect();
         assert!(frames.contains(&7) && frames.contains(&100), "pinned frames stay: {frames:?}");
         assert!(frames.contains(&200), "the floor's keyframe stays: {frames:?}");

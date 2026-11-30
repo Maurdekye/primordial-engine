@@ -208,6 +208,8 @@ fn mover() -> Box<dyn ScriptRunner> {
 struct Source {
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     changed: Option<Frame>,
+    /// The history horizon it gives (v0.1.3 P2).
+    horizon: Option<Frame>,
 }
 
 impl Source {
@@ -231,6 +233,9 @@ impl EntrySource for Source {
         Frame(0)
     }
     fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
+    fn horizon(&self) -> Option<Frame> {
+        self.horizon
+    }
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
@@ -937,6 +942,90 @@ fn a_keyframe_of_the_author_s_own_preview_is_no_base() {
     assert_eq!(author.predicted_from(), None);
     let after: Vec<u64> = (6..=16).filter(|&k| author.valid_base(Frame(k), &below(&s, k))).collect();
     assert!(!after.is_empty(), "a re-stepped keyframe from 6 is a base once the prediction is over");
+    assert_eq!(author.faults(), 0);
+}
+
+/// The vector of the source's entries stepped below `k`, each at its stamp (P1).
+fn vector_below(s: &Source, k: u64) -> pe_replica::vector::Vector {
+    let mut v = pe_replica::vector::Vector::default();
+    for f in 0..k {
+        v.fold_entries(Frame(f), s.entries_at(Frame(f)).unwrap_or_default());
+    }
+    v
+}
+
+/// v0.1.3 P2 keeps C4 for derived states (@fable-reviewer, @engine-architect): while A predicts its own commit from 6
+/// until B attests it at 60, a keyframe the trim lets go becomes a derived state only below 6. Once the prediction
+/// ends, the re-stepped keyframes from 6 become derived states as they age, and each is a base for the set.
+#[test]
+fn no_derived_state_holds_the_author_s_preview() {
+    let attest =
+        |b: &mut EntryBuilder| edit(b, 60, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
+    let (world, mut s) = predicted_entries(attest);
+    s.horizon = Some(Frame(0));
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    config.local = Some(keys().key(0));
+    config.kept = pe_replica::KeptPolicy { every: 2, window: 10_000, max_bytes: usize::MAX };
+    let mut author =
+        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica").with_runner(mover());
+    for f in (4..=56).step_by(4) {
+        author.advance(Frame(f), &mut s);
+    }
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
+    let during = author.derived_states();
+    assert!(!during.is_empty() && during.iter().all(|k| k.0 < 6), "only below the preview: {during:?}");
+    for f in (60..=120).step_by(4) {
+        author.advance(Frame(f), &mut s);
+    }
+    assert_eq!(author.predicted_from(), None);
+    let after = author.derived_states();
+    assert!(after.iter().any(|k| k.0 >= 6), "re-stepped keyframes from 6 once the prediction is over: {after:?}");
+    for &k in &after {
+        assert!(author.valid_base(k, &vector_below(&s, k.0)), "the derived state at {k:?}");
+    }
+    assert_eq!(author.faults(), 0);
+}
+
+/// P2 (@fable-reviewer): finality and the horizon pass the preview's first frame while A still predicts. The tail is
+/// then a certified state at or above 6, and the ring's own keyframe at its frame is the preview's. When the
+/// prediction ends, every ring keyframe from 6 up to the floor goes, that one included, so nothing the preview made is
+/// left below the floor to pass the base rule once `predicted_from` is `None`.
+#[test]
+fn the_end_of_a_prediction_takes_the_preview_s_keyframes_below_the_floor() {
+    let attest =
+        |b: &mut EntryBuilder| edit(b, 60, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
+    let (world, mut s) = predicted_entries(attest);
+    let (_, mut ps) = predicted_entries(attest);
+    let entries: Vec<SignedEntry> = s.entries.values().flatten().cloned().collect();
+    s.horizon = Some(Frame(40));
+    let mut plain = replica_for(world.clone(), None);
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    config.local = Some(keys().key(0));
+    config.kept = pe_replica::KeptPolicy { every: 2, window: 10_000, max_bytes: usize::MAX };
+    let mut author =
+        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica").with_runner(mover());
+    for (height, f) in (K..=48).step_by(K as usize).enumerate() {
+        plain.advance(Frame(f), &mut ps);
+        author.advance(Frame(f), &mut s);
+        let cut = cut_at(&entries, height as u64 + 1, f);
+        let root = plain.root_at_cut(&cut, &mut ps).expect("the rule's root");
+        assert_eq!(author.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed, "at {f}");
+    }
+    author.advance(Frame(56), &mut s);
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
+    let floor = author.floor_frame();
+    assert_eq!(floor, Frame(48));
+    let below: Vec<Frame> = author.ring_frames().into_iter().filter(|f| *f < floor).collect();
+    assert!(below.iter().any(|f| f.0 >= 6), "the preview's keyframes below the floor: {below:?}");
+    for f in (60..=72).step_by(4) {
+        author.advance(Frame(f), &mut s);
+    }
+    assert_eq!(author.predicted_from(), None);
+    let left: Vec<Frame> = author.ring_frames().into_iter().filter(|f| *f < floor && f.0 >= 6).collect();
+    assert!(left.is_empty(), "none of the preview's keyframes left below the floor: {left:?}");
+    assert_eq!(author.horizon_seen().2, 0, "the prediction's end is not a horizon violation");
     assert_eq!(author.faults(), 0);
 }
 
