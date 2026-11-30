@@ -87,8 +87,6 @@ pub struct SessionsPage {
     lan: Vec<(u32, Domain)>,
     /// Each domain's slot, by its list and address, for the page's life.
     slots: std::collections::BTreeMap<String, u32>,
-    /// The rig scale the shared page was made at.
-    scale: f64,
 }
 
 /// The pe-render page, shared between the menu (which sets its spec) and the Gnomon (which draws it).
@@ -116,7 +114,6 @@ impl Default for SessionsPage {
             favourites: Vec::new(),
             lan: Vec::new(),
             slots: std::collections::BTreeMap::new(),
-            scale: 1.0,
         }
     }
 }
@@ -152,18 +149,10 @@ fn detail(d: &Domain) -> String {
 }
 
 impl SessionsPage {
-    /// The page for the Gnomon, its spec brought up to date with `ctx` at rig scale `scale`.
-    pub fn view(&mut self, ctx: &Ctx, scale: f64) -> Box<dyn PageView> {
+    /// The page for the Gnomon, which applies the rig scale when it places the overlay.
+    pub fn view(&mut self, ctx: &Ctx) -> Box<dyn PageView> {
         let spec = self.spec(ctx);
-        {
-            let mut p = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if scale != self.scale {
-                self.scale = scale;
-                *p = ListPage::new(spec, scale);
-            } else {
-                p.set(spec);
-            }
-        }
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).set(spec);
         Box::new(Shared(self.shared.clone()))
     }
 

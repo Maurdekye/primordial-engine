@@ -11,12 +11,11 @@
 use std::sync::Arc;
 
 use crate::gnomon::{PageHit, PageView};
-use crate::labels::text_width;
-use crate::menu::{Button, CHALK, Canvas, GOLD, INK, METRES_PER_PX, VEIL};
+use crate::menu::{Button, CHALK, Canvas, DASH_WIDTH, GOLD, INK, METRES_PER_PX, VEIL};
 use crate::scene::OverlayImage;
 
 /// The page's width in pixels.
-pub const PAGE_PX: u32 = 560;
+pub const PAGE_PX: u32 = DASH_WIDTH * 560;
 const TEXT_PX: f32 = 26.0;
 const SMALL_PX: f32 = 20.0;
 const ROW_PX: u32 = 56;
@@ -24,7 +23,8 @@ const HEAD_PX: u32 = 34;
 const LINE_PX: u32 = 30;
 const MARGIN_PX: u32 = 14;
 const GAP_PX: u32 = 8;
-const BUTTON_W: u32 = 104;
+const BUTTON_W: u32 = 176;
+const FIELD_BUTTON_W: u32 = 120;
 const KEY_PX: u32 = 52;
 const DIM: [f32; 3] = [0.20, 0.19, 0.17];
 const HOVER: f32 = 0.16;
@@ -105,13 +105,13 @@ fn layout(spec: &ListSpec) -> Layout {
     };
     let title = take(HEAD_PX);
     // Buttons from the right edge of `r` leftward, in order.
-    let buttons = |r: [u32; 4], bs: &[Button]| -> Vec<(u32, [u32; 4])> {
+    let buttons = |r: [u32; 4], bs: &[Button], width| -> Vec<(u32, [u32; 4])> {
         let mut right = r[2] - GAP_PX / 2;
         let mut out: Vec<(u32, [u32; 4])> = bs
             .iter()
             .rev()
             .map(|b| {
-                let left = right.saturating_sub(BUTTON_W);
+                let left = right.saturating_sub(width);
                 let rect = [left, r[1] + 6, right, r[3] - 6];
                 right = left.saturating_sub(GAP_PX / 2);
                 (b.id, rect)
@@ -131,7 +131,7 @@ fn layout(spec: &ListSpec) -> Layout {
                 .iter()
                 .map(|row| {
                     let r = take(ROW_PX);
-                    (r, buttons(r, &row.buttons))
+                    (r, buttons(r, &row.buttons, BUTTON_W))
                 })
                 .collect()
         };
@@ -140,7 +140,7 @@ fn layout(spec: &ListSpec) -> Layout {
     let field = spec.field.as_ref().map(|f| {
         let head = take(LINE_PX);
         let r = take(ROW_PX);
-        let bs = buttons(r, &f.buttons);
+        let bs = buttons(r, &f.buttons, FIELD_BUTTON_W);
         let box_right = bs.first().map_or(r[2], |(_, b)| b[0].saturating_sub(GAP_PX));
         ([r[0], head[1], r[2], head[3]], [r[0], r[1] + 4, box_right, r[3] - 4], bs)
     });
@@ -163,13 +163,6 @@ fn layout(spec: &ListSpec) -> Layout {
     let lines = spec.lines.iter().map(|_| take(LINE_PX)).collect();
     let h = (y - GAP_PX + MARGIN_PX).max(2 * MARGIN_PX);
     Layout { size: [w, h], title, sections, field, keys, lines }
-}
-
-/// `text` from the left of `r` (cut with an ellipsis by [`Canvas::text_centred`] if it is too wide).
-fn text_left(c: &mut Canvas, r: [u32; 4], text: &str, px: f32, colour: [f32; 3]) {
-    let tw = text_width(text, px).ceil() as u32 + 2 * GAP_PX;
-    let r = if tw < r[2] - r[0] { [r[0], r[1], r[0] + tw, r[3]] } else { r };
-    c.text_centred(r, text, px, colour);
 }
 
 fn button(c: &mut Canvas, r: [u32; 4], label: &str, enabled: bool, glow: f32, px: f32) {
@@ -201,10 +194,10 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
     };
     let enabled_of = |bs: &[Button], id: u32| bs.iter().find(|b| b.id == id).is_some_and(|b| b.enabled);
     for (s, (head, rows)) in spec.sections.iter().zip(&l.sections) {
-        text_left(&mut c, *head, &s.heading, SMALL_PX, GOLD);
+        c.text_left(*head, &s.heading, SMALL_PX, GOLD);
         if s.rows.is_empty() {
             if let Some((r, _)) = rows.first() {
-                text_left(&mut c, *r, &s.empty, SMALL_PX, DIM);
+                c.text_left(*r, &s.empty, SMALL_PX, DIM);
             }
             continue;
         }
@@ -213,26 +206,20 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
             let text_right = bs.first().map_or(r[2], |(_, b)| b[0]);
             let half = (r[1] + r[3]) / 2;
             let colour = if row.dim { DIM } else { CHALK };
-            text_left(&mut c, [r[0], r[1], text_right, half + 4], &row.text, TEXT_PX * 0.85, colour);
-            text_left(
-                &mut c,
-                [r[0], half, text_right, r[3]],
-                &row.detail,
-                SMALL_PX * 0.85,
-                if row.dim { DIM } else { GOLD },
-            );
+            c.text_left([r[0], r[1], text_right, half], &row.text, TEXT_PX * 0.85, colour);
+            c.text_left([r[0], half, text_right, r[3]], &row.detail, SMALL_PX * 0.85, if row.dim { DIM } else { GOLD });
             for (b, (id, br)) in row.buttons.iter().zip(bs) {
                 button(&mut c, *br, &b.label, b.enabled, glow(*id), SMALL_PX);
             }
         }
     }
     if let (Some(f), Some((head, field, bs))) = (&spec.field, &l.field) {
-        text_left(&mut c, *head, &f.label, SMALL_PX, GOLD);
+        c.text_left(*head, &f.label, SMALL_PX, GOLD);
         c.fill(*field, INK, 0.95);
         let e = [field[0] as f32 + 0.5, field[1] as f32 + 0.5, field[2] as f32 - 0.5, field[3] as f32 - 0.5];
         c.outline(e, 1.2, GOLD, 0.6);
         let (shown, colour) = if f.text.is_empty() { (f.placeholder.as_str(), DIM) } else { (f.text.as_str(), CHALK) };
-        text_left(&mut c, *field, shown, TEXT_PX * 0.9, colour);
+        c.text_left(*field, shown, TEXT_PX * 0.9, colour);
         for (b, (id, br)) in f.buttons.iter().zip(bs) {
             button(&mut c, *br, &b.label, enabled_of(&f.buttons, *id), glow(*id), SMALL_PX);
         }

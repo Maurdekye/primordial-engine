@@ -22,6 +22,8 @@ use crate::scene::{Overlay, OverlayImage};
 
 /// A panel's width in pixels; its height follows from its rows.
 pub const PANEL_PX: u32 = 480;
+/// The width multiplier of a dashboard page.
+pub const DASH_WIDTH: u32 = 2;
 /// Metres per pixel at a rig scale of 1: a panel is 0.36 m wide.
 pub const METRES_PER_PX: f64 = 0.00075;
 const TEXT_PX: f32 = 30.0;
@@ -65,7 +67,11 @@ pub struct Layout {
 
 /// Where everything goes, top to bottom.
 pub fn layout(spec: &PanelSpec) -> Layout {
-    let (w, mut y) = (PANEL_PX, MARGIN_PX);
+    layout_at_width(spec, PANEL_PX)
+}
+
+fn layout_at_width(spec: &PanelSpec, w: u32) -> Layout {
+    let mut y = MARGIN_PX;
     let row = |y: &mut u32, h: u32| {
         let r = [MARGIN_PX, *y, w - MARGIN_PX, *y + h];
         *y += h + GAP_PX;
@@ -120,7 +126,17 @@ pub fn render(spec: &PanelSpec, hover: Option<u32>, pressed: Option<u32>) -> Ove
 
 /// As [`render`], each line `i` in `tones[i]`'s colour ([`Tone::Plain`] past the end).
 pub fn render_toned(spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, pressed: Option<u32>) -> OverlayImage {
-    let l = layout(spec);
+    render_at_width(spec, tones, hover, pressed, PANEL_PX)
+}
+
+fn render_at_width(
+    spec: &PanelSpec,
+    tones: &[Tone],
+    hover: Option<u32>,
+    pressed: Option<u32>,
+    width: u32,
+) -> OverlayImage {
+    let l = layout_at_width(spec, width);
     let mut c = Canvas::new(l.size);
     let (w, h) = (l.size[0] as f32, l.size[1] as f32);
     c.fill([0, 0, l.size[0], l.size[1]], VEIL.0, VEIL.1);
@@ -162,7 +178,11 @@ pub fn render_toned(spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, presse
 /// The button at a point of the panel (`uv`: 0..1 across from the left, 0..1 down from the top), if any. A disabled
 /// button is never hit.
 pub fn button_at(spec: &PanelSpec, uv: [f64; 2]) -> Option<u32> {
-    let l = layout(spec);
+    button_at_width(spec, uv, PANEL_PX)
+}
+
+fn button_at_width(spec: &PanelSpec, uv: [f64; 2], width: u32) -> Option<u32> {
+    let l = layout_at_width(spec, width);
     let (x, y) = (uv[0] * l.size[0] as f64, uv[1] * l.size[1] as f64);
     spec.buttons.iter().zip(&l.buttons).find_map(|(b, r)| {
         let inside = x >= r[0] as f64 && x < r[2] as f64 && y >= r[1] as f64 && y < r[3] as f64;
@@ -190,16 +210,25 @@ pub struct MenuPanel {
     /// The content the images were made for, and the images, newest last.
     cached_spec: Option<(PanelSpec, Vec<Tone>)>,
     cache: Vec<Cached>,
+    width: u32,
 }
 
 impl MenuPanel {
     pub fn new(spec: PanelSpec, pose: WorldPose, scale: f64) -> MenuPanel {
-        MenuPanel { spec, pose, scale, tones: Vec::new(), cached_spec: None, cache: Vec::new() }
+        Self::at_width(spec, pose, scale, PANEL_PX)
+    }
+
+    pub(crate) fn dashboard(spec: PanelSpec, pose: WorldPose, scale: f64) -> MenuPanel {
+        Self::at_width(spec, pose, scale, DASH_WIDTH * PANEL_PX)
+    }
+
+    fn at_width(spec: PanelSpec, pose: WorldPose, scale: f64, width: u32) -> MenuPanel {
+        MenuPanel { spec, pose, scale, tones: Vec::new(), cached_spec: None, cache: Vec::new(), width }
     }
 
     /// Its size in metres.
     pub fn size(&self) -> [f64; 2] {
-        let l = layout(&self.spec);
+        let l = layout_at_width(&self.spec, self.width);
         [l.size[0] as f64 * METRES_PER_PX * self.scale, l.size[1] as f64 * METRES_PER_PX * self.scale]
     }
 
@@ -212,7 +241,7 @@ impl MenuPanel {
         let image = match self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
             Some((_, _, img)) => img.clone(),
             None => {
-                let img = Arc::new(render_toned(&self.spec, &self.tones, hover, pressed));
+                let img = Arc::new(render_at_width(&self.spec, &self.tones, hover, pressed, self.width));
                 if self.cache.len() == CACHED_STATES {
                     self.cache.remove(0);
                 }
@@ -232,7 +261,11 @@ impl MenuPanel {
     /// The enabled button a ray points at, with the hit.
     pub fn aimed(&self, origin: Pos, dir: DVec3) -> Option<(u32, RayHit)> {
         let h = self.hit(origin, dir)?;
-        button_at(&self.spec, h.uv).map(|b| (b, h))
+        self.button_at(h.uv).map(|b| (b, h))
+    }
+
+    pub(crate) fn button_at(&self, uv: [f64; 2]) -> Option<u32> {
+        button_at_width(&self.spec, uv, self.width)
     }
 }
 
@@ -418,6 +451,41 @@ pub trait Ui: Send {
     fn frame(&mut self, input: &UiInput) -> UiOutput;
 }
 
+/// A text run read directly from an in-process render, before the final clip to its box.
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+pub struct RenderedText {
+    pub text: String,
+    pub shown: String,
+    pub pixels: f32,
+    pub outside_box: bool,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static TEXT_AUDIT: std::cell::RefCell<Option<Vec<RenderedText>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Collect the label fits from a synchronous CPU render on the current thread.
+#[cfg(debug_assertions)]
+pub fn audit_rendered_text<T>(draw: impl FnOnce() -> T) -> (T, Vec<RenderedText>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEXT_AUDIT.with(|a| a.borrow_mut().take());
+        }
+    }
+    TEXT_AUDIT.with(|a| {
+        let mut audit = a.borrow_mut();
+        assert!(audit.is_none(), "text audits cannot nest");
+        *audit = Some(Vec::new());
+    });
+    let _reset = Reset;
+    let image = draw();
+    let text = TEXT_AUDIT.with(|a| a.borrow_mut().take().expect("audit started above"));
+    (image, text)
+}
+
 /// An image being drawn: premultiplied linear RGBA. [`crate::gnomon`] adds its lines and shapes.
 pub(crate) struct Canvas {
     pub(crate) size: [u32; 2],
@@ -451,19 +519,31 @@ impl Canvas {
     }
 
     /// `text` from the left of `r`, a gap in, cut with an ellipsis if it doesn't fit.
-    fn text_left(&mut self, r: [u32; 4], text: &str, px: f32, c: [f32; 3]) {
+    pub(crate) fn text_left(&mut self, r: [u32; 4], text: &str, px: f32, c: [f32; 3]) {
         self.text_at(r, text, px, c, true);
     }
 
     fn text_at(&mut self, r: [u32; 4], text: &str, px: f32, c: [f32; 3], at_left: bool) {
-        let max = (r[2] - r[0]) as f32 - 2.0 * GAP_PX as f32;
+        const READABLE_PX: f32 = 16.0;
+        if text.is_empty() {
+            return;
+        }
+        let width = r[2].saturating_sub(r[0]) as f32;
+        let height = r[3].saturating_sub(r[1]) as f32;
+        let padding = (width * 0.12).min(GAP_PX as f32);
+        let max = width - 2.0 * padding;
+        if max <= 0.0 || height <= 4.0 {
+            return;
+        }
+        let preferred = font().as_scaled(PxScale::from(px));
+        let max_height = px * (height - 4.0) / (preferred.ascent() - preferred.descent());
+        let max_width = px * (max - 1.0).max(0.0) / text_width(text, px).max(1.0);
+        let px = px.min(max_width.max(READABLE_PX)).min(max_height);
         let t = fit(text, px, max);
         let f = font().as_scaled(PxScale::from(px));
-        let left = if at_left {
-            r[0] as f32 + GAP_PX as f32
-        } else {
-            r[0] as f32 + ((r[2] - r[0]) as f32 - text_width(&t, px)) / 2.0
-        };
+        #[cfg(debug_assertions)]
+        let mut outside_box = false;
+        let left = if at_left { r[0] as f32 + padding } else { r[0] as f32 + (width - text_width(&t, px)) / 2.0 };
         let base = r[1] as f32 + ((r[3] - r[1]) as f32 + f.ascent() + f.descent()) / 2.0;
         let mut pen = point(left, base);
         let mut prev = None;
@@ -480,12 +560,26 @@ impl Canvas {
                 let mut cov = Vec::new();
                 o.draw(|gx, gy, v| cov.push((b.min.x as i64 + gx as i64, b.min.y as i64 + gy as i64, v)));
                 for (x, y, v) in cov {
-                    if x >= 0 && y >= 0 && (x as u32) < self.size[0] && (y as u32) < self.size[1] {
+                    let inside = x >= i64::from(r[0])
+                        && y >= i64::from(r[1])
+                        && x < i64::from(r[2].min(self.size[0]))
+                        && y < i64::from(r[3].min(self.size[1]));
+                    #[cfg(debug_assertions)]
+                    if !inside && v > 0.0 {
+                        outside_box = true;
+                    }
+                    if inside {
                         self.over(x as u32, y as u32, c, v.clamp(0.0, 1.0));
                     }
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        TEXT_AUDIT.with(|a| {
+            if let Some(audit) = a.borrow_mut().as_mut() {
+                audit.push(RenderedText { text: text.to_string(), shown: t, pixels: px, outside_box });
+            }
+        });
     }
 
     pub(crate) fn image(&self) -> OverlayImage {

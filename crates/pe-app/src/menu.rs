@@ -324,7 +324,7 @@ impl Menu {
 
     /// The open section's own page (`PageView`), if it draws one: Sessions with the server browser (M2 F2), or My
     /// Domain's map while the host has one (crate::mydomain).
-    fn sync_custom(&mut self, now_unix: u64, scale: f64) -> Option<Box<dyn pe_render::gnomon::PageView>> {
+    fn sync_custom(&mut self, now_unix: u64) -> Option<Box<dyn pe_render::gnomon::PageView>> {
         let browser = self.host.browser();
         if let Some(b) = &browser {
             b.set_open(self.open && self.section == Section::Sessions);
@@ -347,7 +347,7 @@ impl Menu {
                     session_lines: plain.lines,
                     now_unix,
                 };
-                Some(self.sessions_page.view(&ctx, scale))
+                Some(self.sessions_page.view(&ctx))
             }
             Section::MyDomain => {
                 let p = self.host.my_domain()?;
@@ -717,7 +717,7 @@ impl Ui for Menu {
                 self.dash = None;
             }
             let (dial, page) = (self.dial(), self.page(now));
-            let custom = self.sync_custom(now, scale);
+            let custom = self.sync_custom(now);
             match self.dash.as_mut() {
                 Some(d) if d.arrangement == arrangement => {
                     d.dial = dial;
@@ -899,7 +899,7 @@ impl Ui for Menu {
         }
         // A press may have changed the page or the dial.
         let (dial, page) = (self.dial(), self.page(now));
-        let custom = if self.open { self.sync_custom(now, scale) } else { None };
+        let custom = if self.open { self.sync_custom(now) } else { None };
         if self.open
             && let Some(d) = self.dash.as_mut()
         {
@@ -1290,6 +1290,116 @@ mod tests {
         let log = Log::default();
         let host = FakeHost { log: log.clone(), paste, now: 1_000, spawns: false, note: None, builtins: false };
         (Menu::new(Role::Opener, Box::new(host)), log)
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn every_vr_dash_page_renders_its_labels_inside_their_boxes() {
+        audit_vr_dash(false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[ignore = "requires a software render adapter"]
+    fn every_vr_dash_page_reads_back_in_the_software_renderer() {
+        audit_vr_dash(true);
+    }
+
+    #[cfg(debug_assertions)]
+    fn audit_vr_dash(readback: bool) {
+        use glam::{DQuat, Vec4};
+        use pe_render::camera::{Camera, DepthRange, Fov};
+        use pe_render::gpu::AdapterChoice;
+        use pe_render::menu::{METRES_PER_PX, audit_rendered_text};
+        use pe_render::pose::WorldPose;
+        use pe_render::scene::{RenderSettings, Scene};
+        use pe_render::testing::TestRenderer;
+        use std::time::Duration;
+
+        let (mut menu, _) = opener(Ok(String::new()), true);
+        let now = 1_000;
+        let starter = pe_world::preset::home::starter();
+        let domain = crate::mydomain::Page {
+            here: true,
+            items: crate::mydomain::offline_items(&starter),
+            builtins: crate::mydomain::builtin_items(&starter),
+            ..Default::default()
+        };
+        let listing = crate::browse::Listing::default();
+        let head = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY };
+        let anchor = Gnomon::anchor_at(&head, Gnomon::default_rel(&Arrangement::VR), 1.0);
+        let eyes = [-0.032, 0.032].map(|x| {
+            let fov = Fov { left: -0.8, right: 0.7, up: 0.75, down: -0.8 };
+            Camera::placed(head.moved(DVec3::new(x, 0.0, 0.0)), fov, DepthRange::VR)
+        });
+        let mut renderer = readback.then(|| {
+            TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default()).expect("software adapter")
+        });
+        let mut check = |menu: &Menu, view, name, width, hover| {
+            let mut dash = Gnomon::new(menu.dial(), menu.page_of(menu.section, now), anchor, 1.0, Arrangement::VR);
+            dash.set_custom(view);
+            let (frame, labels) = audit_rendered_text(|| dash.overlays((None, None), (hover, false), Grip::Plain));
+            let page = &frame[2];
+            assert_eq!(page.image.width, width, "{name}");
+            assert_eq!(page.image.rgba.len(), (page.image.width * page.image.height * 4) as usize);
+            let page_height = f64::from(page.image.height) * METRES_PER_PX;
+            let scale = (f64::from(page.size[1]) / page_height).min(1.0);
+            assert!(scale > 0.0);
+            let expected_width = f64::from(width) * METRES_PER_PX * scale;
+            assert!((f64::from(page.size[0]) - expected_width).abs() < 1e-6, "{name}: {:?}", page.size);
+            for eye in eyes {
+                let transform = eye.projection() * eye.model(&page.pose, [page.size[0], page.size[1], 1.0]);
+                for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
+                    let clip = transform * Vec4::new(x, y, 0.0, 1.0);
+                    assert!(clip.x.abs() < clip.w && clip.y.abs() < clip.w, "{name}: {clip:?}");
+                }
+            }
+            assert!(labels.len() > menu.dial().nodes.len(), "{name} must render its page and dial labels");
+            for label in labels {
+                assert!(!label.outside_box && label.text == label.shown && label.pixels >= 16.0, "{name}: {label:?}");
+            }
+            if let Some(renderer) = &mut renderer {
+                let scene = Scene { overlays: frame, ..Scene::default() };
+                let size = [640, 640];
+                let image = renderer
+                    .capture(&scene, eyes[0], size)
+                    .expect("render the dash")
+                    .wait(&renderer.context().device, Duration::from_secs(60))
+                    .expect("read back the dash frame");
+                assert_eq!([image.width, image.height], size);
+                assert!(image.rgba.chunks_exact(4).any(|p| p[0] > 150), "{name}: the dash is visible");
+            }
+        };
+
+        for section in Section::ALL {
+            menu.section = section;
+            let (view, width, hover) = match section {
+                Section::Sessions => {
+                    let plain = menu.spec(now);
+                    let ctx = crate::sessions_page::Ctx {
+                        listing: Some(&listing),
+                        visibility: Some(pe_world::components::Visibility::Internet),
+                        visibility_status: None,
+                        busy: false,
+                        failure: None,
+                        session_buttons: plain.buttons,
+                        session_lines: plain.lines,
+                        now_unix: now,
+                    };
+                    (Some(menu.sessions_page.view(&ctx)), 1120, None)
+                }
+                Section::MyDomain => {
+                    menu.my_domain.show(&domain, None);
+                    (Some(menu.my_domain.view()), 960, Some(PageHit::Button(pe_render::page_map::ICON_BASE)))
+                }
+                _ => (None, 960, None),
+            };
+            check(&menu, view, section.name(), width, hover);
+        }
+        menu.section = Section::MyDomain;
+        menu.my_domain.hit(&domain, PageHit::Button(crate::mydomain::bid::TAB));
+        menu.my_domain.show(&domain, None);
+        check(&menu, Some(menu.my_domain.view()), "Built-ins", 960, None);
     }
 
     /// What the menu did to its host, without its log lines.

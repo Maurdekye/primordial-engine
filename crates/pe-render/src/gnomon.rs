@@ -469,8 +469,8 @@ pub struct Arrangement {
 }
 
 impl Arrangement {
-    /// In VR: the dial at about waist height, the page at eye height [P, to tune in a headset].
-    pub const VR: Arrangement = Arrangement { ahead: 0.5, down: 0.5, tilt_deg: 55.0, height: 0.62 };
+    /// In VR: the dial at about waist height, with room for the wide page in both eyes.
+    pub const VR: Arrangement = Arrangement { ahead: 0.60, down: 0.5, tilt_deg: 55.0, height: 0.62 };
     /// In the window: nearly flat in front of the camera, the dial along the bottom of a 1-radian view, the page
     /// above, clear of the help strip at the bottom and the fps counter at the top (the engine still of 11-27).
     pub const WINDOW: Arrangement = Arrangement { ahead: 0.85, down: 0.02, tilt_deg: 15.0, height: 0.35 };
@@ -555,7 +555,7 @@ impl Gnomon {
             scale,
             arrangement,
             dial,
-            page: MenuPanel::new(page, anchor, scale),
+            page: MenuPanel::dashboard(page, anchor, scale),
             custom: None,
             page_pose: anchor,
             cached_dial: None,
@@ -710,7 +710,7 @@ impl Gnomon {
                     Some(PageHit::Point(p)) => Part::PageAt(p),
                     None => Part::Page(None),
                 },
-                None => Part::Page(crate::menu::button_at(&self.page.spec, h.uv)),
+                None => Part::Page(self.page.button_at(h.uv)),
             };
             (part, h)
         });
@@ -829,19 +829,19 @@ mod tests {
     #[test]
     fn the_dial_lies_low_and_tilted_and_the_page_stands_at_eye_height() {
         let g = gnomon();
-        // The anchor 0.5 m ahead and 0.5 m below the head; the tip 0.62 m above it.
-        assert!((g.anchor.pos - at([0.0, 1.1, -0.5])).length() < 1e-9);
-        assert!((g.tip() - at([0.0, 1.72, -0.5])).length() < 1e-9);
+        // The anchor 0.6 m ahead and 0.5 m below the head; the tip 0.62 m above it.
+        assert!((g.anchor.pos - at([0.0, 1.1, -0.6])).length() < 1e-9);
+        assert!((g.tip() - at([0.0, 1.72, -0.6])).length() < 1e-9);
         // The dial's face looks up and back toward the player; its nodes are nearer the player than its diameter.
         let n = g.dial_pose().rot * DVec3::Z;
         assert!(n.y > 0.7 && n.z > 0.4, "{n:?}");
         let near =
             g.dial_pose().moved(g.dial_pose().rot * px_local(node_px(Place::Hour(90.0)), DIAL_PX, g.dial_size()));
-        assert!((near.pos - Pos::ORIGIN).0[2] > -0.5 && (near.pos - Pos::ORIGIN).0[1] < 1.1, "{:?}", near.pos);
+        assert!((near.pos - Pos::ORIGIN).0[2] > -0.6 && (near.pos - Pos::ORIGIN).0[1] < 1.1, "{:?}", near.pos);
         // The page: upright, facing the player, under the tip, its top below it.
         let p = g.page.pose;
         let top = (p.pos - Pos::ORIGIN).0[1] + g.page.size()[1] / 2.0;
-        assert!((top - (1.72 - PAGE_GAP)).abs() < 1e-9 && (p.pos - Pos::ORIGIN).0[2] > -0.5);
+        assert!((top - (1.72 - PAGE_GAP)).abs() < 1e-9 && (p.pos - Pos::ORIGIN).0[2] > -0.6);
         assert!((p.rot * DVec3::Z - DVec3::Z).length() < 1e-9);
     }
 

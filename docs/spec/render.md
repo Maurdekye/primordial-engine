@@ -693,10 +693,12 @@ is the alternative for VR; that is @xr-eng's call, after the headset test.
 `menu` (pure CPU, tested without a GPU) draws flat panels of buttons and tests rays against them; pe-app owns what
 the buttons do and where the panels sit (app.md 4.1).
 
-- **A panel** (`PanelSpec`: an optional title, buttons, then text lines) is a 480 px wide image at 0.75 mm per pixel
-  (0.36 m, times the rig's scale): a dark translucent box, one full-width button per row, labels centred and cut with
-  an ellipsis when too long. A disabled button is dimmed and can't be pressed. `MenuPanel` rebuilds the image only
-  when its content, its tones, its hovered button or its pressed button changes.
+- **A panel** (`PanelSpec`) shows an optional title, buttons and lines. A standard panel is 480 px wide at
+  0.75 mm per pixel (0.36 m at rig scale 1). The dash pages are twice their previous width at the same pixel density,
+  with the My Domain floor map centred in its wider page. The home map names the pointed or selected object in a
+  separate space beside the map. Labels shrink to fit their boxes and abbreviate longer text at small sizes.
+  A disabled button is dimmed and can't be pressed. `MenuPanel` rebuilds the image only when its content, tones,
+  hovered button or pressed button changes.
 - **Line colours** (v0.1.1, pe-app's lag readout, app.md 4.1): `MenuPanel::tones` gives each text line a `Tone`:
   `Plain` (the panel's text colour, the default and what every other panel uses), or a traffic light, `Good` green,
   `Fair` yellow, `Bad` red. They are text colours only, distinct from the inspector's purple and the agents' teal.
