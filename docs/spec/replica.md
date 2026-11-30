@@ -555,6 +555,32 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     [I, the policy's bound]: about 100 MB at 500 balls. Tests [V]: `a_long_stall_holds_logarithmically_many_snapshots`,
     `an_import_at_a_cut_whose_snapshot_was_thinned_takes_the_full_transfer` and
     `a_root_split_s_cut_keeps_its_snapshot_while_the_stall_thins_the_rest`.
+- **Vectors and the base rule** (v0.1.3 part (1), P1; the approved design note `reports/v013-late-rerun-design.md`
+  2.1) [V `crates/pe-replica/src/vector.rs`, `ReplicaImpl::valid_base`]. Every keyframe, held root and kept final
+  cut carries its state's **vector**: per chain, the last entry its history stepped (seq and id), how many it stepped,
+  and a digest of them all in seq order, each with the frame it was stepped at. A state at frame k has stepped the
+  frames below k, so its vector covers the entries stepped below k (the note's erratum to 2.1). Within a frame the
+  entries are folded by (chain, seq), whatever their apply order. The digest makes two vectors equal exactly when the
+  states stepped the same entries at the same frames, holes included (an entry today's S3 voids as late leaves one),
+  which the head and count alone don't. The stepping frame is in it because the source decides where an entry is
+  stepped, and nothing here assumes that is always its stamp (@fable-reviewer). A vector counts from its history's base: frame 0, or the root a rung-2 import or a join
+  installed. Vectors on different bases are never equal, which costs only a re-run from further back.
+  - **Kept right:** the live vector folds each frame it steps; a rollback takes the restored keyframe's; a vote's
+    re-step starts from its base's and puts the live one back; rung 1 starts from `Cv`'s held snapshot's; an import
+    starts a new base; an off-loop copy takes its source state's.
+  - **The base rule:** a state at k is a valid base for computing the world from an entry set if what a step would
+    apply from that set below k has its vector, never merely what the source holds there (@engine-architect). The
+    vector comparison is the whole rule. For a ring keyframe, C4's guard also holds: none at or above the first frame
+    of my own predicted code commit is a base, since it holds the preview (until section 6 of the note removes it).
+  - **A late change:** one reported at frame f (`take_changed_from`) clears a hint on every kept final cut's state
+    above f, "holds everything held now" (`kept_vector`). Such a state stays the base for a set without the late
+    entry: rung 1 at an older cut, an unmatched cut's re-step, or a join served there (@coordinator-opus, on
+    @fable-reviewer's point). The ring's keyframes above f go with the rollback, as before.
+  - Tests [V]: the vector's unit tests; `each_kept_state_has_its_vector_and_a_late_change_invalidates_those_above_it`
+    (with a `restore_final` copy stepping on); `a_rollback_restores_the_vector_and_the_re_step_folds_each_frame_once`;
+    `a_keyframe_of_the_author_s_own_preview_is_no_base`; and the vector after rung 1
+    (`rung_one_repairs_a_transient_fault`) and after an import (`rung_2_imports_the_quorum_s_state_and_finalize_agrees`).
+  - Nothing reads it yet: the re-run job (P3) picks its base by it, and rung 1 will (pe-diverge, after P3).
 - **Not built:** compacting pe-physics's geometry registry after a trim, which the old loop did (review P22-12)
   [V: pe-replica never calls `compact_images`].
 

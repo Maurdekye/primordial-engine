@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use pe_replica::mock::MockClock;
 use pe_replica::offloop::{OffLoop, RestoreError};
+use pe_replica::vector::Vector;
 use pe_replica::world::{WorldModel, apply_order};
 use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
@@ -78,20 +79,40 @@ impl EntrySource for Source {
 
 /// Every 6 frames (100 ms at 60 Hz) one member, in turn, pushes a ball picked by a fixed LCG: the pit kept in motion.
 fn pushes(world: &World, to: u64) -> Source {
+    pushes_holding(world, to, None).0
+}
+
+/// [`pushes`], holding back the push stamped at `held` (a multiple of 6): it arrives late, when the test adds it.
+fn pushes_holding(world: &World, to: u64, held: Option<u64>) -> (Source, Option<SignedEntry>) {
     let balls: Vec<ObjectId> =
         world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     let keys = keys();
     let mut builders: Vec<EntryBuilder> = (0..4).map(|i| EntryBuilder::on_line(&keys, i, LINE)).collect();
     let mut s = Source::default();
+    let mut late = None;
     let mut x: u64 = 0x2545_F491_4F6C_DD1D;
     for (n, f) in (6..to).step_by(6).enumerate() {
         x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         let ball = balls[(x >> 33) as usize % balls.len()];
         let side = if (x >> 13) & 1 == 0 { 1.0 } else { -1.0 };
         let input = Input::Push { object: ball, impulse: [0.3 * side, 0.4, 0.2], at: None };
-        s.add(builders[n % 4].next(Class::Input, Frame(f), Bytes::from(input.encode())));
+        let e = builders[n % 4].next(Class::Input, Frame(f), Bytes::from(input.encode()));
+        if held == Some(f) {
+            late = Some(e);
+        } else {
+            s.add(e);
+        }
     }
-    s
+    (s, late)
+}
+
+/// The vector of the source's entries stamped below `k`: what a state at `k` that stepped them all holds.
+fn vector_below(s: &Source, k: u64) -> Vector {
+    let mut v = Vector::default();
+    for (&f, es) in s.entries.range(..Frame(k)) {
+        v.fold_entries(f, es);
+    }
+    v
 }
 
 /// The bytes of `b`'s store that it doesn't share with `a`'s: every column whose ids or rows sit in another buffer
@@ -186,6 +207,16 @@ fn cut_at(s: &Source, height: u64, frame: u64) -> Cut {
 
 /// A small pushed pit whose cuts go final every 8 frames to `to`, keeping a cut every 16 frames within `window`.
 fn finalized_pit(to: u64, window: u64) -> (ReplicaImpl<PeWorld>, Source, BTreeMap<u64, Hash>) {
+    let (live, s, roots, _) = finalized_pit_holding(to, window, None);
+    (live, s, roots)
+}
+
+/// [`finalized_pit`], with the push stamped at `held` held back ([`pushes_holding`]).
+fn finalized_pit_holding(
+    to: u64,
+    window: u64,
+    held: Option<u64>,
+) -> (ReplicaImpl<PeWorld>, Source, BTreeMap<u64, Hash>, Option<SignedEntry>) {
     let keys = keys();
     let s = Session {
         seed: 11,
@@ -198,7 +229,7 @@ fn finalized_pit(to: u64, window: u64) -> (ReplicaImpl<PeWorld>, Source, BTreeMa
         members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
     };
     let world = m1_session(&s, BlobStore::default()).expect("the pit");
-    let mut s = pushes(&world, to + 16);
+    let (mut s, late) = pushes_holding(&world, to + 16, held);
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
     config.cut_every = K;
     config.kept = KeptPolicy { every: 16, window, max_bytes: usize::MAX };
@@ -212,7 +243,81 @@ fn finalized_pit(to: u64, window: u64) -> (ReplicaImpl<PeWorld>, Source, BTreeMa
         roots.insert(f, root);
     }
     assert_eq!(live.faults(), 0);
-    (live, s, roots)
+    (live, s, roots, late)
+}
+
+/// v0.1.3 part (1), P1 (design note 2.1): each kept final cut's state has the vector of the entries stamped below its
+/// frame, and so does the live state after the votes' re-steps, which put the live vector back. A push held back to
+/// 48 arrives after the floor passed it: every kept state above 48 then lacks it, so it is no base for the set as it
+/// is now and its hint says so, while it stays the base for the set without the push. Those below 48 hold everything.
+/// A copy restored at a kept cut steps on with the vector of what it applies.
+#[test]
+fn each_kept_state_has_its_vector_and_a_late_change_invalidates_those_above_it() {
+    let (mut live, mut s, _, late) = finalized_pit_holding(112, 10_000, Some(48));
+    let kept = live.kept_cuts();
+    assert_eq!(kept, [8, 24, 40, 56, 72, 88, 104].map(Frame));
+    for &k in &kept {
+        let want = vector_below(&s, k.0);
+        assert_eq!(live.kept_vector(k), Some((&want, true)), "the kept state at {k:?}");
+        assert!(live.valid_base(k, &want));
+    }
+    assert_eq!(live.vector(), &vector_below(&s, 112), "the live state at 112, after the votes' re-steps");
+    let late = late.expect("held back");
+    let a = late.entry.chain;
+    let behind = live.kept_vector(Frame(88)).and_then(|(v, _)| v.chain(&a).copied()).expect("a's chain");
+    s.add(late);
+    live.advance(Frame(112), &mut s);
+    for &k in &kept {
+        let (vector, valid) = live.kept_vector(k).expect("still kept");
+        let now = vector_below(&s, k.0);
+        assert_eq!(valid, k.0 <= 48, "the state at {k:?} holds everything only below the change");
+        assert_eq!(live.valid_base(k, &now), k.0 <= 48, "a base for the present set at {k:?}");
+        if k.0 > 48 {
+            assert_ne!(vector, &now, "the state at {k:?} lacks the late push");
+            assert!(live.valid_base(k, &vector.clone()), "still the base for the set without it at {k:?}");
+        }
+    }
+    let (copy, from) = live.restore_final(Frame(64), None).expect("kept");
+    assert_eq!((from, copy.replica().vector()), (Frame(56), live.kept_vector(Frame(56)).expect("kept").0));
+    let mut copy = copy;
+    while copy.frame() < Frame(64) {
+        for e in apply_order(s.entries_at(copy.frame()).unwrap_or_default().iter(), <PeWorld as WorldModel>::phase) {
+            copy.apply(e).expect("applied");
+        }
+        copy.end_frame().expect("stepped");
+    }
+    let mut want = live.kept_vector(Frame(56)).expect("kept").0.clone();
+    for f in 56..64 {
+        want.fold_entries(Frame(f), s.entries_at(Frame(f)).unwrap_or_default());
+    }
+    assert_eq!(copy.replica().vector(), &want, "the copy's vector after stepping 56 to 64");
+    // The late push sits in a's chain below entries the kept state at 88 already has: its count says one is missing.
+    assert!(behind.count < behind.seq, "a hole in a's chain at 88: {behind:?}");
+}
+
+/// P1: a rollback restores the vector of the keyframe it goes back to, so the re-step folds each frame once. A push
+/// stamped at 42 arrives after the replica reached 60; the rollback re-steps from 42, and the live vector is then that
+/// of every entry below 60, the late one included. The ring's keyframe at 56 is a base for that set, not the old one.
+#[test]
+fn a_rollback_restores_the_vector_and_the_re_step_folds_each_frame_once() {
+    let world = pit();
+    let (mut s, late) = pushes_holding(&world, 80, Some(42));
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    live.advance(Frame(60), &mut s);
+    let before = vector_below(&s, 60);
+    assert_eq!(live.vector(), &before);
+    assert!(live.valid_base(Frame(56), &vector_below(&s, 56)), "the ring's keyframe at 56");
+    let old_56 = vector_below(&s, 56);
+    s.add(late.expect("held back"));
+    let out = live.advance(Frame(60), &mut s);
+    assert!(out.rolled_back_to.is_some_and(|k| k.0 <= 42), "rolled back to 42 or below: {out:?}");
+    assert_eq!(live.vector(), &vector_below(&s, 60), "every entry below 60, once");
+    assert_ne!(live.vector(), &before);
+    assert!(live.valid_base(Frame(56), &vector_below(&s, 56)), "the re-stepped keyframe at 56");
+    assert!(!live.valid_base(Frame(56), &old_56), "no base for the set without the late push");
+    assert_eq!(live.faults(), 0);
 }
 
 /// S7 row 4b, piece 2: a restore at an old final cut `Cb` gives the final root at `Cb`, both for a `Cb` the replica

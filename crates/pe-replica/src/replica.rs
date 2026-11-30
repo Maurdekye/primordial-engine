@@ -98,6 +98,7 @@ use crate::logic::{ScriptCounts, ScriptEvent, ScriptRunner, event_kind};
 use crate::players;
 use crate::reach_probe::{self, ReachProbe};
 use crate::ring::{Policy, Ring};
+use crate::vector::Vector;
 use crate::world::{BodyStateRow, HandRow, PhysicsSettings, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order};
 
 /// The replica's settings. Only `cut_every` follows from world state (the world's cut interval); the rest are local.
@@ -195,6 +196,8 @@ impl ReplicaConfig {
 #[derive(Clone)]
 struct Key<S> {
     world: S,
+    /// What the state stepped ([`Vector`]): its entries stamped below its frame.
+    vector: Vector,
     image: Arc<WorldImage>,
     /// The newest grid frame whose `BodyState` rows this world model lacks: a re-step left that frame's root to the
     /// cut's vote (E3), so its rows were never written. `None` once a root wrote them. A step from here that finds
@@ -219,6 +222,8 @@ pub(crate) struct FrameStep {
     t_entries: Option<std::time::Instant>,
     /// The entries applied, in apply order.
     ids: Vec<EntryRef>,
+    /// The same entries as (chain, seq, id), for the state's [`Vector`].
+    heads: Vec<(ChainId, u64, EntryRef)>,
     /// The bodies the local member's own entries interacted with in this frame (3.4).
     mine: Vec<ObjectId>,
     /// Track R's observer (`ReplicaImpl::reach`): on for a live step with an observer, and whether it shadows.
@@ -234,6 +239,8 @@ pub(crate) struct FrameStep {
 struct Held<S> {
     frame: Frame,
     world: S,
+    /// What the state stepped ([`Vector`]).
+    vector: Vector,
     image: Arc<WorldImage>,
     /// The canonical physics transfer, and its check hash (`physics_global`).
     transfer: Bytes,
@@ -251,6 +258,13 @@ struct Held<S> {
 struct Kept<S> {
     root: Hash,
     world: S,
+    /// What the state stepped ([`Vector`]): the base rule compares it, and it alone. `valid` is a hint beside it:
+    /// whether the state still holds every entry held now below its frame, cleared for good by any change reported
+    /// below its frame since it was kept (even one refused as a protocol fault below the floor). A certified state
+    /// that no longer holds everything is still the base for a set without the late entry: rung 1 at an older cut, an
+    /// unmatched cut's re-step, a join served there (@fable-reviewer).
+    vector: Vector,
+    valid: bool,
     transfer: Bytes,
     global: Hash,
 }
@@ -347,6 +361,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     origin: Pos,
     frame: Frame,
     reached: Frame,
+    /// What the live state stepped ([`Vector`]): the entries stamped below `frame` its history applied.
+    vector: Vector,
     /// `None` until the first finalize; frame 0 is the floor until then.
     floor: Option<Floor>,
     /// My last agreed cut, and my root there.
@@ -627,6 +643,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             config,
             frame: Frame(0),
             reached: Frame(0),
+            vector: Vector::default(),
             floor: None,
             cv: None,
             ring: Ring::new(),
@@ -739,7 +756,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let policy = self.config.kept;
         let due = self.kept.last_key_value().is_none_or(|(f, _)| at.0 >= f.0.saturating_add(policy.every.max(1)));
         if due && let Some(h) = self.held_here(&root) {
-            let kept = Kept { root, world: h.world.clone(), transfer: h.transfer.clone(), global: h.global };
+            let kept = Kept {
+                root,
+                world: h.world.clone(),
+                vector: h.vector.clone(),
+                valid: true,
+                transfer: h.transfer.clone(),
+                global: h.global,
+            };
             self.kept_bytes += kept.transfer.len();
             self.kept.insert(at, kept);
         }
@@ -750,6 +774,30 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let (_, k) = self.kept.pop_first().expect("not empty");
             self.kept_bytes -= k.transfer.len();
         }
+    }
+
+    /// What the live state stepped: the entries stamped below its frame ([`Vector`]).
+    pub fn vector(&self) -> &Vector {
+        &self.vector
+    }
+
+    /// The vector of the final cut's state kept at `k`, and whether it still holds everything held now: no change has
+    /// been reported below `k` since it was kept.
+    pub fn kept_vector(&self, k: Frame) -> Option<(&Vector, bool)> {
+        self.kept.get(&k).map(|s| (&s.vector, s.valid))
+    }
+
+    /// The base rule (v0.1.3 design note 2.1): whether a state this replica keeps at `k` is a valid base for
+    /// computing the world from an entry set whose entries a step would apply below `k` have the vector `set`. Either
+    /// the ring's keyframe at `k`, unless the live history ran my own predicted code commit at or below `k` (C4: that
+    /// keyframe is the preview's, which no other member's world holds, until section 6 removes the preview); or the
+    /// final cut's state kept at `k`. The vector comparison is the whole rule: a keyframe above a change stays in the
+    /// ring until the rollback takes it, which coalescing may defer, and a kept state above it is still a base for a
+    /// set without the late entry. So `set` must be the vector of what a step would apply below `k`, not of what the
+    /// source holds there (@engine-architect).
+    pub fn valid_base(&self, k: Frame, set: &Vector) -> bool {
+        let ring = !self.preview_at_or_below(k) && self.ring.get(k).is_some_and(|key| key.vector == *set);
+        ring || self.kept.get(&k).is_some_and(|s| s.vector == *set)
     }
 
     /// The frames of the kept final cuts, oldest first (S7 row 4b, piece 2).
@@ -776,12 +824,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return Err(RestoreError::TooOld { oldest: self.kept.keys().next().copied() });
         };
         let transfer = Transfer::from_bytes(&kept.transfer)?;
-        let r = self.copy_at(&kept.world, &transfer, kept.global, k, None, runner)?;
+        let mut r = self.copy_at(&kept.world, &transfer, kept.global, k, None, runner)?;
+        r.vector = kept.vector.clone();
         Ok((OffLoop::at_cut(r, k, kept.root), k))
     }
 
     /// An off-loop copy of a saved state: this replica's settings, `saved`'s world, a physics world built from
-    /// `transfer` (check hash `global`), stepping `frame` next, in scratch mode, with no history.
+    /// `transfer` (check hash `global`), stepping `frame` next, in scratch mode, with no history. The caller sets its
+    /// vector.
     fn copy_at(
         &self,
         saved: &W::Saved,
@@ -822,7 +872,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     {
         let transfer = self.physics.save_transfer()?;
         let global = Hash(transfer.check_hash().0);
-        self.copy_at(&self.world.save(), &transfer, global, self.frame, self.stale_rows, runner)
+        let mut r = self.copy_at(&self.world.save(), &transfer, global, self.frame, self.stale_rows, runner)?;
+        r.vector = self.vector.clone();
+        Ok(r)
     }
 
     /// The world model, for the off-loop copy's recorded apply (S7 row 4b). Never between an apply and its effects.
@@ -1147,6 +1199,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             digest_ns: 0,
             t_entries,
             ids: Vec::new(),
+            heads: Vec::new(),
             mine: Vec::new(),
             observe,
             shadowing,
@@ -1204,6 +1257,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.scratch_records.insert(id, (record, Seen::of(e)));
             }
             acc.ids.push(id);
+            acc.heads.push((e.entry.chain, e.entry.seq, id));
             if let Some(r) = acc.reads.as_mut().filter(|_| !fx.is_empty()) {
                 let t = std::time::Instant::now();
                 r.add(0, &fx);
@@ -1242,6 +1296,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             mut digest_ns,
             t_entries,
             ids,
+            heads,
             mine,
             observe,
             shadowing,
@@ -1392,6 +1447,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         let next = Frame(f.0 + 1);
+        self.vector.fold_frame(f, heads);
         self.frame = next;
         // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step of an unscripted world takes no root on the
         // grid. A later rewind would likely replace it, and only a vote or finalize asks for it (`my_root`), which then
@@ -1829,7 +1885,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         match self.physics.save_image() {
             Ok(image) => {
                 let stale = self.stale_rows;
-                self.ring.insert(at, Key { world: self.world.save(), image: Arc::new(image), stale });
+                let key = Key { world: self.world.save(), vector: self.vector.clone(), image: Arc::new(image), stale };
+                self.ring.insert(at, key);
                 if let Some(on) = stale {
                     self.ring.depend(at, on);
                 }
@@ -1850,9 +1907,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return None;
         }
         world.restore(&key.world);
-        let stale = key.stale;
+        let (stale, vector) = (key.stale, key.vector.clone());
         self.frame = k;
         self.stale_rows = stale;
+        self.vector = vector;
         self.ring.truncate_after(k);
         self.forget_after(k);
         if let Some(active) = self.reach_restore() {
@@ -1874,9 +1932,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (a fault): the live state is then unchanged, and the caller stops instead.
     fn abandon_replay(&mut self) -> bool {
         let Some((at, root)) = self.floor.as_ref().map(|f| (f.cut.at.frame, f.root)) else { return false };
-        let Some(key) =
-            self.held_here(&root).map(|h| Key { world: h.world.clone(), image: h.image.clone(), stale: None })
-        else {
+        let Some(key) = self.held_here(&root).map(|h| Key {
+            world: h.world.clone(),
+            vector: h.vector.clone(),
+            image: h.image.clone(),
+            stale: None,
+        }) else {
             return false;
         };
         // `replay_to` dropped the floor's keyframe with the history it was replacing.
@@ -2180,6 +2241,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let held = Held {
                     frame: at,
                     world: key.world.clone(),
+                    vector: key.vector.clone(),
                     image: key.image.clone(),
                     transfer: t.transfer.clone(),
                     global: t.global,
@@ -2202,7 +2264,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         source: &dyn EntrySource,
     ) -> Result<(Hash, Held<W::Saved>), RootError> {
         let live = (self.world.save(), self.physics.save_image().map_err(|_| RootError::Damaged)?, self.frame);
-        let stale = self.stale_rows;
+        let (stale, vector) = (self.stale_rows, self.vector.clone());
         let tally = (self.faults, self.stopped, self.counters.fp_resets);
         self.scratch_records.clear();
         self.scratch_checks.clear();
@@ -2229,6 +2291,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.frame = live.2;
         self.stale_rows = stale;
+        self.vector = vector;
         if let Some(active) = self.reach_restore() {
             let k = self.frame;
             if let Some(o) = self.reach.as_deref_mut() {
@@ -2246,11 +2309,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     ) -> Result<(Hash, Held<W::Saved>), RootError> {
         let at = cut.at.frame;
         let ReplicaImpl { ring, held, world, physics, faults, .. } = self;
-        let (k, saved, image, stale) = match start {
-            Start::Ring(from) => ring.at_or_before(from).map(|(k, key)| (k, &key.world, &key.image, key.stale)),
-            Start::Held(root) => held.get(&root).map(|h| (h.frame, &h.world, &h.image, None)),
+        let (k, saved, image, stale, vector) = match start {
+            Start::Ring(from) => {
+                ring.at_or_before(from).map(|(k, key)| (k, &key.world, &key.image, key.stale, &key.vector))
+            }
+            Start::Held(root) => held.get(&root).map(|h| (h.frame, &h.world, &h.image, None, &h.vector)),
         }
         .ok_or(RootError::NotKept)?;
+        let vector = vector.clone();
         world.restore(saved);
         // A refused physics call is a fault, counted (@chunks-reviewer's nit on 7a360722); here it is the scratch's.
         if physics.restore_image(image).is_err() {
@@ -2259,6 +2325,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.frame = k;
         self.stale_rows = stale;
+        self.vector = vector;
         let mut root = None;
         while self.frame < at {
             let entries = source.entries_for_cut(cut, self.frame).ok_or(RootError::NotKept)?;
@@ -2294,7 +2361,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return Err(RootError::Damaged);
         };
         let image = Arc::new(image);
-        let held = Held { frame: at, world: self.world.save(), image, transfer, global, epoch: self.epoch, mark: None };
+        let held = Held {
+            frame: at,
+            world: self.world.save(),
+            vector: self.vector.clone(),
+            image,
+            transfer,
+            global,
+            epoch: self.epoch,
+            mark: None,
+        };
         Ok((root, held))
     }
 
@@ -2345,7 +2421,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let live = || self.ring.get(at).cloned().or_else(|| self.live_transfers.get(&at).and_then(|t| t.key.clone()));
         let key = preview.then(live).flatten();
         let key = key.or_else(|| {
-            self.held_here(&root).map(|h| Key { world: h.world.clone(), image: h.image.clone(), stale: None })
+            self.held_here(&root).map(|h| Key {
+                world: h.world.clone(),
+                vector: h.vector.clone(),
+                image: h.image.clone(),
+                stale: None,
+            })
         });
         if let Some(key) = key {
             self.ring.insert(at, key);
@@ -2372,9 +2453,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return false;
         }
         let Some(root) = self.base_root() else { return false };
-        let Some(key) =
-            self.held_here(&root).map(|h| Key { world: h.world.clone(), image: h.image.clone(), stale: None })
-        else {
+        let Some(key) = self.held_here(&root).map(|h| Key {
+            world: h.world.clone(),
+            vector: h.vector.clone(),
+            image: h.image.clone(),
+            stale: None,
+        }) else {
             return false;
         };
         self.ring.insert(base, key);
@@ -2768,6 +2852,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
         if let Some(f) = source.take_changed_from() {
+            // Every state kept above `f` now lacks an entry held below its frame: no base for the present set.
+            for (_, k) in self.kept.range_mut(Frame(f.0 + 1)..) {
+                k.valid = false;
+            }
             let expected = excused.iter().any(|&(g, floor)| (g..floor).contains(&f));
             if f < self.base_frame() && !expected {
                 // A protocol fault (4.2): reported, and not acted on below the floor, or below my last import, whose
@@ -2964,7 +3052,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let replaced_end = self.replaced_end();
         let live = (self.world.save(), self.physics.save_image().map_err(|_| RootError::Damaged)?);
         let held = &self.held[&cv_root];
-        let (held_world, held_image) = (held.world.clone(), held.image.clone());
+        let (held_world, held_image, held_vector) = (held.world.clone(), held.image.clone(), held.vector.clone());
         let sound = self.world.tree(&held.world).verify().is_ok() && {
             self.world.restore(&held.world);
             self.physics.restore_image(&held.image).is_ok()
@@ -2985,6 +3073,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // The live history starts again at `Cv`, with exactly the cut's entries below the cut's frame. Everything the
         // ring held after `Cv` belongs to the history being replaced, the floor's keyframe included.
         self.frame = cv_frame;
+        self.vector = held_vector.clone();
         self.ring.rewind_to(cv_frame);
         if let Some(active) = self.reach_restore() {
             let reached = self.reached;
@@ -2995,7 +3084,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         // `Cv`'s keyframe is its held snapshot, the state just restored: under my own prediction it could be the live
         // preview's (C4's (c), `move_floor`), which a replay with exactly the cut's entries never starts from.
-        let key = Key { world: held_world, image: held_image, stale: None };
+        let key = Key { world: held_world, vector: held_vector, image: held_image, stale: None };
         self.ring.insert(cv_frame, key);
         self.forget_after(cv_frame);
         self.voted.clear();
@@ -3117,6 +3206,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let floor = self.floor_frame();
         self.frame = c;
         self.reached = self.reached.max(c);
+        self.vector = Vector::based_on(root);
         if let Some(active) = self.reach_restore()
             && let Some(o) = self.reach.as_deref_mut()
         {
@@ -3124,7 +3214,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         self.ring = Ring::new();
         let image = Arc::new(image);
-        self.ring.insert(c, Key { world: self.world.save(), image: image.clone(), stale: None });
+        let key = Key { world: self.world.save(), vector: self.vector.clone(), image: image.clone(), stale: None };
+        self.ring.insert(c, key);
         self.ring.pin([c]);
         self.forget_after(c);
         self.live.retain(|f, _| *f < floor);
@@ -3138,7 +3229,16 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.lineage += 1;
         let global = Hash(transfer.check_hash().0);
         let transfer = Bytes::from(transfer.to_bytes());
-        let held = Held { frame: c, world: self.world.save(), image, transfer, global, epoch: self.epoch, mark: None };
+        let held = Held {
+            frame: c,
+            world: self.world.save(),
+            vector: self.vector.clone(),
+            image,
+            transfer,
+            global,
+            epoch: self.epoch,
+            mark: None,
+        };
         self.held.insert(root, held);
         self.voted.clear();
         (self.replay, self.replayed, self.lost, self.stuck_at, self.unkept_met) = (None, None, None, None, None);

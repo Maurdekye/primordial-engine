@@ -7,6 +7,7 @@
 //! - [`world`]: what the replica needs from the world model (replica.md 8.1), and
 //!   [`apply_order`], the one order in which a frame's entries apply (by [`Phase`], then agreed order).
 //! - [`ring`]: the keyframes (replica.md 4.1).
+//! - [`vector`]: what a state contains, per chain, and the base rule (v0.1.3 design note 2.1).
 //! - [`replica`]: the replica itself, [`ReplicaImpl`], over a [`WorldModel`] and pe-physics; [`bodies`] is its
 //!   physics glue.
 //! - [`players`]: player bodies (world-model.md 8.2), each walked by pe-physics's mover once a frame before the
@@ -29,6 +30,7 @@ pub mod reach;
 pub mod reach_probe;
 pub mod replica;
 pub mod ring;
+pub mod vector;
 pub mod world;
 
 pub use costs::{CostProbe, ReplayCostSummary, ReplayCosts};

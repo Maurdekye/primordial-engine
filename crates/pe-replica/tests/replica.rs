@@ -310,6 +310,7 @@ fn rung_one_repairs_a_transient_fault() {
     assert_eq!(bad.replay_to(&c32, &mut s), Ok(r32));
     assert_eq!(bad.replay_to(&c32, &mut s), Ok(r32), "asked again, at once");
     assert_eq!(bad.frame(), Frame(48));
+    assert_eq!(bad.vector(), good.vector(), "rung 1's replay from Cv holds the good replica's entries (P1)");
     assert_eq!(bad.finalize(&fc32, &mut s), Finalized::Agreed);
     let kept: Vec<_> = roots(&mut good, 48).into_iter().filter(|r| r.0 >= 32).collect();
     assert_eq!(roots(&mut bad, 48), kept, "from the floor on, the roots are the good replica's");
@@ -656,6 +657,12 @@ fn rung_2_imports_the_quorum_s_state_and_finalize_agrees() {
     assert!(pending > 0, "16 frames to re-simulate at 3 a call");
     assert_eq!(bad.import_at_cut(&GroupSel::Domain, import, &mut s), Ok(r32), "asked again, at once");
     assert_eq!(bad.frame(), Frame(48));
+    // P1: the import's state is a new base, and the vector counts what was stepped from it.
+    let mut want = pe_replica::vector::Vector::based_on(r32);
+    for f in 32..48 {
+        want.fold_entries(Frame(f), s.entries_at(Frame(f)).unwrap_or_default());
+    }
+    assert_eq!(bad.vector(), &want, "the import's base, then the entries stepped from 32");
     assert_eq!(bad.root_at_cut(&c32, &mut s), Ok(r32));
     assert_eq!(bad.finalize(&FinalCut { cut: c32, root: r32, voters: vec![] }, &mut s), Finalized::Agreed);
     let from_32 =

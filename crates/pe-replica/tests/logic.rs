@@ -911,6 +911,35 @@ fn predicted_entries(decide: impl FnOnce(&mut EntryBuilder) -> SignedEntry) -> (
     (world, s)
 }
 
+/// P1's base rule keeps C4's guard (@fable-reviewer, on the v0.1.3 design note): while A predicts its own commit, a
+/// live keyframe at or above the prediction's first frame (6) is the preview's, which no other member's world holds,
+/// so it is no base for any set, even one whose vector it has. Below 6 the ring's keyframes are bases as usual, and
+/// once B's attestation ends the prediction, the re-stepped keyframes from 6 are too.
+#[test]
+fn a_keyframe_of_the_author_s_own_preview_is_no_base() {
+    let attest =
+        |b: &mut EntryBuilder| edit(b, 12, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
+    let (world, mut s) = predicted_entries(attest);
+    let below = |s: &Source, k: u64| {
+        let mut v = pe_replica::vector::Vector::default();
+        for f in 0..k {
+            v.fold_entries(Frame(f), s.entries_at(Frame(f)).unwrap_or_default());
+        }
+        v
+    };
+    let mut author = replica_for(world, Some(keys().key(0)));
+    author.advance(Frame(11), &mut s);
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
+    let bases: Vec<u64> = (0..=11).filter(|&k| author.valid_base(Frame(k), &below(&s, k))).collect();
+    assert!(!bases.is_empty() && bases.iter().all(|&k| k < 6), "only keyframes below the preview: {bases:?}");
+    assert_eq!(author.vector(), &below(&s, 11), "the live vector holds the same entries all the same");
+    author.advance(Frame(16), &mut s);
+    assert_eq!(author.predicted_from(), None);
+    let after: Vec<u64> = (6..=16).filter(|&k| author.valid_base(Frame(k), &below(&s, k))).collect();
+    assert!(!after.is_empty(), "a re-stepped keyframe from 6 is a base once the prediction is over");
+    assert_eq!(author.faults(), 0);
+}
+
 /// A's replica predicts A's own commit at 5: the mover runs from frame 6, and A holds its votes from 6. B's
 /// attestation at 12 ends the prediction: the replica steps again from 5 under the rule, in the same advance. The
 /// commit activates at 12's end, the tag at 6 is refused, and the mover runs from 13 once the tag at 13 is on the ball.
