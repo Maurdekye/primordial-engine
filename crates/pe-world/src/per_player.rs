@@ -335,12 +335,14 @@ pub(crate) enum NotPerPlayer {
 }
 
 /// The components no field mode may name, each with why: the one list to change when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, NotPerPlayer); 11] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, NotPerPlayer); 12] = {
     use crate::components::ids;
     use NotPerPlayer::{RuleRead, StepRead};
     [
         (ComponentId::NODE, StepRead),
         (ComponentId::TRANSFORM, StepRead),
+        // A root named "Templates" makes its subtree inert (templates.rs), whatever opens references later.
+        (ids::NAME, StepRead),
         (ids::SHAPE, StepRead),
         (ids::BODY, StepRead),
         (ids::BODY_STATE, StepRead),
@@ -574,8 +576,16 @@ mod tests {
         use pe_sim::Component;
         let mut descs: Vec<pe_sim::ComponentDesc> = crate::components::engine_registry().iter().cloned().collect();
         descs.extend([Limits::desc(), Folder::desc(), Starter::desc(), Access::desc(), Player::desc()]);
-        let open = ["Name", "Appearance", "Light", "Folder", "Starter"];
+        let open = ["Appearance", "Light", "Folder", "Starter"];
         let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, _)| n == c).map(|&(_, why)| why);
+        // Every engine id is described here, so a new engine component fails until it is classified.
+        let ids: Vec<u128> = descs.iter().map(|d| d.id().0).collect();
+        assert_eq!(ids.len(), descs.len());
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let last = crate::components::ids::ACCESS.0;
+        assert_eq!(sorted, (1..=last).collect::<Vec<_>>(), "the engine's components are ids 1..={last}");
         for d in &descs {
             assert!(
                 excluded(d.id()).is_some() != open.contains(&d.name()),
@@ -593,7 +603,7 @@ mod tests {
         let light = descs.iter().find(|d| d.name() == "Light").unwrap();
         assert!(light.fields().iter().filter(|f| !f.name.starts_with('_')).all(|f| eligible(light.id(), false, f)));
         let name = descs.iter().find(|d| d.name() == "Name").unwrap();
-        assert!(!eligible(name.id(), false, &name.fields()[0]), "a blob reference waits for its ruling");
+        assert!(!eligible(name.id(), false, &name.fields()[0]), "the step reads a name");
     }
 
     #[test]

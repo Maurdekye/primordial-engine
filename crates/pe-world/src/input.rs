@@ -582,7 +582,8 @@ impl World {
         }
         let mut row = self.store.get_raw(component, object).ok_or_else(invalid)?.to_vec();
         row.get_mut(f.offset as usize..f.offset as usize + len).ok_or_else(invalid)?.copy_from_slice(&value);
-        if desc.invalid_field(&row).is_some() {
+        // The row's own rules, as an edit of it would be checked: a published spot angle past pi/2 is refused.
+        if desc.invalid_field(&row).is_some() || crate::apply::row_rules(component, &row).is_err() {
             return Err(invalid());
         }
         let key = FeedKey { object, component, field, member: author };

@@ -1351,14 +1351,16 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
   scripts writing to them or not"; @coordinator-opus's rulings of 2026-11-30): any value field of any component, a
   script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Three things are
   excluded, kept in one list (pe-world `per_player::NOT_PER_PLAYER`) so a later ruling flips one entry:
-  - the components the fixed step reads: `Node`, `Transform`, `Shape`, `Body`, `BodyState`, `Hand`, `SimSize` and
-    `Player`;
+  - the components the fixed step reads: `Node`, `Transform`, `Name` (a "Templates" root makes its subtree inert),
+    `Shape`, `Body`, `BodyState`, `Hand`, `SimSize` and `Player`;
   - the components the world's own rules read: `Protection`, `Limits` and `Access`. The rules always read the shared
     value, so a per-player value would show a player a rule that doesn't apply to them;
   - every reference field (object, blob and simulation-blob references), until a later ruling. A per-player reference
     would have to keep its target alive and fetched for each player.
   A script's tag and padding fields are never eligible. The numeric selectors (sum, average, min, max) read numbers
-  only. The inspector's mark comes from the mode row, so it shows on a decoupled field whether or not a script
+  only. A published value keeps its row's own rules, as an edit would (a light's angles fit its kind, a folder's
+  reserved flags stay 0). Only scripts read per-player values: the renderer and every other shared path draw a
+  decoupled or desynchronized field as its shared value, until a display path for a player's own value is built. The inspector's mark comes from the mode row, so it shows on a decoupled field whether or not a script
   drives it.
 - Q-A5: local values live in session memory.
 

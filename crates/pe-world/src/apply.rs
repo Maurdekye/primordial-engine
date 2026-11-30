@@ -299,6 +299,25 @@ fn held_rows(c: ComponentId) -> bool {
     c == ComponentId::TRANSFORM || c == ids::BODY || c == ids::SHAPE
 }
 
+/// The rules a component's whole row keeps beyond its fields' own (`invalid_field`), whoever writes it: an edit
+/// ([`World::write_row`]) or a member's published per-player value, checked on the row it patches (logic.md 7.4). A
+/// light's angles fit its kind, and a folder's reserved flags stay 0.
+pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
+    if c == ids::LIGHT {
+        let l: Light = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
+        if let Some(field) = l.invalid_angle() {
+            return Err(invalid_field(c, field));
+        }
+    }
+    if c == ids::FOLDER {
+        let f: Folder = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
+        if f.flags != 0 {
+            return Err(invalid_field(c, 0));
+        }
+    }
+    Ok(())
+}
+
 impl World {
     /// Applies one edit entry at `frame` (its place in the agreed order). Total: any entry gives an outcome, and a
     /// refused one changes nothing.
@@ -1500,18 +1519,7 @@ impl World {
             let p: Protection = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
             self.check_protection_write(cx.author, id, Some(p.owner))?;
         }
-        if c == ids::LIGHT {
-            let l: Light = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
-            if let Some(field) = l.invalid_angle() {
-                return Err(invalid_field(c, field));
-            }
-        }
-        if c == ids::FOLDER {
-            let f: Folder = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
-            if f.flags != 0 {
-                return Err(invalid_field(c, 0));
-            }
-        }
+        row_rules(c, bytes)?;
         let before = self.store.row_version(c, id);
         let prior = self.store.get_raw(c, id).map(<[u8]>::to_vec);
         // An overwrite keeps the instance's tag; an addition gives it this op's.

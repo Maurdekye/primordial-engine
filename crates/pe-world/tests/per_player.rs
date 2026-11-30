@@ -142,6 +142,11 @@ fn a_publish_needs_a_decoupled_field_and_a_valid_value() {
         reason(&input(&mut f.w, 2, &mut f.b, publish(99, INTENSITY, &2.0f32.to_le_bytes()))),
         Reason::Unknown(oid(99))
     );
+    // The row's own rules hold for a published value as for an edit: a lamp that isn't a spot keeps its angles 0.
+    const INNER_ANGLE: u16 = 4;
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INNER_ANGLE, decoupled(Selector::Latest))])));
+    assert!(bad(reason(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INNER_ANGLE, &0.5f32.to_le_bytes())))));
+    assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INNER_ANGLE, &0.0f32.to_le_bytes()))));
 }
 
 #[test]
