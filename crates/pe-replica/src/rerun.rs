@@ -349,6 +349,10 @@ pub struct RerunCounts {
     pub install_failed: u64,
     /// Held-over entries (P4) given `Unknown`: their frame no longer kept by S3, or past the cap (L1).
     pub held_over_unknown: u64,
+    /// Covered cuts whose folded set didn't end at their heads (P6, @engine-architect's L1): answered `Pending`, never
+    /// rooted from a wrong set. Nonzero means a source broke a promise the fold leans on (a change not reported, or a
+    /// cut naming an entry `entries_at` doesn't give).
+    pub set_mismatch: u64,
     pub restarts: u64,
     pub unmatched: u64,
     pub frames: u64,
@@ -379,6 +383,10 @@ pub struct Swap<S> {
     pub(crate) records: Vec<(pe_seams::StepRecord, crate::replica::Seen)>,
     /// The activation records its steps made, by frame (P4b: installed as its change records are).
     pub(crate) acts: BTreeMap<Frame, Vec<pe_seams::Activation>>,
+    /// P6: the copy's own saved states below the swap frame (world save, physics image, vector), and the copy's
+    /// physics registry, which those images are written against: the follow-up's bases.
+    pub(crate) states: Vec<(Frame, S, Arc<WorldImage>, Vector)>,
+    pub(crate) registry: pe_physics::RegistrySnapshot,
 }
 
 impl<S> Swap<S> {
@@ -582,7 +590,10 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let vector = self.copy.replica().vector().clone();
         let passed = self.passed.iter().map(|(f, (v, h))| (*f, v.clone(), *h)).collect();
         let (records, acts) = (self.copy.take_records(), self.copy.take_acts());
-        Some(Swap { frame: at, world, transfer, vector, root, passed, records, acts })
+        let states =
+            (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
+        let registry = self.copy.replica().physics().registry_snapshot();
+        Some(Swap { frame: at, world, transfer, vector, root, passed, records, acts, states, registry })
     }
 
     /// Park at the first cut-grid frame within `within` frames of the present (P4).

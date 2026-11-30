@@ -2828,7 +2828,9 @@ impl Sim {
         self.stats.votes += report.votes.len() as u64;
         self.stats.finalized += report.finalized.len() as u64;
         if let Some(api) = &self.api {
-            if let Some(k) = report.advance.rolled_back_to {
+            // A swap's corrections reach below the frame it rolled back to (P6): pe-api's kept snapshots go from there.
+            let back = report.advance.rolled_back_to.into_iter().chain(report.advance.corrected_from).min();
+            if let Some(k) = back {
                 api.ports.shared.rolled_back(k);
             }
             api.ports.shared.caught_up(report.advance.caught_up);

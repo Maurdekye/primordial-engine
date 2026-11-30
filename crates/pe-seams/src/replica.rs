@@ -305,6 +305,12 @@ pub struct Advance {
     /// option (i); replica.md 8.2), when stepping again from it rolled the replica back (S2 v1.11). No entry changed
     /// for it, so `changed_from` may be `None` with `rolled_back_to` set.
     pub replay_from: Option<Frame>,
+    /// (S2 v1.14, v0.1.3 P6) A late entry's re-run was swapped in during this advance (replica.md, P4): the lowest frame
+    /// whose step records it corrected, the late entry's stamp. The live line went back to the swap frame, in
+    /// `rolled_back_to`, and steps on from there; below it the copy's history replaced the live one from this frame
+    /// up, so a driver's caches of anything at or above it (pe-api's kept snapshots) are stale, as after a rollback to
+    /// it.
+    pub corrected_from: Option<Frame>,
     /// Frames simulated again below the previous present.
     pub resimulated: u64,
     /// New frames stepped.

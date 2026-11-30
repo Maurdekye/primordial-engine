@@ -158,6 +158,75 @@ fn total(w: &World) -> usize {
     s.registry().iter().map(|d| s.column_raw(d.id())).map(|(i, r)| std::mem::size_of_val(i) + r.len()).sum()
 }
 
+/// The cost of one off-loop copy by world size (a user question, 2026-11-30; run alone, release: `cargo test -p
+/// pe-replica --release --locked --test restore -- --ignored --nocapture measure_one_copy`). A ball pit of each size
+/// (`PE_COPY_BALLS`, default 500,5000,20000), stepped a second so the balls are awake, then one copy of its present
+/// timed (the world's copy-on-write save, the physics transfer serialized and a physics world built from it), with the
+/// transfer's bytes and the world bytes the copy shares.
+#[test]
+#[ignore = "a measurement: run alone, in release"]
+fn measure_one_copy_by_world_size() {
+    let sizes = std::env::var("PE_COPY_BALLS").unwrap_or_else(|_| "500,5000,20000".into());
+    for n in sizes.split(',').map(|x| x.trim().parse::<usize>().expect("a ball count")) {
+        let keys = keys();
+        let session = Session {
+            seed: 11,
+            origin: Pos::ORIGIN,
+            preset: Preset::BallPit { balls: n },
+            line: LINE,
+            rate: pe_seams::SimRate::DEFAULT,
+            gravity: pe_world::GRAVITY,
+            agree: b"pe-agree's settings".to_vec(),
+            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        };
+        let mut world = m1_session(&session, BlobStore::default()).expect("the pit");
+        // The preset clamps at 500: the rest fall from a grid above the pit, awake.
+        for i in 0..n.saturating_sub(pe_world::preset::MAX_BALLS) {
+            use pe_world::components::{Shape, shape_kind};
+            let id = ObjectId::from_u128(0x7000_0000 + i as u128);
+            let (x, z, y) =
+                ((i % 100) as f64 * 0.3 - 15.0, ((i / 100) % 100) as f64 * 0.3 - 15.0, 4.0 + (i / 10_000) as f64);
+            world.create(id, None, pe_seams::MemberKey([1; 32]), pe_world::GENESIS).expect("a ball");
+            world
+                .insert(
+                    id,
+                    pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset([x, y, z])).expect("in range")),
+                )
+                .expect("its transform");
+            world.insert(id, Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).expect("a body");
+            let shape = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+            world.insert(id, shape).expect("a shape");
+        }
+        let mut s = Source::default();
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        let t = Instant::now();
+        live.advance(Frame(60), &mut s);
+        let second = t.elapsed();
+        let mut builds = Vec::new();
+        let mut copy = None;
+        for _ in 0..5 {
+            let t = Instant::now();
+            copy = Some(OffLoop::of_present(&live, None).expect("a copy"));
+            builds.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        builds.sort_by(f64::total_cmp);
+        let transfer = live.physics().save_transfer().expect("a transfer").to_bytes().len();
+        let w = live.world().world();
+        let c = copy.expect("built").replica().world().world().clone();
+        println!(
+            "MEASURED {n:>6} balls: copy built in {:.1} ms (median of 5; min {:.1}), transfer {} kB, world {} kB of which the copy shares all but {} kB; 60 frames stepped in {:.0} ms",
+            builds[2],
+            builds[0],
+            transfer / 1024,
+            total(w) / 1024,
+            unshared(w, &c) / 1024,
+            second.as_secs_f64() * 1e3
+        );
+    }
+}
+
 /// Piece 2's spacing measurement (run alone, release: `cargo test -p pe-replica --release --locked --test restore --
 /// --ignored --nocapture`). Kept cuts every 10 s over 60 s of the pushed pit: each one's transfer bytes and unshared
 /// world bytes, then a copy built at each kept cut and replayed one spacing, timed.
@@ -580,10 +649,11 @@ fn a_covered_cut_is_rooted_by_the_line_whose_vector_it_has() {
     assert_eq!(live.faults(), faults);
 }
 
-/// P3: a second late push below the running job's base (and below every state its copy kept) is `Missed`: the job
-/// gives way to a new one from a base at or below the new push, and that one reaches the oracle's state.
+/// P6 (the user's never-rewind rule): a second late push below the running job's base doesn't rewind or replace it.
+/// The job runs on to the present, and then one follow-up job starts from a base at or below the new push, and
+/// reaches the oracle's state.
 #[test]
-fn a_late_push_below_the_running_job_s_base_starts_a_new_job() {
+fn a_late_push_below_the_running_job_s_base_waits_for_one_follow_up() {
     let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(120));
     let mut live = live.with_reruns();
     let early = s.entries.remove(&Frame(60)).expect("a push at 60");
@@ -595,13 +665,13 @@ fn a_late_push_below_the_running_job_s_base_starts_a_new_job() {
         s.add(e);
     }
     let mut present = 162;
-    while live.last_rerun().is_none() && present < 400 {
+    while live.reruns().done < 2 && present < 400 {
         present += 2;
         live.advance(Frame(present), &mut s);
     }
     let counts = live.reruns();
-    assert_eq!((counts.started, counts.missed, counts.done, counts.failed), (2, 1, 1, 0), "{counts:?}");
-    let done = live.last_rerun().cloned().expect("the new job reached the present");
+    assert_eq!((counts.started, counts.missed, counts.restarts, counts.done), (2, 0, 0, 2), "{counts:?}");
+    let done = live.last_rerun().cloned().expect("the follow-up reached the present");
     assert!(done.base <= Frame(60), "{done:?}");
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(done.frame, &mut all);
@@ -959,6 +1029,246 @@ fn past_the_cap_the_oldest_held_over_push_reads_unknown() {
     assert_eq!(told(id54), [pe_seams::Outcome::Unknown { repaired_at: at }]);
     assert_eq!(told(id60), []);
     assert_eq!(live.reruns().held_over_unknown, 1);
+}
+
+/// L1 (P6): a covered cut whose set, folded from the fold's mark, doesn't end at its heads (here a head one past
+/// anything the source holds: a source that broke a promise) is `Pending` and counted, never rooted from a wrong set.
+#[test]
+fn a_cut_whose_folded_set_misses_its_heads_is_pending_and_counted() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    let mut cut = cut_at(&s, 21, 168);
+    cut.heads[0].seq += 1;
+    let mut present = 160;
+    while live.reruns().set_mismatch == 0 && present < 200 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        if present >= 168 {
+            assert_eq!(live.root_at_cut(&cut, &mut s), Err(RootError::Pending));
+        }
+    }
+    assert_eq!(live.reruns().set_mismatch, 1, "{:?}", live.reruns());
+}
+
+/// A job whose first report is stale: parked at its base with nothing stepped, as a threaded job's thread publishes
+/// when it takes its first inbox before the live thread's feeds reach it (Tier 2's red lamp test, run 46434448756).
+struct StaleFirst {
+    job: Box<dyn pe_replica::rerun::Job>,
+    stale: bool,
+}
+
+fn stale_first(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+    Box::new(StaleFirst { job, stale: true })
+}
+
+impl pe_replica::rerun::Job for StaleFirst {
+    fn feed(
+        &mut self,
+        frame: Frame,
+        set: Vec<SignedEntry>,
+        present: Frame,
+    ) -> Result<pe_replica::rerun::Fed, pe_replica::offloop::OffLoopError> {
+        self.job.feed(frame, set, present)
+    }
+    fn set_present(&mut self, present: Frame) {
+        self.job.set_present(present);
+    }
+    fn set_hold(&mut self, hold: Option<Frame>) {
+        self.job.set_hold(hold);
+    }
+    fn want(&mut self, cut: pe_seams::CutRef, set: Vector) {
+        self.job.want(cut, set);
+    }
+    fn take_roots(&mut self) -> Vec<(pe_seams::CutRef, pe_seams::Hash)> {
+        self.job.take_roots()
+    }
+    fn step(&mut self, budget: u64) -> Result<pe_replica::rerun::Report, pe_replica::offloop::OffLoopError> {
+        if std::mem::take(&mut self.stale) {
+            return Ok(pe_replica::rerun::Report { frame: self.job.frame(), stepped: 0, parked: true });
+        }
+        self.job.step(budget)
+    }
+    fn frame(&self) -> Frame {
+        self.job.frame()
+    }
+    fn vector(&self) -> Vector {
+        self.job.vector()
+    }
+    fn root(&self) -> Option<(Frame, pe_seams::Hash)> {
+        self.job.root()
+    }
+    fn counts(&self) -> (u64, u64, u64) {
+        self.job.counts()
+    }
+    fn take_missed(&mut self) -> Option<Frame> {
+        self.job.take_missed()
+    }
+    fn set_swap_within(&mut self, within: Option<u64>) {
+        self.job.set_swap_within(within);
+    }
+    fn set_swap_floor(&mut self, floor: Frame) {
+        self.job.set_swap_floor(floor);
+    }
+    fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.job.take_swap()
+    }
+}
+
+/// A stale parked report doesn't end a job: with swaps, a job ends only in its swap, so the late entry reaches the
+/// live line (Tier 2's lamp test dropped the job, `done` 1 with 0 frames and 0 swaps, and the live line lacked it).
+#[test]
+fn a_stale_parked_report_does_not_drop_the_job() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15).with_job_wrapper(stale_first);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    let mut out = None;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        out = Some(live.advance(Frame(present), &mut s));
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.done, counts.swaps), (1, 1, 1), "{counts:?}");
+    // The advance that swapped says so (P6): back to T, and corrected from the late push's frame up.
+    let out = out.expect("advanced");
+    assert_eq!((out.rolled_back_to, out.corrected_from), (live.rerun_floor(), Some(Frame(60))), "{out:?}");
+    live.advance(Frame(present + 2), &mut s);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present + 2), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+}
+
+/// P6 (step 4): the follow-up starts from the swapped-in copy's own saved state. A push at 60 is re-run; a second one,
+/// stamped at 138, lands once that job has passed it, so it waits for the follow-up. After the swap the follow-up's
+/// base is the copy's state at 120, which holds the first push: the live line's states there lack it, so without the
+/// hand-over it would start at 60 or below and re-run the first job's span too. It ends at the oracle's state.
+#[test]
+fn the_follow_up_starts_from_the_swapped_copy_s_saved_state() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    let second = s.entries.remove(&Frame(138)).expect("a push at 138");
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    for _ in 0..12 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!((live.reruns().started, live.reruns().swaps), (1, 0), "the first job runs: {:?}", live.reruns());
+    for e in second {
+        s.add(e);
+    }
+    while live.reruns().swaps < 2 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.swaps, counts.restarts, counts.missed), (2, 2, 0, 0), "{counts:?}");
+    assert_eq!(live.last_rerun().map(|d| d.base), Some(Frame(120)), "from the copy's state at 120");
+    live.advance(Frame(present + 2), &mut s);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present + 2), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    let next = (present + 2) / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
+}
+
+/// P6 (step 6, the user's never-rewind rule): a member whose every action arrives `L` frames late, deeper than the
+/// swap window and the finality lag, so each lands below the floor while a job may be running. No job is ever
+/// rewound; the actions that land behind a job wait for one follow-up, and the follow-ups chain. Each re-run's span
+/// stays within the bound `L r / (r - 1)` plus the cut grid and the copy's state spacing (r: the job's speed over the
+/// live line's, 4 here), and the live line ends at the oracle's state.
+#[test]
+fn a_steadily_late_member_is_re_run_in_chained_follow_ups_never_rewound() {
+    const L: u64 = 40;
+    const LAG: u64 = 16;
+    const END: u64 = 560;
+    let (live, mut s, _) = small_pit(END + 200, 16, 10_000, Some(0), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    // Member 3's pushes (stamps 24, 48, ...) arrive L frames after their stamps.
+    let mut withheld: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
+    for f in (24..END).step_by(24) {
+        withheld.insert(f, s.entries.remove(&Frame(f)).expect("member 3's push"));
+    }
+    let (mut height, mut present) = (1, 0);
+    let (mut arrivals, mut starts, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut first_swap, mut unseen, mut swaps, mut started) = (None, 0, 0, 0);
+    let mut done = None;
+    let mut proposed: BTreeMap<u64, Cut> = BTreeMap::new();
+    while present < END + 400 {
+        present += 2;
+        let due: Vec<u64> = withheld.range(..=present.saturating_sub(L)).map(|(f, _)| *f).collect();
+        for f in due {
+            for e in withheld.remove(&f).expect("due") {
+                s.add(e);
+            }
+            arrivals.push(present);
+        }
+        live.advance(Frame(present), &mut s);
+        let counts = live.reruns();
+        if counts.started > started {
+            started = counts.started;
+            starts.push(present);
+        }
+        if counts.swaps > swaps {
+            swaps = counts.swaps;
+            first_swap.get_or_insert(present);
+            let d = live.last_rerun().cloned().expect("swapped");
+            spans.push(d.frame.0 - d.base.0);
+            // The actions this job covers: those that arrived before it started.
+            let start = starts[starts.len() - 1];
+            for &a in arrivals.iter().filter(|&&a| a <= start) {
+                unseen = unseen.max(present - a);
+            }
+            arrivals.retain(|&a| a > start);
+        }
+        // Cuts go final LAG frames behind the present, each once my root is there (a vote waits on a running job).
+        while height * K + LAG <= present.min(END) {
+            // Each cut is proposed once, with the heads held then (pe-agree's cut is fixed once made).
+            let cut = proposed.entry(height).or_insert_with(|| cut_at(&s, height, height * K)).clone();
+            match live.root_at_cut(&cut, &mut s) {
+                // A cut the job rooted before its swap goes final only from the swap's state (P4): until then
+                // `NotReady`, and the caller asks again, as pe-agree does.
+                Ok(root) => match live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s) {
+                    Finalized::Agreed => height += 1,
+                    Finalized::NotReady => break,
+                    other => panic!("cut {height}: {other:?}"),
+                },
+                Err(RootError::Pending) => break,
+                Err(e) => panic!("cut {height}: {e:?}"),
+            }
+        }
+        if present >= END && withheld.is_empty() && live.rerun_idle() && done.is_none() {
+            done = Some(present);
+            break;
+        }
+    }
+    let counts = live.reruns();
+    eprintln!(
+        "MEASURED steady late L={L}: {counts:?}; first swap at {first_swap:?} (first arrival {}), spans {spans:?},          longest unseen {unseen} frames, idle at {done:?}",
+        24 + L
+    );
+    assert!(done.is_some(), "the re-runs end: {counts:?}");
+    assert_eq!(
+        (counts.restarts, counts.missed, counts.failed, counts.no_base, counts.set_mismatch),
+        (0, 0, 0, 0, 0),
+        "{counts:?}"
+    );
+    assert!(counts.started > 2 && counts.swaps == counts.started, "chained follow-ups, each swapped: {counts:?}");
+    // The base is the newest valid state at or below the change: the copy keeps one a second (60 frames).
+    let bound = L * 4 / 3 + K + 60;
+    assert!(spans.iter().all(|&d| d <= bound), "each span within {bound}: {spans:?}");
+    // The last swap left the live line at T: the next advance re-steps it to the present.
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    let (mut oracle, mut all, _) = small_pit(END + 200, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    let g = present / K * K;
+    assert_eq!(live.grid_root(Frame(g)), oracle.grid_root(Frame(g)));
 }
 
 /// P3: with no horizon, re-runs on change nothing: the late push is today's protocol fault, and no job starts.

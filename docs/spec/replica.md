@@ -618,9 +618,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance ahead of it. It keeps a state of its own
-    every second, the newest eight. A frame fed after it passed it restarts it from its own newest state at or below
-    it, or, with none, is `Missed` and a new job starts from a live base. It never steps past the horizon while a
-    backlog raises it above the job's base and it trails the present by more than a second.
+    every second, the newest eight. A change at or above its frame is fed to it. A change below it waits for one
+    follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
+    state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)
   - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the
     live line first (a cut proposed before the entry came), then the copy at that frame, else `Pending`. A cut only
     the copy holds goes final from the swap's state (P4, below). An import or a rung-1 replay cancels the job.
@@ -701,6 +701,44 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     `a_transfer_restores_in_place_through_its_own_slots_while_the_live_registry_differs` and
     `a_transfer_with_other_settings_is_refused_in_place_and_changes_nothing`; pe-render's
     `a_correction_below_the_final_frame_is_never_told`.
+- **Never rewound, one follow-up** (v0.1.3 part (1), P6; the user's direction) [V `replica.rs`].
+  - **No rewind:** a change below a running job's frame never restarts or replaces it. The lowest such change waits,
+    and when the job ends (swapped in, stale, or parked with swaps off) one follow-up job starts from it, covering every
+    change that came meanwhile. A job never waits behind the horizon either: the hold is gone, since a member that stays
+    late would hold the swap off for good.
+  - **Votes passed on:** each new job's start clears the wanted cuts and their vectors, so cuts the first job couldn't
+    match are wanted from the follow-up.
+  - **Saved states handed over:** the swap carries the copy's own saved states below T, each with the registry of the
+    copy that wrote its image (each copy's physics has its own). They become bases (`rerun_states`, the newest 16), and
+    the swap winds the base fold back below them, so it marks them. The follow-up then starts near its change, not
+    below the previous job's late entries, which the live states there lack. The seed takes the state at k whose vector
+    is the set's (a kept cut's and a copy's can share a frame on different lines).
+  - **Back-to-back swaps:** a new swap replaces the earlier T (whose held state is then released), drops the covered
+    cuts' vectors so they fold again to the new T, and keeps the copies' passed roots below it, the newest winning.
+  - **A cut's set** folds from the newest of the fold's marks at or below the floor that holds nothing past the cut's
+    heads, not from the floor's vector: under stamps-alone a later cut can include an entry stamped below the floor
+    that the floor's cut left out (it came after that cut went final), and a vector can't take an entry out of frame
+    order. Usually that is the floor's own mark.
+  - **Ends:** with swaps, a job ends only in its swap. With swaps off, it is dropped only once parked at the live
+    present: a threaded job's thread can report itself parked at its base before it takes the feeds that move its
+    present (Tier 2's red lamp test, run 46434448756: the job dropped with nothing stepped and the late entry lost).
+  - **Unkept frames:** a frame the source no longer keeps (`entries_at` `None`) fails the job, or the base search
+    (`no_base`), counted; it is never stepped or folded as an empty frame.
+  - **Checked:** the set folded from the mark must end at the cut's heads, chain by chain; otherwise the cut is
+    `Pending` and counted (`set_mismatch`, @engine-architect's L1), never rooted from a wrong set. A copy's states
+    below the tail are dropped as the tail rises (L2).
+  - **Reported** (S2 v1.14, `Advance::corrected_from`): the advance that swaps reports `rolled_back_to` T and `corrected_from`
+    the lowest late entry's frame; pe-app drops pe-api's kept snapshots from the lower (@api-eng). [I] For one tick
+    after it, pe-api's latest snapshot is still the replaced line's, until the next view is published.
+  - **Bound** [V test]: a member whose every action is L frames late gives chained follow-ups whose spans stay within
+    L r / (r - 1) plus the cut grid and the copy's state spacing (a second); r is the job's speed over the live
+    line's.
+  - Tests [V]: `restore.rs`'s `a_late_push_below_the_running_job_s_base_waits_for_one_follow_up`,
+    `the_follow_up_starts_from_the_swapped_copy_s_saved_state`, `a_stale_parked_report_does_not_drop_the_job`,
+    `a_cut_whose_folded_set_misses_its_heads_is_pending_and_counted` and
+    `a_steadily_late_member_is_re_run_in_chained_follow_ups_never_rewound` (L = 40, r = 4: 23 jobs, every one
+    swapped, no restart, spans at most 96 frames, longest unseen action 22 frames, the live line ends at the oracle's
+    state).
 - **Not built:** compacting pe-physics's geometry registry after a trim, which the old loop did (review P22-12)
   [V: pe-replica never calls `compact_images`].
 
