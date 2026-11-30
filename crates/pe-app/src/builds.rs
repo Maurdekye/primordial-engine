@@ -910,8 +910,10 @@ impl Attester {
     /// snapshot's pending commits, has decided it. If its commit is still pending there, not voided, and this member
     /// still isn't counted, the attestation was voided or dropped, whatever the cause. It's posted again while the
     /// commit's deadline D is ahead of `now`. At n = 2 (q = 2), one late-voided attestation would otherwise leave a
-    /// good commit `Unattested` at D. An attestation is forgotten once decided: counted, activated, voided, replaced or
-    /// past D, or posted again, until the new post's receipt records it.
+    /// good commit `Unattested` at D. An attestation is forgotten once its commit is decided (activated, voided,
+    /// replaced or past D), or once posted again, until the new post's receipt records it. One counted is still
+    /// watched while its commit is pending: a late entry re-run in below the final frame (v0.1.3, S5 v1.13) can
+    /// correct the final state so that it isn't counted after all, and it is then posted again.
     pub fn reposts(
         &mut self,
         now: Frame,
@@ -923,10 +925,16 @@ impl Attester {
             if stamp.0 >= final_frame.0 {
                 return true;
             }
-            let p = agreed.get(&asset).filter(|p| p.version == version && p.void.is_none());
-            if let Some(p) = p.filter(|p| !p.attested.iter().any(|(k, _)| *k == me) && now.0 < p.deadline.0) {
-                again.push(Attest { asset, version, tx: attestation(asset, p.v(), p.author_module) });
+            let Some(p) = agreed.get(&asset).filter(|p| p.version == version && p.void.is_none()) else {
+                return false;
+            };
+            if now.0 >= p.deadline.0 {
+                return false;
             }
+            if p.attested.iter().any(|(k, _)| *k == me) {
+                return true;
+            }
+            again.push(Attest { asset, version, tx: attestation(asset, p.v(), p.author_module) });
             false
         });
         again

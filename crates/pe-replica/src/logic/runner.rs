@@ -521,6 +521,15 @@ impl ScriptRunner for LogicRunner {
         self.waited
     }
 
+    /// [`LogicRunner::fork`]: the same module set, shared.
+    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+        Some(Box::new(LogicRunner::fork(self)))
+    }
+
+    fn stack_size(&self) -> Option<usize> {
+        Some(LogicRunner::thread_stack(self))
+    }
+
     fn run_stage(
         &mut self,
         stage: Stage,

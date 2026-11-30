@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use pe_replica::logic::{Fixture, ScriptEvent, ScriptRow, StageOutcome, StageWorld, conformance};
+use pe_replica::logic::{Fixture, ScriptEvent, ScriptRow, StageOutcome, StageWorld, Waited, conformance};
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner, event_kind};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
@@ -1587,6 +1587,41 @@ mod lamp {
         f32::from_le_bytes(row[12..16].try_into().expect("four bytes"))
     }
 
+    /// v0.1.3 P4b with pe-logic's runner: a late edit below the floor of the lamp world is re-run on a job thread of
+    /// its own, its copy running the lamp with a fork of the live runner (the job's thread gets the runner's stack),
+    /// and swapped in; the live line then has the roots and the glow of a replica that held the edit from the start.
+    #[test]
+    fn a_re_run_of_the_lamp_world_runs_the_lamp_in_the_copy_and_is_swapped_in() {
+        big_stack(|| {
+            let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+            let mut r = replica_of(lit()).with_runner(Box::new(runner(true))).with_threaded_reruns(None).with_swaps(15);
+            let late = scripted_to_48(&mut r, &mut s);
+            s.add(late.clone());
+            let mut present = 48;
+            for _ in 0..5_000 {
+                if r.reruns().swaps > 0 || r.reruns().failed > 0 {
+                    break;
+                }
+                present = (present + 1).min(600);
+                r.advance(Frame(present), &mut s);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let counts = r.reruns();
+            assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+            present += 2;
+            r.advance(Frame(present), &mut s);
+            let mut all = Source::default();
+            all.add(late);
+            let mut oracle = replica_of(lit()).with_runner(Box::new(runner(true)));
+            oracle.advance(Frame(present), &mut all);
+            let next = present / K * K;
+            assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
+            for n in LAMPS {
+                assert_eq!(intensity(&r, n).to_bits(), intensity(&oracle, n).to_bits(), "lamp {n}");
+            }
+        });
+    }
+
     /// pe-logic's runner passes the check every runner passes, on the lamp.
     #[test]
     fn the_logic_runner_conforms_on_the_lamp() {
@@ -2681,6 +2716,320 @@ impl ScriptRunner for LateMover {
         }
         StageOutcome { missing: scripts.iter().map(|s| s.asset).collect(), ..StageOutcome::default() }
     }
+
+    /// Waits until `have` is set, as pe-logic's runner waits for its build service (P4b's copies).
+    fn wait_loaded(&mut self, module: &Hash, cancel: &std::sync::atomic::AtomicBool) -> Result<(), Waited> {
+        use std::sync::atomic::Ordering;
+        while !self.holds(module) {
+            if !self.inner.holds(module) {
+                return Err(Waited::Failed("not the mover's module".into()));
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(Waited::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+}
+
+/// The mover, whose fork (P4b, a re-run's copy) holds its module once `have` is set; `None`: it can't fork.
+struct Forking {
+    inner: Mover,
+    fork: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ScriptRunner for Forking {
+    fn identity(&self) -> Bytes {
+        self.inner.identity()
+    }
+
+    fn holds(&self, module: &Hash) -> bool {
+        self.inner.holds(module)
+    }
+
+    fn module(&self, module: &Hash) -> Option<Bytes> {
+        self.inner.module(module)
+    }
+
+    fn run_stage(
+        &mut self,
+        stage: Stage,
+        scripts: &[ScriptRow],
+        store: &mut SimStore,
+        w: &StageWorld<'_>,
+    ) -> StageOutcome {
+        self.inner.run_stage(stage, scripts, store, w)
+    }
+
+    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+        let have = self.fork.clone()?;
+        Some(Box::new(LateMover { have, inner: Mover { holds: MODULE, reads_state: false } }))
+    }
+}
+
+/// v0.1.3 P4b: the scripted world of the re-run tests, finalized to 48, and a late edit stamped at 30 (refused: its
+/// author may not edit, but stepped all the same) the source has not seen yet.
+fn scripted_to_48(r: &mut ReplicaImpl<PeWorld>, s: &mut Source) -> SignedEntry {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let late = edit(&mut b, 30, vec![]);
+    for f in (K..=48).step_by(K as usize) {
+        r.advance(Frame(f), s);
+        let cut = cut_at(&[], f / K, f);
+        let root = r.root_at_cut(&cut, s).expect("a root");
+        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, s), Finalized::Agreed);
+    }
+    late
+}
+
+/// The same world with the late edit from the start, at `present`: what the live line must be after the swap.
+fn scripted_oracle(late: &SignedEntry, present: u64) -> ReplicaImpl<PeWorld> {
+    let mut s = Source::default();
+    s.add(late.clone());
+    let mut o = replica_of(scripted()).with_runner(mover());
+    o.advance(Frame(present), &mut s);
+    o
+}
+
+/// v0.1.3 P4b: a re-run's copy runs the scripts with a fork of the live runner, so the job reaches the present and is
+/// swapped in, and the live line is then the one that held the late entry from the start: the script moved the ball
+/// in the copy as it does live.
+#[test]
+fn a_re_run_in_a_world_with_scripts_runs_them_in_the_copy_and_is_swapped_in() {
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have) };
+    let mut r = replica_of(scripted()).with_runner(Box::new(runner)).with_reruns().with_swaps(15);
+    let late = scripted_to_48(&mut r, &mut s);
+    let faults = r.faults();
+    s.add(late.clone());
+    let mut present = 48;
+    while r.reruns().swaps == 0 && present < 200 {
+        present += 2;
+        r.advance(Frame(present), &mut s);
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    assert_eq!(r.faults(), faults);
+    present += 2;
+    r.advance(Frame(present), &mut s);
+    let mut oracle = scripted_oracle(&late, present);
+    assert!((ball_x(&r) - ball_x(&oracle)).abs() < 1e-12, "{} vs {}", ball_x(&r), ball_x(&oracle));
+    let next = present / K * K;
+    assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
+}
+
+/// v0.1.3 P4b: a copy stepped on the live thread (no job thread) never waits. Its runner's fork lacks the script's
+/// module, so the copy doesn't step a frame the script runs in, and the job fails cleanly: no swap, a fault.
+#[test]
+fn an_inline_copy_whose_runner_lacks_a_module_fails_cleanly() {
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have) };
+    let mut r = replica_of(scripted()).with_runner(Box::new(runner)).with_reruns().with_swaps(15);
+    let late = scripted_to_48(&mut r, &mut s);
+    let faults = r.faults();
+    s.add(late);
+    for f in (50..=90).step_by(2) {
+        r.advance(Frame(f), &mut s);
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 1, 0), "{counts:?}");
+    assert_eq!(r.faults(), faults + 1);
+    assert_eq!(r.frame(), Frame(90), "the live line steps on");
+}
+
+/// v0.1.3 P4b (@engine-architect's M1): the mover is committed at 36 inside the re-run's span, so it first runs at
+/// 37, its row's `activate_at`. The copy's fork lacks its module until the copy has passed 36: the copy waits at 37
+/// itself (not one frame later, which would step 37 without the script), and is swapped in with the oracle's roots.
+#[test]
+fn a_threaded_copy_waits_at_an_activation_inside_its_span() {
+    let keys = keys();
+    let (mut author, mut other) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let tag_row = Row { component: tag(), instance: 0, bytes: vec![] };
+    let mut entries = vec![commit(&mut author, 36)];
+    entries.push(edit(&mut author, 37, vec![Op::SetRow { id: Target::Existing(oid(BALL)), row: tag_row }]));
+    let late = edit(&mut other, 30, vec![]);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    entries.iter().cloned().for_each(|e| s.add(e));
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have.clone()) };
+    let mut r = replica_of(floor_and_ball()).with_runner(Box::new(runner)).with_threaded_reruns(None).with_swaps(15);
+    for f in (K..=48).step_by(K as usize) {
+        r.advance(Frame(f), &mut s);
+        let cut = cut_at(&entries, f / K, f);
+        let root = r.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    assert!(ball_x(&r) > 0.0, "the mover runs live from 37");
+    s.add(late.clone());
+    let mut present = 48;
+    for _ in 0..20 {
+        present += 1;
+        r.advance(Frame(present), &mut s);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!((r.reruns().started, r.reruns().swaps), (1, 0), "waiting at 37: {:?}", r.reruns());
+    have.store(true, std::sync::atomic::Ordering::Release);
+    for _ in 0..2_000 {
+        if r.reruns().swaps > 0 || r.reruns().failed > 0 {
+            break;
+        }
+        present = (present + 1).min(400);
+        r.advance(Frame(present), &mut s);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    present += 2;
+    r.advance(Frame(present), &mut s);
+    let mut all = Source::default();
+    entries.iter().cloned().for_each(|e| all.add(e));
+    all.add(late);
+    let mut oracle = replica_of(floor_and_ball()).with_runner(mover());
+    oracle.advance(Frame(present), &mut all);
+    let next = present / K * K;
+    assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
+}
+
+/// v0.1.3 P4b-2: the late entry is the mover's code commit itself, stamped at 30 below the floor, so the live world has
+/// no script at the seed and the copy still runs with the runner's fork (L1). The swap brings the commit's activation
+/// record, at the end of frame 30, to the next view, and the live world then has the mover's row, as the oracle's.
+#[test]
+fn a_late_code_commit_re_run_in_brings_its_activation_record() {
+    let keys = keys();
+    let late = commit(&mut EntryBuilder::new(&keys, 0), 30);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have) };
+    let mut r = replica_of(floor_and_ball()).with_runner(Box::new(runner)).with_reruns().with_swaps(15);
+    for f in (K..=48).step_by(K as usize) {
+        r.advance(Frame(f), &mut s);
+        let cut = cut_at(&[], f / K, f);
+        let root = r.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    assert!(r.world().world().modules().is_empty());
+    s.add(late.clone());
+    let mut acts = Vec::new();
+    let mut present = 48;
+    while r.reruns().swaps == 0 && present < 200 {
+        present += 2;
+        r.advance(Frame(present), &mut s);
+        acts.extend(r.view().activations.iter().cloned());
+    }
+    present += 2;
+    r.advance(Frame(present), &mut s);
+    acts.extend(r.view().activations.iter().cloned());
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    assert_eq!(acts.iter().map(|a| a.frame).collect::<Vec<_>>(), [Frame(30)], "{acts:?}");
+    let mut all = Source::default();
+    all.add(late);
+    let mut oracle = replica_of(floor_and_ball()).with_runner(mover());
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(activation(&r), activation(&oracle));
+    let next = present / K * K;
+    assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
+}
+
+/// v0.1.3 P4b-2, the retraction (@engine-architect's condition for item 3): the mover's second version is committed
+/// twice over the same base, on time at 36 and late at 30. The line without the late commit activated the one at 36.
+/// In the re-run the one at 30 activates, and the one at 36 no longer applies (its base is stale). After the swap the
+/// views carry the activation at 30 and the retraction of 36's key, never 36's again, and the live row is the
+/// oracle's.
+#[test]
+fn a_swap_retracts_an_activation_the_late_entry_superseded() {
+    let keys = keys();
+    let mut author = EntryBuilder::new(&keys, 0);
+    let world = scripted();
+    let first = world.modules()[&asset()].version;
+    let late = commit_second(&mut author, 30, first);
+    let on_time = commit_second(&mut author, 36, first);
+    let key = |e: &SignedEntry| ActivationKey { asset: asset(), version: Version { entry: e.id(), op: 1 } };
+    let (late_key, on_time_key) = (key(&late), key(&on_time));
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    s.add(on_time.clone());
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have) };
+    let mut r = replica_of(world.clone()).with_runner(Box::new(runner)).with_reruns().with_swaps(15);
+    let mut acts: Vec<(ActivationKey, Frame)> = Vec::new();
+    let mut retracted = Vec::new();
+    let mut read = |r: &ReplicaImpl<PeWorld>, acts: &mut Vec<(ActivationKey, Frame)>| {
+        let v = r.view();
+        acts.extend(v.activations.iter().map(|a| (a.key, a.frame)));
+        retracted.extend(v.activations_retracted.iter().copied());
+    };
+    let entries = [on_time.clone()];
+    for f in (K..=48).step_by(K as usize) {
+        r.advance(Frame(f), &mut s);
+        read(&r, &mut acts);
+        let cut = cut_at(&entries, f / K, f);
+        let root = r.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    assert!(acts.contains(&(on_time_key, Frame(36))), "the line without the late commit activated 36's: {acts:?}");
+    acts.clear();
+    s.add(late.clone());
+    let mut present = 48;
+    while r.reruns().swaps == 0 && present < 200 {
+        present += 2;
+        r.advance(Frame(present), &mut s);
+        read(&r, &mut acts);
+    }
+    present += 2;
+    r.advance(Frame(present), &mut s);
+    read(&r, &mut acts);
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    assert_eq!(acts, [(late_key, Frame(30))], "the activation at 30, and 36's never again");
+    assert_eq!(retracted, [on_time_key], "36's retracted");
+    let mut all = Source::default();
+    all.add(late);
+    all.add(on_time);
+    let mut oracle = replica_of(world).with_runner(mover());
+    oracle.advance(Frame(present), &mut all);
+    let row = |r: &ReplicaImpl<PeWorld>| r.world().world().modules()[&asset()].clone();
+    assert_eq!(row(&r), row(&oracle));
+    let next = present / K * K;
+    assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
+}
+
+/// v0.1.3 P4b: a copy on a job thread of its own waits for a module its runner's fork lacks, and steps on once it
+/// arrives: the job is swapped in, and the live line is the oracle's.
+#[test]
+fn a_threaded_copy_waits_for_a_module_and_then_is_swapped_in() {
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have.clone()) };
+    let mut r = replica_of(scripted()).with_runner(Box::new(runner)).with_threaded_reruns(None).with_swaps(15);
+    let late = scripted_to_48(&mut r, &mut s);
+    s.add(late.clone());
+    let mut present = 48;
+    for _ in 0..20 {
+        present += 1;
+        r.advance(Frame(present), &mut s);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 0), "waiting: {counts:?}");
+    have.store(true, std::sync::atomic::Ordering::Release);
+    for _ in 0..2_000 {
+        if r.reruns().swaps > 0 {
+            break;
+        }
+        present = (present + 1).min(400);
+        r.advance(Frame(present), &mut s);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    present += 2;
+    r.advance(Frame(present), &mut s);
+    let mut oracle = scripted_oracle(&late, present);
+    let next = present / K * K;
+    assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
 }
 
 /// The activation frame of `w`'s one script.
@@ -2798,11 +3147,11 @@ fn a_module_that_arrives_after_the_floor_passed_its_frames_replays_from_the_floo
     assert_eq!(late.faults(), 0);
 }
 
-/// v0.1.3 P3/P4: a re-run's copy has no runner yet (P4b forks the live one), so in a world with scripts it refuses to
-/// step and the job fails cleanly: a fault, no swap, no `T`, and the live line unchanged and still stepping, its
-/// scripts running.
+/// v0.1.3 P4b: a re-run's copy runs scripts with a fork of the live runner; a runner that can't fork (this mover)
+/// gives no copy, so the job fails cleanly before it starts: a fault, no swap, no `T`, and the live line unchanged and
+/// still stepping, its scripts running.
 #[test]
-fn a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_copy_has_no_runner() {
+fn a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_runner_can_t_fork() {
     let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
     let mut r = replica_of(scripted()).with_runner(mover()).with_reruns().with_swaps(15);
     let keys = keys();
@@ -2821,7 +3170,7 @@ fn a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_copy_has_no_runner()
         r.advance(Frame(f), &mut s);
     }
     let counts = r.reruns();
-    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 1, 0), "{counts:?}");
+    assert_eq!((counts.started, counts.failed, counts.swaps), (0, 1, 0), "{counts:?}");
     assert_eq!(r.faults(), faults + 1, "the failed job is a fault");
     assert_eq!(r.rerun_floor(), None);
     assert_eq!(r.frame(), Frame(90), "the live line steps on");

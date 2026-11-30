@@ -665,16 +665,39 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     so below `Cv`. While `Cv` is below T and above the lowest late entry, `replay_to` answers `NotKept` before restoring
     anything, and the ladder goes on to rung 2 (replaying from `Cv` gave the line without them). It also refuses a cut
     in that span that lacks them, where `Cv` would serve: conservative.
-  - **Not yet (P4b):** scripts in the copy (a fork of the live runner, with the modules held since the base; until then
-    a scripted world's job fails, and held start's module replay stops at T as at the floor), and pe-api's activations
-    and builds over a corrected span.
-  - Tests [V]: `restore.rs`'s `a_swap_installs_the_copy_and_the_live_line_is_the_oracle_s`,
+  - **Park at or above the floor:** the job parks only at a grid frame at or above the live floor, which the live
+    thread sends with the present (`set_swap_floor`): a swap below the floor is stale, and with finality close to the
+    present every job parked within the window alone landed there.
+  - **Scripts in the copy** (P4b) [V `logic.rs`]: the seed carries a fork of the live runner
+    (`ScriptRunner::fork_runner`; pe-logic's `LogicRunner::fork`, one module library shared, its own per-frame state),
+    and the job's thread gets the runner's stack (`stack_size`). A runner that can't fork gives no copy, and the job
+    fails as before. Before each scratch step the copy checks that it holds the module of every script active in the
+    frame (a version runs from the frame after its activation). One it lacks is waited for on the job's thread
+    (`wait_loaded`, the job's stop flag cancelling it); a copy stepped on the live thread never waits, and only takes
+    the modules already loaded. A wait that ends without the module leaves the frame unstepped, and the job fails.
+    Held start's module replay still stops at T, as at the floor: votes at or above T check T's state.
+  - **Held over, bounded** (L1): a held-over entry whose frame S3 no longer keeps, or the oldest past 4096, reads
+    `Unknown` at the next final cut, counted (`held_over_unknown`); these are first verdicts, not corrections.
+  - **Activation records** (P4b): the copy keeps its activation records with its change records, and the install
+    publishes them for [lowest late entry, T) as a replay's: each frame's supersede what views carried for it, and the
+    keys the copy didn't produce there are retracted (S5 v1.8). With swaps on, the keys views carried are kept down to
+    the history's tail for that. pe-app's attester keeps watching a counted attestation while its commit is pending,
+    and posts it again if a correction leaves it uncounted.
+  - **Not yet:** pe-api's told activations take the superseding record (pe-api's side, with its `corrected` flag).
+  - Tests [V]: `restore.rs`'s `the_job_parks_at_or_above_the_floor_when_finality_is_near_the_present`,
+    `a_held_over_push_below_s3_s_kept_frames_reads_unknown`,
+    `a_swap_installs_the_copy_and_the_live_line_is_the_oracle_s`,
     `the_author_s_push_a_final_cut_left_out_is_held_over_and_applied_never_dropped`,
     `a_held_over_push_s3_voids_reads_dropped_with_its_reason`,
     `a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_unchanged` and
     `rung_1_at_a_cut_holding_a_late_entry_below_cv_is_refused_for_rung_2`; `rerun.rs`'s
     `the_job_parks_at_the_swap_frame_and_hands_over_its_state`; `logic.rs`'s
-    `a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_copy_has_no_runner`; pe-physics's
+    `a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_runner_can_t_fork`,
+    `a_re_run_in_a_world_with_scripts_runs_them_in_the_copy_and_is_swapped_in`,
+    `an_inline_copy_whose_runner_lacks_a_module_fails_cleanly` and
+    `a_threaded_copy_waits_for_a_module_and_then_is_swapped_in`,
+    `a_threaded_copy_waits_at_an_activation_inside_its_span` and
+    `a_late_code_commit_re_run_in_brings_its_activation_record`; pe-physics's
     `a_transfer_restores_in_place_through_its_own_slots_while_the_live_registry_differs` and
     `a_transfer_with_other_settings_is_refused_in_place_and_changes_nothing`; pe-render's
     `a_correction_below_the_final_frame_is_never_told`.

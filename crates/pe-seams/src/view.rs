@@ -384,7 +384,7 @@ pub struct ViewCounters {
 /// record of an entry together with the `final_frame` that first passes its frame, so a reader applies a view's
 /// `changes` before its `final_frame`; no record of an entry reaches a view whose *predecessor's* `final_frame` was
 /// already past its frame (S5 v1.6; @design-reviewer's Low 2 on harness/changes, the reading pe-replica builds),
-/// except a [`StepRecord::corrected`] one (v1.13, below).
+/// except a [`StepRecord::corrected`] one, and the first verdict of an entry held over (v1.13, below).
 /// pe-render's notices and WorldApi's `watch` tell a verdict once `final_frame` passes its entry's frame, and rely
 /// on this. It holds
 /// because `final_frame` is my last agreed cut, which a diverged replica does not move, and because the replica
@@ -395,8 +395,8 @@ pub struct ViewCounters {
 ///   cut up to the cut: they were stepped on the wrong state, and this replica cannot know their verdicts;
 /// - one [`Outcome::Dropped`] for each entry it stepped that the final order leaves out (voided, or pending below a
 ///   final cut, which only a void ends). With re-runs swapped in (v0.1.3), a later final cut may still include a
-///   pending one: it stays without a verdict until S3 voids it (`Dropped`, then) or a cut includes it (applied or
-///   refused, then, as a correction).
+///   pending one: it stays without a verdict until S3 voids it (`Dropped`, then), a cut includes it (applied or
+///   refused, then, as a correction), or S3 keeps its frame no more (`Unknown`, then).
 ///
 /// **Corrections** (S5 v1.13; v0.1.3 part (1), @engine-architect). A verdict is final for the agreed
 /// cut it was told at. A later final cut that includes a late entry stamped below it supersedes it, on every honest

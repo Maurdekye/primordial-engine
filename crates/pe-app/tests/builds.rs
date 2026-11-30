@@ -374,7 +374,8 @@ fn a_counted_voter_or_a_voided_commit_gets_no_attestation() {
 
 /// A posted attestation that the final state still lacks, once the final frame has passed its stamp, is posted again
 /// while D is ahead (it was voided or dropped, whatever the cause). One not yet decided, one counted, and one past D
-/// are not.
+/// are not. One counted is still watched while its commit is pending: when a correction below the final frame
+/// (v0.1.3) leaves the final state without it, it is posted again.
 #[test]
 fn an_attestation_the_final_state_lacks_is_posted_again_while_d_is_ahead() {
     big_stack(|| {
@@ -382,6 +383,7 @@ fn an_attestation_the_final_state_lacks_is_posted_again_while_d_is_ahead() {
         let built = builder.build(archive()).expect("the lamp builds");
         let module = built.described.module;
         let mut w = committed(&built, builder.ids(), module);
+        let uncounted = w.pending().clone();
         let (version, deadline) = (w.pending()[&lamp()].version, w.pending()[&lamp()].deadline);
         let mut b = Attester::new(keys().key(1));
         assert_eq!(b.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox).attest.len(), 1);
@@ -397,7 +399,9 @@ fn an_attestation_the_final_state_lacks_is_posted_again_while_d_is_ahead() {
         let entry = voter.next(Class::Edit, Frame(4), Bytes::from(again.tx.encode()));
         assert!(matches!(w.apply_edit(Frame(4), &entry).0, Outcome::Applied { .. }));
         assert!(b.reposts(Frame(6), Frame(5), w.pending()).is_empty(), "counted");
-        assert!(b.reposts(Frame(6), Frame(5), w.pending()).is_empty(), "and forgotten");
+        assert!(b.reposts(Frame(6), Frame(5), w.pending()).is_empty(), "and still counted");
+        // A correction below the final frame: the final state no longer counts it, so it is posted again.
+        assert_eq!(b.reposts(Frame(7), Frame(6), &uncounted), std::slice::from_ref(&again), "corrected");
     });
 }
 

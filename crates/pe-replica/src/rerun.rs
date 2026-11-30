@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use pe_physics::WorldImage;
 use pe_seams::{CutRef, Frame, Hash, SignedEntry};
@@ -84,7 +85,7 @@ pub trait Job: Send {
 
 /// What builds a job, gathered on the live thread and run where the job steps ([`ThreadedJob`]): the copy's build is
 /// O(world), so it runs off the loop too.
-pub type Seed = Box<dyn FnOnce() -> Option<Box<dyn Job>> + Send>;
+pub type Seed = Box<dyn FnOnce(Option<Arc<AtomicBool>>) -> Option<Box<dyn Job>> + Send>;
 
 /// What the live thread sends a [`ThreadedJob`]'s thread.
 #[derive(Default)]
@@ -115,7 +116,8 @@ struct Outbox {
 struct Shared {
     inbox: std::sync::Mutex<Inbox>,
     outbox: std::sync::Mutex<Outbox>,
-    stop: std::sync::atomic::AtomicBool,
+    /// Set when the job is dropped: the thread stops, and a copy waiting for a script module stops waiting.
+    stop: Arc<AtomicBool>,
 }
 
 /// A job on a thread of its own (P3): it builds its copy from the seed there, then steps one frame at a time, taking
@@ -129,15 +131,25 @@ pub struct ThreadedJob {
 }
 
 impl ThreadedJob {
-    pub fn spawn(seed: Seed, base: Frame, on_start: Option<fn()>) -> std::io::Result<ThreadedJob> {
+    /// `stack`: the native stack the copy's script runner needs, if any (P4b).
+    pub fn spawn(
+        seed: Seed,
+        base: Frame,
+        on_start: Option<fn()>,
+        stack: Option<usize>,
+    ) -> std::io::Result<ThreadedJob> {
         let shared = Arc::new(Shared::default());
         shared.outbox.lock().unwrap_or_else(|e| e.into_inner()).frame = base;
         let worker = shared.clone();
-        let handle = std::thread::Builder::new().name("pe-rerun".into()).spawn(move || {
+        let mut builder = std::thread::Builder::new().name("pe-rerun".into());
+        if let Some(bytes) = stack {
+            builder = builder.stack_size(bytes);
+        }
+        let handle = builder.spawn(move || {
             if let Some(f) = on_start {
                 f();
             }
-            match seed() {
+            match seed(Some(worker.stop.clone())) {
                 Some(job) => run(job, &worker),
                 None => worker.outbox.lock().unwrap_or_else(|e| e.into_inner()).failed = true,
             }
@@ -331,9 +343,12 @@ pub struct RerunCounts {
     /// Changes with no valid base at or below them.
     pub no_base: u64,
     /// Swaps installed (P4), and installs refused: the copy's root at T not the installed state's (C3), or a
-    /// refused restore; the live line is then left as it was and a new job starts.
+    /// refused restore, a fault after which the late cuts go to the repair ladder; or a stale swap (the floor passed
+    /// T), after which a new job starts.
     pub swaps: u64,
     pub install_failed: u64,
+    /// Held-over entries (P4) given `Unknown`: their frame no longer kept by S3, or past the cap (L1).
+    pub held_over_unknown: u64,
     pub restarts: u64,
     pub unmatched: u64,
     pub frames: u64,
@@ -362,6 +377,8 @@ pub struct Swap<S> {
     pub(crate) root: Hash,
     pub(crate) passed: Vec<(Frame, Vector, Hash)>,
     pub(crate) records: Vec<(pe_seams::StepRecord, crate::replica::Seen)>,
+    /// The activation records its steps made, by frame (P4b: installed as its change records are).
+    pub(crate) acts: BTreeMap<Frame, Vec<pe_seams::Activation>>,
 }
 
 impl<S> Swap<S> {
@@ -564,8 +581,8 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let world = self.copy.replica().world().save();
         let vector = self.copy.replica().vector().clone();
         let passed = self.passed.iter().map(|(f, (v, h))| (*f, v.clone(), *h)).collect();
-        let records = self.copy.take_records();
-        Some(Swap { frame: at, world, transfer, vector, root, passed, records })
+        let (records, acts) = (self.copy.take_records(), self.copy.take_acts());
+        Some(Swap { frame: at, world, transfer, vector, root, passed, records, acts })
     }
 
     /// Park at the first cut-grid frame within `within` frames of the present (P4).

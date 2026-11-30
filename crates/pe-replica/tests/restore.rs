@@ -56,6 +56,8 @@ struct Source {
     tails: Vec<Frame>,
     /// The entries S3 voided, with its reason.
     voids: BTreeMap<pe_seams::EntryRef, pe_seams::agree::VoidReason>,
+    /// The first frame it keeps (S3 v1.2): 0 unless a test trims.
+    kept: Frame,
 }
 
 impl Source {
@@ -76,7 +78,7 @@ impl EntrySource for Source {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
-        Frame(0)
+        self.kept
     }
     fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
@@ -905,6 +907,58 @@ fn the_job_parks_at_or_above_the_floor_when_finality_is_near_the_present() {
     let counts = live.reruns();
     assert_eq!((counts.started, counts.swaps, counts.install_failed), (1, 1, 0), "{counts:?}");
     assert!(live.rerun_floor().is_some_and(|t| t >= Frame(160)), "T {:?}", live.rerun_floor());
+}
+
+/// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
+/// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
+#[test]
+fn a_held_over_push_below_s3_s_kept_frames_reads_unknown() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 56, Some(0), None);
+    let (c64, c72) = (cut_at(&s, 8, 64), cut_at(&s, 9, 72));
+    let push = late.expect("held back");
+    let id = push.id();
+    s.add(push);
+    live.advance(Frame(64), &mut s);
+    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
+    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
+    live.advance(Frame(72), &mut s);
+    assert!(live.view().changes.iter().all(|c| c.entry != id), "held over");
+    s.kept = Frame(64);
+    let r72 = live.root_at_cut(&c72, &mut s).expect("a root without the push");
+    let at = c72.at;
+    assert_eq!(live.finalize(&FinalCut { cut: c72, root: r72, voters: vec![] }, &mut s), Finalized::Agreed);
+    live.advance(Frame(74), &mut s);
+    let told: Vec<_> = live.view().changes.iter().filter(|c| c.entry == id).map(|c| c.outcome.clone()).collect();
+    assert_eq!(told, [pe_seams::Outcome::Unknown { repaired_at: at }]);
+    assert_eq!(live.reruns().held_over_unknown, 1);
+}
+
+/// P4 (@engine-architect's L1, L3): past the cap on held-over entries, the oldest goes as `Unknown`, counted. The
+/// pushes stamped at 54 and 60 are stepped on time and left out by the final cut at 64; with a cap of one, the push at
+/// 54 reads `Unknown` and the one at 60 stays held over.
+#[test]
+fn past_the_cap_the_oldest_held_over_push_reads_unknown() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15).with_held_over_cap(1);
+    drive(&mut live, &mut s, 48, Some(0), None);
+    let e54 = s.entries.remove(&Frame(54)).expect("a push at 54").remove(0);
+    let c64 = cut_at(&s, 7, 64);
+    let e60 = late.expect("held back");
+    let (id54, id60) = (e54.id(), e60.id());
+    s.add(e54);
+    s.add(e60);
+    live.advance(Frame(64), &mut s);
+    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without them");
+    let at = c64.at;
+    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
+    live.advance(Frame(66), &mut s);
+    let told =
+        |id| -> Vec<_> { live.view().changes.iter().filter(|c| c.entry == id).map(|c| c.outcome.clone()).collect() };
+    assert_eq!(told(id54), [pe_seams::Outcome::Unknown { repaired_at: at }]);
+    assert_eq!(told(id60), []);
+    assert_eq!(live.reruns().held_over_unknown, 1);
 }
 
 /// P3: with no horizon, re-runs on change nothing: the late push is today's protocol fault, and no job starts.

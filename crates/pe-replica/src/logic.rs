@@ -142,6 +142,17 @@ pub trait ScriptRunner: Send {
     fn waited(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
+    /// A runner over the same modules for an off-loop copy (a late entry's re-run, v0.1.3 P4b): every module this one
+    /// holds, and every one it gets later, with none of its per-frame state. `None`, the default, when it can't: the
+    /// copy then has no runner, and in a world with scripts its job fails.
+    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+        None
+    }
+    /// The native stack a thread that steps a copy with this runner needs, if more than a thread's default. The
+    /// default asks for none.
+    fn stack_size(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Why [`ScriptRunner::wait_loaded`] stopped without the module.

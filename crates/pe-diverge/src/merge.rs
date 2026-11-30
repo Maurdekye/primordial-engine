@@ -160,8 +160,9 @@ pub trait Line: Send + Sized + 'static {
     /// The branch record's sealed rows, in key order.
     fn sealed(&self) -> Result<Vec<Sealed>, Stop>;
 
-    /// Steps physics and scripts to the next frame. A script module the copy lacks is waited for (pe-logic's
-    /// `wait_loaded`), so this may block; the driver's cancel flag ends the wait with [`Stop::Cancelled`].
+    /// Steps physics and scripts to the next frame. A script module the copy lacks is not waited for yet: the script
+    /// doesn't run in that frame, so the copy's root misses the final one and the merge refuses (pe-replica's module
+    /// gate, at which a re-run's copy waits, isn't wired here; waiting, ended by the driver's cancel flag, is to come).
     fn end_frame(&mut self) -> Result<(), Stop>;
     fn root(&self) -> Hash;
     /// At `A`: every keyed row where this copy differs from the live replica, with both sides' values, both sides'

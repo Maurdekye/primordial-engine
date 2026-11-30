@@ -80,6 +80,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
 use pe_physics::{BodyDigest, CheckHash, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, Transfer, WorldImage};
@@ -323,8 +324,8 @@ where
 {
     let from = r.rerun_seed(k)?;
     let every = u64::from(r.rate.hz()).max(1);
-    Some(Box::new(move || {
-        let copy = crate::offloop::OffLoop::of_replica(from.build()?);
+    Some(Box::new(move |cancel| {
+        let copy = crate::offloop::OffLoop::of_replica(from.build(cancel)?);
         Some(Box::new(crate::rerun::RerunJob::new(copy, every, RERUN_STATES)) as Box<dyn Job>)
     }))
 }
@@ -377,12 +378,17 @@ struct CopyFrom<W: WorldModel> {
     frame: Frame,
     stale: Option<Frame>,
     vector: Vector,
+    /// A fork of the live runner (P4b), when the live replica has one.
+    runner: Option<Box<dyn ScriptRunner>>,
 }
 
 impl<W: WorldModel> CopyFrom<W> {
     /// The copy: this replica's settings, the saved world, a physics world from the transfer or the image, stepping
-    /// `frame` next in scratch mode, with no runner (a world with scripts then refuses to step, and the job fails).
-    fn build(self) -> Option<ReplicaImpl<W>> {
+    /// `frame` next in scratch mode, with the live runner's fork (P4b; without one a world with scripts refuses to
+    /// step, and the job fails). `cancel`: the job's thread's stop flag, which ends a wait for a script module the
+    /// copy lacks; `None` on the live thread, which never waits (a set flag: the copy takes the modules already
+    /// loaded, and otherwise doesn't step).
+    fn build(self, cancel: Option<Arc<AtomicBool>>) -> Option<ReplicaImpl<W>> {
         let mut r = ReplicaImpl::new(self.world, self.config).ok()?;
         r.world.restore(&self.saved);
         let settings = r.world.settings();
@@ -399,9 +405,17 @@ impl<W: WorldModel> CopyFrom<W> {
         r.reached = self.frame;
         r.stale_rows = self.stale;
         r.vector = self.vector;
+        if self.runner.is_some() {
+            r.runner = self.runner;
+            r.module_wait = Some(cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(true))));
+        }
         Some(r)
     }
 }
+
+/// At most this many entries are held over (P4's item 0, L1): a removed author's leftovers, which no cut includes and
+/// S3 may never void, can't grow it without bound.
+const HELD_OVER_MAX: usize = 4096;
 
 /// At most this many cut frames keep their keyframe for a vote after a re-step left their root to it (E3,
 /// [`Ring::owe`]): 3.2 s of cuts at 0.1 s, 51 MB at 500 balls (1.6 MB a keyframe). A healthy session votes each cut
@@ -588,10 +602,12 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Before `final_frame` passes a frame, each of them the final order leaves out gets a `Dropped` record (S5 v1.5).
     recorded: BTreeMap<Frame, BTreeMap<EntryRef, Seen>>,
     /// With swaps on (P4): the entries I recorded that a final cut left out but nothing voided, by entry, with their
-    /// frame. A later cut may still include one (a late entry, re-run and swapped in), so none of them is `Dropped`
+    /// frame. At most [`HELD_OVER_MAX`]; one whose frame S3 no longer keeps goes as `Unknown` (L1). A later cut may still include one (a late entry, re-run and swapped in), so none of them is `Dropped`
     /// until S3 voids it (@engine-architect's item 0: pe-api re-sends its own `Late` voids). The flag: a cut that
     /// includes it has started its re-run ([`Self::rerun_root`]).
     held_over: BTreeMap<EntryRef, (Frame, Seen, bool)>,
+    /// [`HELD_OVER_MAX`], lowered by a test.
+    held_over_max: usize,
     /// The frame up to which a rung-2 import has recorded `Unknown`, so a later import never repeats an entry.
     unknown_to: Frame,
     /// The frame of the final cut where my root first differed, or could not be computed, since I last agreed: the
@@ -661,6 +677,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     refused_at: Option<Frame>,
     /// The same for the re-steps off the live history (`root_at_cut`'s scratch), kept apart from the live one.
     scratch_refused_at: Option<Frame>,
+    /// An off-loop copy's wait for a script module it lacks (P4b): its cancel flag. Before a scratch step, each
+    /// module of a script active in the frame must be held; one that isn't is waited for, and a wait that ends without
+    /// it leaves the frame not stepped (a set flag never waits).
+    module_wait: Option<Arc<AtomicBool>>,
     /// Each frame's script effects from its latest live step, until the next publication (S5).
     fx: BTreeMap<Frame, Vec<Effect>>,
     /// The keys of the effects a view has carried, per frame: a key carried is never carried again (D6).
@@ -875,6 +895,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             pending: Vec::new(),
             recorded: BTreeMap::new(),
             held_over: BTreeMap::new(),
+            held_over_max: HELD_OVER_MAX,
             unknown_to: Frame(0),
             repairing_since: None,
             runner: None,
@@ -885,6 +906,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             passes,
             refused_at: None,
             scratch_refused_at: None,
+            module_wait: None,
             fx: BTreeMap::new(),
             played: BTreeMap::new(),
             fx_stepped: BTreeSet::new(),
@@ -1267,11 +1289,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.faults += 1;
             return;
         };
+        let stack = self.runner.as_deref().and_then(|r| r.stack_size());
         let job = start(self, k).and_then(|seed| match self.rerun_thread {
             Some(on_start) => {
-                crate::rerun::ThreadedJob::spawn(seed, k, on_start).ok().map(|j| Box::new(j) as Box<dyn Job>)
+                crate::rerun::ThreadedJob::spawn(seed, k, on_start, stack).ok().map(|j| Box::new(j) as Box<dyn Job>)
             }
-            None => seed(),
+            None => seed(None),
         });
         match job {
             Some(mut job) => {
@@ -1354,6 +1377,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.cv_lacks_late = Some(self.cv_lacks_late.map_or((t, low), |(t0, l0)| (t0.max(t), l0.min(low))));
         // S5 v1.13: a record below the `final_frame` views carried (my last agreed cut's) corrects a final verdict.
         let told = self.cv.as_ref().map_or(Frame(0), |c| c.0.at.frame);
+        // P4b: the copy's activation records there, as a replay's: each frame's supersede what views carried for it,
+        // and its keys the copy didn't produce are retracted (S5 v1.8; pe-api's told activations take the newest).
+        let mut acts = swap.acts;
+        for f in (low.0..t.0).map(Frame) {
+            self.note_acts(f, acts.remove(&f).unwrap_or_default());
+        }
         for (mut record, seen) in swap.records.into_iter().filter(|(r, _)| r.frame >= low && r.frame < t) {
             record.corrected = record.frame < told;
             self.outcomes.insert(record.entry, (record.frame, record.outcome.clone()));
@@ -1712,6 +1741,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         r.frame = frame;
         r.reached = frame;
         r.stale_rows = stale_rows;
+        // No module gate (P4b's is a re-run's copy's): a script whose module this runner lacks doesn't run, and the
+        // copy's root misses the final one, which the merge refuses.
         r.runner = runner;
         Ok(r)
     }
@@ -1724,17 +1755,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
         W: Clone,
     {
         let (world, config) = (self.world.clone(), self.config.clone());
+        // P4b: the copy runs scripts with a fork of the live runner, whenever it forks: the re-run may cross the
+        // world's first activation (the late entry may be the commit). A runner that can't fork gives no copy in a world
+        // with scripts; one without needs no runner.
+        let runner = match self.runner.as_deref() {
+            Some(live) => match live.fork_runner() {
+                Some(fork) => Some(fork),
+                None if !self.world.scripted() => None,
+                None => return None,
+            },
+            None => None,
+        };
         if let Some(kept) = self.kept.get(&k) {
             let physics = SeedPhysics::Transfer(kept.transfer.clone(), kept.global);
             let (saved, vector) = (kept.world.clone(), kept.vector.clone());
-            return Some(CopyFrom { world, config, saved, physics, frame: k, stale: None, vector });
+            return Some(CopyFrom { world, config, saved, physics, frame: k, stale: None, vector, runner });
         }
         let key = (self.derived.get(&k))
             .or_else(|| self.first.as_ref().filter(|(f, _)| *f == k).map(|(_, s)| s))
             .or_else(|| self.ring.get(k))?;
         let physics = SeedPhysics::Image(key.image.clone(), self.physics.registry_snapshot());
         let (saved, stale, vector) = (key.world.clone(), key.stale, key.vector.clone());
-        Some(CopyFrom { world, config, saved, physics, frame: k, stale, vector })
+        Some(CopyFrom { world, config, saved, physics, frame: k, stale, vector, runner })
     }
 
     /// S7 row 4b: an owned copy of this replica's present, for the off-loop copy ([`crate::offloop::OffLoop`]): the
@@ -1799,6 +1841,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         std::mem::take(&mut self.scratch_records)
     }
 
+    /// The activation records the last scratch steps made, by frame, taken (P4b).
+    pub(crate) fn take_scratch_acts(&mut self) -> BTreeMap<Frame, Vec<Activation>> {
+        std::mem::take(&mut self.scratch_acts)
+    }
+
     pub(crate) fn clear_scratch_records(&mut self) {
         self.scratch_records.clear();
         self.scratch_events.clear();
@@ -1859,6 +1906,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut r = self.with_swaps(within);
         r.rerun_install = Some(install_wrong_root::<W>);
         r
+    }
+
+    /// The cap on held-over entries (L1), lowered for its test.
+    #[doc(hidden)]
+    pub fn with_held_over_cap(mut self, cap: usize) -> Self {
+        self.held_over_max = cap;
+        self
     }
 
     /// The frame of the last swap, while the floor is below it (P4).
@@ -2146,6 +2200,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.faults += 1;
             }
             return None;
+        }
+        // P4b: an off-loop copy steps a frame only with the module of every script that runs in it: a row's
+        // `activate_at` is the first frame its version runs (the frame after its activation), as the world model's
+        // logic stage reads it.
+        if !live && let Some(cancel) = self.module_wait.clone() {
+            let runner = self.runner.as_deref_mut().expect("a copy that waits has a runner");
+            for (_, module, at) in self.world.script_activations() {
+                if at <= f && runner.wait_loaded(&module, &cancel).is_err() {
+                    return None;
+                }
+            }
         }
         // Stepped: a stop at or below this frame is over, and a later one there counts again.
         let at = if live { &mut self.refused_at } else { &mut self.scratch_refused_at };
@@ -2658,7 +2723,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let produced: BTreeSet<ActivationKey> = records.iter().map(|a| a.key).collect();
         let retracted: BTreeSet<ActivationKey> = gone.into_iter().filter(|k| !produced.contains(k)).collect();
         let base = self.base_frame();
-        let keep = self.cv.as_ref().map_or(base, |c| c.0.at.frame.min(base));
+        let mut keep = self.cv.as_ref().map_or(base, |c| c.0.at.frame.min(base));
+        // P4b: a swap re-records the frames from a late entry up, as far back as the history's tail, so the keys views
+        // carried there are kept for its retractions (activations are rare: a few keys).
+        if self.rerun_install.is_some() && self.horizon.is_some() {
+            keep = keep.min(self.tail());
+        }
         self.acts_played = self.acts_played.split_off(&keep);
         self.acts_played.retain(|_, keys| !keys.is_empty());
         (records, retracted.into_iter().collect())
@@ -3606,30 +3676,33 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// is `Unknown` after an import (applied or void, I can't tell), and not included is `Dropped`.
     ///
     /// **With swaps on** (P4) a left-out entry nothing voided yet is held over, not `Dropped`: a later cut may include
-    /// it, and the swap records it applied. A held-over entry is `Dropped` once S3 voids it, and forgotten once a final
-    /// cut includes it.
+    /// it, and the swap records it applied. A held-over entry is `Dropped` once S3 voids it, forgotten once a final cut
+    /// includes it, and `Unknown` once S3 keeps its frame no more, or past [`HELD_OVER_MAX`] (the oldest first; L1).
+    /// These are first verdicts, not corrections.
     fn settle(&mut self, cut: &Cut, to: Frame, source: &dyn EntrySource, unknown_from: Option<Frame>) {
         let rest = self.recorded.split_off(&to);
         let mine = std::mem::replace(&mut self.recorded, rest);
         let mut records = Vec::new();
         let swaps = self.rerun_install.is_some();
+        let kept = source.kept_from();
+        let mut unknown_n = 0;
         self.held_over.retain(|&entry, (f, seen, _)| {
-            if let Some(reason) = source.void_reason(&entry) {
-                let (author, class, frame) = (seen.author, seen.class, *f);
-                records.push(StepRecord {
-                    entry,
-                    author,
-                    class,
-                    frame,
-                    outcome: Outcome::Dropped { reason },
-                    corrected: false,
-                });
+            let outcome = if let Some(reason) = source.void_reason(&entry) {
+                Outcome::Dropped { reason }
+            } else if cut.includes(&seen.chain, seen.seq) {
                 return false;
-            }
-            !cut.includes(&seen.chain, seen.seq)
+            } else if *f < kept {
+                // S3 keeps its frame no more (L1): no cut includes it now, and no void of it will be told.
+                unknown_n += 1;
+                Outcome::Unknown { repaired_at: cut.at }
+            } else {
+                return true;
+            };
+            let (author, class, frame) = (seen.author, seen.class, *f);
+            records.push(StepRecord { entry, author, class, frame, outcome, corrected: false });
+            false
         });
         let mut held = Vec::new();
-        let kept = source.kept_from();
         let frames: BTreeSet<Frame> = (mine.keys().copied())
             .chain(unknown_from.into_iter().flat_map(|u| (u.max(kept).0..to.0).map(Frame)))
             .collect();
@@ -3686,6 +3759,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.held_over.extend(held);
+        // L1: past the cap the oldest go as `Unknown`, counted.
+        let cap = self.held_over_max;
+        if self.held_over.len() > cap {
+            let mut by_frame: Vec<(Frame, EntryRef)> = self.held_over.iter().map(|(e, (f, ..))| (*f, *e)).collect();
+            by_frame.sort_unstable();
+            for (frame, entry) in by_frame.into_iter().take(self.held_over.len() - cap) {
+                let (_, seen, _) = self.held_over.remove(&entry).expect("listed");
+                let (author, class) = (seen.author, seen.class);
+                let outcome = Outcome::Unknown { repaired_at: cut.at };
+                records.push(StepRecord { entry, author, class, frame, outcome, corrected: false });
+                unknown_n += 1;
+            }
+        }
+        self.reruns.held_over_unknown += unknown_n;
         self.pending.extend(records);
     }
 
