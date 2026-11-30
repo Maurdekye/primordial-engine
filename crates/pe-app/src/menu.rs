@@ -178,7 +178,7 @@ pub trait MenuHost: Send {
         None
     }
     /// Join the domain at `addr` (crate::address), its card carrying `pinned` if given; `false` with no manager.
-    fn join_address(&mut self, _addr: std::net::SocketAddr, _pinned: Option<pe_seams::MemberKey>) -> bool {
+    fn join_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
     }
     /// Who may join this session's world now, and the last change's result; `None` without an Access row.
@@ -402,7 +402,7 @@ impl Menu {
         let browser = self.host.browser();
         let said = match action {
             Action::Join(addr, pinned) => {
-                if self.host.join_address(addr, pinned) {
+                if self.host.join_address(addr.clone(), pinned) {
                     format!("Asking {addr}…")
                 } else {
                     "Joining by address needs the in-game sessions".into()
@@ -433,8 +433,8 @@ impl Menu {
                 {
                     crate::err!("menu: couldn't save the favourites: {e}");
                 }
-                match crate::address::parse_address(&a) {
-                    Ok(addr) if self.host.join_address(addr, Some(k)) => format!("Asking {addr}…"),
+                match crate::address::parse_target(&a) {
+                    Ok(addr) if self.host.join_address(addr.clone(), Some(k)) => format!("Asking {addr}…"),
                     Ok(_) => "Joining by address needs the in-game sessions".into(),
                     Err(e) => e,
                 }
@@ -1191,7 +1191,7 @@ impl MenuHost for AppHost {
         self.browser.clone()
     }
 
-    fn join_address(&mut self, addr: std::net::SocketAddr, pinned: Option<pe_seams::MemberKey>) -> bool {
+    fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|(a, _)| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
     }
 

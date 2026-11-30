@@ -256,34 +256,95 @@ pub struct Found {
     pub rtt: Duration,
 }
 
-/// An address as a player types it: `host`, `host:port`, `[v6]:port` or a bare IPv6 address, the port
-/// [`PORT`] when none is given. A name is looked up (the first address it gives).
-pub fn parse_address(s: &str) -> Result<SocketAddr, String> {
+/// An address as a player types it, checked without a lookup ([`parse_target`]): an IP address with its port, or a
+/// name with its port, looked up only when it is joined ([`Target::lookup`], off the frame thread).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    At(SocketAddr),
+    /// `host:port`, the host a name ([`is_host_name`]).
+    Name(String),
+}
+
+impl Target {
+    /// The address: an IP address at once, a name by the system's lookup (the first address it gives). A lookup can
+    /// block for seconds (5.3 s on the user's PC for a name that doesn't resolve), so never call it on the frame thread.
+    pub fn lookup(&self) -> Result<SocketAddr, String> {
+        match self {
+            Target::At(a) => Ok(*a),
+            Target::Name(n) => n
+                .to_socket_addrs()
+                .map_err(|e| format!("couldn't find `{n}`: {e}"))?
+                .next()
+                .ok_or_else(|| format!("couldn't find `{n}`")),
+        }
+    }
+}
+
+impl From<SocketAddr> for Target {
+    fn from(a: SocketAddr) -> Target {
+        Target::At(a)
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Target::At(a) => a.fmt(f),
+            Target::Name(n) => f.write_str(n),
+        }
+    }
+}
+
+/// Whether `h` can be a host name: dot-separated labels of letters, digits, `-` and `_`, none empty or longer than
+/// 63, none starting or ending with `-`, and the last not all digits (so half-typed IPv4 such as `192.168.` or `2`
+/// is no name).
+pub fn is_host_name(h: &str) -> bool {
+    let labels: Vec<&str> = h.split('.').collect();
+    h.len() <= 253
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
+        && labels.last().is_some_and(|l| !l.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// An address as a player types it: `host`, `host:port`, `[v6]:port` or a bare IPv6 address, the port [`PORT`] when
+/// none is given. Syntax only: nothing is looked up, so the menu may check what is typed every frame.
+pub fn parse_target(s: &str) -> Result<Target, String> {
     let s = s.trim();
     if s.is_empty() {
         return Err("type an address, such as 192.168.1.20 or sam-pc:24642".into());
     }
     if let Ok(a) = s.parse::<SocketAddr>() {
-        return Ok(a);
+        return Ok(Target::At(a));
     }
     if let Ok(ip) = s.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, PORT));
+        return Ok(Target::At(SocketAddr::new(ip, PORT)));
     }
     if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
         && let Ok(ip) = inner.parse::<Ipv6Addr>()
     {
-        return Ok(SocketAddr::new(ip.into(), PORT));
+        return Ok(Target::At(SocketAddr::new(ip.into(), PORT)));
     }
-    let with_port = match s.rsplit_once(':') {
-        Some((_, p)) if p.parse::<u16>().is_ok() => s.to_string(),
-        Some(_) => return Err(format!("`{s}` isn't an address: the part after `:` must be a port number")),
-        None => format!("{s}:{PORT}"),
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(p) => (h, p),
+            Err(_) => return Err(format!("`{s}` isn't an address: the part after `:` must be a port number")),
+        },
+        None => (s, PORT),
     };
-    with_port
-        .to_socket_addrs()
-        .map_err(|e| format!("couldn't find `{s}`: {e}"))?
-        .next()
-        .ok_or_else(|| format!("couldn't find `{s}`"))
+    if !is_host_name(host) {
+        return Err(format!("`{s}` isn't an address yet: type a whole one, such as 192.168.1.20 or sam-pc:24642"));
+    }
+    Ok(Target::Name(format!("{host}:{port}")))
+}
+
+/// [`parse_target`], then [`Target::lookup`]: for the command line and threads of their own, never the frame thread.
+pub fn parse_address(s: &str) -> Result<SocketAddr, String> {
+    parse_target(s)?.lookup()
 }
 
 /// Query `addr` for its card, from a socket of this function's own, waiting up to `wait`.
@@ -593,6 +654,31 @@ mod tests {
         assert_eq!(parse_address("localhost:9").unwrap().port(), 9);
         assert!(parse_address("").is_err());
         assert!(parse_address("10.0.0.1:port").is_err());
+    }
+
+    /// The live v0.1.1 test's 1 fps (2026-11-29): the Sessions page checked what was typed every frame with a name
+    /// lookup, and a half-typed address such as `2` took 5.3 s to fail. Checking is syntax only now: every prefix of
+    /// a half-typed address (the keypad's, then; Paste's now) is checked without a lookup, and half-typed IPv4 is no
+    /// address at all.
+    #[test]
+    fn typed_text_is_checked_without_a_lookup() {
+        let at = |s: &str| Target::At(s.parse().unwrap());
+        assert_eq!(parse_target("192.168.1.20"), Ok(at("192.168.1.20:24642")));
+        assert_eq!(parse_target("[::1]:7"), Ok(at("[::1]:7")));
+        assert_eq!(parse_target("sam-pc"), Ok(Target::Name("sam-pc:24642".into())));
+        assert_eq!(parse_target("sam-pc.local:9"), Ok(Target::Name("sam-pc.local:9".into())));
+        for s in ["2", "19", "192.", "192.168.", "192.168.1", "1.2.3.4.5", "[", "[::", "-a", "a b", "a..b", "a:"] {
+            assert!(parse_target(s).is_err(), "{s}");
+        }
+        // Every prefix of an address, timed: none may wait on a lookup.
+        let keys = "192.0.2.126:24642";
+        let t = Instant::now();
+        for n in 0..=keys.len() {
+            let _ = parse_target(&keys[..n]);
+        }
+        assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+        assert_eq!(Target::Name("sam-pc:9".into()).to_string(), "sam-pc:9");
+        assert_eq!(at("10.0.0.1:5").lookup(), Ok("10.0.0.1:5".parse().unwrap()));
     }
 
     #[test]

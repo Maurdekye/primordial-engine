@@ -1,8 +1,9 @@
 //! The Gnomon's Sessions page (M2 F2, app.md 4.4): this domain and who may join it, Favourites and the LAN's domains
-//! with their live status, and Add address with a keypad. Drawn by pe-render's `page_list` (a `PageView`), fed from
+//! with their live status, and Join by address from what is pasted (the user removed the keypad, 2026-11-29: "we
+//! will build an in game keyboard eventually"). Drawn by pe-render's `page_list` (a `PageView`), fed from
 //! [`crate::browse`]; joins go to the session manager as `Want::JoinAddress`.
 //!
-//! - **Ids** are [`BASE`] and up, and the keypad's keys pe-render's `KEY_BASE` and up; the menu hands every press of
+//! - **Ids** are [`BASE`] and up; the menu hands every press of
 //!   one to [`SessionsPage::press`]. A row's buttons carry a **slot** that names its domain (its list and address) for
 //!   the page's life, not its place in the list, so a press after the list moved still names the domain the player
 //!   saw, and a Join's second press joins only that domain (@shader-reviewer's M2 on f4ac4171). The plain page's own buttons (Invite a friend, New session, Cancel) keep the menu's
@@ -14,12 +15,11 @@
 //! - **The image** is redrawn only when the spec changes (pe-render's cache): the listing's `version`, the typed text, a
 //!   message, a hover.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use pe_render::gnomon::{PageHit, PageView};
 use pe_render::menu::Button;
-use pe_render::page_list::{Field, KEY_BASE, KEYS, ListPage, ListSpec, Row, Section};
+use pe_render::page_list::{Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 use pe_world::components::Visibility;
 
@@ -31,6 +31,7 @@ const VIS: u32 = BASE + 1; // + Visibility::code()
 const ADD: u32 = BASE + 10;
 const JOIN_TYPED: u32 = BASE + 11;
 const CLEAR_TYPED: u32 = BASE + 12;
+const PASTE: u32 = BASE + 13;
 const FAV_JOIN: u32 = BASE + 0x100;
 const FAV_FORGET: u32 = BASE + 0x200;
 const LAN_JOIN: u32 = BASE + 0x300;
@@ -40,7 +41,7 @@ const LAST: u32 = BASE + 0x500;
 pub const MAX_ROWS: usize = 6;
 /// The slots a page hands out before it starts over (each list's ids span this many).
 const SLOTS: u32 = 0x100;
-/// The longest address typed.
+/// The longest address pasted.
 pub const MAX_TYPED: usize = 64;
 
 /// What the page reads each frame besides its own state.
@@ -61,8 +62,9 @@ pub struct Ctx<'a> {
 /// What a press asks the menu to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Join the domain at this address, its card carrying this key if one was saved.
-    Join(SocketAddr, Option<MemberKey>),
+    /// Join the domain at this address, its card carrying this key if one was saved. A name is looked up by the
+    /// session manager, off the frame thread.
+    Join(crate::address::Target, Option<MemberKey>),
     SetVisibility(Visibility),
     Favourite(Domain),
     AddFavourite(String),
@@ -121,7 +123,7 @@ impl Default for SessionsPage {
 
 /// Whether a press is the page's.
 pub fn owns(id: u32) -> bool {
-    (BASE..LAST).contains(&id) || (KEY_BASE..KEY_BASE + KEYS.len() as u32).contains(&id)
+    (BASE..LAST).contains(&id)
 }
 
 /// A ping as the page shows it: in buckets, so a round whose pings moved a little draws nothing new
@@ -277,7 +279,8 @@ impl SessionsPage {
             rows: lan_rows,
             empty: "Looking for domains on this network…".into(),
         });
-        let valid = crate::address::parse_address(&self.typed).is_ok() && !self.typed.is_empty();
+        // Syntax only, since this runs every frame: a lookup here took 5.3 s a frame in the live v0.1.1 test.
+        let valid = crate::address::parse_target(&self.typed).is_ok();
         let field = Field {
             label: "Join by address".into(),
             text: self.typed.clone(),
@@ -286,6 +289,7 @@ impl SessionsPage {
                 self.join_button(JOIN_TYPED, valid && !ctx.busy, false, now),
                 Button { id: ADD, label: "Save".into(), enabled: valid },
                 Button { id: CLEAR_TYPED, label: "Clear".into(), enabled: !self.typed.is_empty() },
+                Button { id: PASTE, label: "Paste".into(), enabled: true },
             ],
         };
         let mut lines = Vec::new();
@@ -295,7 +299,7 @@ impl SessionsPage {
         if let Some(m) = &self.message {
             lines.push(m.clone());
         }
-        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: true, lines }
+        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines }
     }
 
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
@@ -307,23 +311,13 @@ impl SessionsPage {
             None
         };
         match id {
-            k if (KEY_BASE..KEY_BASE + KEYS.len() as u32).contains(&k) => {
-                match KEYS[(k - KEY_BASE) as usize] {
-                    "⌫" => {
-                        self.typed.pop();
-                    }
-                    "Paste" => return Some(Action::Paste),
-                    key if self.typed.len() < MAX_TYPED => self.typed.push_str(key),
-                    _ => {}
-                }
-                None
-            }
+            PASTE => Some(Action::Paste),
             CLEAR_TYPED => {
                 self.typed.clear();
                 None
             }
             v if (VIS..VIS + 3).contains(&v) => Visibility::of_code(v - VIS).map(Action::SetVisibility),
-            JOIN_TYPED => match crate::address::parse_address(&self.typed) {
+            JOIN_TYPED => match crate::address::parse_target(&self.typed) {
                 Ok(a) if asked => Some(Action::Join(a, None)),
                 Ok(_) => ask_first(self),
                 Err(e) => {
@@ -342,7 +336,8 @@ impl SessionsPage {
                 {
                     return Some(Action::TrustKey(d.address, k));
                 }
-                let a = d.at.or_else(|| crate::address::parse_address(&d.address).ok())?;
+                let a =
+                    d.at.map(crate::address::Target::At).or_else(|| crate::address::parse_target(&d.address).ok())?;
                 Some(Action::Join(a, d.key))
             }
             i if (FAV_FORGET..FAV_FORGET + SLOTS).contains(&i) => self
@@ -355,7 +350,7 @@ impl SessionsPage {
                 if !asked {
                     return ask_first(self);
                 }
-                Some(Action::Join(d.at?, d.key))
+                Some(Action::Join(d.at?.into(), d.key))
             }
             i if (LAN_SAVE..LAN_SAVE + SLOTS).contains(&i) => {
                 self.lan.iter().find(|(s, _)| *s == i - LAN_SAVE).map(|(_, d)| Action::Favourite(d.clone()))
@@ -366,7 +361,26 @@ impl SessionsPage {
 
     /// Text pasted into the field: its first word that parses as an address, else nothing.
     pub fn paste(&mut self, text: &str) {
-        match text.split_whitespace().find(|w| crate::address::parse_address(w).is_ok()) {
+        use crate::address::{Target, parse_target};
+        let whole = text.trim();
+        // A clipboard of one word may be a bare name (`sam-pc`). In a sentence any word is a valid name, so take an
+        // IP address first, then a name with a port, then a dotted name.
+        let pick = if !whole.contains(char::is_whitespace) && parse_target(whole).is_ok() {
+            Some(whole)
+        } else {
+            let words: Vec<&str> = whole
+                .split_whitespace()
+                .map(|w| {
+                    w.trim_matches(|c| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>'))
+                        .trim_end_matches('.')
+                })
+                .collect();
+            let first = |keep: &dyn Fn(&str) -> bool| words.iter().copied().find(|w| keep(w));
+            first(&|w| matches!(parse_target(w), Ok(Target::At(_))))
+                .or_else(|| first(&|w| w.contains(':') && parse_target(w).is_ok()))
+                .or_else(|| first(&|w| w.contains('.') && parse_target(w).is_ok()))
+        };
+        match pick {
             Some(w) => self.typed = w.chars().take(MAX_TYPED).collect(),
             None => self.message = Some("The clipboard holds no address".into()),
         }
@@ -386,6 +400,10 @@ impl SessionsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(s: &str) -> crate::address::Target {
+        crate::address::Target::At(s.parse().unwrap())
+    }
 
     fn domain(addr: &str, joinable: bool) -> Domain {
         Domain {
@@ -418,23 +436,44 @@ mod tests {
         spec.sections.iter().flat_map(|s| &s.rows).flat_map(|r| &r.buttons).map(|b| (b.id, b.enabled)).collect()
     }
 
+    /// The live v0.1.1 test (2026-11-29): one digit on the keypad, and the page, built every frame, took 5.3 s a frame
+    /// in a name lookup of `2`. The keypad is gone, but Paste can still bring half an address: the page builds at once,
+    /// with Join off.
     #[test]
-    fn typing_an_address_on_the_keypad_then_joining_asks_first() {
-        let mut p = SessionsPage::default();
-        for k in ["1", "9", "2", ".", "1", "6", "8", ".", "1", ".", "2", "0", "0", "⌫"] {
-            let i = KEYS.iter().position(|x| *x == k).unwrap() as u32;
-            assert_eq!(p.press(KEY_BASE + i, 1_000), None);
+    fn a_half_typed_address_builds_the_page_without_a_lookup() {
+        let mut p = SessionsPage { typed: "2".into(), ..Default::default() };
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            let join = p.spec(&ctx(&Listing::default())).field.unwrap().buttons[0].clone();
+            assert!(!join.enabled, "`2` is no address yet");
         }
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        assert_eq!(p.press(JOIN_TYPED, 1_000), None, "Join does nothing for `2`");
+    }
+
+    #[test]
+    fn pasting_an_address_then_joining_asks_first() {
+        let mut p = SessionsPage::default();
+        let s = p.spec(&ctx(&Listing::default()));
+        assert!(!s.keypad, "no keypad (the user, 2026-11-29)");
+        let labels: Vec<String> = s.field.unwrap().buttons.into_iter().map(|b| b.label).collect();
+        assert_eq!(labels, ["Join", "Save", "Clear", "Paste"]);
+        assert_eq!(p.press(PASTE, 1_000), Some(Action::Paste));
+        p.paste("192.168.1.20");
         assert_eq!(p.typed(), "192.168.1.20");
         assert_eq!(p.press(JOIN_TYPED, 1_000), None, "the first press asks");
         assert_eq!(p.spec(&ctx(&Listing::default())).field.unwrap().buttons[0].label, "Press again");
-        assert_eq!(p.press(JOIN_TYPED, 1_005), Some(Action::Join("192.168.1.20:24642".parse().unwrap(), None)));
+        assert_eq!(p.press(JOIN_TYPED, 1_005), Some(Action::Join(at("192.168.1.20:24642"), None)));
         assert_eq!(p.press(JOIN_TYPED, 1_006), None, "asks again after a join");
         assert_eq!(p.press(JOIN_TYPED, 1_020), None, "10 s passed");
-        let paste = KEYS.iter().position(|x| *x == "Paste").unwrap() as u32;
-        assert_eq!(p.press(KEY_BASE + paste, 1_000), Some(Action::Paste));
         p.paste("join me at 10.0.0.7:5000 tonight");
-        assert_eq!(p.typed(), "10.0.0.7:5000");
+        assert_eq!(p.typed(), "10.0.0.7:5000", "in a sentence, the IP address, not the first word");
+        p.paste("I'm at sam-pc.home:24642, see you.");
+        assert_eq!(p.typed(), "sam-pc.home:24642");
+        p.paste("  sam-pc\t\r\n");
+        assert_eq!(p.typed(), "sam-pc", "one word may be a bare name");
+        p.paste("no address here");
+        assert_eq!(p.typed(), "sam-pc", "nothing taken from a sentence without one");
     }
 
     #[test]
@@ -460,10 +499,7 @@ mod tests {
         assert_eq!(p.press(LAN_SAVE + 2, 1_000), Some(Action::Favourite(l.lan[1].clone())));
         assert_eq!(p.press(FAV_FORGET, 1_000), Some(Action::Forget("10.0.0.1:24642".into())));
         assert_eq!(p.press(LAN_JOIN + 2, 1_000), None);
-        assert_eq!(
-            p.press(LAN_JOIN + 2, 1_001),
-            Some(Action::Join("10.0.0.3:24642".parse().unwrap(), Some(MemberKey([3; 32]))))
-        );
+        assert_eq!(p.press(LAN_JOIN + 2, 1_001), Some(Action::Join(at("10.0.0.3:24642"), Some(MemberKey([3; 32])))));
     }
 
     /// A domain that appears in between Join's two presses moves the rows, but the second press still names the
@@ -483,7 +519,7 @@ mod tests {
         assert_eq!(s.sections[2].rows[1].buttons[0].label, "Press again", "the asked domain still says so");
         assert_eq!(
             p.press(join, 1_001),
-            Some(Action::Join("10.0.0.5:24642".parse().unwrap(), Some(MemberKey([3; 32])))),
+            Some(Action::Join(at("10.0.0.5:24642"), Some(MemberKey([3; 32])))),
             "the domain first named, not row 0's"
         );
         // Gone from the list: a press of its slot does nothing.
@@ -532,6 +568,6 @@ mod tests {
         for b in s.field.unwrap().buttons {
             assert!(owns(b.id));
         }
-        assert!(owns(KEY_BASE) && owns(KEY_BASE + KEYS.len() as u32 - 1) && !owns(KEY_BASE + KEYS.len() as u32));
+        assert!(!owns(pe_render::page_list::KEY_BASE), "no keypad");
     }
 }

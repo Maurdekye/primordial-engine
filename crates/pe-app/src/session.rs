@@ -767,7 +767,7 @@ pub enum Want {
     /// Join the domain at this address (M2, `crate::address`): its status card is asked first, from the running session,
     /// so an address that doesn't answer, or can't be joined, leaves this machine where it is. With a favourite's
     /// saved key, the card must carry it.
-    JoinAddress(std::net::SocketAddr, Option<MemberKey>),
+    JoinAddress(crate::address::Target, Option<MemberKey>),
     /// Stop a swap under way: a join's waits until it says it is ready, or a leave's wait.
     Cancel,
     /// End the run: leave the session, or stop a join, and end the manager.
@@ -972,8 +972,17 @@ fn manage(
             Want::New => Start::Open,
             Want::Builtins => Start::Builtins,
             Want::Join(invite) => Start::Join(invite),
-            Want::JoinAddress(addr, pinned) => {
+            Want::JoinAddress(target, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
+                // A name is looked up here, on the manager's thread, never the frame's.
+                let addr = match target.lookup() {
+                    Ok(a) => a,
+                    Err(why) => {
+                        crate::out!("address: couldn't join {target}: {why}");
+                        set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                        continue;
+                    }
+                };
                 match crate::address::resolve(addr, pinned) {
                     Ok((invite, _)) if mine == Some(MemberKey(invite.key)) => {
                         set_view(view, |v| v.failure = Some(format!("{addr} is this machine's own domain")));
@@ -1331,7 +1340,7 @@ mod tests {
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
         assert!(crate::address::query(at_a, Duration::from_millis(500)).is_err(), "Invite-only answers nothing");
-        assert!(ask.ask(Want::JoinAddress(at_a, None)));
+        assert!(ask.ask(Want::JoinAddress(at_a.into(), None)));
         assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
         assert!(v.failure.as_deref().is_some_and(|f| f.contains("nothing answered")), "{:?}", v.failure);
@@ -1355,7 +1364,7 @@ mod tests {
         );
         let found = crate::address::query(at_a, Duration::from_secs(1)).expect("A's card");
         assert_eq!((found.card.key, found.card.players, found.card.not_joinable.clone()), (a_key.0, 1, None));
-        assert!(ask.ask(Want::JoinAddress(at_a, Some(a_key))));
+        assert!(ask.ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         assert!(
             until(Duration::from_secs(60), || {
                 let v = ask.view();
@@ -1444,7 +1453,7 @@ mod tests {
             access.status()
         );
         let (md, kept_d) = player(74);
-        assert!(md.asker().ask(Want::JoinAddress(at_a, Some(a_key))));
+        assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         joined(&md.asker(), "D");
         assert!(
             until(Duration::from_secs(10), || {

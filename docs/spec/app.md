@@ -1219,10 +1219,13 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   the new key and joins with it pinned.
 - **On this network:** the domains that answered the LAN broadcast within the last 10 s (not this machine's own, not
   ones already in Favourites), sorted by label. Join and Save.
-- **Join by address:** a field with a keypad below it (digits, `.`, `:`, `[`, `]`, backspace, Paste; VR has no
-  keyboard, and the window gives the menu no typed text yet, so the desktop uses the keypad with the mouse, or the
-  console's `join <address>`), then Join, Save and Clear. Paste takes the first word on the clipboard (or in
-  `friend-test/paste.txt`) that reads as an address.
+- **Join by address:** a field filled by Paste, then Join, Save, Clear and Paste. There is no keypad (the user,
+  2026-11-29: "remove the digit input pad for connecting to an address in sessions, we will build an in game keyboard
+  eventually"); the console's `join <address>` also works. Paste takes the first word on the clipboard (or in
+  `friend-test/paste.txt`) that reads as an address. The field is checked by syntax only, every frame (an IP address
+  and port, or a host name and port: `address::parse_target`); a name is looked up only when Join is pressed, by the
+  session manager's thread, never the frame's. In the live v0.1.1 test, a lookup per frame of a half-typed `2` took
+  5.3 s a frame.
 - **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
   a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
   under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per

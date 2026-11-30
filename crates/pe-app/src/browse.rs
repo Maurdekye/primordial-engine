@@ -271,7 +271,7 @@ impl Browser {
 
     /// Add an address the player typed as a favourite, before any answer (its label is the address until one comes).
     pub fn add(&self, address: &str) -> Result<(), String> {
-        parse_address(address)?;
+        crate::address::parse_target(address)?;
         let mut f = self.favourites.lock().unwrap_or_else(|e| e.into_inner());
         if !f.list.iter().any(|x| x.address == address.trim()) {
             f.put(Favourite { address: address.trim().into(), label: address.trim().into(), key: None });

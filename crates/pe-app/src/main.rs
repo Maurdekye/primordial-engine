@@ -383,7 +383,7 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                         match pe_app::address::parse_address(arg) {
                             Ok(a) => {
                                 pe_app::out!("address: asking {a}…");
-                                asker.ask(Want::JoinAddress(a, None));
+                                asker.ask(Want::JoinAddress(a.into(), None));
                             }
                             Err(e) => pe_app::err!("pe-app: `join` takes an invite (pe1:…) or an address: {e}"),
                         }
