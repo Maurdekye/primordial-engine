@@ -193,6 +193,12 @@ impl ModuleInbox {
         let own = own_components(&held.manifest, v)?;
         let tag = tag_desc(v);
         let mut registry = pe_world::components::engine_registry();
+        // `pe.Player` is registered only in worlds that give members bodies (pe-world `register_player`), so the
+        // first branch's registry lacks it; without it every script that reads players was refused here as "the
+        // layout differs" (tower step C).
+        registry
+            .register_engine(<pe_world::components::Player as pe_sim::Component>::desc())
+            .map_err(|e| format!("component pe.Player: {e}"))?;
         for c in own.iter().chain([&tag]) {
             registry.register(c.clone()).map_err(|e| format!("component {}: {e}", c.name()))?;
         }

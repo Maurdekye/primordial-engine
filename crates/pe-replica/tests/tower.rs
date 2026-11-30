@@ -19,7 +19,7 @@ const LINE: LineId = LineId(pe_seams::Hash([9; 32]));
 /// A physics world built from the tower world with `kind` standing, its tower's pieces, and the cannonball template's
 /// id when `with_ball`.
 fn build(kind: Kind, workers: i32, with_ball: bool) -> (PhysicsWorld, Vec<ObjectId>, Option<ObjectId>) {
-    let world = tower_on(LINE, 3, BlobStore::default(), Pos::ORIGIN, kind);
+    let world = tower_on(LINE, 3, BlobStore::default(), Pos::ORIGIN, Some(kind));
     let standing = find(&world, names::TOWER).expect("the tower");
     let ball = find(&world, names::CANNONBALL).expect("the cannonball template");
     let snap = world.snapshot(world.frame());

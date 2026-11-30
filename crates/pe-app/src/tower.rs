@@ -333,13 +333,7 @@ mod tests {
 
     fn tower(me: MemberKey) -> (pe_world::World, Arc<WorldSnapshot>) {
         let line = LineId(Hash([7; 32]));
-        let mut w = pe_world::preset::tower_on(
-            line,
-            5,
-            pe_world::BlobStore::default(),
-            Pos::ORIGIN,
-            pe_world::preset::tower::Kind::Jenga,
-        );
+        let mut w = pe_world::preset::tower_on(line, 5, pe_world::BlobStore::default(), Pos::ORIGIN, None);
         w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
         w.set_frame(Frame(4));
         let snap = w.snapshot(Frame(4));
@@ -417,13 +411,7 @@ mod tests {
             use pe_seams::test_util::{EntryBuilder, TestKeys};
             let keys = TestKeys::new(3, 2);
             let line = LineId(Hash([7; 32]));
-            let mut w = pe_world::preset::tower_on(
-                line,
-                5,
-                pe_world::BlobStore::default(),
-                Pos::ORIGIN,
-                pe_world::preset::tower::Kind::Jenga,
-            );
+            let mut w = pe_world::preset::tower_on(line, 5, pe_world::BlobStore::default(), Pos::ORIGIN, None);
             w.set_member(keys.key(0), pe_world::perm::EDIT | pe_world::perm::ADMIN);
             w.set_member(keys.key(1), pe_world::perm::EDIT);
             let (a, b) = (EntryBuilder::on_line(&keys, 0, line), EntryBuilder::on_line(&keys, 1, line));

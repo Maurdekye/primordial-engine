@@ -18,7 +18,6 @@ use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::world_api::{ApplyOpts, Mode, Status, WorldApi};
 use pe_seams::{Class, Frame, Hash, LineId, Outcome, Pos};
 use pe_world::edit::{Actor, AssetTarget, Op, Transaction};
-use pe_world::preset::tower::Kind;
 use pe_world::{BlobStore, WorldSnapshot, perm};
 
 const LINE: LineId = LineId(Hash([7; 32]));
@@ -41,7 +40,7 @@ fn both_phases_are_accepted_with_the_game_script_built_for_real() {
 fn run() {
     let keys = TestKeys::new(3, 2);
     let me = keys.key(0);
-    let mut w = pe_world::preset::tower_on(LINE, 5, BlobStore::default(), Pos::ORIGIN, Kind::Jenga);
+    let mut w = pe_world::preset::tower_on(LINE, 5, BlobStore::default(), Pos::ORIGIN, None);
     w.set_member(me, perm::EDIT | perm::ADMIN);
     w.set_member(keys.key(1), perm::EDIT);
     let config = BuildConfig {

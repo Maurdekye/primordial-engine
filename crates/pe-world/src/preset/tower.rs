@@ -10,8 +10,8 @@
 //!   (pe-replica's `VOID_DEPTH`, 30 m).
 //! - **The towers** ([`Kind`]): a jenga stack, scaffolding (platforms on corner beams) and a crate pyramid. Every
 //!   piece a player may stand on weighs at least the mover's `heavy_mass` (40 kg, pe-physics `PLAYER`), or the player
-//!   shoves it instead of standing on it. One tower stands on the base; all three, and a cannonball, are templates in
-//!   a parked template folder ([`crate::templates`]), so world logic can copy the one a round needs.
+//!   shoves it instead of standing on it. The base starts empty: all three towers, and a cannonball, are templates
+//!   in a parked template folder ([`crate::templates`]), and each round's world logic copies its tower onto the base.
 //!
 //! **Deterministic on every machine:** the layout is constants and `+ - * /` on f64, no trigonometry.
 
@@ -268,12 +268,12 @@ fn lamp(intensity: f32, range: f32, rgb: [f32; 3]) -> Row {
 }
 
 /// The world's creates, under the world root `root` (new index 0, at the origin) and as new roots: the lobby, the
-/// arena, the tower `standing` on the base, then the template folder at `parked` and the settings root at the
+/// arena, the tower `standing` on the base (if any), then the template folder at `parked` and the settings root at the
 /// origin. Returns nothing; `create` makes one object and returns its new index.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ops(
     root: Target,
-    standing: Kind,
+    standing: Option<Kind>,
     origin_parked: (pe_core::Pos, pe_core::Pos),
     blobs: &BlobStore,
     used: &mut Vec<BlobRef>,
@@ -325,7 +325,9 @@ pub(super) fn ops(
     rows.extend(static_box(BASE_HALF));
     let base = create(ops, root, rows);
     let base_top = f64::from(BASE_HALF[1]);
-    tower(standing, names::TOWER, [0.0, base_top, 0.0], Target::New(base), blobs, used, ops, create);
+    if let Some(kind) = standing {
+        tower(kind, names::TOWER, [0.0, base_top, 0.0], Target::New(base), blobs, used, ops, create);
+    }
     create(
         ops,
         Target::New(base),

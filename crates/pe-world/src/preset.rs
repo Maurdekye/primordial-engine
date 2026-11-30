@@ -124,7 +124,7 @@ pub enum Preset {
     /// A home domain ([`home::home_on`]): its content is given beside the session ([`m1_session_with`]), and the
     /// frame-0 root covers it.
     Home,
-    /// The tower-and-cannon game ([`tower_on`]), with the jenga tower standing.
+    /// The tower-and-cannon game ([`tower_on`]), its base empty: each round copies the picked tower onto it.
     Tower,
 }
 
@@ -181,7 +181,7 @@ pub fn m1_session_with(
     let mut w = match s.preset {
         Preset::BallPit { balls } => ball_pit_on(s.line, s.seed, blobs, s.origin, balls),
         Preset::Plane => plane_on(s.line, s.seed, blobs, s.origin),
-        Preset::Tower => tower_on(s.line, s.seed, blobs, s.origin, tower::Kind::Jenga),
+        Preset::Tower => tower_on(s.line, s.seed, blobs, s.origin, None),
         Preset::Home => {
             let empty = crate::content::Content::default();
             home::home_on(s.line, s.seed, blobs, s.origin, home.unwrap_or(&empty)).map_err(SessionError::Home)?.world
@@ -330,14 +330,14 @@ pub fn plane_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World
     w
 }
 
-/// The tower-and-cannon game's world ([`tower`]): its lobby, arena and template folder, with the `standing` tower on
-/// the base. Each member gets a player body, and the world carries its `Limits` row, as on [`plane_on`]. One genesis
+/// The tower-and-cannon game's world ([`tower`]): its lobby, arena and template folder, and the `standing` tower on
+/// the base if one is given (the game's world has none: each round copies its tower there; tests stand one). Each member gets a player body, and the world carries its `Limits` row, as on [`plane_on`]. One genesis
 /// transaction by world logic, with the M1 marker. Deterministic: the same arguments give the same world and root on
 /// every machine. `seed` only seeds the ids' chain.
 ///
 /// # Panics
 /// As [`plane_on`].
-pub fn tower_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, standing: tower::Kind) -> World {
+pub fn tower_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, standing: Option<tower::Kind>) -> World {
     assert_ne!(line, LineId::origin(), "an M1 world is never on the origin's line");
     let mut w = World::new(seed, blobs.clone());
     w.set_origin(origin);

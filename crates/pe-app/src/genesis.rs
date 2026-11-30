@@ -81,11 +81,11 @@ pub const PLANE_VERSION: u32 = 6;
 /// `Access` row at LAN and VPN (join by address only, 11-29).
 pub const HOME: &str = "home";
 pub const HOME_VERSION: u32 = 2;
-/// The tower-and-cannon game (pe-world `preset::tower_on`, the user's second test world), with the jenga tower
-/// standing. Its record carries no balls. 2: the settings root carries an `Access` row at LAN and VPN (join by
-/// address only, 11-29).
+/// The tower-and-cannon game (pe-world `preset::tower_on`, the user's second test world). Its record carries no balls.
+/// 2: the settings root carries an `Access` row at LAN and VPN (join by address only, 11-29). 3: the base starts
+/// empty, since each round's world logic copies its tower there (tower step C, 11-30).
 pub const TOWER: &str = "tower";
-pub const TOWER_VERSION: u32 = 2;
+pub const TOWER_VERSION: u32 = 3;
 /// Bounds a record keeps: `decode` refuses bytes past them, and `ball_pit` refuses values past them, so a record A
 /// sends is one B can read.
 const MAX_BUILD: usize = 256;

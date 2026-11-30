@@ -100,14 +100,11 @@ fn the_world_has_its_lobby_arena_and_templates_and_the_members_stand_in_the_lobb
         let label = format!("{}{}", names::PEDESTAL_PREFIX, kind.name());
         assert!(find(&w, &label).is_some(), "{label} is missing");
     }
-    // The jenga tower stands on the base, its pieces live; the base's top is at the origin's height.
+    // The base is empty (each round's world logic copies its tower onto it); its top is at the origin's height.
     let base = find(&w, names::BASE).expect("the base");
     assert!((y(&w, base) - BASE_AT[1]).abs() < 1e-9 && (BASE_AT[1] + f64::from(BASE_HALF[1])).abs() < 1e-9);
-    let standing = find(&w, names::TOWER).expect("the tower");
-    let live: Vec<_> = subtree(&w, standing).into_iter().filter(|&id| w.store().get::<Body>(id).is_some()).collect();
-    assert_eq!(live.len(), tower::pieces(Kind::Jenga).len());
+    assert!(find(&w, names::TOWER).is_none(), "no tower stands on the base until a round copies one there");
     let physical = w.physical();
-    assert!(live.iter().all(|id| physical.contains(id) && !w.inert(*id)));
     // The template folder holds the three towers and the cannonball, inert and parked below the void.
     let folder = find(&w, names::TEMPLATES).expect("the template folder");
     assert!(y(&w, folder) < -40.0);
@@ -125,4 +122,41 @@ fn the_world_has_its_lobby_arena_and_templates_and_the_members_stand_in_the_lobb
         );
     }
     assert_eq!(w.players().len(), 4);
+}
+
+/// The game script places things by constants relative to the game root (it reads no names): they must be the
+/// preset's. Each is read out of the script's source, so a change to the preset that the script misses fails here.
+#[test]
+fn the_game_scripts_places_are_the_presets() {
+    let script = tower::SCRIPT;
+    let consts = |name: &str| -> Vec<f64> {
+        let line = script.lines().find(|l| l.contains(&format!("const {name}:"))).unwrap_or_else(|| panic!("{name}"));
+        let value = line.split('=').nth(1).expect("a value");
+        value
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .filter(|t| !t.is_empty() && t.parse::<f64>().is_ok())
+            .map(|t| t.parse().unwrap())
+            .collect()
+    };
+    let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    let base_top = [BASE_AT[0], BASE_AT[1] + f64::from(BASE_HALF[1]), BASE_AT[2]];
+    assert!(near(&consts("BASE_TOP"), &base_top), "BASE_TOP");
+    assert!(near(&consts("BASE_HALF_XZ"), &[f64::from(BASE_HALF[0])]), "BASE_HALF_XZ");
+    assert!((f64::from(BASE_HALF[0]) - f64::from(BASE_HALF[2])).abs() < 1e-9, "the base is square");
+    let tops: Vec<f64> = Kind::ALL.iter().map(|&k| tower::height(k)).collect();
+    assert!(near(&consts("TOWER_TOP"), &tops), "TOWER_TOP");
+    let grids: Vec<f64> = Kind::ALL.iter().map(|&k| tower::seats(k)[3][0]).collect();
+    assert!(near(&consts("SEAT_GRID"), &grids), "SEAT_GRID");
+    let start = tower::START_AT;
+    assert!(near(&consts("START_CAP"), &[start[0], start[1] + 0.55, start[2]]), "START_CAP: the cap's centre");
+    let peds: Vec<f64> = tower::PEDESTAL_X.iter().flat_map(|&x| [x, 0.9, -1.0]).collect();
+    assert!(near(&consts("PEDESTALS"), &peds), "PEDESTALS: each pedestal's top");
+    let deck_top = tower::DECK_AT[1] + f64::from(tower::DECK_HALF[1]);
+    let stand = consts("DECK_STAND");
+    assert!(
+        (stand[1] - deck_top).abs() < 1e-6 && (stand[2] - tower::DECK_AT[2]).abs() <= f64::from(tower::DECK_HALF[2])
+    );
+    let lx = [LOBBY_AT[0] - f64::from(LOBBY_HALF[0]), LOBBY_AT[0] + f64::from(LOBBY_HALF[0])];
+    let lz = [LOBBY_AT[2] - f64::from(LOBBY_HALF[2]), LOBBY_AT[2] + f64::from(LOBBY_HALF[2])];
+    assert!(near(&consts("LOBBY_X"), &lx) && near(&consts("LOBBY_Z"), &lz), "the lobby floor");
 }
