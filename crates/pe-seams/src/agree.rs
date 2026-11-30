@@ -349,9 +349,9 @@ pub enum AgreeEvent {
         at: Frame,
     },
     /// (S3 v1.15; package.rs.) A merge entry `M` became final and S3 decided it: every member reports the same
-    /// outcome for the same entry. `final_frame` is `F_M`, the frame of the final cut that first includes `M`; the
-    /// merge applies at `A = F_M + D` (pe-diverge and pe-app compute `D` and order the merges by `A`, a predecessor
-    /// first). An `Accepted` package's intents are fetched by its id ([`Agreement::package`]).
+    /// outcome for the same entry. `final_frame` is `F_M`, the frame of the final cut that first includes `M`. An
+    /// `Accepted` merge lands at `A`, placed by `Ready` entries ([`AgreeEvent::Landed`], S3 v1.19), or fails
+    /// ([`AgreeEvent::MergeFailed`]). An `Accepted` package's intents are fetched by its id ([`Agreement::package`]).
     Merged {
         entry: EntryRef,
         package: crate::package::PackageId,
@@ -367,6 +367,25 @@ pub enum AgreeEvent {
     MergeLapsed {
         package: crate::package::PackageId,
         at: Frame,
+    },
+    /// (S3 v1.19; divergence.md 9.2, agreement.md 8a.3.) The accepted merge of `package` lands: `cut` is the first
+    /// final cut, in final order, whose heads give one `(M, x, root)` `q_E` distinct signers of the electorate frozen
+    /// at `M`'s epoch, and at which the current voters whose heads carry that `Ready` form the current quorum (the
+    /// highest such `x` if several do). `A` is `cut.frame`, and the landing is the first thing at `A`: queued after
+    /// the cut's `Merged` events and before any later cut's, so with a `Branch` at the same frame the driver installs
+    /// `S_A` first (divergence.md 9.3, r12). The next accepted merge's landing opens at this cut.
+    Landed {
+        package: crate::package::PackageId,
+        x: CutRef,
+        root: Hash,
+        cut: CutRef,
+    },
+    /// (S3 v1.19; agreement.md 8a.3.) The accepted merge of `package` can't land, decided at `cut` alike at every
+    /// member. The next accepted merge's landing opens at this cut.
+    MergeFailed {
+        package: crate::package::PackageId,
+        cut: CutRef,
+        reason: crate::package::MergeFailure,
     },
     /// Play paused. Must never fire (P8): it is in the vocabulary so the harness can prove it never appears.
     Paused {
@@ -602,6 +621,36 @@ pub trait Agreement: EntrySource + Send {
     /// call; the driver calls it once per frame while it isn't leaving, and a refused submit is offered again later. A
     /// source with no silence rule keeps this default.
     fn take_protocol(&mut self) -> Option<Bytes> {
+        None
+    }
+
+    /// (S3 v1.19; divergence.md 9.2, agreement.md 8a.3.) The driver's merge pair for the pending merge `package` has
+    /// digest `root` at the grid cut `x` (a cut of [`Agreement::landing`]'s `grid`). The source decides what to sign:
+    /// the newest grid cut it has a digest for, and each older one inside the age limit that another electorate
+    /// member's final `Ready` names, each once, offered through [`Agreement::take_protocol`]. A digest for another
+    /// package, or for a cut that isn't a live grid cut, is ignored. A source without merges keeps this default.
+    fn ready_root(&mut self, package: crate::package::PackageId, x: CutRef, root: Hash) {
+        let _ = (package, x, root);
+    }
+
+    /// (S3 v1.19.) The driver restarted its pair for `package` (a rung-1 or rung-2 repair, or a `ReadyMismatch`):
+    /// the digests given so far are dropped and nothing more is signed until new ones come. `Ready` entries already
+    /// signed stay as they are.
+    fn ready_reset(&mut self, package: &crate::package::PackageId) {
+        let _ = package;
+    }
+
+    /// (S3 v1.19.) The pending merge whose landing is open, as this member's final log has it, or `None`.
+    fn landing(&self) -> Option<crate::package::LandingView> {
+        None
+    }
+
+    /// (S3 v1.19; divergence.md 9.2, @design-reviewer's L1.) The landing `cut` would place if it became the next final
+    /// cut after this member's final cut, as `(package, x, root)`; `None` if it wouldn't, or if `cut` isn't a child
+    /// of the final cut whose entries this member holds. Under two-chain finality a voter votes on a cut whose parent
+    /// is only certified; if that parent would place `A`, the voter roots the cut with `S_A` applied.
+    fn would_land(&self, cut: &Cut) -> Option<(crate::package::PackageId, CutRef, Hash)> {
+        let _ = cut;
         None
     }
 

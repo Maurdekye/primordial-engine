@@ -50,12 +50,17 @@ pub struct EpochStart {
     pub total: u64,
     /// (S3 v1.17.) The packages accepted within the window at E: each id, its segment's hash and `F_M`, by id.
     pub merged: Vec<(pe_seams::package::PackageId, Hash, Frame)>,
+    /// (S3 v1.19, start v5.) The landing rules' state at E: the grid, the landing queue with its counted `Ready`
+    /// signatures, and the previous verdict's height (no own digests).
+    pub landings: crate::ready::Landings,
 }
 
 /// Most checkpoint rows in a start record: one per second of a 10-minute window, plus the reconfiguring cuts in it.
 pub const MAX_CHECKPOINTS: usize = 4096;
 /// Most accepted packages in a start record.
 pub const MAX_MERGED: usize = 1024;
+/// Most grid cuts, signature rows, or differing cuts of one merge in a start record.
+pub const MAX_GRID: usize = 4096;
 
 /// Why a start is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]

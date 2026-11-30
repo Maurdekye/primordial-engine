@@ -301,8 +301,9 @@ impl W {
 /// The tag a start record begins with, and its version.
 const START_TAG: &[u8] = b"pe.agree.start";
 /// 2 (S3 v1.14): the keys awaiting departure follow `final_high`. 3 (S3 v1.16): the non-voters. 4 (S3 v1.17): the
-/// merge records (checkpoints, the running byte count at E, the accepted packages).
-const START_VERSION: u8 = 4;
+/// merge records (checkpoints, the running byte count at E, the accepted packages). 5 (S3 v1.19): the landing rules'
+/// state (grid cuts, the landing queue, the previous verdict).
+const START_VERSION: u8 = 5;
 
 /// A joiner's start record ([`crate::epoch::EpochStart`]): tag, version, the epoch, the certificate (count, then each
 /// block as a proposal encodes it, and its certificate), the members, the governance state, the head entries and the
@@ -365,6 +366,7 @@ pub fn encode_start(s: &crate::epoch::EpochStart) -> Vec<u8> {
         w.b32(&seg.0);
         w.u64(f.0);
     }
+    w.landings(&s.landings);
     w.0
 }
 
@@ -427,6 +429,7 @@ pub fn decode_start(bytes: &[u8]) -> Result<crate::epoch::EpochStart, DecodeErro
     for _ in 0..n {
         merged.push((PackageId(r.hash()?), r.hash()?, Frame(r.u64()?)));
     }
+    let landings = r.landings()?;
     // Sorted, distinct, members only, and at least one voter left: else no core could run. Rows by height, packages
     // by id.
     if !r.0.is_empty()
@@ -450,7 +453,124 @@ pub fn decode_start(bytes: &[u8]) -> Result<crate::epoch::EpochStart, DecodeErro
         checkpoints,
         total,
         merged,
+        landings,
     })
+}
+
+impl W {
+    fn cut_ref(&mut self, c: &CutRef) {
+        self.b32(&c.line.0.0);
+        self.u64(c.height);
+        self.u64(c.frame.0);
+    }
+
+    fn keys(&mut self, ks: &[MemberKey]) {
+        assert!(ks.len() <= MAX_SIGNERS, "{} keys, over MAX_SIGNERS", ks.len());
+        self.u32(ks.len() as u32);
+        for k in ks {
+            self.b32(&k.0);
+        }
+    }
+
+    /// The landing rules' state (start v5): the grid, the queue, the previous verdict. Own digests stay local.
+    fn landings(&mut self, l: &crate::ready::Landings) {
+        use crate::epoch::{MAX_GRID, MAX_MERGED};
+        self.u64(l.g);
+        self.u64(l.last_verdict);
+        assert!(l.grid.len() <= MAX_GRID && l.queue.len() <= MAX_MERGED, "landing state over its bounds");
+        self.u32(l.grid.len() as u32);
+        for c in &l.grid {
+            self.u64(c.g);
+            self.cut_ref(&c.cut);
+        }
+        self.u32(l.queue.len() as u32);
+        for p in &l.queue {
+            self.b32(&p.package.0.0);
+            self.cut_ref(&p.m_cut);
+            self.keys(&p.electorate);
+            assert!(p.sigs.len() <= MAX_GRID && p.cuts.len() <= MAX_GRID && p.run.len() <= MAX_GRID);
+            self.u32(p.sigs.len() as u32);
+            for ((g, root), ks) in &p.sigs {
+                self.u64(*g);
+                self.b32(&root.0);
+                self.keys(&ks.iter().copied().collect::<Vec<_>>());
+            }
+            self.u32(p.cuts.len() as u32);
+            for (g, c) in &p.cuts {
+                self.u64(*g);
+                self.cut_ref(c);
+            }
+            self.keys(&p.equivocators.iter().copied().collect::<Vec<_>>());
+            self.u32(p.run.len() as u32);
+            for c in &p.run {
+                self.cut_ref(c);
+            }
+        }
+    }
+}
+
+impl R<'_> {
+    fn cut_ref(&mut self) -> Result<CutRef, DecodeError> {
+        Ok(CutRef { line: LineId(self.hash()?), height: self.u64()?, frame: Frame(self.u64()?) })
+    }
+
+    fn keys(&mut self) -> Result<Vec<MemberKey>, DecodeError> {
+        let n = self.count(MAX_SIGNERS)?;
+        (0..n).map(|_| Ok(MemberKey(self.b32()?))).collect()
+    }
+
+    /// [`W::landings`]'s inverse; the record's age limit is the joiner's own (consensus-hashed).
+    fn landings(&mut self) -> Result<crate::ready::Landings, DecodeError> {
+        use crate::epoch::{MAX_GRID, MAX_MERGED};
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+        let g = self.u64()?;
+        let last_verdict = self.u64()?;
+        let n = self.count(MAX_GRID)?;
+        let mut grid = VecDeque::with_capacity(n);
+        for _ in 0..n {
+            grid.push_back(crate::ready::GridCut { g: self.u64()?, cut: self.cut_ref()? });
+        }
+        let n = self.count(MAX_MERGED)?;
+        let mut queue = VecDeque::with_capacity(n);
+        for _ in 0..n {
+            let package = PackageId(self.hash()?);
+            let m_cut = self.cut_ref()?;
+            let electorate = self.keys()?;
+            let mut sigs = BTreeMap::new();
+            let mut by_key: BTreeMap<MemberKey, BTreeMap<u64, Hash>> = BTreeMap::new();
+            for _ in 0..self.count(MAX_GRID)? {
+                let (gx, root) = (self.u64()?, self.hash()?);
+                let ks: BTreeSet<MemberKey> = self.keys()?.into_iter().collect();
+                for k in &ks {
+                    by_key.entry(*k).or_default().insert(gx, root);
+                }
+                sigs.insert((gx, root), ks);
+            }
+            let mut cuts = BTreeMap::new();
+            for _ in 0..self.count(MAX_GRID)? {
+                cuts.insert(self.u64()?, self.cut_ref()?);
+            }
+            let equivocators = self.keys()?.into_iter().collect();
+            let mut run = Vec::new();
+            for _ in 0..self.count(MAX_GRID)? {
+                run.push(self.cut_ref()?);
+            }
+            if electorate.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(DecodeError);
+            }
+            queue.push_back(crate::ready::Pending {
+                package,
+                m_cut,
+                electorate,
+                sigs,
+                by_key,
+                cuts,
+                equivocators,
+                run,
+            });
+        }
+        Ok(crate::ready::Landings::restore(0, g, grid, queue, last_verdict))
+    }
 }
 
 pub fn encode(m: &Wire) -> Vec<u8> {
@@ -802,7 +922,49 @@ mod tests {
             checkpoints: vec![(0, Frame(0), 0), (4, Frame(60), 900)],
             total: 900,
             merged: vec![(PackageId(Hash::of("p", b"")), Hash::of("s", b""), Frame(60))],
+            landings: start_landings(),
         }
+    }
+
+    /// A landing state with one grid cut signed by two keys, an equivocator and a differing run (start v5). Its age
+    /// is 0, as a decoded record's is (the joiner sets its own).
+    fn start_landings() -> crate::ready::Landings {
+        use pe_seams::agree::CutRef;
+        let line = pe_seams::LineId::origin();
+        let at = |h: u64| CutRef { line, height: h, frame: Frame(h * 60) };
+        let mut l = crate::ready::Landings::new(0);
+        l.on_cut(&at(1), Frame(0), 60);
+        l.accept(
+            PackageId(Hash::of("p", b"")),
+            at(1),
+            vec![MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32])],
+        );
+        l.on_cut(&at(2), Frame(60), 60);
+        let mut l = crate::ready::Landings::restore(5, l.g, l.grid.clone(), l.queue.clone(), 0);
+        l.on_cut(&at(3), Frame(120), 60);
+        let r = |root: u8| pe_seams::package::ReadyPayload {
+            package: PackageId(Hash::of("p", b"")),
+            x: at(2),
+            root: Hash([root; 32]),
+        };
+        let voters = [MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32])];
+        l.ready(MemberKey([1; 32]), &r(7), &at(3), &voters).unwrap();
+        l.ready(MemberKey([2; 32]), &r(7), &at(3), &voters).unwrap();
+        l.ready(MemberKey([3; 32]), &r(7), &at(3), &voters).unwrap();
+        assert!(l.ready(MemberKey([3; 32]), &r(8), &at(3), &voters).is_err());
+        l.queue[0].run.push(at(1));
+        crate::ready::Landings::restore(0, l.g, l.grid.clone(), l.queue.clone(), 2)
+    }
+
+    #[test]
+    fn a_start_record_keeps_the_landing_state() {
+        let s = start_awaiting(0);
+        let got = decode_start(&encode_start(&s)).unwrap();
+        assert_eq!(got.landings, s.landings);
+        let p = &got.landings.queue[0];
+        assert_eq!(p.sigs.values().next().map(|k| k.len()), Some(2), "the equivocator's signature is gone");
+        assert_eq!(p.equivocators.len(), 1);
+        assert_eq!(p.by_key.len(), 2, "rebuilt from the signatures");
     }
 
     #[test]

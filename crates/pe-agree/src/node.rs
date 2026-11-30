@@ -37,7 +37,8 @@ use pe_seams::{
 use crate::codec::{self, MAX_FETCH, MAX_HOLDS, Wire};
 use crate::core::{self, Block, BlockId, Config as CoreConfig, Core, CoreEvent, CoreFault, Mutation, Qc, Timing, To};
 use pe_seams::package::{
-    MergeOutcome, MergePayload, MergeRefusal, OfferError, PackageId, SegmentId, SignedCommitment, SignedIntent,
+    LandingView, MergeOutcome, MergePayload, MergeRefusal, OfferError, PackageId, ReadyPayload, SegmentId,
+    SignedCommitment, SignedIntent,
 };
 
 /// The NoSignatureCheck mutation's verifier.
@@ -134,9 +135,28 @@ pub struct NodeConfig {
     /// (S3 v1.17; the coordinator's ruling C.) The most bytes of final entries from a merge's base to its final cut
     /// (each entry counts its payload plus 200): over it, `M` is refused (`HistoryBudget`). Must match.
     pub history_budget_bytes: u64,
+    /// (S3 v1.19; agreement.md 8a.3.) `R_ready`, seconds: a grid cut is the first final cut at or above each multiple
+    /// of this many seconds' frames, and a `Ready` names one. Members with different grids would never match.
+    pub ready_every_s: f64,
+    /// (S3 v1.19; the coordinator's ruling of 2026-11-28.) The age limit `N`, in grid steps: a `Ready` counts only if
+    /// the final cut that includes it is at most this many grid cuts past its `X`. [`NodeConfig::validate`] refuses
+    /// `ready_age * ready_every_s` at or above `keep_s` less [`READY_FETCH_MARGIN_S`].
+    pub ready_age: u32,
     /// A planted defect for the harness's mutation tests (feature `mutants` only).
     #[cfg(feature = "mutants")]
     pub mutation: Option<core::Mutation>,
+}
+
+/// (S3 v1.19.) The least time [`NodeConfig::validate`] leaves between the `Ready` age limit and `keep_s` for a
+/// catch-up's fetch and stepping, seconds [I]. The defaults leave 40 s (70 s kept, 30 s of age).
+pub const READY_FETCH_MARGIN_S: f64 = 30.0;
+
+/// A start configuration [`NodeConfig::validate`] refuses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConfigError {
+    /// `ready_age * ready_every_s` (`span_s`) is at or above `keep_s` less [`READY_FETCH_MARGIN_S`], or a `Ready`
+    /// setting is zero.
+    ReadyAge { span_s: f64, keep_s: f64 },
 }
 
 /// Who may sign a `Voter` entry (S3 v1.16; agreement.md 8, "Non-voters"). A promotion (`Voter{k, true}`) is any
@@ -199,6 +219,8 @@ impl NodeConfig {
             // [I] Above 8 members x 255 entries a second at 60 Hz x (600 s + the checkpoint's 1 s of rounding) x about
             // 264 bytes each (a 64-byte payload plus 200): about 324 MB.
             history_budget_bytes: 512 << 20,
+            ready_every_s: 1.0,
+            ready_age: 30,
             #[cfg(feature = "mutants")]
             mutation: None,
         }
@@ -255,6 +277,9 @@ impl NodeConfig {
             // Members with different windows or budgets reach different merge verdicts.
             merge_window_s,
             history_budget_bytes,
+            // Members with different grids or age limits count different `Ready` entries.
+            ready_every_s,
+            ready_age,
             // Local.
             cut_lag_s: _,
             cut_lag_floor_s: _,
@@ -287,7 +312,9 @@ impl NodeConfig {
         // verdicts, checkpoint cuts, Wire::FetchPackage and Wire::Package, holder hints on Progress, start v4.
         // v15: no new setting, but entries aren't relayed by default and a dead pair is bridged by RelayFor
         // (Wire::RelayFor, Wire::RelayRefused, Wire::Relayed; scale fix 5.1), a wire change.
-        let mut h = Hasher::new("pe.agree.consensus.v15");
+        // v16: ready_every_s and ready_age joined the set; `Ready` entries and the landing (S3 v1.19): grid cuts, the
+        // landing queue, start v5.
+        let mut h = Hasher::new("pe.agree.consensus.v16");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(pending_s.to_bits());
@@ -296,10 +323,30 @@ impl NodeConfig {
         h.write_u64(silence_s.to_bits());
         h.write_u64(*voter_rule as u64);
         h.write_u64(merge_window_s.to_bits()).write_u64(*history_budget_bytes);
+        h.write_u64(ready_every_s.to_bits()).write_u64(*ready_age as u64);
         h.write_u64(timing.cadence_ns as u64)
             .write_u64(timing.min_timeout_ns as u64)
             .write_u64(timing.max_timeout_ns as u64);
         h.finish()
+    }
+
+    /// (S3 v1.19; divergence.md 9.2.) Refuses a start configuration whose `Ready` age limit outlasts the kept final
+    /// log: a member catching up from a signed `X` fetches the final entries from `X` on from other members' memory
+    /// (`keep_s`), so `ready_age * ready_every_s` must stay below `keep_s` less the fetch margin. pe-app checks it
+    /// before it starts a node.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let span = self.ready_age as f64 * self.ready_every_s;
+        // Written as one positive test so that a NaN anywhere refuses.
+        let ok = self.ready_every_s > 0.0 && self.ready_age > 0 && span < self.keep_s - READY_FETCH_MARGIN_S;
+        if !ok {
+            return Err(ConfigError::ReadyAge { span_s: span, keep_s: self.keep_s });
+        }
+        Ok(())
+    }
+
+    /// The grid step for `Ready` at `rate` frames a second: at least 1.
+    pub fn ready_every(&self, rate: u32) -> u64 {
+        ((self.ready_every_s.max(0.0) * rate.max(1) as f64).round() as u64).max(1)
     }
 
     /// The cut grid at the world's frame rate: every cut's frame is a multiple of this many frames (at least 1). The
@@ -466,6 +513,8 @@ pub struct Node {
     checkpoints: BTreeMap<u64, (Frame, u64)>,
     /// The running byte count of effective final entries through the final cut (each its payload plus 200).
     final_total: u64,
+    /// (S3 v1.19; agreement.md 8a.3) Grid cuts, the landing queue and this member's own `Ready` signing.
+    pub(crate) landings: crate::ready::Landings,
     /// (S3 v1.17, Part 3) The driver's history pins: each key's first kept frame.
     pins: BTreeMap<Hash, Frame>,
     /// Trim passes (one per tick) that a pin stopped while the kept bytes were over `keep_bytes` (the coordinator's
@@ -638,6 +687,10 @@ pub struct Node {
     now: HostTime,
     present: Option<Frame>,
     rate_hz: u32,
+    /// Whether `tick` has run: until then `rate_hz` is a default, not the session's rate, so no final cut is
+    /// processed (the `Ready` grid, the merge window and the checkpoints count frames at the rate;
+    /// @chunks-reviewer's Low 1 on 4a-2).
+    ticked: bool,
 }
 
 const LATENESS_SAMPLES: usize = 256;
@@ -1059,6 +1112,13 @@ impl Node {
         node.checkpoints = start.checkpoints.iter().map(|(h, f, t)| (*h, (*f, *t))).collect();
         node.checkpoints.insert(node.final_heads.at.height, (node.final_heads.at.frame, start.total));
         node.final_total = start.total;
+        node.landings = crate::ready::Landings::restore(
+            node.cfg.ready_age as u64,
+            start.landings.g,
+            start.landings.grid,
+            start.landings.queue,
+            start.landings.last_verdict,
+        );
         for (id, seg, f) in start.merged {
             node.merged.insert(id, (seg, f));
             node.merged_segments.insert(seg, id);
@@ -1159,6 +1219,7 @@ impl Node {
             // Genesis (or a joiner's E) is a checkpoint (@fable-reviewer's fix 1).
             checkpoints: BTreeMap::from([(start_height, (start, 0))]),
             final_total: 0,
+            landings: crate::ready::Landings::new(cfg.ready_age as u64),
             pins: BTreeMap::new(),
             pinned_over_cap: 0,
             held_merges: BTreeMap::new(),
@@ -1218,6 +1279,7 @@ impl Node {
             now,
             present: None,
             rate_hz: 60,
+            ticked: false,
             cfg,
         }
     }
@@ -2287,6 +2349,9 @@ impl Node {
 
     /// Report the core's final blocks whose entries are all held, in order.
     fn finalize(&mut self) {
+        if !self.ticked {
+            return;
+        }
         while let Some((block, qc)) = self.final_queue.first().cloned() {
             let parent = self.final_heads.clone();
             let mut verdicts: Vec<(ChainKey, EntryRef, Verdict)> = Vec::new();
@@ -2577,6 +2642,13 @@ impl Node {
     /// is fetched unless held (rule 7's pre-fetch), from its author and from the members that hint they hold it.
     fn note_merge(&mut self, key: &ChainKey, id: &EntryRef) {
         let Some(e) = self.log.get(key, id) else { return };
+        if e.entry.author == self.me
+            && let Some(Some(r)) = ReadyPayload::of(e)
+        {
+            // Not offered again while it is pending; again if it goes late.
+            self.landings.own(&r, true);
+            return;
+        }
         let Some(Some(m)) = MergePayload::of(e) else { return };
         let c = m.commitment;
         let (author, seq) = (e.entry.author, e.entry.seq);
@@ -2832,6 +2904,68 @@ impl Node {
         }
     }
 
+    /// (Tests.) The highest certified cut, if its parent is this member's final cut: what a voter under two-chain
+    /// finality would ask `would_land` about.
+    #[cfg(test)]
+    pub(crate) fn certified_child_of_final(&self) -> Option<Cut> {
+        let b = self.core.block(&self.core.high_qc().block)?;
+        (b.parent == self.final_block).then(|| b.cut.clone())
+    }
+
+    /// The landing `cut` would place if it were the next final cut (S3's `would_land`): the final-cut path's rules
+    /// for `Ready` (the chain verdicts, the membership rules, then the landing rules) run on copies. `None` unless
+    /// `cut` is the child of this member's final cut and every entry it covers is held.
+    fn landing_at(&self, cut: &Cut) -> Option<(PackageId, CutRef, Hash)> {
+        // Before the first tick the grid's rate isn't known (as `finalize`; @chunks-reviewer's nit).
+        if !self.ticked {
+            return None;
+        }
+        let parent = &self.final_heads;
+        if cut.at.line != self.cfg.line || cut.at.height != parent.at.height + 1 || self.landings.queue.is_empty() {
+            return None;
+        }
+        if !self.final_queue.is_empty() {
+            return None;
+        }
+        let mut effective = Vec::new();
+        for h in &cut.heads {
+            let key = ChainKey { author: h.author, chain: h.chain };
+            let from = parent.heads.binary_search_by(|p| p.chain.cmp(&h.chain)).ok().map(|i| parent.heads[i].entry);
+            if from == Some(h.entry) {
+                continue;
+            }
+            let (v, _) =
+                self.log.judge(&key, from, h.entry, parent.at.frame, self.final_high.get(&key).copied()).ok()?;
+            for (id, v) in v {
+                if v == Verdict::Effective {
+                    effective.push(self.log.get(&key, &id)?.clone());
+                }
+            }
+        }
+        let mut tally = self.tally.clone();
+        let (effective, _) = self.membership_rules(effective, &mut Changes::default(), &mut tally);
+        let line = self.cfg.line;
+        let mut readies: Vec<(Place, MemberKey, ReadyPayload)> = effective
+            .iter()
+            .filter_map(|e| {
+                let r = ReadyPayload::of(e)??;
+                let a = e.entry.author;
+                Some(((e.entry.stamp, tie_rank(line, e.entry.stamp, &a), a, e.entry.chain, e.entry.seq), a, r))
+            })
+            .collect();
+        readies.sort_by_key(|r| r.0);
+        let mut l = self.landings.clone();
+        let is_grid = l.on_cut(&cut.at, parent.at.frame, self.cfg.ready_every(self.rate_hz));
+        let voters = self.cfg.voters();
+        for (_, a, r) in readies {
+            let _ = l.ready(a, &r, &cut.at, &voters);
+        }
+        match l.verdict(&cut.at, is_grid, &self.cfg.members, &voters)? {
+            AgreeEvent::Landed { package, x, root, .. } => Some((package, x, root)),
+            _ => None,
+        }
+    }
+
     /// The merge rules over one final cut's effective entries, after the membership rules (agreement.md 8a):
     /// - a malformed merge entry is void as `NotAuthorized`;
     /// - the running byte count takes the cut's entries, and the cut becomes a checkpoint if it is the first final cut
@@ -2849,9 +2983,38 @@ impl Node {
         reconfig: bool,
     ) -> Vec<SignedEntry> {
         let line = self.cfg.line;
+        let is_grid = self.landings.on_cut(&cut.at, old_ff, self.cfg.ready_every(self.rate_hz));
+        let (members, voters) = (self.cfg.members.clone(), self.cfg.voters());
+        // `Ready` entries, in the final log's order, before this cut's `M` verdicts (agreement.md 8a.3): a `Ready`
+        // never names a merge accepted at its own cut, whose `X` would have to lie below it.
+        let mut readies: Vec<(Place, EntryRef, MemberKey, ReadyPayload)> = Vec::new();
+        let mut ready_void: BTreeMap<EntryRef, pe_seams::agree::VoidReason> = BTreeMap::new();
+        for e in &effective {
+            match ReadyPayload::of(e) {
+                None => {}
+                Some(None) => {
+                    ready_void.insert(e.id(), pe_seams::agree::VoidReason::NotAuthorized);
+                }
+                Some(Some(r)) => {
+                    let a = e.entry.author;
+                    let place = (e.entry.stamp, tie_rank(line, e.entry.stamp, &a), a, e.entry.chain, e.entry.seq);
+                    readies.push((place, e.id(), a, r));
+                }
+            }
+        }
+        readies.sort_by_key(|r| r.0);
+        for (_, id, author, r) in readies {
+            if let Err(reason) = self.landings.ready(author, &r, &cut.at, &voters) {
+                ready_void.insert(id, reason);
+            }
+        }
         let mut keep = Vec::with_capacity(effective.len());
         let mut ms: Vec<(Place, SignedEntry, MergePayload)> = Vec::new();
         for e in effective {
+            if let Some(reason) = ready_void.get(&e.id()) {
+                after.push((e, *reason));
+                continue;
+            }
             match MergePayload::of(&e) {
                 None => keep.push(e),
                 Some(None) => after.push((e, pe_seams::agree::VoidReason::NotAuthorized)),
@@ -2877,6 +3040,9 @@ impl Node {
                 // Nothing will apply it: stop fetching.
                 self.packages.forget(&package);
             }
+            if outcome == MergeOutcome::Accepted {
+                self.landings.accept(package, cut.at, voters.clone());
+            }
             let segment: SegmentId = m.commitment.p.segment;
             if segment.author == self.me {
                 self.own_offers.remove(&package);
@@ -2889,6 +3055,10 @@ impl Node {
                 final_frame: cut.at.frame,
                 outcome,
             });
+        }
+        // The open merge's verdict at this cut, after its `Merged` events (r12: `S_A` before a `Branch` at `A`).
+        if let Some(ev) = self.landings.verdict(&cut.at, is_grid, &members, &voters) {
+            self.events.push(ev);
         }
         let heads = &cut.heads;
         self.pending_m.retain(|(key, seq), _| {
@@ -3094,6 +3264,7 @@ impl Node {
                 checkpoints: self.checkpoints.iter().map(|(h, (f, t))| (*h, *f, *t)).collect(),
                 total: self.final_total,
                 merged: self.merged.iter().map(|(id, (seg, f))| (*id, *seg, *f)).collect(),
+                landings: self.landings.for_start(),
             })
         });
         // Kept to serve a member that misses E once the old core is gone (agreement.md 8).
@@ -3337,6 +3508,12 @@ impl Node {
             if self.own_in_log.remove(&id) {
                 self.own_offers.insert(id, None);
             }
+        }
+        if e.entry.author == self.me
+            && reason == pe_seams::agree::VoidReason::Late
+            && let Some(Some(r)) = ReadyPayload::of(e)
+        {
+            self.landings.own(&r, false);
         }
         self.void_reasons.insert(e.id(), (e.entry.stamp, reason));
         self.events.push(AgreeEvent::Voided { entry: e.id(), author: e.entry.author, reason, cut });
@@ -4626,6 +4803,7 @@ impl Agreement for Node {
             self.rate_anchor.clear();
         }
         self.rate_hz = rate;
+        self.ticked = true;
         self.present = clock.frame_at(now);
         self.end_import();
         self.admit_deferred(now);
@@ -4795,6 +4973,22 @@ impl Agreement for Node {
         self.tally.awaiting.iter().copied().collect()
     }
 
+    fn ready_root(&mut self, package: PackageId, x: CutRef, root: Hash) {
+        self.landings.digest(package, x, root);
+    }
+
+    fn ready_reset(&mut self, package: &PackageId) {
+        self.landings.reset(package);
+    }
+
+    fn landing(&self) -> Option<LandingView> {
+        self.landings.view(&self.cfg.members, &self.cfg.voters())
+    }
+
+    fn would_land(&self, cut: &Cut) -> Option<(PackageId, CutRef, Hash)> {
+        self.landing_at(cut)
+    }
+
     fn take_protocol(&mut self) -> Option<Bytes> {
         if self.left || !self.cfg.members.contains(&self.me) {
             return None;
@@ -4814,7 +5008,10 @@ impl Agreement for Node {
         if let Some(k) = self.silence_vote_due() {
             return Some(pe_seams::Remove { key: k, reason: pe_seams::RemoveReason::Silent }.encode());
         }
-        self.merge_due()
+        if let Some(m) = self.merge_due() {
+            return Some(m);
+        }
+        self.landings.due(self.me, now).map(|r| r.encode())
     }
 
     fn leave_settled(&self) -> bool {

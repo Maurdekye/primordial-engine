@@ -129,6 +129,9 @@ struct Sim {
     drive_protocol: bool,
     /// Per member: the protocol payloads it signed through `drive_protocol`, with their stamps.
     protocol: Vec<Vec<(EntryRef, Bytes, Frame)>>,
+    /// (S3 v1.19) Per member, the digest its merge pair reports at every live grid cut of the open merge (the
+    /// driver's `ready_root`), or none: it never catches up.
+    ready_root: Vec<Option<Hash>>,
     /// The world's frame clock.
     clock: Clock,
     /// (hands, edits): entries a member submits each frame, on one chain (overrides `every_ms` when set).
@@ -150,6 +153,8 @@ struct Sim {
     refused: usize,
     /// A member that keeps making hand entries whatever its backlog (its transport flushes everything after a stall).
     unpaced: Option<usize>,
+    /// The payload size of the per-frame hand entries and edits, bytes (24 by default; real hand poses are 55-75 B).
+    payload_bytes: usize,
     /// A member paced as pe-app's F3 S1 does: while backlogged, its hands go on one frame in `rate / 30`
     /// (`HAND_FLOOR_HZ`), never stop.
     floored: Option<usize>,
@@ -272,6 +277,7 @@ impl Sim {
             deaf: None,
             drive_protocol: false,
             protocol: vec![Vec::new(); n as usize],
+            ready_root: vec![None; n as usize],
             clock: Clock(60),
             per_frame: vec![None; n as usize],
             last_frame: vec![None; n as usize],
@@ -282,6 +288,7 @@ impl Sim {
             floored: None,
             refused: 0,
             unpaced: None,
+            payload_bytes: 24,
             rooted: vec![Vec::new(); n as usize],
             max_depth: 0,
             holding: None,
@@ -541,7 +548,7 @@ impl Sim {
                             domain: pe_seams::DomainId(0),
                             stamp,
                             class,
-                            payload: Bytes::from(vec![i as u8; 24]),
+                            payload: Bytes::from(vec![i as u8; self.payload_bytes]),
                         };
                         *prev = Some(e.id());
                         let e = self.builders[i].sign(e);
@@ -557,13 +564,18 @@ impl Sim {
                         self.deliver_out(i, out);
                         continue;
                     }
-                    let e = self.builders[i].next_unsigned(class, stamp, Bytes::from(vec![i as u8; 24]));
+                    let e =
+                        self.builders[i].next_unsigned(class, stamp, Bytes::from(vec![i as u8; self.payload_bytes]));
                     let s = self.nodes[i].submit(e).expect("own per-frame entry refused");
                     self.submitted[i].push(s.id());
                     self.submitted_at[i].push(stamp);
                 }
                 if self.edit_every[i] > 0 && present.0.is_multiple_of(self.edit_every[i]) {
-                    let e = self.builders[i].next_unsigned(Class::Edit, stamp, Bytes::from(vec![i as u8; 24]));
+                    let e = self.builders[i].next_unsigned(
+                        Class::Edit,
+                        stamp,
+                        Bytes::from(vec![i as u8; self.payload_bytes]),
+                    );
                     let s = self.nodes[i].submit(e).expect("own edit refused");
                     self.submitted[i].push(s.id());
                     self.submitted_at[i].push(stamp);
@@ -580,6 +592,14 @@ impl Sim {
                 // Refused locally (too late): the builder's chain moved on without it, so start a fresh chain.
                 self.builders[i] = EntryBuilder::new(&self.keys, i);
                 self.every_ms[i] = 0;
+            }
+        }
+        // The merge layer's pair: its digest at each live grid cut of the open merge.
+        if let Some(root) = self.ready_root.get(i).copied().flatten()
+            && let Some(v) = Agreement::landing(&self.nodes[i])
+        {
+            for (x, _) in v.grid {
+                Agreement::ready_root(&mut self.nodes[i], v.package, x, root);
             }
         }
         // pe-app's driver: what agreement asks this member to sign (silence votes, departures), at the frame's stamp.
@@ -1549,6 +1569,27 @@ fn the_budget_follows_the_worlds_rate() {
 type Change = Box<dyn Fn(&mut NodeConfig)>;
 
 #[test]
+fn start_validation_refuses_a_ready_age_that_outlasts_the_kept_log() {
+    // S3 v1.19: N x R_ready must stay below keep_s less the fetch margin (30 s): the defaults leave 40 s.
+    let keys = TestKeys::new(3, 2);
+    let mut c = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut());
+    assert_eq!(c.validate(), Ok(()));
+    c.ready_age = 40;
+    assert!(matches!(c.validate(), Err(crate::node::ConfigError::ReadyAge { .. })), "40 s of age against 70 s kept");
+    c.ready_age = 30;
+    c.keep_s = 60.0;
+    assert!(c.validate().is_err(), "30 s of age against 60 s kept leaves exactly the margin");
+    c.keep_s = 70.0;
+    c.ready_every_s = 0.0;
+    assert!(c.validate().is_err());
+    c.ready_every_s = f64::NAN;
+    assert!(c.validate().is_err(), "a NaN step refuses");
+    c.ready_every_s = 1.0;
+    c.keep_s = f64::NAN;
+    assert!(c.validate().is_err(), "a NaN keep refuses");
+}
+
+#[test]
 fn the_consensus_hash_covers_exactly_the_must_match_settings() {
     // For the M1 interim's genesis record (coordinator).
     let keys = TestKeys::new(3, 2);
@@ -1570,6 +1611,8 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("voter_rule", Box::new(|c| c.voter_rule = crate::node::VoterRule::SelfOnly)),
         ("merge_window_s", Box::new(|c| c.merge_window_s = 60.0)),
         ("history_budget_bytes", Box::new(|c| c.history_budget_bytes += 1)),
+        ("ready_every_s", Box::new(|c| c.ready_every_s = 2.0)),
+        ("ready_age", Box::new(|c| c.ready_age = 31)),
         ("cadence", Box::new(|c| c.timing.cadence_ns += 1)),
         ("min timeout", Box::new(|c| c.timing.min_timeout_ns += 1)),
         ("max timeout", Box::new(|c| c.timing.max_timeout_ns += 1)),
@@ -4446,12 +4489,16 @@ mod no_relay;
 mod scale;
 mod scale_eval;
 
+/// A vote hold and lateness (the short-merge ruling, item 5).
+mod hold;
 /// A hostile member (M2 S1 hardening).
 mod hostile;
 /// Packages and `M` (S3 v1.17).
 mod merges;
 /// Claims count only as far as they are plausible (agreement.md 3).
 mod plausible;
+/// Where a merge lands: `Ready` entries (S3 v1.19).
+mod ready;
 /// `Remove` (S3 v1.13).
 mod remove;
 /// Silent members (S3 v1.14).

@@ -361,6 +361,100 @@ impl MergePayload {
     }
 }
 
+/// The tag a `Ready` entry's payload starts with (S3 v1.19; agreement.md 8a.3).
+pub const READY: &[u8] = b"pe.agree.ready/";
+/// The `Ready` payload's version.
+pub const READY_VERSION: u8 = 1;
+
+/// (S3 v1.19; divergence.md 9.2, agreement.md 8a.3.) `Ready{M, X, root}`: a member computed the merge pair of the
+/// accepted package `package` to the grid cut `x`, and `root` is the pair's digest there, `H(root_W, root_O, carry)`,
+/// opaque to agreement. A class Protocol entry in the signer's own chain, offered through
+/// [`crate::agree::Agreement::take_protocol`] as `M` is. `q` matching ones from the frozen electorate, with the
+/// current voters' holder quorum, place the landing frame `A`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadyPayload {
+    pub package: PackageId,
+    pub x: CutRef,
+    pub root: Hash,
+}
+
+impl ReadyPayload {
+    /// The payload: tag, version, the package id, `x` and the root.
+    pub fn encode(&self) -> Bytes {
+        let mut p = READY.to_vec();
+        p.push(READY_VERSION);
+        p.extend_from_slice(&self.package.0.0);
+        put_cut_ref(&mut p, &self.x);
+        p.extend_from_slice(&self.root.0);
+        Bytes::from(p)
+    }
+
+    /// The `Ready` payload in `payload`: `None` unless it starts with [`READY`]; `Some(None)` when it does but isn't
+    /// a well-formed one of this version.
+    pub fn decode(payload: &[u8]) -> Option<Option<ReadyPayload>> {
+        let rest = payload.strip_prefix(READY)?;
+        Some(match rest.split_first() {
+            Some((&READY_VERSION, rest)) => {
+                let mut r = Reader(rest);
+                (|| {
+                    let package = PackageId(Hash(r.array()?));
+                    let x = get_cut_ref(&mut r)?;
+                    let root = Hash(r.array()?);
+                    r.0.is_empty().then_some(ReadyPayload { package, x, root })
+                })()
+            }
+            _ => None,
+        })
+    }
+
+    /// The `Ready` payload `e` carries: `None` if `e` isn't one; `Some(None)` if it is a malformed one.
+    pub fn of(e: &SignedEntry) -> Option<Option<ReadyPayload>> {
+        if e.entry.class != Class::Protocol {
+            return None;
+        }
+        ReadyPayload::decode(&e.entry.payload)
+    }
+}
+
+/// Roots signed on one grid cut, sorted, each with its signers, sorted.
+pub type RootSigners = Vec<(Hash, Vec<MemberKey>)>;
+
+/// (S3 v1.19; agreement.md 8a.3.) How an accepted merge failed to land. Decided at a final cut from the final log
+/// alone, so every member reports the same one at the same cut. There is no slowness deadline and no automatic
+/// retry: the returner's pin stays until `End` or an admin's retry (divergence.md 9.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeFailure {
+    /// No grid cut can still reach `q_E` from the present electorate members plus the signatures already on it.
+    ElectorateGone,
+    /// On 3 consecutive grid cuts, no root could reach `q_E` even if every present electorate member that hadn't
+    /// signed joined the leading one: the roots differ (never absentees). `cuts` are those grid cuts, oldest first;
+    /// `roots` lists, for the last of them, each root with its electorate signers, so an admin can see which member
+    /// differs from the returner's own (at `n <= 3`, the coordinator's ruling of 2026-11-29).
+    RootsDiffer { cuts: Vec<CutRef>, roots: RootSigners },
+}
+
+/// (S3 v1.19; agreement.md 8a.3.) The head of the landing queue as this member's final log has it: what a driver
+/// needs to keep its pair's digests at the right cuts and to pick an `X` to catch up from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LandingView {
+    pub package: PackageId,
+    /// The final cut that included `M` (`F_M`'s cut). Grid cuts below it never count.
+    pub m_cut: CutRef,
+    /// The electorate, frozen at `M`'s epoch: that epoch's voters, sorted.
+    pub electorate: Vec<MemberKey>,
+    /// `quorum` of the electorate's size.
+    pub q: usize,
+    /// The grid cuts a `Ready` may still name (inside the age limit), oldest first, each with the roots signed on
+    /// it and their signers (electorate members and current voters alike), roots sorted.
+    pub grid: Vec<(CutRef, RootSigners)>,
+    /// The keys the landing waits on, sorted (the coordinator's ruling of 2026-11-29: the pending display names
+    /// them). On the leading `(X, root)` inside the age limit (most electorate signers, then most current-voter
+    /// signers, then the highest `X`): the present electorate members that haven't signed it while it is short of
+    /// `q_E`, else the current voters that haven't. With nothing signed inside the age limit, every present
+    /// electorate member.
+    pub waiting: Vec<MemberKey>,
+}
+
 /// S3's verdict on a merge entry at its final cut (rules 1-5 of model v2's layer 2; @harness-eng's list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeOutcome {

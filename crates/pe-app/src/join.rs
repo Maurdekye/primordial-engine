@@ -1799,6 +1799,7 @@ mod tests {
             checkpoints: Vec::new(),
             total: 0,
             merged: Vec::new(),
+            landings: pe_agree::ready::Landings::new(30),
         })
     }
 

@@ -1246,8 +1246,8 @@ with S7 row 4a's Part 2 (@ticket:primordial-engine/s7-row-4a-pe-agree-pe-seams-t
   each multiple of `R_ready` frames, default 1 s), with `root` the merged copy's root there (divergence.md 9.2).
   The electorate is frozen at the epoch in which `M` became final, `A` also needs enough current voters holding the
   matched state to form the current quorum, and the merge fails as `ElectorateGone` or `RootsDiffer` (on 3
-  consecutive grid cuts) [R 11-28]. What voids a `Ready` and the rest are S7 row 4a's
-  (@ticket:primordial-engine/s7-row-4a-pe-agree-pe-seams-the-merge-back-seams). `D` is only an estimate shown to the
+  consecutive grid cuts) [R 11-28]. What voids a `Ready` and the rest are in 8a.3 (S7 row 4a-2,
+  @ticket:primordial-engine/s7-row-4a-2-pe-agree-ready-m-x-root-entries-plac). `D` is only an estimate shown to the
   admins and the returner (divergence.md 9.3a), and the order of application is pe-diverge's and pe-app's.
 - **`Agreement::package(id)`** returns a held package, verified, or `None`.
 
@@ -1349,6 +1349,84 @@ that range, past the usual time cap (`keep_s`) and byte cap (`keep_bytes`).
   every member, never by when the event arrives (whichever trim pass first sees it). So a driver that never releases can't grow memory: per author, the packages its pending and in-window `M`s and held merges need (two beyond those), each at most 16 MiB, and the
   log from the oldest held base, reported over `keep_bytes` as pins are.
 - A pin never restores what was already trimmed: `kept_from` says truthfully where the kept log starts.
+
+### 8a.3 Where a merge lands (S3 v1.19; S7 row 4a-2; consensus v16, start v5)
+
+An accepted merge lands at `A`, placed by `Ready{M, X, root}` entries (divergence.md 9.2; the coordinator's rulings of
+2026-11-28 and 2026-11-29). pe-agree decides `A` and the two failures from the final log alone, at final cuts, so
+every member reaches the same verdict at the same cut. pe-agree's `ready` module holds the rules. The models/cuts
+`ready` row (`--ready`) is their reference model: the same verdicts, with every final cut a grid cut.
+
+- **Grid cuts.** A final cut is a grid cut when it is the first final cut at or above a multiple of `R_ready`
+  (`ready_every_s`, 1 s by default) in frames. Grid cuts are numbered `g` in final order. Each member keeps the
+  newest `N + 2` (`N` = `ready_age`, 30 by default). Both settings are consensus-hashed. The frames are at the
+  session's rate, which `FrameClock` fixes for the session in M1, so every member marks the same grid cuts; a node
+  processes no final cut before its first `tick`, when it learns that rate (@chunks-reviewer's Low 1). A rate change
+  within a session would have to move the grid at a final cut, and nothing does yet.
+  `NodeConfig::validate` refuses `N × R_ready` at or above `keep_s` less 30 s (`READY_FETCH_MARGIN_S`, [I]), so a
+  member catching up from a grid cut finds the final log from it still kept. pe-app checks it before starting a
+  node.
+- **The entry.** `Ready` (`ReadyPayload`, tag `pe.agree.ready/`) is a class Protocol entry in its signer's own
+  chain: the package's id, `X` (line, height, frame) and the pair's digest at `X`, opaque to pe-agree. The driver
+  never signs one by hand. It gives its pair's digest at each grid cut it reaches (`Agreement::ready_root`), and
+  pe-agree offers through `take_protocol` what the model's honest member signs: the newest grid cut it has a digest
+  for (so a member keeps signing each new grid cut while the merge is pending), and each older one inside the age
+  limit that another electorate member's counted `Ready` names (the co-sign). Each is offered once it is in the
+  signer's own chain. A refused submit is offered again after 1 s, and a `Ready` gone late is offered again too.
+  `Agreement::ready_reset` drops the digests after a repair, so a repaired member signs nothing until it has caught up
+  again. A member started from a start record signs only grid cuts after the one current at its start, so that a
+  key whose old chain may still carry a `Ready` in flight never signs that `X` again with another root and becomes an
+  equivocator (@chunks-reviewer's Low 2). Today that covers every restart: a restarted process can't come back under
+  its key in place (pe-app's `BACK_AFTER_DROP`; `Rechain`, section 8, isn't built), only by a new invite, which starts
+  it from a start record. `Rechain` must carry the same floor when it is built. `Agreement::landing` shows the open merge (its electorate, `q_E`, and the live grid cuts with the roots
+  signed on each), so the driver knows where to keep digests and which `X` to catch up from.
+- **The landing queue.** Accepted merges wait in final order, and only the head is open (two returners merge one
+  after the other). Its electorate is frozen at `M`'s cut: the voters of the epoch in which `M` became final, with
+  `q_E` = `quorum` of their count. The next merge opens at the head's verdict cut.
+- **Counting**, in the final log's order at each final cut, before the cut's `M` verdicts. A `Ready` counts once a
+  final cut includes it while `X` is inside the age limit (`g(cut) - g(X) <= N`). Signers count per key, never per
+  chain. A well-formed `Ready` that counts stays effective; the others are void:
+  - `NoChange`: its package isn't the open merge; its `X` is at or below the previous merge's verdict cut, or below
+    the kept grid, or past the age limit; or it repeats one already counted;
+  - `NotAuthorized`: malformed; its `X` isn't a grid cut of this line at or above `M`'s cut and below the including
+    cut; its author is neither an electorate member nor a current voter; or its author equivocated. A second root by
+    one key for one `X` is an equivocation: it is void, and none of that key's `Ready` for this merge count from then
+    on, those already counted included.
+  No new void reason: a void `Ready` changes nothing in the world, so pe-harness's kept-void rule needs no new arm.
+- **The verdict at each final cut**, after the cut's `Merged` events, in this order:
+  1. **`Landed`** (`AgreeEvent::Landed { package, x, root, cut }`, `A` = `cut.frame`): some `(X, root)` with `X`
+     inside the age limit at this cut (`g(A) - g(X) <= N`) has `q_E` electorate signers, and its signers among the
+     current voters reach the current quorum. If several do, the highest `X` lands (the coordinator's tie ruling).
+     The age limit at the landing cut is the coordinator's ruling (2026-11-29, after @fable-reviewer; option (a)):
+     without it, a later leave can complete an old `X`'s holders (models/cuts rd-n4), and a catch-up from that `X`
+     would need history past `keep_s`. It needs signing at every grid cut, or an `X`
+     that aged out would stall the merge.
+  2. **`ElectorateGone`** (`AgreeEvent::MergeFailed`): no `X` inside the age limit, now or later, can reach `q_E`
+     from its electorate signatures plus the present electorate members (those still members of the current epoch,
+     equivocators left out). A grid cut still to come has no signatures, so this holds when the present electorate
+     is below `q_E` and no live `X` reaches `q_E` with it. Once the live grid cuts age out the merge fails, and never
+     hangs.
+  3. **`RootsDiffer`**: at a grid cut, the grid cut that just aged out is differing if its leading root's electorate
+     signers (counted inside the age limit) plus the present electorate members that signed nothing on it are below
+     `q_E` (@fable-reviewer's rule,
+     the coordinator's ruling: a silent or slow member never makes roots differ, it leaves the merge pending). Three differing grid cuts in a row fail the merge. The event lists those cuts and, for the last one,
+     each root with its electorate signers, so an admin can see who differs from the returner (at `n <= 3`, the
+     coordinator's ruling). A grid cut that isn't differing resets the run.
+
+  There is no slowness deadline and no automatic retry (divergence.md 9.2). A merge a silent key blocks stays
+  pending: `LandingView::waiting` names the keys it waits on (the present electorate members missing from the
+  leading root while it is short of `q_E`, else the current voters missing from it), for the pending display. With
+  `n` electorate members and `t` of them faulty and silent, that is outside the fault bound only when `q_E` honest
+  ones aren't present (rd-n4: n = 4, one leave, one silent Byzantine key; accepted by the ruling).
+- **Two-chain finality.** `Agreement::would_land(cut)` answers whether `cut`, a child of this member's final cut
+  whose entries it holds, would place `A` if it became final next. It runs the final-cut path's rules for `Ready`
+  (the chain verdicts, the membership rules, the landing rules) on copies. A voter asked to root a cut whose parent
+  is only certified applies `S_A` once `would_land(parent)` says so (divergence.md 9.2, @design-reviewer's L1). It
+  answers `None` while this member's finality lags the certified chain (entries missing).
+- **Joiners** (start v5) take the grid, the landing queue with its counted signatures and the previous verdict's height
+  from their start record, unchecked, as they take the merge window's rows. Own digests stay local.
+- **Memory.** Per open merge, at most `N + 2` grid cuts, each with at most one signature per key (an equivocator's
+  are dropped), so `O(N × n)`. Everything past the age limit is pruned at each cut.
 
 ## 9. Not in v0
 
