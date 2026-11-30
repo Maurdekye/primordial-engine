@@ -295,7 +295,7 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
   - a joiner that receives an action stamped before it arrived fetches the history and re-runs it;
   - the interface says "settled" where it said "final";
   - v0.1.3 skips the epoch carry: a join waits while a member is silent ("fine for testing, ofc unacceptsble for the
-    mvp but it will be replaced in m2"), and M2's membership by stamp removes that wait.
+    mvp but it will be replaced in m2 ..."), and M2's membership by stamp removes that wait.
 
   Its pieces F1-F8 are about 28-42 agent-days [I] (minimum 21-30, without narrowing and automatic recovery). F1-F3
   (signatures beside the vote, their display, narrowing) are additive and start after v0.1.3 part 2's first piece.
@@ -328,8 +328,13 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
 - **The graded slowdown (C1-C7) and the gap trigger (B)** of the free-running addition below. The slowdown stays off
   by default (the user, 2026-11-30), to be judged later by the re-plan's measurement plan.
 
-The native declarative components below are not on the v0.2.0 list [V, the release board]; their place is the
-coordinator's to confirm.
+**Native declarative components are out**, of M2 and as a goal (the user, 2026-11-27, verbatim excerpt: "native
+declarative components are useful for users manually building things by hand, such as in resonite, but in a game where
+most or all things are built with the help of ai, the become unnecessary ... existing ready-made components should be
+restricted to common systems and act more as standards or contracts or protocols rather than useful premade
+utilities"). So copy, map, smooth, timer, follow and look-at are dropped from the demo, the size and WS-logic's M2
+work below. Built-in components are limited to standards and contracts for common systems, such as health, physics and
+the character controller.
 
 **Date:** about 2027-01-10 to 01-22 [I] (earliest 01-05, latest about 01-31), from 2026-11-30's estimate with the
 frame signatures sized. The chain that sets it is v0.1.3 part 2 (about 2026-12-15 to 12-20 [I]), then the frame
@@ -351,8 +356,6 @@ players. Step 4's chain is shorter with two physics seats.
 - **A per-player field, under QR (b)** ("the per-player field acts like that player's input and the
   script remains shared"): a lamp that is red only for A opens a door. The lamp's colour is A's input, and the door
   opens by shared logic that every machine runs (logic.md 7.1).
-- **Native declarative components** (copy, map, smooth, timer, follow, look-at): the agent attaches one with no build
-  at all.
 - **Positions for script authors** (file 17, as the user answered it):
   - a position is the exact `Pos` type, which cannot be turned into plain numbers;
   - the only way to absolute numbers is `pos - ORIGIN`, where `ORIGIN` is a world constant;
@@ -385,11 +388,10 @@ players. Step 4's chain is shorter with two physics seats.
     offset, or mixes offsets of two spaces does not compile (compile-fail tests of the SDK itself).
 - **Measured:** logic cost at 10,000 entities against the 1 ms budget.
 
-**Size:** about 11-17 [I]:
+**Size:** about 9-14 [I] (11-17 before the declarative components were dropped):
 - the rest of the logic runtime (forks, `code.test`, schema changes, the toy end to end), 2-3;
 - the per-player mode, 2-3;
 - the script-author positions, 2-3 (file 17);
-- the native declarative components, 2-3;
 - the merge engine v1, 3-5 (out of M2, as above).
 
 #### M2 addition: free-running sessions (the user's rulings of 2026-11-29)
@@ -907,7 +909,7 @@ Only a path's owner edits it.
 | WS-world | @world-model | `crates/pe-world`, `crates/pe-sim`, `crates/pe-core`, `docs/spec/world-model.md` | The object tree, components and blobs; the hash tree over everything that matters (fields, governance, claims, logic state, module versions); edit entries with their three conflict rules; governance validity, until WS-gov exists; 128-bit ids; the coordinate format; every object's simulation size | `Pos`, the typed offsets and `ORIGIN` (M2); the world record, keeping every entry from creation (M3); saves (M5) |
 | WS-state | @vdw-physics | `crates/pe-replica`, `crates/pe-physics`, `crates/box3d-fork`, `docs/spec/replica.md` | The rollback loop over world-model bodies, with per-group save, restore and step; replay from the last agreed cut (repair rung 1) | Incremental images, background re-simulation, the worker pool, skipping unchanged systems and islands (M2); the replayed-impulse measurement (before M4); a history-free physics state (later) |
 | WS-net | @shader-lang | `crates/pe-net`, `docs/spec/transport.md` | Direct QUIC connections from an invite; datagrams and streams; the rate budget v0; the clock with gradual steering; the version and self-test comparison at connection | Member relays and hole punching; the helper-node protocol (M3) |
-| WS-logic | @iter-bench | `crates/pe-logic`, `crates/pe-sdk`, `docs/spec/logic.md` | Cranelift with metering injected into the module; a first kind of system over the store; code commits with an agreed frame; activation inside the window | Forks and `code.test`, the per-player mode, native declarative components; the SDK re-exports WS-world's position types (M2) |
+| WS-logic | @iter-bench | `crates/pe-logic`, `crates/pe-sdk`, `docs/spec/logic.md` | Cranelift with metering injected into the module; a first kind of system over the store; code commits with an agreed frame; activation inside the window | Forks and `code.test`, the per-player mode; the SDK re-exports WS-world's position types (M2) |
 | WS-api | @api-eng | `crates/pe-api`, `crates/pe-mcp`, `docs/spec/api.md` | WorldApi (schema, query, apply, watch, history); the MCP tools; `view.capture`; `code.check` and commit | `fork.*` and `code.test` (M2) |
 | WS-render | @ballpit-viz | `crates/pe-render`, `docs/spec/render.md` | The window; the scene renderer, drawing from published snapshots; the display layer (file 14, 4.1); the desktop hand; offscreen capture; the GPU context and view interface that pe-xr uses | The UI lab (after M1); the UI layer and skin (M5) |
 | WS-xr | @xr-eng | `crates/pe-xr`, `docs/spec/xr.md` | The OpenXR session, stereo through pe-render, tracked hands into hand entries, frame pacing at the headset's display rate, apart from the simulation rate | Tracking for avatars (M5) |
@@ -974,7 +976,7 @@ M1  WS-world ──► WS-api ────────────────�
     WS-diverge: rungs 1-2, fault bundle ───────┤
     WS-harness: probes, properties ────────────┘
 M2  WS-model v2 (the merge against finality) ──► WS-diverge: merge v1
-    WS-logic: forks, code.test, per-player mode, declarative components;  WS-world: Pos, offsets, ORIGIN
+    WS-logic: forks, code.test, per-player mode;  WS-world: Pos, offsets, ORIGIN
     WS-state: incremental images, background replay;  WS-render: the UI lab
 M3  WS-agree + WS-model v3 + WS-diverge (quorum loss, the one-minute bound, split groups);
     WS-world (the world record); WS-gov (guarded mode); WS-net (relays)
