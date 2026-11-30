@@ -709,6 +709,10 @@ fn outage_silence_ns(s: f64) -> i64 {
 const CHAIN_LATENESS_SAMPLES: usize = 128;
 /// Samples of a chain needed before this member reports on it.
 const CHAIN_LATENESS_MIN: usize = 16;
+/// A chain whose highest final stamp is this far below the final frame is silent: votes carry no report on it until a
+/// newer entry of it is final (scale fix 5.3). From the final record, so every member drops and restores it at the
+/// same final cut [I: 1 s].
+const LATENESS_SILENT_S: f64 = 1.0;
 
 /// How one author's entries counted toward the lateness samples (@design-reviewer's Low on stamp-ahead: on a jittery
 /// slow link a vote's claim can overtake the entries it names, which then count as backlog and go unsampled).
@@ -1954,10 +1958,12 @@ impl Node {
         self.vote_high.get(key).map_or(checked, |(s, _)| checked.max(*s))
     }
 
-    /// Build the lateness reports this member's votes and timeouts carry, when a sample came since the last build:
-    /// per other member's chain with CHAIN_LATENESS_MIN samples, the 95th percentile sample's lateness and seq. The
-    /// percentile sample's own seq, not the window's highest (@design-reviewer's M1 on 0238ca46): the author corrects
-    /// a report by the lead that very entry was stamped with, so a rising lead never reads as a longer delay.
+    /// Build the lateness reports this member's votes and timeouts carry, when a sample or a final cut came since the
+    /// last build: per other member's chain with CHAIN_LATENESS_MIN samples that isn't silent (a chain is silent when
+    /// its highest final stamp lies more than LATENESS_SILENT_S below the final frame; scale fix 5.3), the 95th
+    /// percentile sample's lateness and seq. The percentile sample's own seq, not the window's highest
+    /// (@design-reviewer's M1 on 0238ca46): the author corrects a report by the lead that very entry was stamped with,
+    /// so a rising lead never reads as a longer delay.
     fn report_lateness(&mut self) {
         if !self.lateness_dirty {
             return;
@@ -1965,10 +1971,14 @@ impl Node {
         self.lateness_dirty = false;
         let members = &self.cfg.members;
         self.chain_lateness.retain(|k, _| members.contains(&k.author));
+        let silent_frames = (LATENESS_SILENT_S * self.rate_hz.max(1) as f64).ceil() as u64;
+        let ff = self.final_frame().0;
+        let final_high = &self.final_high;
+        let silent = |k: &ChainKey| final_high.get(k).is_some_and(|f| ff.saturating_sub(f.0) > silent_frames);
         let mut out: Vec<crate::core::Lateness> = self
             .chain_lateness
             .iter()
-            .filter(|(k, w)| k.author != self.me && w.len() >= CHAIN_LATENESS_MIN)
+            .filter(|(k, w)| k.author != self.me && w.len() >= CHAIN_LATENESS_MIN && !silent(k))
             .map(|(k, w)| {
                 let mut v: Vec<(i64, u64)> = w.iter().copied().collect();
                 v.sort_unstable();
@@ -2389,6 +2399,8 @@ impl Node {
             }
             self.final_queue.remove(0);
             self.final_high.extend(highs);
+            // A final cut can make a chain silent, or restore it: rebuild the reports (scale fix 5.3).
+            self.lateness_dirty = true;
             let at = block.cut.at;
             let old_ff = parent.at.frame;
             let mut touched: Vec<Frame> = Vec::new();

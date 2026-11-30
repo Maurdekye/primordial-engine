@@ -73,6 +73,8 @@ struct Sim {
     tally: Vec<BTreeMap<&'static str, (u64, u64)>>,
     /// scale-eval: per member, ns spent in receive and act.
     cpu: Vec<u64>,
+    /// Per sender, the number of lateness reports its latest vote carried (scale fix 5.3).
+    vote_reports: Vec<usize>,
     keys: TestKeys,
     nodes: Vec<Node>,
     builders: Vec<EntryBuilder>,
@@ -258,6 +260,7 @@ impl Sim {
         Sim {
             tally: vec![BTreeMap::new(); n as usize],
             cpu: vec![0; n as usize],
+            vote_reports: vec![0; n as usize],
             nodes,
             builders,
             net: BTreeMap::new(),
@@ -465,7 +468,10 @@ impl Sim {
         let k: &'static str = match decode(bytes) {
             Ok(Wire::Core(m)) | Ok(Wire::Epoch(_, m)) => match m {
                 crate::core::Msg::Propose(_) => "propose",
-                crate::core::Msg::Vote(_) => "vote",
+                crate::core::Msg::Vote(v) => {
+                    self.vote_reports[i] = v.lateness.len();
+                    "vote"
+                }
                 crate::core::Msg::Timeout(_) => "timeout",
                 crate::core::Msg::Fetch(_) => "fetch-block",
                 crate::core::Msg::Report(_) => "report",
@@ -4487,6 +4493,8 @@ fn receive_cost_by_finality_lag() {
 mod no_relay;
 /// Agreement at 3 to 8 members (M2 S1/S3).
 mod scale;
+/// What agreement costs each member as n grows (design-reviewer's scale evaluation; measurements run by hand), and
+/// silent authors' lateness reports (scale fix 5.3).
 mod scale_eval;
 
 /// A vote hold and lateness (the short-merge ruling, item 5).

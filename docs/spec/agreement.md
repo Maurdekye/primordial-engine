@@ -320,9 +320,15 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     chain with at least 16 samples: (author, chain, the 95th percentile in frames, the seq of the entry at that
     percentile). That seq, not the window's newest, is what makes the correction exact (@design-reviewer's M1 on
     0238ca46): just after a lead rises, the slowest samples are the oldest, stamped with the old lead, and adding the
-    new lead to them would ratchet it up. The author keeps each other member's report from its latest vote or timeout
-    (by epoch and view, since views restart in each epoch) on its current chain, and S3's `own_lateness()` (S3 v1.8)
-    returns them raw. The driver knows the lead it stamped each seq with and corrects each report by it; at n = 2 it
+    new lead to them would ratchet it up. **A silent author's report is left out** (scale fix 5.3, the user's go of
+    2026-11-29 via @coordinator-opus; @fable-reviewer's active-then-idle measurement): a chain whose highest final
+    stamp (`final_high`) lies more than 1 s below the final frame [I] gets no report, until a newer entry of it is
+    final. Before, every vote carried a report on each member that had ever sent 16 entries, until it left, so idle
+    players still cost each vote about 50 B per player [I, a report's fields]. Both figures come from the final
+    record, so every member drops and restores a chain's report at the same final cut. The samples stay, so the report
+    is back with the author's first final entry. The author keeps each other member's report from its latest vote or
+    timeout that carries one (so a silent author keeps the last it saw; by epoch and view, since views restart in each
+    epoch) on its current chain, and S3's `own_lateness()` (S3 v1.8) returns them raw. The driver knows the lead it stamped each seq with and corrects each report by it; at n = 2 it
     takes the one report, and at n >= 4 a quorum-rank figure, not the largest, so one faulty member can't push the
     lead up alone. A report is a hint from an authenticated link: a wrong one moves only the author's own lead, which
     the driver clamps (a world setting of a few seconds). The samples leave out what the lag leaves out: fetched and
