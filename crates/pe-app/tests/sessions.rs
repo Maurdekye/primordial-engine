@@ -39,6 +39,9 @@ impl Run {
             .expect("pe-app starts");
         let run = Run { child, dir };
         run.wait_for("session 1: open", Duration::from_secs(120));
+        // The console takes `new`, `join` and `cancel` only once the session manager runs, after session 1 opens; a
+        // line typed between the two is refused ("waits for the first session to start"). The banner comes after.
+        run.wait_for("headless: running until", Duration::from_secs(60));
         run
     }
 
