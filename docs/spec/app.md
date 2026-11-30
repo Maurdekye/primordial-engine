@@ -993,7 +993,7 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   - The opener: **New session**; its status says "Your session" (or the built-ins note) and who may join, "Who may
     join: LAN and VPN (join at this machine's address)" (since 11-29: Invite a friend, Join a session and Paste reply
     went with the friend codes, 4.3; joining is on the Sessions page, 4.4).
-  - A joiner: **Leave (back to my own session)**; "In someone else's session".
+  - A joiner: **Return to my session**; "In someone else's session".
   - Alone: **New session**.
   - A member's link (section 4, step 3): the latest "dropped" or "can't rejoin" note goes under the status, in every
     role, in short lines of its own that fit a panel row (34 characters; the console's lines would be cut before

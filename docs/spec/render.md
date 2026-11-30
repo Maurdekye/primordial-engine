@@ -697,6 +697,7 @@ the buttons do and where the panels sit (app.md 4.1).
   0.75 mm per pixel (0.36 m at rig scale 1). The dash pages are twice their previous width at the same pixel density,
   with the My Domain floor map centred in its wider page. The home map names the pointed or selected object in a
   separate space beside the map. Labels shrink to fit their boxes and abbreviate longer text at small sizes.
+  The renderer clips glyph coverage at the label box on standard panels and dash pages.
   A disabled button is dimmed and can't be pressed. `MenuPanel` rebuilds the image only when its content, tones,
   hovered button or pressed button changes.
 - **Line colours** (v0.1.1, pe-app's lag readout, app.md 4.1): `MenuPanel::tones` gives each text line a `Tone`:

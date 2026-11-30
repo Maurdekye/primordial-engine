@@ -466,7 +466,7 @@ thread_local! {
     static TEXT_AUDIT: std::cell::RefCell<Option<Vec<RenderedText>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Collect the label fits from a synchronous CPU render on the current thread.
+/// Collect the label fits from a synchronous CPU render on the current thread in debug builds.
 #[cfg(debug_assertions)]
 pub fn audit_rendered_text<T>(draw: impl FnOnce() -> T) -> (T, Vec<RenderedText>) {
     struct Reset;

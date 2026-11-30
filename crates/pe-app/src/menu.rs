@@ -429,7 +429,7 @@ impl Menu {
                 let swapping = view.as_ref().is_some_and(|v| v.step.is_some());
                 let mut b = Vec::new();
                 if !swapping && matches!(self.role(view.as_ref()), Role::Joiner) {
-                    b.push(Button::new(id::LEAVE, "Leave (back to my own session)"));
+                    b.push(Button::new(id::LEAVE, "Return to my session"));
                 }
                 b.push(Button::new(id::QUIT, "Quit"));
                 PanelSpec { left: false, title: None, buttons: b, lines: Vec::new() }
@@ -528,7 +528,7 @@ impl Menu {
                 lines.push(who_may_join_line(self.host.visibility().map(|(v, _)| v)));
             }
             Role::Joiner => {
-                b.push(Button::new(id::LEAVE, "Leave (back to my own session)"));
+                b.push(Button::new(id::LEAVE, "Return to my session"));
                 lines.push("In someone else's session".into());
             }
             Role::Alone => {
@@ -1371,23 +1371,24 @@ mod tests {
             }
         };
 
+        let sessions = |menu: &mut Menu| {
+            let plain = menu.spec(now);
+            let ctx = crate::sessions_page::Ctx {
+                listing: Some(&listing),
+                visibility: Some(pe_world::components::Visibility::Internet),
+                visibility_status: None,
+                busy: false,
+                failure: None,
+                session_buttons: plain.buttons,
+                session_lines: plain.lines,
+                now_unix: now,
+            };
+            menu.sessions_page.view(&ctx)
+        };
         for section in Section::ALL {
             menu.section = section;
             let (view, width, hover) = match section {
-                Section::Sessions => {
-                    let plain = menu.spec(now);
-                    let ctx = crate::sessions_page::Ctx {
-                        listing: Some(&listing),
-                        visibility: Some(pe_world::components::Visibility::Internet),
-                        visibility_status: None,
-                        busy: false,
-                        failure: None,
-                        session_buttons: plain.buttons,
-                        session_lines: plain.lines,
-                        now_unix: now,
-                    };
-                    (Some(menu.sessions_page.view(&ctx)), 1120, None)
-                }
+                Section::Sessions => (Some(sessions(&mut menu)), 1120, None),
                 Section::MyDomain => {
                     menu.my_domain.show(&domain, None);
                     (Some(menu.my_domain.view()), 960, Some(PageHit::Button(pe_render::page_map::ICON_BASE)))
@@ -1400,6 +1401,13 @@ mod tests {
         menu.my_domain.hit(&domain, PageHit::Button(crate::mydomain::bid::TAB));
         menu.my_domain.show(&domain, None);
         check(&menu, Some(menu.my_domain.view()), "Built-ins", 960, None);
+        menu.role = Role::Joiner;
+        menu.section = Section::Leave;
+        check(&menu, None, "Leave as a joiner", 960, None);
+        menu.section = Section::Sessions;
+        menu.sessions_page = Default::default();
+        let view = sessions(&mut menu);
+        check(&menu, Some(view), "Sessions as a joiner", 1120, None);
     }
 
     /// What the menu did to its host, without its log lines.
