@@ -215,6 +215,30 @@ fn a_change_below_every_kept_state_of_the_copy_is_missed() {
     assert_eq!(job.frame(), Frame(40));
 }
 
+/// P4 step 1: with a swap window of 15 frames, the job parks at the first cut-grid frame within 15 frames of the present
+/// (112 for a present of 120) and hands over the swap: the oracle's root there, its vector, every cut-grid frame it
+/// passed (from 8 to 112), and the records of the entries it stepped. It steps no more after.
+#[test]
+fn the_job_parks_at_the_swap_frame_and_hands_over_its_state() {
+    let world = pit();
+    let (all, _, _) = pushes(&world, 140, 30);
+    let mut want = oracle(&world, &all, 120);
+    let mut job = job(&world);
+    job.set_swap_within(Some(15));
+    feed(&mut job, &all, 0, 120);
+    let report = job.step(1_000).expect("stepped");
+    assert_eq!((report.frame, report.parked), (Frame(112), true));
+    let swap = job.take_swap().expect("the swap");
+    assert_eq!(swap.frame(), Frame(112));
+    assert_eq!(Some(swap.root()), want.grid_root(Frame(112)));
+    assert_eq!(swap.vector(), &all.vector_below(112));
+    let passed: Vec<u64> = swap.passed().iter().map(|(f, ..)| f.0).collect();
+    assert_eq!(passed, (8..=112).step_by(8).collect::<Vec<u64>>());
+    let late = all.set(30)[0].id();
+    assert!(swap.record_entries().contains(&(Frame(30), late)), "the late push's record");
+    assert_eq!(job.step(1_000).expect("stepped").stepped, 0, "parked for good");
+}
+
 /// The hold: the copy never steps at or past the horizon while a backlog may still arrive below it (fable's point 4).
 #[test]
 fn the_copy_holds_at_the_horizon_until_it_is_lifted() {

@@ -383,7 +383,8 @@ pub struct ViewCounters {
 /// the entries stamped below `f`; S3), as the newest record of that entry. A view's `changes` may carry the final
 /// record of an entry together with the `final_frame` that first passes its frame, so a reader applies a view's
 /// `changes` before its `final_frame`; no record of an entry reaches a view whose *predecessor's* `final_frame` was
-/// already past its frame (S5 v1.6; @design-reviewer's Low 2 on harness/changes, the reading pe-replica builds).
+/// already past its frame (S5 v1.6; @design-reviewer's Low 2 on harness/changes, the reading pe-replica builds),
+/// except a [`StepRecord::corrected`] one (v1.13, below).
 /// pe-render's notices and WorldApi's `watch` tell a verdict once `final_frame` passes its entry's frame, and rely
 /// on this. It holds
 /// because `final_frame` is my last agreed cut, which a diverged replica does not move, and because the replica
@@ -393,7 +394,18 @@ pub struct ViewCounters {
 /// - after a rung-2 import at a cut, one [`Outcome::Unknown`] for each entry of the cut's order from my last agreed
 ///   cut up to the cut: they were stepped on the wrong state, and this replica cannot know their verdicts;
 /// - one [`Outcome::Dropped`] for each entry it stepped that the final order leaves out (voided, or pending below a
-///   final cut, which only a void ends).
+///   final cut, which only a void ends). With re-runs swapped in (v0.1.3), a later final cut may still include a
+///   pending one: it stays without a verdict until S3 voids it (`Dropped`, then) or a cut includes it (applied or
+///   refused, then, as a correction).
+///
+/// **Corrections** (S5 v1.13; v0.1.3 part (1), @engine-architect). A verdict is final for the agreed
+/// cut it was told at. A later final cut that includes a late entry stamped below it supersedes it, on every honest
+/// replica alike: the replica re-runs the frames from the late entry up off the live loop and swaps the result in, and
+/// the next view carries the re-run's records, those below an earlier view's `final_frame` marked
+/// [`StepRecord::corrected`]; a corrected record may restate the same verdict. The newest record still wins. A reader
+/// that told a verdict sees its correction as a later record of the same entry; pe-render tells none (no notice for a
+/// record below the last `final_frame` it saw, the coordinator's ruling for v0.1.3); WorldApi is to mark it corrected
+/// (pe-api's flag, api.md 5.4, to come).
 ///
 /// A reader can rely on this only if it takes every view, in order. pe-app feeds WorldApi's `ChangeLog` at each
 /// publication on the simulation thread, and pe-render's queue hands the render thread every view since its last
@@ -407,6 +419,9 @@ pub struct StepRecord {
     /// The frame it was stepped at.
     pub frame: Frame,
     pub outcome: Outcome,
+    /// A correction (S5 v1.13): its frame was below the `final_frame` of a view published before this record's, so
+    /// it supersedes a verdict already final there (a late entry re-run in, above).
+    pub corrected: bool,
 }
 
 /// A code commit's key in [`FrameView::activations`]: the script asset and the commit, its entry and op (S5 v1.8). A

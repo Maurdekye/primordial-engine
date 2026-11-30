@@ -2797,3 +2797,33 @@ fn a_module_that_arrives_after_the_floor_passed_its_frames_replays_from_the_floo
     assert_eq!(late.script_counts().module_replays, 1);
     assert_eq!(late.faults(), 0);
 }
+
+/// v0.1.3 P3/P4: a re-run's copy has no runner yet (P4b forks the live one), so in a world with scripts it refuses to
+/// step and the job fails cleanly: a fault, no swap, no `T`, and the live line unchanged and still stepping, its
+/// scripts running.
+#[test]
+fn a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_copy_has_no_runner() {
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let mut r = replica_of(scripted()).with_runner(mover()).with_reruns().with_swaps(15);
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let late = edit(&mut b, 30, vec![]);
+    for f in (K..=48).step_by(K as usize) {
+        r.advance(Frame(f), &mut s);
+        let cut = cut_at(&[], f / K, f);
+        let root = r.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    let faults = r.faults();
+    s.add(late);
+    let x = ball_x(&r);
+    for f in (50..=90).step_by(2) {
+        r.advance(Frame(f), &mut s);
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 1, 0), "{counts:?}");
+    assert_eq!(r.faults(), faults + 1, "the failed job is a fault");
+    assert_eq!(r.rerun_floor(), None);
+    assert_eq!(r.frame(), Frame(90), "the live line steps on");
+    assert!(ball_x(&r) > x, "its scripts still run");
+}

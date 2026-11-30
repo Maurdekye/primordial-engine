@@ -19,6 +19,9 @@
 //!   `Voided`. `Outcome::Unknown` (a repair replaced the state its verdict was stepped on) is told once per repair,
 //!   not per entry. While the view's `health` is `Repairing` for longer than `resync_after_s`, a status line
 //!   "Resyncing…" shows above the others.
+//! - **Corrections** (S5 v1.13; the coordinator's ruling for v0.1.3, reversible): a record below a `final_frame`
+//!   already seen, from a late entry re-run in, tells nothing new. The player was told, or not, at its frame's
+//!   finality; a late line long after would read as noise.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -222,7 +225,7 @@ impl Notices {
         let mut unknown: Vec<CutRef> = Vec::new();
         for rec in &view.changes {
             self.authors.push_back((now, rec.entry, rec.author));
-            if rec.author != self.local {
+            if rec.author != self.local || rec.corrected {
                 continue;
             }
             if self.own_class.insert(rec.entry, rec.class).is_none() {
@@ -760,7 +763,7 @@ mod tests {
     }
 
     fn rec(n: u8, author: MemberKey, class: Class, frame: u64, outcome: Outcome) -> StepRecord {
-        StepRecord { entry: entry(n), author, class, frame: Frame(frame), outcome }
+        StepRecord { entry: entry(n), author, class, frame: Frame(frame), outcome, corrected: false }
     }
 
     fn input(n: u8, frame: u64, reason: Reason) -> StepRecord {
@@ -866,6 +869,20 @@ mod tests {
         let mut n = Notices::new(NoticeSettings { tell_at: TellAt::AtOnce, ..NoticeSettings::default() }, ME, 60);
         n.observe(&view(12, None, vec![input(1, 10, Reason::OutOfReach)]), t(0));
         assert_eq!(texts(&mut n, t(0)), ["Out of reach."]);
+    }
+
+    /// S5 v1.13 (the coordinator's ruling for v0.1.3): a correction below the final frame tells nothing new. My push at
+    /// 10 read applied when it went final; a late entry re-run in refuses it, in a record marked corrected: silence.
+    #[test]
+    fn a_correction_below_the_final_frame_is_never_told() {
+        let mut n = notices();
+        n.observe(&view(12, Some(5), vec![rec(1, ME, Class::Input, 10, applied())]), t(0));
+        n.observe(&view(30, Some(24), vec![]), t(30));
+        let corrected = StepRecord { corrected: true, ..input(1, 10, Reason::OutOfReach) };
+        n.observe(&view(32, Some(24), vec![corrected]), t(60));
+        n.observe(&view(40, Some(32), vec![]), t(90));
+        assert!(texts(&mut n, t(90)).is_empty());
+        assert_eq!(n.told_total(), 0);
     }
 
     /// A grab lost to a hand in view is the cue's alone; held by a member with no hand in view, it is told.

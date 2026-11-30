@@ -385,7 +385,13 @@ fn grid() -> Mesh {
 /// a box floor, a kinematic mesh paddle turning through balls, and a both-sided static plane.
 fn mesh_scene(config: PhysicsConfig) -> PhysicsWorld {
     let mut pw = PhysicsWorld::new(config).unwrap();
-    floor(&mut pw, 1);
+    add_mesh_scene(&mut pw);
+    pw
+}
+
+/// [`mesh_scene`]'s bodies, added to `pw`.
+fn add_mesh_scene(pw: &mut PhysicsWorld) {
+    floor(pw, 1);
     pw.add_body(id(2), &BodyDesc::new(BodyKind::Static, [0.0, 1.0, 0.0]).with_shape(mesh_shape(&grid(), 0.0))).unwrap();
     for k in 0..12u32 {
         let at = [(k % 4) as f64 - 1.5, 2.0 + 0.4 * (k / 4) as f64, (k % 3) as f64 - 1.0];
@@ -414,7 +420,6 @@ fn mesh_scene(config: PhysicsConfig) -> PhysicsWorld {
     let both = ShapeDesc::new(Geometry::Mesh { mesh: plane(), scale: [0.5, 1.0, 0.5], both_sides: true });
     pw.add_body(id(6), &BodyDesc::new(BodyKind::Static, [0.0, 4.0, 6.0]).with_shape(both)).unwrap();
     pw.add_body(id(7), &ball([0.0, 5.0, 6.0], 0.2, [0.0; 3])).unwrap();
-    pw
 }
 
 /// Every worker count steps a mesh scene to the same state, frame by frame.
@@ -536,6 +541,110 @@ fn an_image_and_a_registry_snapshot_build_the_same_world_on_another_thread() {
         assert_eq!(copied.check_hash(), transfer.check_hash());
         assert_eq!(stepped, straight, "canonical {canonical}: 60 frames stepped alike");
     }
+}
+
+/// v0.1.3 part (1), P4 (@physics-2, @vdw-physics): a transfer restores into a live world IN PLACE, through its own
+/// slots, while the live registry's order differs from the transfer's (it holds a hull first, interned by an image and
+/// then removed, which the transfer lacks). The installed world saves the transfer back byte for byte and steps as the
+/// copy does; the live registry doesn't move at the install; images saved before still restore and hash as they did;
+/// an image saved after round-trips.
+#[test]
+fn a_transfer_restores_in_place_through_its_own_slots_while_the_live_registry_differs() {
+    let config = PhysicsConfig::engine();
+    let mut live = PhysicsWorld::new(config).unwrap();
+    let octa =
+        vec![[0.3, 0.0, 0.0], [-0.3, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, -0.3, 0.0], [0.0, 0.0, 0.3], [0.0, 0.0, -0.3]];
+    let first =
+        BodyDesc::new(BodyKind::Dynamic, [8.0, 3.0, 8.0]).with_shape(ShapeDesc::new(Geometry::Hull { points: octa }));
+    live.add_body(id(90), &first).unwrap();
+    live.save_image().unwrap();
+    live.remove_body(id(90)).unwrap();
+    add_mesh_scene(&mut live);
+    let tetra = vec![[0.0; 3], [0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.4]];
+    live.add_body(
+        id(40),
+        &BodyDesc::new(BodyKind::Dynamic, [3.0, 3.0, 0.0]).with_shape(ShapeDesc::new(Geometry::Hull { points: tetra })),
+    )
+    .unwrap();
+    for _ in 0..30 {
+        live.step(DT).unwrap();
+    }
+    let before = live.save_image().unwrap();
+    let before_hash = live.state_hash().unwrap();
+    let before_transfer = live.save_transfer().unwrap();
+    // The copy: built from the live state, stepped on 20 frames, its transfer taken there.
+    let mut copy = PhysicsWorld::from_transfer(config, &before_transfer, &before_transfer.check_hash()).unwrap();
+    for _ in 0..20 {
+        copy.step(DT).unwrap();
+    }
+    let transfer = copy.save_transfer().unwrap();
+    assert!(live.registry_len() > copy.registry_len(), "the live registry holds the removed hull first");
+    let after_copy = hashes(&mut copy, 60);
+    // The live world steps elsewhere meanwhile, then takes the copy's state in place.
+    for _ in 0..5 {
+        live.step(DT).unwrap();
+    }
+    let len = live.registry_len();
+    live.restore_transfer(&transfer).unwrap();
+    assert_eq!(live.registry_len(), len, "the registry doesn't move at the install");
+    assert_eq!(live.save_transfer().unwrap(), transfer, "the installed state saves the copy's transfer back");
+    let after = live.save_image().unwrap();
+    assert_eq!(hashes(&mut live, 60), after_copy, "the installed world steps as the copy does");
+    live.restore_image(&after).unwrap();
+    assert_eq!(hashes(&mut live, 60), after_copy, "an image saved after the install round-trips");
+    live.restore_image(&before).unwrap();
+    assert_eq!(live.state_hash().unwrap(), before_hash, "an image saved before the install restores as it was");
+    assert_eq!(live.save_transfer().unwrap(), before_transfer);
+}
+
+/// P4's install cost (run alone, release: `cargo test -p pe-physics --release --locked --test meshes --
+/// --ignored --nocapture measure_restore`): 500 balls on the mesh scene's floor, settled, then restore_image against
+/// restore_transfer of the same state, each the median of 21, warm (the same world, restore_image's 21 first; fine
+/// for the ratio: @physics-2, the swap costs about one rollback restore).
+#[test]
+#[ignore = "a measurement: run alone, in release"]
+fn measure_restore_transfer_against_restore_image_at_500_balls() {
+    let config = PhysicsConfig::engine();
+    let mut pw = mesh_scene(config);
+    for k in 0..500u32 {
+        let at =
+            [f64::from(k % 25) * 0.45 - 5.4, 3.0 + 0.45 * f64::from(k / 100), f64::from((k / 25) % 4) * 0.45 - 0.7];
+        pw.add_body(id(1000 + k), &ball(at, 0.2, [0.0; 3])).unwrap();
+    }
+    for _ in 0..120 {
+        pw.step(DT).unwrap();
+    }
+    let image = pw.save_image().unwrap();
+    let transfer = pw.save_transfer().unwrap();
+    let time = |f: &mut dyn FnMut()| {
+        let mut v: Vec<f64> = (0..21)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        v.sort_by(f64::total_cmp);
+        v[10]
+    };
+    let image_ms = time(&mut || pw.restore_image(&image).unwrap());
+    let transfer_ms = time(&mut || pw.restore_transfer(&transfer).unwrap());
+    println!("MEASURED 500 balls: restore_image {image_ms:.3} ms, restore_transfer {transfer_ms:.3} ms (median of 21)");
+}
+
+/// P4: a transfer with other settings is refused before anything is written, and the world steps on as before.
+#[test]
+fn a_transfer_with_other_settings_is_refused_in_place_and_changes_nothing() {
+    let config = PhysicsConfig::engine();
+    let mut other = PhysicsWorld::new(PhysicsConfig { gravity: [0.0, -1.0, 0.0], ..config }).unwrap();
+    other.add_body(id(2), &ball([0.0, 1.0, 0.0], 0.2, [0.0; 3])).unwrap();
+    let foreign = other.save_transfer().unwrap();
+    let (mut live, mut twin) = (mesh_scene(config), mesh_scene(config));
+    assert!(matches!(
+        live.restore_transfer(&foreign),
+        Err(PhysicsError::BadImage(m)) if m.contains("world settings differ")
+    ));
+    assert_eq!(hashes(&mut live, 20), hashes(&mut twin, 20));
 }
 
 /// P3: an image is refused with a snapshot of another world's registry, and across a compaction either way: the old

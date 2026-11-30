@@ -1468,6 +1468,7 @@ mod tests {
             } else {
                 WorldOutcome::Refused { op: Some(0), reason: Reason::NoPermission }
             },
+            corrected: false,
         }
     }
     fn tx(e: u8) -> TxId {

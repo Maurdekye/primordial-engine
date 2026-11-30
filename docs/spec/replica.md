@@ -623,18 +623,61 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     backlog raises it above the job's base and it trails the present by more than a second.
   - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the
     live line first (a cut proposed before the entry came), then the copy at that frame, else `Pending`. A cut only
-    the copy holds isn't finalized until the swap (P4). An import or a rung-1 replay cancels the job.
+    the copy holds goes final from the swap's state (P4, below). An import or a rung-1 replay cancels the job.
   - **Threaded:** the live thread only queues (feeds, wanted cuts, the present, the hold) and reads (frame, roots,
     `Missed`); it never waits on a step. The thread runs the app's `on_start` hook first (the app lowers its
     priority there; pe-replica has no OS code), and is joined on drop.
-  - Not yet: the swap (P4), the catch-up fallback (P5), scripts in the copy (it has no runner, so a scripted world's job
-    fails and the change counts the fault), and the job's frames a second in a report (test 8).
+  - Not yet: the catch-up fallback (P5), scripts in the copy (P4b; it has no runner, so a scripted world's job fails
+    and the change counts the fault), and the job's frames a second in a report (test 8).
   - Tests [V]: `tests/rerun.rs` (the job against an oracle, roots by vector, restarts, `Missed`, the hold), and
     `restore.rs`'s `a_late_push_below_the_floor_is_re_run_to_the_oracle_s_state`,
     `a_late_push_below_the_running_job_s_base_starts_a_new_job`,
     `a_covered_cut_is_rooted_by_the_line_whose_vector_it_has`,
     `a_threaded_re_run_reaches_the_oracle_s_state_and_stops_with_its_replica` and
     `without_a_horizon_a_late_push_below_the_floor_is_still_a_fault`.
+- **The swap** (v0.1.3 part (1), P4; the note's 3.2, @engine-architect's local re-base) [V `replica.rs`, `rerun.rs`;
+  pe-physics's `restore_transfer`]. Opt-in (`with_swaps(w)`, on top of `with_reruns`).
+  - **Park:** the job stops at the first cut-grid frame T within w frames of the present and hands over a `Swap`: the
+    copy's world save, its canonical transfer, its vector and root at T, its vector and root at each grid frame it
+    passed (the newest 4096), and its change records.
+  - **Install:** the world save restored, and the transfer restored in place through its own slots (`restore_transfer`:
+    the epoch, the registry and every image saved before still hold). C3: my root at T, taken from the installed
+    state, must be the copy's; otherwise the backup goes back, a fault is counted and no new job starts (it would repeat
+    it). A swap the live replica moved past (the floor above T, a replay under way) is stale, and a new job starts. On
+    success the ring's keyframe at T is the installed state with the copy's vector, the history after T goes, T gets a
+    held snapshot, and `rerun_floor` is T: no rollback goes below T, and the live line re-steps T..present on the next
+    advance (at most w + 1 frames). [V desktop, 500 balls: `restore_transfer` 0.763 ms, `restore_image` 0.712 ms.]
+  - **Votes after the swap:** a cut at or above T that holds the late entries re-steps from T's held state when its
+    set's vector at T is the held state's (C1); one below T is the copy's root at its frame when the copy's vector there
+    is the cut's (C2); one at or above T without them is `Pending`, as no such line runs any more.
+  - **Finalize:** at or above T the floor moves as usual, the first difference looked for over [T, at) only (below T
+    both lines stepped the same entries; the swap replaced the state). Below T it moves without a state, and `Cv` stays
+    at the last agreed cut whose state is held. The keys of the line without the late entries in [old floor, T) go.
+    Once the floor reaches T, the re-run's state clears.
+  - **Records** (S5 v1.13): the copy's records from the lowest late entry up to T reach the next view, those below the
+    final frame views carried marked `corrected`. With swaps on, an entry a final cut left out and nothing voided is
+    held over, never `Dropped { Late }` (pe-api re-sends its own `Late` voids, which would do the action twice): it is
+    `Dropped` once S3 voids it and forgotten once a final cut includes it. A cut that includes one I stepped (the
+    author's case, which no source change reports, as the entry never left my source) starts its re-run. Effects, hits
+    and activation records come only from live steps at or above T, so the swap publishes none below the final frame
+    [I: by construction; the swap test asserts it, but its pit has no hits near the swap].
+  - **Rung 1:** `Cv`'s held state predates the swap and lacks the late entries, which are stamped below the old floor,
+    so below `Cv`. While `Cv` is below T and above the lowest late entry, `replay_to` answers `NotKept` before restoring
+    anything, and the ladder goes on to rung 2 (replaying from `Cv` gave the line without them). It also refuses a cut
+    in that span that lacks them, where `Cv` would serve: conservative.
+  - **Not yet (P4b):** scripts in the copy (a fork of the live runner, with the modules held since the base; until then
+    a scripted world's job fails, and held start's module replay stops at T as at the floor), and pe-api's activations
+    and builds over a corrected span.
+  - Tests [V]: `restore.rs`'s `a_swap_installs_the_copy_and_the_live_line_is_the_oracle_s`,
+    `the_author_s_push_a_final_cut_left_out_is_held_over_and_applied_never_dropped`,
+    `a_held_over_push_s3_voids_reads_dropped_with_its_reason`,
+    `a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_unchanged` and
+    `rung_1_at_a_cut_holding_a_late_entry_below_cv_is_refused_for_rung_2`; `rerun.rs`'s
+    `the_job_parks_at_the_swap_frame_and_hands_over_its_state`; `logic.rs`'s
+    `a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_copy_has_no_runner`; pe-physics's
+    `a_transfer_restores_in_place_through_its_own_slots_while_the_live_registry_differs` and
+    `a_transfer_with_other_settings_is_refused_in_place_and_changes_nothing`; pe-render's
+    `a_correction_below_the_final_frame_is_never_told`.
 - **Not built:** compacting pe-physics's geometry registry after a trim, which the old loop did (review P22-12)
   [V: pe-replica never calls `compact_images`].
 

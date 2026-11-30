@@ -446,10 +446,46 @@ impl PhysicsWorld {
                 "image saved against another geometry registry (another world's, or before compact_images)",
             ));
         }
+        self.restore_through(image, None)
+    }
+
+    /// A transfer's state, restored into this world in place (v0.1.3 part (1), P4's swap: a re-run copy's state
+    /// installed in the live world, which keeps its registry, so every image it saved before still restores). It is
+    /// [`Self::restore_image`]'s restore through slots built from the transfer's own blobs, in its order: Box3D's world
+    /// bytes name geometry by its index in the slots they are read with, and a transfer's indices are into its own list
+    /// (@physics-2, @vdw-physics). This world's registry is left as it is; the next [`Self::save_image`] interns the
+    /// restored shapes' geometry by content, reusing what it holds and appending the rest. Settings that differ refuse
+    /// it before anything is written. What no image or transfer holds (contact caps, the couplings log, players' ground
+    /// reports) stays this world's: the caller sets it. It trusts its transfer, as an image is trusted: no check hash
+    /// and no save-back check, since it is this machine's own copy's. A peer's state still arrives only through
+    /// [`Self::from_transfer`], which checks the confirmed hash (@physics-2, @vdw-physics).
+    pub fn restore_transfer(&mut self, transfer: &Transfer) -> Result<(), PhysicsError> {
+        if self.world.locked {
+            return Err(PhysicsError::Locked);
+        }
+        let mut registry = GeometryRegistry::new();
+        for (kind, bytes) in &transfer.geometry {
+            let h = box3d_rust::core::hash64_non_zero(bytes);
+            registry.append(kind_of(*kind).expect("checked by from_bytes"), h, bytes.clone());
+        }
+        let mut slots = registry.to_slots();
+        self.restore_through(&transfer.image, Some(&mut slots))
+    }
+
+    /// The restore [`Self::restore_image`] and [`Self::restore_transfer`] share: settings first, then the world bytes
+    /// through `slots` (this world's own when `None`), the tables, and the canonical keys, the world poisoned in
+    /// between.
+    fn restore_through(&mut self, image: &WorldImage, slots: Option<&mut [RegistrySlot]>) -> Result<(), PhysicsError> {
         check_settings(&self.world, image)?;
-        self.images.refresh_slots();
+        let slots = match slots {
+            Some(s) => s,
+            None => {
+                self.images.refresh_slots();
+                &mut self.images.slots[..]
+            }
+        };
         self.poisoned = true;
-        restore_into(&mut self.world, &mut self.images.slots, image)?;
+        restore_into(&mut self.world, slots, image)?;
         self.set_tables(image)?;
         // The image holds no canonical shape keys (they are a function of the objects, which it does hold), and the
         // restore zeroed them: under the canonical rules, key the restored shapes again.

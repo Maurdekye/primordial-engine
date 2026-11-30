@@ -29,7 +29,7 @@ use crate::world::{WorldModel, apply_order};
 
 /// How many cut-grid frames the job remembers having passed (vector and root), for a wanted cut that arrives after
 /// the copy passed its frame. Older ones are answered `Pending` (counted unmatched).
-pub const PASSED_KEPT: usize = 64;
+pub const PASSED_KEPT: usize = 4096;
 
 /// What a fed frame did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +73,13 @@ pub trait Job: Send {
     fn take_missed(&mut self) -> Option<Frame> {
         None
     }
+    /// Park at the first cut-grid frame within `within` frames of the present and hand over a [`Swap`] (P4); `None`,
+    /// never (P3's job, which runs to the present).
+    fn set_swap_within(&mut self, within: Option<u64>);
+    /// The live floor: a swap below it is stale, so the job parks only at or above it.
+    fn set_swap_floor(&mut self, floor: Frame);
+    /// The swap, once parked at its frame: a [`Swap`] of the world model's saved type.
+    fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>>;
 }
 
 /// What builds a job, gathered on the live thread and run where the job steps ([`ThreadedJob`]): the copy's build is
@@ -86,6 +93,8 @@ struct Inbox {
     wants: Vec<(CutRef, Vector)>,
     present: Option<Frame>,
     hold: Option<Option<Frame>>,
+    swap_within: Option<Option<u64>>,
+    swap_floor: Option<Frame>,
 }
 
 /// What a [`ThreadedJob`]'s thread publishes after each frame it steps.
@@ -99,6 +108,7 @@ struct Outbox {
     roots: Vec<(CutRef, Hash)>,
     missed: Option<Frame>,
     failed: bool,
+    swap: Option<Box<dyn std::any::Any + Send>>,
 }
 
 #[derive(Default)]
@@ -167,6 +177,12 @@ fn run(mut job: Box<dyn Job>, shared: &Shared) {
         if let Some(h) = inbox.hold {
             job.set_hold(h);
         }
+        if let Some(w) = inbox.swap_within {
+            job.set_swap_within(w);
+        }
+        if let Some(f) = inbox.swap_floor {
+            job.set_swap_floor(f);
+        }
         let report = job.step(1);
         failed |= report.is_err();
         {
@@ -180,6 +196,9 @@ fn run(mut job: Box<dyn Job>, shared: &Shared) {
             out.root = job.root();
             out.counts = job.counts();
             out.roots.extend(job.take_roots());
+            if let Some(s) = job.take_swap() {
+                out.swap = Some(s);
+            }
             if let Some(g) = missed {
                 out.missed = Some(out.missed.map_or(g, |m| m.min(g)));
             }
@@ -243,9 +262,21 @@ impl Job for ThreadedJob {
     fn take_missed(&mut self) -> Option<Frame> {
         self.outbox().missed.take()
     }
+    fn set_swap_within(&mut self, within: Option<u64>) {
+        self.inbox().swap_within = Some(within);
+    }
+    fn set_swap_floor(&mut self, floor: Frame) {
+        self.inbox().swap_floor = Some(floor);
+    }
+    fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.outbox().swap.take()
+    }
 }
 
-impl<W: WorldModel + Clone> Job for RerunJob<W> {
+impl<W: WorldModel + Clone + 'static> Job for RerunJob<W>
+where
+    W::Saved: 'static,
+{
     fn feed(&mut self, frame: Frame, set: Vec<SignedEntry>, present: Frame) -> Result<Fed, OffLoopError> {
         RerunJob::feed(self, frame, set, present)
     }
@@ -276,6 +307,15 @@ impl<W: WorldModel + Clone> Job for RerunJob<W> {
     fn counts(&self) -> (u64, u64, u64) {
         (self.unmatched, self.restarts, self.frames)
     }
+    fn set_swap_within(&mut self, within: Option<u64>) {
+        self.swap_within = within;
+    }
+    fn set_swap_floor(&mut self, floor: Frame) {
+        RerunJob::set_swap_floor(self, floor)
+    }
+    fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        RerunJob::take_swap(self).map(|s| Box::new(s) as Box<dyn std::any::Any + Send>)
+    }
 }
 
 /// What the replica's re-runs did, for test 8's report (P3).
@@ -290,6 +330,10 @@ pub struct RerunCounts {
     pub failed: u64,
     /// Changes with no valid base at or below them.
     pub no_base: u64,
+    /// Swaps installed (P4), and installs refused: the copy's root at T not the installed state's (C3), or a
+    /// refused restore; the live line is then left as it was and a new job starts.
+    pub swaps: u64,
+    pub install_failed: u64,
     pub restarts: u64,
     pub unmatched: u64,
     pub frames: u64,
@@ -304,6 +348,47 @@ pub struct RerunDone {
     pub frame: Frame,
     pub vector: Vector,
     pub root: Option<(Frame, Hash)>,
+}
+
+/// What a job hands the live replica at the swap (P4; the note's 3.2): its copy's state at the swap frame T, a
+/// canonical transfer of it (serialized on the job's thread), its vector and root there, the vector and root at every
+/// cut-grid frame it passed (C2: the live replica roots the covered cuts below T from them), and the change records
+/// its steps made (S5: installed as a replay's).
+pub struct Swap<S> {
+    pub(crate) frame: Frame,
+    pub(crate) world: S,
+    pub(crate) transfer: pe_physics::Transfer,
+    pub(crate) vector: Vector,
+    pub(crate) root: Hash,
+    pub(crate) passed: Vec<(Frame, Vector, Hash)>,
+    pub(crate) records: Vec<(pe_seams::StepRecord, crate::replica::Seen)>,
+}
+
+impl<S> Swap<S> {
+    /// The swap frame T.
+    pub fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    /// The copy's root at T.
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+
+    /// The copy's vector at T.
+    pub fn vector(&self) -> &Vector {
+        &self.vector
+    }
+
+    /// The cut-grid frames it passed, with its vector and root at each.
+    pub fn passed(&self) -> &[(Frame, Vector, Hash)] {
+        &self.passed
+    }
+
+    /// The change records' frames and entries.
+    pub fn record_entries(&self) -> Vec<(Frame, pe_seams::EntryRef)> {
+        self.records.iter().map(|(r, _)| (r.frame, r.entry)).collect()
+    }
 }
 
 /// A state the copy kept as it passed a policy frame: a base for its own restarts.
@@ -332,6 +417,11 @@ pub struct RerunJob<W: WorldModel + Clone> {
     wants: BTreeMap<Frame, Vec<(CutRef, Vector)>>,
     /// Roots taken for wanted cuts, until the live thread takes them.
     roots: Vec<(CutRef, Hash)>,
+    /// Park at the first cut-grid frame within this many frames of the present, and the swap made there (P4).
+    swap_within: Option<u64>,
+    swap_floor: Frame,
+    swap: Option<Swap<W::Saved>>,
+    swap_taken: bool,
     /// Wanted cuts neither the copy matched nor will (its frame passed with another vector, or too long ago).
     pub unmatched: u64,
     /// Restarts from its own kept states.
@@ -342,7 +432,8 @@ pub struct RerunJob<W: WorldModel + Clone> {
 
 impl<W: WorldModel + Clone> RerunJob<W> {
     /// A job stepping `copy` on from its frame, keeping a state of its own every `every` frames, the newest `window`.
-    pub fn new(copy: OffLoop<W>, every: u64, window: usize) -> RerunJob<W> {
+    pub fn new(mut copy: OffLoop<W>, every: u64, window: usize) -> RerunJob<W> {
+        copy.keep_records();
         let present = copy.frame();
         let mut job = RerunJob {
             copy,
@@ -355,6 +446,10 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             passed: BTreeMap::new(),
             wants: BTreeMap::new(),
             roots: Vec::new(),
+            swap_within: None,
+            swap_floor: Frame(0),
+            swap: None,
+            swap_taken: false,
             unmatched: 0,
             restarts: 0,
             frames: 0,
@@ -433,7 +528,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
     /// Step at most `budget` frames: every fed frame below the present, never at or past the hold.
     pub fn step(&mut self, budget: u64) -> Result<Report, OffLoopError> {
         let mut stepped = 0;
-        while stepped < budget {
+        while stepped < budget && self.swap.is_none() && !self.swap_taken {
             let f = self.copy.frame();
             if f >= self.present || self.hold.is_some_and(|h| f >= h) {
                 break;
@@ -448,13 +543,46 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             let at = self.copy.frame();
             if let Some(root) = root {
                 self.passed(at, root);
+                let near = self.swap_within.is_some_and(|w| self.present.0.saturating_sub(at.0) <= w);
+                if near && at >= self.swap_floor {
+                    self.swap = self.make_swap(at, root);
+                    break;
+                }
             }
             if at.0.is_multiple_of(self.every) {
                 self.keep_state();
             }
         }
         let frame = self.copy.frame();
-        Ok(Report { frame, stepped, parked: frame >= self.present })
+        let parked = frame >= self.present || self.swap.is_some() || self.swap_taken;
+        Ok(Report { frame, stepped, parked })
+    }
+
+    /// The swap at `at` (the copy's frame, a cut-grid frame with root `root`).
+    fn make_swap(&mut self, at: Frame, root: Hash) -> Option<Swap<W::Saved>> {
+        let transfer = self.copy.replica().physics().save_transfer().ok()?;
+        let world = self.copy.replica().world().save();
+        let vector = self.copy.replica().vector().clone();
+        let passed = self.passed.iter().map(|(f, (v, h))| (*f, v.clone(), *h)).collect();
+        let records = self.copy.take_records();
+        Some(Swap { frame: at, world, transfer, vector, root, passed, records })
+    }
+
+    /// Park at the first cut-grid frame within `within` frames of the present (P4).
+    pub fn set_swap_within(&mut self, within: Option<u64>) {
+        self.swap_within = within;
+    }
+
+    /// The live floor (P4): park only at or above it, as a swap below it is stale.
+    pub fn set_swap_floor(&mut self, floor: Frame) {
+        self.swap_floor = self.swap_floor.max(floor);
+    }
+
+    /// The swap, once the copy has parked at its frame; the job then steps no more.
+    pub fn take_swap(&mut self) -> Option<Swap<W::Saved>> {
+        let s = self.swap.take();
+        self.swap_taken |= s.is_some();
+        s
     }
 
     /// The copy reached grid frame `at` with root `root`: wanted cuts there whose set's vector is the copy's get it.

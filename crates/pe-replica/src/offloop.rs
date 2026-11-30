@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use pe_physics::PhysicsError;
 use pe_seams::{ChainId, Cut, CutImport, LeafKey, LineId, PhysicsImage};
-use pe_seams::{Frame, Hash, ObjectId, Outcome, SignedEntry};
+use pe_seams::{EntryRef, Frame, Hash, ObjectId, Outcome, SignedEntry, StepRecord};
 use pe_world::branch::{BranchError, LineListPresent, Sealed, Tail};
 use pe_world::{Read, World};
 
@@ -75,23 +75,35 @@ pub struct OffLoop<W: WorldModel + Clone> {
     open: Option<FrameStep>,
     /// The root of the latest cut frame reached, with that frame.
     root: Option<(Frame, Hash)>,
+    /// The change records its steps made, by entry, while kept ([`Self::keep_records`]; P4's swap installs them).
+    records: Option<BTreeMap<EntryRef, (StepRecord, crate::replica::Seen)>>,
 }
 
 impl<W: WorldModel + Clone> OffLoop<W> {
     /// A copy of `live`'s present, at its frame, stepping its scripts with `runner` (a fork of the live runner over
     /// the same modules, pe-replica's `LogicRunner::fork`; `None` for a world without scripts).
     pub fn of_present(live: &ReplicaImpl<W>, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
-        Ok(OffLoop { r: live.copy_present(runner)?, open: None, root: None })
+        Ok(OffLoop { r: live.copy_present(runner)?, open: None, root: None, records: None })
     }
 
     /// A copy over `r`, a replica built off the live history ([`ReplicaImpl::rerun_copy`]; P3).
     pub(crate) fn of_replica(r: ReplicaImpl<W>) -> Self {
-        OffLoop { r, open: None, root: None }
+        OffLoop { r, open: None, root: None, records: None }
+    }
+
+    /// Keep the change records its steps make, by entry, the newest for each (P4).
+    pub(crate) fn keep_records(&mut self) {
+        self.records.get_or_insert_with(BTreeMap::new);
+    }
+
+    /// The kept records, taken.
+    pub(crate) fn take_records(&mut self) -> Vec<(StepRecord, crate::replica::Seen)> {
+        self.records.as_mut().map(std::mem::take).unwrap_or_default().into_values().collect()
     }
 
     /// A copy built from a kept final cut at frame `k` with root `root` ([`ReplicaImpl::restore_final`]).
     pub(crate) fn at_cut(r: ReplicaImpl<W>, k: Frame, root: Hash) -> Self {
-        OffLoop { r, open: None, root: Some((k, root)) }
+        OffLoop { r, open: None, root: Some((k, root)), records: None }
     }
 
     /// S7 row 4b, piece 2: replays the final entries from this copy's frame to `fb` (`Cb`'s frame) and checks the
@@ -130,7 +142,7 @@ impl<W: WorldModel + Clone> OffLoop<W> {
     /// A second copy at the same frame (`O` and `W` from one restore). Only between frames.
     pub fn fork(&self, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
         assert!(self.open.is_none(), "fork between frames only");
-        Ok(OffLoop { r: self.r.copy_present(runner)?, open: None, root: self.root })
+        Ok(OffLoop { r: self.r.copy_present(runner)?, open: None, root: self.root, records: None })
     }
 
     /// The frame this copy steps next.
@@ -159,6 +171,9 @@ impl<W: WorldModel + Clone> OffLoop<W> {
             None => self.r.begin_frame(false).ok_or(OffLoopError::NotStepped(self.r.next_frame()))?,
         };
         let root = self.r.finish_frame(acc, false);
+        if let Some(kept) = self.records.as_mut() {
+            kept.extend(self.r.take_scratch_records());
+        }
         self.r.clear_scratch_records();
         if let Some(h) = root {
             self.root = Some((self.r.next_frame(), h));
@@ -200,6 +215,9 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         assert!(self.open.is_none(), "restore between frames only");
         self.r.restore_state(k, world, image, vector)?;
         self.root = None;
+        if let Some(kept) = self.records.as_mut() {
+            kept.retain(|_, (r, _)| r.frame < k);
+        }
         Ok(())
     }
 }
