@@ -2,8 +2,10 @@
 //! Core's next timeout, feeds it what arrives, and sends what it returns.
 //!
 //! - **To and from the simulation thread:** bounded queues. [`NetHandle`] is the simulation thread's end and
-//!   implements seam S4's `Transport`; nothing on it blocks. A full outgoing queue is a local fault, reported as
-//!   `QueueFull`, never a stall.
+//!   implements seam S4's `Transport`; nothing on it blocks. A command the full queue can't take waits in the
+//!   handle's own overflow, in order, and goes on the next `send`, `poll` or `events`: a burst (a catch-up) or a
+//!   stalled network thread delays a send, never drops it (L3 of the v0.1.3 transport audit). Only a thread that is
+//!   gone refuses one, reported as `QueueFull`.
 //! - **Waking:** after queueing a command, the handle sends an empty datagram to the thread's socket from a
 //!   loopback socket of its own, so the thread doesn't sleep through new work. The Core never sees empty
 //!   datagrams.
@@ -101,8 +103,13 @@ pub struct NetHandle {
     /// The lifecycle channel, until [`NetHandle::control`] takes it.
     life: Option<Receiver<Lifecycle>>,
     life_dropped: Arc<AtomicU64>,
+    /// The Core's `no_link_drops`, as the thread last saw it.
+    no_link: Arc<AtomicU64>,
     join: Option<JoinHandle<io::Result<()>>>,
     events: Vec<NetEvent>,
+    /// Commands the full command queue couldn't take yet, oldest first: every later command waits behind them, so
+    /// the thread sees them in the order they were given.
+    overflow: VecDeque<Command>,
     /// Messages `events` took off the queue, which `poll` serves first: reliable lanes deliver each message once,
     /// so the handle never drops one. A caller that only calls `events` (a join loop) thus takes messages past the
     /// channel's backpressure: this grows at the incoming rate, bounded in practice by the join window and the
@@ -172,13 +179,15 @@ struct Waker {
 
 impl Waker {
     fn command(&self, c: Command) -> bool {
-        match self.cmd.try_send(c) {
-            Ok(()) => {
-                let _ = self.socket.send_to(&[], self.to);
-                true
-            }
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-        }
+        self.try_command(c).is_ok()
+    }
+
+    /// The error hands the command back, so the handle can keep it (L3): boxing it would cost an allocation per send.
+    #[allow(clippy::result_large_err)]
+    fn try_command(&self, c: Command) -> Result<(), TrySendError<Command>> {
+        self.cmd.try_send(c)?;
+        let _ = self.socket.send_to(&[], self.to);
+        Ok(())
     }
 
     fn try_clone(&self) -> io::Result<Self> {
@@ -256,21 +265,25 @@ impl NetHandle {
         let (life_tx, life) = sync_channel(queue);
         let life_dropped = Arc::new(AtomicU64::new(0));
         let dropped = life_dropped.clone();
+        let no_link = Arc::new(AtomicU64::new(0));
+        let no_link_core = no_link.clone();
         let (voice_out_tx, voice_out_rx) = sync_channel(VOICE_OUT_QUEUE);
         let (voice_in_tx, voice_in_rx) = sync_channel(VOICE_IN_QUEUE);
         let voice_shared = Arc::new(VoiceShared::default());
         let voice = Voice { out: voice_out_rx, inbox: voice_in_tx, shared: voice_shared.clone() };
-        let join = std::thread::Builder::new()
-            .name("pe-net".into())
-            .spawn(move || run(core, socket, clock, cmd_rx, (out_tx, arrival), (life_tx, queue, dropped), voice))?;
+        let join = std::thread::Builder::new().name("pe-net".into()).spawn(move || {
+            run(core, socket, clock, cmd_rx, (out_tx, arrival), (life_tx, queue, dropped, no_link_core), voice)
+        })?;
         Ok(Self {
             frame_clock,
             waker: Waker { cmd, socket: waker, to: wake_to },
             out,
             life: Some(life),
             life_dropped,
+            no_link,
             join: Some(join),
             events: Vec::new(),
+            overflow: VecDeque::new(),
             received: VecDeque::new(),
             stats: BTreeMap::new(),
             voice: Some((voice_out_tx, voice_in_rx)),
@@ -286,9 +299,53 @@ impl NetHandle {
         Ok(Some(VoiceEnd { out, inbox, socket, to: self.waker.to, shared: self.voice_shared.clone(), dropped_out: 0 }))
     }
 
-    /// Queue a command and wake the thread. `false` if the queue is full (a local fault).
+    /// Queue a command and wake the thread. A full queue keeps it in the handle's overflow, behind any already
+    /// there, so it is never lost; `false` only if the thread is gone.
     pub fn command(&mut self, c: Command) -> bool {
-        self.waker.command(c)
+        if !self.flush_overflow() {
+            return false;
+        }
+        if !self.overflow.is_empty() {
+            self.overflow.push_back(c);
+            return true;
+        }
+        match self.waker.try_command(c) {
+            Ok(()) => true,
+            Err(TrySendError::Full(c)) => {
+                self.overflow.push_back(c);
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Hand the thread what the overflow holds, oldest first, while the queue takes it. `false` if the thread is
+    /// gone (the overflow is then cleared: nobody will take it).
+    fn flush_overflow(&mut self) -> bool {
+        while let Some(c) = self.overflow.pop_front() {
+            match self.waker.try_command(c) {
+                Ok(()) => {}
+                Err(TrySendError::Full(c)) => {
+                    self.overflow.push_front(c);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.overflow.clear();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Lane messages the thread's Core dropped because their peer had no connection ([`Core::no_link_drops`]).
+    pub fn no_link_drops(&self) -> u64 {
+        self.no_link.load(Ordering::Relaxed)
+    }
+
+    /// Commands waiting in the handle's overflow for room in the queue.
+    pub fn overflow_len(&self) -> usize {
+        self.overflow.len()
     }
 
     /// The lifecycle's next outcome (6.3-6.6), while the handle still has the lifecycle channel; `None` after
@@ -312,6 +369,7 @@ impl NetHandle {
     /// Take outputs off the queue until a message arrives (`until_received`) or none are left. Without
     /// `until_received`, messages are kept, in order, for `poll`.
     fn pump(&mut self, until_received: bool) -> Option<Received> {
+        self.flush_overflow();
         if until_received && let Some(r) = self.received.pop_front() {
             return Some(r);
         }
@@ -398,7 +456,7 @@ fn run(
     clock: HostClock,
     cmds: Receiver<Command>,
     (out, arrival): (SyncSender<Output>, Option<Arrival>),
-    (life, life_cap, life_dropped): (SyncSender<Lifecycle>, usize, Arc<AtomicU64>),
+    (life, life_cap, life_dropped, no_link): (SyncSender<Lifecycle>, usize, Arc<AtomicU64>, Arc<AtomicU64>),
     voice: Voice,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; 65_536];
@@ -424,6 +482,7 @@ fn run(
                 Command::Stop => return shut(&mut core, &socket, now),
             }
         }
+        no_link.store(core.no_link_drops(), Ordering::Relaxed);
         // Voice out: each packet to every admitted link (Core::send_voice).
         while let Ok((tier, b)) = voice.out.try_recv() {
             core.send_voice(now, tier, b);

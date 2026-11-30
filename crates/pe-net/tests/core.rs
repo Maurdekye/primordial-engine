@@ -1646,6 +1646,120 @@ fn a_one_way_outage_past_t_idle_comes_back_within_a_second() {
 }
 
 #[test]
+fn what_a_redialled_link_owed_and_what_was_sent_while_down_arrive_on_the_new_one() {
+    // L2 of the v0.1.3 transport audit: the connection that replaces a lost one started with an empty link, so the
+    // old one's unacknowledged messages, and every send while it was down (L1), were gone.
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+    net.run(1_000);
+    let big = Bytes::from(vec![9u8; 5_000]); // the stream path
+    for i in 0..20u8 {
+        net.nodes[a].core.send(kb, Lane::Action, Bytes::from(vec![i; 30]));
+    }
+    net.nodes[a].core.send(kb, Lane::Action, big.clone());
+    net.run(4_000); // closed at T_idle (3 s), redialling
+    assert!(net.nodes[a].events.contains(&NetEvent::LinkDown { peer: kb }));
+    for i in 20..30u8 {
+        net.nodes[a].core.send(kb, Lane::Action, Bytes::from(vec![i; 30]));
+    }
+    net.nodes[a].core.send(kb, Lane::Protocol, Bytes::from_static(b"vote while down"));
+    net.run(2_000);
+    net.dead.clear();
+    let mut up = false;
+    for _ in 0..400 {
+        run_admitting(&mut net, a, b, 10);
+        up |= net.up(a, kb) && net.up(b, ka);
+    }
+    assert!(up, "{:?}", net.nodes[a].events);
+    let got: Vec<&Bytes> = net.nodes[b].got.iter().filter(|r| r.from == ka).map(|r| &r.bytes).collect();
+    for i in 0..30u8 {
+        assert!(got.contains(&&Bytes::from(vec![i; 30])), "message {i} missing: {} arrived", got.len());
+    }
+    assert!(got.contains(&&big), "the stream message");
+    assert!(got.contains(&&Bytes::from_static(b"vote while down")));
+}
+
+#[test]
+fn what_an_established_link_owed_goes_on_the_duplicate_that_replaces_it() {
+    // @engine-architect's M1 on the audit's fixes. A dial skips a peer already connected, so an established link meets a
+    // duplicate only on the side that accepts: the one-way outage, where X hears nothing and closes at T_idle and
+    // redials, while Y still holds the old link with what it sent X unacknowledged. Y's short-header packets are lost
+    // until X's new connection is confirmed at Y, so no stateless reset ends the old link first: Y decides the
+    // duplicate contest (6.2). Whichever connection wins, every message Y sent must reach X.
+    // Which connection wins, and whether the old link goes down first, varies from run to run (each Core's own
+    // randomness): twelve rounds of each, and at least one must go by the contest (about 1 in 4 does, so 24 all missing it is ~0.1 %) [V: without the carry, a round
+    // where the new connection won the contest delivered 0 of Y's 21 messages].
+    let mut contests = 0;
+    for round in 0..24 {
+        let x_is_a = round % 2 == 0;
+        let (mut net, a, b) = members_with(redialling(60_000));
+        let (x, y) = if x_is_a { (a, b) } else { (b, a) };
+        let (kx, ky) = (net.nodes[x].key, net.nodes[y].key);
+        let x_addr = net.nodes[x].addr;
+        net.dead = vec![x_addr];
+        net.run(1_000);
+        for i in 0..20u8 {
+            net.nodes[y].core.send(kx, Lane::Action, Bytes::from(vec![i; 30]));
+        }
+        let big = Bytes::from(vec![9u8; 5_000]); // the stream path
+        net.nodes[y].core.send(kx, Lane::Action, big.clone());
+        net.run(3_800); // X closed at T_idle (3 s) and redials; Y still holds the old link
+        assert!(net.nodes[x].events.contains(&NetEvent::LinkDown { peer: ky }), "X closed");
+        net.dead.clear();
+        let y_addr = net.nodes[y].addr;
+        net.extra =
+            Some(Box::new(
+                move |_, from, _, bytes| {
+                    if from == y_addr && bytes.first().is_some_and(|b| b & 0x80 == 0) { 1_000_000 } else { 0 }
+                },
+            ));
+        for n in &mut net.nodes {
+            n.events.clear();
+        }
+        run_admitting(&mut net, a, b, 2_500);
+        let contested = !net.nodes[y].events.iter().any(|e| matches!(e, NetEvent::LinkDown { .. }));
+        contests += usize::from(contested);
+        net.extra = None;
+        run_admitting(&mut net, a, b, 3_000);
+        let got: Vec<&Bytes> = net.nodes[x].got.iter().filter(|r| r.from == ky).map(|r| &r.bytes).collect();
+        eprintln!(
+            "X = {}: Y's old link {}; {} of Y's messages arrived; Y's events {:?}",
+            if x_is_a { "A" } else { "B" },
+            if contested { "went by the contest" } else { "went down first" },
+            got.len(),
+            net.nodes[y].events
+        );
+        for i in 0..20u8 {
+            assert!(got.contains(&&Bytes::from(vec![i; 30])), "X = A: {x_is_a}: message {i} missing");
+        }
+        assert!(got.contains(&&big), "X = A: {x_is_a}: the stream message");
+        assert_eq!(net.nodes[y].core.no_link_drops(), 0);
+        assert!(net.up(x, ky) && net.up(y, kx));
+    }
+    eprintln!("{contests} of 24 rounds went by the duplicate contest");
+    assert!(contests > 0, "no round exercised the duplicate contest");
+}
+
+#[test]
+fn what_a_redial_that_gives_up_held_is_counted_dropped() {
+    let (mut net, a, b) = members_with(redialling(5_000));
+    let kb = net.nodes[b].key;
+    net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+    net.run(1_000);
+    for i in 0..4u8 {
+        net.nodes[a].core.send(kb, Lane::Action, Bytes::from(vec![i; 30]));
+    }
+    net.run(3_000);
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"while down"));
+    net.run(5_000 + 200);
+    assert!(lost(&net.nodes[a], kb));
+    assert_eq!(net.nodes[a].core.no_link_drops(), 5, "the four owed and the one sent while down");
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"after"));
+    assert_eq!(net.nodes[a].core.no_link_drops(), 6);
+}
+
+#[test]
 fn a_redial_gives_up_after_its_window_and_reports_the_link_lost() {
     let (mut net, a, b) = members_with(redialling(5_000));
     let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);

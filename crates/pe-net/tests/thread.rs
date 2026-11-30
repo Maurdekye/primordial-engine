@@ -324,6 +324,80 @@ fn the_arrival_callback_fires_when_messages_reach_the_handle() {
 }
 
 /// A and B over loopback with B welcomed and the link up at A: (A, B, B's key, A's events so far).
+#[test]
+fn a_burst_past_a_full_command_queue_is_delayed_never_dropped() {
+    // L3 of the v0.1.3 transport audit: the handle used to drop a send the full command queue couldn't take, and
+    // raise only `QueueFull`. B's queue holds 2 commands here, so a burst overflows it at once.
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let (ia, ib) = (Identity::from_seed(&[1; 32]), Identity::from_seed(&[2; 32]));
+    let (ka, kb) = (MemberKey(ia.public()), MemberKey(ib.public()));
+    let sa = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sb = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_a = sa.local_addr().unwrap();
+    let ca = Core::new(Config::new(hello(), true), ia, [1; 32]).unwrap();
+    let cb = Core::new(Config::new(hello(), false), ib, [2; 32]).unwrap();
+    let mut a = NetHandle::spawn(ca, sa, clock.clone(), 4096).unwrap();
+    let mut b = NetHandle::spawn(cb, sb, clock, 2).unwrap();
+    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    assert!(b.command(Command::Dial(invite)));
+    let mut a_events = Vec::new();
+    assert!(until(|| {
+        a_events.extend(a.events());
+        a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
+    }));
+    let welcome = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    assert!(a.command(Command::Admit { peer: kb, welcome }));
+    let mut welcomed = false;
+    assert!(until(|| {
+        while let Some(l) = b.poll_lifecycle() {
+            welcomed |= matches!(l, Lifecycle::Welcomed { peer, .. } if peer == ka);
+        }
+        welcomed
+    }));
+
+    const N: u32 = 3_000;
+    for i in 0..N {
+        b.send(ka, Lane::Action, Bytes::from(i.to_le_bytes().to_vec()));
+    }
+    let mut seen = Vec::new();
+    assert!(
+        until(|| {
+            b.events();
+            a.events();
+            while let Some(r) = a.poll() {
+                seen.push(u32::from_le_bytes(r.bytes[..].try_into().unwrap()));
+            }
+            seen.len() >= N as usize
+        }),
+        "{} of {N} arrived",
+        seen.len()
+    );
+    // Action is delivered once, in any order (3.3): a datagram lost on loopback under the burst comes later.
+    seen.sort_unstable();
+    assert_eq!(seen, (0..N).collect::<Vec<_>>(), "every message, once");
+    assert!(!b.events().iter().any(|e| matches!(e, NetEvent::QueueFull { .. })), "nothing refused");
+    a.stop().unwrap();
+    b.stop().unwrap();
+}
+
+#[test]
+fn a_send_to_a_peer_with_no_connection_is_counted() {
+    // L1 of the v0.1.3 transport audit: a send to a peer with no link was dropped without a trace.
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let ia = Identity::from_seed(&[1; 32]);
+    let stranger = MemberKey(Identity::from_seed(&[3; 32]).public());
+    let sa = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ca = Core::new(Config::new(hello(), true), ia, [1; 32]).unwrap();
+    let mut a = NetHandle::spawn(ca, sa, clock, 4096).unwrap();
+    for _ in 0..3 {
+        a.send(stranger, Lane::Action, Bytes::from_static(b"lost"));
+    }
+    assert!(until(|| a.no_link_drops() == 3), "counted {}", a.no_link_drops());
+    a.stop().unwrap();
+}
+
 fn linked() -> (NetHandle, NetHandle, MemberKey, Vec<NetEvent>) {
     let start = Instant::now();
     let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));

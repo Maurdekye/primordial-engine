@@ -252,12 +252,23 @@ Rules for all lanes [I]:
 - **Once.** The receiver drops duplicates, so each message is delivered to the caller once.
 - **Per link.** Everything is per peer pair: one connection, one budget (4), one set of queues. A slow peer slows
   only what is sent to it.
-- **On a link going down,** the messages still queued for it are dropped, and the caller gets `LinkDown`. pe-agree
-  recovers what the other side lacks through its own protocol, as it must anyway for a peer that was away.
+- **On a link going down** (v0.1.3 transport audit, L1 and L2), the caller gets `LinkDown`. If the link is
+  redialled (6.5), the messages it still owed (Protocol and Action not yet acknowledged, stream messages not yet
+  handed to QUIC, lane streams opened and not yet acknowledged whole) and every message sent to the peer while it
+  is down are kept, up to `ORPHAN_CAP` (64 MiB) per peer. They go into the link of the connection that takes the
+  peer's place, ahead of anything sent after it, in order, and leave once it opens [V `pe-net/tests/core.rs`
+  `what_a_redialled_link_owed_and_what_was_sent_while_down_arrive_on_the_new_one`]. One the peer got, its
+  acknowledgement lost, arrives twice; pe-agree ignores duplicates. Otherwise (no redial, a redial that ends
+  without a link, or past the cap) they are dropped and counted (`Core::no_link_drops`, the handle's
+  `no_link_drops`), as is a message to a peer with no connection at all. pe-agree recovers what the other side
+  lacks through its own protocol, as it must anyway for a peer that was away: its head announcements reveal the
+  hole, and its fetch fills it.
 - **Reliable means per connection** [@design-reviewer's Low 1 on v1]. The lane state lives with the QUIC
-  connection, so when another connection to the same peer replaces it (6.2: a redial after an address change
-  that wins on the lower key), its unacknowledged Protocol and Action messages are lost, with no `LinkDown`.
-  pe-agree must tolerate this the same way: it never relies on pe-net alone for a message it needs.
+  connection. When another connection to the same peer replaces an established one (6.2: a duplicate that wins on
+  the lower key), what the old link owed is carried to the new one the same way (@engine-architect's M1 on the
+  audit's fixes) [V `pe-net/tests/core.rs`
+  `what_an_established_link_owed_goes_on_the_duplicate_that_replaces_it`]. Poses are never carried: a pose is
+  newest-only (3.4). pe-agree still never relies on pe-net alone for a message it needs.
 
 ### 3.3 Protocol and Action: reliable small messages over datagrams
 
@@ -299,7 +310,16 @@ R18's failure again [@design-reviewer's High].
 - **Acknowledgement-only datagrams:** a peer with nothing to send sends one within `T_ack` of receiving.
 - **Large messages:** a message larger than half a datagram's payload goes on its own unidirectional stream
   instead, at the stream priority of its lane. That covers, for example, an edit carrying a small simulation blob
-  (up to 1 MiB, `docs/spec/world-model.md`).
+  (up to 1 MiB, `docs/spec/world-model.md`), and pe-agree's fetch answers.
+  - **No receive window on a stream** (v0.1.3 transport audit, L4): a datagram's seq more than
+    `N_ack_ranges` x 64 past the lowest hole is dropped unacknowledged, and its sender repeats it. A stream's
+    seq is taken however far ahead it is, still once: nothing repeats a stream, so a fetch answer that arrived
+    behind an unfilled hole used to be discarded after QUIC had delivered it, and asked for again. The receiver
+    keeps what arrived above the hole as ranges, so its memory and its acknowledgements go with the holes, not the
+    messages [V `lanes::tests::a_stream_message_far_past_a_hole_is_delivered_once`,
+    `the_receive_set_matches_a_plain_set`]. The cost, accepted: a hostile member can open one stream per sparse seq,
+    about 48 B of ranges each (a million streams, ~48 MB). That is flooding, which an admin's kick answers (v0.1.3
+    ruling 3a), and each stream costs the sender more than it costs here.
 - **The cost:** wire bytes over payload bytes stay near `1 + (r - 1) × (share of small messages) + loss` while
   rides are on, and near `1 + framing + loss` on a thin link, where they're off. Both counts are pe-net's: its
   datagram bytes over its message bytes. At the IP layer, 30-byte actions can never come near 1.5: each packet
@@ -1069,8 +1089,12 @@ impl Core {
     handle, in order, and `poll()` serves them first: the reliable lanes deliver each message once
     (@engine-architect's Medium on net/app-net f7d31a31) [V `pe-net/tests/thread.rs`: 50 messages, `events()`
     before every `poll()` round, all 50 once in order].
-- **The simulation thread never waits on the network.** A full outgoing queue is a local fault, reported, not a
-  stall. The queue is sized for `T_queue` of traffic.
+- **The simulation thread never waits on the network, and its sends are never dropped** (v0.1.3 transport audit,
+  L3). A command the full queue can't take waits in the handle's own overflow, in order, behind any already there,
+  and goes on the next `send`, `poll` or `events`: a burst or a stalled network thread delays a send. Until then
+  a full queue dropped it and raised only `QueueFull`, which nothing handled [V `pe-net/tests/thread.rs`
+  `a_burst_past_a_full_command_queue_is_delayed_never_dropped`: 3,000 sends through a queue of 2, all arrive].
+  `QueueFull` now means the thread is gone. The queue is sized for `T_queue` of traffic.
 - **The other threads** (render, XR, agent handlers) are WS-app's to arrange with WS-state, WS-render and WS-xr
   (the plan). pe-net needs only its own thread.
 
@@ -1226,7 +1250,7 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `W_send` | 64 KiB | quinn's `send_window`: stream bytes it may hold |
 | `L_chunk` | 16 KiB | Largest Repair or Bulk write handed to quinn at once |
 | `W_base` | 30 s | Window of `base_rtt` for the delay guard |
-| `L_msg` | 1 MiB | Largest Protocol or Action message (an edit with a small simulation blob) |
+| `L_msg` | 2 MiB | Largest Protocol or Action message: an entry of `MAX_PAYLOAD` (1 MiB + 4 KiB) with its envelope, or a fetch answer pe-agree caps below it (v0.1.3 transport audit, L5: at 1 MiB, the largest entry couldn't be sent, nor an answer holding it) [V `lanes::tests::the_largest_entry_fits_one_action_message`] |
 | `L_bulk` | 64 MiB | Largest Bulk message |
 | `N_streams_in` | 64 | Incoming streams open at once per peer |
 | `D_guard` | 25 ms | Queueing delay above `base_rtt` at which Bulk and rides pause (rides resume below half); not Repair (4.3) |

@@ -9,7 +9,7 @@
 //!
 //! Nothing a peer sends can panic this module: a bad datagram is a [`FrameError`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -42,7 +42,7 @@ impl Default for LaneParams {
             r: 2,
             l_redundant: 128,
             t_rto_min: Duration::from_millis(20),
-            l_msg: 1 << 20,
+            l_msg: 2 << 20,
             l_bulk: 64 << 20,
         }
     }
@@ -171,41 +171,41 @@ impl Reader<'_> {
     }
 }
 
-/// Which sequence numbers arrived: everything below `next`, plus a bounded set above it.
+/// Which sequence numbers arrived: everything below `next`, plus the ranges `[start, end)` above it (disjoint, never
+/// adjacent), so memory and the acknowledgement's cost go with the number of holes, not of messages.
 #[derive(Debug, Default)]
 struct RecvSet {
     next: u64,
-    above: BTreeSet<u64>,
+    above: BTreeMap<u64, u64>,
 }
 
 impl RecvSet {
-    /// `true` if `seq` is new.
-    fn insert(&mut self, seq: u64, cap: usize) -> bool {
-        if seq < self.next || self.above.contains(&seq) {
+    /// `true` if `seq` is new. `window`: a datagram's seq more than this past `next` is dropped unacknowledged, and
+    /// its sender repeats it. A stream's has none (`None`): the stream path is never repeated, and a stream already
+    /// costs its sender a stream's credit (L4 of the v0.1.3 transport audit).
+    fn insert(&mut self, seq: u64, window: Option<u64>) -> bool {
+        // Past the largest varint no peer can send one (found by the lane fuzz target once streams had no window).
+        if seq >= 1 << 62 || seq < self.next || self.above.range(..=seq).next_back().is_some_and(|(_, e)| *e > seq) {
             return false;
         }
-        if seq > self.next + cap as u64 * 64 {
+        if window.is_some_and(|w| seq > self.next.saturating_add(w)) {
             return false; // implausibly far ahead: drop it, the sender retransmits
         }
-        self.above.insert(seq);
-        while self.above.remove(&self.next) {
-            self.next += 1;
+        let start = match self.above.range(..seq).next_back() {
+            Some((s, e)) if *e == seq => *s,
+            _ => seq,
+        };
+        let end = self.above.remove(&(seq + 1)).unwrap_or(seq + 1);
+        self.above.insert(start, end);
+        if let Some(e) = self.above.remove(&self.next) {
+            self.next = e;
         }
         true
     }
 
     /// Up to `n` ranges `[start, end)` above `next`, newest first.
     fn ranges(&self, n: usize) -> Vec<(u64, u64)> {
-        let mut out: Vec<(u64, u64)> = Vec::new();
-        for &s in &self.above {
-            match out.last_mut() {
-                Some(r) if r.1 == s => r.1 = s + 1,
-                _ => out.push((s, s + 1)),
-            }
-        }
-        out.reverse();
-        out.truncate(n);
-        out
+        self.above.iter().rev().take(n).map(|(s, e)| (*s, *e)).collect()
     }
 }
 
@@ -670,7 +670,7 @@ impl Link {
                         }
                     } else {
                         wants_ack = true;
-                        if self.recv[k as usize].insert(seq, self.p.n_ack_ranges) {
+                        if self.recv[k as usize].insert(seq, Some(self.p.n_ack_ranges as u64 * 64)) {
                             inc.messages.push((if k == K_PROTOCOL { Lane::Protocol } else { Lane::Action }, b));
                         }
                     }
@@ -713,15 +713,32 @@ impl Link {
         Ok(inc)
     }
 
-    /// A message that arrived on a stream: delivered once (Protocol and Action are deduplicated by seq).
+    /// A message that arrived on a stream: delivered once (Protocol and Action are deduplicated by seq). However far
+    /// past a hole its seq is: QUIC delivered it, and nothing repeats a stream.
     pub fn on_stream(&mut self, lane: Lane, seq: u64, bytes: Bytes) -> Option<(Lane, Bytes)> {
         if !self.open_recv {
             return None;
         }
         match rel(lane) {
-            Some(i) => self.recv[i].insert(seq, self.p.n_ack_ranges).then_some((lane, bytes)),
+            Some(i) => self.recv[i].insert(seq, None).then_some((lane, bytes)),
             None => Some((lane, bytes)),
         }
+    }
+
+    /// Take every lane message this link still owes its peer, with its seq: Protocol and Action messages not yet
+    /// acknowledged, and stream messages not yet handed to QUIC. For the connection that replaces this one after a
+    /// redial (v0.1.3 transport audit, L2): a message the peer did get, its ack lost, comes again, and is a duplicate
+    /// there; pe-agree ignores those.
+    pub fn take_outbox(&mut self) -> Vec<(Lane, u64, Bytes)> {
+        let mut out = Vec::new();
+        for lane in Lane::ALL {
+            let li = lane as usize;
+            out.extend(self.streams[li].drain(..).map(|(s, b)| (lane, s, b)));
+            if let Some(i) = rel(lane) {
+                out.extend(std::mem::take(&mut self.pending[i]).into_iter().map(|(s, p)| (lane, s, p.bytes)));
+            }
+        }
+        out
     }
 
     /// Bytes queued per lane, and the age of the oldest unacknowledged Protocol and Action messages (4.4).
@@ -932,6 +949,81 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_message_far_past_a_hole_is_delivered_once() {
+        // L4 of the v0.1.3 transport audit: a fetch answer goes on a stream, and nothing repeats a stream. One that
+        // arrived more than the datagram window past the lowest hole was discarded after QUIC had delivered it.
+        let mut b = Link::new(LaneParams::default());
+        let far = LaneParams::default().n_ack_ranges as u64 * 64 + 1_000;
+        assert_eq!(
+            b.on_stream(Lane::Action, far, Bytes::from_static(b"answer")),
+            Some((Lane::Action, Bytes::from_static(b"answer")))
+        );
+        assert_eq!(b.on_stream(Lane::Action, far, Bytes::from_static(b"answer")), None, "still deduplicated");
+        assert_eq!(
+            b.on_stream(Lane::Action, 0, Bytes::from_static(b"first")),
+            Some((Lane::Action, Bytes::from_static(b"first")))
+        );
+    }
+
+    #[test]
+    fn the_datagram_path_keeps_its_window() {
+        // Its sender repeats what is dropped; a stream's sender doesn't.
+        let far = LaneParams::default().n_ack_ranges as u64 * 64 + 1_000;
+        let mut r = RecvSet::default();
+        assert!(!r.insert(far, Some(far - 1)));
+        assert!(r.insert(far, None));
+        assert!(!r.insert(u64::MAX, None), "past the largest varint");
+    }
+
+    #[test]
+    fn the_receive_set_matches_a_plain_set() {
+        // The ranges map against the obvious model: every seq, `next`, and the acknowledgement ranges newest first.
+        let mut r = RecvSet::default();
+        let (mut model, mut next) = (std::collections::BTreeSet::new(), 0u64);
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let seq = next.saturating_sub(20) + x % 300;
+            let new = seq >= next && !model.contains(&seq);
+            assert_eq!(r.insert(seq, None), new, "seq {seq}");
+            if new {
+                model.insert(seq);
+                while model.remove(&next) {
+                    next += 1;
+                }
+            }
+            assert_eq!(r.next, next);
+            let mut ranges: Vec<(u64, u64)> = Vec::new();
+            for &s in &model {
+                match ranges.last_mut() {
+                    Some(g) if g.1 == s => g.1 = s + 1,
+                    _ => ranges.push((s, s + 1)),
+                }
+            }
+            ranges.reverse();
+            ranges.truncate(32);
+            assert_eq!(r.ranges(32), ranges);
+        }
+        assert!(next > 2_000, "the walk moved on: {next}");
+    }
+
+    #[test]
+    fn the_largest_entry_fits_one_action_message() {
+        // L5 of the v0.1.3 transport audit: an entry may carry up to `MAX_PAYLOAD`, and a fetch answer or an entry's
+        // own broadcast must fit `L_msg` with its envelope, or it is refused and the hole it fills never closes.
+        let p = LaneParams::default();
+        assert!(p.l_msg >= pe_seams::MAX_PAYLOAD + (64 << 10), "L_msg {} too small", p.l_msg);
+        let mut a = Link::new(p);
+        a.send(Lane::Action, Bytes::from(vec![7u8; pe_seams::MAX_PAYLOAD + 4_096]), MAX).unwrap();
+        assert_eq!(
+            a.poll_stream(true, true).map(|(l, s, b)| (l, s, b.len())),
+            Some((Lane::Action, 0, pe_seams::MAX_PAYLOAD + 4_096))
+        );
+    }
+
+    #[test]
     fn a_pose_is_superseded_and_late_ones_dropped() {
         let (mut a, mut b) = (Link::new(LaneParams::default()), Link::new(LaneParams::default()));
         a.send(Lane::Pose, Bytes::from_static(b"p1"), MAX).unwrap();
@@ -973,8 +1065,8 @@ mod tests {
         assert!(b.on_stream(Lane::Action, 0, Bytes::new()).is_some());
         assert!(b.on_stream(Lane::Action, 0, Bytes::new()).is_none(), "once");
         assert_eq!(
-            a.send(Lane::Action, Bytes::from(vec![0u8; (1 << 20) + 1]), MAX),
-            Err(SendError::TooLarge { lane: Lane::Action, len: (1 << 20) + 1 })
+            a.send(Lane::Action, Bytes::from(vec![0u8; (2 << 20) + 1]), MAX),
+            Err(SendError::TooLarge { lane: Lane::Action, len: (2 << 20) + 1 })
         );
     }
 

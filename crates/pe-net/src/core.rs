@@ -262,6 +262,9 @@ struct Conn {
     /// priority: highest first, in order within one priority. They wait for the peer's MAX_STREAMS, which comes in a
     /// packet, so each `drive` retries them. Nothing is dropped.
     unopened: VecDeque<(i32, Bytes)>,
+    /// Lane streams opened and not yet acknowledged whole by the peer (QUIC's `Finished`), by id, with their framed
+    /// bytes: what a lost connection still owed on streams (L2).
+    in_flight: BTreeMap<StreamId, Bytes>,
     /// A welcome that overtook the peer's hello (streams aren't ordered): handled once the hello is in.
     early_welcome: Option<Vec<u8>>,
     /// `L_msg` and `L_bulk`, the bounds of incoming lane streams.
@@ -285,6 +288,10 @@ pub struct VoiceReceived {
     pub at: HostTime,
 }
 
+/// The most lane bytes kept for one peer while it is redialled (L2): ten minutes of one author's hands is ~19 MB
+/// [I], so a long outage keeps most of it; past this, a message is dropped and counted (pe-agree's fetch fills it).
+pub const ORPHAN_CAP: usize = 64 << 20;
+
 /// Voice packets held for the voice end: about 1.3 s of 8 speakers. Past it the oldest is dropped and counted.
 pub const VOICE_IN_CAP: usize = 512;
 
@@ -301,6 +308,13 @@ pub struct Core {
     members: BTreeSet<PeerId>,
     /// Rendezvous records a member dropped because their sender isn't on its member list yet (6.7).
     rdv_dropped: u64,
+    /// Lane messages sent to a peer with no connection (L1 of the v0.1.3 transport audit).
+    no_link_drops: u64,
+    /// Per peer being redialled, or whose established connection just lost a duplicate contest: the lane messages its
+    /// old link still owed, then those sent while it is down, oldest first, with their bytes. They go into the link
+    /// of the connection that takes the peer's place (L2), or are dropped and counted if the redial ends without
+    /// one. At most `ORPHAN_CAP` bytes each; never a pose.
+    orphans: BTreeMap<PeerId, (Vec<(Lane, Bytes)>, usize)>,
     /// Dials not yet made: (when, address, pinned key, token).
     dials: Vec<(HostTime, SocketAddr, PeerId, Vec<u8>)>,
     /// Members' links being redialled (6.5).
@@ -418,6 +432,8 @@ impl Core {
             peers: BTreeMap::new(),
             members: BTreeSet::new(),
             rdv_dropped: 0,
+            no_link_drops: 0,
+            orphans: BTreeMap::new(),
             redials: BTreeMap::new(),
             dials: Vec::new(),
             out: VecDeque::new(),
@@ -513,6 +529,26 @@ impl Core {
     /// Rendezvous records dropped on this member because their sender wasn't on its member list yet (6.7).
     pub fn rendezvous_dropped(&self) -> u64 {
         self.rdv_dropped
+    }
+
+    /// Keep lane messages for a peer being redialled (L2), up to `ORPHAN_CAP` bytes; past it, count them dropped.
+    fn stash(&mut self, peer: PeerId, msgs: Vec<(Lane, Bytes)>) {
+        let (kept, bytes) = self.orphans.entry(peer).or_default();
+        for (lane, b) in msgs {
+            if *bytes + b.len() > ORPHAN_CAP {
+                self.no_link_drops += 1;
+                continue;
+            }
+            *bytes += b.len();
+            kept.push((lane, b));
+        }
+    }
+
+    /// Lane messages sent to a peer with no connection (never connected, down and not redialled, or past
+    /// `ORPHAN_CAP` or a redial that ended without a link), which nothing carries. pe-agree's head announcements reveal what they held, and its fetch fills
+    /// it (v0.1.3 transport audit, L1).
+    pub fn no_link_drops(&self) -> u64 {
+        self.no_link_drops
     }
 
     /// I became a member (pe-agree's join completed): from now on I admit peers.
@@ -769,6 +805,9 @@ impl Core {
 
     /// A redial ends without a link: its attempts still connecting are closed, and its dials not yet made dropped.
     fn end_redial(&mut self, now: HostTime, k: PeerId) {
+        if let Some((kept, _)) = self.orphans.remove(&k) {
+            self.no_link_drops += kept.len() as u64;
+        }
         if self.redials.remove(&k).is_some() {
             let t = self.inst(now);
             self.drop_attempts(t, k);
@@ -882,6 +921,10 @@ impl Core {
                     }
                 }
                 Event::Stream(StreamEvent::Readable { id }) => readable.push(id),
+                // Acknowledged whole, or stopped by the peer (it refused the stream): either way never carried.
+                Event::Stream(StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. }) => {
+                    c.in_flight.remove(&id);
+                }
                 _ => {}
             }
         }
@@ -1100,15 +1143,37 @@ impl Core {
             let theirs = client(o);
             let lower = if mine == theirs { my_tag < dup_tag(&o.q) } else { mine < theirs };
             let (keep, drop) = if lower { (h, other) } else { (other, h) };
+            // The established connection loses to the new one: what its link still owed goes on the new one (L2,
+            // @engine-architect's M1 on 29608c46f), not with it.
+            let mut carried = None;
             if let Some(d) = self.conns.get_mut(&drop) {
+                if drop == other {
+                    carried = Some(owed(d));
+                }
                 d.superseded = true;
                 close(d, t, &Refusal { code: CloseCode::Left, detail: DUPLICATE.into() });
+            }
+            if let Some((msgs, unread)) = carried {
+                self.no_link_drops += unread;
+                self.stash(peer, msgs);
             }
             if keep == other {
                 return;
             }
         }
         self.peers.insert(peer, h);
+        // What a lost or superseded link owed the peer, and what was sent to it meanwhile, goes into this one's link
+        // now, ahead of anything sent from here on; it leaves once the link opens both ways (L2).
+        if let Some((kept, _)) = self.orphans.remove(&peer)
+            && let Some(c) = self.conns.get_mut(&h)
+        {
+            let max = c.q.datagrams().max_size().unwrap_or(MIN_DGRAM);
+            for (lane, b) in kept {
+                if c.link.send(lane, b, max).is_err() {
+                    self.no_link_drops += 1;
+                }
+            }
+        }
         let Some(c) = self.conns.get_mut(&h) else { return };
         let mut b = vec![K_HELLO];
         b.extend_from_slice(&c.hello.encode());
@@ -1376,6 +1441,12 @@ impl Core {
         if primary {
             self.peers.remove(&peer);
             self.clock.forget(&peer);
+            // What the lost link still owed: kept for a redial below, or counted dropped (L2).
+            if let Some(c) = self.conns.get_mut(&h) {
+                let (msgs, unread) = owed(c);
+                self.no_link_drops += unread;
+                self.stash(peer, msgs);
+            }
         }
         // The peer kept another connection that is still opening here: its duplicate close is not a refusal.
         let duplicate = matches!(&reason, ConnectionError::ApplicationClosed(a)
@@ -1423,6 +1494,12 @@ impl Core {
                 self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: false });
             }
         }
+        // Nothing will carry what the link owed unless a redial is on (L2).
+        if !self.redials.contains_key(&peer)
+            && let Some((kept, _)) = self.orphans.remove(&peer)
+        {
+            self.no_link_drops += kept.len() as u64;
+        }
         if was != LinkState::Connecting {
             self.events.push(NetEvent::LinkDown { peer });
         }
@@ -1461,6 +1538,7 @@ impl Conn {
             inbound: HashMap::new(),
             outbound: VecDeque::new(),
             unopened: VecDeque::new(),
+            in_flight: BTreeMap::new(),
             early_welcome: None,
             limits: (lanes.l_msg, lanes.l_bulk),
         }
@@ -1527,6 +1605,36 @@ fn open_stream(c: &mut Conn, priority: i32, bytes: Bytes) {
     open_waiting(c);
 }
 
+/// Every lane message a connection still owes its peer (L2), in lane order and, within a lane, by seq: what its link
+/// holds, the lane streams waiting for credit, and those opened and not yet acknowledged whole. Never a pose (3.4:
+/// newest-only). With it, the count of frames it couldn't read back, which our own framing never makes (counted, so
+/// one would never be a silent loss).
+fn owed(c: &mut Conn) -> (Vec<(Lane, Bytes)>, u64) {
+    let mut out = c.link.take_outbox();
+    let mut unread = 0;
+    let framed = c.unopened.drain(..).map(|(_, b)| b).chain(std::mem::take(&mut c.in_flight).into_values());
+    for b in framed {
+        let Some((&k, body)) = b.split_first() else { continue };
+        if k > 4 {
+            continue; // a control stream: hello, welcome, up, rendezvous
+        }
+        let lane = Lane::ALL[usize::from(k)];
+        let mut r = Reader(body);
+        let Ok(seq) = r.varint() else {
+            debug_assert!(false, "an unreadable lane stream of our own");
+            unread += 1;
+            continue;
+        };
+        let at = b.len() - r.0.len();
+        out.push((lane, seq, b.slice(at..)));
+    }
+    c.outbound.clear();
+    out.retain(|(lane, _, _)| *lane != Lane::Pose);
+    out.sort_by_key(|(lane, seq, _)| (*lane as u8, *seq));
+    out.dedup_by_key(|(lane, seq, _)| (*lane as u8, *seq));
+    (out.into_iter().map(|(lane, _, b)| (lane, b)).collect(), unread)
+}
+
 /// Open streams for the waiting messages, in order, while the peer's stream credit lasts.
 fn open_waiting(c: &mut Conn) {
     while let Some((priority, bytes)) = c.unopened.pop_front() {
@@ -1535,6 +1643,9 @@ fn open_waiting(c: &mut Conn) {
             break;
         };
         let _ = c.q.send_stream(id).set_priority(priority);
+        if bytes.first().is_some_and(|k| *k <= 4) {
+            c.in_flight.insert(id, bytes.clone());
+        }
         c.outbound.push_back((id, bytes, priority));
     }
 }
@@ -1617,9 +1728,21 @@ fn read_stream(c: &mut Conn, id: StreamId) -> Option<Result<Vec<u8>, String>> {
 }
 
 impl Transport for Core {
-    /// Queue a message. A link that isn't there drops it, as a down link does (S4).
+    /// Queue a message. A link that isn't there drops it, as a down link does (S4), and counts it
+    /// ([`Core::no_link_drops`]).
     fn send(&mut self, to: PeerId, lane: Lane, bytes: Bytes) {
-        let Some(c) = self.peers.get(&to).and_then(|h| self.conns.get_mut(h)) else { return };
+        let Some(c) = self.peers.get(&to).and_then(|h| self.conns.get_mut(h)) else {
+            // A pose is newest-only (3.4): never kept, never counted.
+            if lane == Lane::Pose {
+                return;
+            }
+            if self.redials.contains_key(&to) {
+                self.stash(to, vec![(lane, bytes)]);
+            } else {
+                self.no_link_drops += 1;
+            }
+            return;
+        };
         let max = c.q.datagrams().max_size().unwrap_or(MIN_DGRAM);
         if c.link.send(lane, bytes, max).is_err() {
             self.events.push(NetEvent::QueueFull { lane });
