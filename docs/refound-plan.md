@@ -50,7 +50,7 @@ calendar time, not writing.
   agent edits both the world and its logic, and each machine runs a logic change after its own compile (the user's U1
   and Q3). Then:
   - M2, authoring in depth, shipped as v0.2.0: late actions applied at their stamp, signed checkpoints in place of
-    the vote, replay of only what a change reaches, and 3-4 player sessions (its final scope, of 2026-11-30, is at
+    the vote, replay of only what a change reaches, and sessions of up to 8 players tested at 3-4 (its final scope, of 2026-11-30, is at
     the head of M2; the merge engine is out under stamps alone);
   - M3, sessions that survive real life: join, leave, splits and merges, thin links, guarded mode, eight players;
   - M4, regions under the Open World Orchestrator's loading rule;
@@ -272,7 +272,7 @@ final.
 - the harness, the probes and the properties, 3-4;
 - integration, 2-3.
 
-### M2. Authoring in depth: an agent builds a toy end to end
+### M2. Authoring in depth: an agent builds a toy end to end (the toy: v0.2.x)
 
 #### M2's final scope (2026-11-30): the v0.2.0 release
 
@@ -294,15 +294,16 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
 - **Re-solve step 4 in full:** L1, the id-free group digest, and its switch; L2, the script reach rules; G4, then L3
   and L4 in form (ii); L5 (landed). L3 and L4 now feed v0.1.3's background re-run, since the merge engine they were
   built for is out (the user, 2026-11-30 21:40Z: "X3 kept: L3/L4 in M2").
-- **Sessions of 3-4 players** (S1 and S3), tested on three or more machines, with scale fixes 5.1 (landed) and 5.3,
+- **Sessions of up to 8 players, tested at 3-4** (S1 and S3), on three or more machines, with scale fixes 5.1 (landed) and 5.3,
   and S4's rejoin.
 - **A1:** slice 1 (forks and `code.test`) and the inspector.
 - **The user's named items:** My Domain and the server browser, the dash restyle (the Gnomon), the per-link voice
   tier (landed), the self-test step agent (T2), scripts in rung-2 repair, the U3 `Pos` types and per-player values,
   and the public release build.
 
-**Moved to v0.2.x or later** (the user, 2026-11-30 21:37Z: "you can also cut X1 and X4, X5"):
-- 5-8 players and the open-internet hardening (X1);
+**Moved to v0.2.x or later** (the user, 2026-11-30 21:36Z: "actually you can also cut X1 and  X4, X5"):
+- 5-8 players tested, and the open-internet hardening (X1): v0.2.0 allows up to 8 players and is tested at 3-4,
+  and its release notes say "tested with up to 4";
 - the in-game file browser and `.obj` import (X4);
 - A1's toy end to end: the agent-built toy below and its score field in the inspector (X5).
 
@@ -310,7 +311,10 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
 - **S7's leftover merge work:** the merge job in pe-app, the merge model's remaining layers, and the short-merge
   pieces A1-A8 of the free-running addition below. Under stamps alone a returning player's actions simply count
   (free-drift-replan.md, part b). What S7 already landed stays where it serves the re-run: row 4b's off-loop copy,
-  restore and staged switch. Row 4a-2 lands with the M2 stack already built.
+  restore and staged switch. Row 4a-2 lands with the M2 stack already built. The rest of what S7 landed stays on
+  main, unused, for any later merge work: pe-diverge's merge engine v1, the merge model's version 5 (models/merge)
+  and divergence.md's r17 text. Whether that dead code goes is decided in frame signatures' removal piece; the
+  merge model's witness-order fix, approved but unlanded, does not land (its branch is kept).
 - **The graded slowdown (C1-C7) and the gap trigger (B)** of the free-running addition below. The slowdown stays off
   by default (the user, 2026-11-30), to be judged later by the re-plan's measurement plan.
 
@@ -318,7 +322,7 @@ The native declarative components below are not on the v0.2.0 list [V, the relea
 coordinator's to confirm.
 
 **Date:** about 2027-01-05 to 01-15 [I], from 2026-11-30's estimate. The chain that sets it is v0.1.3 part 2, then
-signed checkpoints, then the 3-4 player runs. Step 4's chain is shorter with two physics seats.
+signed checkpoints, then the runs at 3-4 players. Step 4's chain is shorter with two physics seats.
 
 **Demo:**
 - **The agent builds a toy.** *Moved after v0.2.0 (X5): M2 keeps slice 1 and the inspector.* It writes a small toy in Rust: a button that spawns a ball each time it is pressed, a
