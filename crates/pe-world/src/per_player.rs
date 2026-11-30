@@ -324,13 +324,48 @@ impl Tables {
     }
 }
 
-/// The engine's fields that may be per-player (Q-A4): a light's colour and intensity, and an appearance's tints.
-const ENGINE_FIELDS: [(ComponentId, &str); 4] = [
-    (crate::components::ids::LIGHT, "color"),
-    (crate::components::ids::LIGHT, "intensity"),
-    (crate::components::ids::APPEARANCE, "base"),
-    (crate::components::ids::APPEARANCE, "emissive"),
-];
+/// Why a component's fields may not be per-player (logic.md 7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotPerPlayer {
+    /// The fixed step reads it (the user's ruling, 2026-11-29): transforms, the tree, physics, hands and bodies.
+    StepRead,
+    /// The world's own rules read it (edit rights, limits, who may join), always as the shared value, so a per-player
+    /// value would show a player a rule that doesn't apply to them (@coordinator-opus, 2026-11-30).
+    RuleRead,
+}
+
+/// The components no field mode may name, each with why: the one list to change when a ruling moves one.
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, NotPerPlayer); 11] = {
+    use crate::components::ids;
+    use NotPerPlayer::{RuleRead, StepRead};
+    [
+        (ComponentId::NODE, StepRead),
+        (ComponentId::TRANSFORM, StepRead),
+        (ids::SHAPE, StepRead),
+        (ids::BODY, StepRead),
+        (ids::BODY_STATE, StepRead),
+        (ids::HAND, StepRead),
+        (ids::SIM_SIZE, StepRead),
+        (ids::PLAYER, StepRead),
+        (ids::PROTECTION, RuleRead),
+        (ids::LIMITS, RuleRead),
+        (ids::ACCESS, RuleRead),
+    ]
+};
+
+/// Whether a field of this kind may be per-player: a value, never a reference. An object or blob reference must keep
+/// its target alive and fetched for each player, which the existence and blob rules don't cover yet (a later ruling,
+/// @coordinator-opus 2026-11-30).
+pub(crate) fn value_kind(kind: pe_sim::FieldKind) -> bool {
+    use pe_sim::FieldKind as K;
+    !matches!(kind, K::ObjectRef | K::BlobRef | K::SimBlobRef)
+}
+
+/// Whether a field of this kind is a number, for the gathering selectors (sum, average, min, max).
+pub(crate) fn number_kind(kind: pe_sim::FieldKind) -> bool {
+    use pe_sim::FieldKind as K;
+    matches!(kind, K::U8 | K::U16 | K::U32 | K::U64 | K::I8 | K::I16 | K::I32 | K::I64 | K::F32 | K::F64)
+}
 
 /// The per-player tables as a logic stage reads them (logic.md 7.4): a snapshot at the stage's start, with what the
 /// selectors need from the rest of the world. [`crate::World::per_player_view`] makes it.
@@ -376,20 +411,12 @@ impl crate::World {
     }
 }
 
-/// Whether field `f` of component `c` may be per-player (Q-A4; logic.md 7.4): a script component's scalar, bool,
-/// colour or `Pos` field (`script` says `c` is a script's, not its tag), or one of [`ENGINE_FIELDS`]. Padding never.
-pub(crate) fn eligible(c: ComponentId, script: bool, f: &pe_sim::FieldDesc) -> bool {
-    use pe_sim::FieldKind as K;
-    if f.name.starts_with('_') {
-        return false;
-    }
-    if !script {
-        return ENGINE_FIELDS.iter().any(|&(e, n)| e == c && n == f.name);
-    }
-    matches!(
-        f.kind,
-        K::U8 | K::U16 | K::U32 | K::U64 | K::I8 | K::I16 | K::I32 | K::I64 | K::F32 | K::F64 | K::Bool | K::Pos
-    )
+/// Whether field `f` of component `c` may be per-player (logic.md 7.4; the user's ruling of 2026-11-29, "arbitrary
+/// fields on components ought to be decoupleable in isolation of scripts writing to them or not"): any value field of
+/// any component, a script's or the engine's, except a script's tag (`tag`), a component in [`NOT_PER_PLAYER`] and a
+/// reference ([`value_kind`]). Padding never.
+pub(crate) fn eligible(c: ComponentId, tag: bool, f: &pe_sim::FieldDesc) -> bool {
+    !f.name.starts_with('_') && !tag && value_kind(f.kind) && NOT_PER_PLAYER.iter().all(|&(n, _)| n != c)
 }
 
 /// Whether `selector` reads a field of this kind (logic.md 7.4): any and all gather bools; sum, average, min and max
@@ -398,7 +425,7 @@ pub(crate) fn selector_fits(selector: Selector, f: &pe_sim::FieldDesc) -> bool {
     use pe_sim::FieldKind as K;
     match selector {
         Selector::Any | Selector::All => f.kind == K::Bool,
-        Selector::Sum | Selector::Average | Selector::Min | Selector::Max => !matches!(f.kind, K::Bool | K::Pos),
+        Selector::Sum | Selector::Average | Selector::Min | Selector::Max => number_kind(f.kind),
         Selector::Latest | Selector::Member(_) | Selector::Holder | Selector::Owner => true,
     }
 }
@@ -536,6 +563,37 @@ mod tests {
             FeedValue { value: vec![1, 2, 3, 4], frame: Frame(9), index: 2 },
         );
         t
+    }
+
+    /// Every engine component is either in [`NOT_PER_PLAYER`] or open (the 11-29 ruling), so a new one needs a
+    /// decision here; an open one's value fields are eligible, its references and padding never, and an excluded
+    /// one's fields never.
+    #[test]
+    fn every_engine_component_is_open_or_excluded_by_name() {
+        use crate::components::{Access, Folder, Limits, Player, Starter};
+        use pe_sim::Component;
+        let mut descs: Vec<pe_sim::ComponentDesc> = crate::components::engine_registry().iter().cloned().collect();
+        descs.extend([Limits::desc(), Folder::desc(), Starter::desc(), Access::desc(), Player::desc()]);
+        let open = ["Name", "Appearance", "Light", "Folder", "Starter"];
+        let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, _)| n == c).map(|&(_, why)| why);
+        for d in &descs {
+            assert!(
+                excluded(d.id()).is_some() != open.contains(&d.name()),
+                "{} is neither open nor excluded, or both",
+                d.name()
+            );
+            for f in d.fields() {
+                let want = excluded(d.id()).is_none() && value_kind(f.kind) && !f.name.starts_with('_');
+                assert_eq!(eligible(d.id(), false, f), want, "{}.{}", d.name(), f.name);
+                assert!(!eligible(d.id(), true, f), "a tag's field is never per-player");
+            }
+        }
+        assert_eq!(excluded(crate::components::ids::ACCESS), Some(NotPerPlayer::RuleRead));
+        assert_eq!(excluded(ComponentId::TRANSFORM), Some(NotPerPlayer::StepRead));
+        let light = descs.iter().find(|d| d.name() == "Light").unwrap();
+        assert!(light.fields().iter().filter(|f| !f.name.starts_with('_')).all(|f| eligible(light.id(), false, f)));
+        let name = descs.iter().find(|d| d.name() == "Name").unwrap();
+        assert!(!eligible(name.id(), false, &name.fields()[0]), "a blob reference waits for its ruling");
     }
 
     #[test]

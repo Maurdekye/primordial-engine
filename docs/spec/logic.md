@@ -1347,7 +1347,19 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
 - Q-A2: a gather counts every member in the world's member list at that frame, in member order. A member who never
   published counts the base value, and leavers drop out.
 - Q-A3 (a): a shared script's write to a decoupled field sets the base value.
-- Q-A4: eligible fields are script scalar, bool, colour and `Pos` fields, and the engine's look fields.
+- Q-A4, widened (the user, 2026-11-29: "arbitrary fields on components ought to be decoupleable in isolation of
+  scripts writing to them or not"; @coordinator-opus's rulings of 2026-11-30): any value field of any component, a
+  script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Three things are
+  excluded, kept in one list (pe-world `per_player::NOT_PER_PLAYER`) so a later ruling flips one entry:
+  - the components the fixed step reads: `Node`, `Transform`, `Shape`, `Body`, `BodyState`, `Hand`, `SimSize` and
+    `Player`;
+  - the components the world's own rules read: `Protection`, `Limits` and `Access`. The rules always read the shared
+    value, so a per-player value would show a player a rule that doesn't apply to them;
+  - every reference field (object, blob and simulation-blob references), until a later ruling. A per-player reference
+    would have to keep its target alive and fetched for each player.
+  A script's tag and padding fields are never eligible. The numeric selectors (sum, average, min, max) read numbers
+  only. The inspector's mark comes from the mode row, so it shows on a decoupled field whether or not a script
+  drives it.
 - Q-A5: local values live in session memory.
 
 The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @shader-reviewer.

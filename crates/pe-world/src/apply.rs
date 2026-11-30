@@ -733,7 +733,7 @@ impl World {
                     let f = desc.fields().get(usize::from(d.field)).ok_or_else(invalid)?;
                     let script = desc.name() != crate::script::TAG_NAME;
                     if !script
-                        || !crate::per_player::eligible(d.component, true, f)
+                        || !crate::per_player::eligible(d.component, false, f)
                         || !crate::per_player::selector_fits(d.row.selector, f)
                     {
                         return Err(invalid());
@@ -1554,8 +1554,7 @@ impl World {
         let bad = || invalid_field(c, u32::from(field));
         let desc = self.store.registry().get(c).ok_or_else(bad)?;
         let f = desc.fields().get(field as usize).ok_or_else(bad)?;
-        let script = self.script_ids.contains_key(&c) && !self.is_tag(c);
-        if !crate::per_player::eligible(c, script, f)
+        if !crate::per_player::eligible(c, self.is_tag(c), f)
             || mode.is_some_and(|m| !crate::per_player::selector_fits(m.selector, f))
         {
             return Err(bad());

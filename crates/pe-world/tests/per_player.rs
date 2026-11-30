@@ -148,10 +148,22 @@ fn a_publish_needs_a_decoupled_field_and_a_valid_value() {
 fn set_field_mode_holds_eligibility_selectors_rights_and_hands() {
     let mut f = fx();
     let bad = |r: Reason| matches!(r, Reason::Invalid { .. });
-    // `range` isn't a look field (Q-A4); `any` gathers bools, not floats.
-    assert!(bad(reason(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, RANGE, decoupled(Selector::Latest))]))));
+    // Any value field of an engine component, with no script (the user's 11-29 ruling): a light's range too.
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, RANGE, decoupled(Selector::Latest))])));
+    // `any` gathers bools, not floats.
     assert!(bad(reason(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Any))]))));
     assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Max))])));
+    // Never: a field the fixed step reads (`Transform`), one the world's rules read (`Protection`'s owner, a value),
+    // or a reference (`Name`'s text, a blob).
+    let on = |component, field| Op::SetFieldMode {
+        id: Target::Existing(oid(LAMP)),
+        component,
+        field,
+        mode: decoupled(Selector::Latest),
+    };
+    for (component, field) in [(Transform::ID, 0), (Protection::ID, 0), (pe_world::components::Name::ID, 0)] {
+        assert!(bad(reason(&edit(&mut f.w, 1, &mut f.a, vec![on(component, field)]))), "{component:?}.{field}");
+    }
     // B's protected object, by A.
     assert_eq!(
         reason(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(OTHER, INTENSITY, decoupled(Selector::Latest))])),
@@ -165,7 +177,7 @@ fn set_field_mode_holds_eligibility_selectors_rights_and_hands() {
         mode: decoupled(Selector::Latest),
     };
     assert!(!applied(&edit(&mut f.w, 1, &mut f.b, vec![on_hand])));
-    assert_eq!(f.w.per_player().modes.len(), 1);
+    assert_eq!(f.w.per_player().modes.len(), 2);
 }
 
 #[test]

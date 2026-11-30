@@ -186,9 +186,18 @@ fn gather_one(kind: FieldKind, sel: Selector, xs: &[&[u8]]) -> Option<Vec<u8>> {
 pub fn selector_fits(f: &FieldDesc, sel: Selector) -> bool {
     match sel {
         Selector::Any | Selector::All => f.kind == FieldKind::Bool,
-        Selector::Sum | Selector::Average | Selector::Min | Selector::Max => !matches!(
+        Selector::Sum | Selector::Average | Selector::Min | Selector::Max => matches!(
             f.kind,
-            FieldKind::Bool | FieldKind::ObjectRef | FieldKind::BlobRef | FieldKind::SimBlobRef | FieldKind::Pos
+            FieldKind::U8
+                | FieldKind::U16
+                | FieldKind::U32
+                | FieldKind::U64
+                | FieldKind::I8
+                | FieldKind::I16
+                | FieldKind::I32
+                | FieldKind::I64
+                | FieldKind::F32
+                | FieldKind::F64
         ),
         _ => true,
     }
