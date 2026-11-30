@@ -55,7 +55,7 @@ pub use error::PhysicsError;
 pub use group::BodyGroup;
 pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
-pub use image::{CheckHash, Transfer, WorldImage};
+pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};
 pub use mesh::{Mesh, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};

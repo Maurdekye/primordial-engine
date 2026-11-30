@@ -31,6 +31,8 @@ struct Source {
     voided: BTreeMap<EntryRef, VoidReason>,
     /// S3's answer for any cut below its frame, when set (S3 v1.4's `entries_for_cut`), as a pipelining S3 gives it.
     for_cut: Option<BTreeMap<Frame, Vec<SignedEntry>>>,
+    /// The history horizon it gives (v0.1.3 P2).
+    horizon: Option<Frame>,
 }
 
 impl Source {
@@ -69,6 +71,9 @@ impl EntrySource for Source {
     }
     fn void_reason(&self, entry: &EntryRef) -> Option<VoidReason> {
         self.voided.get(entry).copied()
+    }
+    fn horizon(&self) -> Option<Frame> {
+        self.horizon
     }
     fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         let all = self.entries_at(frame)?;
@@ -281,6 +286,38 @@ fn finalize_moves_the_floor_and_nothing_below_it_changes() {
     let c56 = cut(&all, 7, 56);
     assert_eq!(a.finalize(&FinalCut { cut: c56, root: quorum, voters: vec![] }, &mut s), Finalized::NotReady);
     assert_eq!(a.floor_frame(), Frame(16));
+}
+
+/// v0.1.3 P3 (fable's point 5): a rung-1 replay replaces the history a re-run job was re-running, so it cancels
+/// the job. A replica with re-runs on and a horizon at 0 diverges at 32 (a transient fault); an entry stamped at 9
+/// then arrives after the floor passed it, which starts a job; the replay from `Cv` cancels it.
+#[test]
+fn a_rung_one_replay_cancels_a_running_re_run() {
+    let mut all = scene();
+    let late = all.iter().position(|e| e.entry.stamp == Frame(9)).map(|i| all.remove(i)).expect("an entry at 9");
+    let (mut good, _) = reference(48);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    all.iter().cloned().for_each(|e| s.add(e));
+    let world = MockWorld::new(DomainId(0), SimRate::DEFAULT);
+    world.glitch_at(Frame(20));
+    let mut config =
+        ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(MockClock::new(SimRate::DEFAULT)));
+    config.cut_every = K;
+    let mut bad = ReplicaImpl::new(world, config).expect("a replica").with_reruns();
+    bad.advance(Frame(48), &mut s);
+    let r16 = bad.grid_root(Frame(16)).expect("live");
+    assert_eq!(bad.finalize(&FinalCut { cut: cut(&all, 2, 16), root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    s.add(late.clone());
+    bad.advance(Frame(48), &mut s);
+    assert_eq!(bad.reruns().started, 1, "{:?}", bad.reruns());
+    assert!(bad.rerun_frame().is_some(), "running");
+    all.push(late);
+    let c32 = cut(&all, 4, 32);
+    let r32 = good.grid_root(Frame(32)).expect("live");
+    let _ = bad.finalize(&FinalCut { cut: c32.clone(), root: r32, voters: vec![] }, &mut s);
+    let _ = bad.replay_to(&c32, &mut s);
+    assert_eq!(bad.rerun_frame(), None, "the replay cancelled the job");
+    assert_eq!(bad.reruns().done, 0);
 }
 
 /// Rung 1: a transient fault after `Cv` makes my root differ at the next final cut; replaying from `Cv` with the

@@ -67,6 +67,35 @@ impl ImageRegistry {
     }
 }
 
+/// A copy of a world's geometry registry at one instant (v0.1.3 part (1), P3): with it, another thread builds a new
+/// world from an image this world saved before it ([`PhysicsWorld::from_image_with`]), as an off-loop re-run does from
+/// a kept keyframe, with nothing serialized on the live thread. The registry only grows until
+/// [`PhysicsWorld::compact_images`], so a snapshot covers every geometry index of every image saved against the same
+/// registry before it; a compaction gives the registry a new id, and the snapshot no longer matches. Its bytes are
+/// copied (a `Vec` per entry), so a large level mesh would be copied on the live thread at each snapshot; `Arc`'d
+/// bytes are the fix if that ever shows (inferred; measured: 9 entries, 7,512 bytes in the mesh test scene).
+#[derive(Clone, Debug)]
+pub struct RegistrySnapshot {
+    id: u64,
+    entries: Vec<(GeometryKind, u64, Vec<u8>)>,
+}
+
+impl RegistrySnapshot {
+    /// How many geometry blobs it holds.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Their bytes in all.
+    pub fn bytes(&self) -> usize {
+        self.entries.iter().map(|(_, _, b)| b.len()).sum()
+    }
+}
+
 /// The physics state of one world at one instant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldImage {
@@ -530,18 +559,65 @@ impl PhysicsWorld {
         if transfer.check_hash() != *confirmed {
             return Err(PhysicsError::BadImage("check hash differs from the confirmed one"));
         }
-        let mut pw = PhysicsWorld::new(config)?;
-        check_settings(&pw.world, &transfer.image)?;
-        for (kind, bytes) in &transfer.geometry {
+        let geometry = transfer.geometry.iter().map(|(kind, bytes)| {
             let h = box3d_rust::core::hash64_non_zero(bytes);
-            pw.images.registry.append(kind_of(*kind).expect("checked by from_bytes"), h, bytes.clone());
-        }
-        pw.images.refresh_slots();
-        restore_into(&mut pw.world, &mut pw.images.slots, &transfer.image)?;
-        pw.set_tables(&transfer.image)?;
+            (kind_of(*kind).expect("checked by from_bytes"), h, bytes.clone())
+        });
+        let pw = PhysicsWorld::built(config, &transfer.image, geometry)?;
         if pw.transfer() != *transfer {
             return Err(PhysicsError::BadImage("transfer is not canonical: it does not save back to itself"));
         }
+        Ok(pw)
+    }
+
+    /// A copy of this world's geometry registry now ([`RegistrySnapshot`]), its id taken under the same borrow. Cheap:
+    /// only hulls, meshes, height fields and compounds are interned, deduplicated by content.
+    pub fn registry_snapshot(&self) -> RegistrySnapshot {
+        let registry = &self.images.registry;
+        let entries = registry.entries.iter().map(|e| (e.kind, e.content_hash, e.bytes.clone())).collect();
+        RegistrySnapshot { id: self.images.id, entries }
+    }
+
+    /// A new world from an image this world's registry `snapshot` covers (v0.1.3 part (1), P3): the off-loop re-run's
+    /// copy, built on its own thread from a kept keyframe. Refused unless the image was saved against the snapshot's
+    /// registry (another world's, or this one's before [`Self::compact_images`], would name other blobs), or if its
+    /// settings differ from `config`'s. It is [`Self::from_transfer`]'s build with the snapshot's blobs, in their
+    /// order, so every index means what it meant; with no check hash or save-back check, since an image is this
+    /// machine's own data. The new world has a fresh registry of its own. Box3D's canonical rules are in neither the
+    /// image nor `config`, so the new world starts with them off, as [`Self::from_transfer`]'s does: a caller under them
+    /// sets them on the copy ([`Self::set_canonical_rules`]), which keys its shapes. Its `save_transfer` equals the
+    /// source world's at the image's state. What no image carries, a re-run's caller sets on the copy as it needs:
+    /// the canonical rules, the contact caps ([`Self::set_contact_cap`], in no image or hash), the couplings log
+    /// ([`Self::set_couplings`]), and the players' ground reports, which come back at their next move (@physics-2).
+    pub fn from_image_with(
+        config: PhysicsConfig,
+        image: &WorldImage,
+        snapshot: &RegistrySnapshot,
+    ) -> Result<PhysicsWorld, PhysicsError> {
+        if image.registry != Some(snapshot.id) {
+            return Err(PhysicsError::BadImage(
+                "image saved against another geometry registry than the snapshot's (another world's, or before \
+                 compact_images)",
+            ));
+        }
+        PhysicsWorld::built(config, image, snapshot.entries.iter().cloned())
+    }
+
+    /// A new world from `config`, with `geometry` as its registry, in order, and `image` restored into it: the part
+    /// [`Self::from_transfer`] and [`Self::from_image_with`] share.
+    fn built(
+        config: PhysicsConfig,
+        image: &WorldImage,
+        geometry: impl IntoIterator<Item = (GeometryKind, u64, Vec<u8>)>,
+    ) -> Result<PhysicsWorld, PhysicsError> {
+        let mut pw = PhysicsWorld::new(config)?;
+        check_settings(&pw.world, image)?;
+        for (kind, hash, bytes) in geometry {
+            pw.images.registry.append(kind, hash, bytes);
+        }
+        pw.images.refresh_slots();
+        restore_into(&mut pw.world, &mut pw.images.slots, image)?;
+        pw.set_tables(image)?;
         Ok(pw)
     }
 

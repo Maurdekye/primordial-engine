@@ -84,6 +84,11 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         Ok(OffLoop { r: live.copy_present(runner)?, open: None, root: None })
     }
 
+    /// A copy over `r`, a replica built off the live history ([`ReplicaImpl::rerun_copy`]; P3).
+    pub(crate) fn of_replica(r: ReplicaImpl<W>) -> Self {
+        OffLoop { r, open: None, root: None }
+    }
+
     /// A copy built from a kept final cut at frame `k` with root `root` ([`ReplicaImpl::restore_final`]).
     pub(crate) fn at_cut(r: ReplicaImpl<W>, k: Frame, root: Hash) -> Self {
         OffLoop { r, open: None, root: Some((k, root)) }
@@ -174,6 +179,28 @@ impl<W: WorldModel + Clone> OffLoop<W> {
     /// The replica this copy steps, for reads.
     pub fn replica(&self) -> &ReplicaImpl<W> {
         &self.r
+    }
+
+    /// The copy's state between frames: its world save and physics image (the re-run's own kept states, P3).
+    pub(crate) fn save_state(&mut self) -> Option<(W::Saved, pe_physics::WorldImage)> {
+        if self.open.is_some() {
+            return None;
+        }
+        self.r.save_state()
+    }
+
+    /// Back to a state this copy saved at frame `k` ([`Self::save_state`]), with the vector it had there.
+    pub(crate) fn restore_state(
+        &mut self,
+        k: Frame,
+        world: &W::Saved,
+        image: &pe_physics::WorldImage,
+        vector: &crate::vector::Vector,
+    ) -> Result<(), OffLoopError> {
+        assert!(self.open.is_none(), "restore between frames only");
+        self.r.restore_state(k, world, image, vector)?;
+        self.root = None;
+        Ok(())
     }
 }
 

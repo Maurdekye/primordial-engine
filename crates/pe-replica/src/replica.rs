@@ -97,6 +97,7 @@ use crate::hands;
 use crate::logic::{ScriptCounts, ScriptEvent, ScriptRunner, event_kind};
 use crate::players;
 use crate::reach_probe::{self, ReachProbe};
+use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
 use crate::vector::Vector;
 use crate::world::{BodyStateRow, HandRow, PhysicsSettings, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order};
@@ -303,6 +304,70 @@ type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Bytes, Hash);
 /// 60 Hz).
 const LIVE_KEPT: usize = 16;
 
+/// A re-run (P3): frames fed to the job per advance (about 2 s at 60 Hz; engine-architect's lazy feed), frames it
+/// steps per advance while it runs on this thread, frames the base search folds per advance, and the job's own kept
+/// states (one a second, the newest eight).
+const RERUN_FEED_FRAMES: u64 = 120;
+const RERUN_STEP_FRAMES: u64 = 8;
+const RERUN_FOLD_FRAMES: u64 = 600;
+const RERUN_STATES: usize = 8;
+
+/// How a replica starts a re-run job from its state at a frame ([`ReplicaImpl::with_reruns`]).
+type StartJob<W> = fn(&ReplicaImpl<W>, Frame) -> Option<crate::rerun::Seed>;
+
+/// The seed of a re-run job from this replica's state at `k`: what the copy is built from, gathered here (cheap:
+/// copy-on-write saves, a shared image, a registry snapshot), and the build itself, which runs where the job does.
+fn start_rerun<W: WorldModel + Clone + 'static>(r: &ReplicaImpl<W>, k: Frame) -> Option<crate::rerun::Seed> {
+    let from = r.rerun_seed(k)?;
+    let every = u64::from(r.rate.hz()).max(1);
+    Some(Box::new(move || {
+        let copy = crate::offloop::OffLoop::of_replica(from.build()?);
+        Some(Box::new(crate::rerun::RerunJob::new(copy, every, RERUN_STATES)) as Box<dyn Job>)
+    }))
+}
+
+/// Where a re-run's copy comes from ([`ReplicaImpl::rerun_seed`]): a kept final cut's transfer, or a keyframe's
+/// image with a snapshot of the live world's registry.
+enum SeedPhysics {
+    Transfer(Bytes, Hash),
+    Image(Arc<WorldImage>, pe_physics::RegistrySnapshot),
+}
+
+/// A re-run copy's makings, `Send`, built by [`CopyFrom::build`] off the live thread.
+struct CopyFrom<W: WorldModel> {
+    world: W,
+    config: ReplicaConfig,
+    saved: W::Saved,
+    physics: SeedPhysics,
+    frame: Frame,
+    stale: Option<Frame>,
+    vector: Vector,
+}
+
+impl<W: WorldModel> CopyFrom<W> {
+    /// The copy: this replica's settings, the saved world, a physics world from the transfer or the image, stepping
+    /// `frame` next in scratch mode, with no runner (a world with scripts then refuses to step, and the job fails).
+    fn build(self) -> Option<ReplicaImpl<W>> {
+        let mut r = ReplicaImpl::new(self.world, self.config).ok()?;
+        r.world.restore(&self.saved);
+        let settings = r.world.settings();
+        let config = physics_config(r.config.physics, &settings, settings.rate).ok()?;
+        r.physics = match &self.physics {
+            SeedPhysics::Transfer(bytes, global) => {
+                let transfer = Transfer::from_bytes(bytes).ok()?;
+                PhysicsWorld::from_transfer(config, &transfer, &CheckHash(global.0)).ok()?
+            }
+            SeedPhysics::Image(image, snapshot) => PhysicsWorld::from_image_with(config, image, snapshot).ok()?,
+        };
+        r.world.set_scratch(true);
+        r.frame = self.frame;
+        r.reached = self.frame;
+        r.stale_rows = self.stale;
+        r.vector = self.vector;
+        Some(r)
+    }
+}
+
 /// At most this many cut frames keep their keyframe for a vote after a re-step left their root to it (E3,
 /// [`Ring::owe`]): 3.2 s of cuts at 0.1 s, 51 MB at 500 balls (1.6 MB a keyframe). A healthy session votes each cut
 /// well within that; a longer stall votes at every cut, which settles them, and past the bound a vote re-steps from an
@@ -367,6 +432,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// gave a lower one, which never lowers it here: history trimmed below the old horizon is gone.
     horizon: Option<Frame>,
     horizon_regressions: u64,
+    /// The live frame at which the horizon last rose: a re-run holds at it only while it moves (M3).
+    horizon_moved: Frame,
     /// Changes reported below the tail while the horizon is `Some`: the source broke its promise (a protocol fault
     /// too, below the floor). The tail's state stays; its vector then fails the base rule.
     horizon_violations: u64,
@@ -490,6 +557,32 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The frame of the final cut where my root first differed, or could not be computed, since I last agreed: the
     /// view's `Health::Repairing { since }` (S5 v1.5).
     repairing_since: Option<Frame>,
+    /// How this replica starts a re-run job (P3): set by [`Self::with_reruns`], for a world model that is `Clone`.
+    /// Without it a change below the floor stays the protocol fault it was before P3.
+    rerun_start: Option<StartJob<W>>,
+    /// `Some` to run each job on a thread of its own ([`Self::with_threaded_reruns`]), with the hook it runs first.
+    rerun_thread: Option<Option<fn()>>,
+    /// The running job, the frames below `rerun_fed` it has been given, and what it started from.
+    rerun: Option<Box<dyn Job>>,
+    rerun_fed: Frame,
+    rerun_base: Frame,
+    /// A change waiting for its base: the lowest frame changed, while the fold below reaches it ([`Self::rerun_fold`]).
+    rerun_pending: Option<Frame>,
+    /// The set's vector folded from the tail (P3's base search, kept between jobs; fable's point 2): the next frame
+    /// to fold and the vector below it, and the vectors at the frames of the states kept when the fold passed them.
+    fold: Option<(Frame, Vector)>,
+    fold_marks: BTreeMap<Frame, Vector>,
+    reruns: RerunCounts,
+    last_rerun: Option<RerunDone>,
+    /// A late entry below the floor that the live line lacks, until P4 swaps the copy in: the cuts the job covers are
+    /// then rooted by vector ([`Self::rerun_root`]).
+    rerun_late: bool,
+    /// The set's vector at the job's base, the roots its copy took, the covered cuts' set vectors, and the cuts asked
+    /// of it.
+    rerun_base_vector: Vector,
+    rerun_roots: BTreeMap<CutRef, Hash>,
+    cut_vectors: BTreeMap<CutRef, Vector>,
+    rerun_wanted: BTreeSet<CutRef>,
     /// The script runner it was given (crate::logic). Without one it refuses to step a world with scripts.
     runner: Option<Box<dyn ScriptRunner>>,
     /// The replay costs it measures for its driver, if given a probe (crate::costs); without one no step is timed.
@@ -671,6 +764,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             vector: Vector::default(),
             horizon: None,
             horizon_regressions: 0,
+            horizon_moved: Frame(0),
             horizon_violations: 0,
             reported_tail: None,
             derived: BTreeMap::new(),
@@ -745,6 +839,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
             script_counts: ScriptCounts::default(),
             not_run: BTreeMap::new(),
             missing_from: BTreeMap::new(),
+            rerun_start: None,
+            rerun_thread: None,
+            rerun: None,
+            rerun_fed: Frame(0),
+            rerun_base: Frame(0),
+            rerun_pending: None,
+            fold: None,
+            fold_marks: BTreeMap::new(),
+            reruns: RerunCounts::default(),
+            last_rerun: None,
+            rerun_late: false,
+            rerun_base_vector: Vector::default(),
+            rerun_roots: BTreeMap::new(),
+            cut_vectors: BTreeMap::new(),
+            rerun_wanted: BTreeSet::new(),
         };
         let root = r.is_cut_frame(Frame(0)).then(|| r.take_root());
         r.keyframe(Frame(0));
@@ -888,6 +997,272 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
+    /// A change at `f` below the floor, within the kept history (P3): fed to the running job, which restarts from
+    /// its own kept state if it has passed `f`; a new job when it has none at or below `f`; or a pending start while
+    /// the fold finds the base.
+    fn rerun_change(&mut self, f: Frame, source: &dyn EntrySource) {
+        if f < self.base_frame() {
+            self.rerun_late = true;
+        }
+        // The covered cuts' set vectors above `f` may change.
+        self.cut_vectors.retain(|c, _| c.frame <= f);
+        // The fold's vectors above `f` no longer hold.
+        self.fold_marks.retain(|k, _| *k <= f);
+        if self.fold.as_ref().is_some_and(|(at, _)| *at > f) {
+            self.fold = self.fold_marks.iter().next_back().map(|(k, v)| (*k, v.clone()));
+        }
+        let Some(job) = self.rerun.as_mut() else {
+            self.rerun_pending = Some(self.rerun_pending.map_or(f, |p| p.min(f)));
+            return;
+        };
+        if f >= job.frame() {
+            // Fed again from there, as the feed reaches it.
+            self.rerun_fed = self.rerun_fed.min(f);
+            return;
+        }
+        let set = source.entries_at(f).map(<[SignedEntry]>::to_vec).unwrap_or_default();
+        match job.feed(f, set, self.frame) {
+            Ok(crate::rerun::Fed::Missed(_)) => {
+                self.rerun = None;
+                self.reruns.missed += 1;
+                self.rerun_pending = Some(f);
+            }
+            Ok(_) => self.rerun_fed = self.rerun_fed.min(Frame(f.0 + 1)),
+            Err(_) => self.fail_rerun(),
+        }
+    }
+
+    /// Each advance (P3): fold towards a pending change and start its job once the base is found, feed the running
+    /// job a bounded batch of frames, and step it a bounded number (on this thread until the job has its own).
+    fn rerun_tick(&mut self, present: Frame, source: &dyn EntrySource) {
+        if self.rerun_start.is_none() || self.horizon.is_none() {
+            return;
+        }
+        if let Some(f) = self.rerun_pending
+            && self.rerun_fold(f, source)
+        {
+            self.rerun_pending = None;
+            self.start_rerun_at(f);
+        }
+        // The held set's vector at the floor, for the covered cuts' line ([`Self::rerun_root`]): the same fold, on to
+        // the floor, within the same budget.
+        let floor = self.floor_frame();
+        if self.rerun_late && self.rerun_pending.is_none() && !self.fold_marks.contains_key(&floor) && floor.0 > 0 {
+            self.rerun_fold(Frame(floor.0 - 1), source);
+        }
+        let Some(job) = self.rerun.as_mut() else { return };
+        let to = present.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES));
+        while self.rerun_fed < to {
+            let g = self.rerun_fed;
+            let set = source.entries_at(g).map(<[SignedEntry]>::to_vec).unwrap_or_default();
+            match job.feed(g, set, present) {
+                Ok(crate::rerun::Fed::Missed(_)) => {
+                    self.rerun = None;
+                    self.reruns.missed += 1;
+                    self.rerun_pending = Some(g);
+                    return;
+                }
+                Ok(_) => self.rerun_fed = Frame(g.0 + 1),
+                Err(_) => return self.fail_rerun(),
+            }
+        }
+        if let Some(g) = job.take_missed() {
+            self.rerun = None;
+            self.reruns.missed += 1;
+            self.rerun_pending = Some(g);
+            return;
+        }
+        job.set_present(present);
+        // The hold (fable's point 4; engine-architect's M3): never past the horizon while a backlog streams in, that
+        // is while the horizon has risen within the last second and is above the job's base. A horizon standing still
+        // (a member silent, or lagging steadily) holds nothing back: a restart from the copy's own states costs at
+        // most about a second, and the others' late entries must reach the present.
+        let (base, moved, second) = (self.rerun_base, self.horizon_moved, u64::from(self.rate.hz()));
+        let moving = self.frame.0.saturating_sub(moved.0) < second;
+        let hold = self.horizon.filter(|h| *h > base && moving);
+        job.set_hold(hold);
+        let stepped = job.step(RERUN_STEP_FRAMES);
+        self.rerun_roots.extend(job.take_roots());
+        match stepped {
+            Ok(report) if report.parked && self.rerun_fed >= present => {
+                let job = self.rerun.take().expect("running");
+                let (unmatched, restarts, frames) = job.counts();
+                self.reruns.unmatched += unmatched;
+                self.reruns.restarts += restarts;
+                self.reruns.frames += frames;
+                self.reruns.done += 1;
+                self.last_rerun = Some(RerunDone {
+                    base: self.rerun_base,
+                    frame: job.frame(),
+                    vector: job.vector(),
+                    root: job.root(),
+                });
+            }
+            Ok(_) => {}
+            Err(_) => self.fail_rerun(),
+        }
+    }
+
+    /// Fold the set's vector from the tail towards `f` + 1, at most [`RERUN_FOLD_FRAMES`] frames this call, marking it
+    /// at the frames of the states kept there. True once it has passed `f`. The set at a frame is `entries_at`'s,
+    /// which is what a step applies only while a step applies every entry it returns, refused ones included (P1's L2;
+    /// @engine-architect): true under part (2)'s semantics, and of the mock sources the tests use.
+    fn rerun_fold(&mut self, f: Frame, source: &dyn EntrySource) -> bool {
+        let tail = self.tail();
+        if self.fold.as_ref().is_none_or(|(at, _)| *at < tail) {
+            let Some(v) = self.state_vector(tail) else { return false };
+            self.fold = Some((tail, v));
+        }
+        let mut candidates: BTreeSet<Frame> = self.candidate_frames(f).into_iter().collect();
+        candidates.insert(self.floor_frame());
+        let (mut at, mut v) = self.fold.take().expect("set above");
+        let end = Frame((at.0 + RERUN_FOLD_FRAMES).min(f.0 + 1));
+        while at < end {
+            if candidates.contains(&at) {
+                self.fold_marks.insert(at, v.clone());
+            }
+            v.fold_entries(at, source.entries_at(at).unwrap_or_default());
+            at = Frame(at.0 + 1);
+        }
+        if candidates.contains(&at) {
+            self.fold_marks.insert(at, v.clone());
+        }
+        let done = at > f;
+        self.fold = Some((at, v));
+        done
+    }
+
+    /// The frames of the states a re-run may start from at or below `f`: the ring's, the derived ones, the kept final
+    /// cuts' and the first state's, newest first.
+    fn candidate_frames(&self, f: Frame) -> Vec<Frame> {
+        let mut frames: Vec<Frame> = self.ring.frames().filter(|k| *k <= f).collect();
+        frames.extend(self.derived.range(..=f).map(|(k, _)| *k));
+        frames.extend(self.kept.range(..=f).map(|(k, _)| *k));
+        frames.extend(self.first.as_ref().map(|(k, _)| *k).filter(|k| *k <= f));
+        frames.sort_unstable_by(|a, b| b.cmp(a));
+        frames.dedup();
+        frames
+    }
+
+    /// The vector of the state kept at `k` (a kept final cut's, a derived one, the first state, or a ring keyframe).
+    fn state_vector(&self, k: Frame) -> Option<Vector> {
+        (self.kept.get(&k).map(|s| s.vector.clone()))
+            .or_else(|| self.derived.get(&k).map(|s| s.vector.clone()))
+            .or_else(|| self.first.as_ref().filter(|(f, _)| *f == k).map(|(_, s)| s.vector.clone()))
+            .or_else(|| self.ring.get(k).map(|s| s.vector.clone()))
+    }
+
+    /// Start a job for a change at `f` from the newest state at or below it that is a valid base for the set (the
+    /// fold's marks), or count `no_base` and the protocol fault it was before P3.
+    fn start_rerun_at(&mut self, f: Frame) {
+        let base = self
+            .candidate_frames(f)
+            .into_iter()
+            .find(|&k| self.fold_marks.get(&k).is_some_and(|set| self.valid_base(k, set)));
+        let (Some(k), Some(start)) = (base, self.rerun_start) else {
+            self.reruns.no_base += 1;
+            self.faults += 1;
+            return;
+        };
+        let job = start(self, k).and_then(|seed| match self.rerun_thread {
+            Some(on_start) => {
+                crate::rerun::ThreadedJob::spawn(seed, k, on_start).ok().map(|j| Box::new(j) as Box<dyn Job>)
+            }
+            None => seed(),
+        });
+        match job {
+            Some(job) => {
+                self.rerun = Some(job);
+                self.rerun_fed = k;
+                self.rerun_base = k;
+                self.rerun_base_vector = self.fold_marks.get(&k).cloned().unwrap_or_default();
+                self.cut_vectors.clear();
+                self.rerun_wanted.clear();
+                self.reruns.started += 1;
+            }
+            None => self.fail_rerun(),
+        }
+    }
+
+    fn fail_rerun(&mut self) {
+        self.rerun = None;
+        self.reruns.failed += 1;
+        self.faults += 1;
+    }
+
+    /// An import or a rung-1 replay replaces the history a job was re-running (fable's point 5).
+    fn cancel_rerun(&mut self) {
+        self.rerun = None;
+        self.rerun_pending = None;
+        self.rerun_late = false;
+        self.rerun_roots.clear();
+        self.cut_vectors.clear();
+        self.rerun_wanted.clear();
+    }
+
+    /// My root at a cut while a late entry below the floor waits for the swap (P3; engine-architect and fable: the
+    /// vector decides which line roots a cut). Below the floor, a cut's set is either the live line's, which lacks
+    /// every late entry there, or the held one, which has them all. Which, by the cut's heads against the two vectors
+    /// at the floor, on each chain where they differ (engine-architect's M2): at or past the held head, the held part;
+    /// exactly at the live head (below the held one), the live part. All live: today's path is right (`None`), since
+    /// every state it starts from at or above the floor lacks the late entries and it re-steps the cut's exact entries
+    /// above. All held: the job's copy, once it reaches the cut's frame with the cut's vector there (the held vector
+    /// at the floor plus the cut's entries above it, a short fold; M1). Mixed, or the floor's held vector not folded
+    /// yet: `Pending`. `None` too with no late entry waiting. The heads rule assumes a cut's set is a prefix of each
+    /// chain (no entry voided below its head), as under part (2)'s semantics, where nothing is dropped late. Under
+    /// today's S3 a cut can void a Late entry below its head, and the rule would call it held while it lacks that
+    /// entry; part (2)'s review confirms this and the fold's `entries_at` rule together (@engine-architect).
+    fn rerun_root(&mut self, cut: &Cut, source: &dyn EntrySource) -> Option<Result<Hash, RootError>> {
+        if !self.rerun_late {
+            return None;
+        }
+        if let Some(&root) = self.rerun_roots.get(&cut.at) {
+            return Some(Ok(root));
+        }
+        let (at, floor) = (cut.at.frame, self.floor_frame());
+        if at < floor {
+            return None;
+        }
+        let (Some(live), Some(held)) = (self.ring.get(floor).map(|k| &k.vector), self.fold_marks.get(&floor)) else {
+            return Some(Err(RootError::Pending));
+        };
+        let head = |chain| cut.heads.binary_search_by(|h| h.chain.cmp(chain)).map_or(0, |i| cut.heads[i].seq);
+        let (mut all_live, mut all_held) = (true, true);
+        for (chain, h) in held.chains() {
+            let l = live.chain(chain);
+            if l == Some(h) {
+                continue;
+            }
+            let seq = head(chain);
+            all_held &= seq >= h.seq;
+            all_live &= l.is_some_and(|l| l.seq < h.seq && seq == l.seq);
+        }
+        if all_live {
+            return None;
+        }
+        if !all_held {
+            return Some(Err(RootError::Pending));
+        }
+        let set = match self.cut_vectors.get(&cut.at) {
+            Some(v) => v.clone(),
+            None => {
+                let mut v = held.clone();
+                for g in (floor.0..at.0).map(Frame) {
+                    let Some(es) = source.entries_for_cut(cut, g) else { return Some(Err(RootError::Damaged)) };
+                    v.fold_entries(g, &es);
+                }
+                self.cut_vectors.insert(cut.at, v.clone());
+                v
+            }
+        };
+        if let Some(job) = self.rerun.as_mut()
+            && self.rerun_wanted.insert(cut.at)
+        {
+            job.want(cut.at, set);
+        }
+        Some(Err(RootError::Pending))
+    }
+
     /// History below the floor that is stale from `f` up (P2): a change reported at `f`, or my own prediction ending
     /// with its first frame above `f`. The derived states above `f` and the ring's tail keyframes in `(f, floor)` go
     /// (their vectors would fail the base rule anyway); the kept final cuts keep their states (P1's hint says what
@@ -1027,6 +1402,27 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Ok(r)
     }
 
+    /// What a re-run's copy at `k` is built from (P3): the kept final cut's transfer there, or a keyframe's image (a
+    /// ring keyframe, a derived state or the first state) with a snapshot of this world's registry (pe-physics's
+    /// `from_image_with`), and that state's vector ([`CopyFrom::build`]).
+    fn rerun_seed(&self, k: Frame) -> Option<CopyFrom<W>>
+    where
+        W: Clone,
+    {
+        let (world, config) = (self.world.clone(), self.config.clone());
+        if let Some(kept) = self.kept.get(&k) {
+            let physics = SeedPhysics::Transfer(kept.transfer.clone(), kept.global);
+            let (saved, vector) = (kept.world.clone(), kept.vector.clone());
+            return Some(CopyFrom { world, config, saved, physics, frame: k, stale: None, vector });
+        }
+        let key = (self.derived.get(&k))
+            .or_else(|| self.first.as_ref().filter(|(f, _)| *f == k).map(|(_, s)| s))
+            .or_else(|| self.ring.get(k))?;
+        let physics = SeedPhysics::Image(key.image.clone(), self.physics.registry_snapshot());
+        let (saved, stale, vector) = (key.world.clone(), key.stale, key.vector.clone());
+        Some(CopyFrom { world, config, saved, physics, frame: k, stale, vector })
+    }
+
     /// S7 row 4b: an owned copy of this replica's present, for the off-loop copy ([`crate::offloop::OffLoop`]): the
     /// world model's state (copy-on-write), a new physics world built from this one's canonical transfer (as a
     /// joiner's is), the same settings, and `runner`. No history: its ring holds only a frame-0 key of no use, and it
@@ -1059,6 +1455,31 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// The scratch records a step with `live = false` keeps, cleared (S7 row 4b: the off-loop copy reads none).
+    /// This state's world save and physics image, for a re-run copy's own kept states (P3).
+    pub(crate) fn save_state(&mut self) -> Option<(W::Saved, WorldImage)> {
+        let image = self.physics.save_image().ok()?;
+        Some((self.world.save(), image))
+    }
+
+    /// Back to a state of this replica's own physics world, saved at `k` with `vector` ([`Self::save_state`]): a
+    /// re-run copy's restart (P3). Physics first, so a refusal leaves the world as it was. No stale rows: a copy steps
+    /// unscripted worlds only (it has no runner; a scripted world fails its job), whose roots write every row, so a
+    /// state it saved never lacks them (@engine-architect's L3).
+    pub(crate) fn restore_state(
+        &mut self,
+        k: Frame,
+        world: &W::Saved,
+        image: &WorldImage,
+        vector: &Vector,
+    ) -> Result<(), PhysicsError> {
+        self.physics.restore_image(image)?;
+        self.world.restore(world);
+        self.frame = k;
+        self.vector = vector.clone();
+        self.stale_rows = None;
+        Ok(())
+    }
+
     pub(crate) fn clear_scratch_records(&mut self) {
         self.scratch_records.clear();
         self.scratch_events.clear();
@@ -1071,6 +1492,49 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn with_runner(mut self, runner: Box<dyn ScriptRunner>) -> Self {
         self.runner = Some(runner);
         self
+    }
+
+    /// Re-run late entries in the background (v0.1.3 part (1), P3): while the source gives a horizon, a change below
+    /// the floor and at or above the tail starts a job on an off-loop copy instead of counting a protocol fault. Not to
+    /// be enabled in a session before P4 swaps a finished copy in: until then the cuts that hold a late entry stay
+    /// `Pending` and `NotReady` once its job is done (@engine-architect's L1).
+    pub fn with_reruns(mut self) -> Self
+    where
+        W: Clone + 'static,
+    {
+        self.rerun_start = Some(start_rerun::<W>);
+        self
+    }
+
+    /// [`Self::with_reruns`], each job on a thread of its own (the app's case), which runs `on_start` first (to lower
+    /// its priority).
+    pub fn with_threaded_reruns(mut self, on_start: Option<fn()>) -> Self
+    where
+        W: Clone + 'static,
+    {
+        self.rerun_start = Some(start_rerun::<W>);
+        self.rerun_thread = Some(on_start);
+        self
+    }
+
+    /// What the re-runs did so far.
+    pub fn reruns(&self) -> RerunCounts {
+        let mut c = self.reruns;
+        if let Some(job) = &self.rerun {
+            let (unmatched, restarts, frames) = job.counts();
+            (c.unmatched, c.restarts, c.frames) = (c.unmatched + unmatched, c.restarts + restarts, c.frames + frames);
+        }
+        c
+    }
+
+    /// The last job whose copy reached the present, as it was there (P4 swaps it in).
+    pub fn last_rerun(&self) -> Option<&RerunDone> {
+        self.last_rerun.as_ref()
+    }
+
+    /// The running job's frame, if one runs.
+    pub fn rerun_frame(&self) -> Option<Frame> {
+        self.rerun.as_ref().map(|j| j.frame())
     }
 
     /// Measure what its replays cost into `probe` (crate::costs): this machine's own counters and timers, never in
@@ -3080,7 +3544,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         {
             self.horizon_regressions += 1;
         }
+        let raised = given.is_some_and(|new| self.horizon.is_none_or(|old| new > old));
         self.horizon = given.map(|new| self.horizon.map_or(new, |old| old.max(new)));
+        if raised {
+            self.horizon_moved = self.frame;
+        }
         if self.horizon.is_none() {
             self.derived.clear();
             self.derived_bytes = 0;
@@ -3093,10 +3561,17 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
             self.drop_history_above(f, true);
             let expected = excused.iter().any(|&(g, floor)| (g..floor).contains(&f));
-            if f < self.base_frame() && !expected {
+            let rerun = self.rerun_start.is_some() && self.horizon.is_some() && f >= self.tail();
+            if f < self.base_frame() && !expected && rerun {
+                // P3: a late entry below the floor, within the kept history: re-run in the background.
+                self.rerun_change(f, &*source);
+            } else if f < self.base_frame() && !expected {
                 // A protocol fault (4.2): reported, and not acted on below the floor, or below my last import, whose
                 // history the replica no longer has.
                 self.faults += 1;
+            } else if self.rerun.is_some() {
+                // A change the running job's copy covers too.
+                self.rerun_change(f, &*source);
             }
             let to = f.max(self.rollback_floor());
             let t = self.costs.is_some().then(std::time::Instant::now);
@@ -3148,6 +3623,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.reported_tail = Some(tail);
             source.keep_from(tail);
         }
+        self.rerun_tick(present, &*source);
         let (back, floor) = (self.frame >= self.reached, self.rollback_floor());
         if let Some(p) = self.costs.as_deref_mut() {
             if back {
@@ -3194,6 +3670,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some(floor) = self.floor.as_ref().filter(|f| f.cut.at == cut.at) {
             return Ok(floor.root);
         }
+        // P3: while a late entry below the floor waits for the swap, the line whose vector is the cut's roots it.
+        if let Some(r) = self.rerun_root(cut, &*source) {
+            return r;
+        }
         if let Some(&root) = self.voted.get(&cut.at) {
             return Ok(root);
         }
@@ -3217,6 +3697,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if !repeat && at.frame < self.floor_frame() {
             // Older than my floor: the source's final cut never goes back, so this is a protocol fault.
             self.faults += 1;
+            return Finalized::NotReady;
+        }
+        // P3: a cut only the re-run's copy holds goes final here once P4 swaps the copy in.
+        if self.rerun_root(&cut.cut, &*source).is_some() {
             return Finalized::NotReady;
         }
         // My root at the cut: recomputed, since after a repair it is the repaired history's. `Damaged`: a frame from
@@ -3329,6 +3813,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.vector = held_vector.clone();
         self.ring.rewind_to(cv_frame);
         self.drop_history_above(cv_frame, false);
+        self.cancel_rerun();
         if let Some(active) = self.reach_restore() {
             let reached = self.reached;
             let start = self.shadow_start();
@@ -3470,6 +3955,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let image = Arc::new(image);
         let key = Key { world: self.world.save(), vector: self.vector.clone(), image: image.clone(), stale: None };
         self.first = Some((c, key.clone()));
+        self.cancel_rerun();
+        (self.fold, self.fold_marks) = (None, BTreeMap::new());
         self.reported_tail = None;
         self.derived.clear();
         self.derived_bytes = 0;

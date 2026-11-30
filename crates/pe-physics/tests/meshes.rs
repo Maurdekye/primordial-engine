@@ -472,6 +472,93 @@ fn mesh_scenes_hold_through_images_and_transfers() {
     assert_eq!(run(&mut joined), straight, "on a joiner");
 }
 
+/// Each frame's state and physics hash, over `n` frames.
+fn hashes(pw: &mut PhysicsWorld, n: usize) -> Vec<(u64, pe_physics::Digest)> {
+    (0..n)
+        .map(|_| {
+            pw.step(DT).unwrap();
+            (pw.state_hash().unwrap(), pw.physics_hash().unwrap())
+        })
+        .collect()
+}
+
+/// The mesh scene with a hull body too, so the registry holds meshes and hulls (a scene of spheres would leave it
+/// empty and prove nothing; @physics-2), stepped 30 frames.
+fn hull_mesh_scene(config: PhysicsConfig, canonical: bool) -> PhysicsWorld {
+    let mut pw = mesh_scene(config);
+    if canonical {
+        pw.set_canonical_rules(true);
+    }
+    let tetra = vec![[0.0; 3], [0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.4]];
+    let hull =
+        BodyDesc::new(BodyKind::Dynamic, [3.0, 3.0, 0.0]).with_shape(ShapeDesc::new(Geometry::Hull { points: tetra }));
+    pw.add_body(id(40), &hull).unwrap();
+    for _ in 0..30 {
+        pw.step(DT).unwrap();
+    }
+    pw
+}
+
+/// v0.1.3 part (1), P3 (@physics-2, @vdw-physics): a world built on another thread from an image and a later
+/// snapshot of the registry saves the transfer the live world saved at that image, byte for byte and by check hash,
+/// and steps the same states and physics hashes for 60 frames, with the canonical rules off and on. The live world
+/// interns a new hull after the image (at its next save_image) and before the snapshot, which then holds it too.
+#[test]
+fn an_image_and_a_registry_snapshot_build_the_same_world_on_another_thread() {
+    for canonical in [false, true] {
+        let config = PhysicsConfig::engine();
+        let mut pw = hull_mesh_scene(config, canonical);
+        let image = pw.save_image().unwrap();
+        let transfer = pw.save_transfer().unwrap();
+        let straight = hashes(&mut pw, 60);
+        let cube = vec![[0.0; 3], [0.3, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.3], [0.3, 0.3, 0.3]];
+        let late = BodyDesc::new(BodyKind::Dynamic, [-3.0, 3.0, 0.0])
+            .with_shape(ShapeDesc::new(Geometry::Hull { points: cube }));
+        let before = pw.registry_len();
+        pw.add_body(id(41), &late).unwrap();
+        // An image interns the geometry it saves: the next keyframe would.
+        pw.save_image().unwrap();
+        assert!(pw.registry_len() > before, "the new hull is interned");
+        let snapshot = pw.registry_snapshot();
+        assert!(snapshot.len() >= 4, "meshes and hulls in the registry: {}", snapshot.len());
+        println!("MEASURED registry snapshot: {} entries, {} bytes", snapshot.len(), snapshot.bytes());
+        let (copied, stepped) = std::thread::spawn(move || {
+            let mut copy = PhysicsWorld::from_image_with(config, &image, &snapshot).unwrap();
+            // The rules aren't in the image: the copy's caller sets them, as the live world's did.
+            if canonical {
+                copy.set_canonical_rules(true);
+            }
+            (copy.save_transfer().unwrap(), hashes(&mut copy, 60))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(copied, transfer, "canonical {canonical}: the transfer, byte for byte");
+        assert_eq!(copied.check_hash(), transfer.check_hash());
+        assert_eq!(stepped, straight, "canonical {canonical}: 60 frames stepped alike");
+    }
+}
+
+/// P3: an image is refused with a snapshot of another world's registry, and across a compaction either way: the old
+/// image with the new snapshot, and the compacted image with the old one. Nothing is built.
+#[test]
+fn an_image_is_refused_with_another_registry_s_snapshot() {
+    let config = PhysicsConfig::engine();
+    let mut pw = hull_mesh_scene(config, false);
+    let image = pw.save_image().unwrap();
+    // The registry guard's own refusal, so a refusal from elsewhere (Box3D refusing the bytes) can't pass it
+    // (@vdw-physics): the other world's scene is identical, so without the guard it would build.
+    let refused = |r: Result<PhysicsWorld, PhysicsError>| matches!(r, Err(PhysicsError::BadImage(m)) if m.contains("another geometry registry than the snapshot's"));
+    let other = hull_mesh_scene(config, false).registry_snapshot();
+    assert!(refused(PhysicsWorld::from_image_with(config, &image, &other)), "another world's snapshot");
+    let old = pw.registry_snapshot();
+    let mut kept = pw.save_image().unwrap();
+    pw.compact_images(&mut [&mut kept]).unwrap();
+    let new = pw.registry_snapshot();
+    assert!(refused(PhysicsWorld::from_image_with(config, &image, &new)), "the old image, the new snapshot");
+    assert!(refused(PhysicsWorld::from_image_with(config, &kept, &old)), "the compacted image, the old snapshot");
+    assert!(PhysicsWorld::from_image_with(config, &kept, &new).is_ok(), "the compacted image with its own registry");
+}
+
 /// A bullet never passes a dynamic mesh body, awake or asleep (CCD part 2 A's partners, on moving meshes): a 5 cm
 /// steel ball at 300 m/s into a 1 m closed mesh box resting on a box floor. Not a bullet, it passes through.
 #[test]

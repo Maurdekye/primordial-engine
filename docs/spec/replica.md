@@ -609,6 +609,32 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     `in_a_stall_the_trim_keeps_derived_states_and_a_late_push_drops_those_above_it`,
     `the_state_at_or_below_the_horizon_outlives_the_window_and_regressions_are_counted` and
     `no_derived_state_holds_the_author_s_preview`.
+- **The re-run of a late entry** (v0.1.3 part (1), P3; the note's 3.1) [V `crates/pe-replica/src/rerun.rs`,
+  `replica.rs`]. Opt-in (`with_reruns`, or `with_threaded_reruns` for a job on a thread of its own); without it, and
+  with no horizon, a change below the floor stays the protocol fault it was.
+  - **Start:** a change at f below the floor and at or above the tail starts a job. The base is the newest state at or
+    below f (a ring tail key, a derived state, a kept final cut, the first state) whose vector is the set's there,
+    found by a fold of `entries_at` from the tail, at most 600 frames an advance and kept between jobs. The copy is
+    built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
+    on the job's thread when threaded.
+  - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance ahead of it. It keeps a state of its own
+    every second, the newest eight. A frame fed after it passed it restarts it from its own newest state at or below
+    it, or, with none, is `Missed` and a new job starts from a live base. It never steps past the horizon while a
+    backlog raises it above the job's base and it trails the present by more than a second.
+  - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the
+    live line first (a cut proposed before the entry came), then the copy at that frame, else `Pending`. A cut only
+    the copy holds isn't finalized until the swap (P4). An import or a rung-1 replay cancels the job.
+  - **Threaded:** the live thread only queues (feeds, wanted cuts, the present, the hold) and reads (frame, roots,
+    `Missed`); it never waits on a step. The thread runs the app's `on_start` hook first (the app lowers its
+    priority there; pe-replica has no OS code), and is joined on drop.
+  - Not yet: the swap (P4), the catch-up fallback (P5), scripts in the copy (it has no runner, so a scripted world's job
+    fails and the change counts the fault), and the job's frames a second in a report (test 8).
+  - Tests [V]: `tests/rerun.rs` (the job against an oracle, roots by vector, restarts, `Missed`, the hold), and
+    `restore.rs`'s `a_late_push_below_the_floor_is_re_run_to_the_oracle_s_state`,
+    `a_late_push_below_the_running_job_s_base_starts_a_new_job`,
+    `a_covered_cut_is_rooted_by_the_line_whose_vector_it_has`,
+    `a_threaded_re_run_reaches_the_oracle_s_state_and_stops_with_its_replica` and
+    `without_a_horizon_a_late_push_below_the_floor_is_still_a_fault`.
 - **Not built:** compacting pe-physics's geometry registry after a trim, which the old loop did (review P22-12)
   [V: pe-replica never calls `compact_images`].
 

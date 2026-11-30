@@ -7,6 +7,7 @@
 //! - [`world`]: what the replica needs from the world model (replica.md 8.1), and
 //!   [`apply_order`], the one order in which a frame's entries apply (by [`Phase`], then agreed order).
 //! - [`ring`]: the keyframes (replica.md 4.1).
+//! - [`rerun`]: the re-run of a late entry on an off-loop copy (v0.1.3 part (1), P3).
 //! - [`vector`]: what a state contains, per chain, and the base rule (v0.1.3 design note 2.1).
 //! - [`replica`]: the replica itself, [`ReplicaImpl`], over a [`WorldModel`] and pe-physics; [`bodies`] is its
 //!   physics glue.
@@ -29,6 +30,7 @@ pub mod players;
 pub mod reach;
 pub mod reach_probe;
 pub mod replica;
+pub mod rerun;
 pub mod ring;
 pub mod vector;
 pub mod world;

@@ -15,7 +15,7 @@ use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId, ObjectId,
-    Pos, Replica, SignedEntry,
+    Pos, Replica, RootError, SignedEntry,
 };
 use pe_world::components::{Body, body_kind};
 use pe_world::preset::{Preset, Session, m1_session};
@@ -479,6 +479,175 @@ fn the_state_at_or_below_the_horizon_outlives_the_window_and_regressions_are_cou
     s.horizon = Some(Frame(4));
     live.advance(Frame(400), &mut s);
     assert_eq!(live.horizon_seen(), (Some(Frame(8)), 1, 0));
+}
+
+/// v0.1.3 part (1), P3: with re-runs on and the horizon at 0, a push stamped at 60 that arrives once the floor is at 160
+/// starts a job instead of counting a protocol fault. The job's copy reaches the present with the state of a replica
+/// that held the push from the start: the same vector and the same root at the newest cut frame it reached.
+#[test]
+fn a_late_push_below_the_floor_is_re_run_to_the_oracle_s_state() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns();
+    drive(&mut live, &mut s, 160, Some(0), None);
+    assert_eq!(live.floor_frame(), Frame(160));
+    // The base is the newest state at or below 60 (a ring tail key, a kept cut or the first state).
+    let newest = (live.ring_frames().into_iter().chain(live.kept_cuts()).chain(live.derived_states()))
+        .filter(|f| f.0 <= 60)
+        .max()
+        .expect("a state at or below 60");
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    while live.last_rerun().is_none() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let done = live.last_rerun().cloned().expect("the job reached the present");
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.done, counts.failed, counts.no_base), (1, 1, 0, 0), "{counts:?}");
+    assert_eq!(done.base, newest, "the newest valid base at or below the push: {done:?}");
+    assert_eq!(live.faults(), faults, "a re-run, not a protocol fault");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(done.frame, &mut all);
+    assert_eq!(&done.vector, oracle.vector(), "the copy holds what the oracle stepped");
+    let (at, root) = done.root.expect("a cut frame reached");
+    assert_eq!(oracle.grid_root(at), Some(root), "the root at {at:?}");
+}
+
+/// The pushed pit with member `m`'s pushes from frame `from` on held back: a backlog that arrives late, in order.
+fn backlog_pit(to: u64, m: usize, from: u64) -> (ReplicaImpl<PeWorld>, Source, Vec<SignedEntry>, World) {
+    let (live, mut all, _) = small_pit(to, 16, 10_000, Some(0), None);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let mut held = Vec::new();
+    for (f, es) in std::mem::take(&mut all.entries) {
+        for e in es {
+            let author = (0..4).position(|i| keys().key(i) == e.entry.author).expect("a member");
+            if author == m && f.0 >= from {
+                held.push(e);
+            } else {
+                s.add(e);
+            }
+        }
+    }
+    let world = live.world().world().clone();
+    (live, s, held, world)
+}
+
+/// P3 step 3 (engine-architect, fable): while a backlog stamped below the floor is re-run, a cut proposed before it
+/// arrived (its set lacks the backlog, as the live line does) gets the live line's root; a cut holding the backlog is
+/// `Pending` until the job's copy reaches its frame, then gets the copy's root, which is the oracle's; and its
+/// finalize waits for the swap (P4), counting no fault.
+#[test]
+fn a_covered_cut_is_rooted_by_the_line_whose_vector_it_has() {
+    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
+    let mut live = live.with_reruns();
+    drive(&mut live, &mut s, 160, Some(0), None);
+    live.advance(Frame(170), &mut s);
+    let before = cut_at(&s, 21, 168);
+    let live_root = live.grid_root(Frame(168)).expect("the live root");
+    for e in &backlog {
+        s.add(e.clone());
+    }
+    live.advance(Frame(172), &mut s);
+    assert_eq!(live.reruns().started, 1);
+    assert_eq!(live.root_at_cut(&before, &mut s), Ok(live_root), "the cut without the backlog: the live line's");
+    // At a frame with no ring key (M2): a cut without the backlog at 172 is the live line's at once.
+    live.advance(Frame(176), &mut s);
+    let between = cut_at(&s, 99, 172);
+    let between = Cut { heads: before.heads.clone(), ..between };
+    assert!(live.root_at_cut(&between, &mut s).is_ok(), "the live line's, without Pending");
+    let after = cut_at(&s, 22, 176);
+    assert_eq!(live.root_at_cut(&after, &mut s), Err(RootError::Pending), "the copy hasn't reached 176");
+    let faults = live.faults();
+    let mut present = 172;
+    while live.last_rerun().is_none() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    let root = live.root_at_cut(&after, &mut s).expect("the copy's root");
+    assert_eq!(Some(root), oracle.grid_root(Frame(176)), "the copy's root is the oracle's");
+    let fc = FinalCut { cut: after, root, voters: vec![] };
+    assert_eq!(live.finalize(&fc, &mut s), Finalized::NotReady, "final only once P4 swaps the copy in");
+    assert_eq!(live.faults(), faults);
+}
+
+/// P3: a second late push below the running job's base (and below every state its copy kept) is `Missed`: the job
+/// gives way to a new one from a base at or below the new push, and that one reaches the oracle's state.
+#[test]
+fn a_late_push_below_the_running_job_s_base_starts_a_new_job() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(120));
+    let mut live = live.with_reruns();
+    let early = s.entries.remove(&Frame(60)).expect("a push at 60");
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    live.advance(Frame(162), &mut s);
+    assert_eq!(live.reruns().started, 1);
+    for e in early {
+        s.add(e);
+    }
+    let mut present = 162;
+    while live.last_rerun().is_none() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.missed, counts.done, counts.failed), (2, 1, 1, 0), "{counts:?}");
+    let done = live.last_rerun().cloned().expect("the new job reached the present");
+    assert!(done.base <= Frame(60), "{done:?}");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(done.frame, &mut all);
+    assert_eq!(&done.vector, oracle.vector());
+}
+
+/// P3 step 4: the same re-run on a thread of its own: the copy is built and stepped there, the live thread only feeds
+/// and reads, and the result is the oracle's. Dropping the replica mid-job stops and joins the thread.
+#[test]
+fn a_threaded_re_run_reaches_the_oracle_s_state_and_stops_with_its_replica() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_threaded_reruns(None);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    for _ in 0..2_000 {
+        if live.last_rerun().is_some() {
+            break;
+        }
+        present = (present + 1).min(400);
+        live.advance(Frame(present), &mut s);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let done = live.last_rerun().cloned().expect("the threaded job reached the present");
+    assert_eq!((live.reruns().started, live.reruns().failed), (1, 0));
+    assert_eq!(live.faults(), faults);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(done.frame, &mut all);
+    assert_eq!(&done.vector, oracle.vector());
+    let (at, root) = done.root.expect("a cut frame reached");
+    assert_eq!(oracle.grid_root(at), Some(root));
+    // Another late push, and the replica dropped while its job runs: the thread stops and is joined.
+    let (live2, mut s2, late2) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live2 = live2.with_threaded_reruns(None);
+    drive(&mut live2, &mut s2, 160, Some(0), None);
+    s2.add(late2.expect("held back"));
+    live2.advance(Frame(161), &mut s2);
+    assert_eq!(live2.reruns().started, 1);
+    drop(live2);
+}
+
+/// P3: with no horizon, re-runs on change nothing: the late push is today's protocol fault, and no job starts.
+#[test]
+fn without_a_horizon_a_late_push_below_the_floor_is_still_a_fault() {
+    let (live, mut s, late) = small_pit(200, 16, 10_000, None, Some(60));
+    let mut live = live.with_reruns();
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    live.advance(Frame(162), &mut s);
+    assert_eq!(live.faults(), faults + 1);
+    assert_eq!(live.reruns().started, 0);
 }
 
 /// P1: a rollback restores the vector of the keyframe it goes back to, so the re-step folds each frame once. A push
