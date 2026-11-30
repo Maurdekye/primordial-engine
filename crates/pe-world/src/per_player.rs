@@ -332,28 +332,46 @@ pub(crate) enum NotPerPlayer {
     /// The world's own rules read it (edit rights, limits, who may join), always as the shared value, so a per-player
     /// value would show a player a rule that doesn't apply to them (@coordinator-opus, 2026-11-30).
     RuleRead,
+    /// A rule spans it and other fields of its row, which a row assembled field by field can break: a script would
+    /// read a row that can't exist (@coordinator-opus, 2026-12-01).
+    CrossField,
+    /// An enum stored as a number: a gathered value (two spots summed) would read as another variant.
+    Enum,
+    /// Reserved, always 0 until it is given a meaning: padding in all but name.
+    Reserved,
 }
 
-/// The components no field mode may name, each with why: the one list to change when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, NotPerPlayer); 12] = {
+/// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
+/// when a ruling moves one.
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 16] = {
     use crate::components::ids;
-    use NotPerPlayer::{RuleRead, StepRead};
+    use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
-        (ComponentId::NODE, StepRead),
-        (ComponentId::TRANSFORM, StepRead),
+        (ComponentId::NODE, None, StepRead),
+        (ComponentId::TRANSFORM, None, StepRead),
         // A root named "Templates" makes its subtree inert (templates.rs), whatever opens references later.
-        (ids::NAME, StepRead),
-        (ids::SHAPE, StepRead),
-        (ids::BODY, StepRead),
-        (ids::BODY_STATE, StepRead),
-        (ids::HAND, StepRead),
-        (ids::SIM_SIZE, StepRead),
-        (ids::PLAYER, StepRead),
-        (ids::PROTECTION, RuleRead),
-        (ids::LIMITS, RuleRead),
-        (ids::ACCESS, RuleRead),
+        (ids::NAME, None, StepRead),
+        (ids::SHAPE, None, StepRead),
+        (ids::BODY, None, StepRead),
+        (ids::BODY_STATE, None, StepRead),
+        (ids::HAND, None, StepRead),
+        (ids::SIM_SIZE, None, StepRead),
+        (ids::PLAYER, None, StepRead),
+        (ids::PROTECTION, None, RuleRead),
+        (ids::LIMITS, None, RuleRead),
+        (ids::ACCESS, None, RuleRead),
+        (ids::LIGHT, Some("kind"), Enum),
+        // `Light::invalid_angle`: a spot's 0 <= inner <= outer <= pi/2, any other kind's angles 0.
+        (ids::LIGHT, Some("inner_angle"), CrossField),
+        (ids::LIGHT, Some("outer_angle"), CrossField),
+        (ids::FOLDER, Some("flags"), Reserved),
     ]
 };
+
+/// Why field `f` of component `c` may not be per-player, if [`NOT_PER_PLAYER`] says so.
+pub(crate) fn not_per_player(c: ComponentId, f: &str) -> Option<NotPerPlayer> {
+    NOT_PER_PLAYER.iter().find(|&&(n, field, _)| n == c && field.is_none_or(|x| x == f)).map(|&(_, _, why)| why)
+}
 
 /// Whether a field of this kind may be per-player: a value, never a reference. An object or blob reference must keep
 /// its target alive and fetched for each player, which the existence and blob rules don't cover yet (a later ruling,
@@ -418,7 +436,7 @@ impl crate::World {
 /// any component, a script's or the engine's, except a script's tag (`tag`), a component in [`NOT_PER_PLAYER`] and a
 /// reference ([`value_kind`]). Padding never.
 pub(crate) fn eligible(c: ComponentId, tag: bool, f: &pe_sim::FieldDesc) -> bool {
-    !f.name.starts_with('_') && !tag && value_kind(f.kind) && NOT_PER_PLAYER.iter().all(|&(n, _)| n != c)
+    !f.name.starts_with('_') && !tag && value_kind(f.kind) && not_per_player(c, &f.name).is_none()
 }
 
 /// Whether `selector` reads a field of this kind (logic.md 7.4): any and all gather bools; sum, average, min and max
@@ -577,14 +595,15 @@ mod tests {
         let mut descs: Vec<pe_sim::ComponentDesc> = crate::components::engine_registry().iter().cloned().collect();
         descs.extend([Limits::desc(), Folder::desc(), Starter::desc(), Access::desc(), Player::desc()]);
         let open = ["Appearance", "Light", "Folder", "Starter"];
-        let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, _)| n == c).map(|&(_, why)| why);
+        // A whole component's entry; a field's entry is checked per field below.
+        let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, f, _)| n == c && f.is_none()).map(|&(_, _, why)| why);
         // Every engine id is described here, so a new engine component fails until it is classified.
         let ids: Vec<u128> = descs.iter().map(|d| d.id().0).collect();
         assert_eq!(ids.len(), descs.len());
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        let last = crate::components::ids::ACCESS.0;
+        let last = crate::components::ids::LAST.0;
         assert_eq!(sorted, (1..=last).collect::<Vec<_>>(), "the engine's components are ids 1..={last}");
         for d in &descs {
             assert!(
@@ -593,15 +612,25 @@ mod tests {
                 d.name()
             );
             for f in d.fields() {
-                let want = excluded(d.id()).is_none() && value_kind(f.kind) && !f.name.starts_with('_');
+                let want = not_per_player(d.id(), &f.name).is_none() && value_kind(f.kind) && !f.name.starts_with('_');
                 assert_eq!(eligible(d.id(), false, f), want, "{}.{}", d.name(), f.name);
                 assert!(!eligible(d.id(), true, f), "a tag's field is never per-player");
             }
         }
         assert_eq!(excluded(crate::components::ids::ACCESS), Some(NotPerPlayer::RuleRead));
         assert_eq!(excluded(ComponentId::TRANSFORM), Some(NotPerPlayer::StepRead));
+        // A field's entry names a real field of its component, and its component is open.
+        for &(c, field, _) in NOT_PER_PLAYER.iter().filter(|e| e.1.is_some()) {
+            let d = descs.iter().find(|d| d.id() == c).expect("an engine component");
+            assert!(d.fields().iter().any(|f| Some(f.name.as_str()) == field), "{}.{field:?}", d.name());
+            assert!(excluded(c).is_none(), "{} is excluded whole", d.name());
+        }
         let light = descs.iter().find(|d| d.name() == "Light").unwrap();
-        assert!(light.fields().iter().filter(|f| !f.name.starts_with('_')).all(|f| eligible(light.id(), false, f)));
+        let open_light: Vec<&str> =
+            light.fields().iter().filter(|f| eligible(light.id(), false, f)).map(|f| f.name.as_str()).collect();
+        assert_eq!(open_light, ["intensity", "range", "color"]);
+        assert_eq!(not_per_player(light.id(), "kind"), Some(NotPerPlayer::Enum));
+        assert_eq!(not_per_player(crate::components::ids::FOLDER, "flags"), Some(NotPerPlayer::Reserved));
         let name = descs.iter().find(|d| d.name() == "Name").unwrap();
         assert!(!eligible(name.id(), false, &name.fields()[0]), "the step reads a name");
     }

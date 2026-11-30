@@ -1349,7 +1349,7 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
 - Q-A3 (a): a shared script's write to a decoupled field sets the base value.
 - Q-A4, widened (the user, 2026-11-29: "arbitrary fields on components ought to be decoupleable in isolation of
   scripts writing to them or not"; @coordinator-opus's rulings of 2026-11-30): any value field of any component, a
-  script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Three things are
+  script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Four things are
   excluded, kept in one list (pe-world `per_player::NOT_PER_PLAYER`) so a later ruling flips one entry:
   - the components the fixed step reads: `Node`, `Transform`, `Name` (a "Templates" root makes its subtree inert),
     `Shape`, `Body`, `BodyState`, `Hand`, `SimSize` and `Player`;
@@ -1357,6 +1357,10 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
     value, so a per-player value would show a player a rule that doesn't apply to them;
   - every reference field (object, blob and simulation-blob references), until a later ruling. A per-player reference
     would have to keep its target alive and fetched for each player.
+  - four single fields (@coordinator-opus, 2026-12-01): `Light.kind`, an enum stored as a number, so a gathered value
+    (two spots summed) would read as another kind; `Light.inner_angle` and `Light.outer_angle`, which one rule spans
+    with the kind, so a row assembled field by field could read as a light that can't exist; and `Folder.flags`,
+    reserved and always 0.
   A script's tag and padding fields are never eligible. The numeric selectors (sum, average, min, max) read numbers
   only. A published value keeps its row's own rules, as an edit would (a light's angles fit its kind, a folder's
   reserved flags stay 0). Only scripts read per-player values: the renderer and every other shared path draw a

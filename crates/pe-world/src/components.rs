@@ -53,6 +53,8 @@ pub mod ids {
     pub const STARTER: ComponentId = ComponentId(15);
     /// Registered only in worlds whose preset sets who may join as a row ([`register_access`]).
     pub const ACCESS: ComponentId = ComponentId(16);
+    /// The highest engine component id: move it when adding one.
+    pub const LAST: ComponentId = ACCESS;
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
