@@ -253,7 +253,8 @@ pe_sdk::component! {
 }
 
 /// Before the physics, puts each bound object but the batch's first at the first's x plus `gap` times its place in the
-/// batch: the others follow the first, though nothing physical links them. A script reaches only its bound objects,
+/// batch: the others follow the first, though nothing physical links them. A batch is in object id order, so the lead
+/// is the object with the lowest id. A script reaches only its bound objects,
 /// but any of them through any other (re-solve step 4, logic.md 3.5a). `system!` gives its body one row, so this one
 /// is written out.
 pub mod follow {

@@ -254,4 +254,5 @@ fn a_tally_system_that_declares_reads_other_makes_the_replay_full() {
     let (s, ..) = scene(Red::None, true);
     assert!(s.full.contains_key(&FullBecause::ReadsOther), "full for a reading script: {:?}", s.full);
     assert_eq!(s.escapes, 0, "escapes {:?}", s.first_escapes);
+    assert!(s.shadow_skipped.contains_key(&ShadowSkip::Scripted), "{:?}", s.shadow_skipped);
 }
