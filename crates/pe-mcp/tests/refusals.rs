@@ -102,6 +102,7 @@ fn outcome(status: Status, refusal: Option<Refusal>) -> Outcome {
         held: None,
         activation: None,
         scripts: Default::default(),
+        corrected: false,
     }
 }
 

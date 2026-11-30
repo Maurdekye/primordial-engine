@@ -201,6 +201,7 @@ impl Describe<'_> {
             frame: step.frame.0,
             is_final: false,
             retracted,
+            corrected: step.corrected,
             created,
             deleted,
             reparented,
@@ -275,6 +276,7 @@ pub fn mine(
         held: None,
         activation: None,
         scripts: Default::default(),
+        corrected: step.is_some_and(|s| s.corrected),
     };
     match step.map(|s| &s.outcome) {
         Some(WorldOutcome::Applied { created, .. }) if status != Status::Dropped => {

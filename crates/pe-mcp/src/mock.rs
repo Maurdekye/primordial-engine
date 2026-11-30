@@ -126,6 +126,7 @@ impl MockWorld {
             held: None,
             activation: None,
             scripts: Default::default(),
+            corrected: false,
         }
     }
 }
@@ -282,6 +283,7 @@ impl WorldApi for MockWorld {
             held: None,
             activation: None,
             scripts: Default::default(),
+            corrected: false,
         })
     }
 

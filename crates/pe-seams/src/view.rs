@@ -404,8 +404,8 @@ pub struct ViewCounters {
 /// the next view carries the re-run's records, those below an earlier view's `final_frame` marked
 /// [`StepRecord::corrected`]; a corrected record may restate the same verdict. The newest record still wins. A reader
 /// that told a verdict sees its correction as a later record of the same entry; pe-render tells none (no notice for a
-/// record below the last `final_frame` it saw, the coordinator's ruling for v0.1.3); WorldApi is to mark it corrected
-/// (pe-api's flag, api.md 5.4, to come).
+/// record below the last `final_frame` it saw, the coordinator's ruling for v0.1.3); WorldApi marks it corrected
+/// (S6 v1.15's `corrected`, api.md 5.4).
 ///
 /// A reader can rely on this only if it takes every view, in order. pe-app feeds WorldApi's `ChangeLog` at each
 /// publication on the simulation thread, and pe-render's queue hands the render thread every view since its last

@@ -900,6 +900,11 @@ pub struct Outcome {
     // version a next commit names as its precondition. Objects stay in `created`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scripts: BTreeMap<String, ScriptVersion>,
+    // S6 v1.15 (api.md 5.4): this status replaces one already reported final; a late change, applied where its stamp
+    // falls, changed what happened.
+    /// Replaces a final status reported earlier (a late change re-run in below the final frame).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corrected: bool,
 }
 
 // S6 v1.7 (api.md 7): a committed script: `id` is `"a:<64 hex>"`; `version` names this commit, and becomes the
@@ -1030,6 +1035,9 @@ pub struct ChangeItem {
     /// A re-step undid this change; the items delivered earlier stand as they were.
     #[serde(default, skip_serializing_if = "is_false")]
     pub retracted: bool,
+    /// Replaces what a final item reported (S6 v1.15): a late change re-run in below the final frame.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corrected: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<IdVersion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1449,6 +1457,7 @@ mod tests {
             held: None,
             activation: None,
             scripts: Default::default(),
+            corrected: false,
         };
         let v = serde_json::to_value(&o).unwrap();
         assert_eq!(v["status"], "refused");

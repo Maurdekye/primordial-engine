@@ -152,6 +152,7 @@ fn refused_outcome(snap: &WorldSnapshot, f: Refusal) -> Outcome {
         held: None,
         activation: None,
         scripts: Default::default(),
+        corrected: false,
     }
 }
 
@@ -472,6 +473,7 @@ impl<S: WorldSource + 'static> Api<S> {
             held: None,
             activation: None,
             scripts: Default::default(),
+            corrected: false,
         };
         let r = resolve_tx(&view, &tx, &lookup);
         drop(table);
@@ -1060,13 +1062,14 @@ impl<S: WorldSource + 'static> Api<S> {
                         out.push(Said::Session(e.clone()));
                     }
                 }
-                FeedItem::Activation { change, owner, activation } => {
+                FeedItem::Activation { change, owner, activation, corrected } => {
                     // The second report of a code change (api.md 5.3.2): final, with its version's fate.
                     if is_mine(owner.as_ref(), *change) {
                         let snap = self.src.latest();
                         let frame = self.log.get(*change).and_then(|f| f.frame);
                         let mut o = mine(*change, (Status::Final, true), None, frame, owner.as_ref(), None, &snap);
                         o.activation = Some(self.note(activation));
+                        o.corrected = *corrected;
                         out.push(Said::Mine(Box::new(o)));
                     }
                 }
@@ -3156,6 +3159,46 @@ mod tests {
         let q = a.watch(&c, &quiet, Some(&start), Duration::ZERO).unwrap();
         assert!(q.changes.is_empty() && q.session.is_empty() && q.mine.is_empty());
         assert_eq!(q.cursor, all.cursor, "the cursor passes everything scanned");
+    }
+
+    /// v0.1.3 (S5 v1.13, S6 v1.15): a late change re-run in below the final frame corrects a final verdict. `mine`
+    /// reports the new status, final, marked `corrected`, and `changes` the retraction, marked too. A corrected record
+    /// that restates the verdict told is not reported again.
+    #[test]
+    fn a_correction_below_the_final_frame_is_reported_once_and_marked_corrected() {
+        let a = api();
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let f = Filter::default();
+        let (entry, first) = own_change(&a, &c, 5);
+        let chain = pe_core::ChainId(Hash([1; 32]));
+        let at = pe_seams::CutRef { line: LineId(Hash([0; 32])), height: 1, frame: CoreFrame(6) };
+        let head = pe_seams::ChainHead { chain, author: ALICE, seq: 3, entry };
+        a.log.confirm_cut(&pe_seams::Cut { at, heads: vec![head] }, &[]);
+        a.log.record(&[], Some(6));
+        let w = a.watch(&c, &f, Some(&first), Duration::ZERO).unwrap();
+        let ch = Some(TxId::from(entry));
+        let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.corrected)).collect();
+        assert_eq!(st, vec![(Status::Queued, false), (Status::Accepted, false), (Status::Final, false)]);
+        assert!(w.changes.iter().all(|i| !i.corrected));
+        // A correction that restates the verdict: nothing new.
+        let mut same = stepped(entry, ALICE, 4, applied(vec![id(10)]));
+        same.corrected = true;
+        a.log.record(&[same], Some(6));
+        let quiet = a.watch(&c, &f, Some(&w.cursor), Duration::ZERO).unwrap();
+        assert!(quiet.mine.is_empty() && quiet.changes.is_empty(), "{quiet:?}");
+        // A correction that changes it: refused there after all, once, final and marked.
+        let refused = pe_seams::Outcome::Refused { op: Some(0), reason: pe_seams::Reason::NoPermission };
+        let mut fixed = stepped(entry, ALICE, 4, refused);
+        fixed.corrected = true;
+        a.log.record(&[fixed], Some(8));
+        let w2 = a.watch(&c, &f, Some(&quiet.cursor), Duration::ZERO).unwrap();
+        let st: Vec<_> = w2.mine.iter().map(|o| (o.status, o.is_final, o.corrected, o.change)).collect();
+        assert_eq!(st, vec![(Status::Refused, true, true, ch)]);
+        assert_eq!(w2.changes.len(), 1);
+        assert!(w2.changes[0].retracted && w2.changes[0].corrected, "{:?}", w2.changes[0]);
+        let json = serde_json::to_value(&w2.mine[0]).unwrap();
+        assert_eq!(json["corrected"], serde_json::json!(true));
+        assert!(serde_json::to_value(&w.mine[2]).unwrap().get("corrected").is_none(), "left out when false");
     }
 
     // chunks-reviewer's M1 and M2 on 8642afdc.

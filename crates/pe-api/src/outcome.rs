@@ -397,6 +397,7 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
         held: None,
         activation: None,
         scripts: Default::default(),
+        corrected: false,
     };
     // A commit's `activate_at` is the frame it applies at (api.md 7); live, step 2 sets it.
     let tx = if e.tx.ops.iter().any(|o| matches!(o, pe_world::edit::Op::CommitScript { .. })) {

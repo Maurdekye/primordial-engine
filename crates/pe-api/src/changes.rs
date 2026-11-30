@@ -177,7 +177,9 @@ pub enum FeedItem {
     Final { frame: Frame },
     /// A code change's version activated or was voided, and a final frame has passed it (api.md 7; S5 v1.8's
     /// `FrameView.activations`). `change`: the commit's entry.
-    Activation { change: TxId, owner: Option<Owner>, activation: Activation },
+    /// `corrected`: it replaces an activation told earlier for this change (a late change re-run in below the final
+    /// frame, S5 v1.13).
+    Activation { change: TxId, owner: Option<Owner>, activation: Activation, corrected: bool },
     /// Session news: from pe-app, membership taking effect, catching up and caught up; from the view, its health
     /// changing (api.md 5.4 `session`).
     Session(pe_seams::world_api::SessionEvent),
@@ -398,6 +400,12 @@ impl ChangeLog {
         let mut g = self.lock();
         for k in retracted {
             g.activations.remove(k);
+            // Retracted after it was told (a late change re-run in below the final frame, S5 v1.13): the version's
+            // fate is no longer known here. The commit's own step reports what became of it.
+            let change = TxId::from(k.version.entry);
+            if g.told.get(&change).is_some_and(|a| a.key == *k) {
+                g.told.remove(&change);
+            }
         }
         for a in records {
             g.activations.insert(a.key, a.clone());
@@ -1038,10 +1046,16 @@ impl Inner {
                 .get(&change)
                 .and_then(|c| c.owner.clone())
                 .or_else(|| self.fates.get(&change).and_then(|f| f.owner.clone()));
-            if self.told.insert(change, a.clone()).is_none() {
+            // A record told already is told again only if it changed: a re-run's records restate the frames they
+            // cover, and a correction replaces the version's fate.
+            let before = self.told.insert(change, a.clone());
+            if before.as_ref() == Some(&a) {
+                continue;
+            }
+            if before.is_none() && !self.told_order.contains(&change) {
                 self.told_order.push_back(change);
             }
-            items.push(FeedItem::Activation { change, owner, activation: a });
+            items.push(FeedItem::Activation { change, owner, activation: a, corrected: before.is_some() });
         }
     }
 
@@ -1987,7 +2001,7 @@ mod tests {
         };
         let told = || {
             let pick = |it: &Arc<FeedItem>| match it.as_ref() {
-                FeedItem::Activation { change, owner, activation } => {
+                FeedItem::Activation { change, owner, activation, .. } => {
                     Some((*change, owner.as_ref().map(|o| o.principal.to_string()), activation.key))
                 }
                 _ => None,
@@ -2005,6 +2019,56 @@ mod tests {
         // Once only.
         log.record(&[], Some(9));
         assert_eq!(told().len(), 1);
+    }
+
+    /// v0.1.3 (S5 v1.13): a re-run swapped in below the final frame restates or corrects activations already told.
+    /// An identical record is not told again; a different one is told again, `corrected`; a retraction of a told key
+    /// forgets it, so `activation_of` no longer names a fate that didn't happen.
+    #[test]
+    fn a_told_activation_is_corrected_once_and_forgotten_when_retracted() {
+        use pe_seams::{Activation, ActivationKey, ActivationOutcome, VoidedWhy};
+        let log = ChangeLog::new();
+        let c0 = start(&log);
+        own(&log, 1, 1, kept_at(txn(vec![], vec![]), Slots::default(), Instant::now()), ok(vec![]));
+        let key = ActivationKey { asset: [1; 32], version: pe_seams::Version { entry: entry(1), op: 0 } };
+        let on = Activation { key, frame: CoreFrame(5), outcome: ActivationOutcome::Activated { rekeyed: vec![] } };
+        let off = Activation {
+            key,
+            frame: CoreFrame(5),
+            outcome: ActivationOutcome::Voided { why: VoidedWhy::Unattested, objects: vec![], more: 0, failed: vec![] },
+        };
+        let told = |from: &pe_seams::world_api::Cursor| {
+            let pick = |it: &Arc<FeedItem>| match it.as_ref() {
+                FeedItem::Activation { activation, corrected, .. } => Some((activation.outcome.clone(), *corrected)),
+                _ => None,
+            };
+            log.feed().read(Some(from), pick, 100, Duration::ZERO).unwrap()
+        };
+        log.activations(std::slice::from_ref(&on), &[]);
+        log.record(&[], Some(6));
+        let first = told(&c0);
+        assert_eq!(first.items, vec![(on.outcome.clone(), false)]);
+        // The re-run restates it: not told again.
+        log.activations(std::slice::from_ref(&on), &[]);
+        log.record(&[], Some(8));
+        let again = told(&first.cursor);
+        assert!(again.items.is_empty(), "{:?}", again.items);
+        // The re-run corrects it: told again, marked.
+        log.activations(std::slice::from_ref(&off), &[]);
+        log.record(&[], Some(9));
+        let fixed = told(&again.cursor);
+        assert_eq!(fixed.items, vec![(off.outcome.clone(), true)]);
+        assert_eq!(log.activation_of(tx(1)), Some(off));
+        // A re-run that no longer produces it at all: forgotten, nothing told.
+        log.activations(&[], &[key]);
+        log.record(&[], Some(10));
+        assert!(told(&fixed.cursor).items.is_empty());
+        assert_eq!(log.activation_of(tx(1)), None);
+        // Produced again later: told as new, once.
+        log.activations(std::slice::from_ref(&on), &[]);
+        log.record(&[], Some(11));
+        let back = told(&fixed.cursor);
+        assert_eq!(back.items, vec![(on.outcome, false)]);
     }
 
     #[test]

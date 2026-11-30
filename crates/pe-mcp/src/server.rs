@@ -378,7 +378,7 @@ impl WorldServer {
 
     #[tool(
         name = "world_watch",
-        description = "What changed since your cursor, by whom, and what became of your own changes (final, refused, dropped). Filter by object; waits up to wait_ms."
+        description = "What changed since your cursor, by whom, and what became of your own changes (final, refused, dropped; corrected when a late change altered a final one). Filter by object; waits up to wait_ms."
     )]
     async fn world_watch(
         &self,

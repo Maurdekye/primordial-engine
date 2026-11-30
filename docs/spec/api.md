@@ -654,6 +654,13 @@ Behaviour:
   fresh cursor; the caller re-reads by query.
 - **Rollback**: when a re-step changes what a frame did, the feed reports it as a new item for the same change (its
   status moves in `mine`; an edit that no longer happened is `retracted`). It never rewrites items already delivered.
+- **Corrections** (v0.1.3, S5 v1.13, S6 v1.15): a final status can change. A late change applied where its stamp
+  falls, below the final frame, is re-run off the live loop and swapped in, so a change reported final may now have
+  applied differently, been refused, or applied after all. That record comes as a new item with `"corrected": true`,
+  in `mine` (the new status, still `final`) and in `changes` (an edit that no longer happened is `retracted` and
+  `corrected`). A correction that restates the status already told is not reported. pe-render shows no notice for it
+  (the coordinator's ruling for v0.1.3). A client that acts on `final` must accept a later `corrected` item for the
+  same change.
 - Every version a watch result carries enters the connection's table (4.2).
 
 ### 5.5 `history` and `revert`
@@ -843,6 +850,10 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   `quorum_unreachable` or the world's other kinds; `frame`; `failed`: each member who couldn't build it, with the
   reason's name, never compiler output). `history` shows it as the change's status. Without it an agent would see
   `final` for a version that never ran.
+  - **Corrections** (v0.1.3, S5 v1.13, S6 v1.15): a late change re-run in below the final frame restates the
+    activations of the frames it covers. A record equal to the one told is not told again; a different one is told
+    once more, marked `corrected`. A retraction of a told key forgets it: `history` and `get` no longer name that fate,
+    and the commit's own step, corrected too, says what became of it.
 - Component types a script declares appear in `schema` once it is active, with a new schema version, each with its
   `script`. Agents name them as 4.3 says: bare among the scripts attached to the object, else `Spin@a:<hex>`.
 - `code.test` (a fork with random rollbacks) and `fork.*` are M2.
@@ -1330,6 +1341,9 @@ advice):
     `parent` and `root: true`.
   - **S6 v1.14** (physics on by default, the coordinator's rulings): `ComponentValues` is
     `BTreeMap<String, Option<BTreeMap<String, Json>>>`, so a `create`'s `components` may give `"Body": null` (5.3).
+  - **S6 v1.15** (v0.1.3's corrections, @engine-architect while @api-eng is halted; reviewer @diverge-eng):
+    `Outcome.corrected` and `ChangeItem.corrected`, left out when false: the item replaces a final one, after a late
+    change was re-run in below the final frame (5.4, 7).
 
 ## 12. Open points, and whose they are
 
