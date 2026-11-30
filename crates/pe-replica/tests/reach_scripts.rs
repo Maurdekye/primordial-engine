@@ -235,7 +235,7 @@ fn a_tally_bound_to_a_pushed_ball_brings_its_follower_into_the_reach() {
     let (s, ax, bx) = scene(Red::None, false);
     assert!((bx - ax - 3.0).abs() < 0.05, "B follows A: A {ax}, B {bx}");
     assert!(s.script_joins > 0, "the script rule joined B: {s:?}");
-    assert!(!s.full.contains_key(&FullBecause::Scripted), "no full replay for the script: {:?}", s.full);
+    assert!(!s.full.contains_key(&FullBecause::ReadsOther), "no full replay for the script: {:?}", s.full);
     assert_eq!(s.escapes, 0, "escapes {:?}", s.first_escapes);
     assert!(s.shadow_skipped.contains_key(&ShadowSkip::Scripted), "{:?}", s.shadow_skipped);
 }
@@ -252,6 +252,6 @@ fn red_without_script_rules_the_tallys_follower_escapes() {
 #[test]
 fn a_tally_system_that_declares_reads_other_makes_the_replay_full() {
     let (s, ..) = scene(Red::None, true);
-    assert!(s.full.contains_key(&FullBecause::Scripted), "full for a reading script: {:?}", s.full);
+    assert!(s.full.contains_key(&FullBecause::ReadsOther), "full for a reading script: {:?}", s.full);
     assert_eq!(s.escapes, 0, "escapes {:?}", s.first_escapes);
 }

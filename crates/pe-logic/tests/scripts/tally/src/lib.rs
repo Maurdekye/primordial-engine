@@ -277,6 +277,7 @@ pub mod follow {
             reads_other: &[],
             emits: &[],
             creates: false,
+            physics: false,
         },
         run,
     };
