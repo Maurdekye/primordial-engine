@@ -288,9 +288,19 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
 - **Signed checkpoints replace the vote** (free-drift-replan.md, part c). Each machine signs every Nth frame: the
   frame, which actions it includes, and the world's fingerprint. A desync is two signatures of the same frame and
   actions that differ. Membership changes become stamped actions decided at their stamp, a joiner takes its state
-  from the player furthest forward, and saves become an image plus the action list. A design note comes first. The
-  pe-agree half is built after v0.1.3 part 2, which changes the same code. The replica and app half may start once
-  the note is approved.
+  from the player furthest forward, and saves become an image plus the action list. Their design note ("frame
+  signatures", every 120th frame by default) was approved on 2026-11-30, with the user's answers:
+  - after a desync, a machine checks itself first; the odd one out takes the matching others' objects; one against
+    one, the players choose;
+  - a joiner that receives an action stamped before it arrived fetches the history and re-runs it;
+  - the interface says "settled" where it said "final";
+  - v0.1.3 skips the epoch carry: a join waits while a member is silent ("fine for testing, ofc unacceptsble for the
+    mvp but it will be replaced in m2"), and M2's membership by stamp removes that wait.
+
+  Its pieces F1-F8 are about 28-42 agent-days [I] (minimum 21-30, without narrowing and automatic recovery). F1-F3
+  (signatures beside the vote, their display, narrowing) are additive and start after v0.1.3 part 2's first piece.
+  F4, F6 and F8 (membership by stamp, the vote's removal, saves and "settled") are one switch, landed after all of
+  part 2 and after v0.1.3 ships. F5 (joins) is built after part 2's head announcements.
 - **Re-solve step 4 in full:** L1, the id-free group digest, and its switch; L2, the script reach rules; G4, then L3
   and L4 in form (ii); L5 (landed). L3 and L4 now feed v0.1.3's background re-run, since the merge engine they were
   built for is out (the user, 2026-11-30 21:40Z: "X3 kept: L3/L4 in M2").
@@ -321,8 +331,10 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
 The native declarative components below are not on the v0.2.0 list [V, the release board]; their place is the
 coordinator's to confirm.
 
-**Date:** about 2027-01-05 to 01-15 [I], from 2026-11-30's estimate. The chain that sets it is v0.1.3 part 2, then
-signed checkpoints, then the runs at 3-4 players. Step 4's chain is shorter with two physics seats.
+**Date:** about 2027-01-10 to 01-22 [I] (earliest 01-05, latest about 01-31), from 2026-11-30's estimate with the
+frame signatures sized. The chain that sets it is v0.1.3 part 2 (about 2026-12-15 to 12-20 [I]), then the frame
+signatures' switch (F4, F6 and F8 with their trials, about 13-24 agent-days on two seats), then the runs at 3-4
+players. Step 4's chain is shorter with two physics seats.
 
 **Demo:**
 - **The agent builds a toy.** *Moved after v0.2.0 (X5): M2 keeps slice 1 and the inspector.* It writes a small toy in Rust: a button that spawns a ball each time it is pressed, a
