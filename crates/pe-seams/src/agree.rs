@@ -258,6 +258,10 @@ pub enum SubmitError {
     /// (S3 v1.7; agreement.md 8.) After this member's own `Leave`: `submit` refuses anything after it, which would be
     /// void as [`VoidReason::AfterLeave`]. Not retryable in this epoch.
     AfterLeave,
+    /// (S3 v1.18; agreement.md 3, "Implausible chains".) This member has signed its rate's worth of entries for the
+    /// stamps so far (the burst, refilled at the rate per frame of stamp): signing more would make its chain
+    /// implausible to the others. Retryable at a later stamp, a frame or so on.
+    OverRate,
 }
 
 /// What agreement reports. Part of the harness's one trace vocabulary ([`crate::TraceEvent`]).
@@ -431,6 +435,9 @@ pub struct AgreeStats {
     /// divergence.md 5), at most one a view: a split episode's view churn. A vote cast afresh through
     /// [`Agreement::vote`] (pe-diverge's revotes) isn't one. 0 from a source without the pin.
     pub recasts: u64,
+    /// (S3 v1.18; agreement.md 3, "Implausible chains".) Implausible pairs this member found in other members' signed
+    /// chains, for the admin indicators' "implausible reports". It removes nobody. 0 from a source without it.
+    pub implausible: u64,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].

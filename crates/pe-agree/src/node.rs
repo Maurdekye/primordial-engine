@@ -80,6 +80,10 @@ pub struct NodeConfig {
     /// nothing from the peer on any lane (coordinator; agreement.md 3 has the measurements). Clamped
     /// to 0.05-10 s where it's used; NaN reads as 0.3 s.
     pub outage_silence_s: f64,
+    /// How long one unanswered wait halves an author's later waits, seconds (the halving memory, agreement.md 3).
+    /// Local: it only chooses how long this member, as leader, waits. Past it the halving lapses, so an honest member
+    /// that restarted on new chains, whose old gaps can never fill, is waited for in full again (@fable-reviewer).
+    pub halving_keep_s: f64,
     /// Ask again for missing entries after this long, ns.
     pub fetch_retry_ns: i64,
     /// The time cap on final entries kept behind the final frame: `T_diverge` plus `T_keep`, seconds.
@@ -170,6 +174,7 @@ impl NodeConfig {
             cut_lag_cap_s: 1.0,
             cut_lag_margin_s: 0.05,
             outage_silence_s: 0.3,
+            halving_keep_s: 300.0,
             fetch_retry_ns: 500_000_000,
             keep_s: 60.0 + 10.0,
             keep_bytes: 64 << 20,
@@ -256,6 +261,7 @@ impl NodeConfig {
             cut_lag_cap_s: _,
             cut_lag_margin_s: _,
             outage_silence_s: _,
+            halving_keep_s: _,
             fetch_retry_ns: _,
             keep_s: _,
             keep_bytes: _,
@@ -546,6 +552,48 @@ pub struct Node {
     /// (b), scale fix 5.1: also the linked seq last seen and when it last advanced, so the wait runs on while the
     /// chain drains.
     cap_wait: BTreeMap<ChainKey, CapWait>,
+    /// Per author, the halving memory (coordinator, after @fable-reviewer): its chains whose last wait ended with the
+    /// gap unfilled and that haven't reached that claim since. Each halves the author's next wait, down to none at
+    /// [`MAX_HALVINGS`]; such a chain reaching its claim undoes its halving. A fill on another chain undoes nothing: an
+    /// author's live chain starts and fills a short wait at nearly every cut (votes name its heads before they arrive),
+    /// which would otherwise restore the full wait at once. So the total a hostile author can hold cuts back by
+    /// unanswered claims is about twice its first wait. At most [`MAX_HALVINGS`] chains are kept per author, each with
+    /// the host time its wait ran out; one lapses `NodeConfig::halving_keep_s` after that (a chain that can never
+    /// reach its claim, an honest member's before a restart, would otherwise keep its halving for good).
+    wait_halvings: BTreeMap<MemberKey, BTreeMap<ChainKey, i64>>,
+    /// Per author: implausible pairs found in its signed chains (agreement.md 3, "Implausible chains"): two entries of
+    /// one chain whose seq gap exceeds the rate budget for their stamp gap. Signed data only, so every member that holds
+    /// the pair reaches the same verdict. It removes nobody (admins remove): it is counted, shows in the stats (the
+    /// admin indicators' "implausible reports"), and the leader no longer waits for that author's claims while the
+    /// flag in `implausible_at` holds.
+    implausible: BTreeMap<MemberKey, u64>,
+    /// Per author: the host time of its latest implausible pair. The flag lapses `NodeConfig::halving_keep_s` after
+    /// that, as a halving does: the verdict depends on the judge's world rate as well as the session's budget, so an
+    /// honest member misjudged at a rate change isn't left without waits for good. A hostile one is flagged again by
+    /// its next implausible pair.
+    implausible_at: BTreeMap<MemberKey, i64>,
+    /// Per chain: the lowest seq (and its signed stamp) this member checked among the chain's entries stamped at or
+    /// after `rate_since`, the far end of the fault rule's span check. Since the world rate last changed, so the span
+    /// is judged at one rate: a signer charges its own bucket at the rate it had, and an honest chain signed at the
+    /// full budget at 60 Hz would otherwise drift over the 90 Hz allowance after about 37 s (@chunks-reviewer).
+    rate_anchor: BTreeMap<ChainKey, (u64, Frame)>,
+    /// The frame at which this member last saw the world rate change (0 until it does).
+    rate_since: u64,
+    /// Per chain claimed by votes: each voter's highest claim, for the corroboration rule (a claim counts from the
+    /// chain's author, or once t + 1 voters claim it). Only chains `vote_high` holds.
+    vote_claims: BTreeMap<ChainKey, BTreeMap<MemberKey, u64>>,
+    /// Per chain: the signed stamp of the entry at `seen_high`'s seq, clamped at the claim horizon as it stood when
+    /// that entry was first seen, which bounds what a seen-beyond-a-hole claim counts for. Clamped then, not at each
+    /// cut, so an unfilled claim stamped in the far future can't grow with time (@chunks-reviewer: after an
+    /// implausible flag lapses it would otherwise be worth the whole pending cap).
+    seen_stamp: BTreeMap<ChainKey, Frame>,
+    /// This member's own budget on its stamps (thousandths of an entry, and the stamp it was last charged at):
+    /// `submit` never signs more than the rate allows for its stamps, so an honest member's chain is never implausible
+    /// (@fable-reviewer's trap 3: an agent's burst, a post-outage re-send).
+    own_tokens: Option<(u64, Frame)>,
+    /// (Tests only) `submit` signs past the own budget: the sim's flooder.
+    #[cfg(test)]
+    pub(crate) own_unbudgeted: bool,
     /// The epoch before this one, while it may still be needed (agreement.md 8).
     old_epoch: Option<OldEpoch>,
     /// The current epoch's governance state (agreement.md 8): who may admit.
@@ -861,6 +909,9 @@ const OWN_TIMES_NS: i64 = 10_000_000_000;
 
 /// The leader's wait for a claimed backlog: its entries at the author's rate, plus this.
 const CAP_WAIT_EXTRA_NS: i64 = 1_000_000_000;
+/// After this many unanswered waits in a row, an author's claims are waited for no more (the halving memory).
+const MAX_HALVINGS: u32 = 6;
+
 /// At most this many own entries pushed when abstaining (the rest come by the range refetch the heads start).
 const ABSTAIN_PUSH: usize = 256;
 /// At most this many chains per author tracked from votes' heads alone.
@@ -898,12 +949,17 @@ const RELAY_AVOID_NS: i64 = 10_000_000_000;
 /// The leader's wait for one chain's claimed backlog (agreement.md 3, "The leader caps its cut"; (b), scale fix 5.1).
 #[derive(Clone, Copy, Debug)]
 struct CapWait {
-    /// When it began, and its sized length (the claimed backlog at the author's rate, plus the extra), host ns.
+    /// When it began, and its sized length (the claimed backlog at the author's rate, plus the extra, halved per
+    /// the author's halving memory), host ns.
     since: i64,
     wait: i64,
     /// The chain's linked seq when last looked at, and when it last advanced (host ns).
     linked: u64,
     advanced: i64,
+    /// The claim it waits for, as bounded when it began: reached, the gap was filled.
+    claim: u64,
+    /// It stopped holding with the gap unfilled (counted once in the author's halving memory).
+    lapsed: bool,
 }
 
 impl CapWait {
@@ -1133,6 +1189,16 @@ impl Node {
             outage_allow: BTreeMap::new(),
             abstained: AbstainBook::default(),
             cap_wait: BTreeMap::new(),
+            wait_halvings: BTreeMap::new(),
+            implausible: BTreeMap::new(),
+            implausible_at: BTreeMap::new(),
+            rate_anchor: BTreeMap::new(),
+            rate_since: 0,
+            vote_claims: BTreeMap::new(),
+            seen_stamp: BTreeMap::new(),
+            own_tokens: None,
+            #[cfg(test)]
+            own_unbudgeted: false,
             old_epoch: None,
             start: None,
             start_root: None,
@@ -1287,13 +1353,15 @@ impl Node {
             self.events.push(AgreeEvent::Refused { entry: id, author, kind });
             return Err(self.fault(from, None, kind, format!("{r:?} (claims author {author:?})")));
         }
+        let horizon = Frame(self.claim_horizon());
         let seen = self.seen_high.entry(key).or_default();
         if e.entry.seq > *seen {
             // New content signed by the author: its silence clock moves to the entry's stamp ("Silent members").
             let h = self.heard_new.entry(author).or_insert(e.entry.stamp);
             *h = (*h).max(e.entry.stamp);
+            *seen = e.entry.seq;
+            self.seen_stamp.insert(key, e.entry.stamp.min(horizon));
         }
-        *seen = (*seen).max(e.entry.seq);
         let links = self.fills_hole(&key, e.entry.seq);
         // While the author has entries waiting, a new one waits behind them, in chain order, rather than taking the
         // budget first.
@@ -1401,8 +1469,89 @@ impl Node {
     /// Whether an entry at `seq` on chain `key` extends the linked head while entries beyond it are already held: it
     /// fills a hole. Exempting only these from the pending cap keeps an author's held entries within about twice the
     /// cap (a hole can be filled only once), while a cap full of entries behind a hole can always drain.
+    /// The rate budget a chain's signed entries must fit (agreement.md 3, "Implausible chains"): per frame of stamps,
+    /// and the burst. It errs loose (@fable-reviewer's trap 7): twice the burst, against `submit`'s once, so a pair an
+    /// honest member signed at another rate still fits.
+    fn plausible_budget(&self) -> (f64, u64) {
+        let b = self.cfg.rate_budget(self.rate_hz);
+        (b.per_s.max(1.0) / self.rate_hz.max(1) as f64, 2 * b.burst as u64)
+    }
+
+    /// Whether `gap` entries fit the budget over `span` frames of stamps.
+    fn fits_budget(&self, gap: u64, span: u64) -> bool {
+        let (per_frame, burst) = self.plausible_budget();
+        gap as f64 <= per_frame * span as f64 + burst as f64
+    }
+
+    /// The fault rule (@fable-reviewer's trap 5): a newly checked entry at `seq`, stamped `stamp`, against the nearest
+    /// held entries of its chain below and above it, and against the chain's anchor (`rate_anchor`). The anchor
+    /// catches a chain with no hole that runs faster than the budget: each neighbour pair fits, but the span since the
+    /// anchor doesn't, so a flood this member meters into a growing backlog can't hold its cuts back. A pair whose seq
+    /// gap exceeds the budget for its stamp gap (a stamp gap below 0 counts as 0) is implausible: counted, and that
+    /// author's waits end at once, for `halving_keep_s`.
+    fn check_plausible(&mut self, key: &ChainKey, seq: u64, stamp: Frame) {
+        let Some(m) = self.by_seq.get(key) else { return };
+        let stamp_of = |id: &EntryRef| self.log.get(key, id).map(|e| e.entry.stamp);
+        let below = m.range(..seq).next_back().and_then(|(s, id)| Some((*s, stamp_of(id)?)));
+        let above = m.range(seq.saturating_add(1)..).next().and_then(|(s, id)| Some((*s, stamp_of(id)?)));
+        let anchor = self.rate_anchor.get(key).copied().filter(|(s, _)| *s < seq);
+        let mut bad = false;
+        if let Some((s0, f0)) = anchor.filter(|a| Some(*a) != below) {
+            bad |= !self.fits_budget(seq - s0, stamp.0.saturating_sub(f0.0));
+        }
+        if let Some((s0, f0)) = below {
+            bad |= !self.fits_budget(seq - s0, stamp.0.saturating_sub(f0.0));
+        }
+        if let Some((s1, f1)) = above {
+            bad |= !self.fits_budget(s1 - seq, f1.0.saturating_sub(stamp.0));
+        }
+        if bad {
+            *self.implausible.entry(key.author).or_default() += 1;
+            self.implausible_at.insert(key.author, self.now.0);
+        }
+        if stamp.0 >= self.rate_since {
+            let a = self.rate_anchor.entry(*key).or_insert((seq, stamp));
+            if seq < a.0 {
+                *a = (seq, stamp);
+            }
+        }
+    }
+
+    /// How far ahead a claim may count: this member's present (or its final frame) plus the lag cap.
+    fn claim_horizon(&self) -> u64 {
+        self.present.unwrap_or(self.final_frame()).0.saturating_add(self.frames(self.cfg.cut_lag_cap_s))
+    }
+
+    /// Whether `author` is flagged implausible now: its latest implausible pair is at most `halving_keep_s` old.
+    pub fn implausible_now(&self, author: &MemberKey) -> bool {
+        let keep = (self.cfg.halving_keep_s.max(0.0) * 1e9) as i64;
+        self.implausible_at.get(author).is_some_and(|at| self.now.0.saturating_sub(*at) <= keep)
+    }
+
+    /// Implausible pairs found in `author`'s chains (see `implausible`).
+    pub fn implausible(&self, author: &MemberKey) -> u64 {
+        self.implausible.get(author).copied().unwrap_or(0)
+    }
+
+    /// The halving memory's count for `author` (see `wait_halvings`).
+    pub fn wait_halvings(&self, author: &MemberKey) -> u32 {
+        self.wait_halvings.get(author).map_or(0, |c| c.len() as u32)
+    }
+
+    /// The halving memory, less what has lapsed.
+    fn expire_halvings(&mut self) {
+        let keep = (self.cfg.halving_keep_s.max(0.0) * 1e9) as i64;
+        let now = self.now.0;
+        for c in self.wait_halvings.values_mut() {
+            c.retain(|_, at| now.saturating_sub(*at) <= keep);
+        }
+        self.wait_halvings.retain(|_, c| !c.is_empty());
+        self.implausible_at.retain(|_, at| now.saturating_sub(*at) <= keep);
+    }
+
     fn fills_hole(&self, key: &ChainKey, seq: u64) -> bool {
-        seq == self.linked_seq(key) + 1 && self.by_seq.get(key).is_some_and(|m| m.range(seq + 1..).next().is_some())
+        seq == self.linked_seq(key).saturating_add(1)
+            && self.by_seq.get(key).is_some_and(|m| m.range(seq.saturating_add(1)..).next().is_some())
     }
 
     /// The seq this member's chain `key` links through, from the final cut's head on.
@@ -1663,7 +1812,7 @@ impl Node {
             let first_waiting =
                 waiting.and_then(|q| q.entries.range(lo..).next().filter(|(k, _)| k.0 == key.chain).map(|(k, _)| k.1));
             let first_held = held.and_then(|m| m.range(next..).next().map(|(s, _)| *s));
-            let end = [first_waiting, first_held].into_iter().flatten().min().unwrap_or(high + 1);
+            let end = [first_waiting, first_held].into_iter().flatten().min().unwrap_or(high.saturating_add(1));
             if end == next {
                 continue;
             }
@@ -1835,6 +1984,11 @@ impl Node {
                 }
             }
         }
+        // Each voter's claim, for corroboration: only on chains `vote_high` tracks, so at most n per such chain.
+        if self.vote_high.contains_key(&key) {
+            let c = self.vote_claims.entry(key).or_default().entry(voter).or_default();
+            *c = (*c).max(seq);
+        }
     }
 
     /// Whether this member will check one more entry `from` sends claiming `author`: twice the author's rate, with a
@@ -1908,7 +2062,9 @@ impl Node {
                         // Signed for the reports (@engine-architect's Medium on 0238ca46): an entry stamped ahead by
                         // more than its delay arrives early, and a report clamped at 0 would hide a lead that is too
                         // large. The lag counts an early one as on time.
-                        let late = p.0 as i64 - stamp.0 as i64;
+                        // Saturating: a member may stamp anything up to u64::MAX (the hostile-member test).
+                        let late =
+                            (i128::from(p.0) - i128::from(stamp.0)).clamp(i64::MIN.into(), i64::MAX.into()) as i64;
                         if self.lateness.len() == LATENESS_SAMPLES {
                             self.lateness.pop_front();
                         }
@@ -1929,6 +2085,12 @@ impl Node {
                         w.push_back((late, e_seq));
                         self.lateness_dirty = true;
                     }
+                }
+                // Once per entry, when it is first stored: the fault rule against its chain's neighbours.
+                if key.author != self.me
+                    && let Some(stamp) = self.log.get(&key, &id).map(|x| x.entry.stamp)
+                {
+                    self.check_plausible(&key, e_seq, stamp);
                 }
                 self.by_ref.insert(id, key);
                 self.by_seq.entry(key).or_default().entry(e_seq).or_insert(id);
@@ -3233,6 +3395,7 @@ impl Node {
             }
         }
         self.by_seq.retain(|_, m| !m.is_empty());
+        self.rate_anchor.retain(|k, _| self.by_seq.contains_key(k));
     }
 
     // ---- the core's output ----
@@ -3349,7 +3512,7 @@ impl Node {
         let from = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map_or(0, |h| h.seq);
         let Some(seqs) = self.by_seq.get(&key) else { return Vec::new() };
         let mut out = Vec::new();
-        for id in seqs.range(from + 1..).map(|(_, id)| id) {
+        for id in seqs.range(from.saturating_add(1)..).map(|(_, id)| id) {
             let Some(e) = self.log.get(&key, id) else { break };
             if e.entry.stamp >= cut.at.frame || out.len() >= ABSTAIN_PUSH {
                 break;
@@ -3574,6 +3737,15 @@ impl Node {
     /// highest frame a cut may name, the lowest last-held stamp among other members' chains whose claimed head is
     /// ahead of what this member holds, so their backlog isn't void as late when it arrives. Each such chain is waited
     /// for once, for its claimed backlog at the author's rate plus a second, until it reaches its claim.
+    ///
+    /// The claim counts only as far as it is plausible (the coordinator's ruling, options 1 and 3):
+    /// - one seen checked beyond a hole, up to the author's budget from the held head's stamp to the seen entry's own
+    ///   signed stamp, clamped at this member's present plus the lag cap (a far-future stamp buys nothing);
+    /// - one from votes only if the author itself claims it or t + 1 voters do, up to the budget from the held head's
+    ///   stamp to the present plus the lag cap (the margin for an honest vote that saw the entry before it reached us).
+    ///
+    /// A wait that ends with the gap unfilled halves the author's next one, down to none (the halving memory), and an
+    /// author found implausible is waited for no more while the flag holds (`halving_keep_s`).
     fn backlog_cap(&mut self) -> Option<Frame> {
         if self.core.mutated(Mutation::NoBacklogCap) {
             return None;
@@ -3581,47 +3753,120 @@ impl Node {
         let now = self.now.0;
         let budget = self.cfg.rate_budget(self.rate_hz);
         let per_s = budget.per_s.max(1.0);
+        let (per_frame, burst) = self.plausible_budget();
+        let horizon = self.claim_horizon();
+        let n = self.cfg.members.len();
+        let t = n.saturating_sub(1) / 3;
+        let plausible = |held: u64, from: u64, to: u64| -> u64 {
+            let more = (per_frame * to.saturating_sub(from) as f64).ceil() as u64;
+            held.saturating_add(more).saturating_add(burst)
+        };
         // Claimed by a vote's or timeout's heads, or seen checked beyond a hole: either way not yet linked here.
         let keys: std::collections::BTreeSet<ChainKey> =
             self.vote_high.keys().chain(self.seen_high.keys()).copied().collect();
-        let claims: Vec<(ChainKey, u64)> = keys.into_iter().map(|k| (k, self.range_high(&k))).collect();
-        self.cap_wait.retain(|k, _| claims.iter().any(|(c, _)| c == k));
-        let mut cap: Option<Frame> = None;
-        for (key, claim) in claims {
+        self.vote_claims.retain(|k, _| self.vote_high.contains_key(k));
+        let mut claims: Vec<(ChainKey, u64, u64, Frame)> = Vec::new();
+        for key in keys {
             if key.author == self.me || !self.cfg.members.contains(&key.author) {
                 continue;
             }
             let held = self.linked_seq(&key);
-            if claim <= held {
-                self.cap_wait.remove(&key);
-                continue;
-            }
-            // The wait is sized once, from the backlog claimed when it begins, at most the author's pending cap: a
-            // growing or inflated claim can't stretch it.
-            let backlog = ((claim - held) as usize).min(budget.pending);
-            let w = self.cap_wait.entry(key).or_insert(CapWait {
-                since: now,
-                wait: (backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS,
-                linked: held,
-                advanced: now,
-            });
-            if held > w.linked {
-                w.linked = held;
-                w.advanced = now;
-            }
-            let bound = (budget.pending as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
-            let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
-            if !w.holds(now, bound, unbounded) {
-                continue;
-            }
             let stamp = match self.pred_head.get(&key) {
                 Some((_, id)) => self.log.get(&key, id).map(|e| e.entry.stamp),
                 None => self.final_high.get(&key).copied(),
             }
             .unwrap_or(self.final_frame());
+            let seen = match (self.seen_high.get(&key), self.seen_stamp.get(&key)) {
+                (Some(&s), Some(f)) => s.min(plausible(held, stamp.0, f.0.min(horizon))),
+                _ => 0,
+            };
+            let voted = self.vote_claims.get(&key).map_or(0, |by| {
+                let own = by.get(&key.author).copied().unwrap_or(0);
+                let mut all: Vec<u64> =
+                    by.iter().filter(|(v, _)| self.cfg.members.contains(v)).map(|(_, s)| *s).collect();
+                all.sort_unstable_by(|a, b| b.cmp(a));
+                own.max(all.get(t).copied().unwrap_or(0))
+            });
+            let voted = voted.min(plausible(held, stamp.0, horizon));
+            claims.push((key, seen.max(voted), held, stamp));
+        }
+        // A wait ends when its chain reaches the claim it waited for (filled in time, even if the claim has grown
+        // since: a fresh wait starts for the rest), or when the chain leaves the claims unreached (unanswered).
+        let ended: Vec<(ChainKey, CapWait)> = self
+            .cap_wait
+            .iter()
+            .filter(|(k, w)| {
+                self.linked_seq(k) >= w.claim || !claims.iter().any(|(c, claim, held, _)| c == *k && claim > held)
+            })
+            .map(|(k, w)| (*k, *w))
+            .collect();
+        for (key, w) in ended {
+            self.cap_wait.remove(&key);
+            let filled = self.linked_seq(&key) >= w.claim;
+            // A lapsed wait was counted unanswered when it ran out; its chain reaching the claim later undoes that.
+            if !w.lapsed || filled {
+                self.note_wait_end(key, filled);
+            }
+        }
+        self.expire_halvings();
+        let mut cap: Option<Frame> = None;
+        for (key, claim, held, stamp) in claims {
+            if claim <= held || self.implausible_now(&key.author) {
+                continue;
+            }
+            let halvings = self.wait_halvings(&key.author);
+            if halvings >= MAX_HALVINGS && !self.cap_wait.contains_key(&key) {
+                continue;
+            }
+            // The wait is sized once, from the backlog claimed when it begins, at most the author's pending cap: a
+            // growing or inflated claim can't stretch it.
+            let backlog = ((claim - held) as usize).min(budget.pending);
+            let full = (backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
+            let w = self.cap_wait.entry(key).or_insert(CapWait {
+                since: now,
+                wait: full >> halvings.min(62),
+                linked: held,
+                advanced: now,
+                claim,
+                lapsed: false,
+            });
+            if held > w.linked {
+                w.linked = held;
+                w.advanced = now;
+            }
+            let w = *w;
+            let bound = (budget.pending as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
+            let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
+            if !w.holds(now, bound, unbounded) {
+                if !w.lapsed {
+                    if let Some(c) = self.cap_wait.get_mut(&key) {
+                        c.lapsed = true;
+                    }
+                    self.note_wait_end(key, false);
+                }
+                continue;
+            }
             cap = Some(cap.map_or(stamp, |c: Frame| c.min(stamp)));
         }
         cap
+    }
+
+    /// The halving memory: a wait for chain `key` ended, its gap filled or not.
+    fn note_wait_end(&mut self, key: ChainKey, filled: bool) {
+        if filled {
+            if let Some(c) = self.wait_halvings.get_mut(&key.author) {
+                c.remove(&key);
+                if c.is_empty() {
+                    self.wait_halvings.remove(&key.author);
+                }
+            }
+        } else {
+            let now = self.now.0;
+            let c = self.wait_halvings.entry(key.author).or_default();
+            if c.len() < MAX_HALVINGS as usize || c.contains_key(&key) {
+                c.insert(key, now);
+            }
+        }
     }
 
     /// This member's linked chain heads beyond the cut `at` names (for its vote).
@@ -3800,7 +4045,7 @@ impl Node {
     /// (within [`SILENCE_VIEWS`] of this member's), so `voter`'s silence clock moves to the present. A replayed old
     /// vote, relayed by anyone, moves nothing ("Silent members").
     fn heard_vote(&mut self, voter: MemberKey, view: u64) {
-        if view + SILENCE_VIEWS < self.core.view() {
+        if view.saturating_add(SILENCE_VIEWS) < self.core.view() {
             return;
         }
         if let Some(p) = self.present {
@@ -4099,6 +4344,25 @@ impl Agreement for Node {
         {
             return Err(SubmitError::BelowOwnStamp);
         }
+        // Never sign more than the rate allows for the stamps (@fable-reviewer's trap 3): an honest chain then always
+        // fits the implausible-pair rule, which allows twice the burst. Retryable at a later stamp.
+        #[cfg(test)]
+        let unbudgeted = self.own_unbudgeted;
+        #[cfg(not(test))]
+        let unbudgeted = false;
+        let tokens = if unbudgeted || self.core.mutated(Mutation::RateLimitRemoved) {
+            None
+        } else {
+            let b = self.cfg.rate_budget(self.rate_hz);
+            let cap = b.burst as u64 * 1000;
+            let per_frame = (b.per_s.max(1.0) * 1000.0 / self.rate_hz.max(1) as f64) as u64;
+            let (t, last) = self.own_tokens.unwrap_or((cap, entry.stamp));
+            let t = t.saturating_add(per_frame.saturating_mul(entry.stamp.0.saturating_sub(last.0))).min(cap);
+            if t < 1000 {
+                return Err(SubmitError::OverRate);
+            }
+            Some((t - 1000, entry.stamp.max(last)))
+        };
         let e = entry.sign(self.signer.as_ref());
         let id = e.id();
         let now = self.now;
@@ -4106,6 +4370,9 @@ impl Agreement for Node {
             return Err(SubmitError::NotNext);
         }
         self.my_head = Some((key, e.entry.seq, id));
+        if tokens.is_some() {
+            self.own_tokens = tokens;
+        }
         self.left |= is_leave(&e);
         self.note_own(e.entry.seq);
         if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Silent })) = pe_seams::Remove::of(&e) {
@@ -4352,7 +4619,13 @@ impl Agreement for Node {
 
     fn tick(&mut self, now: HostTime, clock: &dyn FrameClock) -> Vec<Outgoing> {
         self.now = now;
-        self.rate_hz = clock.rate_hz();
+        let rate = clock.rate_hz();
+        if rate != self.rate_hz {
+            // The fault rule's span check starts again from entries stamped at the new rate.
+            self.rate_since = clock.frame_at(now).unwrap_or(self.final_frame()).0;
+            self.rate_anchor.clear();
+        }
+        self.rate_hz = rate;
         self.present = clock.frame_at(now);
         self.end_import();
         self.admit_deferred(now);
@@ -4577,6 +4850,7 @@ impl Agreement for Node {
             pending_entries: self.predicted.values().map(|v| v.len()).sum(),
             view: self.core.view(),
             recasts: self.recasts,
+            implausible: self.implausible.values().sum(),
         }
     }
 

@@ -210,6 +210,8 @@ struct Sim {
     /// (member, chain, last seq, last entry): that member's odd per-frame entries go on this second chain under its key
     /// (as after a restart), signed here and sent straight to every peer, since its own node keeps one chain.
     second_chain: Option<(usize, pe_seams::ChainId, u64, Option<EntryRef>)>,
+    /// A member whose outgoing messages are altered and padded with what it crafts (hostile.rs).
+    hostile: Option<hostile::Hostile>,
 }
 
 impl Sim {
@@ -306,6 +308,7 @@ impl Sim {
             behind: vec![0; n as usize],
             reported: vec![None; n as usize],
             second_chain: None,
+            hostile: None,
             seq: 0,
             now: 0,
             rng: Rng(seed),
@@ -323,6 +326,7 @@ impl Sim {
     }
 
     fn deliver_out(&mut self, i: usize, out: Vec<pe_seams::agree::Outgoing>) {
+        let out = if self.hostile.as_ref().is_some_and(|h| h.who == i) { self.corrupt_out(i, out) } else { out };
         for o in out {
             if let Some(c) = self.count_ranges
                 && o.lane == Lane::Protocol
@@ -496,6 +500,8 @@ impl Sim {
         let now = HostTime(self.now);
         let clock = self.clock;
         if let Some((hands, edits)) = self.per_frame[i] {
+            // A flooder signs past its own budget (`submit` would refuse it `OverRate`).
+            self.nodes[i].own_unbudgeted = self.flooder == Some(i);
             let present = clock.frame_at(now).unwrap();
             if self.now > 0 && self.last_frame[i] != Some(present) {
                 self.last_frame[i] = Some(present);
@@ -766,7 +772,9 @@ impl Sim {
                     let fin = self.nodes[to].final_cut().map_or(0, |c| c.cut.at.frame.0);
                     log.push((to, present.saturating_sub(fin), lane, ns));
                 }
-                if self.flooder.is_some() && r.is_err() {
+                if let Some(h) = self.hostile.as_mut().filter(|h| h.who == from && r.is_err()) {
+                    h.refused += 1;
+                } else if self.flooder.is_some() && r.is_err() {
                     self.refused += 1;
                 } else {
                     assert!(r.is_ok(), "honest bytes refused: {r:?}");
@@ -1713,6 +1721,11 @@ fn flood_run(two_chains: bool) {
             }
         }
         assert!(refused > 0, "member {i} never refused the flood");
+        // A flood at twice the budget on one chain is implausible over a long enough span, holes or not, so it holds
+        // no cuts. Split over two chains, each within the budget alone, no pair of one chain shows it.
+        if !two_chains {
+            assert!(s.nodes[i].implausible(&k3) > 0, "member {i} never found the flood implausible");
+        }
     }
     s.assert_same_final_log();
     // Every honest entry submitted in the first 8 s is final at member 0, none void.
@@ -2629,6 +2642,14 @@ fn no_entry_made_during_a_ten_second_outage_is_voided_as_late() {
             (0..2).map(|i| s.final_frame(i)).collect::<Vec<_>>()
         );
         assert_eq!(v, vec![(0, 0); 2], "seed {seed}: entries made during the outage were voided as late");
+        // An outage's backlog, flushed at once, is never an implausible chain (@fable-reviewer's trap 3).
+        for i in 0..2 {
+            assert_eq!(
+                Agreement::stats(&s.nodes[i]).implausible,
+                0,
+                "seed {seed}: member {i} found an outage implausible"
+            );
+        }
     }
 }
 
@@ -2758,8 +2779,10 @@ fn outage_control_seed_sweep() {
     }
 }
 
-/// Member 3 drips one entry every 0.4 s while member 0 is told (as by a vote's heads) that its chain is `backlog`
-/// entries ahead from 3 s: (b), whether member 0's cap holds the chain at each time given (ms after the claim).
+/// Member 3 drips one entry every 0.4 s while member 0 is told (as by member 3's own vote heads) that its chain is
+/// `backlog` entries ahead from 3 s: (b), whether member 0's cap holds the chain at each time given (ms after the
+/// claim). The author's own claim, since the plausibility rules (S3 v1.18) count another voter's claim on its chain
+/// only with t + 1 voters behind it.
 fn drip_hold(backlog: u64, at_ms: &[i64], f: impl Fn(&mut NodeConfig)) -> Vec<bool> {
     let mut s = Sim::with(4, 595, |c| {
         sized(c);
@@ -2775,7 +2798,7 @@ fn drip_hold(backlog: u64, at_ms: &[i64], f: impl Fn(&mut NodeConfig)) -> Vec<bo
         .find_map(|f| s.nodes[0].entries_at(Frame(f)).and_then(|v| v.iter().find(|e| e.entry.author == k3).cloned()))
         .expect("member 3 has a final entry");
     let key = pe_log::ChainKey::of(&e3);
-    s.nodes[0].claim_for_test(s.keys.key(1), key, e3.entry.seq + backlog);
+    s.nodes[0].claim_for_test(k3, key, e3.entry.seq + backlog);
     at_ms
         .iter()
         .map(|t| {
@@ -4423,8 +4446,12 @@ mod no_relay;
 mod scale;
 mod scale_eval;
 
+/// A hostile member (M2 S1 hardening).
+mod hostile;
 /// Packages and `M` (S3 v1.17).
 mod merges;
+/// Claims count only as far as they are plausible (agreement.md 3).
+mod plausible;
 /// `Remove` (S3 v1.13).
 mod remove;
 /// Silent members (S3 v1.14).

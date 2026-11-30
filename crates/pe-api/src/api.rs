@@ -758,6 +758,12 @@ impl<S: WorldSource + 'static> Api<S> {
                         "This machine's clock is catching up; try again.".to_string(),
                         Some("Apply again in a moment.".to_string()),
                     ),
+                    // S3 v1.18: this machine signed its rate's worth for the frame; retryable a frame or so on.
+                    SubmitError::OverRate => (
+                        RefusalCode::NotReady,
+                        "This machine is sending changes faster than the session's rate; try again.".to_string(),
+                        Some("Apply again in a moment.".to_string()),
+                    ),
                     // S3 v1.7: this member has left the session; nothing more is accepted from it.
                     SubmitError::AfterLeave => (
                         RefusalCode::Invalid,

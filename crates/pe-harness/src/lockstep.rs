@@ -769,6 +769,7 @@ impl Agreement for LockstepAgreement {
             pending_entries: self.held.values().filter(|e| e.entry.stamp.0 >= ff).count(),
             view: 0,
             recasts: 0,
+            implausible: 0,
         }
     }
 

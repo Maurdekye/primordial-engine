@@ -504,6 +504,75 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     proposal could extend it, and a capped leader spares its view rather than failing it. Reverted (coordinator; `finality_recovers_when_a_slow_member_returns_and_both_sides_defer`). Only members' claims count (a
     removed member's don't, once membership changes, section 8). Entries on a chain claimed beyond them are left out
     of the adaptive lag, as fetched ones are.
+  - **Claims count only as far as they are plausible** (the coordinator's ruling, options 1 and 3 with the halving
+    memory, after @fable-reviewer). At n = 7 one hostile member stopped finality for about 40 s with one validly signed
+    entry: seq 82,324 (then u64::MAX) on its own chain, seen beyond a hole while the others held seq 9. The leader
+    then waited the whole pending cap for that "backlog", and later the same member's votes claimed inflated heads on
+    honest chains, about 38 s more each [V, pe-agree sim, a diagnosis run at n = 7, seed 2]. Four rules bound it:
+    - *Bounded by the author's budget* (option 1). A claim counts at most the held head plus the author's rate budget
+      over the stamps in between, plus the burst (saturating: a u64::MAX claim counts no more than any other). A
+      claim seen beyond a hole runs to that entry's own signed stamp, clamped at the leader's present plus the lag cap
+      as they stood when that entry was first seen, so a far-future stamp buys nothing, now or later: an unfilled
+      claim can't grow with time (@chunks-reviewer; otherwise, once an implausible flag lapsed, it would be worth the
+      whole pending cap). An honest member stamping ahead by more than the lag cap (stamp-ahead allows up to 3 s,
+      the cap is 1 s) has its claim fixed short of its head by up to about a second of entries; its next arriving
+      entry raises the claim and clamps it at the newer horizon, so this shows only if it stops sending right after
+      the entry beyond the hole (@chunks-reviewer). A claim from votes runs to the present plus the lag cap: the margin for an
+      honest voter that held the entry before it reached the leader.
+    - *Corroborated* (option 3). A vote's claim on a chain counts only from the chain's author, or as the (t + 1)th
+      highest of the voters' claims, so at least one honest voter vouches for it. A claim seen checked is the author's
+      own signature, so it needs no corroboration.
+    - *The halving memory.* When a wait for an author ends with the gap unfilled (its time runs out, or the claim's
+      asks run out), that author's next wait is halved for each such chain, until 6, when it waits no more. Such a
+      chain reaching its claim later undoes its own halving. A wait filled in time on another chain undoes nothing:
+      this is the reading of the ruling's "a gap filled in time restores it" that keeps its bound. An author's live
+      chain starts and fills a short wait at nearly every cut, since votes name its heads before they arrive, so under
+      the literal reading any author with a live chain is always waited for in full [I, by reading; V: the first
+      form of `unanswered_waits_halve_and_a_filled_one_restores`, with the literal reading, counted no halving]. A wait whose chain reaches the
+      claim it waited for, even one grown since, ends, and a fresh wait starts for the rest. A halving also lapses
+      `halving_keep_s` (300 s, local) after its wait ran out (@fable-reviewer): a chain that can never reach its claim,
+      an honest member's from before a restart, would otherwise keep it for good, and a member that restarted a few
+      times in a long session would never be waited for. So the total one author holds cuts back by unanswered claims
+      is about twice its first wait per `halving_keep_s`, at most twice the pending cap at its rate. Bounded claims
+      keep the first wait short for an author whose chain is current (its backlog counts only to the budget over the
+      stamps since its held head). The halving count is per author, applied to all its chains: an honest member that
+      restarted, whose old chain can never fill, has its new chain's waits halved until the old halving lapses. That is
+      the trade-off `halving_keep_s` tunes (@chunks-reviewer).
+    - *Implausible chains.* Two entries of one chain whose seq gap exceeds the budget for their stamp gap (a gap below
+      0 counts as 0) are implausible. The rule reads signed data only, so every member that holds the pair reaches the
+      same verdict, given the same budget inputs (consensus-hashed, so session constants) and the same world rate.
+      It is checked once per entry, when it is first stored, against the nearest held entries of its chain below and
+      above it, and against the chain's anchor: the lowest entry of the chain this member checked among those stamped
+      since it last saw the world rate change. The anchor catches a chain with no hole that runs faster than the
+      budget, whose neighbour pairs all fit: a member meters such a flood into a growing backlog of plausible claims,
+      and without it the leader's waits would hold cuts at the flood's linked head, which falls behind real time (found
+      by the flood test at n = 4, 2 x the budget: final frame 528 after 10 s, where 960 was wanted). It starts again at
+      a rate change, because a signer charges its bucket at the rate it had: an honest chain signed at the full budget
+      at 60 Hz would drift over the 90 Hz allowance after about 37 s (@chunks-reviewer). Entries stamped ahead across
+      the change (at most the stamp-ahead allowance, 3 s) drift well within the spare burst. A flood split over
+      several chains of one key, each within the budget, has no implausible pair, so this rule never flags it
+      (@chunks-reviewer's question). What bounds it instead [I, by reading; measured only at two chains, where the
+      flood test reaches its 8 s floor]: the receipt budget is per author, not per chain, so all of a key's chains
+      share one author's tokens, and what they send past it waits in that author's pending cap and `defer_bytes`; and
+      the halving count is per author across its chains, so unanswered claims on more chains hold cuts back at most
+      about twice the first wait per `halving_keep_s`, as above. pe-agree doesn't yet limit a key to the one extra
+      chain `Rechain` allows (section 8). It removes nobody (the user's rulings: admins remove): it is counted
+      (`Node::implausible`, `AgreeStats::implausible`, S3 v1.18, for the admin indicators' "implausible reports"), and
+      the leader waits for that author's claims no more, from that moment until `halving_keep_s` after its latest
+      implausible pair (@chunks-reviewer). The flag lapses because the verdict also depends on the judge's world
+      rate, so a member misjudged at a rate change isn't left without waits for good. A hostile author is flagged
+      again by its next implausible pair, and the count stays. "Ignored" and "fault" stay apart (@fable-reviewer's
+      trap 5): the leader's wait is a local choice and may use its present; the fault uses only the two signed
+      entries.
+    - *The bound errs loose* (trap 7). The budget is the rate times the stamp interval plus twice the burst.
+      `submit` keeps an honest member within the rate times the interval plus the burst once: a token bucket on its own
+      stamps, filled to the burst and refilled at the rate per frame of stamp, refusing past it with `OverRate`
+      (S3 v1.18; retryable a frame or so on; pe-api answers `not_ready`). So an agent's burst of edits in one frame,
+      or edits re-sent after an outage, are refused and retried, never signed into an implausible chain (trap 3).
+      The doubled burst also covers a pair signed at one `SimRate` and judged at another, up to about twice the rate.
+    - *Requirement on stamping ahead* (trap 4; pe-app's lead, `stamp.rs`, and its unbuilt successor): the lead
+      shrinks no faster than the budget's slack, so the entries of frames whose stamps the clamp holds still fit the
+      bucket. Faster, `submit` refuses hand entries with `OverRate` (counted as refused, never a fault).
   - **Which side does the work** (measured, sim): at n = 2 (seeds 61-64) the cap alone voids nothing and the voter
     side alone leaves 0-2 edits void per run; at n = 4 (seeds 81-83), where three votes make a quorum without the
     owner, the voter side alone leaves 1-8 edits void when all four come back from a 10 s outage, and the cap alone

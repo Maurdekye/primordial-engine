@@ -149,7 +149,10 @@ impl ChainLog {
         let seq = match after {
             None => 1,
             Some(a) => match chain.by_id.get(&a) {
-                Some(e) => e.entry.seq + 1,
+                Some(e) => match e.entry.seq.checked_add(1) {
+                    Some(s) => s,
+                    None => return Vec::new(),
+                },
                 None => return Vec::new(),
             },
         };

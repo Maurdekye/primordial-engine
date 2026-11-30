@@ -950,7 +950,7 @@ impl Core {
     /// derives its leader from the chain before it.
     fn rep_step(&self, r: Rep, bv: u64) -> Rep {
         let mut next = Rep { prev_view: bv, ..r };
-        if bv > r.prev_view + 1 {
+        if bv > r.prev_view.saturating_add(1) {
             // The latest timed-out view's leader goes in first; the oldest past the window drops out. It is never
             // already in the window: the rule skipped every leader there.
             let l = self.rep_leader(bv - 1, &r) as u16;
@@ -985,7 +985,7 @@ impl Core {
                 return Some(Rep::default());
             }
             let x = self.hdr(&child.parent)?;
-            if child.view == x.view + 1 {
+            if x.view.checked_add(1) == Some(child.view) {
                 return Some(x.rep);
             }
             child = x;
@@ -1128,7 +1128,7 @@ impl Core {
             self.request(xb.parent);
             return;
         };
-        if pb.height() == 0 || xb.view != pb.view + 1 {
+        if pb.height() == 0 || pb.view.checked_add(1) != Some(xb.view) {
             return;
         }
         if pb.height() <= self.committed_height {
@@ -1388,7 +1388,7 @@ impl Core {
         }
         self.check_qc(&p.parent_qc, verifier)?;
         if let Some(tc) = &p.tc {
-            if tc.view + 1 != b.view {
+            if tc.view.checked_add(1) != Some(b.view) {
                 return Err(CoreFault::BadBlock);
             }
             self.check_tc(tc, verifier)?;
@@ -1721,7 +1721,7 @@ impl Core {
             if self.leader_on(v, &p.block.parent) != Some(*proposer) {
                 return None;
             }
-            let lock_ok = p.parent_qc.view + 1 == v
+            let lock_ok = p.parent_qc.view.checked_add(1) == Some(v)
                 || p.tc.as_ref().is_some_and(|tc| p.parent_qc.view >= tc.high_view())
                 || self.mutated(Mutation::NoLockRule);
             lock_ok.then_some(p)
