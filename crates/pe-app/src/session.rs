@@ -400,6 +400,7 @@ pub fn start_with(
                 cj.members.len(),
                 short(cj.me)
             );
+            let (replies, invite_now) = (cj.replies.clone(), cj.invite_now.clone());
             let replica = cj
                 .record
                 .empty_replica(cj.me, cj.frames.clone(), runner)
@@ -417,7 +418,11 @@ pub fn start_with(
             };
             sim.join_at_final(MemberKey(invite.key), (kept.host)())
                 .map_err(|e| Failed(format!("couldn't join the session: {e}")))?;
-            (sim, Role::Joiner { opener: MemberKey(invite.key) }, true, None)
+            // This member takes joins as every member does (no host; the user, 11-30), so its reply slot and invite
+            // are the session's, as the first machine's are.
+            *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = Some(replies);
+            *kept.invite.lock().unwrap_or_else(|e| e.into_inner()) = Some(invite_now.clone());
+            (sim, Role::Joiner { opener: MemberKey(invite.key) }, true, Some(invite_now))
         }
     };
     let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?;
@@ -517,8 +522,8 @@ pub fn start_with(
         running.index = crate::index::install(ports.api(), me);
         let access = crate::address::install_access(ports.api(), me);
         if !matches!(running.role, Role::Joiner { .. }) {
-            // The opener's own last choice of who may join, not the world's default (the user's bug, 11-29). A joiner
-            // takes the session as its opener set it.
+            // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
+            // that joined takes the domain's as it is.
             crate::address::carry_over(&access);
         }
         running.access = Some(access);
@@ -588,13 +593,12 @@ fn still_counted(refusal: &str) -> bool {
         || refusal.contains("the players changed since the invite was made")
 }
 
-/// What the menu says for [`still_counted`] (design d3, M2).
-fn counted_still(opener: MemberKey) -> String {
-    let who = crate::leave::player(opener);
-    format!(
-        "{who}'s session still counts you as a player (you left moments ago, or this invite is from before you left). \
-         Wait a few seconds and join again; if it happens again, ask {who} for a new invite."
-    )
+/// What the menu says for [`still_counted`] (design d3, M2): the session, not the member it was joined through, still
+/// counts this player (no member is the session's host; the user, 11-30).
+fn counted_still(_through: MemberKey) -> String {
+    "That session still counts you as a player (you left it moments ago). Wait a few seconds and join again; if it \
+     happens again, one of you presses New session and the other joins them by address."
+        .to_string()
 }
 
 /// pe-diverge (app.md 3, step 5), with fault bundles beside the identity file.
@@ -1653,6 +1657,199 @@ mod tests {
                 hands(&k.slot)
             );
         }
+        md.quit();
+        mc.quit();
+        mb.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// A player with a session of its own and its manager, and the port its sessions listen on.
+    fn member(seed: u8) -> (Manager, Kept, u16) {
+        let port = free_port();
+        let (spec, kept) = (spec(seed, port), kept());
+        let own = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
+        let m = Manager::spawn(spec, kept.clone(), own).expect("its manager");
+        (m, kept, port)
+    }
+
+    /// Waits for `ask`'s join through `through` to end, and checks it got in.
+    fn joined_through(ask: &Asker, through: MemberKey, who: &str) {
+        assert!(
+            until(Duration::from_secs(90), || {
+                let v = ask.view();
+                v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+            }),
+            "{who}'s join ended: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: through }), None), "{who} got in");
+    }
+
+    /// The card at `port` on loopback, if it shows `players` players and joinable.
+    fn card_shows(port: u16, players: u16) -> Option<pe_net_crypto::status::StatusCard> {
+        crate::address::query(SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300))
+            .ok()
+            .map(|f| f.card)
+            .filter(|c| c.players == players && c.not_joinable.is_none())
+    }
+
+    /// The players' hands in the newest world `slot` holds.
+    fn hands_in(slot: &FrameSlot) -> usize {
+        slot.newest_current().map_or(0, |v| {
+            v.objects.iter().filter_map(|o| o.hand_of.map(|h| h.0)).collect::<std::collections::BTreeSet<_>>().len()
+        })
+    }
+
+    /// Opens A's session (the plane) to the LAN and waits for its card, alone and joinable.
+    fn open_on_the_lan(seed: u8) -> (Running, Kept, u16) {
+        use pe_world::components::Visibility;
+        let port = free_port();
+        let (mut spec_a, kept_a) = (spec(seed, port), kept());
+        spec_a.preset = pe_world::preset::Preset::Plane;
+        let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
+        let access = a.access.as_ref().expect("A's access handle");
+        access.set(Visibility::Lan);
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Lan);
+                }
+                card_shows(port, 1).is_some()
+            }),
+            "A's card answers, alone and joinable: {:?}",
+            access.status()
+        );
+        (a, kept_a, port)
+    }
+
+    fn loopback(port: u16) -> crate::address::Target {
+        SocketAddr::from(([127, 0, 0, 1], port)).into()
+    }
+
+    fn key_of(k: &Kept) -> MemberKey {
+        let api = k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a running session");
+        api.me().expect("a player")
+    }
+
+    /// No member is the session's host (the user, 11-30: "there is no host"): every member can be joined through, and
+    /// a session stays joinable while anyone is in it. B joins A by address; B's own address then answers with the same
+    /// domain, and C joins through B with A still in. A leaves; B and C play on, and D joins through C. Red on main
+    /// 1c2b1f78 (only the machine that started the session ran an inviter): B's address never answers.
+    #[test]
+    fn any_member_can_be_joined_through_and_the_session_outlives_the_one_that_started_it() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, _kept_a, port_a) = open_on_the_lan(111);
+        let a_key = a.me.expect("A's member");
+        let label = card_shows(port_a, 1).expect("A's card").label;
+        // B, through A.
+        let (mb, kept_b, port_b) = member(112);
+        assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        joined_through(&mb.asker(), a_key, "B");
+        let b_key = key_of(&kept_b);
+        // B answers at its own address: the same domain, by the same name, two players, joinable.
+        let mut b_card = None;
+        let b_answers = until(Duration::from_secs(20), || {
+            b_card = card_shows(port_b, 2);
+            b_card.is_some()
+        });
+        assert!(b_answers, "B's card, two players and joinable");
+        let b_card = b_card.unwrap();
+        assert_eq!((b_card.label.as_str(), b_card.key), (label.as_str(), b_key.0), "B's card: A's domain, signed by B");
+        // C, through B, with A still in.
+        let (mc, kept_c, port_c) = member(113);
+        assert!(mc.asker().ask(Want::JoinAddress(loopback(port_b), Some(b_key))));
+        joined_through(&mc.asker(), b_key, "C");
+        let c_key = key_of(&kept_c);
+        assert!(until(Duration::from_secs(20), || card_shows(port_a, 3).is_some()), "A counts C");
+        // A leaves: B and C play on, and the session is still joinable through either.
+        let _ = a.stop(&AtomicBool::new(false));
+        assert!(until(Duration::from_secs(30), || card_shows(port_b, 2).is_some()), "B's card after A left");
+        assert!(until(Duration::from_secs(10), || card_shows(port_c, 2).is_some()), "C's card after A left");
+        // D, through C, after A left; its world holds the three players' hands, B's, C's and its own.
+        let (md, kept_d, _) = member(114);
+        assert!(md.asker().ask(Want::JoinAddress(loopback(port_c), Some(c_key))));
+        joined_through(&md.asker(), c_key, "D");
+        assert!(until(Duration::from_secs(20), || card_shows(port_b, 3).is_some()), "B counts D");
+        assert!(
+            until(Duration::from_secs(20), || hands_in(&kept_d.slot) == 3),
+            "D's world: {}",
+            hands_in(&kept_d.slot)
+        );
+        md.quit();
+        mc.quit();
+        mb.quit();
+    }
+
+    /// Two players join at once through two different members (no member is the session's host): C through A and D
+    /// through B. Each member's join slot is its own, so both may write their `Admit` close together; one that finds
+    /// the session moved under it is refused "the players changed" and dials again (the join by address's redial).
+    /// Both end in, and every card counts four.
+    #[test]
+    fn two_players_join_at_once_through_two_members_and_both_get_in() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, kept_a, port_a) = open_on_the_lan(121);
+        let a_key = a.me.expect("A's member");
+        let (mb, kept_b, port_b) = member(122);
+        assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        joined_through(&mb.asker(), a_key, "B");
+        let b_key = key_of(&kept_b);
+        assert!(until(Duration::from_secs(20), || card_shows(port_b, 2).is_some()), "B's card");
+        let (mc, _kept_c, _) = member(123);
+        let (md, _kept_d, _) = member(124);
+        assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        assert!(md.asker().ask(Want::JoinAddress(loopback(port_b), Some(b_key))));
+        joined_through(&mc.asker(), a_key, "C");
+        joined_through(&md.asker(), b_key, "D");
+        for (who, port) in [("A", port_a), ("B", port_b)] {
+            assert!(until(Duration::from_secs(20), || card_shows(port, 4).is_some()), "{who}'s card counts four");
+        }
+        assert!(
+            until(Duration::from_secs(20), || hands_in(&kept_a.slot) == 4),
+            "A's world: {}",
+            hands_in(&kept_a.slot)
+        );
+        md.quit();
+        mc.quit();
+        mb.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// The two-joins test's other order, made deterministic (its failure on a loaded 2-vCPU runner): D joins through B
+    /// and is held at its ready while C, through A, is admitted first. B's pin of D then no longer holds, so B refuses
+    /// D, "the players changed", and D dials B again with the card as it is now and gets in.
+    #[test]
+    fn a_join_through_a_member_whose_session_moved_before_its_ready_dials_again_and_gets_in() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, kept_a, port_a) = open_on_the_lan(131);
+        let a_key = a.me.expect("A's member");
+        let (mb, kept_b, port_b) = member(132);
+        assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        joined_through(&mb.asker(), a_key, "B");
+        let b_key = key_of(&kept_b);
+        assert!(until(Duration::from_secs(20), || card_shows(port_b, 2).is_some()), "B's card");
+        let (md, _kept_d, port_d) = member(134);
+        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            port_d,
+            Box::new(move || {
+                let _ = at_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(120));
+            }),
+        );
+        assert!(md.asker().ask(Want::JoinAddress(loopback(port_b), Some(b_key))));
+        at_rx.recv_timeout(Duration::from_secs(90)).expect("D welcomed by B and at its ready");
+        let (mc, _kept_c, _) = member(133);
+        assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        joined_through(&mc.asker(), a_key, "C");
+        let _ = go_tx.send(());
+        joined_through(&md.asker(), b_key, "D");
+        assert!(
+            until(Duration::from_secs(20), || hands_in(&kept_a.slot) == 4),
+            "A's world: {}",
+            hands_in(&kept_a.slot)
+        );
         md.quit();
         mc.quit();
         mb.quit();

@@ -758,7 +758,10 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   later; the build id in every hello closes most such cases earlier still. A world's
   governance members must be pe-agree's voters: `start` refuses a genesis world whose members aren't the record's
   (`GenesisError::Governance`), and B an imported world whose members aren't the start's, since logic.md 6.2a's
-  voter snapshot relies on every member voting in M1 (@design-reviewer).
+  voter snapshot relies on every member voting in M1 (@design-reviewer). B compares them with the members of the
+  epoch that started at E, as it found them when its import began, never with agreement's members when the import
+  ends: another member's join, or a leave, may start a later epoch meanwhile, and the world at E rightly lacks it.
+  [V: pe-app's `two_players_join_at_once_through_two_members_and_both_get_in`, refused before this rule.]
 - **Joins at n >= 3** (@ticket:primordial-engine/pe-app-pe-net-joins-at-n-3-every-member-accepts-a; the
   coordinator's rulings 11-28):
   - **Every member takes the joiner's dial.** A joiner's welcome names every member, and its clock needs samples
@@ -786,7 +789,17 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
     During a join by address, the invite is copied with "A player is joining now: the invite works once they're in".
     [V: join.rs's `the_published_invite_says_when_it_is_in_use_or_the_session_is_full`, menu.rs's
     `invite_a_friend_says_the_session_is_full_rather_than_copying_a_dead_invite`.]
-  - **Only the opener invites,** as before: if the opener has left, nobody can invite (a follow-up).
+  - **Every member takes joins** (the user, 2026-11-30: "there is no host"; @ticket:primordial-engine/any-member-of-a-session-can-be-joined-through-an):
+    a member that joined at a cut runs the same inviter as the machine that started the session, with its address
+    side, so any member answers status queries, takes joins by address and admits joiners as an admin, and a session
+    stays joinable while anyone is in it, the machine that started it included or not. A hello with no token goes to
+    the introductions (above), never to a member's inviter: it is a joiner's dial to the members its welcome named,
+    since every build's join carries its invite's id or its address ticket. Each member's join slot is its own, so two
+    joins through two members may run at once. Each `Admit` takes effect at the cut where it becomes final, both in
+    one epoch or each in its own: then the later joiner's start names the earlier one among the ended members ("the
+    players changed since the welcome"), and the earlier joiner's import is checked against its own epoch's members,
+    not the later one's [V, the test below: frames 222 and 234, one epoch each]. [V: pe-app's `any_member_can_be_joined_through_and_the_session_outlives_the_one_that_started_it`
+    and `two_players_join_at_once_through_two_members_and_both_get_in`.]
   - [V: pe-app's `a_third_and_fourth_player_join_and_every_member_takes_their_links`, four sessions over loopback:
     B by invite, C by the fresh invite, D by address.]
 - **M1's limits:** one join at a time past its `JoinReady` (the slot, above; joiners build beside it); a world
@@ -923,12 +936,13 @@ with @fable-reviewer's refinements, and):
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
      Only once pe-net has lost the link for good (`Lost`: its redial ran out of `T_redial`, 90 s, or the link closed
-     with a close, such as the other machine's New session) does the console say "<player> can't rejoin this session:
-     press New session and send them the new invite." (a joiner: "<player>'s connection closed, and this session can't
-     go on: ask them for a new invite (their New session)."). At n = 2 nobody can come back into the session then: the
-     member is still in it, every cut needs its vote, so no `Admit` can be final, and a restarted process can't rechain
-     yet (agreement.md 8). A member that comes back by its invite anyway is refused, told "this session can't take you
-     back after a drop: ask them for a new invite (their New session)" (@coordinator-opus;
+     with a close, such as the other machine's New session) does the console say "<player>'s connection closed, and
+     this session can't go on: press New session, and they can join you by address." (on a member that joined, "press
+     Leave this domain"; since 11-30 no member is the session's host, and invites are gone). At n = 2 nobody can come
+     back into the session then: the member is still in it, every cut needs its vote, so no `Admit` can be final, and a
+     restarted process can't rechain yet (agreement.md 8). A member that comes back anyway is refused, told "this
+     session can't take you back after a drop: one of you presses New session, and the other joins them by address"
+     (@coordinator-opus;
      @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi;
      @ticket:primordial-engine/pe-net-pe-app-redial-a-member-s-link-after-an-ou).
 
@@ -975,12 +989,11 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     **Cancel** while a join waits to be let in. Cancel stops working once this machine has told the opener it is
     ready (`JoinReady`); from then on the join ends either way. A join that fails, is cancelled or times out leaves
     this machine in a new session of its own (a fresh invite), and the reason stays on the menu until **OK**.
-  - **Rejoining a session just left:** the opener may still count this machine as a player, because the `Leave`
-    isn't final there yet, or because the invite is from before the leave. The join is then refused at once, within
-    a round trip (the welcome names this machine, the welcome's members aren't the invite's pin, or the opener
-    refuses an invite whose players changed). The menu says "<player>'s session still counts you as a player (you
-    left moments ago, or this invite is from before you left). Wait a few seconds and join again; if it happens
-    again, ask <player> for a new invite."
+  - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
+    isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
+    welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The
+    menu says "That session still counts you as a player (you left it moments ago). Wait a few seconds and join again;
+    if it happens again, one of you presses New session and the other joins them by address."
   - **The console** has `new`, `join <invite>` and `cancel`, the same requests as the menu's.
   - **`--join`** (D9): headless, the join comes first, and a failure ends the run with exit code 2, as the scripts
     expect. In VR or a window, the run opens a session of its own and then joins in-game, so the display starts at
@@ -1013,15 +1026,17 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   headset shows the runtime's own screen meanwhile. When VR then doesn't start, or its session ends, it tries again
   every 5 s for 3 minutes, a console line each time, before the desktop (@coordinator-opus).
 - **The panel** (plain, the coordinator's working default): the title, one button per row, then status lines.
-  - The opener: **New session**; its status says "Your session" (or the built-ins note) and who may join, "Who may
-    join: LAN and VPN (join at this machine's address)" (since 11-29: Invite a friend, Join a session and Paste reply
-    went with the friend codes, 4.3; joining is on the Sessions page, 4.4).
-  - A joiner: **Return to my session**; "In someone else's session".
+  - Every member's status says who may join, "Who may join: LAN and VPN (join at this machine's address)", any
+    member's address being the domain's (since 11-29: Invite a friend, Join a session and Paste reply went with the
+    friend codes, 4.3; joining is on the Sessions page, 4.4). No line says whose session it is: no member is its host
+    (the user, 11-30).
+  - The machine that started the session: **New session** (and the built-ins note in the sandbox).
+  - A member that joined: **Leave this domain**, which starts a session of its own.
   - Alone: **New session**.
   - A member's link (section 4, step 3): the latest "dropped" or "can't rejoin" note goes under the status, in every
     role, in short lines of its own that fit a panel row (34 characters; the console's lines would be cut before
-    their instruction, @xr-eng). Once a link closed, the opener's **New session** comes first, and its Invite button
-    and the invite's time left go, since that invite would be refused (@coordinator-opus).
+    their instruction, @xr-eng). Once a link closed, the status lines go and the note says to press **New session**
+    (or **Leave this domain**), after which the other player can join by address (@coordinator-opus).
   - Always: **Quit** (the graceful quit, as the console's `quit`) and **Close menu**. A press's result shows as the
     last lines ("Invite copied (52 min left); also saved to ...").
   - **Quit and Join ask first** (@coordinator-opus): the first press says what happens and its button
@@ -1211,17 +1226,19 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   pe-world refuses a non-admin's change, a value no level names, and a second Access row. The console's `visibility`
   says it, and `visibility closed|lan|internet` changes it (`address::AccessEdit`, through pe-api as this machine's
   member, off the console's thread). A world without the row is Closed.
-- **The host's choice carries over** (the bug of 11-29: it reset on every domain change): each change that applies
+- **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change that applies
   is this machine's own choice, kept in `who-may-join.txt` beside the identity (`address::load_carried`; LAN and VPN
   until it makes one). Every session this machine opens takes it as its first admin edit when the world's level
-  differs (`address::carry_over`); a joiner takes the session as its opener set it, and applies no carried choice
-  there. A joiner is an admin, so it may change the level too: the change is the domain's, for every member, and, like
+  differs (`address::carry_over`); a member that joins takes the domain's level as it is, and applies no carried
+  choice there. A joiner is an admin, so it may change the level too: the change is the domain's, for every member, and, like
   any change made on this machine, it also becomes this machine's carried choice for the domains it opens later
   (xr-eng's N3: accepted as is). The Sessions page says the level
-  on the opener's status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
-- **The opener's card** (`address::Opener`, inside the inviter): once a second the hook reads the present world's
-  visibility and admins. While the world is visible, it sets pe-net's status card (transport.md 6.8), signed with this
-  machine's key: the label, the admins, the players and the most it takes, the build, the visibility, whether a join is
+  on every member's status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
+- **Every member's card** (`address::Opener`, inside each member's inviter, 4's "Every member takes joins"): once a
+  second the hook reads the present world's visibility and admins. While the world is visible, it sets pe-net's status
+  card (transport.md 6.8), signed with this machine's key: the label (by default "<player>'s domain", after the
+  player who created the session, from its record, so every member's card names the domain alike, before and after
+  that player leaves: `net::domain_label`), the admins, the players and the most it takes, the build, the visibility, whether a join is
   taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any of that
   changes, and at least every 30 s. Closed clears it, so nothing answers. pe-net answers only sources the
   visibility takes.
@@ -1264,13 +1281,23 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
 
 ### 4.4 The Sessions page: favourites and the LAN (M2)
 
-The Gnomon's Sessions section (@gnosarium-ux's dash, the user's pick D) becomes the server browser
+The Gnomon's Sessions section (@gnosarium-ux's dash, the user's pick D) becomes the domain browser
 (U4: manual IP, favourites and LAN; @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib). The
 page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, in the dash's gold-line look), fed by
 `crate::browse` and `crate::sessions_page`; gnomon.rs is untouched.
 - **This domain:** who may join (Closed · LAN · Internet, the current one marked; a press is an admin's edit,
   4.3, and its result shows under it), then the plain page's own buttons and lines (New session, Cancel during a
   swap, and the status lines with who may join), three to a row.
+- **Players you've been with** (the domain browser's minimum for the v0.1.2 kit, so two players never get stranded in
+  separate domains; the user's U3 (a), 2026-11-30; `crate::recent`): every player this machine has been in a session
+  with, kept on this machine in `recent.toml` beside the identity (at most 32, the most recently seen first, each with
+  up to 4 addresses its machine advertised). A session's hook notes each member whose addresses it learns (its
+  welcome's members, a joiner's hello, a joiner another member let in), never this machine; the browser's thread
+  writes the file. Each row names the player and says the domain its machine answers for now, its players, ping and
+  "joinable", or "not answering" (offline, or in a domain that takes no joins, which answers nobody). Only a card
+  signed by the player's own key counts for its row. Join (asked first) joins that domain through that player's
+  machine, its key pinned: any member of a session can be joined through (4, "Every member takes joins"). Save keeps
+  that machine as a favourite. Following a friend into a third player's domain (presence) is M2 (the user's U2 a).
 - **Favourites:** each saved domain with its live status: label, players of the most it takes, ping (in buckets: under
   10, 10-50, 50-150, over 150 ms, so a round whose pings moved a little draws nothing new), and why it can't be joined
   if so ("no answer", "full: …", "it runs another build"). Join and Forget. A favourite added by address is pinned on
@@ -1292,7 +1319,8 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   list and address for the page's life), not their place in the list, so a second press after the list moved joins
   the domain the first named, or nothing if it left (@shader-reviewer's M2 on f4ac4171).
 - **The poller** (`browse::Browser`, a thread of its own, from the menu's start): only while the Sessions page is open,
-  every 3 s it asks each favourite's address (a name is looked up each round) and broadcasts the query on UDP 24642,
+  every 3 s it asks each favourite's address (a name is looked up each round) and each recent player's addresses (one
+  query per address), and broadcasts the query on UDP 24642,
   to 255.255.255.255 and to each private IPv4 address's /24, from one socket of its own; replies are matched by nonce
   (transport.md 6.8). A favourite with no answer for two rounds says "no answer". It finds no session on another port
   (add it by address), nothing over a VPN (no broadcast: add a Tailscale address by hand), and no IPv6 LAN in M2. The

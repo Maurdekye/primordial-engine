@@ -771,6 +771,11 @@ pub struct Sim {
     /// A joiner's import of E's state (app.md 4, "B's state at E"): the inviter, while pe-diverge's join runs. The
     /// replica is empty meanwhile, so nothing drives it, no edit goes in and no view goes out ([`Sim::join_at_final`]).
     joining: Option<MemberKey>,
+    /// Agreement's members in the epoch that started at E, the cut that admits this machine, as
+    /// [`Sim::join_at_final`] found them: the imported world at E must hold exactly these. Agreement may move on to a
+    /// later epoch while the import runs (another member admits a player, or one leaves), so its members then are no
+    /// measure of E's world.
+    join_members: Vec<MemberKey>,
     /// The held start (divergence.md 4.5, app.md 4): a join imported at E whose replica still lacks a module active at
     /// or before E, so it may not vote there. E's frame, since when, and how long it may wait (`T_module`). The joiner
     /// steps nothing meanwhile, but its imported world is published, so the build service loads what it lacks.
@@ -1199,6 +1204,7 @@ impl Sim {
             replay: None,
             replaying: None,
             joining: None,
+            join_members: Vec::new(),
             held_start: None,
             join_failed: None,
             on_join_failed: None,
@@ -1606,6 +1612,7 @@ impl Sim {
         let d = self.diverge.as_mut().ok_or("a join needs pe-diverge (with_diverge)")?;
         d.d.join(&e, inviter, &mut *self.replica, now);
         self.joining = Some(inviter);
+        self.join_members = self.agree.members();
         self.notices.push(crate::join::joining_here());
         self.catching_up = true;
         self.set_status(Some(crate::join::catching_up_status()));
@@ -1921,7 +1928,7 @@ impl Sim {
         let Some(inviter) = self.joining else { return };
         let state = self.diverge.as_ref().and_then(|d| d.d.join_state().cloned());
         let failed = match state {
-            Some(pe_diverge::Join::Joined { cut }) => match self.imported_members_differ() {
+            Some(pe_diverge::Join::Joined { cut }) => match self.imported_members_differ(&self.join_members) {
                 // logic.md 6.2a's voter snapshot takes the voters from the world, and in M1 every member votes, so
                 // the imported world's governance members must be agreement's (app.md 4; @design-reviewer), as genesis checks its own (`GenesisError::Governance`).
                 Some(why) => why,
@@ -1988,15 +1995,19 @@ impl Sim {
         pe_replica::logic::module_wait(&lengths, pe_diverge::Config::default().w_fg).min(HELD_START_MAX)
     }
 
-    /// Why an imported world can't be joined: its governance members aren't agreement's (the start's). `None` when
-    /// they are, or when the replica isn't a pe-world one (nothing to compare).
-    fn imported_members_differ(&self) -> Option<String> {
+    /// Why an imported world can't be joined: its governance members aren't `agree`, agreement's in the epoch that
+    /// started at E (`join_members`, never its members now: two joins through two members, or a leave, may move it on
+    /// while the import runs). `None` when they are, or when the replica isn't a pe-world one (nothing to compare).
+    fn imported_members_differ(&self, agree: &[MemberKey]) -> Option<String> {
         let world = crate::api::snapshot_of(&*self.replica)?;
         let governance: Vec<MemberKey> = world.members().map(|(k, _)| k).collect();
-        let agree = self.agree.members();
         (governance != agree).then(|| {
             let short = |ks: &[MemberKey]| ks.iter().map(|k| crate::leave::player(*k)).collect::<Vec<_>>().join(", ");
-            format!("the imported world's members ({}) aren't agreement's ({})", short(&governance), short(&agree))
+            format!(
+                "the imported world's members ({}) aren't agreement's at the cut that admits this machine ({})",
+                short(&governance),
+                short(agree)
+            )
         })
     }
 
@@ -3218,11 +3229,12 @@ pub(crate) mod tests {
     fn an_imported_world_whose_members_are_not_agreement_s_is_refused() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let (s, _) = in_the_ball_pit(clock, Budget::new(RATE));
-        let why = s.imported_members_differ().expect("refused");
+        let why = s.imported_members_differ(&s.agree.members()).expect("refused");
         assert!(why.contains(&crate::leave::player(crate::world::DEV_MEMBER)), "{why}");
-        assert!(why.contains("aren't agreement's ()"), "{why}");
+        assert!(why.contains("aren't agreement's at the cut that admits this machine ()"), "{why}");
+        assert_eq!(s.imported_members_differ(&[crate::world::DEV_MEMBER]), None, "E's members, not agreement's now");
         let (s, _) = on_pe_world(Arc::new(LocalClock::new(HostTime(0), RATE)), Budget::new(RATE));
-        assert_eq!(s.imported_members_differ(), None, "no members on either side");
+        assert_eq!(s.imported_members_differ(&s.agree.members()), None, "no members on either side");
     }
 
     /// M1's ball pit opens with this machine's member admitted: the first view draws every ball as a sphere, and the

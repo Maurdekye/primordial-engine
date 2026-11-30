@@ -153,18 +153,17 @@ pub fn back(m: MemberKey) -> String {
 }
 
 /// The remaining member, when pe-net lost `m`'s link for good (`Lost`: a close, or a redial that ran out) with no
-/// `Leave` from it in hand. At n = 2 nobody can come back into this session: `m` stays a member and every cut needs its vote, so no `Admit` can be final, and a member
-/// whose process restarted can't rechain yet (agreement.md 8). The opener (`opener`) makes a new session; a joiner
-/// asks for its new invite (@coordinator-opus).
-pub fn gone(m: MemberKey, opener: bool) -> String {
-    if opener {
-        format!("{} can't rejoin this session: press New session and send them the new invite.", capitalized(player(m)))
-    } else {
-        format!(
-            "{}'s connection closed, and this session can't go on: ask them for a new invite (their New session).",
-            capitalized(player(m))
-        )
-    }
+/// `Leave` from it in hand. At n = 2 nobody can come back into this session: `m` stays a member and every cut needs its
+/// vote, so no `Admit` can be final, and a member whose process restarted can't rechain yet (agreement.md 8). Either
+/// member starts a session of its own and the other joins it by address: no member is the session's host (the user,
+/// 11-30). `started` names this machine's button: New session where it started the session, Leave this domain where it
+/// joined.
+pub fn gone(m: MemberKey, started: bool) -> String {
+    let press = if started { "New session" } else { crate::menu::LEAVE_DOMAIN };
+    format!(
+        "{}'s connection closed, and this session can't go on: press {press}, and they can join you by address.",
+        capitalized(player(m))
+    )
 }
 
 /// What the menu shows about a member's link (app.md 4.1): the last of [`dropped`] or [`gone`], until the link is back.
@@ -193,20 +192,14 @@ impl LinkNote {
     }
 
     /// [`gone`]'s note.
-    pub fn gone(m: MemberKey, opener: bool) -> LinkNote {
-        let lines = if opener {
-            vec![
-                format!("{} can't rejoin", capitalized(player(m))),
-                "Press New session and send".to_string(),
-                "them the new invite".to_string(),
-            ]
-        } else {
-            vec![
-                format!("{}'s link closed", capitalized(player(m))),
-                "This session can't go on:".to_string(),
-                "ask them for a new invite".to_string(),
-            ]
-        };
+    pub fn gone(m: MemberKey, started: bool) -> LinkNote {
+        let press = if started { "press New session," } else { "press Leave this domain," };
+        let lines = vec![
+            format!("{}'s link closed", capitalized(player(m))),
+            "This session can't go on:".to_string(),
+            press.to_string(),
+            "and they can join you by address".to_string(),
+        ];
         LinkNote { lines, gone: true }
     }
 }
@@ -277,8 +270,12 @@ mod tests {
         assert_eq!(dropped(m), "Player abababab's connection dropped. If they're back within 2 min, play goes on.");
         assert_eq!(window_text(), "2 min", "T_idle 30 s and T_redial 90 s: 120 s");
         assert_eq!(back(m), "Player abababab's connection is back.");
-        assert!(gone(m, true).starts_with("Player abababab can't rejoin this session: press New session"));
-        assert!(gone(m, false).ends_with("ask them for a new invite (their New session)."));
+        assert!(gone(m, true).ends_with("can't go on: press New session, and they can join you by address."));
+        assert!(gone(m, false).ends_with("can't go on: press Leave this domain, and they can join you by address."));
+        // No member is the session's host, and invites are gone (the user, 11-30; join by address only).
+        for line in [gone(m, true), gone(m, false)] {
+            assert!(!line.contains("invite") && !line.contains("host"), "{line}");
+        }
         // Every menu note line fits a panel row (@xr-eng's Medium).
         for n in [LinkNote::dropped(m), LinkNote::gone(m, true), LinkNote::gone(m, false)] {
             assert!(n.lines.iter().all(|l| l.chars().count() <= NOTE_LINE_MAX), "{:?}", n.lines);

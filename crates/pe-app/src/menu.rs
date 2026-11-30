@@ -82,6 +82,9 @@ pub enum Role {
     Alone,
 }
 
+/// The button that takes a member that joined a domain out of it, into a session of its own.
+pub const LEAVE_DOMAIN: &str = "Leave this domain";
+
 /// The dash's line for who may join this domain (the user's bug, 11-29: a closed session must show): the level, and
 /// what it means for a player who wants to come in.
 pub fn who_may_join_line(v: Option<pe_world::components::Visibility>) -> String {
@@ -429,7 +432,7 @@ impl Menu {
                 let swapping = view.as_ref().is_some_and(|v| v.step.is_some());
                 let mut b = Vec::new();
                 if !swapping && matches!(self.role(view.as_ref()), Role::Joiner) {
-                    b.push(Button::new(id::LEAVE, "Return to my session"));
+                    b.push(Button::new(id::LEAVE, LEAVE_DOMAIN));
                 }
                 b.push(Button::new(id::QUIT, "Quit"));
                 PanelSpec { left: false, title: None, buttons: b, lines: Vec::new() }
@@ -521,25 +524,29 @@ impl Menu {
             lines.push(w.clone());
         }
         match &self.role(view.as_ref()) {
+            // Every member is a member alike (no host; the user, 11-30): each sees who may join and can be joined
+            // through. The buttons differ only by where this machine came from: one that joined leaves this domain,
+            // one that started it starts another.
             Role::Opener => {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
-                let yours = if self.host.in_builtins() { crate::mydomain::BUILTINS_NOTE } else { "Your session" };
-                lines.push(yours.into());
+                if self.host.in_builtins() {
+                    lines.push(crate::mydomain::BUILTINS_NOTE.into());
+                }
                 lines.push(who_may_join_line(self.host.visibility().map(|(v, _)| v)));
             }
             Role::Joiner => {
-                b.push(Button::new(id::LEAVE, "Return to my session"));
-                lines.push("In someone else's session".into());
+                b.push(Button::new(id::LEAVE, LEAVE_DOMAIN));
+                lines.push(who_may_join_line(self.host.visibility().map(|(v, _)| v)));
             }
             Role::Alone => {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
             }
         }
         // A member's link (@coordinator-opus): the note under the status. Once a link closed nobody can
-        // come back into this session, so the opener's New session comes first, and the status lines go (@xr-eng's
-        // Low).
+        // come back into this session at n = 2, so the button that starts another comes first, and the status lines go
+        // (@xr-eng's Low), on every member alike.
         if let Some(note) = self.host.link_note() {
-            if note.gone && matches!(self.role, Role::Opener) {
+            if note.gone {
                 lines.clear();
                 if let Some(i) = b.iter().position(|x| x.id == id::NEW_SESSION) {
                     let new = b.remove(i);
@@ -1584,7 +1591,7 @@ mod tests {
         let ids = |s: &PanelSpec| s.buttons.iter().map(|b| b.id).collect::<Vec<u32>>();
         let dropped = Menu::new(role, Box::new(host(note(false)))).spec(1_000);
         assert_eq!(ids(&dropped), [id::NEW_SESSION], "dropped: as before");
-        assert_eq!(dropped.lines, ["Your session".to_string(), who_may_join_line(None), "note false".into()]);
+        assert_eq!(dropped.lines, [who_may_join_line(None), "note false".into()]);
         let gone = Menu::new(role, Box::new(host(note(true)))).spec(1_000);
         assert_eq!(ids(&gone), [id::NEW_SESSION], "closed: New session first");
         assert_eq!(gone.lines, ["note true"], "the status lines go");
@@ -1611,11 +1618,33 @@ mod tests {
         let (m, _) = opener(Err("empty".into()), true);
         let s = m.spec(1_000);
         assert_eq!(s.buttons.iter().map(|b| b.id).collect::<Vec<_>>(), [id::NEW_SESSION]);
-        assert_eq!(s.lines, ["Your session".to_string(), who_may_join_line(None)]);
+        assert_eq!(s.lines, [who_may_join_line(None)]);
         assert!(m.is_open(), "open at launch");
         assert_eq!(who_may_join_line(Some(V::Closed)), "Who may join: Closed (nobody can join)");
         assert!(who_may_join_line(Some(V::Lan)).starts_with("Who may join: LAN and VPN"));
         assert!(who_may_join_line(Some(V::Internet)).starts_with("Who may join: Internet"));
+    }
+
+    /// No member is the session's host (the user, 11-30): a member that joined sees who may join too, as the one that
+    /// started the session does, and its button leaves this domain. No line on either says whose session it is.
+    #[test]
+    fn a_member_that_joined_sees_who_may_join_and_leaves_this_domain() {
+        let host = FakeHost {
+            log: Log::default(),
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
+        let m = Menu::new(Role::Joiner, Box::new(host));
+        let s = m.spec(1_000);
+        assert_eq!(s.buttons.iter().map(|b| (b.id, b.label.as_str())).collect::<Vec<_>>(), [(id::LEAVE, LEAVE_DOMAIN)]);
+        assert_eq!(s.lines, [who_may_join_line(None)]);
+        let (started, _) = opener(Err("empty".into()), true);
+        for line in s.lines.iter().chain(started.spec(1_000).lines.iter()) {
+            assert!(!line.contains("session") && !line.contains("host"), "{line}");
+        }
     }
 
     /// Quit asks first: a second press of the same button within `CONFIRM_S` does it, and its button says so

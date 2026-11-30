@@ -405,6 +405,18 @@ pub struct Opened {
     pub invite_now: crate::join::InviteNow,
 }
 
+/// How long the invite of a member that joined lasts: as the session's first one ([`crate::session`]'s
+/// `INVITE_VALID`). Invites are no longer offered in the dash (join by address only); a member's inviter still needs
+/// one to run.
+pub const JOINER_INVITE_VALID: Duration = Duration::from_secs(60 * 60);
+
+/// The name a domain's card carries: "<player>'s domain", after the player who created it (its record's first
+/// member), so every member's card names it alike, before and after that player leaves (@domain-eng's naming replaces
+/// this default).
+pub fn domain_label(record: &Genesis) -> String {
+    format!("{}'s domain", crate::leave::capitalized(crate::leave::player(record.creator())))
+}
+
 /// B, joined at the cut that admits it, up to agreement's start ([`Endpoint::join_at_cut`]). The next stage builds B's
 /// replica empty and imports E's state (pe-diverge's `Diverge::join`).
 pub struct CutJoin {
@@ -422,6 +434,11 @@ pub struct CutJoin {
     pub record: Genesis,
     /// E, the cut that admitted B.
     pub e: Cut,
+    /// Where a reply code goes, as [`Opened::replies`]: B takes joins too, as every member does (no member is the
+    /// session's host; the user, 11-30).
+    pub replies: Sender<Reply>,
+    /// B's current invite, as [`Opened::invite_now`].
+    pub invite_now: crate::join::InviteNow,
 }
 
 /// Waits up to 2 s for the clock pe-net was told to start to run at `rate`: genesis refuses a clock at another.
@@ -768,7 +785,7 @@ impl Endpoint {
         let (me, seed) = (self.me, self.seed);
         let mut session = self.into_session(members, replica, cfg, frames, genesis.agree)?;
         // Join by address (M2): the card names the domain; @domain-eng's session label replaces this default.
-        let label = format!("{}'s domain", crate::leave::capitalized(crate::leave::player(me)));
+        let label = domain_label(&genesis);
         let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
         session.hook.inviter = Some(
             Inviter::new(me, line, invite.clone(), taken, t_join)
@@ -888,7 +905,6 @@ impl Endpoint {
             if Instant::now() >= deadline {
                 return self.fail(NetError::Timeout("the clock to converge"));
             }
-            let _ = self.handle.events();
             while let Some(l) = self.handle.poll_lifecycle() {
                 match l {
                     Lifecycle::ClockReady => clock = true,
@@ -897,6 +913,12 @@ impl Endpoint {
                     }
                     other => log_lifecycle(&other),
                 }
+            }
+            // The inviter's link down with no refusal read (a close under load can arrive bare): the join is over, and
+            // a join by address dials again (session.rs, `LINK_CLOSED`). Dropped unread, it left the join waiting out
+            // its whole timeout with a clock that can't converge (the two-joins test on a loaded 2-vCPU runner).
+            if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
+                return self.fail(NetError::Refused("the inviter's link closed".into()));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1040,8 +1062,36 @@ impl Endpoint {
         // The start's members, in place of the welcome's (transport.md 5.4): the joiner's clock counts them from now.
         self.command(Command::SetClockMembers(others(&members, self.me)))?;
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
-        let hook = MemberHook::new(control, self.me, self.addrs.clone(), welcome);
-        Ok(CutJoin { me: self.me, members, handle: self.handle, pending, hook, node, frames, record, e })
+        let mut hook = MemberHook::new(control, self.me, self.addrs.clone(), welcome);
+        // Every member takes joins, by address and as an admin, as the machine that started the session does: the
+        // session stays joinable through any member, and while anyone is in it (the user, 11-30: "there is no host").
+        // Its invite is the same kind the session's first one is, pinned to the session as B joined it.
+        let epoch = node.epoch();
+        let pin = Pin { epoch, members: members_hash(record.line(), epoch, &members).0 };
+        let invite = match self.invite(JOINER_INVITE_VALID, Some(pin)) {
+            Ok(i) => i,
+            Err(e) => return self.fail(e),
+        };
+        let (replies, taken) = mpsc::channel();
+        let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
+        hook.inviter = Some(
+            Inviter::new(self.me, record.line(), invite, taken, t_join)
+                .with_address(self.seed, domain_label(&record))
+                .with_invite_slot(invite_now.clone()),
+        );
+        Ok(CutJoin {
+            me: self.me,
+            members,
+            handle: self.handle,
+            pending,
+            hook,
+            node,
+            frames,
+            record,
+            e,
+            replies,
+            invite_now,
+        })
     }
 
     /// B, after dialling `invite`: wait up to `timeout` for the welcome, check it against the invite, this build and
@@ -1437,7 +1487,7 @@ pub struct MemberHook {
     /// The members' last addresses, for a welcome's list (transport.md 6.7): this machine's own, those its welcome
     /// named, and a joiner's from its reply.
     book: BTreeMap<MemberKey, Vec<SocketAddr>>,
-    /// The inviter's side of joins, on a machine that opened alone.
+    /// The inviter's side of joins: every member's, the session's first machine's and each joiner's alike.
     inviter: Option<Inviter>,
     /// The latest tick's host time: events carry none.
     now: HostTime,
@@ -1479,6 +1529,10 @@ impl MemberHook {
     /// The hook of a member at `addrs` that sends `welcome`, whose members' addresses seed the book.
     pub fn new(control: NetControl, me: MemberKey, addrs: Vec<SocketAddr>, welcome: Welcome) -> MemberHook {
         let mut book: BTreeMap<MemberKey, Vec<SocketAddr>> = welcome.members.iter().cloned().collect();
+        // Every member this machine is in a session with is a recent player (crate::recent; never itself).
+        for (k, a) in book.iter().filter(|(k, _)| **k != me) {
+            crate::recent::note(*k, a);
+        }
         book.insert(me, addrs);
         MemberHook {
             control,
@@ -1503,6 +1557,7 @@ impl MemberHook {
     fn admit_joiner(&mut self, peer: MemberKey, addrs: Vec<SocketAddr>, members: &[MemberKey]) {
         crate::out!("net: {} was let in by another member: taking its link", short(&peer));
         if !addrs.is_empty() {
+            crate::recent::note(peer, &addrs);
             self.book.insert(peer, addrs);
         }
         self.pending.entry(peer).or_insert(self.now);
@@ -1591,6 +1646,7 @@ impl MemberHook {
         for a in acts {
             match a {
                 Act::TakeReply(reply) => {
+                    crate::recent::note(MemberKey(reply.key), &reply.addrs);
                     self.book.insert(MemberKey(reply.key), reply.addrs.clone());
                     self.command(Command::TakeReply(reply));
                 }
@@ -1625,19 +1681,26 @@ impl NetHook for MemberHook {
                     // the same way, so a member gets the session's welcome again.
                     let welcome = self.welcome_for(&members);
                     self.command(Command::Admit { peer, welcome });
-                } else if self.inviter.as_mut().is_some_and(|i| {
-                    // Join by address is judged on the agreed visibility now, not the card's last tick (M2;
-                    // @design-reviewer's M1 and L2 on f4ac4171). Read only when the hello carries a live ticket.
-                    if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now())) {
-                        i.note_visibility(world.access().0);
-                    }
-                    i.on_join_request(peer, token, *from, &members, agree.epoch(), now)
-                }) {
+                    // A hello without a token is a joiner's dial to the members its welcome named (n >= 3), never a
+                    // join of this member's own: every build's join sends its invite's id or its address ticket. Now
+                    // that every member runs an inviter, it goes to the introductions below, not to the inviter, which
+                    // would hold it for an invite's reply.
+                } else if !token.is_empty()
+                    && self.inviter.as_mut().is_some_and(|i| {
+                        // Join by address is judged on the agreed visibility now, not the card's last tick (M2;
+                        // @design-reviewer's M1 and L2 on f4ac4171). Read only when the hello carries a live ticket.
+                        if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now())) {
+                            i.note_visibility(world.access().0);
+                        }
+                        i.on_join_request(peer, token, *from, &members, agree.epoch(), now)
+                    })
+                {
                     self.offer_scripts(world);
                     // Only for a join that started (by invite), not for a hello refused or held: a held one's
                     // addresses come with its reply (@engine-architect's L2 on e7dff1eb).
                     let started = self.inviter.as_ref().and_then(|i| i.join_of(peer)).is_some();
                     if let Some(h) = hello.as_ref().filter(|_| started) {
+                        crate::recent::note(peer, &h.addrs);
                         self.book.insert(peer, h.addrs.clone());
                     }
                     self.act(&members);

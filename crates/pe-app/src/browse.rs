@@ -12,6 +12,9 @@
 //!   whether it can be joined, and for a favourite whether its key changed.
 //! - **What it can't find:** a session on another port than 24642 is found only as a favourite; Tailscale and other
 //!   VPNs carry no broadcast, so a VPN domain is added by address. IPv6 LANs are not searched in M2.
+//! - **Recent players** ([`crate::recent`]): every player this machine has been in a session with. The poller asks
+//!   each one's addresses too, and a row shows the domain whose card that player's machine answers with (its key the
+//!   player's), or "not answering". The browser owns the store: sessions note into it, and its thread writes the file.
 //! - **Off the render thread:** the page reads [`Browser::listing`], a copy, and redraws only when its `version` moved.
 
 use std::collections::BTreeMap;
@@ -209,12 +212,16 @@ pub struct Row {
     /// A favourite whose card carries another key than the saved one.
     pub key_changed: bool,
     pub favourite: bool,
+    /// A recent player's row: the player, whose machine answers for it.
+    pub player: Option<MemberKey>,
 }
 
 /// What the page shows. `version` moves whenever anything in it changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listing {
     pub favourites: Vec<Row>,
+    /// Each recent player, the most recently seen first ([`crate::recent`]).
+    pub recent: Vec<Row>,
     pub lan: Vec<Row>,
     pub version: u64,
 }
@@ -223,6 +230,7 @@ pub struct Listing {
 pub struct Browser {
     dir: PathBuf,
     favourites: Arc<Mutex<Favourites>>,
+    recent: Arc<Mutex<crate::recent::Store>>,
     listing: Arc<Mutex<Listing>>,
     open: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -238,13 +246,15 @@ impl Browser {
             Favourites::default()
         });
         let favourites = Arc::new(Mutex::new(favs));
+        let recent = Arc::new(Mutex::new(crate::recent::Store::load(&dir, me)));
+        crate::recent::install(recent.clone(), dir.clone());
         let listing = Arc::new(Mutex::new(Listing::default()));
         let (open, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (f, l, o, s) = (favourites.clone(), listing.clone(), open.clone(), stop.clone());
+        let (f, r, l, o, s) = (favourites.clone(), recent.clone(), listing.clone(), open.clone(), stop.clone());
         let d = dir.clone();
         let thread =
-            std::thread::Builder::new().name("pe-browse".into()).spawn(move || poll(&f, &l, &o, &s, me, &d))?;
-        Ok(Browser { dir, favourites, listing, open, stop, thread: Some(thread) })
+            std::thread::Builder::new().name("pe-browse".into()).spawn(move || poll(&f, &r, &l, &o, &s, me, &d))?;
+        Ok(Browser { dir, favourites, recent, listing, open, stop, thread: Some(thread) })
     }
 
     /// The page opened or closed: the poller runs only while it is open.
@@ -255,6 +265,11 @@ impl Browser {
     /// The page's copy of what the poller found.
     pub fn listing(&self) -> Listing {
         self.listing.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The recent players as kept.
+    pub fn recent(&self) -> crate::recent::Recent {
+        self.recent.lock().unwrap_or_else(|e| e.into_inner()).recent.clone()
     }
 
     /// The favourites as saved.
@@ -301,10 +316,12 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        crate::recent::uninstall_if(&self.recent);
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.recent.lock().unwrap_or_else(|e| e.into_inner()).save_if_changed(&self.dir);
     }
 }
 
@@ -344,6 +361,7 @@ fn random8() -> [u8; 8] {
 /// The poller's thread (module doc).
 fn poll(
     favourites: &Mutex<Favourites>,
+    recent: &Mutex<crate::recent::Store>,
     listing: &Mutex<Listing>,
     open: &AtomicBool,
     stop: &AtomicBool,
@@ -353,7 +371,7 @@ fn poll(
     let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| s.set_broadcast(true).map(|()| s)) {
         Ok(s) => s,
         Err(e) => {
-            crate::err!("browse: the server browser's socket didn't open ({e}); the Sessions page lists nothing");
+            crate::err!("browse: the Sessions page's socket didn't open ({e}); the page lists nothing");
             return;
         }
     };
@@ -365,23 +383,32 @@ fn poll(
     let mut lan: BTreeMap<SocketAddr, (Row, Instant)> = BTreeMap::new();
     // Favourites' latest answers by their address text, with the round they came in.
     let mut fav: BTreeMap<String, (Row, u64)> = BTreeMap::new();
+    // Recent players' latest answers, by player, with the round they came in.
+    let mut heard: BTreeMap<MemberKey, (Row, u64)> = BTreeMap::new();
     let mut round = 0u64;
-    // Which favourite each unicast query asked for.
-    let mut asked_for: BTreeMap<SocketAddr, String> = BTreeMap::new();
+    // Whom each unicast query asked for: favourites by their address text, recent players by key (one address may be
+    // both, and is asked once).
+    let mut asked_for: BTreeMap<SocketAddr, Vec<Asked>> = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
+        recent.lock().unwrap_or_else(|e| e.into_inner()).save_if_changed(dir);
         if !open.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         round += 1;
         let saved = favourites.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let players = recent.lock().unwrap_or_else(|e| e.into_inner()).recent.list.clone();
         asked_for.clear();
-        for f in &saved.list {
-            if let Ok(a) = parse_address(&f.address) {
+        let wanted = (saved.list.iter())
+            .filter_map(|f| parse_address(&f.address).ok().map(|a| (a, Asked::Favourite(f.address.clone()))))
+            .chain(players.iter().flat_map(|p| p.addrs.iter().map(move |a| (*a, Asked::Player(p.key)))));
+        for (a, who) in wanted {
+            let asks = asked_for.entry(a).or_default();
+            if asks.is_empty() {
                 let q = asker.ask(host(), a, random8(), false);
                 let _ = socket.send_to(&q, a);
-                asked_for.insert(a, f.address.clone());
             }
+            asks.push(who);
         }
         for b in broadcasts() {
             let q = asker.ask(host(), b, random8(), true);
@@ -395,41 +422,79 @@ fn poll(
             let Some(answer) = asker.answer(host(), from, &buf[..n]) else { continue };
             let Ok(card) = StatusCard::verify(&answer.card) else { continue };
             let now_unix = crate::net::unix_now();
-            if let Some(address) = asked_for.get(&answer.asked) {
-                let mut row = Row {
-                    address: address.clone(),
-                    at: None,
-                    label: String::new(),
-                    players: None,
-                    ping_ms: None,
-                    not_joinable: None,
-                    key: None,
-                    key_changed: false,
-                    favourite: true,
-                };
-                fill(&mut row, &card, answer.asked, answer.rtt, now_unix);
-                // Pinned on first use (@shader-reviewer's M3 on f4ac4171): a favourite saved by address has no key until
-                // its first verified answer, which then becomes the key a later change is flagged against.
-                pin_first(favourites, dir, address, MemberKey(card.key));
-                fav.insert(address.clone(), (row, round));
+            if let Some(asks) = asked_for.get(&answer.asked) {
+                for who in asks {
+                    match who {
+                        Asked::Favourite(address) => {
+                            let mut row = Row { address: address.clone(), favourite: true, ..Row::empty() };
+                            fill(&mut row, &card, answer.asked, answer.rtt, now_unix);
+                            // Pinned on first use (@shader-reviewer's M3 on f4ac4171): a favourite saved by address has
+                            // no key until its first verified answer, which then becomes the key a later change is
+                            // flagged against.
+                            pin_first(favourites, dir, address, MemberKey(card.key));
+                            fav.insert(address.clone(), (row, round));
+                        }
+                        // Only the player's own machine answers for it: another key at its old address is someone
+                        // else's.
+                        Asked::Player(k) if *k == MemberKey(card.key) => {
+                            let mut row = Row { address: answer.asked.to_string(), player: Some(*k), ..Row::empty() };
+                            fill(&mut row, &card, answer.asked, answer.rtt, now_unix);
+                            heard.insert(*k, (row, round));
+                        }
+                        Asked::Player(_) => {}
+                    }
+                }
             } else if me != Some(MemberKey(card.key)) && (lan.len() < MAX_LAN || lan.contains_key(&from)) {
-                let mut row = Row {
-                    address: from.to_string(),
-                    at: None,
-                    label: String::new(),
-                    players: None,
-                    ping_ms: None,
-                    not_joinable: None,
-                    key: None,
-                    key_changed: false,
-                    favourite: false,
-                };
+                let mut row = Row { address: from.to_string(), ..Row::empty() };
                 fill(&mut row, &card, from, answer.rtt, now_unix);
                 lan.insert(from, (row, Instant::now()));
             }
-            publish(listing, &saved, &fav, &mut lan, round);
+            publish(listing, &saved, &fav, &players, &heard, &mut lan, round);
         }
-        publish(listing, &saved, &fav, &mut lan, round);
+        publish(listing, &saved, &fav, &players, &heard, &mut lan, round);
+    }
+}
+
+/// Whom a unicast query asked for.
+enum Asked {
+    /// A favourite, by its address as saved.
+    Favourite(String),
+    /// A recent player, by key: only its own machine's card answers for it.
+    Player(MemberKey),
+}
+
+impl Row {
+    /// A row with nothing heard yet.
+    fn empty() -> Row {
+        Row {
+            address: String::new(),
+            at: None,
+            label: String::new(),
+            players: None,
+            ping_ms: None,
+            not_joinable: None,
+            key: None,
+            key_changed: false,
+            favourite: false,
+            player: None,
+        }
+    }
+}
+
+/// What a recent player's row says without an answer in the last two rounds.
+pub const NOT_ANSWERING: &str = "not answering";
+
+/// A recent player's row: its latest answer if it came within the last two rounds, else [`NOT_ANSWERING`] (offline,
+/// or in a domain that takes no joins, which answers nobody).
+fn recent_row(p: &crate::recent::Player, answer: Option<&(Row, u64)>, round: u64) -> Row {
+    match answer.filter(|(_, r)| round.saturating_sub(*r) < 2) {
+        Some((row, _)) => row.clone(),
+        None => Row {
+            address: p.addrs.first().map(SocketAddr::to_string).unwrap_or_default(),
+            not_joinable: Some(NOT_ANSWERING.into()),
+            player: Some(p.key),
+            ..Row::empty()
+        },
     }
 }
 
@@ -445,15 +510,19 @@ fn pin_first(favourites: &Mutex<Favourites>, dir: &Path, address: &str, key: Mem
 
 /// The listing from the latest answers: each favourite in its saved order (no answer for two rounds says so), then the
 /// LAN's domains heard within [`LAN_GONE`] that aren't favourites. Bumps the version only on a change.
+#[allow(clippy::too_many_arguments)]
 fn publish(
     listing: &Mutex<Listing>,
     saved: &Favourites,
     fav: &BTreeMap<String, (Row, u64)>,
+    players: &[crate::recent::Player],
+    heard: &BTreeMap<MemberKey, (Row, u64)>,
     lan: &mut BTreeMap<SocketAddr, (Row, Instant)>,
     round: u64,
 ) {
     lan.retain(|_, (_, at)| at.elapsed() < LAN_GONE);
     let favourites: Vec<Row> = saved.list.iter().map(|f| favourite_row(f, fav.get(&f.address), round)).collect();
+    let recent: Vec<Row> = players.iter().map(|p| recent_row(p, heard.get(&p.key), round)).collect();
     let mut lan_rows: Vec<Row> = lan
         .values()
         .map(|(r, _)| r.clone())
@@ -465,8 +534,9 @@ fn publish(
         (a.not_joinable.is_some(), &a.label, &a.address).cmp(&(b.not_joinable.is_some(), &b.label, &b.address))
     });
     let mut l = listing.lock().unwrap_or_else(|e| e.into_inner());
-    if l.favourites != favourites || l.lan != lan_rows {
+    if l.favourites != favourites || l.recent != recent || l.lan != lan_rows {
         l.favourites = favourites;
+        l.recent = recent;
         l.lan = lan_rows;
         l.version += 1;
     }
@@ -485,14 +555,11 @@ fn favourite_row(f: &Favourite, answer: Option<&(Row, u64)>, round: u64) -> Row 
         }
         None => Row {
             address: f.address.clone(),
-            at: None,
             label: f.label.clone(),
-            players: None,
-            ping_ms: None,
             not_joinable: Some("no answer".into()),
             key: f.key,
-            key_changed: false,
             favourite: true,
+            ..Row::empty()
         },
     }
 }
@@ -559,11 +626,28 @@ mod tests {
             key: Some(MemberKey([2; 32])),
             key_changed: false,
             favourite: true,
+            player: None,
         };
         let r = favourite_row(&f, Some(&(answered.clone(), 4)), 5);
         assert!(r.key_changed);
         assert!(r.not_joinable.is_some());
         assert_eq!(favourite_row(&f, Some(&(answered, 3)), 5).not_joinable.as_deref(), Some("no answer"));
+    }
+
+    /// A recent player's row (U3 a, 11-30): its own machine's latest answer within two rounds, else "not answering",
+    /// at its first address, still naming the player.
+    #[test]
+    fn a_recent_player_with_no_answer_for_two_rounds_is_not_answering() {
+        let at: SocketAddr = "10.0.0.7:24642".parse().unwrap();
+        let p = crate::recent::Player { key: MemberKey([7; 32]), addrs: vec![at], seen_unix: 1 };
+        let quiet = recent_row(&p, None, 5);
+        assert_eq!(
+            (quiet.player, quiet.address.as_str(), quiet.not_joinable.as_deref()),
+            (Some(p.key), "10.0.0.7:24642", Some(NOT_ANSWERING))
+        );
+        let answered = Row { label: "Sam's domain".into(), at: Some(at), player: Some(p.key), ..Row::empty() };
+        assert_eq!(recent_row(&p, Some(&(answered.clone(), 4)), 5), answered);
+        assert_eq!(recent_row(&p, Some(&(answered, 3)), 5).not_joinable.as_deref(), Some(NOT_ANSWERING));
     }
 
     /// A favourite added by address is pinned to the key of its first verified answer; a later answer with another
@@ -589,6 +673,7 @@ mod tests {
             key: Some(MemberKey([2; 32])),
             key_changed: false,
             favourite: true,
+            player: None,
         };
         assert!(favourite_row(&saved, Some(&(answered_b, 1)), 1).key_changed);
         let _ = std::fs::remove_dir_all(&dir);

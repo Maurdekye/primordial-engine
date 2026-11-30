@@ -47,6 +47,7 @@ pub mod menu;
 pub mod mydomain;
 pub mod net;
 pub mod phases;
+pub mod recent;
 pub mod replay;
 #[cfg(test)]
 mod resolve_cost;

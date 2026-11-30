@@ -1,5 +1,5 @@
-//! The Gnomon's Sessions page (M2 F2, app.md 4.4): this domain and who may join it, Favourites and the LAN's domains
-//! with their live status, and Join by address from what is pasted (the user removed the keypad, 2026-11-29: "we
+//! The Gnomon's Sessions page (M2 F2, app.md 4.4): this domain and who may join it, the players you've been with
+//! (wherever each is now, [`crate::recent`]), Favourites and the LAN's domains with their live status, and Join by address from what is pasted (the user removed the keypad, 2026-11-29: "we
 //! will build an in game keyboard eventually"). Drawn by pe-render's `page_list` (a `PageView`), fed from
 //! [`crate::browse`]; joins go to the session manager as `Want::JoinAddress`.
 //!
@@ -36,7 +36,9 @@ const FAV_JOIN: u32 = BASE + 0x100;
 const FAV_FORGET: u32 = BASE + 0x200;
 const LAN_JOIN: u32 = BASE + 0x300;
 const LAN_SAVE: u32 = BASE + 0x400;
-const LAST: u32 = BASE + 0x500;
+const REC_JOIN: u32 = BASE + 0x500;
+const REC_SAVE: u32 = BASE + 0x600;
+const LAST: u32 = BASE + 0x700;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
 /// The slots a page hands out before it starts over (each list's ids span this many).
@@ -84,6 +86,7 @@ pub struct SessionsPage {
     confirm: Option<(u32, u64)>,
     /// The rows as last shown, each with its slot, so a press names what the player saw.
     favourites: Vec<(u32, Domain)>,
+    recent: Vec<(u32, Domain)>,
     lan: Vec<(u32, Domain)>,
     /// Each domain's slot, by its list and address, for the page's life.
     slots: std::collections::BTreeMap<String, u32>,
@@ -112,6 +115,7 @@ impl Default for SessionsPage {
             message: None,
             confirm: None,
             favourites: Vec::new(),
+            recent: Vec::new(),
             lan: Vec::new(),
             slots: std::collections::BTreeMap::new(),
         }
@@ -146,6 +150,27 @@ fn detail(d: &Domain) -> String {
         parts.push(why.clone());
     }
     if parts.is_empty() { d.address.clone() } else { format!("{} · {}", d.address, parts.join(" · ")) }
+}
+
+/// A recent player's row text: the player.
+pub fn player_text(d: &Domain) -> String {
+    d.player.map_or_else(|| d.address.clone(), |k| crate::leave::capitalized(crate::leave::player(k)))
+}
+
+/// A recent player's detail: the domain its machine answers for now, and that domain's status; or why nothing answers.
+pub fn player_detail(d: &Domain) -> String {
+    if d.at.is_none() || d.label.is_empty() {
+        return d.not_joinable.clone().unwrap_or_else(|| crate::browse::NOT_ANSWERING.into());
+    }
+    let mut parts = vec![format!("in {}", d.label)];
+    if let Some((n, max)) = d.players {
+        parts.push(if max > 0 { format!("{n} of {max} players") } else { format!("{n} players") });
+    }
+    if let Some(ms) = d.ping_ms {
+        parts.push(ping_bucket(ms).to_string());
+    }
+    parts.push(d.not_joinable.clone().unwrap_or_else(|| "joinable".into()));
+    parts.join(" · ")
 }
 
 impl SessionsPage {
@@ -224,6 +249,28 @@ impl SessionsPage {
         }
         sections.push(Section { heading: "This domain".into(), rows: here, empty: String::new() });
         let listing = ctx.listing.cloned().unwrap_or_default();
+        // The players you've been with (U3 a, 11-30): wherever each is now, joined through that player's machine.
+        self.recent = (listing.recent.iter().take(MAX_ROWS))
+            .map(|d| (self.slot("rec", &d.player.map_or_else(String::new, |k| format!("{:?}", k.0))), d.clone()))
+            .collect();
+        let rec_rows = self
+            .recent
+            .iter()
+            .map(|&(i, ref d)| Row {
+                text: player_text(d),
+                detail: player_detail(d),
+                dim: d.not_joinable.is_some(),
+                buttons: vec![
+                    self.join_button(REC_JOIN + i, !ctx.busy && d.at.is_some() && d.not_joinable.is_none(), false, now),
+                    Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() },
+                ],
+            })
+            .collect();
+        sections.push(Section {
+            heading: "Players you've been with".into(),
+            rows: rec_rows,
+            empty: "Players you've been in a domain with show here, with where each is now".into(),
+        });
         self.favourites =
             listing.favourites.iter().take(MAX_ROWS).map(|d| (self.slot("fav", &d.address), d.clone())).collect();
         self.lan = listing.lan.iter().take(MAX_ROWS).map(|d| (self.slot("lan", &d.address), d.clone())).collect();
@@ -344,6 +391,19 @@ impl SessionsPage {
             i if (LAN_SAVE..LAN_SAVE + SLOTS).contains(&i) => {
                 self.lan.iter().find(|(s, _)| *s == i - LAN_SAVE).map(|(_, d)| Action::Favourite(d.clone()))
             }
+            // A recent player: its machine's address, its card's key pinned, as a LAN row's.
+            i if (REC_JOIN..REC_JOIN + SLOTS).contains(&i) => {
+                let d = self.recent.iter().find(|(s, _)| *s == i - REC_JOIN)?.1.clone();
+                if !asked {
+                    return ask_first(self);
+                }
+                Some(Action::Join(d.at?.into(), d.key))
+            }
+            i if (REC_SAVE..REC_SAVE + SLOTS).contains(&i) => {
+                let d = self.recent.iter().find(|(s, _)| *s == i - REC_SAVE)?.1.clone();
+                let at = d.at?;
+                Some(Action::Favourite(Domain { address: at.to_string(), ..d }))
+            }
             _ => None,
         }
     }
@@ -405,6 +465,7 @@ mod tests {
             key: Some(MemberKey([3; 32])),
             key_changed: false,
             favourite: false,
+            player: None,
         }
     }
 
@@ -416,13 +477,55 @@ mod tests {
             busy: false,
             failure: None,
             session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
-            session_lines: vec!["Your session".into()],
+            session_lines: vec!["Who may join: Closed (nobody can join)".into()],
             now_unix: 1_000,
         }
     }
 
     fn ids(spec: &ListSpec) -> Vec<(u32, bool)> {
         spec.sections.iter().flat_map(|s| &s.rows).flat_map(|r| &r.buttons).map(|b| (b.id, b.enabled)).collect()
+    }
+
+    /// The players you've been with (U3 a, 11-30): each row names the player, says the domain its machine answers for
+    /// and whether it is joinable, or "not answering"; Join asks first, then joins at that machine's address with its
+    /// key pinned, and Save keeps that machine as a favourite. No row speaks of a host.
+    #[test]
+    fn the_players_you_ve_been_with_show_where_each_is_and_join_through_them() {
+        let sam = MemberKey([7; 32]);
+        let here = Domain {
+            label: "Ana's domain".into(),
+            player: Some(sam),
+            key: Some(sam),
+            ..domain("10.0.0.7:24642", true)
+        };
+        let gone = Domain {
+            address: "10.0.0.8:24642".into(),
+            at: None,
+            label: String::new(),
+            players: None,
+            ping_ms: None,
+            not_joinable: Some(crate::browse::NOT_ANSWERING.into()),
+            player: Some(MemberKey([8; 32])),
+            ..domain("10.0.0.8:24642", true)
+        };
+        let l = Listing { recent: vec![here.clone(), gone], version: 1, ..Listing::default() };
+        let mut p = SessionsPage::default();
+        let s = p.spec(&ctx(&l));
+        let rec = &s.sections[1];
+        assert_eq!(rec.heading, "Players you've been with");
+        let (a, b) = (&rec.rows[0], &rec.rows[1]);
+        assert_eq!(a.text, crate::leave::capitalized(crate::leave::player(sam)));
+        assert_eq!(a.detail, "in Ana's domain · 1 of 2 players · under 10 ms · joinable");
+        assert!(a.buttons[0].enabled && a.buttons[1].enabled, "Join and Save");
+        assert_eq!(b.detail, crate::browse::NOT_ANSWERING);
+        assert!(!b.buttons[0].enabled && !b.buttons[1].enabled, "nothing to join or save");
+        for r in &rec.rows {
+            assert!(!r.detail.contains("host") && !r.text.contains("host"), "{r:?}");
+        }
+        let (join, save) = (a.buttons[0].id, a.buttons[1].id);
+        assert_eq!(p.press(join, 1_000), None, "Join asks first");
+        assert_eq!(p.press(join, 1_001), Some(Action::Join(here.at.unwrap().into(), Some(sam))));
+        assert_eq!(p.press(save, 1_002), Some(Action::Favourite(here)));
     }
 
     /// The live v0.1.1 test (2026-11-29): one digit on the keypad, and the page, built every frame, took 5.3 s a frame
@@ -471,6 +574,7 @@ mod tests {
             favourites: vec![Domain { favourite: true, ..domain("10.0.0.1:24642", true) }],
             lan: vec![domain("10.0.0.2:24642", false), domain("10.0.0.3:24642", true)],
             version: 1,
+            ..Listing::default()
         };
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
@@ -495,17 +599,17 @@ mod tests {
     /// domain the first one did, never the row's new occupant (@shader-reviewer's M2 on f4ac4171).
     #[test]
     fn join_s_second_press_joins_the_domain_the_first_named_even_if_the_rows_moved() {
-        let mut l = Listing { favourites: vec![], lan: vec![domain("10.0.0.5:24642", true)], version: 1 };
+        let mut l = Listing { lan: vec![domain("10.0.0.5:24642", true)], version: 1, ..Listing::default() };
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
-        let join = s.sections[2].rows[0].buttons[0].id;
+        let join = s.sections[3].rows[0].buttons[0].id;
         assert_eq!(p.press(join, 1_000), None, "asks first");
         // A domain that sorts before it arrives: it takes row 0.
         l.lan.insert(0, domain("10.0.0.4:24642", true));
         l.version += 1;
         let s = p.spec(&ctx(&l));
-        assert_ne!(s.sections[2].rows[0].buttons[0].id, join, "the new row 0 has its own slot");
-        assert_eq!(s.sections[2].rows[1].buttons[0].label, "Press again", "the asked domain still says so");
+        assert_ne!(s.sections[3].rows[0].buttons[0].id, join, "the new row 0 has its own slot");
+        assert_eq!(s.sections[3].rows[1].buttons[0].label, "Press again", "the asked domain still says so");
         assert_eq!(
             p.press(join, 1_001),
             Some(Action::Join(at("10.0.0.5:24642"), Some(MemberKey([3; 32])))),
@@ -535,10 +639,10 @@ mod tests {
             key: Some(MemberKey([9; 32])),
             ..domain("10.0.0.1:24642", true)
         };
-        let l = Listing { favourites: vec![changed], lan: vec![], version: 1 };
+        let l = Listing { favourites: vec![changed], version: 1, ..Listing::default() };
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
-        let row = &s.sections[1].rows[0];
+        let row = &s.sections[2].rows[0];
         assert!(row.text.ends_with("(its key changed)"));
         assert_eq!((row.buttons[0].label.as_str(), row.buttons[0].enabled), ("Join anyway", true));
         assert_eq!(p.press(FAV_JOIN, 1_000), None);
@@ -547,8 +651,12 @@ mod tests {
 
     #[test]
     fn every_id_the_page_makes_is_its_own_and_none_is_the_menu_s() {
-        let l =
-            Listing { favourites: vec![domain("10.0.0.1:1", true)], lan: vec![domain("10.0.0.2:1", true)], version: 1 };
+        let l = Listing {
+            favourites: vec![domain("10.0.0.1:1", true)],
+            lan: vec![domain("10.0.0.2:1", true)],
+            version: 1,
+            ..Listing::default()
+        };
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
         for (id, _) in ids(&s) {

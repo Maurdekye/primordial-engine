@@ -413,6 +413,12 @@ impl Genesis {
         Ok(())
     }
 
+    /// The player who created the session: its `Opener`, or the first member by key if none is (a record `check`
+    /// refuses). The domain's default name comes from it ([`crate::net::domain_label`]).
+    pub fn creator(&self) -> MemberKey {
+        self.members.iter().find(|m| m.1 == Role::Opener).or(self.members.first()).map_or(MemberKey([0; 32]), |m| m.0)
+    }
+
     /// The members' keys, in key order: pe-agree's genesis members.
     pub fn keys(&self) -> Vec<MemberKey> {
         self.members.iter().map(|m| m.0).collect()

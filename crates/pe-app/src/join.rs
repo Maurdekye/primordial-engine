@@ -111,8 +111,8 @@ pub const INVITE_USED: &str = "this invite has been used: ask for a new one";
 /// Why a member's own join request is refused: one whose link dropped and that came back by its invite, a restarted
 /// process. At n = 2 it is still a member, no cut can be final without its vote, and restarting in place (`Rechain`)
 /// isn't built (agreement.md 8), so nothing lets it back in (@coordinator-opus).
-pub const BACK_AFTER_DROP: &str =
-    "this session can't take you back after a drop: ask them for a new invite (their New session)";
+pub const BACK_AFTER_DROP: &str = "this session can't take you back after a drop: one of you presses New session, \
+     and the other joins them by address";
 
 /// Why a joiner by address is refused when [`MAX_ADDRESS_BUILDERS`] joiners by address are building already, or one
 /// from its address is: nobody is evicted for it (@coordinator-opus's ruling).
