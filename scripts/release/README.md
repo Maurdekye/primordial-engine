@@ -1,13 +1,16 @@
 # Release tooling
 
-A public release is built from one commit of main, in four steps. Nothing reaches GitHub before the last one,
+A public release is built from one commit of main, in four steps. The Release appears only in the last one,
 and the last one runs only on the user's go.
 
 Steps 1 to 3 run in the `release` workflow (`.github/workflows/release.yml`, started by hand with the commit
 and the version) on GitHub's hosted runners, so the binaries name only the runners' folders. It builds,
 smoke-checks (pe-app headless for five seconds; both kits must print the same build id), stages and scans, and
 keeps the result as the workflow artifact `release-v<x.y.z>`. Its token only reads: it creates no tag, release
-or draft. Step 4 runs on the publisher's machine, on the downloaded artifact.
+or draft. But the repository is public, so the run's logs and artifacts can be seen and downloaded by any
+signed-in GitHub user while they last: each kit is scanned (`assetscan.py --no-terms` and gitleaks) before it is
+uploaded, and every artifact is kept for 1 day only. Step 4 runs on the publisher's
+machine, on the downloaded artifact, and scans again with the local term file.
 
 1. **Kits.** `scripts/friend-kit/build-windows.sh` and `build-linux.sh` build the Windows and Linux kits from
    the commit, with the release's features (`scripts/friend-kit/features.txt`) and the run-time libraries the
@@ -23,7 +26,8 @@ or draft. Step 4 runs on the publisher's machine, on the downloaded artifact.
    archives are reproducible from the same inputs.
 4. **Publish.** `bash scripts/release/release.sh <dir> --repo <owner/name> --tag v<x.y.z> --target <public sha>
    --title <text> --notes <file> [--prerelease]` checks the checksums, runs `assetscan.py` and gitleaks over
-   every file in the archives, and checks the tag and the public commit. It is a dry run unless `--publish`
+   every file in the archives, and checks the tag and the public commit, which must be the commit the kits were
+   built from (`build-id.txt`). It is a dry run unless `--publish`
    is given: then it creates a draft, downloads it again, compares it byte for byte, and publishes it.
 
 `assetscan.py` refuses the publication terms (the local term file of `scripts/publish_check.sh`), real user

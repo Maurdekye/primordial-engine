@@ -17,7 +17,8 @@ usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--a
              printable, non-space bytes around it), such as a third-party author's address or a byte run in a
              binary that only looks like a term. Keep it beside the term file, out of the repository.
 A FAIL line shows the token, term matches included, so the output is for the local review only; never paste it
-into anything public.
+into anything public. The release workflow runs it with --no-terms in a public log: there a FAIL line can show
+only what the archive it scanned already holds, and the failure stops the run before that archive is uploaded.
 Exit 0 when nothing fails, 1 when something does, 2 on an error.
 """
 import os

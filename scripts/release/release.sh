@@ -13,7 +13,8 @@
 #   1. every archive matches SHA256SUMS;
 #   2. assetscan.py passes over every file in every archive;
 #   3. gitleaks (when installed) finds nothing in the unpacked archives;
-#   4. <target> is on the public repository's main, and neither the release nor the tag exists yet.
+#   4. <target> is on the public repository's main, and neither the release nor the tag exists yet;
+#   5. the kits were built from <target>: build-id.txt (the kits' first line, "... (commit <12 hex>)") names it.
 # With --publish it then creates the release as a DRAFT, downloads its assets again and compares them byte for byte
 # with the staged ones, and only then publishes it. A failed comparison leaves the draft for a person to inspect.
 set -euo pipefail
@@ -45,6 +46,11 @@ cd "$dir"
 mapfile -t assets < <(awk '{print $2}' SHA256SUMS)
 [ ${#assets[@]} -gt 0 ] || die "SHA256SUMS lists nothing"
 assets+=(SHA256SUMS)
+# The tag goes on the commit the kits were built from, never on another (the workflow writes build-id.txt).
+[ -f build-id.txt ] || die "$dir has no build-id.txt (the release workflow's staged output has one)"
+built=$(tr -d '\r' < build-id.txt | sed -n 's/^pe-app .* (commit \([0-9a-f]\{12\}\))$/\1/p')
+[ -n "$built" ] || die "build-id.txt names no commit: $(head -c 200 build-id.txt)"
+[ "$built" = "${target:0:12}" ] || die "the kits were built from $built, not from --target $target"
 
 echo "== 1. checksums"
 sha256sum -c SHA256SUMS
