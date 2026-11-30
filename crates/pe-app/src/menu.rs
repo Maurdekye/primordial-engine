@@ -1367,7 +1367,7 @@ mod tests {
                     .wait(&renderer.context().device, Duration::from_secs(60))
                     .expect("read back the dash frame");
                 assert_eq!([image.width, image.height], size);
-                assert!(image.rgba.chunks_exact(4).any(|p| p[0] > 150), "{name}: the dash is visible");
+                assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 150), "{name}: the dash is visible");
             }
         };
 
