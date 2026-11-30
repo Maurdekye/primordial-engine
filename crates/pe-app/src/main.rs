@@ -193,6 +193,9 @@ struct Options {
     /// B's delay setting (the user's, app.md 3): how much of the display lead the shown present does
     /// not cover, so the world is drawn that long before the moment shown. 0 by default.
     display_delay: Duration,
+    /// `--input-delay N`: the world's input delay an opened session records, in frames (app.md 3.2), 0 to
+    /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
+    input_delay: u8,
     /// `--preset home|ball-pit|plane|tower`: the world an `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`,
     /// `TOWER`). When not given: My Domain in VR or in a window (C1, @coordinator-opus), the ball pit with 500
     /// balls headless, as the scripts expect. Only the opener's choice counts: a joiner builds the world its imported record
@@ -230,6 +233,7 @@ fn options() -> Options {
         agent_name: None,
         drawn_time: None,
         display_delay: Duration::ZERO,
+        input_delay: 0,
         preset: None,
         inject_fault_at: None,
         arm_fault: false,
@@ -262,6 +266,13 @@ fn options() -> Options {
                 let ms = args.next().and_then(|n| n.parse::<f64>().ok()).filter(|ms| *ms >= 0.0);
                 o.display_delay =
                     ms.and_then(|ms| Duration::try_from_secs_f64(ms / 1e3).ok()).unwrap_or_else(|| usage());
+            }
+            "--input-delay" => {
+                o.input_delay = args
+                    .next()
+                    .and_then(|n| n.parse::<u8>().ok())
+                    .filter(|n| *n <= pe_app::genesis::MAX_INPUT_DELAY_FRAMES)
+                    .unwrap_or_else(|| usage());
             }
             "--preset" => {
                 o.preset = Some(match args.next().as_deref() {
@@ -724,6 +735,7 @@ fn main() {
             pe_world::preset::Preset::Home
         }),
         display_delay: options.display_delay,
+        input_delay: options.input_delay,
         check_replay: options.check_replay,
         mcp,
     };
@@ -1074,7 +1086,7 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--display-delay <ms>] [--preset home|ball-pit|plane|tower] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

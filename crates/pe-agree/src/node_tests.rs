@@ -1034,7 +1034,7 @@ fn void_reason_answers_each_final_void() {
 #[test]
 fn the_cut_lag_adapts_to_slow_links() {
     // Links of 150-250 ms one way: the 0.25 s starting lag is too short for the slowest; once measured, the lag
-    // covers the 95th percentile plus the margin and no honest entry is void.
+    // covers the slowest recent lateness (at least the 95th percentile) plus the margin and no honest entry is void.
     let mut s = Sim::new(4, 12);
     s.delay.fill((150, 250));
     s.run(8_000);
@@ -1044,6 +1044,32 @@ fn the_cut_lag_adapts_to_slow_links() {
     let after_warmup: Vec<_> = s.voids(0).into_iter().filter(|v| v.2.frame.0 > 4 * 60).collect();
     assert!(after_warmup.is_empty(), "{after_warmup:?}");
     assert!(s.final_frame(0).0 > 6 * 60);
+}
+
+#[test]
+fn the_cut_lag_holds_a_spike_s_lateness_for_its_window() {
+    // v0.1.2's option A (@coordinator-opus, 2026-11-30): with no stamp-ahead, a spike's entries arrive late by the
+    // whole spike. The lag takes the largest lateness of the last 3 s, so once the spike's first late entry arrives
+    // the cuts stay back for the spike and the calm just after it; once the window has passed, the lag falls back.
+    // (Entries already in flight when a spike starts aren't covered by any lag: at n = 2 the abstention rule holds
+    // the cuts for them.) The spike is
+    // short (150 ms), a few of the 256 samples, below the 5 % the old 95th percentile would have noticed.
+    let mut s = Sim::new(2, 12);
+    s.delay.fill((20, 20));
+    s.run(4_000);
+    let calm = s.nodes[0].cut_lag_frames();
+    s.delay.fill((300, 300));
+    s.run(4_150);
+    s.delay.fill((20, 20));
+    s.run(5_000);
+    let held = s.nodes[0].cut_lag_frames();
+    assert!(held >= 18, "300 ms is 18 frames: the lag {held} must cover it within the window (calm {calm})");
+    s.run(9_000);
+    let after = s.nodes[0].cut_lag_frames();
+    assert!(after <= calm + 2, "the window has passed: lag {after}, calm {calm}");
+    s.assert_same_final_log();
+    let after_warmup: Vec<_> = s.voids(0).into_iter().filter(|v| v.2.frame.0 > 2 * 60).collect();
+    assert!(after_warmup.is_empty(), "{after_warmup:?}");
 }
 
 #[test]

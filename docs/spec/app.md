@@ -326,7 +326,30 @@ the MCP thread's handlers read them (@coordinator-opus).
   member to ask first, and every reference of the state at the first view and after an import. What the store
   lacks it asks for on the Bulk lane. `Sim::blobs_missing` is the hold-until-held seam (blobs.md 5).
 
-### 3.2 Stamp-ahead: a slow member's entries
+### 3.2 The world's input delay (v0.1.2), and the retired stamp-ahead
+
+**The rule now** (the user's rulings of 2026-11-29: a fixed delay, the same on every action, at most 5 frames,
+set per world; @coordinator-opus's option 3, 2026-11-30):
+- **The input delay** is a setting of the world, in whole frames, 0 by default and at most 5
+  (`genesis::MAX_INPUT_DELAY_FRAMES`). The opener chooses it (`--input-delay`), the genesis record carries it (format
+  3), and every member runs the record's. Step 2 stamps every own entry at `max(p + delay, the chain's last stamp)`,
+  the same on every action. No lateness report moves it (`StampLead::pinned`).
+- **Lateness falls on the others,** by design. A member's entries that reach the others late are re-simulated there
+  at their stamps, and show as jumps, not as this member's input lag.
+- **The cuts stay back once a spike's first late entry arrives.** pe-agree's adaptive cut lag takes the larger of the
+  95th percentile and the largest lateness of the last 3 s (agreement.md 3), so the rest of the spike's entries arrive
+  above the cuts' frames. Entries already in flight when a spike starts aren't covered by any lag; at two players the
+  abstention rule holds the cuts for them. The cut lag covers spikes up to about 0.3 s. A longer gap counts as an
+  outage, whose backlog the outage rule covers instead.
+- **Links slower than the cut lag's 1 s cap:** with no lead, a member's entries can arrive later than any cut waits,
+  so they void or finality stalls (the control `without_stamp_ahead_a_slow_member_s_entries_void_or_finality_stalls`
+  shows it). The user tolerates this for v0.1.2. v0.1.3's re-run at the stamp removes it.
+- **Measured** [V, release build, two members in-process on the desktop, the pit awake, 2026-11-30; diverge-eng's
+  trial]. At delay 0 there were 0 late voids on a 120 ms link, on a 120 to 300 ms step and on a 50 to 200 ms step.
+  The others re-step 0.47-0.50 s a second at 120 ms (0.36 under the old 0.1 s target) and 0.79-0.89 s at 300 ms. A
+  slower machine re-steps proportionally more [I]. On a slow link, the joiner's side is the one to watch.
+
+The rest of this section describes the controller that rule replaced. Its code stays until v0.1.3 removes it.
 
 A member whose entries reach the others later than the target stamps its own entries ahead of its present. They
 then arrive above the cuts' frames, are never void as late, and cost the receivers little re-stepping (agreement.md
@@ -453,8 +476,10 @@ ruling for drawing the world.
     not_overshoot`): no hand read past the newest sample, no rollback, and 0.0 cm overshoot.
   - Solo, a lead falling from 46 to 5 ms with an edit every third frame
     (`solo_a_falling_display_lead_never_rolls_back`): no rollback; one on the code before.
-  - The cost of never forecasting a grasp: the release goes in about 90 ms after the real opening, so a hand already
-    slowing carries the ball on. In that test (4 m/s, opened at the peak, slowing at 25 m/s²) it left at 2.61 m/s.
+  - The cost of never forecasting a grasp: the release goes in after the real opening, so a hand already slowing
+    carries the ball on. In that test (4 m/s, opened at the peak, slowing at 25 m/s²) the release went in 40 ms after
+    the real opening and the ball left at 3.83 m/s [V, re-measured 2026-11-30 at input delay 0, release build]. It was
+    90 ms and 2.61 m/s on 11-19, under the hand-pose lookahead.
   - Mixed leads on a 20 ms one-way link (`mixed_display_leads_agree_on_the_race_and_the_world`): with one member
     ahead and one at the present, the one at the present wins a grab both close on at the same moment, and the one
     ahead rolls back 9 frames (re-simulating 1,720) while the other rolls back none; with both ahead, or neither,

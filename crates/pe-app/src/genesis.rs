@@ -58,9 +58,11 @@ use pe_world::{BlobStore, World, perm};
 use crate::fault::FaultWorld;
 
 /// The record's format: a change to its fields or their encoding bumps it.
-pub const FORMAT: u16 = 2;
+pub const FORMAT: u16 = 3;
 /// The largest delay a record may carry, ms: a second, far past any headset's lead [I].
 pub const MAX_DISPLAY_DELAY_MS: u32 = 1_000;
+/// The largest per-world input delay, in frames (the user's cap, 2026-11-29: "no higher than 5 frames").
+pub const MAX_INPUT_DELAY_FRAMES: u8 = 5;
 /// The presets a record may name, and their versions: a change to what `preset::m1_session` builds for one bumps it.
 /// M1's ball pit, and the friend test's flat plane (pe-world `preset::plane_on`), whose record carries no balls.
 pub const PRESET: &str = "m1-ball-pit";
@@ -137,6 +139,11 @@ pub struct Genesis {
     /// display lead the shown present doesn't cover, in whole milliseconds, at most [`MAX_DISPLAY_DELAY_MS`]. The
     /// opener chooses it (`--display-delay`, 0 by default) and every member runs it. Format 2.
     pub display_delay_ms: u32,
+    /// The world's input delay (app.md 3.2; the user's rulings of 2026-11-29, per world): how many frames ahead
+    /// of its shown present every member stamps its own entries, the same on every action, at most
+    /// [`MAX_INPUT_DELAY_FRAMES`]. The opener chooses it (`--input-delay`, 0 by default) and every member runs it.
+    /// Format 3.
+    pub input_delay_frames: u8,
     pub gravity: [f32; 3],
     pub preset: Preset,
     /// Frame 0's session time, in nanoseconds (pe-net's `StartFirstMember`).
@@ -163,6 +170,8 @@ pub struct Params {
     pub rate: SimRate,
     /// B's delay for the whole session, in whole milliseconds ([`Genesis::display_delay_ms`]).
     pub display_delay_ms: u32,
+    /// The world's input delay in frames ([`Genesis::input_delay_frames`]).
+    pub input_delay_frames: u8,
     pub gravity: [f32; 3],
     pub seed: u64,
     /// The world: the ball pit with its ball count, or the plane.
@@ -286,6 +295,7 @@ impl Genesis {
             rate: params.rate,
             cut_interval_ms,
             display_delay_ms: params.display_delay_ms,
+            input_delay_frames: params.input_delay_frames,
             gravity: params.gravity,
             preset: match params.preset {
                 preset::Preset::BallPit { balls } => Preset {
@@ -546,6 +556,10 @@ impl Genesis {
         if display_delay_ms > MAX_DISPLAY_DELAY_MS {
             return Err(GenesisError::Decode("display delay out of range"));
         }
+        let input_delay_frames = r.u8()?;
+        if input_delay_frames > MAX_INPUT_DELAY_FRAMES {
+            return Err(GenesisError::Decode("input delay out of range"));
+        }
         let gravity = [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)];
         if !gravity.iter().all(|g| g.is_finite()) {
             return Err(GenesisError::Decode("gravity not finite"));
@@ -575,6 +589,7 @@ impl Genesis {
             rate,
             cut_interval_ms,
             display_delay_ms,
+            input_delay_frames,
             gravity,
             preset,
             epoch_ns,
@@ -602,6 +617,13 @@ impl Genesis {
                 max: MAX_DISPLAY_DELAY_MS as usize,
             });
         }
+        if self.input_delay_frames > MAX_INPUT_DELAY_FRAMES {
+            return Err(GenesisError::TooLong {
+                field: "input delay (frames)",
+                len: self.input_delay_frames as usize,
+                max: MAX_INPUT_DELAY_FRAMES as usize,
+            });
+        }
         Ok(())
     }
 
@@ -626,6 +648,7 @@ impl Genesis {
         b.extend_from_slice(&self.rate.hz().to_le_bytes());
         b.extend_from_slice(&self.cut_interval_ms.to_le_bytes());
         b.extend_from_slice(&self.display_delay_ms.to_le_bytes());
+        b.push(self.input_delay_frames);
         for g in self.gravity {
             b.extend_from_slice(&g.to_bits().to_le_bytes());
         }
@@ -854,6 +877,7 @@ mod tests {
             joiner: Some(B),
             rate: SimRate::DEFAULT,
             display_delay_ms: 0,
+            input_delay_frames: 0,
             gravity: pe_world::GRAVITY,
             seed: 11,
             preset: preset::Preset::BallPit { balls: 24 },
@@ -1026,6 +1050,27 @@ mod tests {
         let at = bytes.windows(4).position(|w| w == 20u32.to_le_bytes()).expect("the delay's bytes");
         bytes[at..at + 4].copy_from_slice(&(MAX_DISPLAY_DELAY_MS + 1).to_le_bytes());
         assert!(matches!(Genesis::decode(&bytes), Err(GenesisError::Decode("display delay out of range"))));
+    }
+
+    #[test]
+    fn the_record_carries_the_world_s_input_delay_within_its_bound() {
+        let (g, _, _) =
+            Genesis::ball_pit(&Params { display_delay_ms: 20, input_delay_frames: 3, ..params() }, clock(), runner())
+                .expect("A's");
+        assert_eq!(g.input_delay_frames, 3);
+        assert_eq!(Genesis::decode(&g.encode()).expect("decoded").input_delay_frames, 3);
+        let (zero, _, _) = Genesis::ball_pit(&params(), clock(), runner()).expect("A's");
+        assert_eq!(zero.input_delay_frames, 0, "0 unless the opener chooses one");
+        let too_long = Params { input_delay_frames: MAX_INPUT_DELAY_FRAMES + 1, ..params() };
+        assert!(matches!(
+            Genesis::ball_pit(&too_long, clock(), runner()).map(|_| ()),
+            Err(GenesisError::TooLong { field: "input delay (frames)", .. })
+        ));
+        // Decode refuses one past the bound: the byte after the display delay's.
+        let mut bytes = g.encode();
+        let at = bytes.windows(5).position(|w| w == [20, 0, 0, 0, 3]).expect("the delays' bytes") + 4;
+        bytes[at] = MAX_INPUT_DELAY_FRAMES + 1;
+        assert!(matches!(Genesis::decode(&bytes), Err(GenesisError::Decode("input delay out of range"))));
     }
 
     /// `PE_PHYSICS_WORKERS`'s setting reaches the physics configuration of every replica opened after it, within

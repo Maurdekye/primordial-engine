@@ -1090,8 +1090,10 @@ impl Sim {
         budget: Budget,
     ) -> Sim {
         replica.set_budget(budget.current());
-        // Stamp-ahead on by default (app.md 3.2): with no reports, or reports within the target, the lead stays 0.
-        let lead = SimRate::new(clock.rate_hz()).map(|r| crate::stamp::StampLead::new(crate::stamp::LeadConfig::m1(r)));
+        // The world's input delay (app.md 3.2): 0 frames until the session's record says otherwise
+        // ([`Sim::with_input_delay`]), and no lateness report moves it.
+        let lead =
+            SimRate::new(clock.rate_hz()).map(|r| crate::stamp::StampLead::pinned(crate::stamp::LeadConfig::m1(r), 0));
         let motion = crate::stamp::Motion::new(crate::stamp::MotionConfig::m1(clock.rate_hz()));
         let span = need_span(crate::coalesce::WINDOW, clock.rate_hz());
         Sim {
@@ -1431,9 +1433,25 @@ impl Sim {
         self
     }
 
-    /// Stamp-ahead's lead (app.md 3.2), M1's settings by default: `None` stamps this member's entries at the present,
-    /// as a test of the receivers' side does; `Some` replaces the controller, for one with other settings or a fixed
-    /// lead ([`crate::stamp::StampLead::fixed`]).
+    /// The world's input delay, in frames (genesis.rs `input_delay_frames`, at most `MAX_INPUT_DELAY_FRAMES`): every
+    /// own entry is stamped that far ahead of the shown present, the same on every action.
+    pub fn with_input_delay(self, frames: u8) -> Sim {
+        let frames = frames.min(crate::genesis::MAX_INPUT_DELAY_FRAMES);
+        let lead = SimRate::new(self.clock.rate_hz())
+            .map(|r| crate::stamp::StampLead::pinned(crate::stamp::LeadConfig::m1(r), frames));
+        self.with_stamp_lead(lead)
+    }
+
+    /// The world's two delays as its genesis record carries them: B's display delay and the input delay. The opener
+    /// and a joiner both take them from the record, so every member runs the same ones.
+    pub fn with_record_delays(self, record: &crate::genesis::Genesis) -> Sim {
+        self.with_display_delay(Duration::from_millis(u64::from(record.display_delay_ms)))
+            .with_input_delay(record.input_delay_frames)
+    }
+
+    /// The lead controller (app.md 3.2), the world's fixed input delay of 0 by default ([`Sim::with_input_delay`]):
+    /// `None` stamps this member's entries at the present, as a test of the receivers' side does; `Some` replaces the
+    /// controller, for the retired adaptive one ([`crate::stamp::StampLead::new`]) or another fixed lead.
     pub fn with_stamp_lead(mut self, lead: Option<crate::stamp::StampLead>) -> Sim {
         self.lead = lead;
         self
@@ -6652,6 +6670,41 @@ pub(crate) mod tests {
         stepped: bool,
     }
 
+    /// A joiner's Sim runs the world's input delay as the record it was admitted with carries it, not this
+    /// machine's own setting (app.md 3.2): the record goes over the wire, and the joiner's Sim takes both delays from
+    /// what it decodes (session.rs's join, [`Sim::with_record_delays`]).
+    #[test]
+    fn a_joiner_runs_the_input_delay_its_record_carries() {
+        use pe_seams::test_util::TestKeys;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(17, 2);
+        let (a, b) = (keys.key(0), keys.key(1));
+        let params = crate::genesis::Params {
+            home: None,
+            nonce: [7; 32],
+            build: b"pe test build".to_vec(),
+            opener: a,
+            joiner: Some(b),
+            rate: RATE,
+            display_delay_ms: 20,
+            input_delay_frames: 3,
+            gravity: pe_world::GRAVITY,
+            seed: 5,
+            preset: pe_world::preset::Preset::BallPit { balls: 8 },
+            origin: pe_seams::Pos::ORIGIN,
+            epoch_ns: 0,
+        };
+        let (genesis, ..) = crate::genesis::Genesis::ball_pit(&params, clock.clone(), runner()).expect("A's record");
+        let record = crate::genesis::Genesis::decode(&genesis.encode()).expect("B decodes the record");
+        let (replica, config) = record.build(b, clock.clone(), runner()).expect("B's replica");
+        let node = pe_agree::Node::new(config, Box::new(keys.signer(1)), Box::new(keys.clone()), HostTime(0));
+        let sim = Sim::new(Box::new(node), replica, clock, Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(b, keys.nonce(1, 0), Arc::new(StillHands([0.5, 1.1, -0.3])))
+            .with_record_delays(&record);
+        assert_eq!(sim.lead.as_ref().map(|l| l.lead()), Some(3), "the record's 3 frames, on every action");
+        assert_eq!(sim.display_delay(), Duration::from_millis(20));
+    }
+
     /// Two members from the M1 interim's two-member genesis record over sim.rs's hub, B's closed hands sweeping through
     /// the pit's balls, and A keeping its final log for `--check-replay` ([`crate::replay`]). After 600 frames, A
     /// replays its session from frame 0 ([`Case`] says what else happens).
@@ -6679,6 +6732,7 @@ pub(crate) mod tests {
             joiner: Some(b),
             rate: RATE,
             display_delay_ms: 0,
+            input_delay_frames: 0,
             gravity: pe_world::GRAVITY,
             seed: 5,
             preset: pe_world::preset::Preset::BallPit { balls: 8 },
@@ -7179,6 +7233,11 @@ pub(crate) mod tests {
             if let Some(p) = &ports {
                 sim = sim.with_api(p.clone());
             }
+            // The product's lead is the world's fixed input delay (app.md 3.2). These runs measure the adaptive
+            // controller that rule replaced, whose code stays until v0.1.3, so they set it explicitly.
+            if stamp_ahead {
+                sim = sim.with_stamp_lead(Some(crate::stamp::StampLead::new(crate::stamp::LeadConfig::m1(RATE))));
+            }
             if i == 1 && !stamp_ahead {
                 sim = sim.with_stamp_lead(None);
             }
@@ -7344,10 +7403,13 @@ pub(crate) mod tests {
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let slot = Arc::new(FrameSlot::new());
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            // The adaptive controller the world's fixed input delay replaced (app.md 3.2), set explicitly: these
+            // runs measure its rises and drains, and its code stays until v0.1.3.
             let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
                 .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
-                .with_event_log(log.clone());
+                .with_event_log(log.clone())
+                .with_stamp_lead(Some(crate::stamp::StampLead::new(crate::stamp::LeadConfig::m1(RATE))));
             sims.push((sim, slot, log));
         }
         let mut last_over_12 = [None; 2];

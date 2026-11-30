@@ -115,6 +115,8 @@ pub struct StampLead {
     /// The pose clock ([`StampLead::pose_time`]): the last frame's stamp, and the present, in fractional frames, whose
     /// tracking its poses carry.
     pose: Option<(Frame, f64)>,
+    /// The world's fixed input delay ([`StampLead::pinned`]): reports never move the lead.
+    pinned: bool,
 }
 
 impl StampLead {
@@ -130,7 +132,15 @@ impl StampLead {
             largest: 0,
             longest_drain: 0,
             pose: None,
+            pinned: false,
         }
+    }
+
+    /// The world's input delay (app.md 3.2; the user's ruling, 2026-11-29: "if there's 5 frames of latency, there should
+    /// be 5 frames of latency on every action"): `lead` frames on every entry from the chain's first on, at most
+    /// the genesis cap, and no report ever moves it. Lateness beyond it falls on the others' re-simulation.
+    pub fn pinned(cfg: LeadConfig, lead: u8) -> StampLead {
+        StampLead { pinned: true, ..StampLead::fixed(cfg, u64::from(lead)) }
     }
 
     /// A controller holding `lead` frames (at most `max`) from the chain's first entry on, until reports move it:
@@ -190,6 +200,9 @@ impl StampLead {
     /// stays. A rise to the goal takes effect at once; a fall sheds one frame every [`StampLead::shed_every`] frames,
     /// decided every frame. Returns the lead in force.
     pub fn update(&mut self, p: Frame, reports: &[(i64, u64)], next_seq: u64, moving: bool) -> u64 {
+        if self.pinned {
+            return self.lead;
+        }
         if let Some(delay) = self.delay(reports) {
             let want = self.wanted(delay);
             match self.recent.back_mut() {
@@ -385,6 +398,34 @@ mod tests {
             max_every: 30,
             moving_every: 11,
         }
+    }
+
+    /// The world's input delay (app.md 3.2; the user's rulings, 2026-11-29): the same lead on every
+    /// action, whatever the reports say, rising or falling, and never above the genesis cap.
+    #[test]
+    fn the_world_s_input_delay_never_moves() {
+        for delay in [0u8, 3, crate::genesis::MAX_INPUT_DELAY_FRAMES] {
+            let mut s = StampLead::pinned(cfg(), delay);
+            for f in 0..2_000u64 {
+                let seq = f + 1;
+                // Spikes to 10 s late, then calm, then early arrivals: none moves it.
+                let late: i64 = match f % 400 {
+                    0..=49 => 600,
+                    50..=99 => 10_000,
+                    100..=299 => 0,
+                    _ => -30,
+                };
+                let lead = s.update(Frame(f), &[(late, seq)], seq + 1, f % 2 == 0);
+                assert_eq!(lead, u64::from(delay), "frame {f}");
+                assert_eq!(s.stamp(Frame(f), None), Frame(f + u64::from(delay)));
+            }
+            assert_eq!(s.largest(), u64::from(delay));
+        }
+        assert_eq!(
+            StampLead::pinned(cfg(), 200).lead(),
+            200,
+            "the controller clamps only at its max; genesis caps at 5"
+        );
     }
 
     #[test]

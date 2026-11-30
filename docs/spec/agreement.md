@@ -295,7 +295,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   honest vote.
 - **The frame a leader names: its present minus the cut lag** (coordinator, @fable-reviewer). A leader that names its own present voids as late every honest entry still in flight with a stamp
   just below it (measured: 19 honest entries void in 4 s at n = 4 with 5-30 ms links). The lag starts at 0.25 s and
-  then adapts: the 95th percentile of how late other members' entries arrive at this member (the frame of the arrival
+  then adapts: the larger of the largest lateness sampled over the 3 s before the present (one value per frame, so
+  the window is 3 s however many members send; v0.1.2, @coordinator-opus, 2026-11-30: with input delay 0 by default,
+  app.md 3.2, a spike's entries arrive late by the whole spike) and the 95th percentile of how late other members'
+  entries arrive at this member (the frame of the arrival
   time pe-net hands to `receive`, against the stamp; an entry that then waits in its author's queue, over the token
   budget or the pending cap, is sampled as of its arrival, not when it is taken in: a receiver's own deferral is no
   lateness of the author's, coordinator), plus a margin, clamped between a floor and a cap (world settings, in seconds; defaults

@@ -84,6 +84,8 @@ pub struct Spec {
     pub preset: pe_world::preset::Preset,
     /// The session delay an opened session records (`--display-delay`); a joiner takes the record's.
     pub display_delay: Duration,
+    /// The world's input delay an opened session records (`--input-delay`, frames); a joiner takes the record's.
+    pub input_delay: u8,
     /// `--check-replay`: the first session only (D5).
     pub check_replay: bool,
     /// MCP's options for this machine's member, if a transport is asked for (D4: restarted with each session).
@@ -311,7 +313,8 @@ pub fn start_with(
                 Budget::new(rate),
             )
             .with_local(crate::world::DEV_MEMBER, chain_nonce(), kept.hands.clone())
-            .with_display_delay(spec.display_delay);
+            .with_display_delay(spec.display_delay)
+            .with_input_delay(spec.input_delay);
             (sim, Role::Alone, false, None)
         }
         Start::Open | Start::Builtins => {
@@ -323,6 +326,7 @@ pub fn start_with(
                 rate,
                 epoch_lead: Duration::ZERO,
                 display_delay_ms,
+                input_delay_frames: spec.input_delay,
                 home: content,
             };
             let opened = ep
@@ -344,7 +348,7 @@ pub fn start_with(
                 .with_local(s.me, chain_nonce(), kept.hands.clone())
                 .with_transport(net::transport(s.handle), Some(Box::new(s.hook)))
                 .with_linked(s.linked)
-                .with_display_delay(Duration::from_millis(u64::from(display_delay_ms)));
+                .with_record_delays(&opened.genesis);
             let sim = diverge(sim, &spec.identity)?;
             let sim = if first && spec.check_replay {
                 crate::out!("replay: keeping this session's final log; type `replay` to replay it from frame 0");
@@ -406,7 +410,7 @@ pub fn start_with(
                 .with_local(cj.me, chain_nonce(), kept.hands.clone())
                 .with_transport(net::transport_with(cj.handle, cj.pending), Some(Box::new(cj.hook)))
                 .with_linked(linked)
-                .with_display_delay(Duration::from_millis(u64::from(cj.record.display_delay_ms)));
+                .with_record_delays(&cj.record);
             let sim = diverge(sim, &spec.identity)?;
             let mut sim = match on_join_failed {
                 Some(f) => sim.with_on_join_failed(f),
@@ -1135,6 +1139,7 @@ mod tests {
             seed: [seed; 32],
             preset: pe_world::preset::Preset::BallPit { balls: 8 },
             display_delay: Duration::ZERO,
+            input_delay: 0,
             check_replay: false,
             mcp: None,
         }

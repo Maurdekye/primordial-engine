@@ -491,6 +491,9 @@ pub struct Node {
     pending_by_author: BTreeMap<MemberKey, usize>,
     /// How late other members' entries arrived, in frames: the last LATENESS_SAMPLES.
     lateness: std::collections::VecDeque<u64>,
+    /// The largest lateness sampled at each arrival frame over the last LATENESS_WINDOW_S, oldest first: one pair
+    /// per frame, so at most the window's frames however many members send (`Node::cut_lag_frames`).
+    late_window: std::collections::VecDeque<(Frame, u64)>,
     /// The same samples per chain, signed (negative when an entry arrived before its stamp), with each entry's seq:
     /// the last CHAIN_LATENESS_SAMPLES of each other member's chain, which this member's votes and timeouts report
     /// (stamp-ahead, agreement.md 3).
@@ -590,6 +593,10 @@ pub struct Node {
 }
 
 const LATENESS_SAMPLES: usize = 256;
+/// The window the adaptive cut lag takes its largest lateness over, seconds (`Node::cut_lag_frames`): as long as
+/// stamp-ahead's window was (stamp.rs `LeadConfig::WINDOW`), so a spike keeps the cuts back as long as it kept the
+/// lead up.
+const LATENESS_WINDOW_S: f64 = 3.0;
 /// `NodeConfig::outage_silence_s` in ns, clamped to 0.05-10 s (@design-reviewer's Low on 117d17d8: 0, a negative
 /// value or NaN would mark every gap, and nothing would ever be sampled); NaN reads as the default 0.3 s.
 fn outage_silence_ns(s: f64) -> i64 {
@@ -1109,6 +1116,7 @@ impl Node {
             budget: BTreeMap::new(),
             pending_by_author: BTreeMap::new(),
             lateness: std::collections::VecDeque::new(),
+            late_window: std::collections::VecDeque::new(),
             chain_lateness: BTreeMap::new(),
             lateness_dirty: false,
             lateness_counts: BTreeMap::new(),
@@ -1195,10 +1203,27 @@ impl Node {
         if self.lateness.len() < LATENESS_MIN {
             return self.frames(self.cfg.cut_lag_s);
         }
+        // The larger of the 95th percentile of the kept samples and the largest lateness sampled over the last
+        // LATENESS_WINDOW_S before the present (v0.1.2, option A, @coordinator-opus, 2026-11-30). With no stamp-ahead
+        // (input delay 0 by default, app.md 3.2) every entry arrives late by its whole delay: once a spike's first late
+        // entry arrives, the cuts stay back for the window, however many members send. Never lower than the 95th
+        // percentile alone, which also remembers a jittery link across a pause.
         let mut v: Vec<u64> = self.lateness.iter().copied().collect();
         v.sort_unstable();
-        // The 95th percentile.
-        let p = v[(v.len() * 95 / 100).min(v.len() - 1)];
+        let p95 = v[(v.len() * 95 / 100).min(v.len() - 1)];
+        let window = self.frames(LATENESS_WINDOW_S);
+        let recent = self
+            .present
+            .map(|now| {
+                self.late_window
+                    .iter()
+                    .filter(|w| w.0.0.saturating_add(window) >= now.0)
+                    .map(|w| w.1)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let p = p95.max(recent);
         let lag = p + self.frames(self.cfg.cut_lag_margin_s);
         lag.clamp(self.frames(self.cfg.cut_lag_floor_s), self.frames(self.cfg.cut_lag_cap_s))
     }
@@ -1887,7 +1912,16 @@ impl Node {
                         if self.lateness.len() == LATENESS_SAMPLES {
                             self.lateness.pop_front();
                         }
-                        self.lateness.push_back(late.max(0) as u64);
+                        let late_u = late.max(0) as u64;
+                        self.lateness.push_back(late_u);
+                        match self.late_window.back_mut() {
+                            Some(last) if last.0 == p => last.1 = last.1.max(late_u),
+                            _ => self.late_window.push_back((p, late_u)),
+                        }
+                        let window = self.frames(LATENESS_WINDOW_S);
+                        while self.late_window.front().is_some_and(|w| w.0.0.saturating_add(window) < p.0) {
+                            self.late_window.pop_front();
+                        }
                         let w = self.chain_lateness.entry(key).or_default();
                         if w.len() == CHAIN_LATENESS_SAMPLES {
                             w.pop_front();

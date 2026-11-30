@@ -1180,6 +1180,7 @@ mod tests {
             seed: [seed; 32],
             preset,
             display_delay: Duration::ZERO,
+            input_delay: 0,
             check_replay: false,
             mcp: None,
         };

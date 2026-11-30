@@ -373,6 +373,8 @@ pub struct OpenParams {
     pub epoch_lead: Duration,
     /// B's delay for the whole session, in whole milliseconds (genesis.rs `display_delay_ms`; app.md 3).
     pub display_delay_ms: u32,
+    /// The world's input delay in frames (genesis.rs `input_delay_frames`; app.md 3.2).
+    pub input_delay_frames: u8,
     /// The content a home starts from (preset `home`; crate::home).
     pub home: Option<Arc<pe_world::content::Content>>,
 }
@@ -691,6 +693,7 @@ impl Endpoint {
             joiner: Some(them),
             rate: p.rate,
             display_delay_ms: p.display_delay_ms,
+            input_delay_frames: p.input_delay_frames,
             gravity: pe_world::GRAVITY,
             seed: p.seed,
             preset: p.preset,
@@ -739,6 +742,7 @@ impl Endpoint {
             joiner: None,
             rate: p.rate,
             display_delay_ms: p.display_delay_ms,
+            input_delay_frames: p.input_delay_frames,
             gravity: pe_world::GRAVITY,
             seed: p.seed,
             preset: p.preset,
@@ -1950,6 +1954,7 @@ mod tests {
             rate: RATE,
             epoch_lead: Duration::from_millis(1500),
             display_delay_ms: 0,
+            input_delay_frames: 0,
             home: None,
         }
     }
@@ -2120,6 +2125,7 @@ mod tests {
             joiner: Some(me),
             rate: RATE,
             display_delay_ms: 0,
+            input_delay_frames: 0,
             gravity: pe_world::GRAVITY,
             seed: 3,
             preset: pe_world::preset::Preset::BallPit { balls: 8 },
@@ -2188,6 +2194,7 @@ mod tests {
             joiner: None,
             rate: RATE,
             display_delay_ms: 0,
+            input_delay_frames: 0,
             gravity: pe_world::GRAVITY,
             seed: 3,
             preset: pe_world::preset::Preset::BallPit { balls: 8 },
@@ -3397,6 +3404,10 @@ B's console {notices_b:?}",
     /// `a_half_second_dropout_is_not_sampled_as_lateness`. Each test's allowance is a fit to measured runs, not a
     /// derivation: a failure past it may first mean the fit doesn't hold at that load, then a regression (K4's A/B of
     /// b476a3d2 and main, 20 runs; @coordinator-opus's ruling, after @fable-reviewer).
+    ///
+    /// Since v0.1.2 the product's lead is the world's fixed input delay (app.md 3.2), 0 here, which no lateness
+    /// moves, so these bounds hold trivially. The adaptive controller's outage behaviour is tested on scripted time
+    /// in sim.rs (`an_outage_on_scripted_time_leaves_both_stamp_leads_at_or_near_0`, which sets it explicitly).
     fn lead_bound(allowance_ms: u64) -> u64 {
         (12 + allowance_ms * 60 / 1000).min(179)
     }
