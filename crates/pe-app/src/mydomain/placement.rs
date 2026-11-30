@@ -147,7 +147,8 @@ mod tests {
                 replica.advance(Frame(f), &mut source);
                 for (id, original) in &bodies {
                     let pose = replica.physics().pose(*id).unwrap();
-                    let start = (original.pos - Pos::ORIGIN).0;
+                    // The physics poses are relative to this world's origin, including the raised floor.
+                    let start = (original.pos - origin).0;
                     assert!((pose.position[1] - start[1]).abs() < 0.12, "{name} fell or tipped at {f}: {pose:?}");
                     assert!((pose.position[2] - start[2]).abs() < 0.12, "{name} slid at {f}: {pose:?}");
                     // Check the authored up axis. A round ball may roll without tipping over.
