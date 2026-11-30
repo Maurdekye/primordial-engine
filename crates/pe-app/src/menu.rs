@@ -5,18 +5,15 @@
 //! - **Option (D)** (@coordinator-opus): pe-app is always in a session. With no session flag it opens
 //!   its own; New session and Join relaunch the process (`Relaunch`), at the very end of this one, after VR has shut
 //!   down and the port is closed (Fable's condition 3).
-//! - **The opener does everything in VR:** "Invite a friend" copies the invite and shows its time left; "Paste reply"
-//!   reads a joiner's reply code and lets them in.
-//! - **The joiner's code exchange is a desktop step**: its reply code is copied, saved to a file and
-//!   shown on the console and the status line before VR starts.
-//! - **Copy and paste** (ruling (b)): the clipboard, and every time a file beside the identity, with a
-//!   console line; the menu says which worked.
+//! - **Joining is by address only** (the user, 2026-11-29: friend codes removed "for now"): the Sessions page's
+//!   favourites, the LAN's domains, a pasted or typed address, or `join <address>` on the console. The page says who
+//!   may join this domain, so a closed one shows.
+//! - **Paste** (ruling (b)): the clipboard, else the paste file beside the identity, with a console line.
 //! - **The wrist button** sits on the back of the left wrist and is clicked with the right hand's
 //!   pointer. It is the only menu toggle a tracked hand has.
 //! - **Quit and Join ask first** (@coordinator-opus, after the friend test's attempts of 2026-11-26):
 //!   the first press says what will happen, and only a second press of the same button within [`CONFIRM_S`] does it.
-//!   Join's first press says that VR stays off until the opener lets this machine in, and that the reply code goes
-//!   back from the desktop. Any other button, or closing the menu, takes the question back.
+//!   Any other button, or closing the menu, takes the question back.
 //! - **Every action is logged** (same ruling): each button pressed, the menu opened or closed, and what the button
 //!   said, as `menu: …` lines in the run's log.
 //! - **The Gnomon** (the user's pick D: "yes, D looks good, and those preliminary menu options
@@ -75,26 +72,25 @@ impl Section {
 }
 
 /// What this machine's session is, for the menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// Its own session: the invite, and its expiry (Unix seconds).
-    Opener { invite: String, expires_unix_s: u64 },
-    /// Joined, or joining: its reply code.
-    Joiner { reply: String },
+    /// Its own session, which others join at this machine's address.
+    Opener,
+    /// Joined, or joining.
+    Joiner,
     /// No session (the world alone, as in tests).
     Alone,
 }
 
-/// After "Invite copied" while another player's join runs ([`crate::session::View::invite_busy`]).
-const BUSY: &str = ". A player is joining now: the invite works once they're in";
-
-/// The opener's line for why its invite can't be passed on now ([`crate::session::View::invite_unavailable`]).
-fn unavailable_line(why: &str) -> String {
-    if why == crate::address::FULL {
-        format!("Session {why}")
-    } else {
-        let mut c = why.chars();
-        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+/// The dash's line for who may join this domain (the user's bug, 11-29: a closed session must show): the level, and
+/// what it means for a player who wants to come in.
+pub fn who_may_join_line(v: Option<pe_world::components::Visibility>) -> String {
+    use pe_world::components::Visibility as V;
+    match v {
+        Some(V::Closed) => "Who may join: Closed (nobody can join)".into(),
+        Some(V::Lan) => "Who may join: LAN and VPN (join at this machine's address)".into(),
+        Some(V::Internet) => "Who may join: Internet (join at this machine's address)".into(),
+        None => "Who may join: Closed (this world can't take joins)".into(),
     }
 }
 
@@ -103,29 +99,13 @@ fn unavailable_line(why: &str) -> String {
 pub enum Relaunch {
     /// A new session of its own.
     NewSession,
-    /// Join this invite.
-    Join(String),
-}
-
-/// How a copy went out (ruling (b)): to the clipboard and the file, or the file only.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Copied {
-    Both(String),
-    FileOnly(String),
 }
 
 /// What the menu's buttons act through: pe-app's, or a test's.
 pub trait MenuHost: Send {
-    /// Copy `text` out as `what` ("invite", "reply"): the clipboard, and always its file, with a console line.
-    fn copy_out(&mut self, what: &str, text: &str) -> Result<Copied, String>;
-    /// A code starting `prefix` pasted in (review L1): the first such word on the clipboard, else in the paste
+    /// A word starting `prefix` pasted in (review L1): the first such word on the clipboard, else in the paste
     /// file's lines, newest first.
     fn paste_in(&mut self, prefix: &str) -> Result<String, String>;
-    /// A joiner's reply code, to the opener's admission.
-    fn submit_reply(&mut self, code: &str) -> Result<(), String>;
-    /// Whether an invite can be joined: it decodes and hasn't expired (@engine-architect's L1 on S3). Join checks
-    /// before it relaunches, since a relaunch that fails leaves the user with no session and no menu.
-    fn check_invite(&self, code: &str) -> Result<(), String>;
     /// Leave this session for `r`: in-game, the session manager does it while the process runs (app.md 4.1);
     /// otherwise, or with `PE_MENU_RELAUNCH=1` (D7), end this run and start the process again after VR shut down.
     fn relaunch(&mut self, r: Relaunch);
@@ -133,7 +113,7 @@ pub trait MenuHost: Send {
     fn quit(&mut self);
     /// A line in the run's log (and on the console): each menu action.
     fn log(&mut self, line: &str);
-    /// The wall clock, Unix seconds (an invite's time left).
+    /// The wall clock, Unix seconds (a confirmation's time left).
     fn unix_now(&self) -> u64;
     /// Whether this world takes spawns (the plane's `/Spawned`; S4). No spawn panel without.
     fn can_spawn(&self) -> bool {
@@ -194,12 +174,10 @@ pub trait MenuHost: Send {
 
 /// Button ids.
 pub mod id {
-    pub const INVITE: u32 = 1;
-    pub const PASTE_REPLY: u32 = 2;
-    pub const JOIN: u32 = 3;
+    // 1-3 and 6 were the friend codes' (Invite a friend, Paste reply, Join a session, Copy my reply code), removed
+    // with them (11-29).
     pub const NEW_SESSION: u32 = 4;
     pub const LEAVE: u32 = 5;
-    pub const COPY_REPLY: u32 = 6;
     pub const QUIT: u32 = 7;
     pub const CLOSE: u32 = 8;
     /// In-game sessions (app.md 4.1): stop the swap under way, and take the failure line down.
@@ -264,12 +242,6 @@ const RAY_LEN: f64 = 2.0;
 const REPLACE_M: f64 = 1.0;
 /// How long a first press of Quit or Join waits for the second, in seconds.
 pub const CONFIRM_S: u64 = 10;
-/// What Join's first press says (J0, @coordinator-opus, after the invite-only ruling):
-/// the restart takes VR away until this machine is in the other session, a few seconds.
-pub const JOIN_FIRST: &str = "Joining restarts the game: VR goes off,\n\
-    usually for a few seconds, and comes back in their session.\n\
-    To stop waiting, type quit or press Ctrl-C in the terminal.\n\
-    Press Join again to go.";
 /// What Join's first press says in-game (app.md 4.1): nothing restarts, and VR stays on.
 pub const JOIN_FIRST_INGAME: &str = "Joining leaves this session: the world stands still\n\
     for a few seconds, then you're in theirs. VR stays on.\n\
@@ -282,12 +254,8 @@ fn lag_label() -> &'static str {
 /// A button's name for the log.
 fn button_name(b: u32) -> String {
     match b {
-        id::INVITE => "Invite a friend".into(),
-        id::PASTE_REPLY => "Paste reply".into(),
-        id::JOIN => "Join a session".into(),
         id::NEW_SESSION => "New session".into(),
         id::LEAVE => "Leave".into(),
-        id::COPY_REPLY => "Copy my reply code".into(),
         id::QUIT => "Quit".into(),
         id::CLOSE => "Close menu".into(),
         id::CANCEL => "Cancel".into(),
@@ -304,10 +272,6 @@ fn button_name(b: u32) -> String {
         b => format!("button {b}"),
     }
 }
-
-/// An invite's and a reply code's prefixes (pe-net-crypto's encodings).
-const INVITE_PREFIX: &str = "pe1:";
-const REPLY_PREFIX: &str = "pe1r:";
 
 impl Menu {
     pub fn new(role: Role, host: Box<dyn MenuHost>) -> Menu {
@@ -341,12 +305,10 @@ impl Menu {
     fn role(&self, view: Option<&crate::session::View>) -> Role {
         use crate::session::Role as S;
         match view.and_then(|v| v.role.as_ref()) {
-            Some(S::Opener { invite, expires_unix_s, .. }) => {
-                Role::Opener { invite: invite.clone(), expires_unix_s: *expires_unix_s }
-            }
-            Some(S::Joiner { .. }) => Role::Joiner { reply: String::new() },
+            Some(S::Opener { .. }) => Role::Opener,
+            Some(S::Joiner { .. }) => Role::Joiner,
             Some(S::Alone) => Role::Alone,
-            None => self.role.clone(),
+            None => self.role,
         }
     }
 
@@ -466,7 +428,7 @@ impl Menu {
                 let view = self.host.sessions();
                 let swapping = view.as_ref().is_some_and(|v| v.step.is_some());
                 let mut b = Vec::new();
-                if !swapping && matches!(self.role(view.as_ref()), Role::Joiner { .. }) {
+                if !swapping && matches!(self.role(view.as_ref()), Role::Joiner) {
                     b.push(Button::new(id::LEAVE, "Leave (back to my own session)"));
                 }
                 b.push(Button::new(id::QUIT, "Quit"));
@@ -553,42 +515,31 @@ impl Menu {
             lines.extend(f.lines().map(String::from));
             b.push(Button::new(id::DISMISS, "OK"));
         }
-        // D8: the port this session took instead, beside the invite.
+        // D8: the port this session took instead, which others join at.
         if let Some(crate::session::Role::Opener { warning: Some(w), .. }) = view.as_ref().and_then(|v| v.role.as_ref())
         {
             lines.push(w.clone());
         }
         match &self.role(view.as_ref()) {
-            Role::Opener { expires_unix_s, .. } => {
-                b.push(Button::new(id::INVITE, "Invite a friend"));
-                b.push(Button::new(id::JOIN, "Join a session"));
+            Role::Opener => {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
-                let left = expires_unix_s.saturating_sub(now_unix);
                 let yours = if self.host.in_builtins() { crate::mydomain::BUILTINS_NOTE } else { "Your session" };
-                let unavailable = view.as_ref().and_then(|v| v.invite_unavailable);
-                lines.push(if let Some(why) = unavailable {
-                    unavailable_line(why)
-                } else if left == 0 {
-                    "Your invite has expired: New session makes another".into()
-                } else {
-                    format!("{yours}. Invite valid for {} min", left.div_ceil(60))
-                });
+                lines.push(yours.into());
+                lines.push(who_may_join_line(self.host.visibility().map(|(v, _)| v)));
             }
-            Role::Joiner { .. } => {
+            Role::Joiner => {
                 b.push(Button::new(id::LEAVE, "Leave (back to my own session)"));
                 lines.push("In someone else's session".into());
             }
             Role::Alone => {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
-                b.push(Button::new(id::JOIN, "Join a session"));
             }
         }
         // A member's link (@coordinator-opus): the note under the status. Once a link closed nobody can
-        // come back into this session, so the opener's New session comes first, and its invite, which would be refused
-        // now, and the invite's time left go (@xr-eng's Low).
+        // come back into this session, so the opener's New session comes first, and the status lines go (@xr-eng's
+        // Low).
         if let Some(note) = self.host.link_note() {
-            if note.gone && matches!(self.role, Role::Opener { .. }) {
-                b.retain(|x| x.id != id::INVITE);
+            if note.gone && matches!(self.role, Role::Opener) {
                 lines.clear();
                 if let Some(i) = b.iter().position(|x| x.id == id::NEW_SESSION) {
                     let new = b.remove(i);
@@ -626,71 +577,7 @@ impl Menu {
         let confirmed = self.confirm.take().is_some_and(|(c, until)| c == b && now <= until);
         let view = self.host.sessions();
         let ingame = view.is_some();
-        let role = self.role(view.as_ref());
-        let unavailable = view.as_ref().and_then(|v| v.invite_unavailable);
         let msg = match b {
-            id::INVITE => match &role {
-                // Full, or a player's join holds the invite: no friend could use it now, so it isn't copied.
-                Role::Opener { .. } if unavailable.is_some() => unavailable.map(unavailable_line),
-                Role::Opener { invite, expires_unix_s } if *expires_unix_s > now => {
-                    let left = (expires_unix_s - now).div_ceil(60);
-                    let to = if self.host.in_builtins() {
-                        format!(" to {}", crate::mydomain::BUILTINS_NOTE)
-                    } else {
-                        String::new()
-                    };
-                    // Another player's join runs: the invite works once it ends.
-                    let busy = if view.as_ref().is_some_and(|v| v.invite_busy) { BUSY } else { "" };
-                    Some(match self.host.copy_out("invite", &invite.clone()) {
-                        Ok(Copied::Both(p)) => format!("Invite{to} copied ({left} min left); also saved to {p}{busy}"),
-                        Ok(Copied::FileOnly(p)) => format!("Invite{to} saved to {p} ({left} min left){busy}"),
-                        Err(e) => format!("Couldn't copy the invite: {e}"),
-                    })
-                }
-                Role::Opener { .. } => Some("The invite has expired: New session makes another".into()),
-                _ => None,
-            },
-            id::COPY_REPLY => match &role {
-                Role::Joiner { reply } => Some(match self.host.copy_out("reply", &reply.clone()) {
-                    Ok(Copied::Both(p)) => format!("Reply code copied; also saved to {p}"),
-                    Ok(Copied::FileOnly(p)) => format!("Reply code saved to {p}"),
-                    Err(e) => format!("Couldn't copy the reply code: {e}"),
-                }),
-                _ => None,
-            },
-            id::PASTE_REPLY => Some(match self.host.paste_in(REPLY_PREFIX) {
-                Ok(code) if code.starts_with(REPLY_PREFIX) => match self.host.submit_reply(&code) {
-                    Ok(()) => "Reply received: letting them in…".into(),
-                    Err(e) => format!("That reply code was refused: {e}"),
-                },
-                Ok(_) => "No reply code to paste (it starts pe1r:)".into(),
-                Err(e) => format!("No reply code to paste: {e}"),
-            }),
-            id::JOIN => Some(match self.host.paste_in(INVITE_PREFIX) {
-                // Not the invite this machine just copied out (@api-eng's 2): that rejoins the session it leaves.
-                Ok(code) if matches!(&role, Role::Opener { invite, .. } if *invite == code) => {
-                    "That's your own invite: send it to your friend, and copy theirs to join them".into()
-                }
-                Ok(code) if code.starts_with(INVITE_PREFIX) => match self.host.check_invite(&code) {
-                    Ok(()) if confirmed && ingame => {
-                        // The manager's step replaces the message (D2).
-                        self.host.relaunch(Relaunch::Join(code));
-                        String::new()
-                    }
-                    Ok(()) if confirmed => {
-                        self.leaving = true;
-                        self.host.relaunch(Relaunch::Join(code));
-                        "Joining: restarting…".into()
-                    }
-                    Ok(()) => {
-                        self.confirm = Some((b, now + CONFIRM_S));
-                        if ingame { JOIN_FIRST_INGAME.into() } else { JOIN_FIRST.into() }
-                    }
-                    Err(e) => format!("That invite can't be joined: {e}"),
-                },
-                Ok(_) => "Copy the invite you were sent first (it starts pe1:)".into(),
-                Err(e) => format!("No invite to paste: {e}"),
-            }),
             id::NEW_SESSION | id::LEAVE if ingame => {
                 self.host.relaunch(Relaunch::NewSession);
                 Some(String::new())
@@ -1048,11 +935,9 @@ pub struct AppHost {
     /// Where copies and pastes go as files: `friend-test` beside the identity file.
     dir: std::path::PathBuf,
     /// The opener's admission: a pasted reply code goes where the console's does.
-    replies: Option<std::sync::mpsc::Sender<pe_net_crypto::identity::Reply>>,
     quit: std::sync::Arc<crate::console::Quit>,
-    /// In-game sessions (app.md 4.1): the manager's asker, and the current session's admission, which replaces
-    /// `replies` from session to session.
-    sessions: Option<(crate::session::Asker, crate::session::Replies)>,
+    /// In-game sessions (app.md 4.1): the manager's asker.
+    sessions: Option<crate::session::Asker>,
     /// The simulation's note about members' links ([`crate::sim::Sim::with_link_notes`]).
     notes: Option<crate::leave::LinkNotes>,
     /// The server browser (M2 F1), for the Sessions page.
@@ -1060,12 +945,8 @@ pub struct AppHost {
 }
 
 impl AppHost {
-    pub fn new(
-        dir: std::path::PathBuf,
-        replies: Option<std::sync::mpsc::Sender<pe_net_crypto::identity::Reply>>,
-        quit: std::sync::Arc<crate::console::Quit>,
-    ) -> AppHost {
-        AppHost { dir, replies, quit, sessions: None, notes: None, browser: None }
+    pub fn new(dir: std::path::PathBuf, quit: std::sync::Arc<crate::console::Quit>) -> AppHost {
+        AppHost { dir, quit, sessions: None, notes: None, browser: None }
     }
 
     /// Show the simulation's note about members' links: the same `notes` as [`crate::sim::Sim::with_link_notes`].
@@ -1081,11 +962,11 @@ impl AppHost {
     }
 
     /// Join, New session and Leave go to the session manager instead of a restart, unless `PE_MENU_RELAUNCH=1` (D7).
-    pub fn with_sessions(mut self, asker: crate::session::Asker, replies: crate::session::Replies) -> AppHost {
+    pub fn with_sessions(mut self, asker: crate::session::Asker) -> AppHost {
         if relaunch_kept() {
             crate::out!("menu: PE_MENU_RELAUNCH=1: Join and New session restart the process");
         } else {
-            self.sessions = Some((asker, replies));
+            self.sessions = Some(asker);
         }
         self
     }
@@ -1107,83 +988,22 @@ fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboar
     f(c.as_mut().expect("just made")).map_err(|e| e.to_string())
 }
 
-/// Copy `text` out as `what`: always to `<dir>/<what>.txt` with a console line, and to the clipboard when it takes it.
-pub fn copy_out(dir: &std::path::Path, what: &str, text: &str) -> Result<Copied, String> {
-    let path = save(dir, what, text)?;
-    match with_clipboard(|c| c.set_text(text.to_string())) {
-        Ok(()) => {
-            crate::out!("{what}: copied to the clipboard");
-            Ok(Copied::Both(path))
-        }
-        Err(e) => {
-            crate::err!("pe-app: the clipboard refused the {what} ({e}); it is in {path}");
-            Ok(Copied::FileOnly(path))
-        }
-    }
-}
-
 /// The folder for the menu's files beside the identity file at `identity`.
 pub fn files_dir(identity: &std::path::Path) -> std::path::PathBuf {
     identity.parent().map_or_else(|| std::path::PathBuf::from("friend-test"), |d| d.join("friend-test"))
 }
 
-/// Write `text` to `<dir>/<what>.txt` and say so on the console, with the text (ruling (b): every time, since a
-/// clipboard can fail silently). The file's path.
-pub fn save(dir: &std::path::Path, what: &str, text: &str) -> Result<String, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(format!("{what}.txt"));
-    std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
-    crate::out!("{what}: {text}");
-    crate::out!("{what}: saved to {}", path.display());
-    Ok(path.display().to_string())
-}
-
 impl MenuHost for AppHost {
-    fn copy_out(&mut self, what: &str, text: &str) -> Result<Copied, String> {
-        copy_out(&self.dir, what, text)
-    }
-
     fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
         let path = self.dir.join("paste.txt");
         let file = std::fs::read_to_string(&path).unwrap_or_default();
         pick(with_clipboard(|c| c.get_text()), &file, &path.display().to_string(), prefix)
     }
 
-    fn check_invite(&self, code: &str) -> Result<(), String> {
-        let invite = pe_net_crypto::identity::Invite::decode(code).map_err(|e| format!("it doesn't decode ({e:?})"))?;
-        if invite.expiry_unix_s <= self.unix_now() {
-            return Err("it has expired: ask for a new one".into());
-        }
-        // D1 (design d3): checked before this session is left. Their session is the one this machine is in.
-        if let Some((asker, _)) = &self.sessions
-            && let Some(crate::session::Role::Joiner { opener }) = asker.view().role
-            && opener.0 == invite.key
-        {
-            return Err("you're in their session already".into());
-        }
-        Ok(())
-    }
-
-    fn submit_reply(&mut self, code: &str) -> Result<(), String> {
-        let reply = pe_net_crypto::identity::Reply::decode(code).map_err(|e| format!("{e:?}"))?;
-        if let Some((_, slot)) = &self.sessions {
-            let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = slot.as_ref() else { return Err("this machine isn't letting anyone in".into()) };
-            return tx.send(reply).map_err(|_| "the admission has ended".to_string());
-        }
-        let Some(tx) = &self.replies else { return Err("this machine isn't letting anyone in".into()) };
-        tx.send(reply).map_err(|_| "the admission has ended".to_string())
-    }
-
     fn relaunch(&mut self, r: Relaunch) {
-        if let Some((asker, _)) = &self.sessions {
+        if let Some(asker) = &self.sessions {
             let want = match r {
                 Relaunch::NewSession => crate::session::Want::New,
-                Relaunch::Join(code) => match pe_net_crypto::identity::Invite::decode(&code) {
-                    Ok(i) => crate::session::Want::Join(i),
-                    // check_invite decoded it before the press got here.
-                    Err(e) => return crate::err!("menu: the invite doesn't decode ({e:?})"),
-                },
             };
             if !asker.ask(want) {
                 crate::err!("menu: the session manager has ended");
@@ -1195,7 +1015,7 @@ impl MenuHost for AppHost {
     }
 
     fn sessions(&self) -> Option<crate::session::View> {
-        self.sessions.as_ref().map(|(a, _)| a.view())
+        self.sessions.as_ref().map(|a| a.view())
     }
 
     fn browser(&self) -> Option<std::sync::Arc<crate::browse::Browser>> {
@@ -1203,7 +1023,7 @@ impl MenuHost for AppHost {
     }
 
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
-        self.sessions.as_ref().is_some_and(|(a, _)| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
     }
 
     fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
@@ -1218,11 +1038,11 @@ impl MenuHost for AppHost {
     }
 
     fn cancel(&mut self) -> bool {
-        self.sessions.as_ref().is_some_and(|(a, _)| a.ask(crate::session::Want::Cancel))
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Cancel))
     }
 
     fn dismiss(&mut self) {
-        if let Some((a, _)) = &self.sessions {
+        if let Some(a) = &self.sessions {
             a.dismiss();
         }
     }
@@ -1273,7 +1093,7 @@ impl MenuHost for AppHost {
         };
         if let Some((want, line)) = enter {
             return Some(match &self.sessions {
-                Some((a, _)) if a.ask(want) => line.into(),
+                Some(a) if a.ask(want) => line.into(),
                 _ => "Enter needs in-game sessions (they're off in this run)".into(),
             });
         }
@@ -1301,7 +1121,7 @@ pub fn ask_relaunch(r: &Relaunch) {
     *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(args);
 }
 
-/// This run's arguments for the next: the session flags (`--open`, `--alone`, `--join <invite>`) replaced by `r`'s,
+/// This run's arguments for the next: the session flags (`--open`, `--alone`, `--join <address>`) replaced by `r`'s,
 /// and `--log`'s file renamed with `-r<stamp>` (a log is never overwritten). The rest is kept. Everything from
 /// `--agent` on is the agent's command (@api-eng's 1), so it is copied through as it was, after the session flags.
 pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u64) -> Vec<String> {
@@ -1329,10 +1149,6 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u6
     }
     match r {
         Relaunch::NewSession => out.push("--open".into()),
-        Relaunch::Join(invite) => {
-            out.push("--join".into());
-            out.push(invite.clone());
-        }
     }
     out.extend(agent);
     out
@@ -1428,7 +1244,6 @@ mod tests {
 
     struct FakeHost {
         log: Log,
-        clipboard: bool,
         paste: Result<String, String>,
         now: u64,
         /// The world takes spawns (S4's panel shows).
@@ -1442,20 +1257,8 @@ mod tests {
         fn in_builtins(&self) -> bool {
             self.builtins
         }
-        fn copy_out(&mut self, what: &str, text: &str) -> Result<Copied, String> {
-            self.log.0.lock().unwrap().push(format!("copy {what} {text}"));
-            let path = format!("/tmp/{what}.txt");
-            Ok(if self.clipboard { Copied::Both(path) } else { Copied::FileOnly(path) })
-        }
         fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
             self.paste.clone().map(|t| code_in(&t, prefix).unwrap_or(t))
-        }
-        fn submit_reply(&mut self, code: &str) -> Result<(), String> {
-            self.log.0.lock().unwrap().push(format!("reply {code}"));
-            Ok(())
-        }
-        fn check_invite(&self, code: &str) -> Result<(), String> {
-            if code.contains("expired") { Err("it has expired: ask for a new one".into()) } else { Ok(()) }
         }
         fn relaunch(&mut self, r: Relaunch) {
             self.log.0.lock().unwrap().push(format!("relaunch {r:?}"));
@@ -1483,11 +1286,10 @@ mod tests {
         }
     }
 
-    fn opener(paste: Result<String, String>, clipboard: bool) -> (Menu, Log) {
+    fn opener(paste: Result<String, String>, _clipboard: bool) -> (Menu, Log) {
         let log = Log::default();
-        let host =
-            FakeHost { log: log.clone(), clipboard, paste, now: 1_000, spawns: false, note: None, builtins: false };
-        (Menu::new(Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 1_000 + 52 * 60 }, Box::new(host)), log)
+        let host = FakeHost { log: log.clone(), paste, now: 1_000, spawns: false, note: None, builtins: false };
+        (Menu::new(Role::Opener, Box::new(host)), log)
     }
 
     /// What the menu did to its host, without its log lines.
@@ -1524,17 +1326,8 @@ mod tests {
     }
 
     impl MenuHost for InGame {
-        fn copy_out(&mut self, what: &str, text: &str) -> Result<Copied, String> {
-            self.inner.copy_out(what, text)
-        }
         fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
             self.inner.paste_in(prefix)
-        }
-        fn submit_reply(&mut self, code: &str) -> Result<(), String> {
-            self.inner.submit_reply(code)
-        }
-        fn check_invite(&self, code: &str) -> Result<(), String> {
-            self.inner.check_invite(code)
         }
         fn relaunch(&mut self, r: Relaunch) {
             self.inner.relaunch(r)
@@ -1566,15 +1359,7 @@ mod tests {
     /// A menu in-game: the manager's view says it is in its own session, whose invite is `pe1:mine`.
     fn in_game(paste: Result<String, String>) -> (Menu, Log, Arc<Mutex<crate::session::View>>) {
         let log = Log::default();
-        let inner = FakeHost {
-            log: log.clone(),
-            clipboard: true,
-            paste,
-            now: 1_000,
-            spawns: false,
-            note: None,
-            builtins: false,
-        };
+        let inner = FakeHost { log: log.clone(), paste, now: 1_000, spawns: false, note: None, builtins: false };
         let view = Arc::new(Mutex::new(crate::session::View {
             role: Some(crate::session::Role::Opener {
                 invite: "pe1:mine".into(),
@@ -1590,36 +1375,6 @@ mod tests {
 
     fn ids(m: &Menu) -> Vec<u32> {
         m.spec(1_000).buttons.iter().map(|b| b.id).collect()
-    }
-
-    /// In-game (app.md 4.1), Join asks first in words that say VR stays on, then asks the manager, and the menu stays
-    /// usable: nothing restarts, so no button goes off.
-    #[test]
-    fn in_game_join_asks_the_manager_and_leaves_the_buttons_on() {
-        let (mut m, log, _) = in_game(Ok("pe1:friend".into()));
-        // Quit is on the Leave page and Close on the dial (the Gnomon dash), outside a swap.
-        assert_eq!(ids(&m), [id::INVITE, id::JOIN, id::NEW_SESSION], "the manager's role");
-        let leave: Vec<u32> = m.page_of(Section::Leave, 1_000).buttons.iter().map(|b| b.id).collect();
-        assert_eq!(leave, [id::QUIT], "Quit is on the Leave page");
-        assert!(m.spec(1_000).lines[0].contains("30 min"), "{:?}", m.spec(1_000).lines);
-        m.press(id::JOIN);
-        assert!(calls(&log).is_empty());
-        assert_eq!(m.spec(1_000).lines[1..], JOIN_FIRST_INGAME.lines().collect::<Vec<_>>()[..]);
-        m.press(id::JOIN);
-        assert_eq!(calls(&log), ["relaunch Join(\"pe1:friend\")"]);
-        let s = m.spec(1_000);
-        assert!(s.buttons.iter().all(|b| b.enabled), "nothing restarts");
-        assert_eq!(s.lines.len(), 1, "the first press's words are gone: {:?}", s.lines);
-        // The own invite is the manager's session's, not the menu's stale role.
-        let (mut o, log, _) = in_game(Ok("pe1:mine".into()));
-        o.press(id::JOIN);
-        assert!(calls(&log).is_empty());
-        assert!(o.spec(1_000).lines.last().unwrap().starts_with("That's your own invite"));
-        // New session and Leave too.
-        let (mut n, log, _) = in_game(Err("x".into()));
-        n.press(id::NEW_SESSION);
-        assert_eq!(calls(&log), ["relaunch NewSession"]);
-        assert!(n.spec(1_000).buttons.iter().all(|b| b.enabled));
     }
 
     /// During a swap (D2) the menu shows its step, Cancel while it can be, Quit and Close, and nothing else; Cancel
@@ -1675,20 +1430,16 @@ mod tests {
     #[test]
     fn a_relaunch_keeps_the_options_swaps_the_session_and_renames_the_log() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let was = args(&["--vr", "--preset", "plane", "--join", "pe1:old", "--log", "/l/run.log", "--alone"]);
+        let was = args(&["--vr", "--preset", "plane", "--join", "192.168.1.20", "--log", "/l/run.log", "--alone"]);
         assert_eq!(
             relaunch_args(was.clone().into_iter(), &Relaunch::NewSession, 7),
             args(&["--vr", "--preset", "plane", "--log", "/l/run-r7.log", "--open"])
         );
-        assert_eq!(
-            relaunch_args(args(&["--vr", "--open"]).into_iter(), &Relaunch::Join("pe1:new".into()), 7),
-            args(&["--vr", "--join", "pe1:new"])
-        );
         // The agent's command is its own (@api-eng's 1): copied through, after the session flags.
-        let with_agent = args(&["--vr", "--open", "--agent", "python", "x.py", "--log", "a", "--open"]);
+        let with_agent = args(&["--vr", "--join", "10.0.0.2", "--agent", "python", "x.py", "--log", "a", "--open"]);
         assert_eq!(
-            relaunch_args(with_agent.into_iter(), &Relaunch::Join("pe1:new".into()), 7),
-            args(&["--vr", "--join", "pe1:new", "--agent", "python", "x.py", "--log", "a", "--open"])
+            relaunch_args(with_agent.into_iter(), &Relaunch::NewSession, 7),
+            args(&["--vr", "--open", "--agent", "python", "x.py", "--log", "a", "--open"])
         );
         assert_eq!(renamed("trace", 9), "trace-r9");
         assert_eq!(renamed("/a/b/cuts.txt", 9), "/a/b/cuts-r9.txt");
@@ -1697,159 +1448,63 @@ mod tests {
         assert_eq!(renamed("/a/.hidden", 9), "/a/.hidden-r9");
     }
 
-    #[test]
-    fn a_copy_always_writes_its_file() {
-        let dir = std::env::temp_dir().join(format!("pe-app-menu-copy-{}", std::process::id()));
-        let path = save(&dir, "invite", "pe1:abc").expect("saved");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pe1:abc\n");
-        assert_eq!(files_dir(std::path::Path::new("/x/identity.seed")), std::path::Path::new("/x/friend-test"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_opener_menu_offers_invite_paste_join_and_new_and_shows_the_time_left() {
-        let (m, _) = opener(Err("empty".into()), true);
-        let s = m.spec(1_000);
-        let ids: Vec<u32> = s.buttons.iter().map(|b| b.id).collect();
-        // Paste reply is the console's alone now, the fallback (invite-only, the user's ruling).
-        assert_eq!(ids, [id::INVITE, id::JOIN, id::NEW_SESSION]);
-        assert!(s.lines[0].contains("52 min"), "{:?}", s.lines);
-        assert!(m.spec(1_000 + 3_600).lines[0].contains("expired"));
-        assert!(m.is_open(), "open at launch");
-    }
-
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi (@coordinator-opus): a
-    /// member's link note shows under the status; once the link closed, the opener's New session comes first and its
-    /// Invite goes. A
-    /// joiner's buttons stay as they are.
+    /// member's link note shows under the status; once the link closed, the opener's status lines go and the note
+    /// stays. A joiner's buttons stay as they are.
     #[test]
     fn a_link_note_shows_and_a_closed_link_puts_new_session_first() {
         let note = |gone| crate::leave::LinkNote { lines: vec![format!("note {gone}")], gone };
         let host = |n| FakeHost {
             log: Log::default(),
-            clipboard: true,
             paste: Err("x".into()),
             now: 1_000,
             spawns: false,
             note: Some(n),
             builtins: false,
         };
-        let role = Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 1_000 + 52 * 60 };
+        let role = Role::Opener;
         let ids = |s: &PanelSpec| s.buttons.iter().map(|b| b.id).collect::<Vec<u32>>();
-        let dropped = Menu::new(role.clone(), Box::new(host(note(false)))).spec(1_000);
-        assert_eq!(ids(&dropped), [id::INVITE, id::JOIN, id::NEW_SESSION], "dropped: as before");
-        assert_eq!(dropped.lines, ["Your session. Invite valid for 52 min", "note false"]);
+        let dropped = Menu::new(role, Box::new(host(note(false)))).spec(1_000);
+        assert_eq!(ids(&dropped), [id::NEW_SESSION], "dropped: as before");
+        assert_eq!(dropped.lines, ["Your session".to_string(), who_may_join_line(None), "note false".into()]);
         let gone = Menu::new(role, Box::new(host(note(true)))).spec(1_000);
-        assert_eq!(ids(&gone), [id::NEW_SESSION, id::JOIN], "closed: New session first, no invite");
-        assert_eq!(gone.lines, ["note true"], "the invite's time left goes too");
-        let joiner = Menu::new(Role::Joiner { reply: "pe1r:x".into() }, Box::new(host(note(true)))).spec(1_000);
+        assert_eq!(ids(&gone), [id::NEW_SESSION], "closed: New session first");
+        assert_eq!(gone.lines, ["note true"], "the status lines go");
+        let joiner = Menu::new(Role::Joiner, Box::new(host(note(true)))).spec(1_000);
         assert_eq!(ids(&joiner), [id::LEAVE]);
         assert_eq!(joiner.lines.last().map(String::as_str), Some("note true"));
     }
 
-    /// In the built-ins sandbox the Sessions page and the copied invite name it, so a guest knows nothing there is kept
-    /// (@gnosarium-ux; @coordinator-opus).
+    /// In the built-ins sandbox the Sessions page names it, so a guest knows nothing there is kept (@gnosarium-ux;
+    /// @coordinator-opus).
     #[test]
-    fn the_sandbox_says_so_beside_its_invite() {
+    fn the_sandbox_says_so_on_the_sessions_page() {
         let log = Log::default();
-        let host = FakeHost {
-            log,
-            clipboard: true,
-            paste: Err("x".into()),
-            now: 1_000,
-            spawns: false,
-            note: None,
-            builtins: true,
-        };
-        let mut m =
-            Menu::new(Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 1_000 + 52 * 60 }, Box::new(host));
-        let first = m.spec(1_000).lines[0].clone();
-        assert_eq!(first, format!("{}. Invite valid for 52 min", crate::mydomain::BUILTINS_NOTE));
-        m.press(id::INVITE);
-        let last = m.spec(1_000).lines.last().unwrap().clone();
-        assert!(last.starts_with("Invite to Built-ins (a sandbox, nothing saves) copied (52 min left)"), "{last}");
+        let host = FakeHost { log, paste: Err("x".into()), now: 1_000, spawns: false, note: None, builtins: true };
+        let m = Menu::new(Role::Opener, Box::new(host));
+        assert_eq!(m.spec(1_000).lines[0], crate::mydomain::BUILTINS_NOTE);
     }
 
+    /// Join by address only (11-29): the opener's Sessions page has New session and no friend code, and it says who
+    /// may join, so a closed domain shows (the user's bug, 11-29).
     #[test]
-    fn invite_copies_and_says_where_it_went() {
-        let (mut m, log) = opener(Err("empty".into()), true);
-        m.press(id::INVITE);
-        assert_eq!(calls(&log), ["copy invite pe1:abc"]);
-        assert!(m.spec(1_000).lines.last().unwrap().starts_with("Invite copied (52 min left)"));
-        let (mut f, _) = opener(Err("empty".into()), false);
-        f.press(id::INVITE);
-        assert!(f.spec(1_000).lines.last().unwrap().starts_with("Invite saved to /tmp/invite.txt"));
+    fn the_opener_menu_offers_new_session_and_says_who_may_join() {
+        use pe_world::components::Visibility as V;
+        let (m, _) = opener(Err("empty".into()), true);
+        let s = m.spec(1_000);
+        assert_eq!(s.buttons.iter().map(|b| b.id).collect::<Vec<_>>(), [id::NEW_SESSION]);
+        assert_eq!(s.lines, ["Your session".to_string(), who_may_join_line(None)]);
+        assert!(m.is_open(), "open at launch");
+        assert_eq!(who_may_join_line(Some(V::Closed)), "Who may join: Closed (nobody can join)");
+        assert!(who_may_join_line(Some(V::Lan)).starts_with("Who may join: LAN and VPN"));
+        assert!(who_may_join_line(Some(V::Internet)).starts_with("Who may join: Internet"));
     }
 
-    /// A full session, or one whose invite a player's join holds (joins at n >= 3): "Invite a friend" says so and
-    /// copies nothing, since no friend could use the invite now, and the status line says the same. Once the session
-    /// publishes a usable invite again, the press copies it as before.
+    /// Quit asks first: a second press of the same button within `CONFIRM_S` does it, and its button says so
+    /// meanwhile; a lapse, another button or closing the menu takes the question back.
     #[test]
-    fn invite_a_friend_says_the_session_is_full_rather_than_copying_a_dead_invite() {
-        let (mut m, log, view) = in_game(Err("x".into()));
-        for (why, line) in [
-            (crate::address::FULL, "Session full: 8 players is the most a domain takes"),
-            (crate::join::INVITE_IN_USE, "A player is joining with your invite: a new one comes once they're in"),
-        ] {
-            view.lock().unwrap().invite_unavailable = Some(why);
-            let spec = m.spec(1_000);
-            assert!(spec.lines.iter().any(|l| l == line), "the status line: {:?}", spec.lines);
-            assert!(!spec.lines.iter().any(|l| l.starts_with("Your session. Invite valid")), "{:?}", spec.lines);
-            m.press(id::INVITE);
-            assert!(calls(&log).is_empty(), "nothing copied: {:?}", calls(&log));
-            assert_eq!(m.spec(1_000).lines.last().map(String::as_str), Some(line));
-        }
-        view.lock().unwrap().invite_unavailable = None;
-        view.lock().unwrap().invite_busy = true;
-        m.press(id::INVITE);
-        assert_eq!(calls(&log), ["copy invite pe1:mine"], "usable once the join that runs ends: copied");
-        let last = m.spec(1_000).lines.last().cloned().unwrap_or_default();
-        assert!(last.ends_with("A player is joining now: the invite works once they're in"), "{last}");
-    }
-
-    #[test]
-    fn paste_reply_submits_a_reply_code_and_refuses_anything_else() {
-        let (mut m, log) = opener(Ok(" pe1r:xyz\n".into()), true);
-        m.press(id::PASTE_REPLY);
-        assert_eq!(calls(&log), ["reply pe1r:xyz"]);
-        let (mut j, log) = opener(Ok("hello".into()), true);
-        j.press(id::PASTE_REPLY);
-        assert!(calls(&log).is_empty());
-        assert!(j.spec(1_000).lines.last().unwrap().starts_with("No reply code to paste"));
-    }
-
-    #[test]
-    fn join_relaunches_with_the_pasted_invite_and_then_the_buttons_are_off() {
-        let (mut m, log) = opener(Ok("pe1:friend".into()), true);
-        m.press(id::JOIN);
-        assert!(calls(&log).is_empty(), "the first press only says what Join does");
-        assert_eq!(m.spec(1_000).lines[1..], JOIN_FIRST.lines().collect::<Vec<_>>()[..]);
-        m.press(id::JOIN);
-        assert_eq!(calls(&log), ["relaunch Join(\"pe1:friend\")"]);
-        assert!(m.spec(1_000).buttons.iter().all(|b| !b.enabled), "leaving: nothing more to press");
-        let (mut n, log) = opener(Ok("pe1r:not-an-invite".into()), true);
-        n.press(id::JOIN);
-        assert!(calls(&log).is_empty(), "a reply code is no invite");
-        let (mut o, log) = opener(Ok("pe1:abc".into()), true);
-        o.press(id::JOIN);
-        assert!(calls(&log).is_empty(), "its own invite rejoins the session it leaves");
-        assert!(o.spec(1_000).lines.last().unwrap().starts_with("That's your own invite"));
-        let (mut q, log) = opener(Ok("join me: pe1:friend.".into()), true);
-        q.press(id::JOIN);
-        q.press(id::JOIN);
-        assert_eq!(calls(&log), ["relaunch Join(\"pe1:friend\")"], "a code inside a sentence");
-        let (mut x, log) = opener(Ok("pe1:expired".into()), true);
-        x.press(id::JOIN);
-        assert!(calls(&log).is_empty(), "an invite that can't be joined never relaunches");
-        assert!(x.spec(1_000).lines.last().unwrap().starts_with("That invite can't be joined: it has expired"));
-        assert!(x.spec(1_000).buttons.iter().all(|b| b.enabled), "and the session stays");
-    }
-
-    /// Quit and Join ask first: a second press of the same button within `CONFIRM_S` does it, and
-    /// its button says so meanwhile; a lapse, another button or closing the menu takes the question back.
-    #[test]
-    fn quit_and_join_ask_first_and_a_lapse_or_another_button_takes_it_back() {
-        let (mut m, log) = opener(Ok("pe1:friend".into()), true);
+    fn quit_asks_first_and_a_lapse_or_another_button_takes_it_back() {
+        let (mut m, log) = opener(Err("x".into()), true);
         m.press(id::QUIT);
         assert!(calls(&log).is_empty());
         let quit = |m: &Menu, now| {
@@ -1861,21 +1516,17 @@ mod tests {
         assert_eq!(calls(&log), ["quit"]);
         assert!(m.spec(1_000).buttons.iter().all(|b| !b.enabled));
 
-        let (mut n, log) = opener(Ok("pe1:friend".into()), true);
+        let (mut n, log) = opener(Err("x".into()), true);
         n.press(id::QUIT);
-        n.press(id::INVITE);
+        n.press(id::DISMISS);
         n.press(id::QUIT);
-        assert_eq!(calls(&log), ["copy invite pe1:abc"], "another button took the question back");
-        n.press(id::JOIN);
-        n.press(id::QUIT);
-        n.press(id::JOIN);
-        assert_eq!(calls(&log), ["copy invite pe1:abc"], "Quit took Join's back, and Join Quit's");
+        assert!(calls(&log).is_empty(), "another button took the question back");
         n.toggle();
         n.toggle();
-        n.press(id::JOIN);
-        assert_eq!(calls(&log), ["copy invite pe1:abc"], "closing the menu took it back");
-        n.press(id::JOIN);
-        assert_eq!(calls(&log), ["copy invite pe1:abc", "relaunch Join(\"pe1:friend\")"]);
+        n.press(id::QUIT);
+        assert!(calls(&log).is_empty(), "closing the menu took it back");
+        n.press(id::QUIT);
+        assert_eq!(calls(&log), ["quit"]);
     }
 
     /// A first press that lapsed is a first press again (FakeHost's clock: `now`).
@@ -1884,7 +1535,6 @@ mod tests {
         let log = Log::default();
         let host = FakeHost {
             log: log.clone(),
-            clipboard: true,
             paste: Err("x".into()),
             now: 2_000,
             spawns: false,
@@ -1902,16 +1552,12 @@ mod tests {
     /// Every action is logged: the button, and what it said on one line.
     #[test]
     fn each_menu_action_is_logged() {
-        let (mut m, log) = opener(Ok("pe1:friend".into()), true);
-        m.press(id::INVITE);
-        m.press(id::JOIN);
+        let (mut m, log) = opener(Err("x".into()), true);
         m.press(id::CLOSE);
         m.toggle();
         m.press(id::QUIT);
         let l = logged(&log);
-        assert!(l[0].starts_with("menu: Invite a friend: Invite copied (52 min left)"), "{l:?}");
-        assert_eq!(l[1], format!("menu: Join a session: {}", JOIN_FIRST.replace('\n', " ")));
-        assert_eq!(l[2..], ["menu: closed", "menu: opened", "menu: Quit: Quit the game? Press Quit again to quit."]);
+        assert_eq!(l, ["menu: closed", "menu: opened", "menu: Quit: Quit the game? Press Quit again to quit."]);
     }
 
     #[test]
@@ -1928,24 +1574,15 @@ mod tests {
     }
 
     #[test]
-    fn a_joiner_copies_its_reply_and_leaves_into_a_new_session() {
+    fn a_joiner_leaves_into_a_new_session() {
         let log = Log::default();
-        let host = FakeHost {
-            log: log.clone(),
-            clipboard: true,
-            paste: Err("x".into()),
-            now: 0,
-            spawns: false,
-            note: None,
-            builtins: false,
-        };
-        let mut m = Menu::new(Role::Joiner { reply: "pe1r:me".into() }, Box::new(host));
+        let host =
+            FakeHost { log: log.clone(), paste: Err("x".into()), now: 0, spawns: false, note: None, builtins: false };
+        let mut m = Menu::new(Role::Joiner, Box::new(host));
         let ids: Vec<u32> = m.spec(0).buttons.iter().map(|b| b.id).collect();
-        // No reply to copy: the invite let it in. The press still works, for the fallback.
         assert_eq!(ids, [id::LEAVE]);
-        m.press(id::COPY_REPLY);
         m.press(id::LEAVE);
-        assert_eq!(calls(&log), ["copy reply pe1r:me", "relaunch NewSession"]);
+        assert_eq!(calls(&log), ["relaunch NewSession"]);
     }
 
     fn at(d: [f64; 3]) -> Pos {
@@ -1991,21 +1628,21 @@ mod tests {
 
     #[test]
     fn a_click_presses_the_button_the_ray_points_at_and_the_toggle_closes_the_menu() {
-        let (mut m, log) = opener(Ok("pe1r:abc".into()), true);
+        let (mut m, log) = opener(Err("x".into()), true);
         let out = m.frame(&input(None, 0, false, false));
         assert_eq!(out.overlays.len(), DASH, "open at launch, on Sessions");
         assert_eq!(m.section(), Section::Sessions);
         // Hover only: the dash, the ray and its cursor; nothing pressed.
-        let invite = button(&m, id::INVITE);
-        let out = m.frame(&input(invite, 0, false, false));
+        let new = button(&m, id::NEW_SESSION);
+        let out = m.frame(&input(new, 0, false, false));
         assert_eq!(out.overlays.len(), DASH + 2);
         assert!(calls(&log).is_empty() && !out.took[1]);
-        // A click on Invite a friend.
-        let out = m.frame(&input(invite, 1, false, false));
+        // A click on New session.
+        let out = m.frame(&input(new, 1, false, false));
         assert!(out.took[1], "the press went to the menu");
-        assert_eq!(calls(&log), ["copy invite pe1:abc"]);
+        assert_eq!(calls(&log), ["relaunch NewSession"]);
         // The menu button closes it: no dash, and a ray that meets nothing is not drawn while closed.
-        let out = m.frame(&input(invite, 0, true, false));
+        let out = m.frame(&input(new, 0, true, false));
         assert!(!m.is_open());
         assert!(out.overlays.is_empty(), "{}", out.overlays.len());
     }
@@ -2101,7 +1738,7 @@ mod tests {
     fn a_press_belongs_to_the_menu_or_not_from_its_start_to_its_release() {
         let (mut m, log) = opener(Err("x".into()), true);
         m.frame(&input(None, 0, false, false));
-        let join = button(&m, id::JOIN);
+        let join = button(&m, id::NEW_SESSION);
         let held = |on: bool, clicks: u32| {
             let mut i = input(join, 1, false, false);
             let r = &mut i.rays[0];
@@ -2128,14 +1765,13 @@ mod tests {
         let log = Log::default();
         let host = FakeHost {
             log: log.clone(),
-            clipboard: true,
             paste: Err("x".into()),
             now: 1_000,
             spawns: true,
             note: None,
             builtins: false,
         };
-        let mut m = Menu::new(Role::Opener { invite: "pe1:abc".into(), expires_unix_s: 9_000 }, Box::new(host));
+        let mut m = Menu::new(Role::Opener, Box::new(host));
         m.press(Section::MyDomain.node());
         let page = m.page(1_000);
         let labels: Vec<&str> = page.buttons.iter().map(|b| b.label.as_str()).collect();

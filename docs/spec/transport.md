@@ -82,6 +82,11 @@ design judgement.
 
 ### 2.2 Identity and invites
 
+Since 2026-11-29 joining by address is the only way in (the user's ruling; app.md 4.3): players no longer see,
+paste or print invites or reply codes. An invite here is what a joiner makes from a domain's status card (6.8,
+`StatusCard::invite`): the opener's key, the card's ticket as its id, its expiry and the epoch pin, with the address
+the joiner asked. The pasted `pe1:`/`pe1r:` forms below remain only inside pe-net-crypto and the tests until phase 2.
+
 - **Keys:** each peer has an Ed25519 key. TLS carries it as a raw public key (RFC 7250): no certificate
   authority, name or expiry, and verifying the key is a byte comparison [V M0].
 - **Both sides authenticate:**
@@ -965,7 +970,7 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
 - **The nonce** is the asker's, from the OS's randomness, and the reply echoes it: the asker matches a reply to its
   query and times it (the ping), and an off-path sender can't answer a query it didn't see. `status::Asker` keeps the
   queries waiting (`T_status_wait`): one reply to a query sent to one address, one from each host to a broadcast.
-- **Unset, nothing answers** (@coordinator-opus's B7): with no card set (an Invite-only session), every query is
+- **Unset, nothing answers** (@coordinator-opus's B7): with no card set (a Closed session), every query is
   dropped without a reply. A QUIC Initial still draws a handshake from any listening endpoint, so this hides a
   session from the status scan only, not the port.
 - **The card changes** whenever the app sets another (`Core::set_status`, the thread's `Command::SetStatus`); a card

@@ -77,6 +77,8 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     w.line = line;
     crate::components::register_player(&mut w.store);
     crate::components::register_limits(&mut w.store);
+    // Who may join by address (M2), beside the limits: LAN and VPN until an admin changes it (the user's 2a).
+    crate::components::register_access(&mut w.store);
     crate::components::register_folder(&mut w.store);
     let draft = draft_in(CHAIN, line, seed);
     let tx = scenery(&blobs, origin);
@@ -119,7 +121,8 @@ fn scenery(blobs: &BlobStore, origin: Pos) -> Transaction {
         Light { kind: light_kind::POINT, intensity: 80.0, range: 16.0, color: [1.0, 0.95, 0.85], ..Light::default() };
     let lamp = vec![row(Transform::at(lamp_at)), name(blobs, &mut used, names::LAMP), row(lamp)];
     let limits = crate::components::Limits { max_shapes: crate::edit::MAX_SHAPES as u32 };
-    let settings = vec![row(Transform::at(origin)), name(blobs, &mut used, names::SETTINGS), row(limits)];
+    let access = crate::components::Access { visibility: crate::components::Visibility::Lan.code() };
+    let settings = vec![row(Transform::at(origin)), name(blobs, &mut used, names::SETTINGS), row(limits), row(access)];
     let ops = [floor, lamp, settings]
         .into_iter()
         .enumerate()

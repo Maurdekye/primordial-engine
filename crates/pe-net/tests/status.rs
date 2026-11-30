@@ -1,5 +1,5 @@
 //! The status query on the session's socket (transport.md 6.8): a visible endpoint answers with its card, an
-//! Invite-only one answers nothing (not even a stateless reset), replies are rate-limited and never larger than the
+//! Closed one answers nothing (not even a stateless reset), replies are rate-limited and never larger than the
 //! query, and a join over QUIC still works beside it on the same socket.
 
 use std::net::{SocketAddr, UdpSocket};
@@ -48,7 +48,7 @@ fn a_query_is_answered_with_the_card_while_one_is_set() {
     let mut c = core(1);
     let from = addr("192.168.1.20:50000");
     c.handle_datagram(ms(0), from, &encode_query([7; 8]));
-    assert!(sent(&mut c).is_empty(), "no card, no answer (Invite-only, B7)");
+    assert!(sent(&mut c).is_empty(), "no card, no answer (Closed, B7)");
 
     assert!(c.set_status(Some((b"the card".to_vec(), Visibility::Internet))));
     c.handle_datagram(ms(1), from, &encode_query([8; 8]));
@@ -193,7 +193,7 @@ fn over_loopback_the_session_s_socket_answers_and_still_takes_a_join() {
         }
     };
 
-    assert_eq!(ask(&mut asker, 1), None, "an Invite-only session answers nothing at all");
+    assert_eq!(ask(&mut asker, 1), None, "a Closed session answers nothing at all");
     assert!(a.command(Command::SetStatus(Some((b"A's card".to_vec(), Visibility::Lan)))));
     let mut answer = None;
     for nonce in 2..6 {

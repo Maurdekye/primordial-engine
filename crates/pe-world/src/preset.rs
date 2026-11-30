@@ -69,6 +69,8 @@ pub mod names {
     pub const LAMP: &str = "Lamp";
     /// Ball `i` is `Ball <i>`, from 0.
     pub const BALL_PREFIX: &str = "Ball ";
+    /// The root that carries the world's `Access` row (M2), the preset's last object.
+    pub const SETTINGS: &str = "World settings";
 }
 
 /// The M1 ball pit with [`BALLS`] balls: see [`ball_pit_with`].
@@ -101,6 +103,8 @@ pub fn ball_pit_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, balls
     w.set_origin(origin);
     w.m1_marker = Some(m1_line());
     w.line = line;
+    // Who may join by address (M2), on a `World settings` root: LAN and VPN until an admin changes it (the user's 2a).
+    crate::components::register_access(&mut w.store);
     let tx = transaction(seed, &blobs, origin, balls);
     // World logic authors the preset. Logic is no member, so it holds `EDIT` only while the transaction applies.
     w.set_member(MemberKey::LOGIC, perm::EDIT);
@@ -316,7 +320,7 @@ pub fn plane_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World
     crate::components::register_player(&mut w.store);
     // The world's limits as a row on their own `World settings` root, so an edit can change them mid-session (7.1).
     crate::components::register_limits(&mut w.store);
-    // Who may join by address (M2), on the same root: Invite-only until an admin changes it.
+    // Who may join by address (M2), on the same root: LAN and VPN until an admin changes it (the user's 2a).
     crate::components::register_access(&mut w.store);
     let tx = plane_transaction(&blobs, origin);
     w.set_member(MemberKey::LOGIC, perm::EDIT);
@@ -341,6 +345,8 @@ pub fn tower_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, standing
     w.line = line;
     crate::components::register_player(&mut w.store);
     crate::components::register_limits(&mut w.store);
+    // Who may join by address (M2), beside the limits: LAN and VPN until an admin changes it (the user's 2a).
+    crate::components::register_access(&mut w.store);
     let mut used = Vec::new();
     let mut ops = Vec::new();
     let mut next = 0u32;
@@ -471,7 +477,7 @@ fn plane_transaction(blobs: &BlobStore, origin: Pos) -> Transaction {
     // The world's limits, on a root of their own and as the last op, so the course's and the templates' objects
     // keep their ids (@world-model).
     let limits = crate::components::Limits { max_shapes: crate::edit::MAX_SHAPES as u32 };
-    let access = crate::components::Access::default();
+    let access = crate::components::Access { visibility: crate::components::Visibility::Lan.code() };
     create(
         &mut ops,
         Target::Root,
@@ -588,6 +594,13 @@ fn transaction(seed: u64, blobs: &BlobStore, origin: Pos, balls: usize) -> Trans
         ];
         create(&mut ops, under, rows);
     }
+    // Who may join by address, on a root of its own and as the last op, so the pit's objects keep their ids.
+    let access = crate::components::Access { visibility: crate::components::Visibility::Lan.code() };
+    create(
+        &mut ops,
+        Target::Root,
+        vec![row(Transform::at(origin)), name(blobs, &mut used, names::SETTINGS), row(access)],
+    );
     Transaction {
         inline: vec![],
         actor: Actor::Person,

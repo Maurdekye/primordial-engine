@@ -334,7 +334,7 @@ pub struct StatusCounts {
     pub answered: u64,
     /// Queries dropped by the rate limit.
     pub limited: u64,
-    /// Status datagrams dropped otherwise: no card set (Invite-only), a source the visibility doesn't admit, a short
+    /// Status datagrams dropped otherwise: no card set (Closed), a source the visibility doesn't admit, a short
     /// or malformed query, or a reply.
     pub dropped: u64,
 }
@@ -437,7 +437,7 @@ impl Core {
 
     /// The status card queries are answered with (6.8), and the visibility whose sources it answers (a LAN session
     /// answers only queries from LAN and VPN addresses, `Visibility::admits`), or `None` to answer none (an
-    /// Invite-only session). `false`, and nothing changes, if the card is over `status::MAX_CARD`.
+    /// Closed session). `false`, and nothing changes, if the card is over `status::MAX_CARD`.
     pub fn set_status(&mut self, card: Option<(Vec<u8>, Visibility)>) -> bool {
         if card.as_ref().is_some_and(|(c, _)| c.len() > crate::status::MAX_CARD) {
             return false;

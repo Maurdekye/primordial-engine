@@ -1,5 +1,6 @@
 //! In-game sessions from outside the process (app.md 4.1; design d3, test 4): the pe-app binary, headless, does `new`
-//! 20 times and then a join it cancels, all through its console. Watched from outside: its OS thread count comes back
+//! 20 times and then a join by address it cancels (or leaves, when the opener let it in first), all through its
+//! console. Watched from outside: its OS thread count comes back
 //! to what it was after the first session, no swap used D8's fallback port, no child process is left, and a typed
 //! `quit` ends it with exit code 0.
 
@@ -57,13 +58,6 @@ impl Run {
         let stdin = self.child.stdin.as_mut().expect("piped");
         writeln!(stdin, "{line}").expect("typed");
         stdin.flush().expect("typed");
-    }
-
-    /// The first invite the console printed.
-    fn invite(&self) -> String {
-        let c = self.console();
-        let line = c.lines().find_map(|l| l.strip_prefix("invite: ")).expect("an invite line");
-        line.trim().to_string()
     }
 
     fn wait_exit(&mut self, within: Duration) -> Option<i32> {
@@ -151,10 +145,9 @@ fn steady_threads(pid: u32) -> usize {
 
 #[test]
 fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() {
-    // An invite nobody will answer: A opens, prints it, and ends.
-    let a = Run::open("a", free_port());
-    let invite = a.invite();
-    drop(a);
+    // A domain to join by its address (the only way in): A opens and stays, so B's status query is answered.
+    let a_port = free_port();
+    let a = Run::open("a", a_port);
 
     let mut b = Run::open("b", free_port());
     let pid = b.child.id();
@@ -163,11 +156,22 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
         b.type_line("new");
         b.wait_for(&format!("session {n}: open"), Duration::from_secs(60));
     }
-    b.type_line(&format!("join {invite}"));
+    b.type_line(&format!("join 127.0.0.1:{a_port}"));
     b.wait_for("session 22: joining", Duration::from_secs(60));
     std::thread::sleep(Duration::from_millis(500));
     b.type_line("cancel");
-    b.wait_for("session 23: open", Duration::from_secs(60));
+    // A admits an address joiner at once, so the join may be past cancelling already: then B is in A's session, and
+    // a `new` leaves it. Either way session 22's threads must end.
+    let end = Instant::now() + Duration::from_secs(60);
+    while !b.console().contains("session 23: open") && !b.console().contains(LET_IN) {
+        assert!(Instant::now() < end, "no session 23 nor a refused cancel; console:\n{}", b.console());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !b.console().contains("session 23: open") {
+        eprintln!("the cancel came after A let B in: leaving with `new`");
+        b.type_line("new");
+        b.wait_for("session 23: open", Duration::from_secs(60));
+    }
     let last = steady_threads(pid);
     let left = children(pid);
     let console = b.console();
@@ -177,7 +181,11 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     assert!(!console.contains("was busy"), "a swap used D8's fallback port\n{console}");
     b.type_line("quit");
     assert_eq!(b.wait_exit(Duration::from_secs(60)), Some(0), "{}", b.console());
+    drop(a);
 }
+
+/// What the console says when a cancel comes after the opener let this machine in (pe-app's main.rs).
+const LET_IN: &str = "they've let this machine in: the join can't be cancelled now";
 
 /// The test fault belongs to session 1 (app.md 4.1, D5): after `new`, the console says it ended, a typed `fault`
 /// is refused as ended, and session 2 runs without it.

@@ -73,7 +73,7 @@ pub async fn call(c: &Client, name: &str, args: Value) -> Result<Value, Value> {
 }
 
 /// Waits until this machine's `session_info` lists both members as here (pe-net's links): A opens alone, and B joins
-/// at a cut on the invite alone (app.md 4, "Joining from a cut"; invite-only).
+/// it by its address at a cut (app.md 4, "Joining from a cut"; "Join by address", the only way in).
 pub async fn both_here(c: &Client) {
     let until = Instant::now() + Duration::from_secs(60);
     loop {
@@ -200,10 +200,13 @@ pub fn start(
 ) -> (Proc, ChildStdin, mpsc::Receiver<String>) {
     let me = std::env::current_exe().expect("this test's path");
     let err = std::fs::File::create(dir.join(format!("{name}.err.log"))).expect("a log");
+    // A loopback port of the OS's choosing, unless the caller names one (A, whose address B joins at).
+    let listen: &[&str] = if args.contains(&"--listen") { &[] } else { &["--listen", "127.0.0.1:0"] };
     let mut child = Command::new(env!("CARGO_BIN_EXE_pe-app"))
         .args(["--headless", "--seconds"])
         .arg(RUN_S.to_string())
-        .args(["--listen", "127.0.0.1:0", "--identity"])
+        .args(listen)
+        .arg("--identity")
         .arg(dir.join(format!("{name}.seed")))
         .args(args)
         .args(["--mcp-pipe", "--agent"])
@@ -227,6 +230,13 @@ pub fn start(
         }
     });
     (Proc(child), stdin, rx)
+}
+
+/// A loopback address with a UDP port free just now, for A to listen at and B to join at by address (app.md, "Join by
+/// address"). Another program could take the port between this and A's bind; A would then fail to open, loudly.
+pub fn free_address() -> String {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("a free port");
+    format!("127.0.0.1:{}", s.local_addr().expect("its address").port())
 }
 
 /// The rest of the first output line that starts with `prefix`.

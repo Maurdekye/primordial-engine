@@ -236,8 +236,8 @@ fn bind(spec: &Spec, opener: bool, host: &HostClock, wake: &WakeLater) -> Result
                 let ep = Endpoint::bind(spec.seed, any, Vec::new(), opener, host.clone(), Some(wake.arrival()))
                     .map_err(|e| Failed(e.to_string()))?;
                 let warning = format!(
-                    "port {} was busy, perhaps an earlier copy of the game: this invite names port {} and may not reach \
-                     you",
+                    "port {} was busy, perhaps an earlier copy of the game: this machine listens on port {} instead, \
+                     so a join at the usual port won't reach it",
                     spec.listen.port(),
                     ep.local_addr().port()
                 );
@@ -338,7 +338,6 @@ pub fn start_with(
                 voice_end = s.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
             }
             crate::out!("session {ordinal}: open, this machine {}", short(s.me));
-            crate::out!("invite: {}", opened.invite.encode());
             if let Some(w) = &warning {
                 crate::err!("pe-app: {w}");
             }
@@ -365,7 +364,7 @@ pub fn start_with(
             if let Some(w) = warning {
                 crate::err!("pe-app: {w}");
             }
-            crate::out!("session {ordinal}: joining {}'s session with the invite", short(MemberKey(invite.key)));
+            crate::out!("session {ordinal}: joining {}'s session", short(MemberKey(invite.key)));
             ep.dial(invite).map_err(|e| Failed(e.to_string()))?;
             if cancel.load(Ordering::Acquire) {
                 let _ = ep.stop();
@@ -516,7 +515,13 @@ pub fn start_with(
     if let Some(me) = me {
         running.spawner = crate::spawn::install(ports.api(), me);
         running.index = crate::index::install(ports.api(), me);
-        running.access = Some(crate::address::install_access(ports.api(), me));
+        let access = crate::address::install_access(ports.api(), me);
+        if !matches!(running.role, Role::Joiner { .. }) {
+            // The opener's own last choice of who may join, not the world's default (the user's bug, 11-29). A joiner
+            // takes the session as its opener set it.
+            crate::address::carry_over(&access);
+        }
+        running.access = Some(access);
         if !matches!(running.role, Role::Joiner { .. }) {
             running.tower = crate::tower::Installer::start(ports.shared.clone(), ports.api(), me);
         }
@@ -1323,9 +1328,10 @@ mod tests {
         let _ = a.stop(&AtomicBool::new(false));
     }
 
-    /// Join by address (M2, `crate::address`), two managers in one process over loopback: while A's plane is
-    /// Invite-only nothing answers at its address, and B stays in its own session, told so. Once A's admin edit opens
-    /// it to the LAN (loopback is LAN-class), the status card answers and B joins A's session by the address alone.
+    /// Join by address (M2, `crate::address`), two managers in one process over loopback: A's plane starts at LAN and
+    /// VPN (the user's 2a) and A's admin closes it; while it is Closed nothing answers at its address, and B stays in
+    /// its own session, told so. Once A's admin edit opens it to the LAN again (loopback is LAN-class), the status card
+    /// answers and B joins A's session by the address alone.
     #[test]
     fn a_manager_joins_a_visible_opener_by_its_address_alone() {
         use pe_world::components::Visibility;
@@ -1335,11 +1341,29 @@ mod tests {
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let a_key = a.me.expect("A's member");
         let at_a = SocketAddr::from(([127, 0, 0, 1], port_a));
+        let access = a.access.as_ref().expect("A's access handle");
+        assert!(
+            until(Duration::from_secs(60), || access.now().is_ok_and(|v| v == Visibility::Lan)),
+            "a new plane starts at LAN and VPN"
+        );
+        access.set(Visibility::Closed);
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Closed);
+                }
+                // Three unanswered queries in a row: one can time out while the card is still up (a flake, 11-30).
+                access.now().is_ok_and(|v| v == Visibility::Closed)
+                    && (0..3).all(|_| crate::address::query(at_a, Duration::from_millis(300)).is_err())
+            }),
+            "A's admin closes it: {:?}",
+            access.status()
+        );
         let (spec_b, kept_b) = (spec(62, free_port()), kept());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
-        assert!(crate::address::query(at_a, Duration::from_millis(500)).is_err(), "Invite-only answers nothing");
+        assert!(crate::address::query(at_a, Duration::from_millis(500)).is_err(), "Closed answers nothing");
         assert!(ask.ask(Want::JoinAddress(at_a.into(), None)));
         assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();

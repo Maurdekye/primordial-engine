@@ -535,13 +535,16 @@ impl crate::World {
 }
 
 /// Who may join this world's session by its address (M2; app.md, "Join by address"): the user's C12, set by any
-/// admin, default Invite-only. A visible session answers status queries (transport.md 6.8) and admits a join by
-/// address at once from an address its visibility takes (C14), as a Guest.
+/// admin. Joining by address is the only way in (the user, 2026-11-29: invites removed "for now"). A world's preset
+/// starts it at LAN and VPN (the user's 2a), and the opener carries its own last choice over (pe-app); `Closed` stays
+/// as the way to lock the door (the user's 1a). A visible session answers status queries (transport.md 6.8) and
+/// admits a join by address at once from an address its visibility takes (C14), as an admin (the user's ruling).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Visibility {
-    /// Only by an invite (as before M2): no status query is answered.
+    /// Closed: nobody can join, and no status query is answered. A world without an Access row and a
+    /// row's unknown value read as this.
     #[default]
-    InviteOnly,
+    Closed,
     /// Joins from private and local addresses, Tailscale's included ("LAN and VPN").
     Lan,
     /// Joins from any address.
@@ -552,7 +555,7 @@ impl Visibility {
     /// The row's value.
     pub fn code(self) -> u32 {
         match self {
-            Visibility::InviteOnly => 0,
+            Visibility::Closed => 0,
             Visibility::Lan => 1,
             Visibility::Internet => 2,
         }
@@ -561,17 +564,17 @@ impl Visibility {
     /// The level a row's value names; `None` for any other.
     pub fn of_code(c: u32) -> Option<Self> {
         match c {
-            0 => Some(Visibility::InviteOnly),
+            0 => Some(Visibility::Closed),
             1 => Some(Visibility::Lan),
             2 => Some(Visibility::Internet),
             _ => None,
         }
     }
 
-    /// The text form (settings files, the console): `invite`, `lan`, `internet`.
+    /// The text form (settings files, the console): `closed`, `lan`, `internet`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Visibility::InviteOnly => "invite",
+            Visibility::Closed => "closed",
             Visibility::Lan => "lan",
             Visibility::Internet => "internet",
         }
@@ -579,15 +582,15 @@ impl Visibility {
 
     /// The level a text form names (case-insensitive); `None` for any other text.
     pub fn parse(s: &str) -> Option<Self> {
-        [Visibility::InviteOnly, Visibility::Lan, Visibility::Internet]
+        [Visibility::Closed, Visibility::Lan, Visibility::Internet]
             .into_iter()
             .find(|v| v.as_str().eq_ignore_ascii_case(s.trim()))
     }
 
-    /// What a player reads: "Invite only", "LAN and VPN", "Internet".
+    /// What a player reads: "Closed", "LAN and VPN", "Internet".
     pub fn label(self) -> &'static str {
         match self {
-            Visibility::InviteOnly => "Invite only",
+            Visibility::Closed => "Closed",
             Visibility::Lan => "LAN and VPN",
             Visibility::Internet => "Internet",
         }
@@ -597,7 +600,7 @@ impl Visibility {
 /// The world's access row: world state, so an admin's edit changes it and every member takes it at that edit's frame,
 /// as [`Limits`]. On the `World settings` root. Only an admin changes it, and only to a value
 /// [`Visibility::of_code`] names. The first row in id order counts ([`World::visibility`](crate::World::visibility));
-/// without one, Invite-only.
+/// without one, Closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Access {
@@ -626,11 +629,11 @@ impl crate::World {
         self.insert(id, access)
     }
 
-    /// Who may join by address (M2): the first [`Access`] row's level, in id order; Invite-only without one, or for a
+    /// Who may join by address (M2): the first [`Access`] row's level, in id order; Closed without one, or for a
     /// value no level names (an edit can't write one; see `apply`).
     pub fn visibility(&self) -> Visibility {
         if self.store.registry().get(ids::ACCESS).is_none() {
-            return Visibility::InviteOnly;
+            return Visibility::Closed;
         }
         self.store
             .iter::<Access>()

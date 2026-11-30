@@ -342,8 +342,8 @@ struct Join {
     clocked: bool,
     /// The console said the joiner is building the scripts.
     building_told: bool,
-    /// The permission bits its `Admit` gives: an invite's joiner is an admin ([`Role::Joiner`]), a join by address a
-    /// Guest, EDIT only (B4; `crate::address`).
+    /// The permission bits its `Admit` gives: every joiner is an admin ([`Role::Joiner`]), by address too (the user's
+    /// admins ruling, ruled for join by address on 11-29: B4's Guest is gone with the invites).
     perms: u32,
     /// The epoch and members its welcome named: the session's when it started (for a join by address the card the
     /// joiner read named the same, or its own check of the welcome fails). A hello again before `JoinReady` from a
@@ -480,7 +480,7 @@ impl Inviter {
     /// The invite is used (its player is a member), or the join it bound to failed before its `Admit`: its id is spent,
     /// and a fresh one, with a new id and a full life, pinned to the session as it is now, replaces it (the
     /// coordinator's rulings 11-28). `since` ends the console's line: why there is a new invite.
-    fn rotate(&mut self, members: &[MemberKey], epoch: u64, since: &str) {
+    fn rotate(&mut self, members: &[MemberKey], epoch: u64, _since: &str) {
         self.spent.insert(self.invite.id);
         self.invite_bound = None;
         let mut id = [0u8; 8];
@@ -495,7 +495,6 @@ impl Inviter {
             ..self.invite.clone()
         };
         self.publish(members);
-        self.notices.push(format!("A new invite, since {since}: {}", self.invite.encode()));
     }
 
     /// Whether this session's invite may start a join for `key` now: not spent, and not bound to another key.
@@ -831,7 +830,7 @@ impl Inviter {
         }
     }
 
-    /// A join by address (M2, C14): a hello with a live ticket, admitted at once as a Guest while the world is
+    /// A join by address (M2, C14): a hello with a live ticket, admitted at once as an admin while the world is
     /// visible to `from`; refused, saying why, when it isn't or the session is full (B5). Its joiner builds the
     /// world's scripts first, as one by invite does.
     fn on_address_join(
@@ -845,7 +844,7 @@ impl Inviter {
         let Some(a) = &self.address else { return false };
         let visibility = a.visibility();
         let pin = a.pin(epoch, members);
-        let why = if visibility == pe_world::components::Visibility::InviteOnly {
+        let why = if visibility == pe_world::components::Visibility::Closed {
             Some(crate::address::NOT_OPEN)
         } else if !crate::address::admits(visibility, from) {
             Some(crate::address::LAN_ONLY)
@@ -862,7 +861,7 @@ impl Inviter {
         }
         self.stats.by_address += 1;
         self.notices.push(joining_by_address(peer));
-        self.join = Some(Join::new(peer, pe_world::perm::EDIT, Some(pin), now));
+        self.join = Some(Join::new(peer, Role::Joiner.perms(), Some(pin), now));
         self.welcome(peer, now);
         true
     }
@@ -1417,7 +1416,7 @@ mod tests {
         assert_ne!(failed.id, [4; 8]);
         assert_eq!(failed.pin, Some(Pin { epoch: 0, members: pe_agree::core::members_hash(LINE, 0, &[A]).0 }));
         let notices = inv.take_notices();
-        assert!(notices.iter().any(|n| n.contains("join failed") && n.contains(&failed.encode())), "{notices:?}");
+        assert!(!notices.iter().any(|n| n.contains(&failed.encode())), "no friend code on the console: {notices:?}");
         for k in [c, B] {
             assert!(inv.on_join_request(k, &[4; 8], None, &[A], 0, T0));
             assert_eq!(inv.take_acts(), vec![Act::Refuse(k, refusal(INVITE_USED))], "the failed join's id is dead");
@@ -1437,7 +1436,7 @@ mod tests {
         let fresh = inv.invite().clone();
         assert_ne!(fresh.id, failed.id);
         assert_eq!(fresh.pin, Some(Pin { epoch: 1, members: pe_agree::core::members_hash(LINE, 1, &[A, c]).0 }));
-        assert!(inv.take_notices().iter().any(|n| n.contains(&fresh.encode())), "the console shows the fresh one");
+        assert!(!inv.take_notices().iter().any(|n| n.contains(&fresh.encode())), "no friend code on the console");
         inv.join = None;
         let _ = inv.take_acts();
         assert!(inv.on_join_request(d, &failed.id, None, &[A, c], 1, T0));
@@ -1448,11 +1447,11 @@ mod tests {
     }
 
     /// Join by address (M2, `crate::address`): a hello carrying a live ticket of a visible session's card starts the
-    /// join at once (C14), and its `Admit` makes B a Guest, EDIT only (B4). It is refused, saying why, from an address
-    /// the visibility doesn't take, once MAX_PLAYERS are in (B5), or while Invite-only; a ticket from no card of this
+    /// join at once (C14), and its `Admit` makes B an admin, as every joiner (11-29). It is refused, saying why, from an address
+    /// the visibility doesn't take, once MAX_PLAYERS are in (B5), or while Closed; a ticket from no card of this
     /// session's is the old path's (another invite's id).
     #[test]
-    fn a_hello_with_a_live_ticket_joins_by_address_as_a_guest() {
+    fn a_hello_with_a_live_ticket_joins_by_address_as_an_admin() {
         use pe_world::components::Visibility;
         let lan: Option<std::net::SocketAddr> = Some("192.168.1.20:24642".parse().unwrap());
         let seed = [7; 32];
@@ -1479,8 +1478,8 @@ mod tests {
         let entry = inv.take_entry(&[], false, T0).expect("the Admit");
         assert_eq!(
             Admit::decode(&entry),
-            Some(Some(Admit::new(B, pe_world::perm::EDIT))),
-            "a Guest: no ADMIN, no AGENT"
+            Some(Some(Admit::new(B, pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT))),
+            "an admin who may edit and act through an agent"
         );
         // From the Internet at LAN and VPN: refused.
         let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
@@ -1495,9 +1494,9 @@ mod tests {
         let (mut inv, ticket) = with_card(Visibility::Internet, &[me]);
         assert!(inv.on_join_request(B, &ticket.unwrap(), None, &[me], 0, T0));
         assert_eq!(inv.take_acts(), vec![Act::Welcome(B)]);
-        // The admin turned it Invite-only since the last card: judged on the visibility read at the request (L2).
+        // The admin closed it since the last card: judged on the visibility read at the request (L2).
         let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
-        inv.note_visibility(Visibility::InviteOnly);
+        inv.note_visibility(Visibility::Closed);
         assert!(inv.on_join_request(B, &ticket.unwrap(), lan, &[me], 0, T0));
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(&stale_invite(me)))], "no ticket is taken then");
         // Two players already: a third is welcomed (n >= 3). MAX_PLAYERS already: full (B5).
@@ -1510,8 +1509,8 @@ mod tests {
         let (mut inv, ticket) = with_card(Visibility::Internet, &full);
         assert!(inv.on_join_request(B, &ticket.unwrap(), lan, &full, 1, T0));
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::FULL))]);
-        // Invite-only: no card, no ticket taken; a token nobody issued is another invite's id, refused as before.
-        let (mut inv, ticket) = with_card(Visibility::InviteOnly, &[me]);
+        // Closed: no card, no ticket taken; a token nobody issued is another invite's id, refused as before.
+        let (mut inv, ticket) = with_card(Visibility::Closed, &[me]);
         assert_eq!(ticket, None);
         assert!(inv.on_join_request(B, &[9; 8], lan, &[me], 0, T0));
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(&stale_invite(me)))]);
@@ -1683,10 +1682,9 @@ mod tests {
             acts.iter().any(|a| matches!(a, Act::Refuse(k, r) if *k == B && r.detail.contains(&couldnt_build(&label)))),
             "B is told why: {acts:?}"
         );
-        // A's console says why, then (the invite was bound to B, whose join failed before its `Admit`) the fresh invite.
+        // A's console says why (and prints no friend code since 11-29).
         let notices = inv.take_notices();
-        assert_eq!(notices[0], couldnt_join(B, &couldnt_build(&label)));
-        assert!(notices.len() == 2 && notices[1].contains(&inv.invite().encode()), "{notices:?}");
+        assert_eq!(notices, [couldnt_join(B, &couldnt_build(&label))]);
         assert_eq!(inv.stats.admitted, 0);
     }
 

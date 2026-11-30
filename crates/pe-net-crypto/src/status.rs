@@ -36,7 +36,7 @@ pub const MAX_BUILD: usize = 64;
 /// The longest "why not joinable".
 pub const MAX_WHY: usize = 120;
 
-/// Who may join by address (app.md; C12). An Invite-only session answers no query, so it has no card.
+/// Who may join by address (app.md; C12). A Closed session answers no query, so it has no card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     /// Private and local addresses: RFC 1918, link-local, IPv6 ULA, and the CGNAT block (RFC 6598), where Tailscale puts its

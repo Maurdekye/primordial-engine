@@ -808,10 +808,10 @@ pub trait WorldFacts {
     fn verified_cut(&self) -> Option<CutRef>;
     /// Who may join by address (M2), and the world's admins (permission bit ADMIN), from the AGREED world (the state at
     /// Cv, pe-diverge's verified cut), never the predicted one: a predicted edit that agreement later voids must not
-    /// open the session even for a moment (@design-reviewer's M1 on f4ac4171). Invite-only and none when there is no
+    /// open the session even for a moment (@design-reviewer's M1 on f4ac4171). Closed and none when there is no
     /// agreed world yet.
     fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
-        (pe_world::components::Visibility::InviteOnly, Vec::new())
+        (pe_world::components::Visibility::Closed, Vec::new())
     }
 }
 
@@ -850,7 +850,7 @@ impl WorldFacts for ReplicaFacts<'_> {
             Some(s) => {
                 (s.visibility(), s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect())
             }
-            None => (pe_world::components::Visibility::InviteOnly, Vec::new()),
+            None => (pe_world::components::Visibility::Closed, Vec::new()),
         }
     }
 }

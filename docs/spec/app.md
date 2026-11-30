@@ -526,8 +526,11 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   (@world-chunks 3c44d34d). The world's root covers the same bits, so it needs no field of its own and no place in
   the consensus hash. A prints an invite: its key and addresses, the invite's id and expiry (pe-net-crypto's
   `Invite`), and the epoch it is made in with a hash of that epoch's sorted members, which B checks E's certificate
-  against (agreement.md 8). A reads B's reply code on standard input, as before.
-- **B** (`--join <invite>`) prints its reply code for A and dials. Its hello carries the build id, which now also
+  against (agreement.md 8). A reads B's reply code on standard input, as before. [Historical since 11-29 (4.3, "Join
+  by address is the only way in"): A prints no invite and reads no reply code; the invite is made and kept inside,
+  and a joiner gets it from A's status card.]
+- **B** (`--join <invite>`) prints its reply code for A and dials. [Historical since 11-29: `--join` takes an address;
+  B asks A for its status card (`address::resolve`), takes the invite from it and dials, with no reply code.] Its hello carries the build id, which now also
   names pe-agree's consensus hash (net.rs `build_id`; the crate's version alone doesn't change between commits). So
   equal build ids mean equal consensus settings, and a member with other settings is closed at the hello
   (`CloseCode::Build`), before any `Admit` exists.
@@ -970,7 +973,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   - **The joiner's reply code** is no longer printed or saved: the invite alone lets the joiner in.
 - **The relaunch, the fallback** (`PE_MENU_RELAUNCH=1`): **New session** and **Join a session** ask for a relaunch
   and quit, as before the in-game sessions. The relaunch starts pe-app again
-  with this run's arguments, the session flags replaced (`--open`, or `--join <invite>`), at the very end of the old
+  with this run's arguments, the session flags replaced (`--open`, or `--join <address>` since 11-29; it was
+  `--join <invite>`), at the very end of the old
   run, after the graceful leave, after VR has shut down and the port is closed (Fable's condition 3). `--log`'s file
   and the files `PE_CUT_LOG` and `PE_TICK_TRACE` name are renamed with `-r<unix seconds>`, so no log is overwritten.
   Everything from `--agent` on is the agent's command and is copied through unchanged, after the session flags.
@@ -986,12 +990,11 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   headset shows the runtime's own screen meanwhile. When VR then doesn't start, or its session ends, it tries again
   every 5 s for 3 minutes, a console line each time, before the desktop (@coordinator-opus).
 - **The panel** (plain, the coordinator's working default): the title, one button per row, then status lines.
-  - The opener: **Invite a friend**, **Join a session**, **New session**; its status gives the invite's minutes
-    left, says it has expired and New session makes another, or says why no friend can use it now (full, or a
-    player's join holds it; joins at n >= 3, above). (Paste reply is the console's alone since
-    invite-only; the menu's press still works, for the fallback.)
+  - The opener: **New session**; its status says "Your session" (or the built-ins note) and who may join, "Who may
+    join: LAN and VPN (join at this machine's address)" (since 11-29: Invite a friend, Join a session and Paste reply
+    went with the friend codes, 4.3; joining is on the Sessions page, 4.4).
   - A joiner: **Leave (back to my own session)**; "In someone else's session".
-  - Alone: **New session**, **Join a session**.
+  - Alone: **New session**.
   - A member's link (section 4, step 3): the latest "dropped" or "can't rejoin" note goes under the status, in every
     role, in short lines of its own that fit a panel row (34 characters; the console's lines would be cut before
     their instruction, @xr-eng). Once a link closed, the opener's **New session** comes first, and its Invite button
@@ -1016,7 +1019,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   run, since on Linux the copying process serves it. A paste looks for the code by its prefix (`pe1:` an invite,
   `pe1r:` a reply code): the first word on the clipboard that starts with it, else in `friend-test/paste.txt`'s lines,
   newest first. So the file still works while the clipboard holds another program's text, and a code inside a
-  sentence is found (@design-reviewer's L1, @api-eng's 3).
+  sentence is found (@design-reviewer's L1, @api-eng's 3). [Historical since 11-29: the menu copies and pastes no
+  codes; the Sessions page's address field has its own Paste button.]
 - **Opening and closing:** a controller's menu button (xr.md 5.7), the wrist button, or the window's Tab key toggles
   it. Opening places it again ahead of the head along its level forward and a little below, facing the head (times
   the rig's scale); it stays there until closed, or until the head is more than 1 m from where it was at the
@@ -1161,20 +1165,42 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
 
 ### 4.3 Join by address (M2)
 
+**Join by address is the only way in** (the user, 2026-11-29 22:55Z: "also remove the friend codes,
+theyre irrelevant; make joining by address tye exclusive method for now to simplify things"; it supersedes the 11-26
+invite-only rulings "for now"; @ticket:primordial-engine/join-by-address-only-phase-1-v0-1-2-kit-remove-f). Phase 1
+(the v0.1.2 kit) removed the friend codes from every surface: the menu's Invite a friend, Paste reply and Join a
+session, the console's printed invite, `join pe1:…` and reply-code input, and `--join <invite>` (`--join <address>`
+now). The invite types stay inside pe-app and pe-net, as the join's descriptor (a card becomes one, `StatusCard::invite`)
+and for the two-machine tests' pairs, until phase 2 removes the rest. Where this section and 4's "Joining from a cut"
+still speak of pasted invites and reply codes, read them as the card's invite, fetched from the address. Since
+there's no one-time secret, anyone who can reach UDP 24642 on the network the level takes can join, and there is no
+ban list yet.
+
 The user's M2 menu ("a minecraft style server browser, where you can enter an ip address and see a
 joinable server. no more join codes"), with U4 (manual IP, favourites and LAN only), C12-C14 and
 @coordinator-opus's B1-B7, on @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib
 (`crate::address`; transport.md 6.8). Players see "domain".
-- **Who may join** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), Invite only,
-  LAN and VPN, or Internet. Default Invite only. Any admin changes it with an ordinary edit, and every member takes it
-  at that edit's frame; pe-world refuses a Guest's change, a value no level names, and a second Access row. The
-  console's `visibility` says it, and `visibility invite|lan|internet` changes it (`address::AccessEdit`, through
-  pe-api as this machine's member, off the console's thread). A world without the row (the ball pit) is Invite only.
+- **Who may join** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), Closed
+  (nobody can join; it was Invite only), LAN and VPN, or Internet. Every preset starts it at **LAN and VPN** (the
+  user's 2a, 11-29; plane version 6, home and tower 2, the ball pit 2, its settings root added last so no ball's id
+  moves), and Closed stays as the way to lock the
+  door (the user's 1a). Any admin changes it with an ordinary edit, and every member takes it at that edit's frame;
+  pe-world refuses a non-admin's change, a value no level names, and a second Access row. The console's `visibility`
+  says it, and `visibility closed|lan|internet` changes it (`address::AccessEdit`, through pe-api as this machine's
+  member, off the console's thread). A world without the row is Closed.
+- **The host's choice carries over** (the bug of 11-29: it reset on every domain change): each change that applies
+  is this machine's own choice, kept in `who-may-join.txt` beside the identity (`address::load_carried`; LAN and VPN
+  until it makes one). Every session this machine opens takes it as its first admin edit when the world's level
+  differs (`address::carry_over`); a joiner takes the session as its opener set it, and applies no carried choice
+  there. A joiner is an admin, so it may change the level too: the change is the domain's, for every member, and, like
+  any change made on this machine, it also becomes this machine's carried choice for the domains it opens later
+  (xr-eng's N3: accepted as is). The Sessions page says the level
+  on the opener's status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
 - **The opener's card** (`address::Opener`, inside the inviter): once a second the hook reads the present world's
   visibility and admins. While the world is visible, it sets pe-net's status card (transport.md 6.8), signed with this
   machine's key: the label, the admins, the players and the most it takes, the build, the visibility, whether a join is
   taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any of that
-  changes, and at least every 30 s. Invite only clears it, so nothing answers. pe-net answers only sources the
+  changes, and at least every 30 s. Closed clears it, so nothing answers. pe-net answers only sources the
   visibility takes.
 - **The ticket** (B6): 8 random bytes, replaced every 60 s, each taken for 2 minutes (the newest two). A join by address
   carries it as its hello's token, as an invite's id: the card is an invite you fetch instead of paste.
@@ -1183,17 +1209,18 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   hello's connection completed its handshake from (`JoinRequest.from`, transport.md 6.8; none after a migration counts
   as no address) and fewer than two players are in. Until S1's joins at n >= 3, two
   players make the card say "full" and refuse the hello. The join then runs as an invite's (4, "Joining from a
-  cut", and its joiner builds the world's scripts first, as 4 says), against the pin of the session as it was when it started, and its `Admit` makes the joiner a **Guest**: EDIT
-  only, no ADMIN, no AGENT (an admin may grant more). A refusal says why to both players: "this domain takes joins from
-  its LAN and VPN only", "full: more players come in a later version", "this domain no longer takes joins by address".
-  Invites keep working beside it, and their joiners are admins as before.
+  cut", and its joiner builds the world's scripts first, as 4 says), against the pin of the session as it was when it
+  started, and its `Admit` makes the joiner an **admin** who may edit and act through an agent (the user's
+  ruling "by default all players in a session are admins", ruled for join by address on 11-29; B4's Guest went
+  with the invites). A refusal says why to both players: "this domain takes joins from its LAN and VPN only", "full:
+  …", "this domain is closed: nobody can join it now".
 - **Joining by address** (`Want::JoinAddress`; the console's `join <address>`, the Sessions page later): the manager asks
   the address for its card first, from a socket of its own, while the running session goes on: three queries 0.6 s
   apart within 2 s. Then it checks the card's signature (pe-net-crypto `StatusCard::verify`), the build against this
   one's, "not joinable", the ticket's expiry, a favourite's saved key if one was given, and that the card isn't this
   machine's own. Only then does it leave the session and join, dialling the address it asked (not the reply's source)
   with the card's invite. A failure leaves this machine where it was, with the reason on the menu ("Couldn't join:
-  nothing answered at 192.168.1.20:24642: the domain may be closed, Invite-only, or behind a firewall"). An address
+  nothing answered at 192.168.1.20:24642: the domain may be closed or behind a firewall"). An address
   is `host`, `host:port`, `[v6]` or `[v6]:port`; the port is 24642 when none is given, and a name is looked up.
 - **`status <address>`** on the console says what a card holds: the label, the visibility, the players, the admins,
   the round trip, and whether it can be joined.
@@ -1216,10 +1243,9 @@ The Gnomon's Sessions section (@gnosarium-ux's dash, the user's pick D) becomes 
 (U4: manual IP, favourites and LAN; @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib). The
 page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, in the dash's gold-line look), fed by
 `crate::browse` and `crate::sessions_page`; gnomon.rs is untouched.
-- **This domain:** who may join (Invite only · LAN · Internet, the current one marked; a press is an admin's edit,
-  4.3, and its result shows under it, "only an admin can change it" for a Guest), then the plain page's own buttons
-  and lines (Invite a friend with its minutes left, Join with a pasted invite, New session, Cancel during a swap),
-  three to a row.
+- **This domain:** who may join (Closed · LAN · Internet, the current one marked; a press is an admin's edit,
+  4.3, and its result shows under it), then the plain page's own buttons and lines (New session, Cancel during a
+  swap, and the status lines with who may join), three to a row.
 - **Favourites:** each saved domain with its live status: label, players of the most it takes, ping (in buckets: under
   10, 10-50, 50-150, over 150 ms, so a round whose pings moved a little draws nothing new), and why it can't be joined
   if so ("no answer", "full: …", "it runs another build"). Join and Forget. A favourite added by address is pinned on

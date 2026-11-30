@@ -13,7 +13,7 @@
 //!   [`MAX_REPLY`], smaller. Replies are rate-limited per source prefix and in total ([`Limiter`]).
 //! - **A nonce** in each query, echoed by the reply: the asker matches replies to its queries and times them (the
 //!   ping), and an off-path sender can't answer a query it didn't see.
-//! - **Unset, nothing answers** (B7): an Invite-only session drops every query, so a scan can't find it by this
+//! - **Unset, nothing answers** (B7): a Closed session drops every query, so a scan can't find it by this
 //!   query. (A QUIC Initial still draws a handshake from any listening endpoint; that is not hidden.)
 
 use std::collections::HashMap;

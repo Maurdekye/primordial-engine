@@ -7,7 +7,7 @@ The Windows side of the friend test: this PC opens the session in VR, and the fr
 1. **The headset's OpenXR runtime** is the active one (SteamVR, Virtual Desktop or the Oculus app). The first lines
    `run-windows.ps1` prints show which one it found.
 2. **The firewall:** on the first run, Windows asks whether Primordial Engine may use the network. Allow it for
-   the network type the launcher names (Private or Public) **before** putting the headset on. If you missed it, the friend's join times out: Windows
+   the network type the launcher names (Private or Public) **before** putting the headset on. If you missed it, the friend's join says nothing answered: Windows
    Security, then Firewall & network protection, then "Allow an app through firewall". The launcher says so
    on every run while no allow rule for its `pe-app.exe` exists, or while a block rule does, and names your
    network's type (Private or Public). Each new kit's `pe-app.exe` is a new program to Windows, so it asks again.
@@ -27,19 +27,21 @@ In PowerShell, in this folder:
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ```
 
-It opens a session of your own on the flat plane, in VR, with the menu open. In the menu, **Invite a friend** copies
-the invite (also saved to a file, and printed); send it to the friend. The invite lets them in by itself, for one
-player and for 60 minutes: you'll see "<player> is joining with your invite…" and then "<player> joined the
-session." in this window and in VR. The spawn panel beside the menu makes boxes, spheres, capsules and stacks.
+It opens a session of your own on the flat plane, in VR, with the menu open. There are no invite codes any more:
+the friend joins by this PC's **address**. Over Tailscale that's this PC's tailnet IP (`tailscale ip -4` prints it;
+it starts `100.`), and the port is 24642. You'll see "<player> is joining by your address…" and then "<player> joined
+the session." in this window and in VR. The spawn panel beside the menu makes boxes, spheres, capsules and stacks.
 
-If the friend runs an older build and sends a reply code (`pe1r:`), paste it into this window and press Enter.
+Who may join is on the menu's **Sessions** page: a new domain starts at **LAN and VPN** (Tailscale counts), and this
+PC keeps your last choice for every domain it opens. **Closed** means nobody can join. Anyone who can reach this PC's
+address on the network it allows can join, and every player who joins is an admin.
 
 The left controller's menu button opens and closes the menu. **Quit** in the menu asks once more before it quits, or
 type `quit` in this window. After **New session** or **Join** in the menu, the program restarts itself, and this
 window stays until the last run ends.
 
-Other ways: `-Window` (the desktop window, no VR), `-Headless` (no window, a check), `-Join '<invite>'` (join
-someone else's session). Any other pe-app option passes through.
+Other ways: `-Window` (the desktop window, no VR), `-Headless` (no window, a check), `-Join <address>` (join
+someone else's session at that address, an IP or a name). Any other pe-app option passes through.
 
 ## Known limits
 

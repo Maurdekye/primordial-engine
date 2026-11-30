@@ -57,6 +57,10 @@ fn the_pit_has_its_named_objects_and_no_hands() {
     let floor = find(&w, names::FLOOR).unwrap();
     assert_eq!(w.store().get::<Body>(floor).unwrap().kind, body_kind::STATIC);
     assert_eq!(ball_pit_with(1, BlobStore::default(), origin(), 3).snapshot(Frame(0)).children(root).len(), 9);
+    // Who may join by address, on a root of its own: LAN and VPN (the user's 2a), so a pit can be joined.
+    let settings = find(&w, names::SETTINGS).expect("the pit's settings root");
+    assert_eq!(w.store().parent(settings), None);
+    assert_eq!(w.visibility(), pe_world::components::Visibility::Lan);
 }
 
 #[test]
@@ -70,8 +74,9 @@ fn the_pit_is_made_by_an_ordinary_edit_from_world_logic() {
     // Logic held `EDIT` only while the preset applied.
     assert!(!w.permits(MemberKey::LOGIC, perm::EDIT));
     assert_eq!(w.frame(), Frame(0));
-    // Every object of the pit has a simulation size (3.5): root, floor, four walls, lamp and the balls.
-    assert_eq!(w.store().iter::<SimSize>().count(), 7 + BALLS);
+    // Every object of the pit has a simulation size (3.5): root, floor, four walls, lamp, the balls and the
+    // `World settings` root.
+    assert_eq!(w.store().iter::<SimSize>().count(), 8 + BALLS);
     // The world's physics origin is at the pit.
     assert_eq!(w.settings().origin, origin());
 }
@@ -189,8 +194,9 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // are in the registry's hashed descriptions; and again when the hand row gained its strength (8.1, the tight hold),
     // which changes both hands' rows and the row's hashed description; and again when the config gained item 8, the
     // blob-shapes byte (6.6, @coordinator-opus); and again when the tables node gained the two per-player tables
-    // (logic.md 7.4), empty here.
-    assert_eq!(r.to_string(), "24d3057af29493ffc3495169355e4a181ace9d01218a686187ed241d60aef283");
+    // (logic.md 7.4), empty here; and again when the pit gained its `World settings` root with the `Access` row (pit
+    // version 2, 11-30; regenerated on Windows only, not re-run under WSL).
+    assert_eq!(r.to_string(), "e66d3a247a2a03c9d4d078ef543fa35b9ac5836b1da19c80724e09276600bb76");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

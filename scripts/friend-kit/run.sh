@@ -2,7 +2,7 @@
 # Starts Primordial Engine in VR for the friend test, and records this machine's VR setup beside its logs.
 #
 #   ./run.sh                      VR, a world of your own on the flat plane (with the spawn panel)
-#   ./run.sh --join <invite>      VR, joining the invite you were sent (it prints a reply code to send back)
+#   ./run.sh --join <address>     VR, joining the domain at that address (an IP or a name; port 24642 by default)
 #   ./run.sh --headless ...       no window and no VR (for a check without the headset)
 #
 # Any other pe-app option passes through. Each run's logs go to ~/pe-friend-test/logs/<time>/; send them with

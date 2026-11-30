@@ -5,11 +5,11 @@
 //! paste. A joiner queries the address, checks the card, turns it into today's [`Invite`] and joins as by invite.
 //!
 //! - **The opener's side** ([`Opener`]): once a second it reads the world's visibility and admins, and sets pe-net's
-//!   card when anything in it changed, or every [`REISSUE`]; an Invite-only world clears it, so nothing answers (B7).
+//!   card when anything in it changed, or every [`REISSUE`]; a Closed world clears it, so nothing answers (B7).
 //!   The card's **ticket** (B6) is the invite id a join by address carries in its hello: a fresh one every
 //!   [`TICKET_EVERY`], each taken for [`TICKET_VALID`], so a card more than 2 minutes old can't start a join.
 //! - **Who is let in** (`crate::join`'s `Inviter`): a hello with a live ticket, from an address the visibility takes
-//!   (`Visibility::admits`, "LAN and VPN" or any), as a Guest (EDIT only, B4), at once (C14). A session with
+//!   (`Visibility::admits`, "LAN and VPN" or any), as an admin (the user's ruling, 11-29), at once (C14). A session with
 //!   [`MAX_PLAYERS`] says "full" in its card and refuses (B5; two until joins at n >= 3).
 //! - **The joiner's side** ([`query`], [`resolve`]): from a socket of its own (no session needed), up to three
 //!   queries [`RETRY`] apart within [`T_STATUS_WAIT`]; then the card's signature, its build against this one's, its
@@ -49,14 +49,14 @@ pub const FULL: &str = "full: 8 players is the most a domain takes";
 /// The card's "not joinable" while a join is in flight (one at a time).
 pub const JOINING: &str = "a player is joining: try again in a moment";
 /// Why a join by address is refused when the world isn't visible any more.
-pub const NOT_OPEN: &str = "this domain no longer takes joins by address: ask for an invite";
+pub const NOT_OPEN: &str = "this domain is closed: nobody can join it now";
 /// Why a join by address from outside the LAN is refused at "LAN and VPN".
 pub const LAN_ONLY: &str = "this domain takes joins from its LAN and VPN only";
 
-/// The card's visibility for the world's; `None` for Invite-only, which has no card.
+/// The card's visibility for the world's; `None` for Closed, which has no card.
 pub fn card_visibility(v: Visibility) -> Option<CardVisibility> {
     match v {
-        Visibility::InviteOnly => None,
+        Visibility::Closed => None,
         Visibility::Lan => Some(CardVisibility::Lan),
         Visibility::Internet => Some(CardVisibility::Internet),
     }
@@ -128,7 +128,7 @@ impl Opener {
             build,
             tickets: Vec::new(),
             last: None,
-            visibility: Visibility::InviteOnly,
+            visibility: Visibility::Closed,
             next_tick: None,
             cards: 0,
             cleared: 0,
@@ -152,7 +152,7 @@ impl Opener {
 
     /// Whether `token` is a ticket this opener issued within [`TICKET_VALID`], while the world is visible.
     pub fn takes(&self, token: &[u8], now_unix_s: u64) -> bool {
-        self.visibility != Visibility::InviteOnly && self.takes_token(token, now_unix_s)
+        self.visibility != Visibility::Closed && self.takes_token(token, now_unix_s)
     }
 
     /// Whether `token` is one of this opener's live tickets, whatever the visibility (the hook then reads the agreed
@@ -171,7 +171,7 @@ impl Opener {
         Pin { epoch, members: pe_agree::core::members_hash(self.line, epoch, members).0 }
     }
 
-    /// Once a second: the card pe-net is to answer with, if it changed. `Some(None)` clears it (Invite-only);
+    /// Once a second: the card pe-net is to answer with, if it changed. `Some(None)` clears it (Closed);
     /// `Some(Some(bytes))` sets a new one; `None` leaves pe-net's as it is.
     pub fn tick(&mut self, now: HostTime, now_unix_s: u64, facts: Facts) -> Option<Option<Vec<u8>>> {
         self.next_tick = Some(now.plus(Duration::from_secs(1)));
@@ -271,11 +271,17 @@ impl Target {
     pub fn lookup(&self) -> Result<SocketAddr, String> {
         match self {
             Target::At(a) => Ok(*a),
-            Target::Name(n) => n
-                .to_socket_addrs()
-                .map_err(|e| format!("couldn't find `{n}`: {e}"))?
-                .next()
-                .ok_or_else(|| format!("couldn't find `{n}`")),
+            // IPv4 first: hosts listen on IPv4, and a LAN name often resolves to an IPv6 or link-local address
+            // first (LLMNR, mDNS), which nothing serves.
+            Target::Name(n) => {
+                let all: Vec<SocketAddr> =
+                    n.to_socket_addrs().map_err(|e| format!("couldn't find `{n}`: {e}"))?.collect();
+                all.iter()
+                    .find(|a| a.is_ipv4())
+                    .or_else(|| all.first())
+                    .copied()
+                    .ok_or_else(|| format!("couldn't find `{n}`"))
+            }
         }
     }
 }
@@ -373,7 +379,7 @@ pub fn query(addr: SocketAddr, wait: Duration) -> Result<Found, String> {
         }
     }
     Err(format!(
-        "nothing answered at {addr}: the domain may be closed, Invite-only, or behind a firewall (its port is {})",
+        "nothing answered at {addr}: the domain may be closed or behind a firewall (its port is {})",
         addr.port()
     ))
 }
@@ -431,6 +437,80 @@ pub const ACCESS_READ_EVERY: Duration = Duration::from_millis(500);
 
 static ACCESS: Mutex<Option<Arc<AccessEdit>>> = Mutex::new(None);
 
+/// The file beside the identity that keeps this machine's own choice of who may join: `closed`, `lan` or `internet`.
+pub const CARRIED_FILE: &str = "who-may-join.txt";
+
+/// This machine's own last choice of who may join, and the file it lives in: `None` until [`load_carried`] (a test
+/// process never loads one, so nothing it sets carries over into another test's session).
+static CARRIED: Mutex<Option<(Visibility, std::path::PathBuf)>> = Mutex::new(None);
+
+/// Load this machine's choice of who may join from `dir`'s [`CARRIED_FILE`] (the user's bug, 11-29: the choice reset
+/// on every domain change). Without the file, or with text no level names, it is LAN and VPN, as a new world starts
+/// (the user's 2a). From now on every change that applies is written back, and every session this machine opens takes
+/// it ([`carry_over`]).
+pub fn load_carried(dir: &std::path::Path) -> Visibility {
+    let path = dir.join(CARRIED_FILE);
+    let v = read_carried(&path);
+    *CARRIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, path));
+    v
+}
+
+/// The choice `path` holds: LAN and VPN without the file or with text no level names.
+fn read_carried(path: &std::path::Path) -> Visibility {
+    std::fs::read_to_string(path).ok().and_then(|t| Visibility::parse(&t)).unwrap_or(Visibility::Lan)
+}
+
+/// This machine's carried choice, once [`load_carried`] ran.
+pub fn carried() -> Option<Visibility> {
+    CARRIED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(v, _)| *v)
+}
+
+/// Remember `v` as this machine's choice, if a choice was loaded: in memory, and in its file (a failed write is said
+/// and the choice still holds for this run).
+fn remember(v: Visibility) {
+    let mut c = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((now, path)) = c.as_mut() else { return };
+    if *now == v {
+        return;
+    }
+    *now = v;
+    if let Err(e) = std::fs::write(&*path, format!("{}\n", v.as_str())) {
+        crate::err!("address: who may join is {}, but {} wasn't written: {e}", v.label(), path.display());
+    }
+}
+
+/// A session this machine opened takes its carried choice (the user's bug, 11-29): one admin edit, as a press on the
+/// dash would make, when the world's own level differs. On a thread of its own: the world is read until pe-api
+/// answers, for up to [`ACCESS_RETRY`] (a session just opened may not answer at once), so a world that has no Access
+/// row is left as it is. Nothing without a loaded choice.
+pub fn carry_over(access: &Arc<AccessEdit>) {
+    let Some(v) = carried() else { return };
+    let access = access.clone();
+    let spawned = std::thread::Builder::new().name("pe-access-carry".into()).spawn(move || {
+        let end = Instant::now() + ACCESS_RETRY;
+        loop {
+            match access.now() {
+                Ok(now) => {
+                    if let Some(v) = carry_to(v, now) {
+                        access.set(v);
+                    }
+                    return;
+                }
+                Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => return crate::err!("address: who may join stays as the world has it ({e})"),
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        crate::err!("address: the carried who-may-join didn't start ({e})");
+    }
+}
+
+/// The edit [`carry_over`] makes: the carried choice, where the world's level `now` differs.
+fn carry_to(carried: Visibility, now: Visibility) -> Option<Visibility> {
+    (now != carried).then_some(carried)
+}
+
 /// The session's handle over `api`, as `member`, installed in place of any before.
 pub fn install_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
     let a = Arc::new(AccessEdit {
@@ -465,7 +545,7 @@ pub fn visibility_tx(v: Visibility) -> Transaction {
 }
 
 impl AccessEdit {
-    /// The world's visibility now, from pe-api; an error when the world has no Access row (the ball pit).
+    /// The world's visibility now, from pe-api; an error when the world has no Access row.
     pub fn now(&self) -> Result<Visibility, String> {
         let q: Query = serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": ["Access"]}))
             .expect("a query");
@@ -476,7 +556,7 @@ impl AccessEdit {
             .and_then(|v| v["objects"][0]["components"]["Access"]["visibility"].as_u64())
             .and_then(|c| u32::try_from(c).ok())
             .and_then(Visibility::of_code)
-            .ok_or_else(|| "this world has no Access row: who may join is fixed at Invite only".into())
+            .ok_or_else(|| "this world has no Access row: who may join is fixed at Closed".into())
     }
 
     /// [`AccessEdit::now`], read again at most every [`ACCESS_READ_EVERY`] (the page asks each frame); `None` without
@@ -514,6 +594,7 @@ impl AccessEdit {
             };
             let said = match outcome {
                 Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
+                    remember(v);
                     format!("Who may join: {} (every member takes it at this change's frame)", v.label())
                 }
                 Ok(o) => match o.refusal {
@@ -540,15 +621,15 @@ impl AccessEdit {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The console's `visibility` (who may join now) and `visibility invite|lan|internet` (a change).
+    /// The console's `visibility` (who may join now) and `visibility closed|lan|internet` (a change).
     pub fn on_command(&self, args: &str) -> Result<String, String> {
         let arg = args.trim();
         if arg.is_empty() {
             return self
                 .now()
-                .map(|v| format!("who may join: {} (`visibility invite|lan|internet` to change it)", v.label()));
+                .map(|v| format!("who may join: {} (`visibility closed|lan|internet` to change it)", v.label()));
         }
-        let v = Visibility::parse(arg).ok_or_else(|| format!("`visibility {arg}`: say invite, lan or internet"))?;
+        let v = Visibility::parse(arg).ok_or_else(|| format!("`visibility {arg}`: say closed, lan or internet"))?;
         self.set(v);
         Ok(format!("visibility {}: queued", v.as_str()))
     }
@@ -573,9 +654,28 @@ mod tests {
     }
 
     #[test]
-    fn invite_only_sets_no_card_and_takes_no_ticket() {
+    fn a_carried_choice_reads_back_and_is_applied_only_where_it_differs() {
+        let dir = std::env::temp_dir().join(format!("pe-app-carried-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CARRIED_FILE);
+        assert_eq!(read_carried(&path), Visibility::Lan, "no file: LAN and VPN, as a new world starts");
+        std::fs::write(&path, "internet\n").unwrap();
+        assert_eq!(read_carried(&path), Visibility::Internet);
+        std::fs::write(&path, "closed").unwrap();
+        assert_eq!(read_carried(&path), Visibility::Closed);
+        std::fs::write(&path, "invite").unwrap();
+        assert_eq!(read_carried(&path), Visibility::Lan, "the old text form names no level now");
+        let _ = std::fs::remove_dir_all(dir);
+        // The session's first edit: only where the world's level differs.
+        assert_eq!(carry_to(Visibility::Internet, Visibility::Lan), Some(Visibility::Internet));
+        assert_eq!(carry_to(Visibility::Closed, Visibility::Lan), Some(Visibility::Closed));
+        assert_eq!(carry_to(Visibility::Lan, Visibility::Lan), None);
+    }
+
+    #[test]
+    fn closed_sets_no_card_and_takes_no_ticket() {
         let (mut o, me) = opener();
-        assert_eq!(o.tick(s(0), 1_000, facts(Visibility::InviteOnly, vec![me])), None);
+        assert_eq!(o.tick(s(0), 1_000, facts(Visibility::Closed, vec![me])), None);
         assert!(!o.takes(&[1; 8], 1_000));
     }
 
@@ -610,7 +710,7 @@ mod tests {
                 .unwrap();
         assert_ne!(rotated.ticket, first.ticket);
         assert!(o.takes(&first.ticket, 1_061) && o.takes(&rotated.ticket, 1_061), "the last two are taken");
-        assert_eq!(o.tick(s(61), 1_061, facts(Visibility::InviteOnly, vec![me])), Some(None), "cleared");
+        assert_eq!(o.tick(s(61), 1_061, facts(Visibility::Closed, vec![me])), Some(None), "cleared");
         assert!(!o.takes(&rotated.ticket, 1_061));
     }
 
@@ -639,7 +739,7 @@ mod tests {
         );
         assert!(!admits(Visibility::Lan, a("8.8.8.8:1")));
         assert!(admits(Visibility::Internet, a("8.8.8.8:1")));
-        assert!(!admits(Visibility::InviteOnly, a("192.168.1.5:1")));
+        assert!(!admits(Visibility::Closed, a("192.168.1.5:1")));
         assert!(admits(Visibility::Internet, None), "at Internet the address doesn't matter");
         assert!(!admits(Visibility::Lan, None), "at LAN it must be a validated LAN address");
     }

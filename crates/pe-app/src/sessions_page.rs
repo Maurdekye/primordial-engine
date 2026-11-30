@@ -6,7 +6,7 @@
 //! - **Ids** are [`BASE`] and up; the menu hands every press of
 //!   one to [`SessionsPage::press`]. A row's buttons carry a **slot** that names its domain (its list and address) for
 //!   the page's life, not its place in the list, so a press after the list moved still names the domain the player
-//!   saw, and a Join's second press joins only that domain (@shader-reviewer's M2 on f4ac4171). The plain page's own buttons (Invite a friend, New session, Cancel) keep the menu's
+//!   saw, and a Join's second press joins only that domain (@shader-reviewer's M2 on f4ac4171). The plain page's own buttons (New session, Cancel) keep the menu's
 //!   ids and actions.
 //! - **Join asks first,** as the menu's Join does: the first press says what happens on its button ("Press again"),
 //!   and only a second press of the same button within 10 s joins.
@@ -53,7 +53,7 @@ pub struct Ctx<'a> {
     /// A swap under way (no joins then), and the last failure.
     pub busy: bool,
     pub failure: Option<String>,
-    /// The plain page's buttons for this session (Invite a friend, New session, Cancel), with their status lines.
+    /// The plain page's buttons for this session (New session, Cancel), with their status lines.
     pub session_buttons: Vec<Button>,
     pub session_lines: Vec<String>,
     pub now_unix: u64,
@@ -198,11 +198,11 @@ impl SessionsPage {
         // This domain: who may join, and the plain page's buttons.
         let mut here = Vec::new();
         if let Some(v) = ctx.visibility {
-            let buttons = [Visibility::InviteOnly, Visibility::Lan, Visibility::Internet]
+            let buttons = [Visibility::Closed, Visibility::Lan, Visibility::Internet]
                 .into_iter()
                 .map(|x| {
                     let label = match x {
-                        Visibility::InviteOnly => "Invite only",
+                        Visibility::Closed => "Closed",
                         Visibility::Lan => "LAN",
                         Visibility::Internet => "Internet",
                     };
@@ -422,12 +422,12 @@ mod tests {
     fn ctx<'a>(l: &'a Listing) -> Ctx<'a> {
         Ctx {
             listing: Some(l),
-            visibility: Some(Visibility::InviteOnly),
+            visibility: Some(Visibility::Closed),
             visibility_status: None,
             busy: false,
             failure: None,
-            session_buttons: vec![Button::new(crate::menu::id::INVITE, "Invite a friend")],
-            session_lines: vec!["Invite: 52 min left".into()],
+            session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
+            session_lines: vec!["Your session".into()],
             now_unix: 1_000,
         }
     }
@@ -490,9 +490,9 @@ mod tests {
         assert!(
             b.contains(&(FAV_JOIN, true)) && b.contains(&(LAN_JOIN + 1, false)) && b.contains(&(LAN_JOIN + 2, true))
         );
-        assert!(b.contains(&(VIS + Visibility::InviteOnly.code(), false)), "the current level isn't pressable");
+        assert!(b.contains(&(VIS + Visibility::Closed.code(), false)), "the current level isn't pressable");
         assert!(b.contains(&(VIS + Visibility::Lan.code(), true)));
-        assert!(b.contains(&(crate::menu::id::INVITE, true)), "the plain page's buttons stay");
+        assert!(b.contains(&(crate::menu::id::NEW_SESSION, true)), "the plain page's buttons stay");
         let busy = Ctx { busy: true, ..ctx(&l) };
         assert!(ids(&p.spec(&busy)).iter().filter(|(id, _)| *id == FAV_JOIN || *id == LAN_JOIN + 2).all(|(_, e)| !e));
         assert_eq!(p.press(VIS + Visibility::Lan.code(), 1_000), Some(Action::SetVisibility(Visibility::Lan)));
@@ -563,7 +563,7 @@ mod tests {
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
         for (id, _) in ids(&s) {
-            assert!(owns(id) != (id == crate::menu::id::INVITE), "{id:#x}");
+            assert!(owns(id) != (id == crate::menu::id::NEW_SESSION), "{id:#x}");
         }
         for b in s.field.unwrap().buttons {
             assert!(owns(b.id));

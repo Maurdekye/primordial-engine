@@ -64,24 +64,28 @@ pub const MAX_DISPLAY_DELAY_MS: u32 = 1_000;
 /// The largest per-world input delay, in frames (the user's cap, 2026-11-29: "no higher than 5 frames").
 pub const MAX_INPUT_DELAY_FRAMES: u8 = 5;
 /// The presets a record may name, and their versions: a change to what `preset::m1_session` builds for one bumps it.
-/// M1's ball pit, and the friend test's flat plane (pe-world `preset::plane_on`), whose record carries no balls.
+/// M1's ball pit, and the friend test's flat plane (pe-world `preset::plane_on`), whose record carries no balls. Pit
+/// 2: a `World settings` root carries an `Access` row at LAN and VPN, so a pit can be joined by address (11-30).
 pub const PRESET: &str = "m1-ball-pit";
-pub const PRESET_VERSION: u32 = 1;
+pub const PRESET_VERSION: u32 = 2;
 pub const PLANE: &str = "plane";
 /// 2: each member gets a player body (world-model.md 8.2, locomotion L2), so a version-1 build can't join a version-2
 /// world, nor the other way round. 3: a `World settings` root carries the world's `Limits` row (world-model.md
 /// 7.1, the friend test 11-27). 4: the movement test course (pe-world `preset::course`) and the 64 m floor. 5: the
 /// heavy templates (`preset::HEAVY`, 11-27, which came without a bump) and the mid-weight ones (`preset::MID`, after the
-/// 11-27 test): new template objects, so a version-4 build's genesis differs (@chunks-reviewer on efedf41d).
-pub const PLANE_VERSION: u32 = 5;
+/// 11-27 test): new template objects, so a version-4 build's genesis differs (@chunks-reviewer on efedf41d). 6: the
+/// `Access` row starts at LAN and VPN, not Closed (join by address only, the user's 2a, 11-29).
+pub const PLANE_VERSION: u32 = 6;
 /// A home domain (pe-world `preset::home`; My Domain, design domain-eng d1): its scenery, then the content the opener
-/// starts it from, which the frame-0 root covers. Its record carries no balls.
+/// starts it from, which the frame-0 root covers. Its record carries no balls. 2: the settings root carries an
+/// `Access` row at LAN and VPN (join by address only, 11-29).
 pub const HOME: &str = "home";
-pub const HOME_VERSION: u32 = 1;
+pub const HOME_VERSION: u32 = 2;
 /// The tower-and-cannon game (pe-world `preset::tower_on`, the user's second test world), with the jenga tower
-/// standing. Its record carries no balls.
+/// standing. Its record carries no balls. 2: the settings root carries an `Access` row at LAN and VPN (join by
+/// address only, 11-29).
 pub const TOWER: &str = "tower";
-pub const TOWER_VERSION: u32 = 1;
+pub const TOWER_VERSION: u32 = 2;
 /// Bounds a record keeps: `decode` refuses bytes past them, and `ball_pit` refuses values past them, so a record A
 /// sends is one B can read.
 const MAX_BUILD: usize = 256;
@@ -387,7 +391,7 @@ impl Genesis {
         Ok(())
     }
 
-    /// The world the record's preset names: the ball pit (`m1-ball-pit` v1) or the plane (`plane` v1, with no balls).
+    /// The world the record's preset names: the ball pit (`m1-ball-pit`) or the plane (`plane`, with no balls), at this build's versions.
     /// Any other name, version, or a plane with balls, is an unknown preset.
     pub fn preset(&self) -> Result<preset::Preset, GenesisError> {
         let p = &self.preset;

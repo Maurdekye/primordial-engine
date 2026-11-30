@@ -1,5 +1,6 @@
-//! M1's demo as the two-process acceptance test (app.md 6). A opens the ball pit headless and alone, and prints an
-//! invite; B joins at the cut that admits it (app.md 4, "Joining from a cut"). Once A's console says B joined, an agent
+//! M1's demo as the two-process acceptance test (app.md 6). A opens the ball pit headless and alone at a loopback
+//! address; B joins by that address at the cut that admits it (app.md 4, "Joining from a cut"; "Join by address", the
+//! only way in). Once A's console says B joined, an agent
 //! on A commits a lamp script through MCP, binds it to the preset's Lamp with the script's `Blink`
 //! and `Glow`, then commits a second version that glows blue instead of warm white. B's own agent watches the Lamp
 //! through B's MCP and finds the first kept frame it glows blue: `F + 2`, where `F` is the activation frame A's `mine`
@@ -51,12 +52,13 @@ fn an_agent_on_a_edits_the_lamp_and_b_sees_it_at_the_agreed_frame() {
     std::fs::create_dir_all(&dir).expect("the demo's folder");
     let until = Instant::now() + LIMIT;
 
-    let (mut a, mut a_in, a_out) = start(&dir, "a", "author", &["--open", "--check-replay"]);
-    let invite = line_after(&a_out, "invite: ", until, &dir);
-    // B joins on the invite alone (invite-only, the user's ruling): no reply code to paste. A's console
-    // names the join as it starts.
-    let (mut b, _b_in, _b_out) = start(&dir, "b", "observer", &["--join", &invite]);
-    line_with(&a_out, " is joining with your invite…", until, &dir);
+    let at = free_address();
+    let (mut a, mut a_in, a_out) = start(&dir, "a", "author", &["--open", "--check-replay", "--listen", &at]);
+    line_with(&a_out, ": open, this machine ", until, &dir);
+    // B joins by A's address alone (the user's ruling, 11-29: no invites), and as an admin. A's console names the
+    // join as it starts.
+    let (mut b, _b_in, _b_out) = start(&dir, "b", "observer", &["--join", &at]);
+    line_with(&a_out, " is joining by your address…", until, &dir);
     // A's agent commits a script only once the join has ended (app.md 4, "A world with scripts: an M1 limit"): a
     // commit before the `Admit` fails the join, and one stamped between it and E leaves E's state holding a version
     // whose archive B's import doesn't carry. A's console says B joined at the new epoch's first final cut, after E.
@@ -249,7 +251,7 @@ async fn call(c: &Client, name: &str, args: Value) -> Result<Value, Value> {
 }
 
 /// Waits until this machine's `session_info` lists both members as here (pe-net's links): A opens alone, and B joins
-/// at a cut on the invite alone (app.md 4, "Joining from a cut"; invite-only).
+/// it by its address at a cut (app.md 4, "Joining from a cut"; "Join by address", the only way in).
 async fn both_here(c: &Client) {
     let until = Instant::now() + Duration::from_secs(60);
     loop {
@@ -412,10 +414,13 @@ impl Drop for Proc {
 fn start(dir: &Path, name: &str, role: &str, args: &[&str]) -> (Proc, ChildStdin, mpsc::Receiver<String>) {
     let me = std::env::current_exe().expect("this test's path");
     let err = std::fs::File::create(dir.join(format!("{name}.err.log"))).expect("a log");
+    // A loopback port of the OS's choosing, unless the caller names one (A, whose address B joins at).
+    let listen: &[&str] = if args.contains(&"--listen") { &[] } else { &["--listen", "127.0.0.1:0"] };
     let mut child = Command::new(env!("CARGO_BIN_EXE_pe-app"))
         .args(["--headless", "--seconds"])
         .arg(RUN_S.to_string())
-        .args(["--listen", "127.0.0.1:0", "--identity"])
+        .args(listen)
+        .arg("--identity")
         .arg(dir.join(format!("{name}.seed")))
         .args(args)
         .args(["--mcp-pipe", "--agent"])
@@ -441,18 +446,11 @@ fn start(dir: &Path, name: &str, role: &str, args: &[&str]) -> (Proc, ChildStdin
     (Proc(child), stdin, rx)
 }
 
-/// The rest of the first output line that starts with `prefix`.
-fn line_after(rx: &mpsc::Receiver<String>, prefix: &str, until: Instant, dir: &Path) -> String {
-    loop {
-        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(l) => {
-                if let Some(rest) = l.strip_prefix(prefix) {
-                    return rest.trim().to_string();
-                }
-            }
-            Err(e) => panic!("no {prefix:?} line ({e})\n{}", logs(dir)),
-        }
-    }
+/// A loopback address with a UDP port free just now, for A to listen at and B to join at by address (app.md, "Join by
+/// address"). Another program could take the port between this and A's bind; A would then fail to open, loudly.
+fn free_address() -> String {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("a free port");
+    format!("127.0.0.1:{}", s.local_addr().expect("its address").port())
 }
 
 /// Waits for an output line holding `text` anywhere: the agent pe-app starts shares its output, so a console line

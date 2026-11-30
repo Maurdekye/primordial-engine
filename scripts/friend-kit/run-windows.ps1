@@ -2,7 +2,7 @@
 # its logs: the Windows side of scripts/friend-kit (friend-test S7; S5's firewall check, @coordinator-opus).
 #
 #   .\run-windows.ps1                    VR, a world of your own on the flat plane (with the spawn panel)
-#   .\run-windows.ps1 -Join '<invite>'   VR, joining an invite (it prints a reply code to send back)
+#   .\run-windows.ps1 -Join <address>   VR, joining the domain at that address (port 24642 by default)
 #   .\run-windows.ps1 -Headless ...      no window and no VR (a check without the headset)
 #   .\run-windows.ps1 -Window            the desktop window, no VR
 #

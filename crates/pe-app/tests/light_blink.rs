@@ -46,11 +46,13 @@ fn an_agent_s_light_blink_runs_on_both_machines_at_the_same_frames() {
     std::fs::create_dir_all(&dir).expect("the test's folder");
     let until = Instant::now() + LIMIT;
 
-    let (mut a, mut a_in, a_out) = start(&dir, "a", "light_agent", "author", &["--open", "--check-replay"]);
-    let invite = line_after(&a_out, "invite: ", until, &dir);
-    // B joins on the invite alone (invite-only, the user's ruling). A's console names the join.
-    let (mut b, _b_in, b_out) = start(&dir, "b", "light_agent", "observer", &["--join", &invite]);
-    line_with(&a_out, " is joining with your invite…", until, &dir);
+    let at = free_address();
+    let (mut a, mut a_in, a_out) =
+        start(&dir, "a", "light_agent", "author", &["--open", "--check-replay", "--listen", &at]);
+    line_with(&a_out, ": open, this machine ", until, &dir);
+    // B joins by A's address alone (the user's ruling, 11-29: no invites). A's console names the join.
+    let (mut b, _b_in, b_out) = start(&dir, "b", "light_agent", "observer", &["--join", &at]);
+    line_with(&a_out, " is joining by your address…", until, &dir);
     // As in the demo test: no script before the join has ended.
     line_with(&a_out, " joined the session.", until, &dir);
     publish(&dir, "joined", "");

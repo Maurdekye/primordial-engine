@@ -380,7 +380,9 @@ pub(super) fn ops(
     ];
     create(ops, Target::New(folder), rows);
     let limits = crate::components::Limits { max_shapes: crate::edit::MAX_SHAPES as u32 };
-    create(ops, Target::Root, vec![row(Transform::at(origin)), name(blobs, used, names::SETTINGS), row(limits)]);
+    let access = crate::components::Access { visibility: crate::components::Visibility::Lan.code() };
+    let settings = vec![row(Transform::at(origin)), name(blobs, used, names::SETTINGS), row(limits), row(access)];
+    create(ops, Target::Root, settings);
 }
 
 /// Where the template folder goes for a world at `origin`.

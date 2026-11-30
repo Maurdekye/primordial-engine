@@ -1,9 +1,9 @@
 //! pe-app's binary (docs/spec/app.md). It runs a world alone: the simulation thread, with the stand-in agreement
 //! (`pe_app::standin`) and pe-replica's replica over M1's ball pit with this machine's member admitted
 //! (`pe_app::world`), drawn in VR, where the member's hands follow the headset's tracking, or in the window on the
-//! main thread. The network, MCP, configuration and invites join as their crates land.
+//! main thread. The network, MCP and configuration join as their crates land.
 //!
-//! `pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] [--advertise <addr>]...
+//! `pe-app [--vr | --headless] [--seconds <n>] [--open | --join <address>] [--listen <addr>] [--advertise <addr>]...
 //! [--identity <path>]`. `--vr` turns VR on, as the configuration will (pe-xr's headset guard): VR opens first, and
 //! pe-app goes to the desktop when VR does not open or when its session ends. `--headless` opens neither a window nor
 //! VR: the world runs, with no hands but scripted ones (`--hands`, scripted.rs), until `--seconds` passes or the console asks to quit (tests, and machines with
@@ -12,10 +12,12 @@
 //!
 //! Without `--open` or `--join`, a run in VR or in a window opens its own session as `--open` does (option D,
 //! app.md 4.1); a headless run, or one with `--alone`, runs the world alone (the headset tests need that). Machines
-//! share one world (app.md 4, "Joining from a cut"; `pe_app::net`): `--open` opens the world alone at once and prints
-//! an invite, and each line on standard input (or the menu's Paste reply) is a joiner's reply code; `--join <invite>` prints this machine's reply code for the
-//! opener, joins at the cut that admits it and imports the world's state there. `--listen` is the UDP address to bind
-//! (default 0.0.0.0:24642, M2's dedicated port), `--advertise` an address the invite or reply names (default: the bound one when it is
+//! share one world (app.md 4, "Joining from a cut"; `pe_app::net`), and joining by address is the only way in (the
+//! user, 2026-11-29): `--open` opens the world alone at once, and the domains this machine opens take joins at its
+//! address as its own last choice of who may join says (`pe_app::address`, LAN and VPN until it makes one); `--join
+//! <address>` (an IP or a name, port 24642 when none is given) asks that address for its domain's status card, joins
+//! at the cut that admits it and imports the world's state there. `--listen` is the UDP address to bind
+//! (default 0.0.0.0:24642, M2's dedicated port), `--advertise` an address the welcome names (default: the bound one when it is
 //! specific; bound to every interface, this machine's tailnet and default-route addresses, `pe_app::net::route_addresses`), and `--identity` this machine's identity file (default: `identity.seed` in the per-user data
 //! folder, `%LOCALAPPDATA%\Primordial Engine` on Windows; made on first use).
 //!
@@ -49,7 +51,6 @@ use pe_app::session::{self, Start, Want};
 use pe_app::vr::{self, XrWait};
 use pe_mcp::auth::Grant;
 use pe_mcp::host::HostOpts;
-use pe_net_crypto::identity::{Invite, Reply};
 use pe_render::desktop_hand::{DesktopHandFeed, DesktopHandSettings};
 use pe_render::desktop_move::DesktopMoveFeed;
 use pe_render::display::DisplaySettings;
@@ -89,7 +90,6 @@ struct MenuSeed {
     role: pe_app::menu::Role,
     files: std::path::PathBuf,
     asker: session::Asker,
-    replies: session::Replies,
     link_notes: pe_app::leave::LinkNotes,
     /// The server browser (M2 F1): favourites.toml in the data folder; this machine's key, whose own domain isn't
     /// listed on the LAN.
@@ -99,8 +99,8 @@ struct MenuSeed {
 
 impl MenuSeed {
     fn ui(self, console: &Arc<Quit>) -> Box<dyn pe_render::menu::Ui> {
-        let host = pe_app::menu::AppHost::new(self.files, None, console.clone())
-            .with_sessions(self.asker, self.replies)
+        let host = pe_app::menu::AppHost::new(self.files, console.clone())
+            .with_sessions(self.asker)
             .with_link_notes(self.link_notes);
         let host = match pe_app::browse::Browser::start(self.data_dir, Some(self.me)) {
             Ok(b) => host.with_browser(Arc::new(b)),
@@ -122,16 +122,10 @@ fn with_fps(menu: Option<Box<dyn pe_render::menu::Ui>>) -> Option<Box<dyn pe_ren
 /// The menu's role for a session's.
 fn menu_role(r: &session::Role) -> pe_app::menu::Role {
     match r {
-        session::Role::Opener { invite, expires_unix_s, .. } => {
-            pe_app::menu::Role::Opener { invite: invite.clone(), expires_unix_s: *expires_unix_s }
-        }
-        session::Role::Joiner { .. } => pe_app::menu::Role::Joiner { reply: String::new() },
+        session::Role::Opener { .. } => pe_app::menu::Role::Opener,
+        session::Role::Joiner { .. } => pe_app::menu::Role::Joiner,
         session::Role::Alone => pe_app::menu::Role::Alone,
     }
-}
-
-fn short(key: [u8; 32]) -> String {
-    key[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A second pe-app on this machine finds the port taken (Fable's condition 4): say so plainly. A relaunched run (the
@@ -163,7 +157,39 @@ fn port_check(listen: std::net::SocketAddr) {
 /// A world shared with other machines (app.md 4): open it alone, or join from an invite.
 enum Shared {
     Open,
-    Join(Invite),
+    /// `--join <address>`: the domain answering there (join by address, the only way in).
+    Join(std::net::SocketAddr),
+}
+
+/// How long a headless `--join` keeps asking its address for a card: the opener of a script's pair may still be
+/// starting.
+const JOIN_RESOLVE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A headless `--join`'s domain: `addr` asked for its status card until one answers that can be joined, or the run
+/// ends with exit code 2 after [`JOIN_RESOLVE_FOR`], as a failed join does.
+fn headless_resolve(addr: std::net::SocketAddr) -> pe_net_crypto::identity::Invite {
+    let end = std::time::Instant::now() + JOIN_RESOLVE_FOR;
+    let mut said = false;
+    loop {
+        match pe_app::address::resolve(addr, None) {
+            Ok((invite, found)) => {
+                pe_app::out!("address: {addr} is {}: joining", found.card.label);
+                return invite;
+            }
+            Err(why) if std::time::Instant::now() >= end => {
+                pe_app::err!("pe-app: the join failed: {why}");
+                std::process::exit(2);
+            }
+            Err(why) => {
+                // The first refusal is said, so the retries' wait isn't silent (xr-eng's N4).
+                if !said {
+                    pe_app::out!("address: {addr}: {why}; trying again for up to {} s", JOIN_RESOLVE_FOR.as_secs());
+                    said = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500))
+            }
+        }
+    }
 }
 
 /// The command line, until configuration lands (app.md 4 step 1).
@@ -250,8 +276,8 @@ fn options() -> Options {
             "--alone" => o.alone = true,
             "--join" => {
                 let text = args.next().unwrap_or_else(|| usage());
-                let invite = Invite::decode(&text).unwrap_or_else(|e| fail(&format!("the invite: {e:?}")));
-                o.shared = Some(Shared::Join(invite));
+                let addr = pe_app::address::parse_address(&text).unwrap_or_else(|e| fail(&format!("--join: {e}")));
+                o.shared = Some(Shared::Join(addr));
             }
             "--listen" => o.listen = args.next().and_then(|a| a.parse().ok()).unwrap_or_else(|| usage()),
             "--advertise" => o.advertise.push(args.next().and_then(|a| a.parse().ok()).unwrap_or_else(|| usage())),
@@ -343,7 +369,7 @@ fn presenter(
 /// A debug build also takes `panic`, which panics this thread: the test of `--log`'s panic path (tests/console_log.rs).
 /// The console's lines, on a thread of its own, for the whole run. A reply code goes to the current opener session's
 /// admission (the hidden fallback); `new`, `join <invite>` and `cancel` ask the session manager (D6), once it runs.
-fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::Asker>>) {
+fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::Asker>>) {
     let read = move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let line = line.trim();
@@ -377,26 +403,16 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                         pe_app::err!("pe-app: they've let this machine in: the join can't be cancelled now");
                     }
                 } else {
+                    // Join by address, the only way in: `join <address>[:port]`, the port 24642 when none is given.
                     let arg = line["join".len()..].trim();
-                    if !arg.starts_with("pe1:") {
-                        // Join by address (M2): `join <address>[:port]`, the port 24642 when none is given.
-                        match pe_app::address::parse_address(arg) {
-                            Ok(a) => {
-                                pe_app::out!("address: asking {a}…");
-                                asker.ask(Want::JoinAddress(a.into(), None));
-                            }
-                            Err(e) => pe_app::err!("pe-app: `join` takes an invite (pe1:…) or an address: {e}"),
+                    // Checked by syntax only: a name is looked up by the session manager, so a slow lookup never
+                    // stalls the console (`quit` included; xr-eng's N2).
+                    match pe_app::address::parse_target(arg) {
+                        Ok(a) => {
+                            pe_app::out!("address: asking {a}…");
+                            asker.ask(Want::JoinAddress(a, None));
                         }
-                        continue;
-                    }
-                    match Invite::decode(arg) {
-                        Ok(i) if i.expiry_unix_s <= unix_now() => {
-                            pe_app::err!("pe-app: that invite has expired: ask for a new one");
-                        }
-                        Ok(i) => {
-                            asker.ask(Want::Join(i));
-                        }
-                        Err(e) => pe_app::err!("pe-app: `join` takes an invite (pe1:…): {e:?}"),
+                        Err(e) => pe_app::err!("pe-app: `join` takes an address: {e}"),
                     }
                 }
                 continue;
@@ -428,7 +444,7 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                 }
                 continue;
             }
-            // Who may join by address (M2, C12): `visibility`, or `visibility invite|lan|internet` (an admin's edit).
+            // Who may join by address (M2, C12): `visibility`, or `visibility closed|lan|internet` (an admin's edit).
             if line == "visibility" || line.starts_with("visibility ") {
                 match pe_app::address::access() {
                     Some(a) => match a.on_command(&line["visibility".len()..]) {
@@ -509,28 +525,17 @@ fn read_console(replies: session::Replies, replay: bool, quit: Arc<Quit>, sessio
                 }
                 continue;
             }
-            let admitting = replies.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let Some(admitting) = admitting else {
-                pe_app::err!(
-                    "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <invite>`, `cancel`, \
-                     `hands <routine|file|stop>`, `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with \
-                     --arm-fault), `slow <ms>` (with --slow-frame), `replay` (--check-replay), \
-                     `hand-mode closed|reach`, `draw latched|simulated` or `lag on|off`"
-                );
-                continue;
-            };
-            match Reply::decode(line) {
-                Ok(reply) => {
-                    if admitting.send(reply).is_err() {
-                        pe_app::err!("pe-app: this session's admission has ended");
-                    }
-                }
-                Err(e) => pe_app::err!("pe-app: that isn't a reply code ({e:?}): paste the code the joiner printed"),
-            }
+            pe_app::err!(
+                "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <address>`, `cancel`, \
+                 `status <address>`, `visibility closed|lan|internet`, `hands <routine|file|stop>`, \
+                 `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `slow <ms>` (with \
+                 --slow-frame), `replay` (--check-replay), `hand-mode closed|reach`, `draw latched|simulated` or \
+                 `lag on|off`"
+            );
         }
     };
     if let Err(e) = std::thread::Builder::new().name("pe-console".into()).spawn(read) {
-        pe_app::err!("pe-app: the console can't be read ({e}): nobody can join, and `fault` isn't heard");
+        pe_app::err!("pe-app: the console can't be read ({e}): `quit` and `fault` aren't heard");
     }
 }
 
@@ -717,6 +722,11 @@ fn main() {
     };
     if networked {
         port_check(options.listen);
+        // Who may join the sessions this machine opens: its own last choice, carried over every domain change (the
+        // user's bug, 11-29), LAN and VPN until it makes one.
+        let dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+        let v = pe_app::address::load_carried(&dir);
+        pe_app::out!("address: who may join the domains this machine opens: {}", v.label());
     }
     let mcp: Option<session::McpOpts> = mcp_wanted.then(|| {
         let (name, agent, pipe, http) =
@@ -758,13 +768,13 @@ fn main() {
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());
-    read_console(replies.clone(), options.check_replay, console.clone(), sessions.clone());
+    read_console(options.check_replay, console.clone(), sessions.clone());
     // The first session (D9, @coordinator-opus): a headless `--join` joins before anything else, and a
     // failure ends the run with exit code 2, as the scripts expect. In VR or a window, `--join` opens a session of
     // this machine's own first and joins in-game, so the display starts at once and the menu shows the join.
     let first_start = match &options.shared {
         None => Start::Alone,
-        Some(Shared::Join(invite)) if headless => Start::Join(invite.clone()),
+        Some(Shared::Join(addr)) if headless => Start::Join(headless_resolve(*addr)),
         Some(_) => Start::Open,
     };
     if matches!(options.shared, Some(Shared::Join(_))) && options.preset.is_some() {
@@ -786,16 +796,15 @@ fn main() {
         .unwrap_or_else(|e| fail(&format!("the session manager did not start: {e}")));
     let asker = manager.asker();
     let _ = sessions.set(asker.clone());
-    if let (Some(Shared::Join(invite)), false) = (&options.shared, headless) {
-        pe_app::out!("joining {}'s session in-game: this machine's own session runs meanwhile", short(invite.key));
-        asker.ask(Want::Join(invite.clone()));
+    if let (Some(Shared::Join(addr)), false) = (&options.shared, headless) {
+        pe_app::out!("joining the domain at {addr} in-game: this machine's own session runs meanwhile");
+        asker.ask(Want::JoinAddress((*addr).into(), None));
     }
     // The menu (S3), for a session shared with others: its role follows the manager's (app.md 4.1).
     let mut menu_seed = networked.then(|| MenuSeed {
         role: menu_role(&first_role),
         files: pe_app::menu::files_dir(&identity),
         asker: asker.clone(),
-        replies: replies.clone(),
         link_notes: link_notes.clone(),
         data_dir: identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
