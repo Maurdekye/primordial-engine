@@ -2076,9 +2076,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// Observe what each replay's reach would be (crate::reach_probe, re-solve step 4's G1), into `probe`. With
-    /// `check`, the fork's canonical rules (L0) go on, and every re-stepped body outside the reach is compared with
-    /// the replaced history's (an escape if it differs). Changes nothing the replica computes without `check`; with
-    /// it, the canonical rules change every physics result, so it is for tests and the harness only.
+    /// `check`, every re-stepped body outside the reach is compared with the replaced history's (an escape if it
+    /// differs). The fork's canonical rules (L0) are on in every physics world (D-S2); `check` turns them on again in
+    /// case a test turned them off. Changes nothing the replica computes.
     pub fn with_reach_probe(mut self, probe: ReachProbe, check: bool) -> Self {
         if check {
             self.physics.set_canonical_rules(true);
@@ -2553,10 +2553,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let boxes_before = self.reach.as_ref().filter(|o| o.wants_boxes()).map(|_| self.physics.body_boxes());
         scan_ns += t.map_or(0, costs::since);
         let t = probe.then(std::time::Instant::now);
-        // The observer's check runs under the canonical rules, whose keys every shape added this frame needs too.
-        if self.reach.as_ref().is_some_and(|o| o.check()) {
-            self.physics.set_canonical_keys();
-        }
         self.faults += u64::from(self.physics.step_holding(self.dt, &reaches).is_err());
         physics_ns += t.map_or(0, costs::since);
         let t_hits = at();

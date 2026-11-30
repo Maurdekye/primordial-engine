@@ -112,6 +112,8 @@ pub(crate) fn create_joint(world: &mut World, def: &JointDef, joint_type: JointT
         joint.draw_scale = def.draw_scale;
         joint.type_ = joint_type;
         joint.collide_connected = def.collide_connected;
+        // A reused slot must not keep its last joint's key; the owner keys the new one.
+        joint.canonical_key = 0;
     }
 
     // Doubly linked list on bodyA

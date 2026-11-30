@@ -44,6 +44,11 @@ pub struct PhysicsConfig {
     /// hash covers. Passed into every step; a later world setting defaults old worlds to this value
     /// (@coordinator-opus).
     pub swept_budget: i32,
+    /// Box3D's canonical rules (`World::canonical_contact_order`, re-solve step 4's L0): no order a history leaves
+    /// behind (id pools, array slots) reaches a result. On for engine worlds, the only rules for them (D-S2, approved,
+    /// with no compatibility mode); off reproduces upstream Box3D and its C goldens. Not in the image or the transfer:
+    /// every world built from this configuration, a joiner's or a copy's too, runs them.
+    pub canonical_rules: bool,
 }
 
 /// The bullet sweep's budget per sub-step: [`PhysicsConfig::swept_budget`]'s default.
@@ -66,6 +71,7 @@ impl PhysicsConfig {
             enable_sleep: true,
             sub_steps: SUBSTEPS,
             swept_budget: SWEPT_BUDGET,
+            canonical_rules: true,
         }
     }
 
@@ -79,10 +85,14 @@ impl PhysicsConfig {
         Ok(self)
     }
 
-    /// Upstream Box3D's defaults (fixed contact-recycling distance), for comparison with the
-    /// C goldens. Not for engine worlds.
+    /// Upstream Box3D's defaults (fixed contact-recycling distance, Box3D's own order), for comparison with the C
+    /// goldens. Not for engine worlds.
     pub fn upstream() -> PhysicsConfig {
-        PhysicsConfig { contact_recycle_scaling: ContactRecycleScaling::disabled(), ..PhysicsConfig::engine() }
+        PhysicsConfig {
+            contact_recycle_scaling: ContactRecycleScaling::disabled(),
+            canonical_rules: false,
+            ..PhysicsConfig::engine()
+        }
     }
 
     pub fn with_workers(mut self, workers: i32) -> PhysicsConfig {

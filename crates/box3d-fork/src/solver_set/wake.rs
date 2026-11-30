@@ -134,12 +134,7 @@ pub fn wake_solver_set(world: &mut World, set_index: i32) {
         let mut order = world.solver_sets[set_index as usize].contact_indices.clone();
         if world.canonical_contact_order {
             // Re-solve spike: a woken island's contacts enter the graph by shape pair, not in its link order.
-            order.sort_by_key(|&id| {
-                let c = &world.contacts[id as usize];
-                let key = |s| crate::contact::collide::canonical_shape_key(world, s);
-                let (x, y) = (key(c.shape_id_a), key(c.shape_id_b));
-                (x.min(y), x.max(y), c.child_index)
-            });
+            order.sort_by_key(|&id| crate::contact::collide::canonical_contact_order_key(world, id));
         }
         for contact_id in order {
             debug_assert!(
@@ -159,14 +154,10 @@ pub fn wake_solver_set(world: &mut World, set_index: i32) {
         let mut sims = world.solver_sets[set_index as usize].joint_sims.clone();
         if world.canonical_contact_order {
             // Re-solve spike: a woken island's joints take their colours in an order of their bodies' keys (their first
-            // shapes'), not the sleeping set's order, which depends on history (spike w5, the rich scene).
-            let body_key = |b: i32| {
-                let s = world.bodies[b as usize].head_shape_id;
-                if s == crate::core::NULL_INDEX { 0 } else { crate::contact::collide::canonical_shape_key(world, s) }
-            };
+            // shapes'), not the sleeping set's order, which depends on history (spike w5, the rich scene). L0: the
+            // joint's own key breaks a tie between joints of one type on the same two bodies.
             sims.sort_by_key(|j| {
-                let (x, y) = (body_key(j.body_id_a), body_key(j.body_id_b));
-                (x.min(y), x.max(y), x > y, j.type_ as u8)
+                crate::contact::collide::canonical_joint_order(world, j.body_id_a, j.body_id_b, j.type_ as u8, j.joint_id)
             });
         }
         for joint_sim in sims {

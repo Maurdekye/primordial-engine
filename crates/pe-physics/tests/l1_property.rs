@@ -128,7 +128,7 @@ fn churn(pw: &mut PhysicsWorld, f: u64, piles: &[usize]) {
             d.position[1] += 6.0;
             pw.add_body(oid(0, 200 + k), &d).unwrap();
         }
-        // No set_canonical_keys: under the canonical rules the next step keys the new shapes itself.
+        // No set_canonical_keys: under the canonical rules the add keys the new shapes itself.
     }
 }
 
@@ -678,4 +678,21 @@ fn a_joint_whose_sim_is_missing_is_refused() {
         matches!(refused, Err(PhysicsError::BadImage(why)) if why.contains("a joint whose sim")),
         "refused by the joint-sim check: {refused:?}"
     );
+}
+
+/// L0's sorted events: two worlds of equal content built in different orders (so Box3D's contact ids, and its event
+/// order, differ) report the same hits, in the same order, at every frame (`PhysicsWorld::hits` sorts by content).
+#[test]
+fn hits_come_in_content_order_whatever_order_the_world_was_built_in() {
+    let config = PhysicsConfig::engine();
+    let (mut a, mut b) = (world(config, Order::PileByPile, &[0, 1]), world(config, Order::Interleaved, &[0, 1]));
+    let mut most = 0;
+    for f in 0..400 {
+        step(&mut a, f, &[0, 1], false);
+        step(&mut b, f, &[0, 1], false);
+        let (ha, hb) = (a.hits(), b.hits());
+        most = most.max(ha.len());
+        assert_eq!(ha, hb, "frame {f}: the hits");
+    }
+    assert!(most >= 2, "a frame with two hits or more: {most}");
 }

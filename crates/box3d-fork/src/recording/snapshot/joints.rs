@@ -89,6 +89,8 @@ pub fn des_joint(r: &mut SnapReader<'_>) -> Joint {
         },
         generation: r.u16(),
         collide_connected: r.bool(),
+        // Not in the image: the owner sets it again after a restore.
+        canonical_key: 0,
     }
 }
 

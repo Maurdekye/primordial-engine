@@ -77,6 +77,12 @@ pub struct Joint {
     pub generation: u16,
 
     pub collide_connected: bool,
+
+    /// Primordial Engine fork (re-solve step 4, L0): the joint's key under `World::canonical_contact_order`, set by its
+    /// owner from deterministic state (pe-physics: its `JointKey`), so an order among joints doesn't depend on id pools.
+    /// 0: unset; the joint's other content still orders it. Not in the image (its owner sets it again after a restore),
+    /// like `Shape::canonical_key`.
+    pub canonical_key: u64,
 }
 
 impl Default for Joint {
@@ -94,6 +100,7 @@ impl Default for Joint {
             type_: JointType::Distance,
             generation: 0,
             collide_connected: false,
+            canonical_key: 0,
         }
     }
 }

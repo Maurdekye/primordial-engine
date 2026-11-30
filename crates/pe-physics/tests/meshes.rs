@@ -972,7 +972,8 @@ fn a_dense_mesh_holds_what_lands_on_it() {
     }
     let digest = bits.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b).wrapping_mul(0x100000001b3));
     println!("RESULT e2_dense_mesh digest={digest:016x}");
-    assert_eq!(digest, 0xde1d964bf585e701, "the balls' final positions");
+    // Re-pinned under the canonical rules (L0, D-S2).
+    assert_eq!(digest, 0x06d1840206b197f9, "the balls' final positions");
 }
 
 /// E2 (@vdw-physics, L1): a dynamic mesh flattened far under the old floor. A closed 1 m box mesh at

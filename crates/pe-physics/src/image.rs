@@ -620,10 +620,9 @@ impl PhysicsWorld {
     /// settings differ from `config`'s. It is [`Self::from_transfer`]'s build with the snapshot's blobs, in their
     /// order, so every index means what it meant; with no check hash or save-back check, since an image is this
     /// machine's own data. The new world has a fresh registry of its own. Box3D's canonical rules are in neither the
-    /// image nor `config`, so the new world starts with them off, as [`Self::from_transfer`]'s does: a caller under them
-    /// sets them on the copy ([`Self::set_canonical_rules`]), which keys its shapes. Its `save_transfer` equals the
-    /// source world's at the image's state. What no image carries, a re-run's caller sets on the copy as it needs:
-    /// the canonical rules, the contact caps ([`Self::set_contact_cap`], in no image or hash), the couplings log
+    /// image: the copy runs them as `config` says ([`PhysicsConfig::canonical_rules`]), its shapes and joints keyed.
+    /// Its `save_transfer` equals the source world's at the image's state. What no image carries, a re-run's caller
+    /// sets on the copy as it needs: the contact caps ([`Self::set_contact_cap`], in no image or hash), the couplings log
     /// ([`Self::set_couplings`]), and the players' ground reports, which come back at their next move (@physics-2).
     pub fn from_image_with(
         config: PhysicsConfig,
@@ -654,6 +653,10 @@ impl PhysicsWorld {
         pw.images.refresh_slots();
         restore_into(&mut pw.world, &mut pw.images.slots, image)?;
         pw.set_tables(image)?;
+        // Under the canonical rules (`PhysicsConfig::canonical_rules`), key what the image restored.
+        if pw.world.canonical_contact_order {
+            pw.set_canonical_keys();
+        }
         Ok(pw)
     }
 

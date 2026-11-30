@@ -78,14 +78,16 @@ fn goldens(config: PhysicsConfig) -> Vec<(&'static str, Golden)> {
 
 /// The engine goldens (spikes/physics `goldens`) and Box3D C's goldens (`--upstream`), for the
 /// precision Box3D was built with (D58: double by default). C's values are test_determinism.c's,
-/// as in the fork's determinism tests.
+/// as in the fork's determinism tests. The engine's double-precision row is re-pinned under the canonical rules
+/// (re-solve step 4, L0, D-S2); its f32 row is the spike's, from before them: no build in the repository runs
+/// pe-physics on f32 positions.
 #[test]
 fn goldens_match() {
     let g = |sleep_step, hash| Golden { sleep_step, hash, query: None };
     let q = |sleep_step, hash, hits, qh| Golden { sleep_step, hash, query: Some((hits, qh)) };
     let (engine, c) = if box3d_rust::core::is_double_precision() {
         (
-            [g(326, 0x5908_8655), g(299, 0xFF78_3571), q(242, 0x92E8_FC29, 59, 0x5B44_29DC), g(221, 0x9884_84F7)],
+            [g(300, 0x09ED_F4A4), g(292, 0x16D9_4910), q(242, 0x890A_1D32, 59, 0x5B44_29DC), g(221, 0x9884_84F7)],
             [g(263, 0xA542_3F98), g(272, 0xC8E5_F3D6), q(242, 0x4895_85E6, 59, 0x5B44_29DC), g(218, 0xD378_CF04)],
         )
     } else {
@@ -112,6 +114,45 @@ fn goldens_match() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
+/// The 600-frame trace, as the record holds it, and its state and world hashes.
+fn trace_text(config: PhysicsConfig) -> (String, Vec<u64>, Vec<u64>) {
+    let (state, world) = reference_run(config, 600);
+    let text = state.iter().zip(&world).enumerate().map(|(i, (s, w))| format!("{i} {w:016x} {s:016x}\n")).collect();
+    (text, state, world)
+}
+
+/// The world-image bytes every 50 frames (frame, length, FNV-64), as the record holds them.
+fn images_text(config: PhysicsConfig) -> String {
+    let inputs = scripted_inputs();
+    let mut g = Game::pile(config);
+    as_the_spike_built(&mut g.pw);
+    let mut got = String::new();
+    while g.frame <= 600 {
+        if g.frame.is_multiple_of(50) {
+            let image = g.pw.save_image().unwrap();
+            let bytes = image.world_bytes();
+            got += &format!("{} {} {:016x}\n", g.frame, bytes.len(), fnv_bytes(bytes));
+        }
+        let f = g.frame;
+        let now: Vec<Interaction> = inputs.iter().copied().filter(|i| i.frame == f).collect();
+        g.advance(&now);
+    }
+    got
+}
+
+/// Re-records the engine's ("vdw") trace and image records for this build profile, from one worker. Run once per
+/// profile (debug and release) when the engine's physics changes on purpose, as the canonical rules did (re-solve
+/// step 4, L0, D-S2: "re-pin the goldens and recordings"); the upstream ("off") records never move.
+/// `cargo test -p pe-physics [--release] --test spike_records -- --ignored rerecord`.
+#[test]
+#[ignore = "re-records the engine records: run on purpose only"]
+fn rerecord_engine_records() {
+    let config = PhysicsConfig::engine().with_workers(1);
+    let (trace, _, _) = trace_text(config);
+    std::fs::write(record(&format!("trace-vdw-win-{}.txt", profile())), trace).unwrap();
+    std::fs::write(record(&format!("images-vdw-win-{}.txt", profile())), images_text(config)).unwrap();
+}
+
 /// The 600-frame trace, line for line equal to the committed record, and its digest.
 /// The committed trace record of `mode` and its digest (FNV-64 of the state hashes, then the
 /// world hashes), so no digest is written into this file: re-recording the traces is enough.
@@ -133,9 +174,7 @@ fn trace_matches_record() {
     for (config, mode) in modes() {
         let (want, digest) = trace_record(mode);
         for workers in WORKERS {
-            let (state, world) = reference_run(config.with_workers(workers), 600);
-            let got: String =
-                state.iter().zip(&world).enumerate().map(|(i, (s, w))| format!("{i} {w:016x} {s:016x}\n")).collect();
+            let (got, state, world) = trace_text(config.with_workers(workers));
             assert!(got == want, "trace differs from the record: {mode}, {workers} workers");
             let d = fnv_u64s(state.iter().copied().chain(world.iter().copied()));
             assert_eq!(d, digest, "trace digest, {mode}, {workers} workers");
@@ -164,20 +203,7 @@ fn images_match_record() {
     for (config, mode) in modes() {
         let want = std::fs::read_to_string(record(&format!("images-{mode}-win-{}.txt", profile()))).expect("record");
         for workers in WORKERS {
-            let inputs = scripted_inputs();
-            let mut g = Game::pile(config.with_workers(workers));
-            as_the_spike_built(&mut g.pw);
-            let mut got = String::new();
-            while g.frame <= 600 {
-                if g.frame.is_multiple_of(50) {
-                    let image = g.pw.save_image().unwrap();
-                    let bytes = image.world_bytes();
-                    got += &format!("{} {} {:016x}\n", g.frame, bytes.len(), fnv_bytes(bytes));
-                }
-                let f = g.frame;
-                let now: Vec<Interaction> = inputs.iter().copied().filter(|i| i.frame == f).collect();
-                g.advance(&now);
-            }
+            let got = images_text(config.with_workers(workers));
             assert!(
                 got == want.replace("\r\n", "\n"),
                 "images differ from the record: {mode}, {workers} workers\n{got}"

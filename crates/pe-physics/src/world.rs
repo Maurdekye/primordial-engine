@@ -487,8 +487,11 @@ impl PhysicsWorld {
         config.validate()?;
         check_length_units()?;
         let config = PhysicsConfig { workers: config.workers.clamp(1, MAX_WORKERS), ..config };
+        let mut world = World::new(&config.world_def());
+        // Re-solve step 4, L0: the canonical rules, the only rules for engine worlds (D-S2; `PhysicsConfig::canonical_rules`).
+        world.canonical_contact_order = config.canonical_rules;
         Ok(PhysicsWorld {
-            world: World::new(&config.world_def()),
+            world,
             config,
             bodies: BTreeMap::new(),
             objects: BTreeMap::new(),
@@ -640,6 +643,7 @@ impl PhysicsWorld {
         self.bodies.insert(id, body);
         self.objects.insert(body.index1, id);
         self.bodies_gen = fresh_gen();
+        self.key_added(id, body);
         Ok(())
     }
 
@@ -661,23 +665,59 @@ impl PhysicsWorld {
         Ok(())
     }
 
-    /// Re-solve spike: gives every shape a canonical key from its body's object id and its place on the body, for
-    /// Box3D's `canonical_contact_order`. Not in the image. Under the canonical rules, a restore and every step key the
-    /// shapes themselves, so a caller needs it only to read keys between an add and the next step.
+    /// Gives every shape a canonical key from its body's object id and its place on the body, and every joint its
+    /// [`JointKey`], for Box3D's canonical rules (`canonical_contact_order`). Not in the image. Under the rules, every
+    /// add keys what it adds, and a restore or a group insert keys the whole world, so a caller needs this only after
+    /// turning the rules on.
     pub fn set_canonical_keys(&mut self) {
+        let bodies: Vec<(ObjectId, BodyId)> = self.bodies.iter().map(|(&id, &b)| (id, b)).collect();
+        for (id, body) in bodies {
+            self.key_shapes(id, body);
+        }
+        for (key, joint) in &self.joints {
+            self.world.joints[(joint.id.index1 - 1) as usize].canonical_key = key.0;
+        }
+    }
+
+    /// One body's shapes' canonical keys ([`Self::set_canonical_keys`]).
+    fn key_shapes(&mut self, id: ObjectId, body: BodyId) {
+        let mut shape = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
+        let mut n: u128 = 1;
+        while shape != -1 {
+            self.world.shapes[shape as usize].canonical_key = (id.to_u128() << 8) | n;
+            shape = self.world.shapes[shape as usize].next_shape_id;
+            n += 1;
+        }
+    }
+
+    /// Under the rules, `id`'s new body's shapes keyed (every add calls it).
+    pub(crate) fn key_added(&mut self, id: ObjectId, body: BodyId) {
+        if self.world.canonical_contact_order {
+            self.key_shapes(id, body);
+        }
+    }
+
+    /// Debug builds: every bound body's shapes and every joint carry the keys [`Self::set_canonical_keys`] gives.
+    #[cfg(debug_assertions)]
+    fn assert_keyed(&self) {
         for (&id, &body) in &self.bodies {
             let mut shape = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
             let mut n: u128 = 1;
             while shape != -1 {
-                self.world.shapes[shape as usize].canonical_key = (id.to_u128() << 8) | n;
+                debug_assert_eq!(self.world.shapes[shape as usize].canonical_key, (id.to_u128() << 8) | n, "{id:?}");
                 shape = self.world.shapes[shape as usize].next_shape_id;
                 n += 1;
             }
         }
+        for (key, joint) in &self.joints {
+            debug_assert_eq!(self.world.joints[(joint.id.index1 - 1) as usize].canonical_key, key.0, "{key:?}");
+        }
     }
 
-    /// Re-solve spike: Box3D's canonical rules (`canonical_contact_order`) on or off, with every shape keyed when on
-    /// ([`Self::set_canonical_keys`]). For track R's observer check (pe-replica's reach_probe); changes every result.
+    /// Box3D's canonical rules (`canonical_contact_order`) on or off, with every shape and joint keyed when on
+    /// ([`Self::set_canonical_keys`]). A world starts as its configuration says ([`PhysicsConfig::canonical_rules`]):
+    /// on for every engine world (D-S2), with no compatibility mode. Changing them is a test knob only, for comparing
+    /// the two orders; it changes every result. Not in the image or the transfer.
     pub fn set_canonical_rules(&mut self, on: bool) {
         self.world.canonical_contact_order = on;
         if on {
@@ -1021,6 +1061,8 @@ impl PhysicsWorld {
             }
         };
         self.joints.insert(key, JointEntry { id, kind });
+        // Under the rules, the joint's key orders it among joints between the same two bodies (L0).
+        self.world.joints[(id.index1 - 1) as usize].canonical_key = key.0;
         self.drain_couplings();
         Ok(())
     }
@@ -1154,10 +1196,11 @@ impl PhysicsWorld {
             joint_set_local_frame_a(&mut self.world, id, frame);
         }
         self.world.swept_iteration_budget = self.config.swept_budget;
-        // Under the canonical rules every shape needs its key, bodies added since the last keying too (a spawn
-        // mid-session): key them all again (O(shapes); the rules are for tests and the harness only).
+        // Under the canonical rules every shape and joint needs its key. Every add keys what it adds, and every restore
+        // and group insert keys the world (L0: no per-step re-key); debug builds check it.
+        #[cfg(debug_assertions)]
         if self.world.canonical_contact_order {
-            self.set_canonical_keys();
+            self.assert_keyed();
         }
         // The contact caps hold for this step only in Box3D, so its world between steps (images, digests) never has
         // one.
@@ -1352,10 +1395,12 @@ impl PhysicsWorld {
         Ok(best.map_or([0.0; 3], |(_, p)| [p.x, p.y, p.z]))
     }
 
-    /// The hard contacts of the latest step ([`Hit`]), in Box3D's order (contact id), so the same on every machine for
-    /// the same step. Empty before the first step and after an image is restored, until the next step. Reading them
-    /// changes nothing. Read them right after the step: the events name shapes, so a body removed since then drops
-    /// its hits (@design-reviewer's nit on ef7f9b7c).
+    /// The hard contacts of the latest step ([`Hit`]), in content order: by the pair of sides (object, shape place),
+    /// the lesser first, then point, normal and speed by their bits. Box3D's own order is by contact id, which depends
+    /// on history (L0's sorted events), so this is the same for equal content however it was reached. Empty before
+    /// the first step and after an image is restored, until the next step. Reading them changes nothing. Read them
+    /// right after the step: the events name shapes, so a body removed since then drops its hits (@design-reviewer's
+    /// nit on ef7f9b7c).
     pub fn hits(&self) -> Vec<Hit> {
         let events = &self.world.contact_hit_events;
         let mut out = Vec::with_capacity(events.len());
@@ -1373,6 +1418,10 @@ impl PhysicsWorld {
                 speed: e.approach_speed,
             });
         }
+        out.sort_by_cached_key(|h| {
+            let (x, y) = ((h.a, h.shape_a), (h.b, h.shape_b));
+            (x.min(y), x.max(y), h.point.map(f64::to_bits), h.normal.map(f32::to_bits), h.speed.to_bits())
+        });
         out
     }
 

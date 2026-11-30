@@ -137,6 +137,33 @@ pub fn add_contact_to_graph(world: &mut crate::world::World, contact_id: i32) {
     place_contact_in_color(world, contact_id, color_index);
 }
 
+/// L0 (L1 audit F1): under `World::canonical_contact_order`, puts the overflow colour's contacts and joints in canonical
+/// order ([`crate::contact::collide::canonical_contact_order_key`], [`crate::contact::collide::canonical_joint_order`])
+/// and rewrites their `local_index`. The overflow colour is solved serially (Gauss-Seidel), in array order, and its
+/// arrays change by appends and swap-removes, so without this their order, and with it the solution, depends on
+/// history. The step calls it before it prepares any constraint; a stable sort, so an already sorted colour costs
+/// O(n).
+pub(crate) fn sort_overflow(world: &mut crate::world::World) {
+    use crate::contact::collide::{canonical_contact_order_key, canonical_joint_order};
+    let overflow = OVERFLOW_INDEX as usize;
+    let mut contacts = std::mem::take(&mut world.constraint_graph.colors[overflow].contacts);
+    if contacts.len() > 1 {
+        contacts.sort_by_cached_key(|c| canonical_contact_order_key(world, c.contact_id));
+        for (i, c) in contacts.iter().enumerate() {
+            world.contacts[c.contact_id as usize].local_index = i as i32;
+        }
+    }
+    world.constraint_graph.colors[overflow].contacts = contacts;
+    let mut sims = std::mem::take(&mut world.constraint_graph.colors[overflow].joint_sims);
+    if sims.len() > 1 {
+        sims.sort_by_cached_key(|j| canonical_joint_order(world, j.body_id_a, j.body_id_b, j.type_ as u8, j.joint_id));
+        for (i, j) in sims.iter().enumerate() {
+            world.joints[j.joint_id as usize].local_index = i as i32;
+        }
+    }
+    world.constraint_graph.colors[overflow].joint_sims = sims;
+}
+
 /// Puts a touching contact into colour `color_index` of the graph, its bodies' bits already set there (or the overflow
 /// colour). The second half of [`add_contact_to_graph`]; `crate::group` uses it to restore a saved colour.
 pub(crate) fn place_contact_in_color(world: &mut crate::world::World, contact_id: i32, color_index: i32) {

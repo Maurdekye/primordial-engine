@@ -603,6 +603,11 @@ pub fn solve(world: &mut World, context: &StepContext) {
     }
     world.profile.split_islands += ticks.lap();
 
+    // L0 (F1): the overflow colour is solved serially, so under the canonical rules its order is put canonical first.
+    if world.canonical_contact_order {
+        crate::constraint_graph::sort_overflow(world);
+    }
+
     // Prepare joints for every color (incl. overflow) before contacts.
     // mem::take avoids &World + &mut joint_sims from the same World.
     for color_index in 0..GRAPH_COLOR_COUNT as usize {
