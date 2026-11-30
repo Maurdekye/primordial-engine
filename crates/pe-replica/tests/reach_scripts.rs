@@ -7,8 +7,8 @@
 //!   outside the reach that changed. Red: with the script rules off, the second ball escapes.
 //! - A tally system that declares `reads_other` (`nosy`), bound to an object, makes the replay full.
 //!
-//! The shadow (the scratch world) doesn't run scripts, so it skips each of these replays as scripted: the check here
-//! is the escape check, not the shadow's equality.
+//! The shadow group replay (the scratch world) runs on the follow scene's replays, and its group must equal the full
+//! replay's. It skips a replay that is full because a script reads other objects (the nosy scene) as scripted.
 #![cfg(feature = "logic")]
 
 use std::collections::BTreeMap;
@@ -237,7 +237,8 @@ fn a_tally_bound_to_a_pushed_ball_brings_its_follower_into_the_reach() {
     assert!(s.script_joins > 0, "the script rule joined B: {s:?}");
     assert!(!s.full.contains_key(&FullBecause::ReadsOther), "no full replay for the script: {:?}", s.full);
     assert_eq!(s.escapes, 0, "escapes {:?}", s.first_escapes);
-    assert!(s.shadow_skipped.contains_key(&ShadowSkip::Scripted), "{:?}", s.shadow_skipped);
+    assert!(s.shadow_replays > 0 && s.shadow_body_frames > 0, "the shadow ran: {s:?}");
+    assert_eq!(s.shadow_mismatches, 0, "group bodies that differed from the full replay: {:?}", s.first_mismatches);
 }
 
 /// The red: with the script rules off, B never joins, and the check finds it changed outside the reach.
