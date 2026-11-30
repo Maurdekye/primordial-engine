@@ -168,7 +168,8 @@ jobs:
           # Without the local term file, which never leaves the publisher's machine: release.sh scans with it.
           ${{ matrix.py }} -I scripts/release/assetscan.py --no-terms "$a"
           bash scripts/install_gitleaks.sh "$t/gl"
-          gl=$(ls "$t"/gl/.tools/gitleaks-*/gitleaks.exe "$t"/gl/.tools/gitleaks-*/gitleaks 2> /dev/null | head -1)
+          # One of the two globs never matches (ls exits 2), so the lookup mustn't end the step under pipefail.
+          gl=$(ls "$t"/gl/.tools/gitleaks-*/gitleaks.exe "$t"/gl/.tools/gitleaks-*/gitleaks 2> /dev/null | head -1 || true)
           [ -n "$gl" ] || { echo "::error::gitleaks wasn't installed"; exit 1; }
           u="$t/kit-unpacked"; mkdir -p "$u"
           ${{ matrix.py }} -I -c 'import sys, tarfile, zipfile; a, d = sys.argv[1:]
