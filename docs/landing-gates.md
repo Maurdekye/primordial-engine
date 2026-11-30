@@ -359,6 +359,29 @@ already landed, and a red run holds up the landings after it (decision C7).
     every failed test binary; then the failing tests and their panics, each line at most 300 characters.
   * A run's commit is the public one: the publishing step's map leads back to main's.
 
+## Batch candidates on hosted runners
+
+The lander may run a batch candidate's landing checks on GitHub's hosted runners instead of on the local build
+slots (user go 2026-11-30: scrubbed, reviewed, not yet landed branches may be pushed to the public repository for
+CI). The push and the reading of the results are the lander's scripts, kept outside the repository with the
+publishing rules.
+
+* **What is pushed:** one commit per candidate to `ci/batch-<n>`, never to main: the candidate's tree on the public
+  commit of the local main it was restacked on, with that commit's identity and dates and a fixed message. No local
+  history, ids or names are published. The push refuses unless that local main is already published, the public
+  tree equals it (the cleaning is then the identity, and the script never rewrites), the publishing step's own
+  checks and the replacement rules pass over everything the candidate adds, and `scripts/gate.sh` passes over it.
+* **What a candidate may not change:** `.github/` and `scripts/candidate_checks.sh`. A pushed workflow runs as
+  written and could raise its own token's permissions, so only an infra landing the coordinator names may.
+* **What runs:** `.github/workflows/candidate.yml`, on linux-x64 and windows-x64, runs
+  `scripts/candidate_checks.sh`: the workspace check, tier 1 against the candidate's parent, and the release suites
+  the touched paths call for (pe-physics and box3d-rust; pe-replica with logic; pe-app with its ignored tests, and
+  the worker trial). Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
+  and the landing itself (the gate, the fast-forward and main's hook), stay local.
+* **What stays public:** deleting `ci/batch-<n>` after landing or bouncing is cleanup, not a retraction: the commit
+  stays fetchable by its id, and its run and logs stay public. A candidate's tests must not print environment or
+  host details.
+
 ## Accepting an exception
 
 The allow files come from the landing itself, so a landing can accept its own finding, and the gate's NOTE is
