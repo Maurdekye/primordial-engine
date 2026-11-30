@@ -721,6 +721,8 @@ pub fn take_out_tx(
     });
     if let Some(p) = parent {
         op["parent"] = json!(p);
+    } else {
+        op["root"] = json!(true);
     }
     serde_json::from_value(json!({"label": format!("Take out {name}"), "ops": [op]})).ok()
 }
