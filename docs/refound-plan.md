@@ -49,7 +49,9 @@ calendar time, not writing.
 - **The vertical slice comes first.** M1: see, touch in VR and edit through an agent, between two machines. The
   agent edits both the world and its logic, and each machine runs a logic change after its own compile (the user's U1
   and Q3). Then:
-  - M2, authoring in depth: an agent builds a toy end to end, and the merge engine arrives;
+  - M2, authoring in depth, shipped as v0.2.0: late actions applied at their stamp, signed checkpoints in place of
+    the vote, replay of only what a change reaches, and 3-4 player sessions (its final scope, of 2026-11-30, is at
+    the head of M2; the merge engine is out under stamps alone);
   - M3, sessions that survive real life: join, leave, splits and merges, thin links, guarded mode, eight players;
   - M4, regions under the Open World Orchestrator's loading rule;
   - M5, the platform.
@@ -272,13 +274,59 @@ final.
 
 ### M2. Authoring in depth: an agent builds a toy end to end
 
+#### M2's final scope (2026-11-30): the v0.2.0 release
+
+The user settled M2's scope on 2026-11-30, 21:35-21:40Z, after the stamps-alone re-plan
+(reports/free-drift-replan.md: the world is a pure function of its stamped actions, and a late action is applied at
+its stamp). This block governs wherever the text below it differs. M2 ships as the public release v0.2.0.
+
+**In M2:**
+- **v0.1.3 first:** late actions re-run at their stamp in the background, and no action is ever dropped
+  (reports/v013-late-rerun-design.md). Part 1 is pe-replica's re-run job and swap with the never-rewind rule. Part 2
+  is pe-agree and pe-net: admission that never drops, head announcements and the hole fetch, the epoch carry, kicks
+  in stamp order, the delivery tests and the disk spill.
+- **Signed checkpoints replace the vote** (free-drift-replan.md, part c). Each machine signs every Nth frame: the
+  frame, which actions it includes, and the world's fingerprint. A desync is two signatures of the same frame and
+  actions that differ. Membership changes become stamped actions decided at their stamp, a joiner takes its state
+  from the player furthest forward, and saves become an image plus the action list. A design note comes first. The
+  pe-agree half is built after v0.1.3 part 2, which changes the same code. The replica and app half may start once
+  the note is approved.
+- **Re-solve step 4 in full:** L1, the id-free group digest, and its switch; L2, the script reach rules; G4, then L3
+  and L4 in form (ii); L5 (landed). L3 and L4 now feed v0.1.3's background re-run, since the merge engine they were
+  built for is out (the user, 2026-11-30 21:40Z: "X3 kept: L3/L4 in M2").
+- **Sessions of 3-4 players** (S1 and S3), tested on three or more machines, with scale fixes 5.1 (landed) and 5.3,
+  and S4's rejoin.
+- **A1:** slice 1 (forks and `code.test`) and the inspector.
+- **The user's named items:** My Domain and the server browser, the dash restyle (the Gnomon), the per-link voice
+  tier (landed), the self-test step agent (T2), scripts in rung-2 repair, the U3 `Pos` types and per-player values,
+  and the public release build.
+
+**Moved to v0.2.x or later** (the user, 2026-11-30 21:37Z: "you can also cut X1 and X4, X5"):
+- 5-8 players and the open-internet hardening (X1);
+- the in-game file browser and `.obj` import (X4);
+- A1's toy end to end: the agent-built toy below and its score field in the inspector (X5).
+
+**Out** (the user, 2026-11-30 21:35Z: "cut 1+2"):
+- **S7's leftover merge work:** the merge job in pe-app, the merge model's remaining layers, and the short-merge
+  pieces A1-A8 of the free-running addition below. Under stamps alone a returning player's actions simply count
+  (free-drift-replan.md, part b). What S7 already landed stays where it serves the re-run: row 4b's off-loop copy,
+  restore and staged switch. Row 4a-2 lands with the M2 stack already built.
+- **The graded slowdown (C1-C7) and the gap trigger (B)** of the free-running addition below. The slowdown stays off
+  by default (the user, 2026-11-30), to be judged later by the re-plan's measurement plan.
+
+The native declarative components below are not on the v0.2.0 list [V, the release board]; their place is the
+coordinator's to confirm.
+
+**Date:** about 2027-01-05 to 01-15 [I], from 2026-11-30's estimate. The chain that sets it is v0.1.3 part 2, then
+signed checkpoints, then the 3-4 player runs. Step 4's chain is shorter with two physics seats.
+
 **Demo:**
-- **The agent builds a toy.** It writes a small toy in Rust: a button that spawns a ball each time it is pressed, a
+- **The agent builds a toy.** *Moved after v0.2.0 (X5): M2 keeps slice 1 and the inspector.* It writes a small toy in Rust: a button that spawns a ball each time it is pressed, a
   bin whose lamp turns green while a ball is in it, and a score kept in a component field.
   - `code.test` runs it in a fork with random rollbacks.
   - The agent commits it, and it runs as systems over the store on every machine.
   - The inspector shows the score field.
-- **The merge engine v1.**
+- **The merge engine v1.** *Out of M2 under stamps alone (M2's final scope, above).*
   - A third member (a process on either PC) diverges: its compile outlasts the window, or its link does, while the
     other two finalize.
   - It merges back by a three-way merge at main's final frontier, under the witnessed-order rule the user
@@ -303,7 +351,7 @@ final.
 - **Code swaps:**
   - a swap with an unchanged schema needs no migration;
   - a system whose inputs did not change is skipped on a re-simulated frame, and the result is unchanged.
-- **The merge engine v1:**
+- **The merge engine v1** (out of M2, as above):
   - it is built only after model v2 has checked it;
   - no final frame is undone;
   - the returning machine's work is kept wherever the deterministic rules allow, and every action that loses says
@@ -326,9 +374,13 @@ final.
 - the per-player mode, 2-3;
 - the script-author positions, 2-3 (file 17);
 - the native declarative components, 2-3;
-- the merge engine v1, 3-5.
+- the merge engine v1, 3-5 (out of M2, as above).
 
 #### M2 addition: free-running sessions (the user's rulings of 2026-11-29)
+
+*Superseded in part (2026-11-30): under stamps alone the short-merge pieces A1-A8, the gap trigger B and the slowdown
+C1-C7 are out of M2 (M2's final scope, above). The rest is kept as the record of the 11-29 rulings and of the σ
+measurements.*
 
 The user settled how a session keeps its players together. Every player runs as fast as it can, up to the normal
 top rate. Its actions land at the frame it has reached. Lines merge continuously in the background. The world as a
@@ -391,7 +443,8 @@ whole slows only when a player falls far behind.
 | **Total** | | **51.5-82** |
 
 **Order:**
-- Re-solve step 4's L3 and L4 stay in M2, built after S7, in the in-place form (ii) with a step mask in the fork: the
+- Re-solve step 4's L3 and L4 stay in M2 (built after S7 as first planned; since 2026-11-30, after G4 and into
+  v0.1.3's background re-run), in the in-place form (ii) with a step mask in the fork: the
   user's ruling of 11-29, "Q1 1", which keeps 11-26's "plan all 4 for m2". Nothing has measured form (ii) yet, so an
   early go/no-go (step 4's G4: a throwaway step mask) comes before its build. G4 compares like with like: the
   replica's own re-step with the mask and without it, observer off, in paired runs on the same seeds. It passes when
