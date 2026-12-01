@@ -701,6 +701,17 @@ pub trait Agreement: EntrySource + Send {
     fn not_heard(&self) -> NotHeard {
         NotHeard::default()
     }
+
+    /// (S3 v1.23; v0.1.3's join guard, the user's U3 (b).) The present members, this one aside, whose entries stamped
+    /// below `frame` this member can't yet count as all held: the stamp their chains' contiguous prefix reaches here,
+    /// raised by their head announcements, is below `frame` (the per-member part of [`EntrySource::horizon`]). A
+    /// silent member stays in it. An inviter holds its `Admit` while it isn't empty at the frame its joiner became
+    /// ready, since v0.1.3 carries no old-epoch entry past an epoch's end; M2's frame signatures remove the guard.
+    /// Empty in a source with no announcements.
+    fn awaited(&self, frame: Frame) -> Vec<MemberKey> {
+        let _ = frame;
+        Vec::new()
+    }
 }
 
 /// (S3 v1.20.) [`Agreement::not_heard`]'s answer.

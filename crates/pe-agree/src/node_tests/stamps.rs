@@ -528,3 +528,60 @@ fn a_signed_wild_announcement_is_bounded_and_overflows_nothing() {
         assert!(h.0 <= present_frame(&s) + 6, "member {i}: horizon {h:?} past the present");
     }
 }
+
+/// P2-6' (v0.1.3's join guard, the user's U3 (b), S3 v1.23): member 2 of 3 goes mute from 2 s to 5 s, still making
+/// entries, which reach the others only after it comes back. While it is mute the others await it at a frame past its
+/// last delivered stamp (an inviter would hold its `Admit`); the live members are never awaited half a second after a
+/// frame; and member 2 isn't awaited soon after it comes back.
+#[test]
+fn a_mute_member_is_awaited_past_its_last_stamp_and_live_ones_are_not() {
+    let mut s = Sim::with(3, 1904, |_| {});
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.mute = Some((2, 2_000, 5_000));
+    let others = [s.keys.key(0), s.keys.key(1)];
+    let silent = s.keys.key(2);
+    s.run(1_000);
+    let live_at = Frame(present_frame(&s));
+    s.run(1_500);
+    for i in 0..3 {
+        assert_eq!(s.nodes[i].awaited(live_at), Vec::<MemberKey>::new(), "member {i} at {live_at:?}, all live");
+    }
+    s.run(3_000);
+    let mute_at = Frame(present_frame(&s));
+    s.run(4_500);
+    for i in 0..2 {
+        assert_eq!(s.nodes[i].awaited(mute_at), vec![silent], "member {i} at {mute_at:?}, member 2 mute");
+    }
+    assert!(others.iter().all(|k| !s.nodes[2].awaited(mute_at).contains(k)), "member 2 hears the others");
+    let mut back = None;
+    for t in (5_100..=7_000).step_by(100) {
+        s.run(t);
+        if back.is_none() && (0..2).all(|i| s.nodes[i].awaited(mute_at).is_empty()) {
+            back = Some(t);
+        }
+    }
+    eprintln!("member 2 no longer awaited at {mute_at:?} from {back:?} ms (mute until 5,000 ms)");
+    assert!(back.is_some_and(|t| t <= 6_500), "member 2 still awaited at {back:?}");
+}
+
+/// P2-6' (@fable-reviewer's M3 on 7a8443a6c): member 2 of 3 is live but never makes an entry (a player just admitted,
+/// standing still). Its announcements name no chain, so it counts from their next-stamp frame: it isn't awaited a second
+/// after a frame, and doesn't hold the horizon at its admission. Red before: awaited for good, horizon at frame 0.
+#[test]
+fn a_live_member_that_has_signed_nothing_is_not_awaited() {
+    let mut s = Sim::with(3, 1905, |_| {});
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)), Some((1, 0)), None];
+    s.every_ms = vec![0; 3];
+    s.run(2_000);
+    let at = Frame(present_frame(&s));
+    s.run(3_000);
+    assert!(s.submitted[2].is_empty(), "member 2 made no entry");
+    for i in 0..2 {
+        let h = s.nodes[i].horizon().expect("a horizon");
+        eprintln!("member {i}: awaited at {at:?}: {:?}; horizon {h:?}", s.nodes[i].awaited(at));
+        assert_eq!(s.nodes[i].awaited(at), Vec::<MemberKey>::new(), "member {i} at {at:?}");
+        assert!(h >= at, "member {i}'s horizon {h:?} below {at:?}");
+    }
+}
