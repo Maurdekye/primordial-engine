@@ -477,6 +477,34 @@ fn mesh_scenes_hold_through_images_and_transfers() {
     assert_eq!(run(&mut joined), straight, "on a joiner");
 }
 
+/// L3's write-back with mesh contacts (re-solve step 4, track P step 2): each group of the mesh scene, saved,
+/// removed and put back, hashes and steps as the world that never removed it. A mesh contact's state (its triangle
+/// cache and query box) lives in the contact record, which the group image copies whole. The groups: balls on the
+/// static grid, a dynamic mesh box with a ball on it, a ball by the kinematic mesh paddle, and a ball on the
+/// two-sided plane.
+#[test]
+fn mesh_groups_put_back_hash_and_step_as_never_removed() {
+    let config = PhysicsConfig::engine();
+    for seed in [id(10), id(3), id(30), id(7)] {
+        let (mut kept, mut put) = (mesh_scene(config), mesh_scene(config));
+        for _ in 0..30 {
+            kept.step(DT).unwrap();
+            put.step(DT).unwrap();
+        }
+        let (members, _) = put.group_of(&[seed], false).unwrap();
+        let group = put.save_group(&members).unwrap();
+        assert!(group.sizes().0 > 0, "{seed:?}: the group has contacts");
+        put.remove_group(&members).unwrap();
+        put.insert_group(&group).unwrap();
+        assert_eq!(put.physics_hash().unwrap(), kept.physics_hash().unwrap(), "{seed:?}: the hash after the put-back");
+        for f in 0..90 {
+            kept.step(DT).unwrap();
+            put.step(DT).unwrap();
+            assert_eq!(put.physics_hash().unwrap(), kept.physics_hash().unwrap(), "{seed:?}, frame {f}: diverged");
+        }
+    }
+}
+
 /// Each frame's state and physics hash, over `n` frames.
 fn hashes(pw: &mut PhysicsWorld, n: usize) -> Vec<(u64, pe_physics::Digest)> {
     (0..n)

@@ -665,6 +665,51 @@ fn a_group_put_back_in_other_slots_hashes_and_steps_as_if_never_removed() {
     }
 }
 
+/// A body of several shapes put back with its group keeps its shapes in their list order, so each keeps its canonical
+/// key (its place on the body) and the contact order under the rules: the world hashes and steps as the one that
+/// never removed it (L3; @design-reviewer's L1 on track P step 1). The dumbbell (a box and two spheres) lands on
+/// pile A and is in the group of the bodies it rests on.
+#[test]
+fn a_body_of_several_shapes_put_back_keeps_its_shape_order() {
+    let config = PhysicsConfig::engine();
+    let bell = ObjectId::from_u128(80_000);
+    let make = || {
+        let mut pw = world(config, Order::PileByPile, &[0]);
+        let desc = BodyDesc::new(BodyKind::Dynamic, [-60.0, 5.0, 0.0])
+            .with_shape(ShapeDesc::new(Geometry::Box { half_extents: [0.3, 0.2, 0.2] }).with_density(1.0))
+            .with_shape(ShapeDesc::new(Geometry::Sphere { center: [-0.7, 0.0, 0.0], radius: 0.35 }).with_density(1.0))
+            .with_shape(ShapeDesc::new(Geometry::Sphere { center: [0.7, 0.0, 0.0], radius: 0.35 }).with_density(1.0));
+        pw.add_body(bell, &desc).unwrap();
+        pw
+    };
+    let (mut kept, mut put) = (make(), make());
+    for f in 0..150 {
+        step(&mut kept, f, &[0], false);
+        step(&mut put, f, &[0], false);
+    }
+    let (members, _) = put.group_of(&[bell], false).unwrap();
+    assert!(members.len() > 1, "the dumbbell rests on the pile");
+    let group = put.save_group(&members).unwrap();
+    put.remove_group(&members).unwrap();
+    let fillers: Vec<ObjectId> = (0..members.len()).map(|k| ObjectId::from_u128(90_000 + k as u128)).collect();
+    for (k, &id) in fillers.iter().enumerate() {
+        put.add_body(id, &body(1, k % PER_PILE)).unwrap();
+    }
+    put.insert_group(&group).unwrap();
+    for &id in &fillers {
+        put.remove_body(id).unwrap();
+    }
+    assert_ne!(put.body_id(bell).map(|b| b.index1), kept.body_id(bell).map(|b| b.index1), "back in another slot");
+    assert_eq!(put.group_digests().unwrap(), kept.group_digests().unwrap(), "the groups after the put-back");
+    assert_eq!(put.physics_hash().unwrap(), kept.physics_hash().unwrap(), "the hash after the put-back");
+    for f in 150..400 {
+        step(&mut kept, f, &[0], false);
+        step(&mut put, f, &[0], false);
+        assert_eq!(put.physics_hash().unwrap(), kept.physics_hash().unwrap(), "frame {f}: the futures diverge");
+    }
+    assert_eq!(put.pose(bell).unwrap(), kept.pose(bell).unwrap());
+}
+
 /// An awake joint with no graph colour (a fault) is refused by the encoding, not a panic (@vdw-physics's N2).
 #[test]
 fn a_joint_whose_sim_is_missing_is_refused() {

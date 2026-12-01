@@ -10,10 +10,11 @@
 //! marks, contacts with manifolds, caches and colours, joints with their sims and colours, and the islands as sets
 //! with their pending removals. [`insert_group`] makes them again in a world that lacks them, with fresh ids, every
 //! cross-reference rewired, contacts and joints put back in their saved colours, the islands rebuilt as they were,
-//! and asleep islands put to sleep the way Box3D does it. Removing a group is Box3D's own `destroy_body`.
+//! and asleep islands put to sleep the way Box3D does it. Bodies' and shapes' names travel by value (the target's
+//! name table may lack them), and the world's `step_index` with the image (taken by `insert_group_into_fresh`). Removing a group is Box3D's own
+//! `destroy_body`. The overflow colour's order needs nothing here: under the canonical rules the step sorts it.
 //!
-//! Not covered yet: sensors, mesh and compound contacts' caches beyond the clone, chains, overflow-colour order,
-//! names (an inserted body gets an empty name).
+//! Not covered yet: sensors and chains (refused), mesh and compound contacts' caches beyond the clone.
 
 use crate::math_functions::Aabb;
 use crate::body::{Body, BodySim, BodyState, IDENTITY_BODY_STATE};
@@ -41,6 +42,8 @@ pub struct GroupShape {
     pub fat: Aabb,
     pub tree_box: Aabb,
     pub moved: bool,
+    /// The shape's name: the target world's name table may lack it, and pe-physics tells a mesh's back by its name.
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +54,8 @@ pub struct GroupBody {
     pub state: Option<BodyState>,
     /// In the body's shape list order.
     pub shapes: Vec<GroupShape>,
+    /// The body's name.
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +89,9 @@ pub struct GroupImage {
     pub contacts: Vec<GroupContact>,
     pub joints: Vec<GroupJoint>,
     pub islands: Vec<GroupIsland>,
+    /// The saved world's `step_index`: the canonical swept pass rotates each island's start by it, so a group stepped
+    /// in another world steps as in the saved one only at the same index ([`insert_group`]).
+    pub step_index: u64,
 }
 
 /// Why a group can't be saved.
@@ -200,7 +208,7 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
             Err(GroupError::NotClosed { body: b })
         }
     };
-    let mut image = GroupImage::default();
+    let mut image = GroupImage { step_index: world.step_index, ..GroupImage::default() };
     for &b in members {
         let body = &world.bodies[b as usize];
         if body.head_chain_id != NULL_INDEX {
@@ -223,10 +231,12 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
                 fat: world.fat_aabbs[s as usize],
                 tree_box: tree.aabb(id),
                 moved: tree.is_proxy_moved(id),
+                name: world.names.find_name_with_default(shape.name_id, "").to_string(),
             });
             s = shape.next_shape_id;
         }
-        image.bodies.push(GroupBody { body: body.clone(), sim, state, shapes });
+        let name = world.names.find_name_with_default(body.name_id, "").to_string();
+        image.bodies.push(GroupBody { body: body.clone(), sim, state, shapes, name });
     }
     for c in world.contacts.iter().filter(|c| c.contact_id != NULL_INDEX) {
         let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
@@ -272,8 +282,26 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
     Ok(image)
 }
 
+/// [`insert_group`] into a fresh scratch world, which also takes the image's `step_index`, so the group steps there as
+/// it would have in the saved world. The world must hold no non-static body (panics otherwise): the index is the
+/// whole world's, and moving it under other bodies would change their steps.
+pub fn insert_group_into_fresh(world: &mut World, image: &GroupImage, statics: &[i32]) -> (Vec<i32>, Vec<i32>) {
+    let moving: usize = world
+        .solver_sets
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i as i32 != STATIC_SET)
+        .map(|(_, s)| s.body_sims.len())
+        .sum();
+    assert_eq!(moving, 0, "insert_group_into_fresh: the world holds moving bodies");
+    world.step_index = image.step_index;
+    insert_group(world, image, statics)
+}
+
 /// Makes `image`'s group in `world`, which must not hold it, with `statics` the world's ids of the static bodies its
-/// records refer to. Returns the new Box3D ids of its bodies and joints, in `image`'s order.
+/// records refer to. Returns the new Box3D ids of its bodies and joints, in `image`'s order. The world's `step_index`
+/// is left as it is: a write-back inserts at the step the group was saved for, and a fresh scratch world takes the
+/// image's with [`insert_group_into_fresh`].
 pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (Vec<i32>, Vec<i32>) {
     use crate::constraint_graph::{place_contact_in_color, place_joint_in_color};
     use crate::island::{link_contact, link_joint, merge_islands};
@@ -296,7 +324,7 @@ pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (
         awake.body_states.push(state);
         let local_index = awake.body_sims.len() as i32 - 1;
         let generation = world.bodies[body_id as usize].generation.wrapping_add(1);
-        let name_id = world.names.add_name("");
+        let name_id = world.names.add_name(&gb.name);
         let mut body = gb.body.clone();
         body.id = body_id;
         body.generation = generation;
@@ -329,6 +357,7 @@ pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (
             let head = world.bodies[body_id as usize].head_shape_id;
             let mut shape = gs.shape.clone();
             shape.id = shape_id;
+            shape.name_id = world.names.add_name(&gs.name);
             shape.body_id = body_id;
             shape.prev_shape_id = NULL_INDEX;
             shape.next_shape_id = head;

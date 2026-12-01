@@ -110,7 +110,7 @@ impl PhysicsWorld {
     }
 
     /// Puts `group` into this world, which must not hold any of its members but must hold its static bodies; then
-    /// keys every shape again. The members' player states come back with them. Two per-body values don't, being in no
+    /// keys the group's shapes and joints (nothing else moved, so the rest of the world keeps its keys). The members' player states come back with them. Two per-body values don't, being in no
     /// image or hash: a player's ground report ([`PhysicsWorld::player_ground`]) is empty until its next move, and a
     /// contact cap ([`PhysicsWorld::set_contact_cap`]) is unset, so a caller sets the caps again before stepping a
     /// written-back hand group (pe-replica's hand sync sets every hand's cap each frame, before the step).
@@ -125,6 +125,7 @@ impl PhysicsWorld {
             let body = make_body_id(&self.world, b);
             self.bodies.insert(id, body);
             self.objects.insert(body.index1, id);
+            self.key_shapes(id, body);
         }
         self.players.extend(group.players.iter().copied());
         // New bound bodies: the hand sync's stale-body pass may not reuse an earlier clean pass (`bodies_gen`).
@@ -135,9 +136,9 @@ impl PhysicsWorld {
                 world0: self.world.world_id,
                 generation: self.world.joints[j as usize].generation,
             };
+            self.world.joints[j as usize].canonical_key = key.0;
             self.joints.insert(key, JointEntry { id, kind });
         }
-        self.set_canonical_keys();
         // Box3D registered the inserted group's links; name them now that the bodies have their objects.
         self.drain_couplings();
         Ok(())

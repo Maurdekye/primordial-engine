@@ -680,7 +680,7 @@ impl PhysicsWorld {
     }
 
     /// One body's shapes' canonical keys ([`Self::set_canonical_keys`]).
-    fn key_shapes(&mut self, id: ObjectId, body: BodyId) {
+    pub(crate) fn key_shapes(&mut self, id: ObjectId, body: BodyId) {
         let mut shape = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
         let mut n: u128 = 1;
         while shape != -1 {
