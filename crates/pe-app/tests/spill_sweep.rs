@@ -27,7 +27,7 @@ fn the_sweep_removes_old_session_folders_and_keeps_young_live_and_other_ones() {
     let other = folder(&root, "not-a-session-folder");
     let file = root.join("5-6");
     std::fs::write(&file, b"a file, not a folder").unwrap();
-    // A live session: its lock is held (on Linux its pid, this process's, runs).
+    // A live session: its lock is held.
     let live = folder(&root, &format!("{}-1700000000000000001", std::process::id()));
     let lock = SpillLock::take(&live).unwrap();
     assert!(live.join(SPILL_LOCK).exists());
@@ -41,15 +41,19 @@ fn the_sweep_removes_old_session_folders_and_keeps_young_live_and_other_ones() {
     sweep_spills(&root, Duration::ZERO);
     assert!(!dead.exists(), "the dead session's folder");
     assert!(other.exists() && file.exists());
-    if cfg!(any(windows, target_os = "linux")) {
-        assert!(live.join("spill-0.log").exists(), "the live session's folder was swept");
-    }
+    assert!(live.join("spill-0.log").exists(), "the live session's folder was swept");
 
-    // Once the session ends, its lock goes with it, and (its process gone) its folder is swept next time.
+    // A crash's lock: the file is there but nobody holds it (the OS released it with the process).
+    let crashed = folder(&root, "4000000002-1700000000000000002");
+    std::fs::write(crashed.join(SPILL_LOCK), b"").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    sweep_spills(&root, Duration::ZERO);
+    assert!(!crashed.exists(), "a crashed session's folder");
+    assert!(live.exists());
+
+    // Once the session ends, its lock goes with it, and its folder is swept next time.
     drop(lock);
     assert!(!live.join(SPILL_LOCK).exists());
-    if !cfg!(target_os = "linux") {
-        sweep_spills(&root, Duration::ZERO);
-        assert!(!live.exists());
-    }
+    sweep_spills(&root, Duration::ZERO);
+    assert!(!live.exists());
 }

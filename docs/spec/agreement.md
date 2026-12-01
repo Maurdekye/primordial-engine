@@ -922,9 +922,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     it when the session ends or the process quits, and sweeps a crash's leftovers a day old at start-up, skipping
     folders a live session holds. Its cap is 1 GiB per session (the user's "just as long as it doesn't break the
     disk"): past it the oldest 8 MiB segment goes, whole, and its frames read `None`, never part of a frame. A failed
-    write or read stops it for good. Its index in memory is one 16-byte run per frame covered, plus one per frame
-    appended again: about 1-4 % of its bytes on disk [V: 64 KiB for 3,600 frames of 4 entries, 5.1 MB on disk;
-    `tests/spill_std.rs`]. A frame is read with one read per run, through a handle per segment kept open (about 4 us
+    write or read stops it for good. Its index in memory is one 24-byte row per frame with records (none for an empty
+    frame), plus one run per frame appended again: so it follows the bytes on disk, not the session's length, about
+    2-6 % of them with a few hand entries a frame [I] (96 KiB for 3,600 frames of 4 entries, 5.1 MB on disk [V],
+    `tests/spill_std.rs`). A frame is read with one read per run, through a handle per segment kept open (about 4 us
     a frame in release on the development PC, the first read of a segment up to a few ms [V]).
   - *A miss* (`AgreeStats::spill_misses`): `entries_spilled` below `kept_from` with nothing to give: past the cap,
     a failed disk, or no log. Only that read counts, since it is a late entry's re-run (`entries_for_cut` below

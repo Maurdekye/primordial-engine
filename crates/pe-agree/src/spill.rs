@@ -10,11 +10,12 @@
 //! - **Records:** (frame, length, `SignedEntry::encode`) appended to segment files `spill-<n>.log`, each up to
 //!   [`SEGMENT_BYTES`]. One append (a frame's entries from one trim) is one write, and its records sit together: a
 //!   run.
-//! - **The index** is in memory: one run of 16 bytes per frame covered (segment, offset, bytes, records), in a ring
-//!   indexed by the frame, plus a further run for each frame appended again (entries made final there after it was
-//!   spilled, rare). Hand entries of about 200 bytes at n = 2 make about 420 bytes a frame on disk, so the index is
-//!   about 4 % of the disk's bytes: about 40 MB at the 1 GiB cap [I]. A frame is read with one read per run, through
-//!   a handle per segment kept open.
+//! - **The index** is in memory: one row of 24 bytes (the frame, then the run: segment, offset, bytes, records) per
+//!   frame with records, sorted by frame, plus a further run for each frame appended again (entries made final there
+//!   after it was spilled, rare). Frames without records take no row, so the index follows the bytes on disk, not the
+//!   session's length (@engine-architect's and @fable-reviewer's Low on 50112afd6): at most one row per record, and
+//!   about 2-6 % of the disk's bytes while frames carry a few hand entries of about 200 bytes (about 60 MB at the
+//!   1 GiB cap [I]). A frame is read with one read per run, through a handle per segment kept open.
 //! - **What it covers:** every frame from [`SpillLog::start`] (where the first trim began: `kept_from` then) up to
 //!   `kept_from`, except below `low`. A frame with no record there is covered and empty. Past the byte cap (the
 //!   user's "just as long as it doesn't break the disk"), the oldest segment goes, and `low` rises past every frame it
@@ -46,8 +47,8 @@ struct Segment {
     high: Option<Frame>,
 }
 
-/// One append's records: where they sit and how many. `count` 0 is a covered frame with none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One append's records: where they sit and how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Run {
     seg: u32,
     at: u32,
@@ -84,8 +85,8 @@ pub struct Spill<F: Fs> {
     file: Option<F::File>,
     /// Read handles, opened at a segment's first read and closed when it goes.
     readers: HashMap<u32, F::Reader>,
-    /// Frame `low + i`'s first run, at `i`.
-    index: VecDeque<Run>,
+    /// Each frame with records and its first run, by frame.
+    index: VecDeque<(Frame, Run)>,
     /// A frame's further runs (appended again).
     more: BTreeMap<Frame, Vec<Run>>,
     /// The lowest frame covered; `None` until `start` or the first append.
@@ -162,20 +163,19 @@ impl<F: Fs> Spill<F> {
         Ok(run)
     }
 
-    /// Place `run` at `frame` in the index (covered from `low`, the frames between empty).
+    /// Place `run` at `frame` in the index (covered from `low`; a frame without a row is empty).
     fn place(&mut self, frame: Frame, run: Run) {
         let low = self.low.expect("set before a place");
         if frame < low {
             return; // below the cover: unreachable
         }
-        let i = (frame.0 - low.0) as usize;
-        if i >= self.index.len() {
-            self.index.resize(i + 1, Run::default());
+        if self.index.back().is_none_or(|(f, _)| *f < frame) {
+            self.index.push_back((frame, run)); // the usual case: trims go up in frame order
+            return;
         }
-        if self.index[i].count == 0 {
-            self.index[i] = run;
-        } else {
-            self.more.entry(frame).or_default().push(run);
+        match self.index.binary_search_by_key(&frame, |(f, _)| *f) {
+            Ok(_) => self.more.entry(frame).or_default().push(run),
+            Err(i) => self.index.insert(i, (frame, run)),
         }
     }
 
@@ -188,10 +188,12 @@ impl<F: Fs> Spill<F> {
             if let (Some(h), Some(low)) = (old.high, self.low)
                 && h >= low
             {
-                let rise = (h.0 + 1 - low.0) as usize;
-                self.index.drain(..rise.min(self.index.len()));
-                self.low = Some(Frame(h.0 + 1));
-                self.more = self.more.split_off(&Frame(h.0 + 1));
+                let low = Frame(h.0 + 1);
+                while self.index.front().is_some_and(|(f, _)| *f < low) {
+                    self.index.pop_front();
+                }
+                self.low = Some(low);
+                self.more = self.more.split_off(&low);
             }
             let path = self.path(old.n);
             self.fs.remove(&path)?;
@@ -262,8 +264,8 @@ where
         if self.broken || frame < low {
             return None;
         }
-        let i = (frame.0 - low.0) as usize;
-        let mut runs: Vec<Run> = self.index.get(i).copied().into_iter().filter(|r| r.count > 0).collect();
+        let first = self.index.binary_search_by_key(&frame, |(f, _)| *f).ok().map(|i| self.index[i].1);
+        let mut runs: Vec<Run> = first.into_iter().collect();
         runs.extend(self.more.get(&frame).into_iter().flatten().copied());
         let mut out = Vec::new();
         for run in runs {
@@ -284,7 +286,8 @@ where
 
     fn index_bytes(&self) -> u64 {
         let run = std::mem::size_of::<Run>() as u64;
-        self.index.capacity() as u64 * run + self.more.values().map(|v| 48 + v.capacity() as u64 * run).sum::<u64>()
+        let row = std::mem::size_of::<(Frame, Run)>() as u64;
+        self.index.capacity() as u64 * row + self.more.values().map(|v| 48 + v.capacity() as u64 * run).sum::<u64>()
     }
 
     fn broken(&self) -> bool {
@@ -373,8 +376,8 @@ mod tests {
         assert!(!s.broken());
     }
 
-    /// @fable-reviewer's M2 and @engine-architect's M1 on d8f524ae0: one write per append, one run in the index per
-    /// frame (16 bytes), one read handle per segment.
+    /// @fable-reviewer's M2 and @engine-architect's M1 on d8f524ae0: one write per append, one row in the index per
+    /// frame (24 bytes), one read handle per segment.
     #[test]
     fn the_index_holds_a_run_per_frame_not_a_row_per_entry() {
         let mut s = Spill::create(SimFs::new(), Path::new("spill"), DEFAULT_CAP_BYTES).unwrap();
@@ -385,11 +388,32 @@ mod tests {
         let disk = s.bytes();
         let index = s.index_bytes();
         eprintln!("1000 frames of 4 entries: {disk} bytes on disk, index {index} bytes");
-        assert_eq!(std::mem::size_of::<Run>(), 16);
-        assert!(index <= 2 * 16 * 1000, "index {index} bytes");
+        assert_eq!(std::mem::size_of::<(Frame, Run)>(), 24);
+        assert!(index <= 2 * 24 * 1000, "index {index} bytes");
         assert!(index * 20 < disk, "index {index} against {disk} on disk");
         assert!((0..1000).all(|f| s.read(Frame(f)).is_some_and(|v| v.len() == 4)));
         assert_eq!(s.readers.len(), 1, "one handle for the one segment");
+    }
+
+    /// @engine-architect's and @fable-reviewer's Low on 50112afd6: a quiet stretch (an entry every 1,000 frames over a
+    /// million frames, about 4.6 h at 60 Hz) takes a row per frame with records, not per frame covered. A late run
+    /// below the last frame goes in its place, and a frame appended again reads whole.
+    #[test]
+    fn a_quiet_stretch_takes_no_index_and_late_runs_go_in_place() {
+        let mut s = Spill::create(SimFs::new(), Path::new("spill"), DEFAULT_CAP_BYTES).unwrap();
+        s.start(Frame(0));
+        let es = entries(3, 10);
+        for f in (0..1_000_000u64).step_by(1_000) {
+            s.append(Frame(f), &es[..1]);
+        }
+        assert_eq!(s.index.len(), 1_000);
+        assert!(s.index_bytes() <= 2 * 24 * 1_000, "index {} bytes", s.index_bytes());
+        assert_eq!(s.read(Frame(500)), Some(Vec::new()), "covered and empty");
+        s.append(Frame(500), &es[1..2]);
+        s.append(Frame(2_000), &es[2..3]);
+        assert_eq!(ids(s.read(Frame(500)).unwrap()), vec![es[1].id()]);
+        assert_eq!(ids(s.read(Frame(2_000)).unwrap()), vec![es[0].id(), es[2].id()]);
+        assert!(s.index.iter().zip(s.index.iter().skip(1)).all(|(a, b)| a.0 < b.0), "sorted");
     }
 
     #[test]

@@ -274,9 +274,10 @@ pub fn set_spill_root(data_dir: &Path) {
 /// The file a live session holds open in its spill folder ([`SpillLock`]).
 pub const SPILL_LOCK: &str = "live.lock";
 
-/// A live session's hold on its spill folder: `live.lock`, kept open while the spill lives. On Windows it is opened
-/// without delete sharing, so no other process can remove it meanwhile, and [`sweep_spills`] skips the folder (on
-/// Linux the sweep asks whether the folder's process is running instead). Dropping it closes and removes the file.
+/// A live session's hold on its spill folder: `live.lock`, kept open and locked (`File::lock`, which the OS releases
+/// when the process ends, on every platform) while the spill lives, so [`sweep_spills`] skips the folder
+/// (@fable-reviewer's Low on 50112afd6). On Windows it is also opened without delete sharing, so no other process can
+/// remove it meanwhile. Dropping it closes and removes the file.
 pub struct SpillLock {
     file: Option<std::fs::File>,
     path: PathBuf,
@@ -294,7 +295,9 @@ impl SpillLock {
             use std::os::windows::fs::OpenOptionsExt;
             o.share_mode(0x1); // FILE_SHARE_READ only: no delete while it is open
         }
-        Ok(SpillLock { file: Some(o.open(&path)?), path })
+        let file = o.open(&path)?;
+        file.lock()?;
+        Ok(SpillLock { file: Some(file), path })
     }
 }
 
@@ -306,8 +309,8 @@ impl Drop for SpillLock {
 }
 
 /// Remove the session folders (`<pid>-<nanos>`) under `root` last changed more than `max_age` ago that no live
-/// session holds: a crash's leftovers. Other names stay. A folder is held while its process runs (Linux) or while its
-/// lock can't be removed (Windows); elsewhere age alone decides.
+/// session holds: a crash's leftovers. Other names stay. A folder is held while its `live.lock` is locked (or can't be
+/// opened or removed).
 pub fn sweep_spills(root: &Path, max_age: Duration) {
     let Ok(dirs) = std::fs::read_dir(root) else { return };
     for d in dirs.flatten() {
@@ -317,18 +320,25 @@ pub fn sweep_spills(root: &Path, max_age: Duration) {
             parts.next()?.parse::<u128>().ok()?;
             parts.next().is_none().then_some(pid)
         });
-        let Some(pid) = pid else { continue };
+        if pid.is_none() {
+            continue;
+        }
         let old =
             d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > max_age);
         if !old || !d.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        #[cfg(target_os = "linux")]
-        if Path::new("/proc").join(pid.to_string()).exists() {
-            continue;
+        let lock = d.path().join(SPILL_LOCK);
+        match std::fs::File::open(&lock) {
+            Ok(f) => {
+                if f.try_lock().is_err() {
+                    continue; // a live session holds it
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => continue,
         }
-        let _ = pid;
-        match std::fs::remove_file(d.path().join(SPILL_LOCK)) {
+        match std::fs::remove_file(&lock) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => continue, // held open: a live session
