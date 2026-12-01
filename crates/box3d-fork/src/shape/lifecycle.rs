@@ -98,7 +98,7 @@ pub(crate) fn create_shape_internal(
         shape.user_data = def.user_data;
         shape.user_shape = 0;
         // A reused slot must not keep its last shape's key; the owner keys the new one.
-        shape.canonical_key = 0;
+        shape.canonical_key = super::UNKEYED;
         shape.flags = 0;
         if def.enable_sensor_events {
             shape.flags |= shape_flags::ENABLE_SENSOR_EVENTS;

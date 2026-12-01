@@ -606,6 +606,22 @@ impl PhysicsWorld {
         Ok(pw)
     }
 
+    /// A new world from a canonical transfer whose id-free [`Self::physics_hash`] is `global` (a root's
+    /// `physics_global`, L1): built as [`Self::from_transfer`] does, then refused unless its `physics_hash` is `global`.
+    /// The transfer's bytes stay whole-image (so a rebuild reproduces Box3D's state), and the root names the state
+    /// without its ids, slots and order.
+    pub fn from_transfer_hashed(
+        config: PhysicsConfig,
+        transfer: &Transfer,
+        global: &crate::Digest,
+    ) -> Result<PhysicsWorld, PhysicsError> {
+        let pw = Self::from_transfer(config, transfer, &transfer.check_hash())?;
+        if pw.physics_hash()? != *global {
+            return Err(PhysicsError::BadImage("physics_hash differs from the root's physics_global"));
+        }
+        Ok(pw)
+    }
+
     /// A copy of this world's geometry registry now ([`RegistrySnapshot`]), its id taken under the same borrow. Cheap:
     /// only hulls, meshes, height fields and compounds are interned, deduplicated by content.
     pub fn registry_snapshot(&self) -> RegistrySnapshot {

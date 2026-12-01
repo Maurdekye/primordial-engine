@@ -1429,3 +1429,15 @@ fn a_restore_fails_with_its_reason() {
         Err(RestoreError::Missing(Frame(75)))
     ));
 }
+
+/// L1's switch (re-solve step 4 track Q, part 2; replica.md 5.1): a root's `physics_global` is the id-free
+/// `physics_hash` of the physics world it was taken from, not the whole-image check hash, and a cut import's physics
+/// image carries the same value.
+#[test]
+fn a_root_s_physics_global_is_the_id_free_physics_hash() {
+    let (live, _, roots) = finalized_pit(6 * K, 64);
+    assert_eq!(roots.len(), 6);
+    let global = live.world().world().physics_global();
+    assert_eq!(global, Hash(live.physics().physics_hash().expect("hashed")), "the id-free hash");
+    assert_ne!(global, Hash(live.physics().check_hash().expect("hashed").0), "not the whole image's");
+}

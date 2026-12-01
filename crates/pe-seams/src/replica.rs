@@ -585,7 +585,7 @@ pub trait Tree {
 pub struct PhysicsImage {
     pub domain: DomainId,
     pub frame: Frame,
-    /// The image's check hash: what the root's `physics_global` must equal.
+    /// The root's `physics_global`: the id-free `physics_hash` of the world the transfer rebuilds (L1).
     pub global: Hash,
     pub bytes: Bytes,
 }
@@ -621,7 +621,7 @@ pub enum ImportError {
     /// than this replica's. M1 runs a world at one rate, checked at the welcome and again here, so a mismatch is a
     /// fault to report, never a rate to adopt (S2 v1.4; @coordinator-opus, @world-model).
     RateMismatch { world: SimRate, mine: SimRate },
-    /// The physics image's check hash is not the target root's `physics_global`.
+    /// The physics image's world does not hash to the target root's `physics_global`.
     PhysicsCheck,
     /// Everything checked, but the patched root is not the target: the import was incomplete.
     RootMismatch { got: Hash },

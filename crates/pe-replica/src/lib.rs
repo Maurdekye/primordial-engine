@@ -26,6 +26,7 @@ pub mod logic;
 pub mod mock;
 pub mod offloop;
 pub mod peworld;
+pub mod physics_shadow;
 pub mod players;
 pub mod reach;
 pub mod reach_probe;

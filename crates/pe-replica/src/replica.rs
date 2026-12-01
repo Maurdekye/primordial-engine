@@ -28,8 +28,8 @@
 //! take it from there, with no restore, re-step or hash, unless my own predicted code commit ran at or below the cut
 //! (the live history then runs its preview, which a re-step never does; C4). Its snapshot is the one already held for
 //! that root, or the ring's keyframe at the cut's frame with the transfer the live take_root serialized. Each take_root
-//! keeps the physics transfer it serializes for the check hash, so a snapshot of the same state never serializes or
-//! hashes it again. `ReplicaConfig::reuse_live` off restores the old paths, for tests that compare the two.
+//! keeps the physics transfer it serializes and the `physics_global` it hashes, so a snapshot of the same state never
+//! serializes or hashes it again. `ReplicaConfig::reuse_live` off restores the old paths, for tests that compare the two.
 //!
 //! **Bounded work.** Each call steps at most the budget's frames (never fewer than two). A rollback, a re-simulation
 //! or a rung-1 replay that does not fit resumes on the next call; the results never depend on the split. Two steps
@@ -83,7 +83,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
-use pe_physics::{BodyDigest, CheckHash, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, Transfer, WorldImage};
+use pe_physics::{BodyDigest, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, Transfer, WorldImage};
 use pe_seams::{
     Activation, ActivationKey, Advance, ChainId, Class, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
     EffectKey, EffectKind, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash,
@@ -96,6 +96,7 @@ use crate::bodies;
 use crate::costs::{self, CostProbe, PhysicsReads, StepCost};
 use crate::hands;
 use crate::logic::{ScriptCounts, ScriptEvent, ScriptRunner, event_kind};
+use crate::physics_shadow::{PhysicsShadow, ShadowRecord};
 use crate::players;
 use crate::reach_probe::{self, ReachProbe};
 use crate::rerun::{Job, RerunCounts, RerunDone};
@@ -244,7 +245,7 @@ struct Held<S> {
     /// What the state stepped ([`Vector`]).
     vector: Vector,
     image: Arc<WorldImage>,
-    /// The canonical physics transfer, and its check hash (`physics_global`).
+    /// The canonical physics transfer, and the world's id-free `physics_hash` then (`physics_global`, L1).
     transfer: Bytes,
     global: Hash,
     /// The physics world `image` belongs to (`ReplicaImpl::epoch`). The records and the transfer serve exports from
@@ -279,9 +280,9 @@ struct Mark {
     history: Hash,
 }
 
-/// The physics transfer a take_root serialized for the check hash, kept so that a snapshot of the same state never
-/// serializes or hashes it again (5.4): the frame and root it was taken at, the transfer's bytes and their check hash
-/// (`physics_global`). At a live grid frame it also keeps the keyframe the live history took there right after the
+/// The physics transfer a take_root serialized, kept so that a snapshot of the same state never serializes or hashes it
+/// again (5.4): the frame and root it was taken at, the transfer's bytes and the world's `physics_global` (its id-free
+/// `physics_hash`). At a live grid frame it also keeps the keyframe the live history took there right after the
 /// take_root, so a matched cut's snapshot never needs the ring, which thins it.
 struct Taken<S> {
     frame: Frame,
@@ -434,7 +435,7 @@ impl<W: WorldModel> CopyFrom<W> {
         r.physics = match &self.physics {
             SeedPhysics::Transfer(bytes, global) => {
                 let transfer = Transfer::from_bytes(bytes).ok()?;
-                PhysicsWorld::from_transfer(config, &transfer, &CheckHash(global.0)).ok()?
+                PhysicsWorld::from_transfer_hashed(config, &transfer, &global.0).ok()?
             }
             SeedPhysics::Image(image, snapshot) => PhysicsWorld::from_image_with(config, image, snapshot).ok()?,
         };
@@ -735,6 +736,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     costs: Option<Box<costs::Probe>>,
     /// Track R's observer (crate::reach_probe): the reach each replay would need, beside the full replay it runs.
     reach: Option<Box<reach_probe::Observer>>,
+    /// L1's shadow (crate::physics_shadow) and this member's index in it: the id-free hash beside each `physics_global`.
+    shadow: Option<(Arc<PhysicsShadow>, usize)>,
     /// The frame's script touches, for the observer (both logic stages; filled only while observing).
     stage_scripts: Vec<crate::world::ScriptTouch>,
     /// The frame's logic stages' reconciles, for the observer's shadow (filled only while it shadows).
@@ -973,6 +976,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             runner: None,
             costs: None,
             reach: None,
+            shadow: None,
             stage_scripts: Vec::new(),
             shadow_logic: Vec::new(),
             passes,
@@ -1497,8 +1501,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.forget_after(t);
         self.live.insert(t, root);
         let image = self.ring.get(t).map(|k| k.image.clone());
-        if let Some(image) = image {
-            let global = Hash(swap.transfer.check_hash().0);
+        if let Some(image) = image
+            && let Ok(global) = self.physics.physics_hash().map(Hash)
+        {
             let transfer = Bytes::from(swap.transfer.to_bytes());
             let (world, vector) = (self.world.save(), swap.vector.clone());
             let held = Held { frame: t, world, vector, image, transfer, global, epoch: self.epoch, mark: None };
@@ -1986,7 +1991,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         r.world.restore(saved);
         let settings = r.world.settings();
         let config = physics_config(r.config.physics, &settings, settings.rate)?;
-        r.physics = PhysicsWorld::from_transfer(config, transfer, &CheckHash(global.0))?;
+        r.physics = PhysicsWorld::from_transfer_hashed(config, transfer, &global.0)?;
         // Off the live history for good, as `root_at_cut`'s re-step is: no prediction starts or runs in the copy, so
         // its roots are every member's, never the local author's preview (@design-reviewer's F1).
         r.world.set_scratch(true);
@@ -2051,7 +2056,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         W: Clone,
     {
         let transfer = self.physics.save_transfer()?;
-        let global = Hash(transfer.check_hash().0);
+        let global = Hash(self.physics.physics_hash()?);
         let mut r = self.copy_at(&self.world.save(), &transfer, global, self.frame, self.stale_rows, runner)?;
         r.vector = self.vector.clone();
         Ok(r)
@@ -2219,6 +2224,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn with_cost_probe(mut self, probe: CostProbe) -> Self {
         self.costs = Some(Box::new(costs::Probe::new(probe)));
         self
+    }
+
+    /// Record L1's id-free `physics_hash` beside every `physics_global` taken for a root, as member `member` of
+    /// `shadow` (crate::physics_shadow, d2 L1 (d)), with the masked kinds' fingerprints. For tests and the harness:
+    /// it costs a second hash per root and changes no result.
+    pub fn with_physics_shadow(mut self, shadow: Arc<PhysicsShadow>, member: usize) -> Self {
+        self.shadow = Some((shadow, member));
+        self
+    }
+
+    /// The shadow's record for the physics world as it is now, taken as frame `frame`'s, with its `physics_global`.
+    fn shadow_note(&self, frame: Frame) {
+        if let Some((shadow, member)) = &self.shadow {
+            // The whole image's check hash beside the id-free one (since L1's switch `physics_global` is the latter).
+            let Ok(check) = self.physics.check_hash() else { return };
+            let global = Hash(check.0);
+            let l1 = self.physics.physics_hash().ok();
+            let masked = self.physics.masked_prints().ok();
+            shadow.note(ShadowRecord { member: *member, frame, global, l1, masked });
+        }
     }
 
     /// Observe what each replay's reach would be (crate::reach_probe, re-solve step 4's G1), into `probe`. With
@@ -3133,11 +3158,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Step 10, at a cut frame: every bound body's `BodyState` and the domain's `physics_global`, then the root.
     fn take_root(&mut self) -> Hash {
+        self.take_root_at(self.frame)
+    }
+
+    /// [`Self::take_root`] for the physics world as frame `frame`'s (the shadow's frame; an import's cut).
+    fn take_root_at(&mut self, frame: Frame) -> Hash {
         let probe = self.costs.is_some();
         let at = || probe.then(std::time::Instant::now);
         let (t_rows, mut t_write) = (at(), None);
         let taken = match self.physics_rows() {
             Ok((rows, transfer, global)) => {
+                self.shadow_note(frame);
                 t_write = at();
                 self.world.write_physics(&rows, global);
                 Some((transfer, global))
@@ -3179,6 +3210,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.world.restore(&key.world);
         let restored = self.physics.restore_image(&key.image).is_ok();
         let rows = if restored { self.physics_rows().ok() } else { None };
+        if rows.is_some() {
+            self.shadow_note(c);
+        }
         let back = self.physics.restore_image(&image).is_ok();
         self.world.restore(&world);
         match rows {
@@ -3215,9 +3249,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let sleep_time = self.sleep_time(id);
             rows.push((id, BodyStateRow { linear, angular, awake, sleep_time, digest: digest.0 }));
         }
-        // `PhysicsWorld::check_hash`, with the transfer's bytes kept.
+        // L1's id-free `physics_hash` (replica.md 5.1), with the canonical transfer's bytes kept for snapshots.
         let transfer = Bytes::from(self.physics.save_transfer()?.to_bytes());
-        let global = Hash(CheckHash::of(&transfer).0);
+        let global = Hash(self.physics.physics_hash()?);
         Ok((rows, transfer, global))
     }
 
@@ -3750,8 +3784,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let taken = self.taken.take().filter(|t| self.config.reuse_live && t.frame == at && t.root == root);
         let transfer = match taken {
             Some(t) => Ok((t.transfer, t.global)),
-            None => self.physics.save_transfer().map(|t| (Bytes::from(t.to_bytes()), Hash(t.check_hash().0))),
+            None => self
+                .physics
+                .save_transfer()
+                .and_then(|t| Ok((Bytes::from(t.to_bytes()), Hash(self.physics.physics_hash()?)))),
         };
+        if transfer.is_ok() {
+            self.shadow_note(at);
+        }
         let (Ok((transfer, global)), Ok(image)) = (transfer, self.physics.save_image()) else {
             self.faults += 1;
             return Err(RootError::Damaged);
@@ -4189,7 +4229,7 @@ fn physics_config(
 /// A new physics world from a canonical transfer whose check hash is `global`; `None` if it is not one.
 fn restored(config: PhysicsConfig, bytes: &[u8], global: Hash) -> Option<PhysicsWorld> {
     let transfer = Transfer::from_bytes(bytes).ok()?;
-    PhysicsWorld::from_transfer(config, &transfer, &CheckHash(global.0)).ok()
+    PhysicsWorld::from_transfer_hashed(config, &transfer, &global.0).ok()
 }
 
 impl<W: WorldModel> ReplicaImpl<W> {
@@ -4596,7 +4636,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let sound = self.world.tree(&held.world).verify().is_ok() && {
             self.world.restore(&held.world);
             self.physics.restore_image(&held.image).is_ok()
-                && self.physics.check_hash().is_ok_and(|c| Hash(c.0) == held.global)
+                && self.physics.physics_hash().is_ok_and(|c| Hash(c) == held.global)
                 && self.world.root() == cv_root
         };
         if !sound {
@@ -4727,9 +4767,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // The patched state's root in the new physics world; the live state comes back unless it is the target.
         let old = std::mem::replace(&mut self.physics, physics);
         let old_origin = std::mem::replace(&mut self.origin, settings.origin);
-        let root = self.take_root();
-        let saved = (root == import.target_root).then(|| (self.physics.save_transfer(), self.physics.save_image()));
-        let Some((Ok(transfer), Ok(image))) = saved else {
+        let root = self.take_root_at(c);
+        let saved = (root == import.target_root)
+            .then(|| (self.physics.save_transfer(), self.physics.save_image(), self.physics.physics_hash()));
+        let Some((Ok(transfer), Ok(image), Ok(global))) = saved else {
             self.world.restore(&live);
             self.physics = old;
             self.origin = old_origin;
@@ -4777,7 +4818,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // of their images is restored again.
         self.epoch += 1;
         self.lineage += 1;
-        let global = Hash(transfer.check_hash().0);
+        let global = Hash(global);
         let transfer = Bytes::from(transfer.to_bytes());
         let held = Held {
             frame: c,

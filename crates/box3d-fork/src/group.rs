@@ -561,10 +561,10 @@ fn set_contact_bits(world: &mut World, contact_id: i32, color: i32) {
 /// ties by shape (pe-physics' mover). Under `World::canonical_contact_order`, its canonical key (from its owner's
 /// object id, so the same in a group replayed alone and in the whole world); otherwise its id + 1, the order of
 /// `ShapeId::index1`.
-pub fn shape_order(world: &World, shape_id: i32) -> u128 {
+pub fn shape_order(world: &World, shape_id: i32) -> crate::shape::CanonicalKey {
     if world.canonical_contact_order {
         crate::contact::collide::canonical_shape_key(world, shape_id)
     } else {
-        shape_id as u128 + 1
+        (0, shape_id as u32 + 1)
     }
 }

@@ -544,7 +544,7 @@ fn fast_bodies_into_two_statics_hash_alike_whatever_the_statics_order() {
 
 /// Every live shape's canonical key (0 is no key).
 fn unkeyed_shapes(pw: &PhysicsWorld) -> usize {
-    pw.raw().shapes.iter().filter(|s| s.id != -1 && s.canonical_key == 0).count()
+    pw.raw().shapes.iter().filter(|s| s.id != -1 && s.canonical_key == box3d_rust::shape::UNKEYED).count()
 }
 
 /// Under the canonical rules every shape has its key whenever the step reads it: a body added mid-session is keyed
@@ -740,4 +740,24 @@ fn hits_come_in_content_order_whatever_order_the_world_was_built_in() {
         assert_eq!(ha, hb, "frame {f}: the hits");
     }
     assert!(most >= 2, "a frame with two hits or more: {most}");
+}
+
+/// L1's switch: a transfer imported against a root's `physics_global` (its id-free `physics_hash`) is rebuilt and
+/// refused unless the rebuilt world's `physics_hash` is that value; the whole image's check hash no longer names it.
+#[test]
+fn a_transfer_is_imported_against_its_physics_hash() {
+    let config = PhysicsConfig::engine();
+    let mut pw = world(config, Order::PileByPile, &[0]);
+    for f in 0..120 {
+        step(&mut pw, f, &[0], false);
+    }
+    let (transfer, global) = (pw.save_transfer().unwrap(), pw.physics_hash().unwrap());
+    let copy = PhysicsWorld::from_transfer_hashed(config, &transfer, &global).expect("imported");
+    assert_eq!(copy.physics_hash().unwrap(), global);
+    let check = transfer.check_hash().0;
+    assert_ne!(check, global, "the two hashes differ");
+    assert!(PhysicsWorld::from_transfer_hashed(config, &transfer, &check).is_err(), "the check hash is refused");
+    let mut wrong = global;
+    wrong[0] ^= 1;
+    assert!(PhysicsWorld::from_transfer_hashed(config, &transfer, &wrong).is_err(), "another value is refused");
 }

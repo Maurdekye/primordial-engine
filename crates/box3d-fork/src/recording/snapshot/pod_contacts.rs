@@ -393,7 +393,7 @@ fn des_shape_scalars(r: &mut SnapReader<'_>) -> Shape {
         material: r.material(),
         materials: Vec::new(),
         filter: r.filter(),
-        canonical_key: 0,
+        canonical_key: crate::shape::UNKEYED,
         user_data: {
             let _ = r.u64();
             0

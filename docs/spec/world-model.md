@@ -1364,7 +1364,7 @@ world root   = H("pe.root"   ‖ frame u64 ‖ config hash ‖ tables root ‖ c
                                claims, cooldowns, tombstones, hand packs, push windows, field modes, feed)
                                                    each table hash is a sorted-map hash (6.6)
   domain root  = H("pe.domain" ‖ domain id u64 ‖ objects root ‖ physics_global)
-                 physics_global is pe-physics's hash of that domain's physics image (6.3); per domain, so M4's
+                 physics_global is pe-physics's id-free hash of that domain's physics (6.3); per domain, so M4's
                  domains per contact group change no format (@design-reviewer's r5 Low 1)
   objects root = the root of a path-compressed 16-way trie over the ObjectIds of that domain's World objects
     inner node = H("pe.node"  ‖ depth u8 ‖ the node's prefix, ceil(depth / 2) bytes, two nibbles per byte, high
@@ -1421,12 +1421,14 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
 - **`physics_global` makes it complete** (@vdw-physics). A step also reads state that belongs to no body or pair and
   cannot be split out of the fork: the id pools, the constraint graph's colours and order, joint colours, solver-set
   membership and order, islands, the broad-phase trees and move buffer, and sensor state [V as @vdw-physics cites:
-  `crates/box3d-fork/src/id_pool.rs:36-44`, `constraint_graph.rs:75-130`]. So `physics_global` is pe-physics's
-  full-state check hash: BLAKE3 over the canonical transfer bytes of the whole physics world
-  [V as cited: `crates/pe-physics/src/image.rs:343-347, 477-481`]. With it, equal roots give equal futures
-  (@diverge-eng's R-H1).
+  `crates/box3d-fork/src/id_pool.rs:36-44`, `constraint_graph.rs:75-130`]. So `physics_global` covers the whole
+  physics world: since re-solve step 4's L1 it is pe-physics's id-free `physics_hash`, which names every record by
+  its owner's keys rather than Box3D's ids, slots and order, and is complete under the canonical rules (replica.md
+  5.2). With it, equal roots give equal futures (@diverge-eng's R-H1). Before L1 it was the check hash over the
+  canonical transfer bytes.
 - **What a mismatch means.** A mismatch in a leaf names the object. A mismatch only in `physics_global` means equal
-  body values with a different solver history: rare, not localizable, and repaired by the whole-image restore.
+  body values with different content outside them (a contact cache, an island, a joint): rare, not localizable, and
+  repaired by the whole-image restore.
 - **Cost at a cut** [I, @vdw-physics's estimate]: about 0.2 ms for 500 body digests and 1-2 ms for the image hash;
   M2's incremental images cache both.
 - **Not covered at all,** by design: `Local` objects; the drawn state of the display layer; caches; blob bytes
@@ -3277,8 +3279,8 @@ For the reviewers and the coordinator. None needs the user, as far as I can see 
    physics and rendering, and buys a wall nobody has to trust.
 7. **Missing blobs never stop the world** (3.4): display blobs draw a stand-in; simulation blobs make only the
    lacking machine lag, as for a late entry. This narrows D17's "a missing artifact pauses that peer".
-8. **The per-body physics digest** (6.3, 9.2): agreed with @vdw-physics, with `physics_global` as the full image
-   hash and no per-body setter.
+8. **The per-body physics digest** (6.3, 9.2): agreed with @vdw-physics, with `physics_global` as the whole world's
+   hash (the id-free `physics_hash` since L1) and no per-body setter.
 9. **Ids of logic spawns** (2.1) are WS-logic's to confirm.
 11. **For the hash-tree slice** (@chunks-reviewer, on world/edit-v1): apply outcomes depend on World tables that
     pe-sim's `state_hash` and `Snapshot` do not cover (`members`, `tombstones`, `rate`, `claims`, `depth_limit`;

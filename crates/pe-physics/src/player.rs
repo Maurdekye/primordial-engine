@@ -55,7 +55,7 @@ use box3d_rust::math_functions::{
     rotate_vector, sub, sub_pos,
 };
 use box3d_rust::mover::{clip_vector, solve_planes};
-use box3d_rust::shape::{create_capsule_shape, shape_get_body, shape_get_hull, shape_get_type};
+use box3d_rust::shape::{CanonicalKey, create_capsule_shape, shape_get_body, shape_get_hull, shape_get_type};
 use box3d_rust::types::{BodyType, QueryFilter, default_body_def, default_query_filter, default_shape_def};
 use box3d_rust::world::{World, world_cast_mover, world_cast_shape, world_collide_mover, world_overlap_shape};
 use pe_core::ids::ObjectId;
@@ -439,7 +439,7 @@ fn push_out(world: &World, shape: ShapeId, at: Pos, capsule: &Capsule) -> Option
 }
 
 /// A probe's candidate hit: its fraction, its tie key (shape id, child, triangle), normal, point and body.
-type ProbeHit = (f32, (u128, i32, i32), Vec3, Pos, BodyId);
+type ProbeHit = (f32, (CanonicalKey, i32, i32), Vec3, Pos, BodyId);
 
 /// What a probe found: the ground, the world point it touched, and the body it belongs to.
 #[derive(Clone, Copy, Debug)]
@@ -713,7 +713,7 @@ impl PhysicsWorld {
         };
         let filter = player_query_filter();
         // Sorted with the static planes last, so that in each of the plane solver's passes they have the last word.
-        let mut found: Vec<(bool, u128, i32, CollisionPlane)> = Vec::new();
+        let mut found: Vec<(bool, CanonicalKey, i32, CollisionPlane)> = Vec::new();
         let fixed = |shape: ShapeId| body_get_type(world, shape_get_body(world, shape)) == BodyType::Static;
         world_collide_mover(world, at, capsule, &filter, |shape, results| {
             if solid.shape(world, shape) {
@@ -803,7 +803,7 @@ impl PhysicsWorld {
         let clear = params.hand_clear * params.hand_clear;
         let by_hand = |p: Pos| hands.iter().any(|&h| length_squared(sub_pos(p, h)) <= clear);
         // Per object: depth, shape, plane order, push direction and point; the deepest plane wins, ties by shape.
-        let mut touched: BTreeMap<ObjectId, (f32, u128, i32, Vec3, Pos)> = BTreeMap::new();
+        let mut touched: BTreeMap<ObjectId, (f32, CanonicalKey, i32, Vec3, Pos)> = BTreeMap::new();
         for capsule in [params.capsule(), params.push_capsule()] {
             world_collide_mover(world, feet, &capsule, &filter, |shape, results| {
                 let body = shape_get_body(world, shape);

@@ -512,7 +512,7 @@ pub fn collide(world: &mut World, dt: f32) {
                 let (x, y) = (canonical_shape_key(world, c.shape_id_a), canonical_shape_key(world, c.shape_id_b));
                 (1, x.min(y), x.max(y), c.child_index)
             } else {
-                (0, id as u128, 0, 0)
+                (0, (id as u128, 0), (0, 0), 0)
             }
         });
     }
@@ -619,18 +619,18 @@ pub fn collide(world: &mut World, dt: f32) {
     world.validate_solver_sets();
 }
 
-/// Re-solve spike: a shape's place in the canonical contact order (its owner's key, else its id).
-pub(crate) fn canonical_shape_key(world: &World, shape_id: i32) -> u128 {
+/// Re-solve spike: a shape's place in the canonical contact order (its owner's key, else `(0, id)`).
+pub(crate) fn canonical_shape_key(world: &World, shape_id: i32) -> crate::shape::CanonicalKey {
     match world.shapes[shape_id as usize].canonical_key {
-        0 => shape_id as u128,
+        crate::shape::UNKEYED => (0, shape_id as u32),
         k => k,
     }
 }
 
-/// L0: a body's place in the canonical order, its first shape's key (0 for a body with no shape).
-pub(crate) fn canonical_body_key(world: &World, body_id: i32) -> u128 {
+/// L0: a body's place in the canonical order, its first shape's key (`UNKEYED` for a body with no shape).
+pub(crate) fn canonical_body_key(world: &World, body_id: i32) -> crate::shape::CanonicalKey {
     match world.bodies[body_id as usize].head_shape_id {
-        crate::core::NULL_INDEX => 0,
+        crate::core::NULL_INDEX => crate::shape::UNKEYED,
         s => canonical_shape_key(world, s),
     }
 }
@@ -638,14 +638,17 @@ pub(crate) fn canonical_body_key(world: &World, body_id: i32) -> u128 {
 /// L0: a joint's place in the canonical order: its bodies' keys (the lesser first, then which side is A), its type, and
 /// its owner's key last ([`crate::joint::Joint::canonical_key`]), which separates joints of one type between the same
 /// two bodies.
-pub(crate) fn canonical_joint_order(world: &World, body_id_a: i32, body_id_b: i32, type_: u8, joint_id: i32) -> (u128, u128, bool, u8, u64) {
+pub(crate) fn canonical_joint_order(world: &World, body_id_a: i32, body_id_b: i32, type_: u8, joint_id: i32) -> (crate::shape::CanonicalKey, crate::shape::CanonicalKey, bool, u8, u64) {
     let (x, y) = (canonical_body_key(world, body_id_a), canonical_body_key(world, body_id_b));
     (x.min(y), x.max(y), x > y, type_, world.joints[joint_id as usize].canonical_key)
 }
 
 /// L0: a contact's place in the canonical order: its shapes' keys, the lesser first, then its child (a mesh's or a
 /// compound's).
-pub(crate) fn canonical_contact_order_key(world: &World, contact_id: i32) -> (u128, u128, i32) {
+pub(crate) fn canonical_contact_order_key(
+    world: &World,
+    contact_id: i32,
+) -> (crate::shape::CanonicalKey, crate::shape::CanonicalKey, i32) {
     let c = &world.contacts[contact_id as usize];
     let (x, y) = (canonical_shape_key(world, c.shape_id_a), canonical_shape_key(world, c.shape_id_b));
     (x.min(y), x.max(y), c.child_index)

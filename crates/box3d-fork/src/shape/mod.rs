@@ -80,6 +80,13 @@ impl Default for ShapeGeometry {
 /// A single-material shape keeps its material inline. Multi-material meshes and
 /// compounds own a heap array in [`Self::materials`]. Reach materials the same
 /// way for both via [`Shape::shape_materials`].
+/// A shape's canonical key: its owner's whole object id, then the shape's place on its body (from 1). Neither part is
+/// truncated, so two shapes of different owners or places never share a key.
+pub type CanonicalKey = (u128, u32);
+
+/// No key: the canonical order falls back to the shape id (`(0, id)`, before every keyed shape).
+pub const UNKEYED: CanonicalKey = (0, 0);
+
 #[derive(Debug, Clone)]
 pub struct Shape {
     pub id: i32,
@@ -103,8 +110,9 @@ pub struct Shape {
 
     pub filter: Filter,
     /// Re-solve spike (not in the image; its owner sets it after every build or restore): a key for this shape that
-    /// doesn't depend on id pools, which `World::canonical_contact_order` orders contacts by. 0: use the shape id.
-    pub canonical_key: u128,
+    /// doesn't depend on id pools, which `World::canonical_contact_order` orders contacts by. `UNKEYED`: use the
+    /// shape id.
+    pub canonical_key: CanonicalKey,
     pub user_data: u64,
     /// Application user shape pointer (C: `void* userShape`).
     pub user_shape: u64,
@@ -231,7 +239,7 @@ impl Default for Shape {
             material: SurfaceMaterial::default(),
             materials: Vec::new(),
             filter: Filter::default(),
-            canonical_key: 0,
+            canonical_key: UNKEYED,
             user_data: 0,
             user_shape: 0,
             name_id: 0,

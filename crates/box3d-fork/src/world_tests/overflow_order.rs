@@ -30,7 +30,7 @@ fn hub_world(canonical: bool) -> World {
     let mut keyed = 0u128;
     let mut key_last_shape = |world: &mut World, shape: crate::id::ShapeId| {
         keyed += 1;
-        world.shapes[(shape.index1 - 1) as usize].canonical_key = (keyed << 8) | 1;
+        world.shapes[(shape.index1 - 1) as usize].canonical_key = (keyed, 1);
     };
     let mut body_def = default_body_def();
     body_def.position = pos(0.0, -1.0, 0.0);

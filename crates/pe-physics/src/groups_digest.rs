@@ -107,6 +107,20 @@ impl PhysicsWorld {
         })
     }
 
+    /// What the id-free encoding masks, fingerprinted by kind (slots, pool ids, order): L1's shadow names which differ
+    /// where two worlds' check hashes differ but their `physics_hash`es don't (d2 L1 (d)). Diagnostic only.
+    pub fn masked_prints(&self) -> Result<box3d_rust::id_free::MaskedPrints, PhysicsError> {
+        self.usable()?;
+        let anchor = self.anchor.map(|b| b.index1 - 1);
+        let body = |b: i32| match self.objects.get(&(b + 1)) {
+            Some(o) => o.to_u128(),
+            None if Some(b) == anchor => ANCHOR_KEY,
+            None => 0,
+        };
+        let (none, joint) = (|_: i32| Vec::new(), |_: i32| (0, Vec::new()));
+        Ok(box3d_rust::id_free::masked_prints(&self.world, &Keys { body: &body, body_extra: &none, joint: &joint }))
+    }
+
     /// Every group's id-free digest at this frame, in key order. O(world).
     pub fn group_digests(&self) -> Result<Vec<GroupDigest>, PhysicsError> {
         Ok(Self::digests_of(&self.id_free_encoding(&[])?).0)

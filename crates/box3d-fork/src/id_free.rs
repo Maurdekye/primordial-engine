@@ -531,3 +531,79 @@ fn masked_joint_sim(s: &JointSim) -> JointSim {
     m
 }
 
+
+/// L1's shadow (d2 L1 (d), @design-reviewer's addition): fingerprints of what the encoding masks, by kind, so a frame
+/// where two worlds' images differ but their encodings don't can name what differed. Diagnostic only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MaskedPrints {
+    /// Array slots: each live body's index and each live shape's id, by owner key.
+    pub slots: u64,
+    /// Pool ids: each contact's, joint's and island's id, and each body's, contact's, joint's and island's solver set,
+    /// by owner key.
+    pub ids: u64,
+    /// Order: each body's, contact's, joint's and island's place in its array, and each contact's and joint's colour.
+    pub order: u64,
+}
+
+/// The masked parts' fingerprints ([`MaskedPrints`]) of `world`, keyed by `keys`' body keys and the shapes' and
+/// joints' canonical keys. Free slots are skipped.
+pub fn masked_prints(world: &World, keys: &Keys<'_>) -> MaskedPrints {
+    let bkey = |b: i32| if b >= 0 && world.bodies[b as usize].id != NULL_INDEX { (keys.body)(b) } else { 0 };
+    let skey = |s: i32| {
+        let k = crate::contact::collide::canonical_shape_key(world, s);
+        let b = world.shapes[s as usize].body_id;
+        (bkey(b), k.0, k.1)
+    };
+    let mut slots: Vec<Vec<u8>> = Vec::new();
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    let mut order: Vec<Vec<u8>> = Vec::new();
+    let rec = |tag: u8, key: &[u8], vals: &[i32]| {
+        let mut v = vec![tag];
+        v.extend_from_slice(key);
+        for x in vals {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v
+    };
+    for (b, body) in world.bodies.iter().enumerate().filter(|(_, b)| b.id != NULL_INDEX) {
+        let k = bkey(b as i32).to_le_bytes();
+        slots.push(rec(1, &k, &[b as i32]));
+        ids.push(rec(1, &k, &[body.set_index]));
+        order.push(rec(1, &k, &[body.local_index]));
+    }
+    for (s, shape) in world.shapes.iter().enumerate().filter(|(_, s)| s.id != NULL_INDEX) {
+        let (b, o, p) = skey(s as i32);
+        let mut k = b.to_le_bytes().to_vec();
+        k.extend_from_slice(&o.to_le_bytes());
+        k.extend_from_slice(&p.to_le_bytes());
+        slots.push(rec(2, &k, &[shape.id]));
+    }
+    for c in world.contacts.iter().filter(|c| c.contact_id != NULL_INDEX) {
+        let (a, b) = (skey(c.shape_id_a), skey(c.shape_id_b));
+        let (lo, hi) = (a.min(b), a.max(b));
+        let mut k = Vec::new();
+        for (x, y, z) in [lo, hi] {
+            k.extend_from_slice(&x.to_le_bytes());
+            k.extend_from_slice(&y.to_le_bytes());
+            k.extend_from_slice(&z.to_le_bytes());
+        }
+        k.extend_from_slice(&c.child_index.to_le_bytes());
+        ids.push(rec(3, &k, &[c.contact_id, c.set_index]));
+        order.push(rec(3, &k, &[c.local_index, c.color_index]));
+    }
+    for j in world.joints.iter().filter(|j| j.joint_id != NULL_INDEX) {
+        let k = j.canonical_key.to_le_bytes();
+        ids.push(rec(4, &k, &[j.joint_id, j.set_index]));
+        order.push(rec(4, &k, &[j.local_index, j.color_index]));
+    }
+    for i in world.islands.iter().filter(|i| i.island_id != NULL_INDEX) {
+        let k = i.bodies.iter().map(|&b| bkey(b)).min().unwrap_or(0).to_le_bytes();
+        ids.push(rec(5, &k, &[i.island_id, i.set_index]));
+        order.push(rec(5, &k, &[i.local_index]));
+    }
+    let print = |mut v: Vec<Vec<u8>>| {
+        v.sort_unstable();
+        crate::core::hash64_non_zero(&v.concat())
+    };
+    MaskedPrints { slots: print(slots), ids: print(ids), order: print(order) }
+}

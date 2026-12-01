@@ -699,9 +699,9 @@ impl PhysicsWorld {
     /// One body's shapes' canonical keys ([`Self::set_canonical_keys`]).
     pub(crate) fn key_shapes(&mut self, id: ObjectId, body: BodyId) {
         let mut shape = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
-        let mut n: u128 = 1;
+        let mut n: u32 = 1;
         while shape != -1 {
-            self.world.shapes[shape as usize].canonical_key = (id.to_u128() << 8) | n;
+            self.world.shapes[shape as usize].canonical_key = (id.to_u128(), n);
             shape = self.world.shapes[shape as usize].next_shape_id;
             n += 1;
         }
@@ -719,9 +719,9 @@ impl PhysicsWorld {
     fn assert_keyed(&self) {
         for (&id, &body) in &self.bodies {
             let mut shape = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
-            let mut n: u128 = 1;
+            let mut n: u32 = 1;
             while shape != -1 {
-                debug_assert_eq!(self.world.shapes[shape as usize].canonical_key, (id.to_u128() << 8) | n, "{id:?}");
+                debug_assert_eq!(self.world.shapes[shape as usize].canonical_key, (id.to_u128(), n), "{id:?}");
                 shape = self.world.shapes[shape as usize].next_shape_id;
                 n += 1;
             }

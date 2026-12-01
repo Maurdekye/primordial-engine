@@ -368,9 +368,9 @@ pair: body and contact ids come from free-list pools [V `crates/box3d-fork/src/i
 [V `constraint_graph.rs:75-130`, same]. Bodies written back through the API diverged at the first step
 [V design.md 6.9, cited by @design-reviewer]. So, by WS-state's decision (`docs/spec/replica.md`, branch
 `ws/state`):
-- the replica's root hashes the world-model root together with pe-physics's full-state check hash over its
-  canonical transfer bytes, which cover the pools, colours, contacts, warm starts, sleep timers and islands
-  [V `image.rs:343-347`, `477-481`];
+- the replica's root hashes the world-model root together with pe-physics's whole-world hash, which covers the
+  contacts, warm starts, sleep timers and islands (since re-solve step 4's L1 the id-free `physics_hash`, which
+  leaves out Box3D's ids, slots and order; replica.md 5.2);
 - **in M1, rung 2 for physics** fetches the source's whole physics transfer at `C`, checks it against the root's
   physics part, restores the whole physics world, and replays forward. Exact; about 1.2 MB for the M1 ball pit
   [V file 02 bench, cited by @vdw-physics]. World-model rows are still patched one by one;

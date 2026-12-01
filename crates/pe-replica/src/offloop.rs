@@ -389,7 +389,7 @@ impl OffLoop<PeWorld> {
         let physics = Some(PhysicsImage {
             domain: self.r.domain(),
             frame: a,
-            global: Hash(transfer.check_hash().0),
+            global: Hash(self.r.physics().physics_hash()?),
             bytes: Bytes::from(transfer.to_bytes()),
         });
         let absent = gone.into_iter().map(LeafKey::Object).collect();

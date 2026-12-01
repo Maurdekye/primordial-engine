@@ -1186,6 +1186,9 @@ impl SweptPass {
                 .min()
                 .expect("a swept pair has a non-static endpoint");
             let count = island.pairs.len() as u128;
+            // The key folded to one number for the rotation only (a shared value is harmless here); it is the narrow
+            // key's value (id << 8 | place) for every id and place the narrow key held, so no order moves.
+            let key = key.0.wrapping_shl(8) | u128::from(key.1 & 0xff);
             island.first = ((u128::from(world.step_index) % count + key % count) % count) as usize;
         }
         islands
@@ -2034,7 +2037,7 @@ fn proxy_radius(proxy: &ShapeProxy, center: Vec3) -> f32 {
 }
 
 /// Re-solve spike: a body's place in the canonical order (its first shape's key, else its id).
-fn body_key(world: &World, body_id: i32) -> u128 {
+fn body_key(world: &World, body_id: i32) -> crate::shape::CanonicalKey {
     let s = world.bodies[body_id as usize].head_shape_id;
-    if s == NULL_INDEX { body_id as u128 } else { crate::contact::collide::canonical_shape_key(world, s) }
+    if s == NULL_INDEX { (0, body_id as u32) } else { crate::contact::collide::canonical_shape_key(world, s) }
 }

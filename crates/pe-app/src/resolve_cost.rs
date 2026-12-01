@@ -48,6 +48,9 @@ pub(crate) enum Track {
     /// ball at frame 120, lifts it to 1 m over the next second and then carries it, swaying 20 cm each way every two
     /// seconds.
     Hold,
+    /// A two-player carry (L1's shadow, d2 L1 (d)): member 0 holds as in `Hold`; every other member's hand follows 3 cm
+    /// beside it and closes on the same ball at the same frame, so two hands hold one ball.
+    Carry,
 }
 
 impl Track {
@@ -58,13 +61,14 @@ impl Track {
             Track::Closed => "closed",
             Track::Still => "still",
             Track::Hold => "hold",
+            Track::Carry => "carry",
         }
     }
 
     /// Member `k`'s right hand at frame `f`: its rig position (the rig is the identity at the origin) and whether it is
     /// closed. `jitter` adds a few millimetres, the same for the same seed.
     fn pose(self, k: usize, f: u64, seed: u64) -> ([f32; 3], bool) {
-        let z = 0.15 * k as f32 - 0.2;
+        let z = if self == Track::Carry { 0.03 * k as f32 - 0.2 } else { 0.15 * k as f32 - 0.2 };
         let j = jitter(seed, k, f);
         let (p, closed) = match self {
             Track::Open => {
@@ -90,7 +94,7 @@ impl Track {
                 ([0.1 * a.sin(), 1.5 + 0.05 * a.cos(), 0.4 * k as f32], true)
             }
             Track::Still => ([0.0, 3.0, 0.4 * k as f32], false),
-            Track::Hold => {
+            Track::Hold | Track::Carry => {
                 let (down_from, close_at, up_by) = (30, 120, 240);
                 if f < down_from {
                     ([0.0, 1.0, z], false)
@@ -820,6 +824,80 @@ fn grid_runs() {
         std::fs::write(&path, &lines).expect("the JSON lines");
     }
     println!("wrote {}", path.display());
+}
+
+/// L1's shadow (re-solve step 4 track Q, d2 L1 (d)): the id-free `physics_hash` beside every `physics_global` each
+/// member takes, over the built scenes (swat, hold, a two-player carry, the 200- and 500-ball mixes, 4 workers and the
+/// spawn flood), `PE_RESOLVE_FRAMES` frames each (default 600). One JSON line per scene to
+/// `PE_RESOLVE_OUT/l1-shadow.jsonl`; fails if any scene has a finding (physics_shadow's three-case rule, and a
+/// masked-only frame no fingerprinted kind explains).
+#[test]
+#[ignore = "L1's shadow over the harness scenes: run on purpose, in release"]
+fn l1_shadow_runs() {
+    use pe_replica::physics_shadow::PhysicsShadow;
+    let frames = std::env::var("PE_RESOLVE_FRAMES").ok().and_then(|f| f.parse().ok()).unwrap_or(600);
+    let out = std::env::var_os("PE_RESOLVE_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().expect("this binary").parent().expect("its folder").to_path_buf());
+    std::fs::create_dir_all(&out).expect("the output folder");
+    let path = out.join("l1-shadow.jsonl");
+    let base = Scenario { frames, probe: false, ..Scenario::default() };
+    let mut scenes = Vec::new();
+    for balls in [200, 500] {
+        for tracks in [vec![Track::Open, Track::Open], vec![Track::Swat, Track::Open], vec![Track::Swat, Track::Swat]] {
+            scenes.push(Scenario { balls, tracks, ..base.clone() });
+        }
+    }
+    scenes.push(Scenario { tracks: vec![Track::Hold, Track::Swat], ..base.clone() });
+    scenes.push(Scenario { tracks: vec![Track::Carry, Track::Carry], ..base.clone() });
+    scenes.push(Scenario { tracks: vec![Track::Swat; 4], ..base.clone() });
+    scenes.push(Scenario { workers: 4, ..base.clone() });
+    scenes.push(Scenario { tracks: vec![Track::Still, Track::Still], flood: Some(4), ..base.clone() });
+    let (mut lines, mut dirty) = (String::new(), Vec::new());
+    for s in scenes {
+        let shadow = Arc::new(PhysicsShadow::new());
+        let held = shadow.clone();
+        let s = Scenario {
+            replica_hook: Some(ReplicaHook(Arc::new(move |i, r| r.with_physics_shadow(held.clone(), i)))),
+            ..s
+        };
+        let r = run(&s);
+        let v = shadow.verdicts();
+        let kinds = |f: fn(&pe_replica::physics_shadow::MaskedKinds) -> bool| {
+            v.masked_only.iter().filter(|m| m.3.as_ref().is_some_and(f)).count()
+        };
+        let line = serde_json::json!({
+            "scene": r.scenario.mix(),
+            "balls": s.balls,
+            "members": s.tracks.len(),
+            "workers": s.workers,
+            "flood": s.flood,
+            "frames": frames,
+            "records": v.records,
+            "compared": v.compared,
+            "both_equal": v.both_equal,
+            "both_unequal": v.both_unequal,
+            "masked_only": v.masked_only.len(),
+            "masked_slots": kinds(|k| k.slots),
+            "masked_ids": kinds(|k| k.ids),
+            "masked_order": kinds(|k| k.order),
+            "first_masked_only": format!("{:?}", &v.masked_only[..v.masked_only.len().min(4)]),
+            "unexplained": format!("{:?}", v.unexplained),
+            "not_a_function": format!("{:?}", v.not_a_function),
+            "later_split": format!("{:?}", v.later_split),
+            "unencoded": v.unencoded,
+            "clean": v.clean(),
+        });
+        println!("{line}");
+        lines.push_str(&line.to_string());
+        lines.push('\n');
+        std::fs::write(&path, &lines).expect("the JSON lines");
+        if !v.clean() {
+            dirty.push(r.scenario.mix());
+        }
+    }
+    println!("wrote {}", path.display());
+    assert!(dirty.is_empty(), "findings in {dirty:?}");
 }
 
 /// Red 1 (spec 4): the probe changes nothing. The same scenario with the probe on and off gives the same roots at

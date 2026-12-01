@@ -836,11 +836,17 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   `crates/pe-physics/src/digest.rs`]: the body's pose bits, its velocities, its awake flag and sleep timer, and the
   touching contacts it shares with every body of a higher object id, manifold by manifold and point by point. Each
   pair is covered once, by its lower id.
-- **`physics_global`, in the domain's node:** pe-physics's full-state check hash (`PhysicsWorld::check_hash`), BLAKE3
-  over the domain's canonical transfer bytes. It covers the whole physics world: the hands' bodies, the grab joints,
-  and a contact with a body that has no object id (a grab's anchor), which no per-body digest covers.
+- **`physics_global`, in the domain's node:** pe-physics's id-free physics hash (`PhysicsWorld::physics_hash`,
+  re-solve step 4's L1). It covers the whole physics world's content, the hands' bodies, the grab joints and a
+  contact with a body that has no object id (a grab's anchor) included, which no per-body digest covers. It names
+  each record by its owner's keys, never by Box3D's ids, array slots or order, and composes per group: a hash of the
+  shared part (statics, world state) and each group's (an island, or a lone non-static body) digest in key order
+  [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. An import rebuilds the world
+  from the canonical transfer and compares its `physics_hash` with the root's (`PhysicsWorld::from_transfer_hashed`).
+  Until L1's switch it was the whole image's check hash (`check_hash`, BLAKE3 over the transfer bytes), which pe-physics
+  still offers as a local diagnostic.
 
-### 5.2 Why `physics_global` is the whole image
+### 5.2 Why `physics_global` covers the whole world, without its ids
 
 - **Box3D's next step reads history that no per-object record holds** [V `crates/pe-physics/src/digest.rs`'s notes,
   and in `crates/box3d-fork/src/`]:
@@ -849,16 +855,27 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     it depends on which contacts began touching earlier, and on body ids (`constraint_graph.rs`);
   - the joint colours, solver-set membership and order, islands, the broad-phase trees and move buffer, the caches of
     contacts that are not touching, and sensor state.
-- **So equal per-body and per-pair states do not give equal futures; equal canonical images do.** Measured: a fresh
-  world given every body's exact state diverges within 600 frames, and one given the whole transfer stays exact [V
+- **So equal per-body and per-pair states do not give equal futures.** Measured: a fresh world given every body's exact
+  state diverges within 600 frames, and one given the whole transfer stays exact [V
   `crates/pe-physics/tests/digest.rs`]. This is @diverge-eng's requirement R-H1: equal roots must give equal futures.
-- None of that state can be split cleanly out of the fork's serialization. So the complete cover is the hash of the
-  whole canonical image.
+- **Under the canonical rules the ids, slots and orders no longer steer a step** (track P, L0, on in every engine
+  world): contacts, joints, colours, islands, candidates and the overflow colour are visited in an order of their
+  owners' keys, not Box3D's pools [V `crates/box3d-fork/src/contact/collide.rs`'s canonical orders; the L1 fork audit,
+  with F1 to F3 fixed]. The rest of the history the list above names is content, which the id-free hash covers.
+- **So the id-free hash is complete:** worlds with equal `physics_hash` step equal futures, whatever their ids, slots
+  and orders. Proved by property tests over equal-content, different-history pairs (insertion order, slot reuse, a
+  pile stepped alone or beside another, a group put back in other slots, worker counts), each over hundreds of frames,
+  with a red control per record class [V `crates/pe-physics/tests/l1_property.rs`]; and checked in the harness by the
+  shadow (`pe-replica` `physics_shadow`), which takes both hashes at every root over 12 scenes and found one id-free
+  hash per check hash and no frame where the check hashes differ and the id-free hashes don't [V, d2 L1 (d)].
+- **Why id-free:** a group replayed in place (re-solve step 4's L3/L4) puts its bodies back in other slots, which the
+  whole image's hash would see as a different state.
 - **The per-body digests localize; `physics_global` makes the root complete:**
   - a differing ball shows in its own `BodyState` leaf too, so a walk down the tree finds which body it is: rung 2
     fetches exactly that object's leaf and the physics image [V `crates/pe-diverge/tests/kinds.rs`];
-  - a difference only in `physics_global` means equal values with a different solver history. That is rare, and the
-    whole-image restore repairs it (6.2).
+  - a difference only in `physics_global` means equal per-body values with different content the per-body digests
+    don't cover (a contact's cache, an island, a joint, a hand). That is rare, and the whole-image restore repairs it
+    (6.2).
 
 ### 5.3 Cut frames, and the cost
 
@@ -942,9 +959,10 @@ c9e2829a. The kept grid frames: @coordinator-opus]
   code commit from its first preview frame (logic.md 6.2a's option (i); 8.2), and a re-step never does. So a live
   root there is not the cut's root, and the re-step decides, from a state that never ran the preview (8.2, C4). Test:
   `a_vote_under_a_prediction_starts_before_it_and_never_takes_the_preview`.
-- **The transfer is serialized once.** `physics_global` is the check hash of the canonical transfer (5.1), so every
-  take_root serializes it. take_root now keeps those bytes and their hash (`Taken`), and a computed root's snapshot
-  takes them instead of serializing and hashing the same state again. That saves about 4 ms a root at 500 balls.
+- **The transfer is serialized once.** Every take_root serializes the canonical transfer (before L1, `physics_global`
+  was its check hash; since L1 it is the world's `physics_hash`, 5.1). take_root keeps those bytes and the hash
+  (`Taken`), and a computed root's snapshot takes them instead of serializing and hashing the same state again. That
+  saved about 4 ms a root at 500 balls.
 - **Kept until the floor passes, for at most 16 grid frames** (`LIVE_KEPT`). Each live grid frame keeps its transfer
   and its keyframe until the floor passes its frame, so a late vote or `finalize` still takes the live root.
   - Why [V, 2026-11-18]: with only the newest four grid frames' transfers and the ring's keyframe, a matched vote more
@@ -1002,8 +1020,8 @@ It is triggered when a cut at frame g is final with agreed root H and my `root(g
      `rung_1_at_a_cut_holding_an_entry_stamped_below_cv_is_refused_while_its_job_runs` and
      `a_rung_one_replay_cancels_a_running_re_run` (a late entry above `Cv`: the replay runs).
 2. **Check `Cv`'s state,** recomputing everything the root rests on and ignoring every cached value: pe-world's tree
-   `verify` rehashes the rows and tables from scratch (world-model.md 6.4), and the restored physics world's check hash
-   must equal the `physics_global` held with it, and the world's root `Cv`'s. A stored hash alone proves nothing about
+   `verify` rehashes the rows and tables from scratch (world-model.md 6.4), and the restored physics world's
+   `physics_hash` must equal the `physics_global` held with it, and the world's root `Cv`'s. A stored hash alone proves nothing about
    the bytes behind it. If anything differs, the saved state itself is damaged: the live state is put back, the answer
    is `Damaged`, and the ladder goes on to rung 2. The check is O(world) in one call, outside the budget (4.2).
 3. **Re-step from a,** with exactly the cut's entries below the cut's frame, and take `root(g)`. The live history starts
@@ -1047,12 +1065,13 @@ past the `finalize` that ends a join. Test [V]: `tests/replica.rs`'s
   (world-model.md 6.5-6.6). `World::import` checks every record against the target root before anything applies, and
   takes every setting from the world's config record (`LeafKey::Config`, S2 v1.3).
 - **The physics part, in M1, is the donor's whole canonical transfer at the cut:** S2's `physics_image(root)`, one blob
-  with its check hash (pe-seams ruling 5), in @diverge-eng's 4.2a. There is no exact per-body setter in the fork, and
+  with the root's `physics_global` (pe-seams ruling 5), in @diverge-eng's 4.2a. There is no exact per-body setter in the fork, and
   WS-state will not add one: 5.2 is why.
 - **`import_at_cut(group, import, source)`** (S2 v1.2, round 3) [V `replica.rs`, `import_at_cut`]:
   - **Checked whole before the live state changes:** every record against `import.target_root` (the quorum's root, or
     a root split's reference root); the physics transfer against the target root's `physics_global` (`PhysicsCheck`
-    otherwise; pe-physics's `from_transfer` refuses a transfer whose check hash differs); and the patched state's root
+    otherwise; pe-physics's `from_transfer_hashed` rebuilds the transfer and refuses it unless the rebuilt world's
+    `physics_hash` is the target's `physics_global`); and the patched state's root
     against the target (`RootMismatch`, which also covers absent leaves and a missing config record). A failed check
     changes nothing.
   - **The imported world's settings, never mine** (world-model.md 6.6; @coordinator-opus): the new
@@ -1239,7 +1258,7 @@ ruling 3). The calls, and what the replica does behind each:
   floor, `Cv`, the final cuts within `T_keep` (1.5 s by default, and at least the last 2; ruling 7), my root at a cut I
   diverged at until a later `finalize` agrees, my root at each cut I voted on that is not final yet, and each root a
   donor is serving (`set_served`).
-- **`physics_image(&root)`** is one blob with its check hash (ruling 5; 6.2).
+- **`physics_image(&root)`** is one blob with the root's `physics_global` (ruling 5; 6.2).
 - **`set_served(&roots)`** (S2 v1.9) names the roots this member is serving as a donor, to a resync or a join: each
   stays held until a later call leaves it out (4.1). pe-app's `phases::Timed` forwards it, and a test checks that it
   does.
