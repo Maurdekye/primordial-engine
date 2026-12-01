@@ -1175,7 +1175,7 @@ fn manage(
     }
     // The run's final leave reads `cut`, not the swap's `cancel`, which the Quit itself set: with `cancel` the leave was
     // cut short before it went out, so the others saw this member's link drop, and at n >= 3 lost their quorum.
-    let leave = current.take().and_then(|r| stop(r, kept, view, cancel));
+    let leave = current.take().and_then(|r| stop(r, kept, view, cut));
     kept.status.set_override(None);
     leave
 }
