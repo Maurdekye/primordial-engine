@@ -637,8 +637,10 @@ pub trait Agreement: EntrySource + Send {
     ///
     /// (S3 v1.22; v0.1.3 P2-3.) It is also a promise: the driver stamps no entry of its own below the highest `frame`
     /// it has passed here. pe-agree announces that frame to its peers as the lowest it will stamp at next, which lets
-    /// their history horizon pass this member while it makes no entries. A driver that breaks it costs only speed:
-    /// such an entry may reach a peer below its horizon, and the replica's last resort still applies it.
+    /// their history horizon pass this member while it makes no entries. A driver that breaks it breaks the horizon's
+    /// promise at its peers: such an entry may reach them below their replica's tail, where a re-run has no base until
+    /// the entry log on disk serves those frames (P2-8), and the replica repairs at rung 2 meanwhile. pe-agree refuses
+    /// a next-stamp frame past its own present plus the frame tolerance, which bounds how far one lie moves it.
     fn stepped(&mut self, frame: Frame) {
         let _ = frame;
     }

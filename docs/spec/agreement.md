@@ -920,8 +920,19 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     100 ms per author, and never one whose next-stamp frame is below the last taken. The announced heads count as
     known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
     one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
-    announcements go on. A false next-stamp frame costs only speed (the replica's last resort applies an entry below
-    the horizon). Tests (node_tests/stamps.rs): an idle author's announcements let the horizon pass its last stamp
+    announcements go on. A next-stamp frame past the receiver's present plus the frame tolerance is refused as a
+    Protocol fault, the bound an entry's stamp gets. A false one within it breaks the horizon's promise for that
+    author's later entries: one below the replica's tail fails the base rule, and with no donor until the entry log on
+    disk serves those frames (P2-8) the replica repairs at rung 2 (@engine-architect's L3). Honest drivers can't make
+    one, as pe-app clamps its stamps (row: no own entry below the floor through a rung-2 repair). The current chain's
+    head is the higher of the linked head and the last own entry, and a chain held only as a final head (a joiner's
+    import) counts as held through. A false signed head is asked for for good, within the refetch's bounds (the
+    back-off caps at 16 times the retry, to the author and a few peers); in the row where an author signs its chain at
+    seq `u64::MAX`, the members lied to finalize as before and the liar's own finality stalls [V]. An announcement of a
+    member that left is dropped. Known limits: announcements aren't forwarded, so a member reached only through a
+    forwarder (scale fix 5.1) still has an idle author hold its horizon, as before; and after a restart an author
+    knows its old chain only as far as its save, so a peer holding less than its true head can let the horizon pass
+    the rest (speed only, and rare). Tests (node_tests/stamps.rs): an idle author's announcements let the horizon pass its last stamp
     (red: the horizon stays at its last stamp, frame 60 against a present of 240); a lost tail in a stall fills
     within a second (a guard: the stalled view's timeouts carry heads too).
   - *Retention for the replica's history* (`keep_from(tail)`): entries from the tail on are kept, down to the time

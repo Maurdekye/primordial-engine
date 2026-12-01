@@ -2058,9 +2058,17 @@ impl Node {
         let mut s = from;
         while s <= high && left > 0 && out.len() < MAX_HOLES {
             match have.range(s..).next() {
-                Some(&h) if h == s => s += 1,
+                Some(&h) if h == s => match s.checked_add(1) {
+                    Some(t) => s = t,
+                    None => break,
+                },
                 next => {
-                    let end = next.copied().unwrap_or(high + 1);
+                    // Saturating: `high` may be an announced seq, signed as high as an author likes (@fable-reviewer's
+                    // M1 on 0abe2c891).
+                    let end = next.copied().unwrap_or(high.saturating_add(1));
+                    if end == s {
+                        break;
+                    }
                     let n = (end - s).min(left).min(MAX_FETCH as u64);
                     out.push((s, n as u32));
                     left -= n;
@@ -4064,10 +4072,14 @@ impl Node {
             .filter(|(k, _)| k.author == self.me)
             .map(|(k, (seq, id))| pe_seams::ChainHead { chain: k.chain, author: self.me, seq: *seq, entry: *id })
             .collect();
-        if let Some((k, seq, id)) = self.my_head
-            && !chains.iter().any(|c| c.chain == k.chain)
-        {
-            chains.push(pe_seams::ChainHead { chain: k.chain, author: self.me, seq, entry: id });
+        // The current chain's head as signed (@engine-architect's L1): never below an entry this member stamped, or a
+        // receiver held through a lower head would let its horizon pass entries stamped below `next`.
+        if let Some((k, seq, id)) = self.my_head {
+            match chains.iter_mut().find(|c| c.chain == k.chain) {
+                Some(c) if c.seq < seq => (c.seq, c.entry) = (seq, id),
+                Some(_) => {}
+                None => chains.push(pe_seams::ChainHead { chain: k.chain, author: self.me, seq, entry: id }),
+            }
         }
         // The current chain first, then the longest: a member past `MAX_ANN_CHAINS` chains names its latest.
         let cur = self.my_head.map(|(k, _, _)| k.chain);
@@ -4108,6 +4120,14 @@ impl Node {
         }
         if !self.verifier.verify(&h.author, &codec::heads_signing_bytes(self.cfg.line, &h), &h.sig) {
             return Err(self.fault(from, Some(h.author), FaultKind::BadSignature, "a head announcement".into()));
+        }
+        // No author stamps past this member's present plus the frame tolerance (an entry's stamp gets the same bound),
+        // so a next-stamp frame past it is a lie, and one lie moves the horizon no further than that
+        // (@engine-architect's L3). Before this member has a present there is nothing to judge by: the next comes.
+        let Some(p) = self.present else { return Ok(()) };
+        if h.next.0 > p.0.saturating_add(self.tolerance_frames()) {
+            let detail = format!("a head announcement's next-stamp frame {} past the present {}", h.next.0, p.0);
+            return Err(self.fault(from, Some(h.author), FaultKind::Protocol, detail));
         }
         self.announced.insert(h.author, (h.next, h.chains, at));
         Ok(())
@@ -4856,12 +4876,25 @@ impl EntrySource for Node {
                 }
                 low = Some(low.map_or(h, |l| l.min(h)));
             }
-            // A chain its author announced that isn't held here at all: none of it is held through, so it counts from
-            // the author's admission, as a member with no chain does.
-            if let Some((_, cs, _)) = ann
-                && cs.iter().any(|c| !keys.contains(&ChainKey { author: *m, chain: c.chain }))
-            {
-                any = false;
+            // A chain its author announced that this member's log doesn't hold. Held through the announced seq all the
+            // same (a joiner's import holds an idle member's chain only as a final head, @engine-architect's L2), it
+            // counts from the next-stamp frame; otherwise none of it is held through, and it counts from the author's
+            // admission, as a member with no chain does.
+            if let Some((next, cs, _)) = ann {
+                for c in cs {
+                    let key = ChainKey { author: *m, chain: c.chain };
+                    if keys.contains(&key) {
+                        continue;
+                    }
+                    if self.linked_seq(&key) >= c.seq {
+                        let h = admitted.map_or(*next, |f| f.max(*next));
+                        low = Some(low.map_or(h, |l| l.min(h)));
+                        any = true;
+                    } else {
+                        any = false;
+                        break;
+                    }
+                }
             }
             if !any {
                 // A member with no chain here counts from its admission, or else from the first frame this member
@@ -5276,6 +5309,9 @@ impl Agreement for Node {
         if self.heads_sent.is_none_or(|t| now.0.saturating_sub(t) >= HEADS_EVERY_NS) {
             self.send_heads(None);
         }
+        // A member that left takes its announced chains out of the refetch (@fable-reviewer's Low).
+        let members = &self.cfg.members;
+        self.announced.retain(|k, _| members.contains(k));
         self.judge_led();
         self.ask_packages(now);
         self.push_offers(now);

@@ -854,6 +854,10 @@ pub struct Sim {
     /// The highest frame passed to agreement's `stepped`: no entry is stamped below it (S3 v1.22, the next-stamp frame
     /// pe-agree announces, v0.1.3 P2-3), even after a resync puts the replica back.
     stamp_floor: Frame,
+    /// Each tick that stamps: this member's chain head seq and the stamp floor before its entries, and the replica's
+    /// frame (a test of S3 v1.22's promise, @fable-reviewer's M2 on P2-3).
+    #[cfg(test)]
+    stamp_trace: Vec<(u64, Frame, Frame)>,
     /// The cut log, when `PE_CUT_LOG` names a file ([`Sim::with_cut_log`], [`crate::cutlog`]).
     cut_log: Option<crate::cutlog::CutLog>,
 }
@@ -1276,6 +1280,8 @@ impl Sim {
             cant_resync: false,
             spill_told: (0, None),
             stamp_floor: Frame(0),
+            #[cfg(test)]
+            stamp_trace: Vec::new(),
             cut_log: None,
         }
     }
@@ -2419,6 +2425,10 @@ impl Sim {
         // Never into a frame already stepped: while the shown present holds (the present moved on as the lead shrank by
         // a frame) an edit, a `Leave` or an `Admit` stamped at it would be stepped again, a rollback with no one else's
         // input (the 11-27 host's solo ones). Hand entries wait for a new shown present instead (`fresh`).
+        #[cfg(test)]
+        if let Some(l) = &self.local {
+            self.stamp_trace.push((l.chain.head().1, self.stamp_floor, self.replica.frame()));
+        }
         let stamp = stamp.max(self.replica.frame()).max(self.stamp_floor);
         // The graceful quit (app.md 4): once asked, this member's `Leave` goes out first in the frame, at the frame's
         // stamp (never below the chain's last, which a lead may hold above the present), and it is the chain's last
@@ -6737,6 +6747,9 @@ pub(crate) mod tests {
         /// Its cut log (`PE_CUT_LOG`, [`crate::cutlog`]), read back: the cuts, and the rollbacks' lines (1.11).
         cuts: CutLines,
         rollbacks: RollbackLines,
+        /// S3 v1.22's promise (@fable-reviewer's M2 on P2-3): own entries checked against the stamp floor in force
+        /// when each was signed, those stamped below it, and the ticks the replica's frame stood below the floor.
+        floor: (usize, Vec<String>, usize),
     }
 
     /// A member's rollback lines, read back; its `Debug` gives the count.
@@ -6907,6 +6920,26 @@ pub(crate) mod tests {
                     AgreeEvent::CutFinal { cut, root, .. } if Some(*cut) == split => Some(*root),
                     _ => None,
                 });
+                let floor = {
+                    let me = keys.key(i);
+                    let mut own: Vec<(u64, Frame)> = Vec::new();
+                    for f in s.agree.kept_from().0..s.replica.frame().0 + 600 {
+                        for e in s.agree.entries_at(Frame(f)).into_iter().flatten() {
+                            if e.entry.author == me {
+                                own.push((e.entry.seq, e.entry.stamp));
+                            }
+                        }
+                    }
+                    let trace = &s.stamp_trace;
+                    let below: Vec<String> = own
+                        .iter()
+                        .filter_map(|&(seq, stamp)| {
+                            let floor = trace.iter().rev().find(|t| t.0 < seq).map_or(Frame(0), |t| t.1);
+                            (stamp < floor).then(|| format!("seq {seq} stamped {stamp:?} below the floor {floor:?}"))
+                        })
+                        .collect();
+                    (own.len(), below, trace.iter().filter(|t| t.2 < t.1).count())
+                };
                 // Dropping the simulation closes its I/O thread, which first writes every queued bundle, and
                 // flushes its cut log.
                 drop(s);
@@ -6937,6 +6970,7 @@ pub(crate) mod tests {
                     held,
                     cuts,
                     rollbacks,
+                    floor,
                 }
             })
             .collect();
@@ -7023,6 +7057,25 @@ pub(crate) mod tests {
         let fault = crate::fault::Fault::new(Frame(121));
         let (sides, frames) = fault_run(&fault, None);
         a_fault_was_found_and_rung_2_restored_the_ball(&sides, &fault, frames);
+    }
+
+    /// S3 v1.22 (@fable-reviewer's M2 on P2-3): no entry of a member is stamped below the highest frame it passed to
+    /// agreement's `stepped`, the next-stamp frame its announcements promise, through member 1's rung-2 repair, which
+    /// puts its replica's frame back.
+    #[test]
+    fn no_own_entry_is_stamped_below_the_stepped_floor_through_a_rung_2_repair() {
+        let fault = crate::fault::Fault::new(Frame(121));
+        let (sides, _) = fault_run(&fault, None);
+        for (i, s) in sides.iter().enumerate() {
+            let (checked, below, back) = &s.floor;
+            println!(
+                "member {i}: {checked} own entries checked, {} below the floor, {back} ticks behind it",
+                below.len()
+            );
+            assert!(*checked > 50, "member {i}: {checked} own entries checked");
+            assert!(below.is_empty(), "member {i}: {below:?}");
+        }
+        assert!(sides[1].floor.2 > 0, "member 1's replica never stood below its stepped floor: the premise is gone");
     }
 
     /// The same with `--arm-fault` (@coordinator-opus): the console's `fault`, typed before the tick of

@@ -442,3 +442,84 @@ fn a_lost_tail_in_a_stall_is_fetched_once_its_author_announces_its_head() {
     eprintln!("member 1 holds {} of member 0's {} tail entries; all from {filled_at:?} ms", held(&s), tail.len());
     assert!(filled_at.is_some_and(|t| t <= 4_000), "the tail filled at {filled_at:?} ms (lost until 3,000 ms)");
 }
+
+/// P2-3 (@engine-architect's L3): a signed announcement whose next-stamp frame is past the receiver's present plus the
+/// frame tolerance is refused as a Protocol fault, the bound an entry's stamp gets, so one lie can't move the horizon
+/// further. One within it is taken.
+#[test]
+fn an_announced_next_stamp_frame_past_the_present_is_refused() {
+    let mut s = Sim::with(3, 1903, |_| {});
+    s.clock = Clock(60);
+    s.run(2_000);
+    let line = Agreement::line(&s.nodes[0]);
+    let p = present_frame(&s);
+    let at = HostTime(s.now);
+    let send = |s: &mut Sim, next: u64, at: HostTime| {
+        let mut h = crate::codec::Heads {
+            author: s.keys.key(1),
+            next: Frame(next),
+            chains: Vec::new(),
+            sig: pe_seams::Signature([0; 64]),
+        };
+        h.sig = pe_seams::Signer::sign(&s.keys.signer(1), &crate::codec::heads_signing_bytes(line, &h));
+        let bytes = crate::codec::encode(&crate::codec::Wire::Heads(h));
+        Agreement::receive(&mut s.nodes[0], s.keys.key(1), Lane::Protocol, &bytes, at)
+    };
+    let far = send(&mut s, p + 100_000, at);
+    assert!(far.as_ref().is_err_and(|f| f.kind == pe_seams::FaultKind::Protocol), "{far:?}");
+    let near = send(&mut s, p + 5, HostTime(at.0 + 200_000_000));
+    assert!(near.is_ok(), "{near:?}");
+}
+
+/// P2-3 (@fable-reviewer's M1 on 0abe2c891): an author that signs a wild announcement, its real chain at seq
+/// `u64::MAX` and a next-stamp frame at the maximum, while gaps sit below on a lossy link. The frame is refused, the
+/// seq is asked for within the refetch's bounds, nothing overflows (a debug build would panic), and the members lied
+/// to finalize as before.
+#[test]
+fn a_signed_wild_announcement_is_bounded_and_overflows_nothing() {
+    let mut s = Sim::with(3, 1904, |_| {});
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.loss = Some((1, 150));
+    s.run(1_500);
+    let line = Agreement::line(&s.nodes[0]);
+    let first = s.submitted[1][0];
+    let at = s.submitted_at[1][0];
+    let chain = (0..3)
+        .find_map(|i| s.nodes[i].entries_at(at).and_then(|v| v.iter().find(|e| e.id() == first).map(|e| e.entry.chain)))
+        .expect("member 1's first entry is held somewhere");
+    let p = present_frame(&s);
+    for (k, next) in [(0, u64::MAX), (1, p), (2, p + 1)] {
+        let mut h = crate::codec::Heads {
+            author: s.keys.key(1),
+            next: Frame(next),
+            chains: vec![pe_seams::ChainHead {
+                chain,
+                author: s.keys.key(1),
+                seq: u64::MAX,
+                entry: EntryRef(Hash([9; 32])),
+            }],
+            sig: pe_seams::Signature([0; 64]),
+        };
+        h.sig = pe_seams::Signer::sign(&s.keys.signer(1), &crate::codec::heads_signing_bytes(line, &h));
+        let bytes = crate::codec::encode(&crate::codec::Wire::Heads(h));
+        let to = if k == 2 { 2 } else { 0 };
+        let r = Agreement::receive(
+            &mut s.nodes[to],
+            s.keys.key(1),
+            Lane::Protocol,
+            &bytes,
+            HostTime(s.now + k * 200_000_000),
+        );
+        assert_eq!(r.is_err(), next == u64::MAX, "announcement {k}: {r:?}");
+    }
+    s.run(4_500);
+    // Finality goes on for the members that were lied to. The liar's own stalls [V, seed 1904: final height 9 at
+    // frame 84 against 216 at a present of 270; without the announcements all three are within the cut lag]: it is
+    // asked for seqs it never made, within the refetch's bounds. Not looked into further: only a member that signs a
+    // false head meets it.
+    eprintln!("finals {:?} at present {}", (0..3).map(|i| s.final_frame(i)).collect::<Vec<_>>(), present_frame(&s));
+    for i in [0, 2] {
+        assert!(s.final_frame(i).0 + 120 >= present_frame(&s), "member {i} final {:?}", s.final_frame(i));
+    }
+}
