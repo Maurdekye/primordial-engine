@@ -1512,7 +1512,8 @@ pub struct MemberHook {
     unjudged: Vec<(MemberKey, MemberKey, HostTime)>,
     /// A new member's dials to the members it has no link to ([`MESH_FOR`]), if this machine has just joined.
     mesh: Option<Mesh>,
-    /// The peers whose link came up since this hook started.
+    /// The peers whose link came up since this hook started. A link that drops stays here: pe-net redials an
+    /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up.
     linked: BTreeSet<MemberKey>,
     /// [`BLIND`]'s end for this member, once its first introduction arrived (tests only).
     #[cfg(test)]
@@ -1635,6 +1636,12 @@ impl MemberHook {
                     // while its joiner's dial runs out (J's n = 4 fault under load, @world-chunks' runs).
                     if self.unjudged.len() < MAX_HELD {
                         self.unjudged.push((by, peer, at));
+                    } else {
+                        crate::err!(
+                            "net: {} introduced {}, but {MAX_HELD} wait to be judged: dropped",
+                            short(&by),
+                            short(&peer)
+                        );
                     }
                     continue;
                 };

@@ -1611,6 +1611,14 @@ mod tests {
         // or when D dials it again. Only this test's B and C (seeds 72 and 73) get introductions at n >= 3.
         let blind = [(key(&kept_c), Some(Duration::from_secs(2))), (key(&kept_b), None)];
         crate::net::BLIND.lock().unwrap_or_else(|e| e.into_inner()).extend(blind);
+        // Taken off again however the test ends, a panic included (@world-chunks' L1).
+        struct Unblind(Vec<MemberKey>);
+        impl Drop for Unblind {
+            fn drop(&mut self) {
+                crate::net::BLIND.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| !self.0.contains(&b.0));
+            }
+        }
+        let _unblind = Unblind(blind.iter().map(|b| b.0).collect());
         // D, by A's address, once A's admin opens it to the LAN (pressed again if pe-api refuses under load).
         let access = a.access.as_ref().expect("A's access handle");
         access.set(Visibility::Lan);
@@ -1663,7 +1671,6 @@ mod tests {
                 hands(&k.slot)
             );
         }
-        crate::net::BLIND.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| b.0 != b_key && b.0 != c_key);
         md.quit();
         mc.quit();
         mb.quit();
