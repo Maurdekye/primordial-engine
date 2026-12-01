@@ -486,8 +486,9 @@ whole slows only when a player falls far behind.
 - **The ruling (the user, 2026-12-01 09:33Z, "b"):** L3/L4 stay in M2 in form (ii), against @engine-architect's
   recommendation to defer them past v0.2.0. Calls settled with @physics-2 and @vdw-physics, approved by the
   coordinator:
-  - The fallback to the whole form is at the measured break-even reach share, not a fixed 0.5. It's a local setting
-    that changes no result.
+  - The fallback to the whole form is at the measured break-even reach share, not a fixed 0.5: an awake share at K
+    above 0.85 (@physics-2's fit on G4's rows [I]; logged on every L4 replay and tuned from L4's timing). It's a
+    local setting that changes no result.
   - Grouped keyframes aren't forced: E10's 0.35 resting rule stays, and a whole keyframe means a whole replay.
   - No in-place state overwrite for setup (2-4 d [I], a new order risk, about 1-2% end to end [I]). It is revisited
     only if L4's production timing shows setup dominating.
