@@ -40,3 +40,5 @@ Each kit carries the build service's Rust toolchain (`toolchain/`) and pe-sdk, s
 (`scripts/friend-kit/kit_toolchain.py`). `scripts/friend-kit/toolchain.sha256` lists the toolchain's files as rustup
 installed them; the kit refuses a copy that differs, and `assetscan.py --upstream` skips the e-mail, profile and
 tailnet checks only for files with exactly those bytes (cargo names crate authors, std's docs name `/home/xyz`).
+`assetscan.py --deps scripts/release/deps.txt` does the same for the run-time libraries and notices fetched from
+their makers' releases, by name and SHA-256: Valve's `libphonon.so` holds a byte run that reads as an e-mail address.

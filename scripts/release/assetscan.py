@@ -11,7 +11,7 @@ It NOTES, without failing, the absolute build paths a binary keeps (a drive path
 records the crate folders it compiled, and a review reads them to confirm they name nothing private.
 
 usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>]
-       [--public <file>] <archive>...
+       [--deps <file>] [--public <file>] <archive>...
   --terms    the term file (default: $PE_PUBLISH_TERMS, else scripts/publish_terms.local).
   --no-terms run without one (a machine with no local term file); the scan says so.
   --allow    hits to accept, one per line, # comments: each the token a FAIL line shows (the match with the
@@ -22,6 +22,9 @@ usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--a
              user profile and tailnet matches are the toolchain's (crate authors in cargo, std's doc examples such as
              /home/xyz and an example of the shared address range), so those checks skip it; the terms and mail ids are
              still checked.
+  --deps     scripts/release/deps.txt, the run-time libraries and notices a kit carries from their makers' releases.
+             A file whose name and sha256 a `file` line gives (such as Valve's libphonon.so, where a byte run reads as
+             an e-mail address) is treated as --upstream treats the toolchain's: the terms and mail ids are checked.
   --public   scripts/release/assetscan-public.txt: public stems (each holding '@') that are not ours to hide, each
              with its reason, such as a font designer's address inside an embedded font, or pe-api's component
              names (`Transform@engine`). An e-mail match that starts with one is allowed (a stem written with a
@@ -115,7 +118,7 @@ def members(path):
 def main():
     args = sys.argv[1:]
     terms_path, no_terms, allow_path, upstream_path, archives = os.environ.get("PE_PUBLISH_TERMS"), False, None, None, []
-    public_path = None
+    public_path, deps_path = None, None
     while args:
         a = args.pop(0)
         if a == "--terms":
@@ -128,11 +131,13 @@ def main():
             public_path = args.pop(0) if args else die("--public needs a file")
         elif a == "--upstream":
             upstream_path = args.pop(0) if args else die("--upstream needs a file")
+        elif a == "--deps":
+            deps_path = args.pop(0) if args else die("--deps needs a file")
         else:
             archives.append(a)
     if not archives:
-        die("usage: assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>] [--public <file>] "
-            "<archive>...")
+        die("usage: assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>] [--deps <file>] "
+            "[--public <file>] <archive>...")
     terms = []
     if not no_terms:
         terms_path = terms_path or os.path.join(os.path.dirname(__file__), "..", "publish_terms.local")
@@ -151,6 +156,18 @@ def main():
                 upstream[path].add(digest)
         if not upstream:
             die(f"{upstream_path} lists no file")
+
+    # deps.txt's kit files, by the last part of their member name: `file <platform> <source> <member> <sha256>`.
+    deps = defaultdict(set)
+    if deps_path:
+        for line in open(deps_path, encoding="utf-8"):
+            parts = line.split()
+            if parts and parts[0] == "file":
+                if len(parts) != 5:
+                    die(f"{deps_path}: bad file line: {line.strip()}")
+                deps[parts[3].rsplit("/", 1)[-1]].add(parts[4])
+        if not deps:
+            die(f"{deps_path} lists no file")
 
     stems = []
     if public_path:
@@ -175,9 +192,11 @@ def main():
             files += 1
             base = name.rsplit("/", 1)[-1]
             hits = []
-            # A kit's toolchain file with the bytes rust-lang published (--upstream): only the terms and mail ids apply.
+            # A file with the bytes its maker published: a kit's toolchain file (--upstream), or a run-time library or
+            # notice from deps.txt (--deps). Only the terms and mail ids apply to it.
             rel = name.split("/toolchain/", 1)[1] if "/toolchain/" in name else None
-            ours = not (rel and hashlib.sha256(data).hexdigest() in upstream.get(rel, ()))
+            pins = (upstream.get(rel, set()) if rel else set()) | deps.get(base, set())
+            ours = not (pins and hashlib.sha256(data).hexdigest() in pins)
             from_upstream += not ours
             for label, rx in terms:
                 found = Counter(token(data, m) for m in rx.finditer(data))
@@ -224,8 +243,9 @@ def main():
             print(f"       {n:5}  {text}")
     for stem, n in sorted(public_hits.items()):
         print(f"assetscan: {n} e-mail match(es) hold the public stem {stem} ({os.path.basename(public_path)})")
-    if upstream_path:
-        print(f"assetscan: {from_upstream} file(s) are the pinned toolchain's own bytes ({os.path.basename(upstream_path)}): "
+    if upstream_path or deps_path:
+        lists = ", ".join(os.path.basename(p) for p in (upstream_path, deps_path) if p)
+        print(f"assetscan: {from_upstream} file(s) are their makers' own pinned bytes ({lists}): "
               "their e-mail, profile and tailnet checks skipped")
     print(f"assetscan: {files} files in {len(archives)} archive(s); {'no term file' if no_terms else f'{len(terms)} terms'}; "
           f"{'FAIL: ' + str(failed) + ' file(s)' if failed else 'PASS'}")

@@ -59,6 +59,8 @@ echo "== 2. asset scan"
 # match the kits exempts nothing, so the scan fails rather than passes).
 up="$here/../friend-kit/toolchain.sha256"
 [ -f "$up" ] && scan+=(--upstream "$up")
+# The run-time libraries and notices with their makers' own bytes, as deps.txt pins them.
+[ -f "$here/deps.txt" ] && scan+=(--deps "$here/deps.txt")
 # The reviewed public stems (e-mail check only); the private --allow file, if given, still applies too.
 [ -f "$here/assetscan-public.txt" ] && scan+=(--public "$here/assetscan-public.txt")
 python -I "$here/assetscan.py" ${scan[@]+"${scan[@]}"} "${assets[@]:0:${#assets[@]}-1}" | grep -v '^      ' || die "the asset scan failed"

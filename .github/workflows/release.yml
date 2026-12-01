@@ -169,8 +169,9 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then a="$t/kit/kit.zip"; else a="$t/kit/kit.tar.gz"; fi
           # Without the local term file, which never leaves the publisher's machine: release.sh scans with it.
           # --upstream: the kit's toolchain/ files that are rust-lang's own bytes (scripts/friend-kit/toolchain.sha256).
+          # --deps: the kit's run-time libraries and notices with their makers' own bytes (scripts/release/deps.txt).
           # --public: the reviewed public stems (scripts/release/assetscan-public.txt), for the e-mail check only.
-          ${{ matrix.py }} -I scripts/release/assetscan.py --no-terms --upstream scripts/friend-kit/toolchain.sha256 --public scripts/release/assetscan-public.txt "$a"
+          ${{ matrix.py }} -I scripts/release/assetscan.py --no-terms --upstream scripts/friend-kit/toolchain.sha256 --deps scripts/release/deps.txt --public scripts/release/assetscan-public.txt "$a"
           bash scripts/install_gitleaks.sh "$t/gl"
           # One of the two globs never matches (ls exits 2), so the lookup mustn't end the step under pipefail.
           gl=$(ls "$t"/gl/.tools/gitleaks-*/gitleaks.exe "$t"/gl/.tools/gitleaks-*/gitleaks 2> /dev/null | head -1 || true)
@@ -235,7 +236,7 @@ jobs:
           cp kits/kit-windows-x64/first-line.txt "$out/build-id.txt"
           # Without the local term file, which never leaves the publisher's machine: release.sh scans with it.
           python3 -I scripts/release/assetscan.py --no-terms --upstream scripts/friend-kit/toolchain.sha256 \
-            --public scripts/release/assetscan-public.txt "$out"/*.tar.gz "$out"/*.zip
+            --deps scripts/release/deps.txt --public scripts/release/assetscan-public.txt "$out"/*.tar.gz "$out"/*.zip
           bash scripts/install_gitleaks.sh "$RUNNER_TEMP/gl"
           gl=$(ls "$RUNNER_TEMP"/gl/.tools/gitleaks-*/gitleaks)
           u="$RUNNER_TEMP/unpacked"; mkdir -p "$u"
