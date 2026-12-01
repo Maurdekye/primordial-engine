@@ -461,6 +461,51 @@ a `Damaged` cut takes (4.2): every leaf and the physics image, nothing named abs
   lands, a join also waits until `Replica::vote_holds()` names nothing at or below `E`, with 4.2's `T_module`
   deadline, so a joiner never steps a world whose modules it lacks.
 
+### 4.5b A joiner's refresh (v0.1.3; a stopgap that M2's frame signatures remove)
+
+The v0.1.3 design note's 4 (`v013-late-rerun-design.md`, outside the repo); the user kept the refresh for
+v0.1.3 (2026-11-30); @engine-architect's three guards for `n = 2` (2026-12-01).
+
+- **Why.** Under stamps-alone an entry stamped below a joiner's import frame j can reach it after the import: it came
+  late to everyone, so `E`'s set left it out. The imported state lacks it, and the joiner has no history below j to
+  re-run. Any later cut that includes it would get a wrong root from the joiner, every time. The same holds for any
+  member after a rung-2 import.
+- **The replica** (S2 v1.17) notes each such entry (past the import cut's head on its chain, stamped below j) instead
+  of counting a protocol fault. A cut that includes one gets no root (`root_at_cut` answers `Pending`, `finalize`
+  `NotReady`), and the newest such cut is `Replica::refresh_wanted()`. An import at or past it brings the entries.
+- **`n >= 3`:** such a cut goes final without the joiner's vote. Its `finalize` answers `NotReady` and
+  `refresh_wanted` names a cut at or below it, so pe-diverge runs rung 2 at that final cut against its agreed root.
+- **No final cut comes** (`n = 2`, or `n = 3` with a member silent: the quorum then needs the joiner's own vote).
+  Once the replica has wanted a refresh for `t_peer` with none under way, pe-diverge (told the members by
+  `Diverge::set_members`) sends one other member `RootAsk` with the cut and its heads. The donor answers `RootAt` with
+  its own root at the cut only from `root_at_cut`, a root of exactly the cut's set, never its live state there (guard
+  1), and only if it holds that root's state to serve. A covered cut its own re-run copy rooted has the root but not
+  the state there (counted `refresh_unservable`). Otherwise it answers `NotYet`. Unanswered, `NotYet` or a failed
+  rung 2: the next member is asked `t_peer` after the last ask.
+  - **A cut stuck this way is replaced** [V @world-chunks, code read on main 1587da1e; the bound is I]. A withheld vote
+    leaves C uncertified, so the view times out (pe-agree core.rs `on_timeout`), and the next leader builds on its
+    highest certificate, C's parent, at the latest grid frame at or below the present less the lag (node.rs `tick`,
+    `cuts::build_until`): a new cut at a later frame, never C again. The donor holds its root there once its swap has
+    passed it. The view timeout is 0.1 s + max(3 x the measured view time, 2 x the proposal wait, 0.3 s), x1.5 per
+    timeout in a row, capped at 10 s (core.rs `timeout_ns`). Two exceptions don't apply: a root split re-proposes C
+    (a withheld vote is no split), and a backlog or progress cap at or below the parent's frame proposes nothing. The
+    progress cap follows the members' stepped frames, and the joiner steps live meanwhile. S3 v1.20 changes none of
+    this. The joiner runs rung 2 against that root on
+  trust and votes it. At `n >= 3` with every member live the final cut's path comes first. Its vote there is a root it didn't compute: the cut
+  and donor go into a note, `Diverge::trusted_votes` and every later bundle's `trusted_imports` (bundle v5), so a
+  divergence through it points at the trust step (guard 2).
+- **No divergence.** A refresh writes no evidence, bundle, episode or event and counts nothing toward the stop rule.
+  It counts `refreshes`, `refresh_trusted` (`n = 2`) and `refresh_failures` (asked again later) (guard 3). A steadily
+  late member can make refreshes recur cut after cut: the stopgap's known cost, a count only, the status line silent.
+- **Messages** (tags 12-14 within repair-lane version 3): an older decoder refuses them as an unknown tag, and the rest
+  of the lane still works between versions.
+- Tests [V]: pe-replica `a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault`; pe-diverge
+  `tests/refresh.rs` (real replicas, joined at 64, one author's entries stamped 40-119 arriving at 120): at `n = 3`
+  against the agreed root; at `n = 2` on trust from the other member; at `n = 2` with the donor's root at the cut its
+  copy's (`NotYet` until the cut is proposed again); at `n = 3` with a member silent, on trust from the live one. No
+  divergence, fault or bundle, every live `Cv` at the last cut, the members alike. A later import keeps as lacked only
+  entries stamped below its own frame that its cut leaves out (@engine-architect's L2).
+
 ### 4.6 A resync of a member that can't keep real time (M1, F3)
 
 @item:primordial-engine/a-member-that-can-t-simulate-in-real-time-freeze; the user's rulings; the design and its rulings are in the item (v2, @coordinator-opus).

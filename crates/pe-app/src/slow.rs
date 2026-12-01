@@ -138,6 +138,13 @@ pub fn behind_status(behind_s: f64) -> String {
     format!("Behind by {behind_s:.1} s")
 }
 
+/// The status line while a late action's re-run can't catch up (replica.md, P5): its copy runs at most 1.25x real
+/// time, so it may never reach the present while late actions keep coming, and those actions stay unseen here. This
+/// machine's own state only: the others see their own worlds.
+pub fn rerun_stalled_status(gap_s: f64) -> String {
+    format!("Late actions: this machine is {gap_s:.0} s behind applying them and isn't catching up")
+}
+
 /// The status line while a resync runs.
 pub fn resyncing_status(behind_s: f64, attempt: u32) -> String {
     format!("Resyncing — {behind_s:.0} s behind (attempt {attempt})")

@@ -340,6 +340,10 @@ pub struct SimStats {
     /// tests' lead allowances are fitted to it (K4's A/B of 20 blackouts; @coordinator-opus).
     pub stepping_slow_ms: u64,
     pub stepping_lag_max_ms: u64,
+    /// Late-entry re-runs (replica.md, P5): jobs whose copy ran at most 1.25x real time (each keeps chasing; the
+    /// status line says so while it runs), and the longest a job has run so far, in ms of live frames.
+    pub rerun_stalls: u64,
+    pub rerun_age_max_ms: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes
     /// no rollback line, so these and the log's `voids:` line are its only trace (@diverge-eng, K4's
@@ -1854,15 +1858,24 @@ impl Sim {
         if !self.slow.slow() {
             self.cant_resync = false;
         }
+        let reruns = self.replica.rerun_status();
+        self.stats.rerun_stalls = reruns.stalls;
+        let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
+        self.stats.rerun_age_max_ms = self.stats.rerun_age_max_ms.max(age_ms);
         match verdict {
             Verdict::Run { behind_s } if !self.catching_up => {
-                let text = behind_s.map(|b| {
-                    if self.cant_resync && self.agree.members().len() <= 2 {
-                        crate::slow::cant_resync_status(b)
-                    } else {
-                        crate::slow::behind_status(b)
-                    }
-                });
+                let text = behind_s
+                    .map(|b| {
+                        if self.cant_resync && self.agree.members().len() <= 2 {
+                            crate::slow::cant_resync_status(b)
+                        } else {
+                            crate::slow::behind_status(b)
+                        }
+                    })
+                    .or_else(|| {
+                        let job = reruns.job.filter(|j| j.stalled)?;
+                        Some(crate::slow::rerun_stalled_status(job.gap as f64 / rate))
+                    });
                 self.set_status(text);
             }
             Verdict::Run { .. } => {}
@@ -4035,6 +4048,43 @@ pub(crate) mod tests {
         assert_eq!(status.get(), None);
     }
 
+    /// P5: while a late entry's re-run is stalled (its copy at most 1.25x real time), the status line says how far
+    /// behind it is and that it isn't catching up; the line goes once the job ends. The stall is counted in the stats.
+    #[test]
+    fn a_stalled_re_run_shows_on_the_status_line_until_it_ends() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+        let inner = crate::world::ball_pit_replica(world, &[me], me, RATE, clock.clone(), runner()).expect("pit");
+        let gap = 12 * u64::from(clock.rate_hz());
+        let replica = Box::new(Damaged {
+            inner,
+            at: None,
+            damaged: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            half_from: None,
+            half_base: None,
+            rewind: None,
+            budget_frames: None,
+            hold_final_below: None,
+            stalled: Some((60..120, gap)),
+        });
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_status(status.clone());
+        let mut seen = Vec::new();
+        for f in 1..=180u64 {
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+            if seen.last() != Some(&status.get()) {
+                seen.push(status.get());
+            }
+        }
+        let line = Some("Late actions: this machine is 12 s behind applying them and isn't catching up".to_string());
+        assert_eq!(seen, [None, line, None], "shown while stalled, gone after");
+        assert_eq!((s.stats().rerun_stalls, s.stats().rerun_age_max_ms), (1, 10_000), "{:?}", s.stats());
+    }
+
     /// The slow watch's lag is the age of the world this member shows, not where its replica is stepping
     /// (@coordinator-opus, after K4's R3': a 124-frame rollback re-stepped within 4 ticks read as 2 s
     /// behind). A rollback 200 frames deep, re-stepped 60 frames a call, leaves the replica more than 2 s behind the
@@ -4055,6 +4105,7 @@ pub(crate) mod tests {
             rewind: Some((Frame(300), 200)),
             budget_frames: Some(60),
             hold_final_below: Some(Frame(360)),
+            stalled: None,
         });
         let status = Arc::new(pe_render::notices::StatusLine::default());
         let agree = Box::new(SoloAgreement::new(LineId::origin()));
@@ -5972,6 +6023,9 @@ pub(crate) mod tests {
         /// Below this frame the replica finalizes nothing (`NotReady`), so its floor stays at frame 0 and a rollback
         /// can go deep.
         hold_final_below: Option<Frame>,
+        /// While the replica's frame is in this range, it reports a stalled late-entry re-run whose copy trails the
+        /// present by `.1` frames (P5's status line).
+        stalled: Option<(std::ops::Range<u64>, u64)>,
     }
 
     /// The Sim's entry source, with a change reported at `from` once ([`Damaged::rewind`]).
@@ -6109,6 +6163,15 @@ pub(crate) mod tests {
         fn vote_holds(&self) -> Vec<Frame> {
             self.inner.vote_holds()
         }
+        fn refresh_wanted(&self) -> Option<pe_seams::Cut> {
+            self.inner.refresh_wanted()
+        }
+        fn rerun_status(&self) -> pe_seams::RerunStatus {
+            let Some((during, gap)) = &self.stalled else { return self.inner.rerun_status() };
+            let f = self.inner.frame().0;
+            let job = during.contains(&f).then_some(pe_seams::RerunJob { age: 600, gap: *gap, stalled: true });
+            pe_seams::RerunStatus { job, stalls: u64::from(f >= during.start) }
+        }
         fn runner_identity(&self) -> Option<pe_seams::RunnerIdentity> {
             self.inner.runner_identity()
         }
@@ -6168,6 +6231,7 @@ pub(crate) mod tests {
                 rewind: None,
                 budget_frames: None,
                 hold_final_below: None,
+                stalled: None,
             });
             let slot = Arc::new(FrameSlot::new());
             let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
@@ -6352,6 +6416,7 @@ pub(crate) mod tests {
                 rewind: None,
                 budget_frames: None,
                 hold_final_below: None,
+                stalled: None,
             });
             let slot = Arc::new(FrameSlot::new());
             let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))

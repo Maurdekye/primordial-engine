@@ -414,6 +414,16 @@ const SERVES_PER_PEER: usize = 2;
 /// Repairs overtaken in a row with no new blob kept, before the link is named too slow to resync (4.2, step 3).
 const SLOW_OVERTAKES: u32 = 3;
 
+/// v0.1.3's joiner refresh (divergence.md 4.5b): the cut asked for, the donor asked (`None` with a final cut's agreed
+/// root), whether its rung 2 is under way, and when it was asked (a retry, after `NotYet`, silence or a failure, waits
+/// `t_peer` from then, and asks the next member).
+struct Refresh {
+    cut: Cut,
+    donor: Option<MemberKey>,
+    started: bool,
+    asked_at: HostTime,
+}
+
 pub struct Diverge {
     cfg: Config,
     me: MemberKey,
@@ -447,6 +457,15 @@ pub struct Diverge {
     join_deadline: Option<HostTime>,
     /// The join under way is a member's resync ([`Diverge::resync`]), counted as `resyncs` / `resync_failures`.
     resyncing: bool,
+    /// v0.1.3's joiner refresh (divergence.md 4.5b): the session's members ([`Diverge::set_members`]), the refresh
+    /// asked or under way, and the cuts at which I voted a root imported on trust, with its donor (in every bundle).
+    members: Vec<MemberKey>,
+    refresh: Option<Refresh>,
+    trusted_votes: Vec<(CutRef, MemberKey)>,
+    /// Since when the replica has wanted a refresh, and the next donor to ask (rotated on `NotYet`, silence or a
+    /// failure).
+    wanted_since: Option<HostTime>,
+    donor_turn: usize,
     /// The line this machine's session is on: set by the first final cut, and moved only by [`Diverge::switch_line`].
     /// A final cut or split of another line is stale.
     line: Option<LineId>,
@@ -508,6 +527,11 @@ impl Diverge {
             join: None,
             join_deadline: None,
             resyncing: false,
+            members: Vec::new(),
+            refresh: None,
+            trusted_votes: Vec::new(),
+            wanted_since: None,
+            donor_turn: 0,
             line: None,
             servable: BTreeMap::new(),
             buckets: BTreeMap::new(),
@@ -558,6 +582,63 @@ impl Diverge {
     /// Whether the rung-2 fetch under way is a join's.
     fn joining(&self) -> bool {
         matches!(self.join, Some(Join::Joining { .. }))
+    }
+
+    /// A refresh's rung 2 is under way: planned, so it is no divergence (no event, bundle, cure or stop-rule count).
+    fn refreshing(&self) -> bool {
+        self.refresh.as_ref().is_some_and(|r| r.started)
+    }
+
+    /// The session's members, from the driver (S3's), each tick or when they change: v0.1.3's joiner refresh asks one
+    /// of them for its root when no final cut comes to refresh at.
+    pub fn set_members(&mut self, members: &[MemberKey]) {
+        self.members = members.to_vec();
+    }
+
+    /// The cuts at which this machine voted a root it imported on trust (v0.1.3's joiner refresh at `n = 2`), with
+    /// the donor.
+    pub fn trusted_votes(&self) -> &[(CutRef, MemberKey)] {
+        &self.trusted_votes
+    }
+
+    /// v0.1.3's joiner refresh with a final cut in hand (`n >= 3`, or any cut that went final): rung 2 at it, against
+    /// its agreed root, quietly. `fc` is at or past the cut the replica wants, so its set holds what the import lacked.
+    fn start_refresh_final(&mut self, fc: &FinalCut, replica: &mut dyn Replica, now: HostTime) {
+        self.refresh = Some(Refresh { cut: fc.cut.clone(), donor: None, started: true, asked_at: now });
+        self.counters.refreshes += 1;
+        let voters = fc.voters.iter().map(|v| v.0).collect();
+        self.start_rung2(fc.cut.clone(), Some(fc.clone()), fc.root, voters, None, replica, now);
+    }
+
+    /// v0.1.3's joiner refresh when no final cut comes to refresh at (@engine-architect's M2): at `n = 2`, or at
+    /// `n = 3` with a member silent, no cut that holds what my import lacks goes final without my vote. So once the
+    /// replica has wanted a refresh for `t_peer` with none under way, ask one other member for its own root at the cut
+    /// it wants, and import against it on trust. Unanswered, answered `NotYet`, or failed, the next member is asked
+    /// `t_peer` later. At `n >= 3` with every member live, the final cut's path (`on_final`) wins first.
+    fn ask_refresh(&mut self, replica: &mut dyn Replica, now: HostTime) {
+        let Some(cut) = replica.refresh_wanted() else {
+            self.wanted_since = None;
+            return;
+        };
+        let since = *self.wanted_since.get_or_insert(now);
+        let t_peer = self.cfg.t_peer;
+        if now <= since.plus(t_peer) || self.busy().is_some() || self.joining() || self.refreshing() {
+            return;
+        }
+        if self.refresh.as_ref().is_some_and(|r| now <= r.asked_at.plus(t_peer)) {
+            return;
+        }
+        let others: Vec<MemberKey> = self.members.iter().copied().filter(|m| *m != self.me).collect();
+        if others.is_empty() {
+            return;
+        }
+        // The previous ask got no root (silence, `NotYet` or a failure): the next member this time.
+        if self.refresh.is_some() {
+            self.donor_turn = self.donor_turn.wrapping_add(1);
+        }
+        let donor = others[self.donor_turn % others.len()];
+        self.send(donor, Msg::RootAsk { cut: cut.at, root: Hash::ZERO, heads: cut.heads.clone() });
+        self.refresh = Some(Refresh { cut, donor: Some(donor), started: false, asked_at: now });
     }
 
     /// Joining at a final cut `e` (divergence.md 4.5): fetch `e`'s whole state, as rung 2 does for a `Damaged` cut,
@@ -757,6 +838,15 @@ impl Diverge {
             // Not re-simulated to the cut yet: the driver asks again on a later tick. A cut this ladder finalizes
             // itself after a repair is kept, and asked again once nothing is under way (`tick`).
             Finalized::NotReady => {
+                // v0.1.3's joiner refresh: my state lacks an entry this cut holds, below my last import. Planned, not
+                // a divergence: import at this cut, against its agreed root.
+                if self.busy().is_none()
+                    && !self.joining()
+                    && replica.refresh_wanted().is_some_and(|c| c.at.frame <= fc.cut.at.frame)
+                {
+                    self.start_refresh_final(fc, replica, now);
+                    return;
+                }
                 if self.pending.as_ref().is_none_or(|p| p.cut.at.frame <= fc.cut.at.frame) {
                     self.pending = Some(fc.clone());
                 }
@@ -1041,6 +1131,7 @@ impl Diverge {
         if self.busy().is_none() && self.pending.is_some() {
             self.after_repair(replica, source, now, clock);
         }
+        self.ask_refresh(replica, now);
         std::mem::take(&mut self.out)
     }
 
@@ -1237,6 +1328,45 @@ impl Diverge {
                     None => self.not_held(from, cut, root),
                 }
             }
+            // v0.1.3's joiner refresh at n = 2: my own root at a cut not final yet, for the asker to import on trust.
+            // Only a root of exactly the cut's set (`root_at_cut`), never my live state there; `NotYet` until I have
+            // one (my own copy still running, say). Served as any root is, under the asker's serving budget.
+            Msg::RootAsk { cut, heads, .. } => {
+                let c = Cut { at: cut, heads };
+                // Only a root whose state I hold, so I can serve it (@engine-architect's M1): a covered cut rooted by
+                // a re-run copy has its root but not its state here.
+                match replica.root_at_cut(&c, source) {
+                    Ok(root) if !self.other_line(&cut) && replica.tree(&root).is_some() => {
+                        self.servable.insert(root, cut);
+                        self.open_serve(from, root, now);
+                        self.send(from, Msg::RootAt { cut, root });
+                    }
+                    Ok(_) => {
+                        self.counters.refresh_unservable += 1;
+                        self.send(from, Msg::NotYet { cut, root: Hash::ZERO });
+                    }
+                    Err(_) => {
+                        self.counters.refresh_not_yet += 1;
+                        self.send(from, Msg::NotYet { cut, root: Hash::ZERO });
+                    }
+                }
+            }
+            Msg::RootAt { cut, root } => {
+                let asked = self.refresh.as_ref().filter(|r| !r.started && r.cut.at == cut && r.donor == Some(from));
+                match asked.map(|r| r.cut.clone()) {
+                    Some(c) if self.busy().is_none() && !self.joining() => {
+                        if let Some(r) = self.refresh.as_mut() {
+                            r.started = true;
+                        }
+                        self.counters.refreshes += 1;
+                        self.counters.refresh_trusted += 1;
+                        self.start_rung2(c, None, root, vec![from], None, replica, now);
+                    }
+                    _ => self.counters.stale_replies += 1,
+                }
+            }
+            // Asked again after `t_peer` (`ask_refresh`).
+            Msg::NotYet { .. } => {}
             reply => {
                 let (cut, root) = reply.head();
                 let expected =
@@ -1613,7 +1743,7 @@ impl Diverge {
         replica: &mut dyn Replica,
         now: HostTime,
     ) {
-        if !self.joining() {
+        if !self.joining() && !self.refreshing() {
             self.events.push(DivergeEvent::RungStarted { cut: cut.at, rung: Rung(2) });
         }
         // Diff against an honest tree: rehash mine first; a stale cache would hide damage (4.2, step 2).
@@ -2262,12 +2392,24 @@ impl Diverge {
                     }
                 }
             }
+            // A refresh at a cut not final yet (n = 2): my root there is now the imported one, which `root_at_cut`
+            // answers, so the vote goes out as usual.
+            None if self.refreshing() => {}
             None => {
                 // A root split's cut is not final: vote again with the reference's root (5, step 3).
                 self.actions.push(Action::Revote { cut, root: rep.target });
             }
         }
-        if self.joining() {
+        if let Some(r) = self.refresh.take_if(|r| r.started) {
+            // Planned: no cure counted. A root imported on trust is named, so a later divergence through it points at
+            // the trust step (@engine-architect's guard 2).
+            if let Some(donor) = r.donor {
+                self.trusted_votes.push((cut, donor));
+                self.notes.push(format!(
+                    "refresh at {cut:?}: my vote there is a root imported on trust from {donor:?}, not one I computed"
+                ));
+            }
+        } else if self.joining() {
             // The replica holds E's certified state: nothing diverged, so nothing is counted as a cure. Joined once
             // finalize agreed at E (Cv is E); a finalize answered `NotReady` is asked again from `tick`, and `on_final`
             // reports it (@engine-architect, Low).
@@ -2373,6 +2515,18 @@ impl Diverge {
     /// A rung failed. A join's rung 2 ends the join instead (`true`): counted as `join_failures`, no event, and no
     /// source rotation.
     fn fail(&mut self, rung: u8, cut: CutRef, why: &str) -> bool {
+        // A refresh's rung 2 failed: counted, no event or stop-rule count; the replica still wants it, so it is asked
+        // again (a final cut's `NotReady`, or `ask_refresh` at n = 2).
+        if rung == 2 && self.refreshing() {
+            self.counters.refresh_failures += 1;
+            // Kept, not started (@engine-architect's L1): the retry waits `t_peer` from the ask, and asks the next
+            // member (`ask_refresh`); a final cut's path may take it up first.
+            if let Some(r) = self.refresh.as_mut() {
+                r.started = false;
+            }
+            self.notes.push(format!("refresh at {cut:?} failed: {why}"));
+            return true;
+        }
         if rung == 2 && self.joining() {
             if std::mem::take(&mut self.resyncing) {
                 self.counters.resync_failures += 1;
@@ -2497,7 +2651,8 @@ impl Diverge {
         }
     }
 
-    fn bundle(&mut self, b: FaultBundle) {
+    fn bundle(&mut self, mut b: FaultBundle) {
+        b.trusted_imports = self.trusted_votes.clone();
         self.counters.bundles_written += 1;
         self.events.push(DivergeEvent::BundleWritten { cut: b.cut, name: b.name() });
         self.actions.push(Action::WriteBundle(Box::new(b)));

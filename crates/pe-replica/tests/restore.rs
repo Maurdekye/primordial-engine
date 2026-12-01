@@ -1054,13 +1054,20 @@ fn a_cut_whose_folded_set_misses_its_heads_is_pending_and_counted() {
 
 /// A job whose first report is stale: parked at its base with nothing stepped, as a threaded job's thread publishes
 /// when it takes its first inbox before the live thread's feeds reach it (Tier 2's red lamp test, run 46434448756).
+/// A test job: its first report a stale parked one (`stale`), or its steps throttled (`throttle`: 2 frames a step
+/// call, 3 every eighth, against the 2 frames the live present moves per advance: ~1.06x real time).
 struct StaleFirst {
     job: Box<dyn pe_replica::rerun::Job>,
     stale: bool,
+    throttle: Option<u64>,
 }
 
 fn stale_first(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: true })
+    Box::new(StaleFirst { job, stale: true, throttle: None })
+}
+
+fn throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+    Box::new(StaleFirst { job, stale: false, throttle: Some(0) })
 }
 
 impl pe_replica::rerun::Job for StaleFirst {
@@ -1087,6 +1094,10 @@ impl pe_replica::rerun::Job for StaleFirst {
     fn step(&mut self, budget: u64) -> Result<pe_replica::rerun::Report, pe_replica::offloop::OffLoopError> {
         if std::mem::take(&mut self.stale) {
             return Ok(pe_replica::rerun::Report { frame: self.job.frame(), stepped: 0, parked: true });
+        }
+        if let Some(n) = self.throttle.as_mut() {
+            *n += 1;
+            return self.job.step(budget.min(if *n % 8 == 0 { 3 } else { 2 }));
         }
         self.job.step(budget)
     }
@@ -1139,6 +1150,67 @@ fn a_stale_parked_report_does_not_drop_the_job() {
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(Frame(present + 2), &mut all);
     assert_eq!(live.vector(), oracle.vector());
+}
+
+/// P5's check (the design note's test 7): a copy throttled to ~1.06x real time gains on the present less than a
+/// quarter of the live frames that pass (at most 1.25x), so the job counts one stall. It keeps chasing (option (B): no import is built), swaps in once it reaches the
+/// window, and the live line ends at the oracle's state. Unthrottled (4x here) the same job counts none.
+#[test]
+fn a_copy_that_cannot_catch_up_is_counted_as_a_stall_and_keeps_chasing() {
+    type Wrap = fn(Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job>;
+    for (wrap, stalls) in [(Some(throttled as Wrap), 1), (None, 0)] {
+        let (live, mut s, late) = small_pit(2400, 16, 10_000, Some(0), Some(60));
+        let live = live.with_reruns().with_swaps(15);
+        let mut live = match wrap {
+            Some(w) => live.with_job_wrapper(w),
+            None => live,
+        };
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late.expect("held back"));
+        let mut present = 160;
+        let mut shown = None;
+        while live.reruns().swaps == 0 && present < 2400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            // What pe-app's status line reads: the job's age and gap once it stalls.
+            if let Some(job) = live.rerun_status().job.filter(|j| j.stalled) {
+                shown.get_or_insert(job);
+            }
+        }
+        let counts = live.reruns();
+        assert_eq!((counts.started, counts.swaps, counts.catchup_stalls), (1, 1, stalls), "{counts:?}");
+        assert_eq!(live.rerun_status().stalls, stalls);
+        assert!(live.rerun_status().job.is_none(), "the job ended in its swap");
+        if stalls > 0 {
+            let job = shown.expect("the stall was readable while the job ran");
+            assert!(job.age >= 300 && job.gap > 15, "{job:?}");
+        }
+        live.advance(Frame(present + 2), &mut s);
+        let (mut oracle, mut all, _) = small_pit(2400, 16, 10_000, None, None);
+        oracle.advance(Frame(present + 2), &mut all);
+        assert_eq!(live.vector(), oracle.vector());
+    }
+}
+
+/// v0.1.3's rung-1 base rule (the design note's 4): a cut that includes a push stamped at 60, which came after `Cv`
+/// (160) went final, can't be replayed from `Cv`, whose state lacks it: `replay_to` answers `NotKept` (rung 2 imports
+/// instead) and counts it, never replaying a line that would diverge again. A cut without it replays from `Cv` as
+/// before.
+#[test]
+fn rung_1_refuses_cv_when_the_cut_holds_an_entry_stamped_below_it_that_cv_lacks() {
+    let (mut live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let (mut clean, mut cs, _) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    drive(&mut live, &mut s, 160, Some(0), None);
+    drive(&mut clean, &mut cs, 160, Some(0), None);
+    live.advance(Frame(170), &mut s);
+    clean.advance(Frame(170), &mut cs);
+    s.add(late.expect("held back"));
+    let with_late = cut_at(&s, 21, 168);
+    assert_eq!(live.replay_to(&with_late, &mut s), Err(RootError::NotKept));
+    assert_eq!(live.reruns().rung1_no_base, 1);
+    let without = cut_at(&cs, 21, 168);
+    assert_ne!(clean.replay_to(&without, &mut cs), Err(RootError::NotKept), "Cv holds everything the cut has below it");
+    assert_eq!(clean.reruns().rung1_no_base, 0);
 }
 
 /// P6 (step 4): the follow-up starts from the swapped-in copy's own saved state. A push at 60 is re-run; a second one,
@@ -1253,8 +1325,8 @@ fn a_steadily_late_member_is_re_run_in_chained_follow_ups_never_rewound() {
     );
     assert!(done.is_some(), "the re-runs end: {counts:?}");
     assert_eq!(
-        (counts.restarts, counts.missed, counts.failed, counts.no_base, counts.set_mismatch),
-        (0, 0, 0, 0, 0),
+        (counts.restarts, counts.missed, counts.failed, counts.no_base, counts.set_mismatch, counts.catchup_stalls),
+        (0, 0, 0, 0, 0, 0),
         "{counts:?}"
     );
     assert!(counts.started > 2 && counts.swaps == counts.started, "chained follow-ups, each swapped: {counts:?}");

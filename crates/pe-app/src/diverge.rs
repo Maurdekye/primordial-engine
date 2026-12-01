@@ -275,6 +275,8 @@ impl DivergeLoop {
         if let Some(f) = final_frame {
             self.cuts.retain(|c, _| c.frame > f);
         }
+        // v0.1.3's joiner refresh asks the other member at n = 2 (divergence.md 4.5b).
+        self.d.set_members(&agree.members());
         let out = self.d.tick(now, clock, replica, agree);
         // What pe-diverge did, for the log: a handful per final cut while a machine diverges, none while healthy.
         notices.extend(self.d.events().into_iter().map(|e| format!("divergence: {e:?}")));

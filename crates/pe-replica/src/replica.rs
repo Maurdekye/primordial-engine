@@ -313,6 +313,32 @@ const RERUN_STEP_FRAMES: u64 = 8;
 const RERUN_FOLD_FRAMES: u64 = 600;
 const RERUN_STATES: usize = 8;
 
+/// P5's check (the design note's 3.3; coordinator's ruling (B) with @fable-reviewer's fix): the running job's copy is
+/// sampled every [`CATCHUP_SAMPLE_FRAMES`] live frames (a second at 60 Hz). A copy that, over the last
+/// [`CATCHUP_WINDOW`] samples (5 s), gained on the present less than a quarter of the live frames that passed (it ran at
+/// most 1.25x real time) while its gap was above the swap window is a stall, counted once per job
+/// ([`RerunCounts::catchup_stalls`]). An absolute speed, not the gap's share: a share fires on a healthy copy with a
+/// long gap. The copy keeps chasing, which is slow but never wrong; taking the result from a faster member is not
+/// built (a v0.1.3 limit).
+const CATCHUP_SAMPLE_FRAMES: u64 = 60;
+const CATCHUP_WINDOW: usize = 5;
+
+/// P5's check, one advance: sample the running job's gap once per [`CATCHUP_SAMPLE_FRAMES`] live frames into
+/// `samples`. `None` between samples; at one, whether the copy, over the last [`CATCHUP_WINDOW`] samples, gained on the
+/// present less than a quarter of the live frames that passed, with its gap above the swap window (`window`).
+fn catchup_sample(samples: &mut VecDeque<(Frame, u64)>, present: Frame, gap: u64, window: u64) -> Option<bool> {
+    if samples.back().is_some_and(|(at, _)| present.0 < at.0 + CATCHUP_SAMPLE_FRAMES) {
+        return None;
+    }
+    samples.push_back((present, gap));
+    if samples.len() > CATCHUP_WINDOW + 1 {
+        samples.pop_front();
+    }
+    let Some(&(then, old)) = samples.front().filter(|_| samples.len() > CATCHUP_WINDOW) else { return Some(false) };
+    let gained = old.saturating_sub(gap);
+    Some(gap > window && gained * 4 < present.0 - then.0)
+}
+
 /// How a replica starts a re-run job from its state at a frame ([`ReplicaImpl::with_reruns`]).
 type StartJob<W> = fn(&ReplicaImpl<W>, Frame) -> Option<crate::rerun::Seed>;
 
@@ -549,6 +575,15 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The cut of my last import (rung 2 or joining) and my root there, until the floor reaches it. The replica
     /// keeps no history below it: its physics world is new, and older keyframes cannot be restored into it.
     imported: Option<(CutRef, Hash)>,
+    /// Row B (v0.1.3's joiner refresh, the design note's 4): the last import's frame (kept after `finalize` clears
+    /// `imported`) and its cut heads, by chain; the entries past
+    /// them stamped below its frame that came since (chain -> lowest such seq), which the imported state lacks; and the
+    /// newest cut asked of me that includes one (`Replica::refresh_wanted`). Such a cut gets no root of mine until an
+    /// import at or past it brings them (never a wrong root, never a fault).
+    import_at: Option<Frame>,
+    import_heads: BTreeMap<ChainId, u64>,
+    lacked: BTreeSet<(ChainId, u64, Frame)>,
+    refresh_cut: Option<Cut>,
     /// The roots pe-diverge is serving to a resync or a join (`Replica::set_served`, S2 v1.9): each one's snapshot
     /// stays held, whatever `release` would thin, until a later call leaves it out.
     served: Vec<Hash>,
@@ -683,6 +718,17 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The lowest frame a late entry was reported at since the job started: the swap's records from it up are
     /// installed.
     rerun_low: Frame,
+    /// P5: the running job's gap to the present at each sample (the live present, the gap), the oldest first; whether
+    /// the latest reading is a stall (@engine-architect's L1: a passing hitch doesn't mark the whole job), whether this
+    /// job's stall was counted, and the job's restart count at the last sample (a restart clears the samples, L2); the
+    /// live present when it started, and the present and gap at the last advance (`Replica::rerun_status`).
+    catchup: VecDeque<(Frame, u64)>,
+    catchup_stalled: bool,
+    catchup_counted: bool,
+    catchup_restarts: u64,
+    rerun_since: Option<Frame>,
+    rerun_now: Frame,
+    rerun_gap: u64,
     /// The script runner it was given (crate::logic). Without one it refuses to step a world with scripts.
     runner: Option<Box<dyn ScriptRunner>>,
     /// The replay costs it measures for its driver, if given a probe (crate::costs); without one no step is timed.
@@ -893,6 +939,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             replayed: None,
             split_cuts: BTreeSet::new(),
             imported: None,
+            import_at: None,
+            import_heads: BTreeMap::new(),
+            lacked: BTreeSet::new(),
+            refresh_cut: None,
             served: Vec::new(),
             epoch: 0,
             lineage: 0,
@@ -972,6 +1022,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_held_floor: None,
             cv_lacks_late: None,
             rerun_low: Frame(u64::MAX),
+            catchup: VecDeque::new(),
+            catchup_stalled: false,
+            catchup_counted: false,
+            catchup_restarts: 0,
+            rerun_since: None,
+            rerun_now: Frame(0),
+            rerun_gap: 0,
         };
         let root = r.is_cut_frame(Frame(0)).then(|| r.take_root());
         r.keyframe(Frame(0));
@@ -1210,6 +1267,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         job.set_hold(None);
         let stepped = job.step(RERUN_STEP_FRAMES);
         self.rerun_roots.extend(job.take_roots());
+        let gap = present.0.saturating_sub(job.frame().0);
+        (self.rerun_now, self.rerun_gap) = (present, gap);
+        self.rerun_since.get_or_insert(present);
+        // L2: a restarted copy's gap jumps up inside the window, which would read as a stall; start the samples afresh.
+        let restarts = job.counts().1;
+        if restarts != self.catchup_restarts {
+            self.catchup_restarts = restarts;
+            self.catchup.clear();
+        }
+        if let Some(stalled) = catchup_sample(&mut self.catchup, present, gap, self.swap_within.unwrap_or(0)) {
+            self.catchup_stalled = stalled;
+            if stalled && !self.catchup_counted {
+                self.catchup_counted = true;
+                self.reruns.catchup_stalls += 1;
+            }
+        }
         if let Some(swap) = job.take_swap() {
             let job = self.rerun.take().expect("running");
             let (unmatched, restarts, frames) = job.counts();
@@ -1357,6 +1430,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Some(mut job) => {
                 job.set_swap_within(self.swap_within);
                 self.rerun = Some(job);
+                self.catchup.clear();
+                self.catchup_stalled = false;
+                self.catchup_counted = false;
+                self.catchup_restarts = 0;
+                self.rerun_since = None;
                 self.rerun_fed = k;
                 self.rerun_base = k;
                 self.rerun_base_vector = self.fold_marks.get(&k).cloned().unwrap_or_default();
@@ -1788,6 +1866,74 @@ impl<W: WorldModel> ReplicaImpl<W> {
             || self.kept.get(&k).is_some_and(|s| s.vector == *set)
             || self.rerun_states.get(&k).is_some_and(|s| s.vector == *set)
             || self.first.as_ref().is_some_and(|(f, s)| *f == k && s.vector == *set)
+    }
+
+    /// Row B: a change reported at `f`, below my last import's frame j. The imported state holds exactly its cut's
+    /// entries; an entry stamped in [f, j) past its cut's head on its chain came after the import, and the state lacks
+    /// it. Each such entry's chain, seq and stamp are noted (`lacked`), not a fault: a cut that includes one is refreshed by an
+    /// import at it (the design note's 4). False (the fault it was) without a horizon or an import, or if a frame on
+    /// the way isn't kept.
+    fn note_lacked(&mut self, f: Frame, source: &dyn EntrySource) -> bool {
+        let Some(j) = self.import_at.filter(|j| f < *j && self.horizon.is_some()) else {
+            return false;
+        };
+        let mut found = Vec::new();
+        for g in (f.0..j.0).map(Frame) {
+            let Some(es) = source.entries_at(g) else { return false };
+            for e in es {
+                if self.import_heads.get(&e.entry.chain).is_none_or(|h| e.entry.seq > *h) {
+                    found.push((e.entry.chain, e.entry.seq, g));
+                }
+            }
+        }
+        self.lacked.extend(found);
+        true
+    }
+
+    /// Row B: whether `cut` includes an entry my last import lacks; the newest such cut is kept for
+    /// `Replica::refresh_wanted`.
+    fn wants_refresh(&mut self, cut: &Cut) -> bool {
+        let lacks = (self.lacked.iter())
+            .any(|(c, seq, _)| cut.heads.binary_search_by(|h| h.chain.cmp(c)).is_ok_and(|i| cut.heads[i].seq >= *seq));
+        if lacks && self.refresh_cut.as_ref().is_none_or(|c| c.at.frame < cut.at.frame) {
+            self.refresh_cut = Some(cut.clone());
+        }
+        lacks
+    }
+
+    /// Rung 1's base rule (v0.1.3, the design note's 4; @engine-architect's check): whether `Cv`'s held state, with
+    /// vector `cv` at `cv_frame`, is a valid base for `cut`'s set: the set, folded to `cv_frame`, has `cv`. The fold
+    /// starts as P6's does for a covered cut: at the newest of the fold's marks from the tail to `cv_frame` that holds
+    /// nothing past the cut's heads, else at the tail's own state, and folds the cut's entries
+    /// (`EntrySource::entries_for_cut`) frame by frame. It goes on to the cut's frame, where the set must end at the
+    /// cut's heads (L1). A start it can't find, a frame the source no longer keeps, or a set that doesn't end at the
+    /// heads is no base: refused, so rung 2 runs, never a replay of a wrong set.
+    fn cv_is_base_for(&self, cut: &Cut, cv_frame: Frame, cv: &Vector, source: &dyn EntrySource) -> bool {
+        let head = |c: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| cut.heads[i].seq);
+        let within = |v: &Vector| v.base() == cv.base() && v.chains().all(|(c, m)| m.seq <= head(c));
+        let tail = self.tail();
+        // `Cv` below the tail (cuts went `Diverged` while the floor moved on): no fold start at or below it, and the
+        // range below would run backwards (@engine-architect's M1). Not a base.
+        if tail > cv_frame {
+            return false;
+        }
+        let start = (self.fold_marks.range(tail..=cv_frame).rev())
+            .find(|(_, m)| within(m))
+            .map(|(k, m)| (*k, m.clone()))
+            .or_else(|| self.state_vector(tail).filter(|v| within(v)).map(|v| (tail, v)));
+        let Some((k, mut v)) = start else { return false };
+        for g in (k.0..cut.at.frame.0).map(Frame) {
+            if g == cv_frame && v != *cv {
+                return false;
+            }
+            let Some(es) = source.entries_for_cut(cut, g) else { return false };
+            v.fold_entries(g, &es);
+        }
+        if cut.at.frame == cv_frame && v != *cv {
+            return false;
+        }
+        v.chains().all(|(c, m)| m.seq == head(c))
+            && (v.base().is_some() || cut.heads.iter().all(|h| v.chain(&h.chain).is_some()))
     }
 
     /// The frames of the kept final cuts, oldest first (S7 row 4b, piece 2).
@@ -4170,10 +4316,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             let expected = excused.iter().any(|&(g, floor)| (g..floor).contains(&f));
             let rerun = self.rerun_start.is_some() && self.horizon.is_some() && f >= self.tail();
             let below = f < self.base_frame() || self.rerun_floor.is_some_and(|(t, _)| f < t);
-            if below && !expected && rerun {
+            // Below my last import no history of mine is left to re-run from: row B's refresh instead.
+            let below_import = self.import_at.is_some_and(|j| f < j);
+            if below && !expected && rerun && !below_import {
                 // P3: a late entry below the floor, within the kept history: re-run in the background.
                 self.rerun_change(f, &*source);
-            } else if f < self.base_frame() && !expected {
+            } else if f < self.base_frame() && !expected && !self.note_lacked(f, &*source) {
                 // A protocol fault (4.2): reported, and not acted on below the floor, or below my last import, whose
                 // history the replica no longer has.
                 self.faults += 1;
@@ -4278,6 +4426,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if self.stopped_short_of(cut.at.frame) {
             return Err(RootError::Damaged);
         }
+        // Row B: a cut holding an entry stamped below my last import that the import lacks waits for a refresh.
+        if self.wants_refresh(cut) {
+            return Err(RootError::Pending);
+        }
         // After an import at the cut, my root there is the imported one, even at my floor's cut (rung 2 after a
         // divergence there), until finalize takes it.
         if let Some((_, root)) = self.imported.filter(|i| i.0 == cut.at) {
@@ -4313,6 +4465,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if !repeat && at.frame < self.floor_frame() {
             // Older than my floor: the source's final cut never goes back, so this is a protocol fault.
             self.faults += 1;
+            return Finalized::NotReady;
+        }
+        // Row B: my state can't hold such a cut's set until a refresh imports it (pe-diverge, `refresh_wanted`).
+        if self.wants_refresh(&cut.cut) {
             return Finalized::NotReady;
         }
         // P3/P4: a cut the line without the late entries can't root goes final from the swap's state (P4); before a
@@ -4405,10 +4561,16 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if cut.at.frame < cv_frame || self.held_here(&cv_root).is_none() || cv_frame < source.kept_from() {
             return Err(RootError::NotKept);
         }
-        // P4: a swap installed late entries stamped below `Cv`, whose held state lacks them, and every cut from the
-        // swap's covered ones up holds them; the copy's states below T are gone. No replay from `Cv` gives such a
-        // cut's root: rung 2 does, by import.
-        if self.cv_lacks_late.is_some_and(|(t, low)| cv_frame < t && low < cv_frame) {
+        // v0.1.3's rung-1 base rule (the design note's 4; @engine-architect's ruling: `Cv` or rung 2): `Cv`'s held
+        // state is a base only if it holds every entry the cut includes stamped below `Cv`'s frame. Under stamps-alone
+        // a later cut can include one that came after `Cv` went final; a replay from `Cv` would lack it and diverge
+        // again on every replay. Rung 2 imports instead. P4's case (a swap installed late entries stamped below `Cv`)
+        // is one instance.
+        let lacks_late = self.cv_lacks_late.is_some_and(|(t, low)| cv_frame < t && low < cv_frame);
+        let base_ok = self.horizon.is_none() || self.cv_is_base_for(cut, cv_frame, &self.held[&cv_root].vector, source);
+        debug_assert!(!lacks_late || !base_ok, "a swap's late entries below Cv: the base rule refuses Cv");
+        if lacks_late || !base_ok {
+            self.reruns.rung1_no_base += 1;
             return Err(RootError::NotKept);
         }
         // Check `Cv` from its records and from the restored physics itself, keeping the live state until it passes.
@@ -4635,6 +4797,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let gone = std::mem::replace(&mut self.checks, kept);
         self.interactions.unjudged += gone.values().map(|c| c.len() as u64).sum::<u64>();
         self.imported = Some((cut.at, root));
+        // Row B: what this import holds, by chain; the entries it lacked before are held now if the cut includes them.
+        self.import_at = Some(cut.at.frame);
+        self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
+        // (@engine-architect's L2) What it doesn't hold but is stamped at or past its frame, I step live after it.
+        let (heads, j) = (&self.import_heads, cut.at.frame);
+        self.lacked.retain(|(c, seq, stamp)| *stamp < j && heads.get(c).is_none_or(|h| *seq > *h));
+        self.refresh_cut = None;
         // The imported state is the cut's, stepped by its sources with every module: nothing of mine below it is left.
         self.missing_from.clear();
         if self.frame >= self.reached {
@@ -4680,6 +4849,21 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     /// `max(activate_at, base)`, `base` the frame below which the replica keeps no history (its floor, or its last
     /// import's cut). Recomputed from state at each call, sorted and deduplicated, so an import, a rollback or a
     /// rebuilt replica never leaves a hold behind.
+    /// Row B: the newest cut asked of me that holds an entry my last import lacks.
+    fn refresh_wanted(&self) -> Option<Cut> {
+        self.refresh_cut.clone()
+    }
+
+    /// P5: the running job's age and gap in live frames as of the last advance, whether it stalled, and the stalls.
+    fn rerun_status(&self) -> pe_seams::RerunStatus {
+        let job = self.rerun_since.filter(|_| self.rerun.is_some()).map(|since| pe_seams::RerunJob {
+            age: self.rerun_now.0.saturating_sub(since.0),
+            gap: self.rerun_gap,
+            stalled: self.catchup_stalled,
+        });
+        pe_seams::RerunStatus { job, stalls: self.reruns.catchup_stalls }
+    }
+
     fn vote_holds(&self) -> Vec<Frame> {
         let Some(runner) = self.runner.as_deref() else { return Vec::new() };
         let base = self.base_frame();
@@ -4799,5 +4983,54 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn rekeyframe(&mut self) {
         self.keyframe(self.frame);
         self.live_transfers.remove(&self.frame);
+    }
+}
+
+#[cfg(test)]
+mod catchup_tests {
+    use super::*;
+
+    /// Feed `catchup_sample` a copy at `speed` times real time (per mille) from a gap of `gap` frames, one advance per
+    /// live frame for `frames` frames; true if it ever reads a stall.
+    fn stalls(gap: u64, speed: u64, frames: u64) -> bool {
+        let mut samples = VecDeque::new();
+        let mut copy = 0;
+        (1..=frames).any(|p| {
+            let present = Frame(gap + p);
+            copy = p * speed / 1000;
+            catchup_sample(&mut samples, present, present.0 - copy, 15) == Some(true)
+        })
+    }
+
+    /// @fable-reviewer's fix to 3.3's trigger: a healthy copy with a long gap (120 s at 2.3x) gains 1.3 frames a frame,
+    /// far over a quarter, and is no stall, though its gap shrinks under a fifth in 5 s. A copy at 1.2x or 1.0x is one.
+    #[test]
+    fn a_stall_is_an_absolute_speed_not_the_gap_s_share() {
+        assert!(!stalls(7_200, 2_300, 600));
+        assert!(!stalls(7_200, 5_500, 600));
+        assert!(!stalls(600, 1_300, 600));
+        assert!(stalls(7_200, 1_200, 600));
+        assert!(stalls(600, 1_000, 600));
+        // Within the swap window a parked copy waits for a grid frame: no stall.
+        assert!(!stalls(10, 1_000, 600));
+    }
+
+    /// @engine-architect's L1: the reading follows the copy. A copy at 1x for 6 s reads a stall; once it runs at 3x for
+    /// 5 s the reading clears, while the gap is still long.
+    #[test]
+    fn a_stall_reading_clears_once_the_copy_speeds_up() {
+        let mut samples = VecDeque::new();
+        let (mut copy, mut last) = (0, None);
+        for p in 1..=660u64 {
+            copy += if p <= 360 { 1 } else { 3 };
+            let present = Frame(7_200 + p);
+            if let Some(stalled) = catchup_sample(&mut samples, present, present.0 - copy, 15) {
+                last = Some(stalled);
+            }
+            if p == 360 {
+                assert_eq!(last, Some(true), "stalled at 1x");
+            }
+        }
+        assert_eq!(last, Some(false), "cleared at 3x");
     }
 }
