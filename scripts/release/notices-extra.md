@@ -9,7 +9,7 @@ Licence: OFL-1.1
 ## Cantarell typeface (in the Linux kit's pe-app, embedded by the sctk-adwaita crate for window titles)
 
 Copyright (c) 2009-2011, Understanding Limited (dave@understandinglimited.com), Copyright (c) 2010-2011, Jakub
-Steiner. Licence: OFL-1.1, the same SIL Open Font License 1.1 text as the Inter typeface's above. The font carries
+Steiner (address in the font's metadata). Licence: OFL-1.1, the same SIL Open Font License 1.1 text as the Inter typeface's above. The font carries
 its copyright lines, with both designers' addresses, and its licence in its own metadata; sctk-adwaita's crate is
 listed with the others.
 

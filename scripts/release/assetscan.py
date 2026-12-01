@@ -24,7 +24,8 @@ usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--a
              still checked.
   --public   scripts/release/assetscan-public.txt: public stems (each holding '@') that are not ours to hide, each
              with its reason, such as a font designer's address inside an embedded font, or pe-api's component
-             names (`Transform@engine`). An e-mail match that contains one is allowed; the stems apply to the
+             names (`Transform@engine`). An e-mail match that starts with one is allowed (a stem written with a
+             leading dot may also follow a dot inside the match); the stems apply to the
              e-mail check only, never to the terms, mail ids, profile paths or tailnet addresses. Unlike --allow,
              the list is in the repository, so it names nothing private, and its tokens hold no term.
 A FAIL line shows the token, term matches included, so the output is for the local review only; never paste it
@@ -161,6 +162,11 @@ def main():
                 stems.append(stem.encode())
         if not stems:
             die(f"{public_path} lists no stem")
+        # Nothing public may match a term (when a term file is loaded: release.sh's local scan).
+        for stem in stems:
+            for label, rx in terms:
+                if rx.search(stem.lstrip(b".")):
+                    die(f"{public_path}: a stem matches the term file ({label}); remove it from the public list")
     public_hits = Counter()
 
     failed, notes, files, from_upstream = 0, defaultdict(Counter), 0, 0
@@ -190,7 +196,13 @@ def main():
                     # The public stems: an e-mail match that holds one is not ours (--public).
                     kept = []
                     for m in ms:
-                        stem = next((st for st in stems if st in m.group(0)), None)
+                        # At the start of the match only: the local part reaches left as far as it can, so a stem
+                        # found further in would also allow `x<stem>` (@design-reviewer's F1).
+                        # A stem written with a leading dot may also follow a dot inside the local part, where
+                        # the linker joins another string's tail (`chunk.Transform@engine`).
+                        text = m.group(0)
+                        stem = next((st for st in stems if text.startswith(st.lstrip(b"."))
+                                     or st.startswith(b".") and st in text), None)
                         if stem:
                             public_hits[stem.decode()] += 1
                         else:

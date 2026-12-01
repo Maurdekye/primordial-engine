@@ -1,7 +1,9 @@
 # Public stems for scripts/release/assetscan.py --public: e-mail-shaped strings in the kits' binaries that are not
-# ours to hide. One stem per line, holding '@'; an e-mail match that contains a stem is allowed, for the e-mail check
+# ours to hide. One stem per line, holding '@'; an e-mail match that starts with a stem is allowed (a stem written
+# with a leading dot may also follow a dot inside the match), for the e-mail check
 # only (never the publication terms, mail ids, profile paths or tailnet addresses). Each stem has its reason above it.
-# The private term file and --allow file stay out of the repository; nothing here may match a term.
+# The private term file and --allow file stay out of the repository; nothing here may match a term (assetscan.py
+# refuses the list when a loaded term file matches a stem).
 
 # A designer of the Cantarell font, named in the font's own metadata; sctk-adwaita (winit's Wayland window
 # decorations, Linux kit only) embeds the font (Cantarell-Regular.ttf, OFL-1.1).
@@ -12,5 +14,7 @@ dave@understandinglimited.com
 jimmac@
 
 # Not an address: pe-api's component naming, `<type>@<namespace>` ("Transform@engine", crates/pe-api/src/edit.rs).
-# The scan's match runs into whatever bytes the linker puts after it ("Transform@engine.rota", "...rot").
-Transform@engine
+# The scan's match runs into whatever bytes the linker puts after it ("Transform@engine.rota", "...rot"), and the
+# linker can also join another string's tail before it with a dot ("chunk.Transform@engine", seen in the Linux kit):
+# hence the leading dot, which lets the stem follow a dot inside the match. Only this stem has it.
+.Transform@engine
