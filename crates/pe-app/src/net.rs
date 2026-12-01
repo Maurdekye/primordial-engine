@@ -1422,6 +1422,13 @@ fn not_admitted(peer: MemberKey) -> Refusal {
     Refusal { code: CloseCode::NotAdmitted, detail: format!("not admitted: {why}") }
 }
 
+/// The inviter's refusal after its welcome: the link was up, so the refusal closed it (transport.md 9.4). Said as the
+/// closed link it is, with its reason: a join by address dials again on a closed link (session.rs, `LINK_CLOSED`), as
+/// it did when such a close arrived bare, and the reason says why if the dials run out.
+fn closed_refusing(refusal: &Refusal) -> NetError {
+    NetError::Refused(format!("the inviter's link closed: {:?}: {}", refusal.code, refusal.detail))
+}
+
 /// What a joiner waiting for the welcome does with a refusal on its connection to the opener: `Some` ends the join
 /// with that error, `None` keeps waiting.
 /// - **The other side's** ends it, except `Overloaded`, a close for want of a decision: A dials again once it takes
@@ -1430,13 +1437,6 @@ fn not_admitted(peer: MemberKey) -> Refusal {
 ///   build, the physics self-test or the line. A redial would meet the same mismatch, and before K3 the joiner waited
 ///   out its whole timeout (pe-app's is 300 s) with only a log line to say why. Both sides run the same guards, so
 ///   which of the two refusals arrives first is a race. This side's other closes, `T_welcome`'s, aren't final.
-/// The inviter's refusal after its welcome: the link was up, so the refusal closed it (transport.md 9.4). Said as the
-/// closed link it is, with its reason: a join by address dials again on a closed link (session.rs, `LINK_CLOSED`), as
-/// it did when such a close arrived bare, and the reason says why if the dials run out.
-fn closed_refusing(refusal: &Refusal) -> NetError {
-    NetError::Refused(format!("the inviter's link closed: {:?}: {}", refusal.code, refusal.detail))
-}
-
 fn welcome_refusal(refusal: &Refusal, by_me: bool) -> Option<NetError> {
     if !by_me {
         return (refusal.code != CloseCode::Overloaded)
