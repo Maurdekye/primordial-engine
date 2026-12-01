@@ -360,18 +360,47 @@ fn a_burst_past_a_full_command_queue_is_delayed_never_dropped() {
     for i in 0..N {
         b.send(ka, Lane::Action, Bytes::from(i.to_le_bytes().to_vec()));
     }
+    // B's overflow drains only on B's own calls, a queue's worth (2) at a time, so the burst's pace was this loop's: about
+    // 2 messages a pass. With `until`'s 2 ms pause and 5 s, a slow runner failed (macOS debug in tier 2: 726 of 3,000;
+    // measured here with a 30 ms pass: 618 at 5 s, the other 2,379 still in B's overflow, all 3,000 by 27 s). So the
+    // loop pauses only while the overflow is empty, and the wait goes on while messages arrive or the overflow drains,
+    // failing only after 5 s without either (60 s at most). A loss would show as the overflow empty and messages missing
+    // with no progress; slowness as the overflow still holding the rest. The progress line says which.
     let mut seen = Vec::new();
-    assert!(
-        until(|| {
-            b.events();
-            a.events();
-            while let Some(r) = a.poll() {
-                seen.push(u32::from_le_bytes(r.bytes[..].try_into().unwrap()));
-            }
-            seen.len() >= N as usize
-        }),
-        "{} of {N} arrived",
-        seen.len()
+    let started = Instant::now();
+    let (mut last, mut last_at) = ((0, usize::MAX), Instant::now());
+    let mut log = Vec::new();
+    while seen.len() < N as usize
+        && last_at.elapsed() < Duration::from_secs(5)
+        && started.elapsed() < Duration::from_secs(60)
+    {
+        b.events();
+        a.events();
+        while let Some(r) = a.poll() {
+            seen.push(u32::from_le_bytes(r.bytes[..].try_into().unwrap()));
+        }
+        let now = (seen.len(), b.overflow_len());
+        if now != last {
+            (last, last_at) = (now, Instant::now());
+        }
+        if log.len() < started.elapsed().as_secs() as usize {
+            log.push(format!("{} s: {} arrived, {} in B's overflow", log.len() + 1, now.0, now.1));
+        }
+        if now.1 == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    eprintln!("burst: {} of {N} in {:?}; {}", seen.len(), started.elapsed(), log.join("; "));
+    assert_eq!(
+        seen.len(),
+        N as usize,
+        "{} of {N} arrived, {} still in B's overflow, no progress for {:?}: {}",
+        seen.len(),
+        b.overflow_len(),
+        last_at.elapsed(),
+        log.join("; ")
     );
     // Action is delivered once, in any order (3.3): a datagram lost on loopback under the burst comes later.
     seen.sort_unstable();
