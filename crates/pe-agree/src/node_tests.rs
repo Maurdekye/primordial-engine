@@ -3406,8 +3406,9 @@ fn a_falling_delay_shows_through_a_lead_that_is_too_large() {
             "seed {seed}: corrected delay {settled} ms at a 1.2 s link with a 1.2 s lead; at 0.3 s from {followed:?} ms after the drop, then {after:?} ms"
         );
         assert!((1_150..=1_250).contains(&settled), "seed {seed}: settled at {settled} ms");
+        // 2.0 s on seed 107 since v0.1.3's leader rule (1.8 s before).
         assert!(
-            followed.is_some_and(|ms| ms <= 1_900),
+            followed.is_some_and(|ms| ms <= 2_100),
             "seed {seed}: the report didn't follow the delay down: {followed:?}"
         );
         assert!(after.iter().all(|ms| *ms <= 350), "seed {seed}: the report went back up: {after:?}");
@@ -3723,10 +3724,12 @@ fn a_no_lead_stand_still_never_feeds_itself_through_the_pending_cap() {
 #[test]
 fn without_the_progress_cap_a_no_lead_stand_still_reaches_the_pending_cap_and_stays_bounded() {
     // The run above with F3 S2's progress cap off, as before S2: A comes near B's pending cap, and the near-cap pacing
-    // keeps the stand-still within its bound.
+    // keeps the stand-still within its bound. Since v0.1.3's leader rule the stand-still itself is gone (at most 1.2 s
+    // on all 12 seeds, with or without the progress cap [V]), so the control also runs the leader rule from before it.
     let mut near = 0;
     for seed in 301..=312u64 {
-        let (worst, paced, n) = no_lead_stand_still(seed, |c| c.mutation = Some(crate::core::Mutation::NoProgressCap));
+        let (worst, paced, n) =
+            no_lead_stand_still(seed, |c| c.mutation = Some(crate::core::Mutation::NoProgressCapOldLeaders));
         eprintln!(
             "NoProgressCap seed {seed}: final stood still at most {worst} ms; A paced on {paced} frames, {n} near the cap"
         );

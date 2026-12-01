@@ -11,11 +11,12 @@
 //!   previous view and its parent is at least as high (by view) as the highest certificate in it.
 //! - **Two-chain finality:** a block is final when its child, proposed in the very next view, is certified. Its
 //!   ancestors are final with it.
-//! - **Leader reputation** (DiemBFT v4, a window of `n - quorum(n)` leaders, at least one: one up to n = 5; agreement.md
+//! - **Leader reputation** (DiemBFT v4, a window of `n - quorum(n)` leaders, at least one, two at n = 3; agreement.md
 //!   3): a seeded rotation, skipping the leaders of the latest views that timed out, derived from the chain the
-//!   proposal itself certifies (option (b), @design-reviewer; the model's `committed_in`): the highest ancestor of its parent whose child in that chain came in the very next view is
-//!   final, and a view between two consecutive final blocks' views had no certified block, so it timed out.
-//!   Proposer and voters derive the leader from the same data, whatever each has committed itself.
+//!   proposal itself certifies (option (b), @design-reviewer): a view between two consecutive blocks of the parent's
+//!   chain, or between the parent's and the proposal's, had no block in that chain, so it timed out (v0.1.3; before,
+//!   only the views between the chain's committed blocks counted). Proposer and voters derive the leader from the
+//!   same data, whatever each has committed itself.
 //! - **The adaptive timeout:** derived from the measured time a view takes, and growing after each timeout until views
 //!   succeed again (required at n = 2: model v0.1, bound-n2-early and ctl-early).
 //!
@@ -320,6 +321,10 @@ pub enum Mutation {
     /// Scale fix 5.1's (b) without its bound: the leader's cap holds a chain that keeps advancing for as long as it
     /// does.
     CapWaitUnbounded,
+    /// [`Mutation::NoProgressCap`] together with the leader rule before v0.1.3 (the gap since the parent folded into
+    /// the window of the chain committed within the parent's, and a window of one at n = 3): the stand-still on a
+    /// slow link that the near-cap pacing guard's control needs, which the v0.1.3 rule no longer produces.
+    NoProgressCapOldLeaders,
 }
 
 /// The stored block, with what came with it.
@@ -336,9 +341,14 @@ struct Stored {
 /// `rep_window` has no cap; the two differ only from n = 27 (`n - q` = 9).
 const MAX_BAD: usize = 8;
 
+/// The most timed-out views of one gap folded into the reputation window ([`Core::fold_gap`]): a gap is rarely more
+/// than a few views; the bound keeps the leader derivation cheap whatever a gap's length.
+const MAX_FOLD: u64 = 1024;
+
 /// Leader reputation along a chain of final blocks: the view of the latest, and the member indices of the leaders of
 /// the latest views that timed out, newest first: a window of `n - quorum(n)` leaders (at least one), as many as may
-/// crash with the rest still a quorum. Up to n = 5 that is one, the latest timed-out view's leader.
+/// crash with the rest still a quorum; two at n = 3 (v0.1.3, the seed-71 stall: with one, a dark member and a capped
+/// one leave no two certified views in a row). Up to n = 5 otherwise one, the latest timed-out view's leader.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Rep {
     prev_view: u64,
@@ -355,7 +365,6 @@ impl Rep {
 /// What the leader derivation needs of a block, kept for committed blocks after their bodies are pruned.
 #[derive(Clone, Copy, Debug)]
 struct Hdr {
-    parent: BlockId,
     view: u64,
     rep: Rep,
 }
@@ -644,6 +653,7 @@ impl Core {
     #[cfg(feature = "mutants")]
     pub fn mutated(&self, m: Mutation) -> bool {
         self.mutation == Some(m)
+            || (m == Mutation::NoProgressCap && self.mutation == Some(Mutation::NoProgressCapOldLeaders))
     }
 
     #[cfg(not(feature = "mutants"))]
@@ -924,10 +934,15 @@ impl Core {
         ((v.wrapping_sub(1)).wrapping_add(self.offset) % n) as usize
     }
 
-    /// The reputation window's size at this epoch's n (the `Rep` doc).
+    /// The reputation window's size at this epoch's n (the `Rep` doc). At n = 3 it is two, not n - q = 1 (v0.1.3,
+    /// coordinator after @fable-reviewer): with one, a dark member and an honest one whose views time out (its backlog
+    /// cap stops its cut) take turns in the window, so no two views in a row are certified and the two-chain rule
+    /// never commits. With two, the third member leads every view while both are in it. Still fewer than n, so
+    /// `rep_leader` always finds a leader.
     fn bad_window(&self) -> usize {
         let n = self.cfg.members.len();
-        (n - quorum(n)).clamp(1, MAX_BAD)
+        let w = if n == 3 { 2 } else { n - quorum(n) };
+        w.clamp(1, MAX_BAD)
     }
 
     /// The rotation's leader of view `v`, or the next member after it in rotation order that isn't in the window.
@@ -946,56 +961,92 @@ impl Core {
     }
 
     /// The chain's reputation once a block of view `bv` is final on top of `r`: the views between it and the previous
-    /// final block timed out. Only the gap's last view's leader goes in the window; every view of the gap
-    /// derives its leader from the chain before it.
+    /// final block timed out, and each one's leader went into the window in turn ([`Core::fold_gap`]), as
+    /// [`Core::leader_on`] derived them while the gap lasted, so the window doesn't move again when the gap commits.
     fn rep_step(&self, r: Rep, bv: u64) -> Rep {
-        let mut next = Rep { prev_view: bv, ..r };
-        if bv > r.prev_view.saturating_add(1) {
-            // The latest timed-out view's leader goes in first; the oldest past the window drops out. It is never
-            // already in the window: the rule skipped every leader there.
-            let l = self.rep_leader(bv - 1, &r) as u16;
+        let prev = r.prev_view;
+        Rep { prev_view: bv, ..self.fold_gap(r, prev, bv) }
+    }
+
+    /// `r` with the leaders of the views strictly between `after` and `until` put into the window in turn, oldest view
+    /// first (v0.1.3, ruling (A), stated by the chain): none of them has a block in this chain, so each timed out
+    /// (a proposal whose parent isn't from the view before carries that view's timeout certificate). Each view's leader
+    /// is derived from the window as it stood before it, so it is never already there; the oldest past the window
+    /// drops out. Only the last [`MAX_FOLD`] views of a longer gap are folded (deterministic either way).
+    fn fold_gap(&self, mut r: Rep, after: u64, until: u64) -> Rep {
+        let from = after.saturating_add(1).max(until.saturating_sub(MAX_FOLD));
+        for w in from..until {
+            let l = self.rep_leader(w, &r) as u16;
             let keep = (r.bad_len as usize).min(self.bad_window() - 1);
-            next.bad[0] = l;
-            next.bad[1..=keep].copy_from_slice(&r.bad[..keep]);
-            next.bad[keep + 1..].fill(0);
-            next.bad_len = (keep + 1) as u8;
+            r.bad.copy_within(0..keep, 1);
+            r.bad[0] = l;
+            r.bad[keep + 1..].fill(0);
+            r.bad_len = (keep + 1) as u8;
         }
-        next
+        r
     }
 
     /// A block's header: the genesis, a stored block, or a committed block whose body was pruned.
     fn hdr(&self, id: &BlockId) -> Option<Hdr> {
         if *id == self.genesis_id {
-            return Some(Hdr { parent: BlockId(Hash::ZERO), view: 0, rep: Rep::default() });
+            return Some(Hdr { view: 0, rep: Rep::default() });
         }
         if let Some(s) = self.blocks.get(id) {
             let b = &s.proposal.block;
-            return Some(Hdr { parent: b.parent, view: b.view, rep: s.rep });
+            return Some(Hdr { view: b.view, rep: s.rep });
         }
         self.history.get(id).copied()
     }
 
-    /// The reputation of the chain final within `b`'s own certified chain (the model's `committed_in`): that of the
-    /// highest ancestor x below `b` whose child in that chain was proposed in the very next view. None if the chain
-    /// runs below what this member still knows.
-    fn committed_rep(&self, b: &BlockId) -> Option<Rep> {
-        let mut child = self.hdr(b)?;
-        loop {
-            if child.view == 0 {
-                return Some(Rep::default());
-            }
-            let x = self.hdr(&child.parent)?;
-            if x.view.checked_add(1) == Some(child.view) {
-                return Some(x.rep);
-            }
-            child = x;
+    /// The leader of view `v` for a proposal on `parent`: the parent's own window (every timed-out view along its
+    /// certified chain, committed or not; v0.1.3, @fable-reviewer's F1 on cc5cf178) with the views since it folded in,
+    /// which have no block in this chain and so timed out: each one's leader is in the window for the next (ruling
+    /// (A)). Before v0.1.3 it was the window of the chain committed within the parent's; that left out the gaps in its
+    /// uncommitted part, and a dark member plus one capped from the start still stalled n = 3. A function of
+    /// (v, parent) alone, so every member derives the same leader.
+    pub fn leader_on(&self, v: u64, parent: &BlockId) -> Option<MemberKey> {
+        let h = self.hdr(parent)?;
+        if self.mutated(Mutation::NoProgressCapOldLeaders) {
+            return self.old_leader_on(v, parent);
         }
+        let r = self.fold_gap(h.rep, h.view, v);
+        Some(self.cfg.members[self.rep_leader(v, &r)])
     }
 
-    /// The leader of view `v` for a proposal on `parent`, derived from what that parent certifies.
-    pub fn leader_on(&self, v: u64, parent: &BlockId) -> Option<MemberKey> {
-        let r = self.committed_rep(parent)?;
+    /// The leader rule before v0.1.3, for [`Mutation::NoProgressCapOldLeaders`] only: the window of the chain
+    /// committed within the parent's (its highest ancestor whose child came in the very next view), with only each
+    /// gap's last view entered, the views since the parent left out, and a window of one at n = 3.
+    #[cfg(feature = "mutants")]
+    fn old_leader_on(&self, v: u64, parent: &BlockId) -> Option<MemberKey> {
+        let mut child = self.hdr(parent)?;
+        let mut id = *parent;
+        let r = loop {
+            if child.view == 0 {
+                break Rep::default();
+            }
+            let pid = self
+                .blocks
+                .get(&id)
+                .map(|s| s.proposal.block.parent)
+                .or_else(|| self.history_bodies.get(&id).map(|p| p.block.parent))?;
+            let x = self.hdr(&pid)?;
+            if x.view + 1 == child.view {
+                break x.rep;
+            }
+            (child, id) = (x, pid);
+        };
+        // The stored reps fold every gap view; the old rule entered only each gap's last, derived from the window as
+        // it stood before the gap. With a window of one (n = 2, and n = 3 below) the two are the same for a gap of one
+        // view and close to it for longer gaps (@fable-reviewer): enough for a control that reproduces the stand-still.
+        let n = self.cfg.members.len();
+        let one = Rep { bad_len: r.bad_len.min(1), ..r };
+        let r = if n == 3 { one } else { r };
         Some(self.cfg.members[self.rep_leader(v, &r)])
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    fn old_leader_on(&self, _v: u64, _parent: &BlockId) -> Option<MemberKey> {
+        None
     }
 
     /// The leader of view `v` for a proposal on this member's highest certificate.
@@ -1441,6 +1492,7 @@ impl Core {
             self.proposal_wait_ns =
                 Some(self.proposal_wait_ns.map_or(wait, |w| (w.saturating_mul(7).saturating_add(wait)) / 8));
         }
+        // The parent is held (above), so its header is: the default is the genesis's own window.
         let parent_rep = self.hdr(&b.parent).map(|h| h.rep).unwrap_or_default();
         let rep = self.rep_step(parent_rep, b.view);
         self.blocks.insert(id, Stored { proposal: p.clone(), seen: now, rep });

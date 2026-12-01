@@ -213,6 +213,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
         A on 640-970 and B on 660-750 at 1.2 s. Now: with no lead, A on none at 0.3 and 0.9 s, B on 526-577 at 0.9 s
         (its entries arrive late); with the lead, neither at 0.9 or 1.2 s. With no lead at 1.2 s, A is paced only near
         the cap, on 0-223 frames, and the stand-still stays within 8.4 s (seeds 301-312).
+        Since v0.1.3's leader rule (section 3, "The timed-out views since the parent count at once") this
+        stand-still is gone: at most 1.2 s on all 12 seeds, with or without the progress cap, and A never nears the
+        cap [V]. The guard stays as defense in depth; no n = 2 scenario under the current rule is known to reach the
+        cap, so its control runs the leader rule from before v0.1.3 (a test-only mutation), where it still bites
+        (4.8-6.1 s stand-stills, A paced near the cap on 10 of 12 seeds). If none turns up, the guard may be removable.
       - Residuals: a stall is told an ack delay later. On the 1.2 s link with B's lead, a 4 s stall of A's uplink paces
         A from about 2.7 s into it (the grace, the ack delay and the burst), on 84-89 of its 240 frames. A link that
         turns slower for good paces its author until 32 slower samples replace the faster ones (about 3-10 s of
@@ -249,7 +254,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   the highest one whose child in that chain came in the very next view, and a view between two consecutive final
   blocks' views had no certified block, so it timed out. Proposer and voters compute the leader from the same data,
   whatever each has committed itself, and a voter refuses a proposal from anyone else (model: committed_in and the
-  voter's leader check). Keep-while-good was rejected: at n = 2 its votes cross the
+  voter's leader check). Since v0.1.3 the whole certified chain counts, committed or not (below, "The timed-out
+  views since the parent count at once"; model: leader_on). Keep-while-good was rejected: at n = 2 its votes cross the
   slow link twice per view (600 ms against 300 ms with a 150 ms member) and it never finalizes under a timeout below
   that; rotation alone collapses with a crashed member (2.1 cuts/s at n = 3). Model: leader_in, control ctl-skipall.
 - **The reputation window is `n - quorum(n)` leaders** (coordinator, M2 S1/S3,
@@ -269,6 +275,35 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   the sim measures what it saves.
   - The consensus hash is v10: no new setting, but at n >= 6 builds before and after it pick different leaders, and a
     voter refuses a proposal from any leader but its own rule's.
+- **The timed-out views since the parent count at once, and the window is two at n = 3** (v0.1.3, the coordinator
+  after @fable-reviewer; the seed-71 stall). Before, the window changed only when a gap committed. At n = 3 (window
+  one) a dark member and an honest one whose view timed out (its backlog cap below its parent's frame, so it proposed
+  nothing) then took turns in it: once the honest one entered at a commit, the leaders ran 0, 2, 2 with member 2
+  dark, no two views in a row were certified, and the two-chain rule never committed again [V, pe-agree sim: no final
+  cut from 20.5 s to 45 s; core test `at_n3_a_capped_leader_in_the_window_never_stalls_the_line`: none from 4 s to
+  34 s]. Now:
+  - *Stated by the chain* (ruling (A)): the leader of view v on parent p folds into p's own window every view
+    strictly between p's view and v, in order, each one's leader (derived from the window as it stood) entering in
+    turn. None of those views has a block in this chain, so each timed out (a proposal whose parent isn't from v - 1
+    carries v - 1's timeout certificate). p's own window is the same fold along p's whole certified chain, committed
+    or not (@fable-reviewer's F1: from the committed window, a dark member and one capped from the start still
+    stalled, since the gaps in p's uncommitted part didn't count). A gap in an uncommitted chain is weaker evidence
+    than one between final blocks (the skipped view may have had a block on another branch), but wrongly skipping an
+    honest leader costs a few views, against a stall. It stays a function of (v, p), and the window doesn't move at a
+    commit. Only a gap's last 1,024 views are folded.
+  - *Two at n = 3*: with both the dark and the capped member in the window, the third member leads every view and
+    two certified views in a row commit. At n = 4 and 5 one stays: their rotation always has two honest leaders in a
+    row with one dark and one capped member.
+  - Rejected: having a capped leader propose its parent's cut again, so its view is certified. Outside an epoch's
+    end the cut check refuses it (FrameNotAbove), the node skips such a cut at finality (its `final_block` would then
+    lag the core's commit), and reporting it would give the replica a second CutFinal for one frame.
+  - *Two leaders in one view.* Since the leader depends on the parent, a view can have two: one member on view
+    v - 1's block (it saw that block's certificate) and another on an older block with v - 1's timeout certificate
+    (models/cuts, `two_leaders_in_one_view_at_n4`). That is not a bug: safety holds because each member votes once
+    per view and quorums overlap, never because a view's leader is unique. At most one of the two proposals is
+    certified.
+  - The consensus hash is v17: no new setting, but builds before and after it pick different leaders and window
+    sizes, so a build from before it and one from after refuse each other's genesis records.
 - **Cadence.** A proposer names any frame above its parent's (not a frame fixed by height), so one cut catches up
   after a stall and a link whose round trip exceeds the cadence doesn't fall behind without limit. Proposals come on a
   cadence that is a duration in the world's settings. A cut includes, for each author, its chain up to the head it

@@ -56,6 +56,9 @@ struct Sim {
     inflated: std::collections::BTreeSet<u64>,
     /// (member, from ms, until ms): every message to or from it sent in that window is lost.
     partition: Option<(usize, i64, i64)>,
+    /// (member, from ms, until ms): it proposes nothing in that window and spares its views, as pe-agree's node does
+    /// while its backlog cap stops its cut; it still votes.
+    no_lead: Option<(usize, i64, i64)>,
 }
 
 fn root_of(cut: &Cut, wrong: bool) -> Hash {
@@ -88,6 +91,7 @@ impl Sim {
             faults: Vec::new(),
             inflated: Default::default(),
             partition: None,
+            no_lead: None,
         }
     }
 
@@ -139,7 +143,11 @@ impl Sim {
         let now = HostTime(self.now);
         let signer = self.keys.signer(i);
         self.nodes[i].tick(now, &signer);
-        if let Some(lead) = self.nodes[i].lead().filter(|l| now >= l.not_before) {
+        let capped = self.no_lead.is_some_and(|(k, a, b)| k == i && self.now >= a * MS && self.now < b * MS);
+        if capped && self.nodes[i].lead().is_some() {
+            self.nodes[i].spare_view();
+        }
+        if let Some(lead) = self.nodes[i].lead().filter(|l| now >= l.not_before && !capped) {
             {
                 let p = &lead.parent.cut.at;
                 let cut = Cut {
@@ -257,6 +265,58 @@ fn reputation_skips_the_crashed_leader_at_n3() {
     s.run(10_000);
     s.assert_agreement();
     assert!(s.min_final() >= 20, "only {} final", s.min_final());
+}
+
+#[test]
+fn at_n3_a_capped_leader_in_the_window_never_stalls_the_line() {
+    // The seed-71 stall (v0.1.3 P2-1's dark-member test; already on main 7f70beef). At n = 3 the reputation window
+    // holds one member and changes only at a commit. Member 2 is crashed, so the window soon holds it. Member 1 then
+    // proposes nothing for 1 s (a backlog cap below its parent's frame): if the gap before the next commit ends with
+    // its timed-out view, member 1 replaces member 2 in the window, the leaders run 0, 2, 2 (or a rotation of it), no
+    // two views in a row are certified, and the two-chain rule never commits again. The line must keep finalizing.
+    for seed in [7u64, 8, 9, 10] {
+        let mut s = Sim::new(3, seed, vec![Role::Honest, Role::Honest, Role::Crashed], fast());
+        s.no_lead = Some((1, 2_000, 3_000));
+        s.run(4_000);
+        let at4 = s.min_final();
+        s.run(34_000);
+        s.assert_agreement();
+        let more = s.min_final() - at4;
+        eprintln!("seed {seed}: {at4} final by 4 s, {more} more by 34 s");
+        assert!(more >= 20, "seed {seed}: only {more} final from 4 s to 34 s (the line stalled)");
+    }
+}
+
+#[test]
+fn at_n3_a_dark_member_and_one_capped_whenever_it_leads_still_commit_within_a_bound() {
+    // Ruling (A) alone isn't enough here (@fable-reviewer): with member 2 dark and member 1 capped whenever it leads,
+    // the window of one would take each in turn, and no two certified views would ever be consecutive. With two at
+    // n = 3 both are in it, so member 0 leads and commits.
+    // From 0 too (@fable-reviewer's F1 on cc5cf178): with both from the start, the gaps in the parent's uncommitted
+    // chain must count, or member 1 leads again after every certified view and nothing commits.
+    for (seed, from) in [(7u64, 1_000), (8, 1_000), (9, 0), (10, 0), (11, 0)] {
+        let mut s = Sim::new(3, seed, vec![Role::Honest, Role::Honest, Role::Crashed], fast());
+        s.no_lead = Some((1, from, 30_000));
+        let mut last = (0usize, 0i64);
+        let mut worst = 0i64;
+        for t in (100..=30_000).step_by(100) {
+            s.run(t);
+            let f = s.min_final();
+            if f > last.0 {
+                if t > 3_000 {
+                    worst = worst.max(t - last.1);
+                }
+                last = (f, t);
+            }
+        }
+        worst = worst.max(30_000 - last.1);
+        s.assert_agreement();
+        eprintln!(
+            "seed {seed}, capped from {from} ms: {} final by 30 s; longest wait for a commit after 3 s {worst} ms",
+            last.0
+        );
+        assert!(worst <= 3_000, "seed {seed}: {worst} ms without a commit");
+    }
 }
 
 #[test]

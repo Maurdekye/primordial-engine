@@ -46,6 +46,9 @@ pub enum Fault {
 /// Controls: each removes one rule, and the checker must find a counterexample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
+    /// cc5cf178's leader rule (@fable-reviewer's F1): the fold since the parent starts from the window of the chain
+    /// committed within the parent's, not the parent's own, so the gaps in its uncommitted part don't count.
+    CommittedWindow,
     /// The d1 defect: a member builds and votes for a cut without validating each author's chain in order. It takes an
     /// entry past a hole at face value.
     VoteWithoutChainValidation,
@@ -181,6 +184,9 @@ pub struct Cuts {
     pub reputation: bool,
     /// The reputation window's size when non-zero, in place of `n - q` (controls only).
     pub window_override: u8,
+    /// Look for two members proposing in one view (an example): one on view v - 1's block, one on a timeout
+    /// certificate's older block, each the leader its parent gives (v0.1.3, ruling (A)).
+    pub two_leaders: bool,
     /// Members 0 .. `silent` are silent under `Fault::Silent` (1 unless set by [`Cuts::silent`]).
     pub silent: u8,
 }
@@ -216,7 +222,7 @@ impl Cuts {
             }
         }
         assert!(entries.len() <= 16);
-        Cuts { n, fault, views, heights, honest_authors, offset, liveness: false, mutation: None, send_entries: adv.send, productive_only: false, corrupt: None, repair: false, repair_views: 0, entries, frame_choice: true, early: 0, backoff: None, progress: false, reputation: false, window_override: 0, silent: 1 }
+        Cuts { n, fault, views, heights, honest_authors, offset, liveness: false, mutation: None, send_entries: adv.send, productive_only: false, corrupt: None, repair: false, repair_views: 0, entries, frame_choice: true, early: 0, backoff: None, progress: false, reputation: false, window_override: 0, silent: 1, two_leaders: false }
     }
 
     pub fn progress(mut self) -> Self {
@@ -242,14 +248,31 @@ impl Cuts {
         self
     }
 
-    /// The reputation window: `n - q`, at least one, unless overridden.
+    /// The reputation window: `n - q`, at least one, and two at n = 3 (v0.1.3, the seed-71 stall), unless
+    /// overridden.
     pub fn rep_window(&self) -> usize {
         if self.window_override > 0 {
             return self.window_override as usize;
         }
         let n = self.n as usize;
+        if n == 3 {
+            return 2;
+        }
         let q = (n + (n - 1) / 3) / 2 + 1;
         (n - q).max(1)
+    }
+
+    /// Leader reputation on in a safety row (the liveness rows turn it on themselves).
+    pub fn reputation(mut self) -> Self {
+        self.reputation = true;
+        self
+    }
+
+    /// The two-leaders example on (and reputation, which it needs).
+    pub fn two_leaders(mut self) -> Self {
+        self.reputation = true;
+        self.two_leaders = true;
+        self
     }
 
     pub fn rotation(mut self) -> Self {
@@ -357,30 +380,50 @@ impl Cuts {
         (view - 1 + self.offset) % self.n
     }
 
-    /// The leader of view `v` as a member whose committed chain is `chain` derives it. None: nobody may lead (only
-    /// under the SkipEveryTimedOut control).
-    pub fn leader_in(&self, v: u8, chain: &Block) -> Option<u8> {
-        let rot = self.leader(v);
-        if !self.reputation {
-            return Some(rot);
+    /// The leader of view `v` for a proposal on `parent` (v0.1.3, ruling (A), pe-agree's `leader_on`): the parent's
+    /// own window (every timed-out view along its certified chain, committed or not; @fable-reviewer's F1), with every
+    /// view strictly between the parent's view and `v` folded in (none of them has a block in this chain, so each
+    /// timed out). None: nobody may lead (only under the SkipEveryTimedOut control).
+    pub fn leader_on(&self, v: u8, parent: &Block) -> Option<u8> {
+        let base = if self.mutation == Some(Mutation::CommittedWindow) { self.committed_in(parent) } else { *parent };
+        let (mut window, mut bad) = self.rep_of(&base);
+        for u in parent.view() + 1..v {
+            if let Some(l) = self.pick(u, &window, &bad) {
+                window.push(l);
+                bad.push(l);
+            }
         }
-        // The leaders of the views that timed out, oldest first, each derived from the chain before it.
-        let mut bad: Vec<u8> = Vec::new();
-        // The window's (v1.1): per gap between committed blocks, the leader of its last view.
+        self.pick(v, &window, &bad)
+    }
+
+    /// The reputation of `chain` were it final: the leaders of its timed-out views, oldest first, every view of each
+    /// gap between its blocks entering in turn, each derived from the window as it stood (pe-agree's `fold_gap`). The
+    /// window and the full list (the latter for the SkipEveryTimedOut control).
+    fn rep_of(&self, chain: &Block) -> (Vec<u8>, Vec<u8>) {
         let mut window: Vec<u8> = Vec::new();
+        let mut bad: Vec<u8> = Vec::new();
+        if !self.reputation {
+            return (window, bad);
+        }
         let mut prev_view = 0u8;
         for k in 0..chain.h {
             let bv = chain.ancestor(k + 1).view();
-            let prefix = chain.ancestor(k);
-            for u in prev_view + 1..bv.min(v) {
-                if let Some(l) = self.leader_in(u, &prefix) {
+            for u in prev_view + 1..bv {
+                if let Some(l) = self.pick(u, &window, &bad) {
+                    window.push(l);
                     bad.push(l);
-                    if u + 1 == bv.min(v) {
-                        window.push(l);
-                    }
                 }
             }
             prev_view = bv;
+        }
+        (window, bad)
+    }
+
+    /// The first member from view `v`'s rotation leader that isn't in the window's last `rep_window` entries.
+    fn pick(&self, v: u8, window: &[u8], bad: &[u8]) -> Option<u8> {
+        let rot = self.leader(v);
+        if !self.reputation {
+            return Some(rot);
         }
         if self.mutation == Some(Mutation::SkipEveryTimedOut) {
             return (0..self.n).map(|i| (rot + i) % self.n).find(|l| !bad.contains(l));
@@ -739,7 +782,7 @@ impl Cuts {
         }
         let lock_ok = p.view() + 1 == v || tc.is_some_and(|t| p.view() >= t.block.view()) || self.mutation == Some(Mutation::NoLockRule);
         // The voter's leader check, derived from the proposal's own certified chain (option (b)).
-        let leader_ok = self.leader_in(v, &self.committed_in(&p)) == Some(block.proposer());
+        let leader_ok = self.leader_on(v, &p) == Some(block.proposer());
         if leader_ok && v == mm.view && v > mm.voted && v > mm.timed_out && v <= self.views && lock_ok && self.cut_ok(&block, mm.held) {
             mm.voted = v;
             let root = self.root_for(m, &mm, &block);
@@ -843,7 +886,7 @@ impl Cuts {
             }
             for pc in certified.iter().filter(|c| c.block.view() < v && c.block.h < self.hcap()) {
                 let parent = &pc.block;
-                if self.leader_in(v, &self.committed_in(parent)) != Some(0) {
+                if self.leader_on(v, parent) != Some(0) {
                     continue;
                 }
                 for (cut, frame) in self.adversary_cuts(parent).into_iter().flat_map(|c| self.adversary_frames(parent).into_iter().map(move |f| (c, f))) {
@@ -1185,7 +1228,7 @@ impl Model for Cuts {
                     Some(t)
                 };
                 let (parent, proot) = (mm.high.block, mm.high.root);
-                if self.leader_in(v, &self.committed_in(&parent)) != Some(m) {
+                if self.leader_on(v, &parent) != Some(m) {
                     return None;
                 }
                 if parent.h >= self.hcap() {
@@ -1372,6 +1415,16 @@ impl Model for Cuts {
                 })
             }));
         }
+        if self.two_leaders {
+            p.push(Property::sometimes("two members propose in one view", |_: &Cuts, s: &State| {
+                s.net.iter().any(|a| {
+                    let Msg::Propose { block: ba, .. } = a else { return false };
+                    s.net.iter().any(|b| {
+                        matches!(b, Msg::Propose { block: bb, .. } if bb.view() == ba.view() && bb.proposer() != ba.proposer())
+                    })
+                })
+            }));
+        }
         // Only a covered entry can be void, so a late one needs a second content cut to cover it.
         if self.honest_authors > 0 && !self.liveness && self.heights >= 2 {
             p.push(Property::sometimes("an honest entry is void (late)", |c: &Cuts, s: &State| {
@@ -1384,4 +1437,147 @@ impl Model for Cuts {
         }
         p
     }
+}
+
+/// v0.1.3 (the seed-71 stall fix): a view can have two leaders on different parents, driven through the model's own
+/// actions from its initial state, with every safety property checked at each state on the path (@fable-reviewer's
+/// construction, @design-reviewer's conditions).
+#[cfg(test)]
+mod two_leaders_tests {
+    use super::*;
+    use stateright::{Expectation, Model};
+
+    fn safe(c: &Cuts, s: &State, what: &str) {
+        for p in c.properties() {
+            if p.expectation == Expectation::Always {
+                assert!((p.condition)(c, s), "{what}: {} breaks", p.name);
+            }
+        }
+    }
+
+    fn step(c: &Cuts, s: &State, what: &str, pred: impl Fn(&Action) -> bool) -> State {
+        let mut acts = Vec::new();
+        c.actions(s, &mut acts);
+        let a = acts.into_iter().find(|a| pred(a)).unwrap_or_else(|| panic!("not enabled: {what}"));
+        let n = c.next_state(s, a).unwrap_or_else(|| panic!("no next state: {what}"));
+        safe(c, &n, what);
+        n
+    }
+
+    fn proposal(s: &State, v: u8, by: u8) -> Option<Block> {
+        s.net.iter().find_map(|m| match m {
+            Msg::Propose { block, .. } if block.view() == v && block.proposer() == by => Some(*block),
+            _ => None,
+        })
+    }
+
+    /// Delivers member `by`'s view-`v` proposal to `to` (each votes), and has `seers` observe its certificate.
+    fn certify(c: &Cuts, mut s: State, v: u8, by: u8, to: &[u8], seers: &[u8]) -> State {
+        let b = proposal(&s, v, by).unwrap_or_else(|| panic!("no view-{v} proposal by {by}"));
+        for &m in to {
+            s = step(c, &s, &format!("deliver v{v} to {m}"), |a| matches!(a, Action::Deliver(x, Msg::Propose { block, .. }) if *x == m && *block == b));
+        }
+        for &m in seers {
+            s = step(c, &s, &format!("{m} observes v{v}"), |a| matches!(a, Action::Observe(x, cert) if *x == m && cert.block == b));
+        }
+        s
+    }
+
+    /// The path to two view-6 proposals, through the model's own actions (`views` bounds what follows).
+    fn two_leaders_path(views: u8) -> (Cuts, State) {
+        // n = 4, all honest, window one, rotation 0, 1, 2, 3. View 1's leader 0 times out, so B2's chain has 0 in its
+        // window. Views 2-4 are certified; at view 5 the rotation's 0 is skipped and 1 leads. Only 1 sees view 5's
+        // certificate; 0, 2 and 3 time out on view 5, whose timeout certificate holds view 4's block. View 6: member 1
+        // on B5 (no gap, window [0]) leads; on B4 the gap folds view 5's leader 1 in (window [1]), so 2 leads.
+        // Heights past the three content cuts come from the early allowance (hcap): B5 is height 4.
+        let adv = Adversary { fork: false, backdate: false, forge: false, replay: false, send: true };
+        let c = Cuts::new(4, Fault::None, views, 3, 1, adv, 0).early_timeouts(1).two_leaders();
+        let mut s = c.init_states().remove(0);
+        for m in 0..4 {
+            s = step(&c, &s, &format!("{m} times out on view 1"), |a| *a == Action::Timeout(m));
+        }
+        for m in 0..4 {
+            s = step(&c, &s, &format!("{m} advances past view 1"), |a| matches!(a, Action::AdvanceTc(x, o) if *x == m && o.block.h == 0));
+        }
+        for (v, leader) in [(2u8, 1u8), (3, 2), (4, 3)] {
+            s = step(&c, &s, &format!("{leader} proposes v{v}"), |a| *a == Action::Propose(leader, false));
+            s = certify(&c, s, v, leader, &[0, 1, 2, 3], &[0, 1, 2, 3]);
+        }
+        s = step(&c, &s, "1 proposes v5 (0 skipped)", |a| *a == Action::Propose(1, false));
+        s = certify(&c, s, 5, 1, &[1, 2, 3], &[1]);
+        for m in [0u8, 2, 3] {
+            s = step(&c, &s, &format!("{m} times out on view 5"), |a| *a == Action::Timeout(m));
+        }
+        for m in [0u8, 2, 3] {
+            s = step(&c, &s, &format!("{m} advances past view 5 on B4"), |a| matches!(a, Action::AdvanceTc(x, o) if *x == m && o.block.view() == 4));
+        }
+        s = step(&c, &s, "1 proposes v6 on B5", |a| *a == Action::Propose(1, false));
+        s = step(&c, &s, "2 proposes v6 on B4 with the timeout certificate", |a| *a == Action::Propose(2, false));
+        (c, s)
+    }
+
+    #[test]
+    fn two_leaders_in_one_view_at_n4() {
+        let (c, mut s) = two_leaders_path(6);
+        let (a, b) = (proposal(&s, 6, 1).expect("1's v6"), proposal(&s, 6, 2).expect("2's v6"));
+        assert_eq!((a.parent().view(), b.parent().view()), (5, 4));
+        // Both pass the voters' leader check (`leader_ok`), each on its own parent.
+        assert_eq!(c.leader_on(6, &a.parent()), Some(1));
+        assert_eq!(c.leader_on(6, &b.parent()), Some(2));
+        let two = c.properties().into_iter().find(|p| p.name == "two members propose in one view").expect("the example");
+        assert!((two.condition)(&c, &s), "the example's predicate");
+        // Every member gets both: each votes once in view 6, so at most one is certified, and the path stays safe.
+        for m in 0..4u8 {
+            for blk in [a, b] {
+                let mut acts = Vec::new();
+                c.actions(&s, &mut acts);
+                if let Some(x) = acts.into_iter().find(|x| matches!(x, Action::Deliver(y, Msg::Propose { block, .. }) if *y == m && *block == blk)) {
+                    if let Some(n) = c.next_state(&s, x) {
+                        safe(&c, &n, &format!("deliver a v6 proposal to {m}"));
+                        s = n;
+                    }
+                }
+            }
+        }
+        let certified: Vec<Cert> = c.certified_blocks(&s).into_iter().filter(|x| x.block.view() == 6).collect();
+        assert!(certified.len() <= 1, "two view-6 blocks certified: {certified:?}");
+    }
+    /// The model started from the two-leader state: @design-reviewer's seeded row.
+    struct Seeded {
+        c: Cuts,
+        s0: State,
+    }
+
+    impl Model for Seeded {
+        type State = State;
+        type Action = Action;
+        fn init_states(&self) -> Vec<State> {
+            vec![self.s0.clone()]
+        }
+        fn actions(&self, s: &State, acts: &mut Vec<Action>) {
+            self.c.actions(s, acts)
+        }
+        fn next_state(&self, s: &State, a: Action) -> Option<State> {
+            self.c.next_state(s, a)
+        }
+        fn properties(&self) -> Vec<stateright::Property<Self>> {
+            vec![stateright::Property::always("every safety property of the cuts model", |m: &Seeded, s: &State| {
+                m.c.properties().iter().filter(|p| p.expectation == Expectation::Always).all(|p| (p.condition)(&m.c, s))
+            })]
+        }
+    }
+
+    /// Run with `--ignored`: [V] 8,798,105 unique states, every one safe, in 463 s on 4 threads.
+    #[test]
+    #[ignore]
+    fn from_two_leaders_every_behaviour_stays_safe() {
+        // Views 6-8 from the two-leader state, breadth-first to depth 12: votes for either proposal in any order,
+        // observations, timeouts and the proposals of views 7 and 8.
+        use stateright::Checker;
+        let (c, s0) = two_leaders_path(8);
+        let checker = Seeded { c, s0 }.checker().threads(4).target_max_depth(12).spawn_bfs().join();
+        eprintln!("seeded row: {} states, {} unique", checker.state_count(), checker.unique_state_count());
+        checker.assert_properties();
+    }
+
 }

@@ -314,7 +314,10 @@ impl NodeConfig {
         // (Wire::RelayFor, Wire::RelayRefused, Wire::Relayed; scale fix 5.1), a wire change.
         // v16: ready_every_s and ready_age joined the set; `Ready` entries and the landing (S3 v1.19): grid cuts, the
         // landing queue, start v5.
-        let mut h = Hasher::new("pe.agree.consensus.v16");
+        // v17: no new setting, but the leader rule changes (v0.1.3, the seed-71 stall): a view's leader counts the
+        // timed-out views since its parent (each one's leader goes into the window in turn), and the window holds two
+        // at n = 3 (agreement.md 3).
+        let mut h = Hasher::new("pe.agree.consensus.v17");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(pending_s.to_bits());
