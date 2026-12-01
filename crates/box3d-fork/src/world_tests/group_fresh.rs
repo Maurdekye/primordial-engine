@@ -22,7 +22,7 @@ fn ground_world() -> World {
     body_def.position = pos(0.0, -1.0, 0.0);
     let ground = create_body(&mut world, &body_def);
     let s = create_hull_shape(&mut world, ground, &default_shape_def(), &make_box_hull(20.0, 1.0, 20.0).base);
-    world.shapes[(s.index1 - 1) as usize].canonical_key = (1 << 8) | 1;
+    world.shapes[(s.index1 - 1) as usize].canonical_key = (1, 1);
     world
 }
 
@@ -62,7 +62,7 @@ fn a_group_inserted_into_a_fresh_world_keeps_its_names_its_shape_order_and_the_s
         shape_def.name = name.to_string();
         let hull = make_offset_box_hull(0.25, 0.25, 0.25, Vec3::new(x, 0.0, 0.0));
         let s = create_hull_shape(&mut saved, b, &shape_def, &hull.base);
-        saved.shapes[(s.index1 - 1) as usize].canonical_key = (key << 8) | 1;
+        saved.shapes[(s.index1 - 1) as usize].canonical_key = (key, 1);
         key += 1;
     }
     for _ in 0..37 {
