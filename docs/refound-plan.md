@@ -304,8 +304,8 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
 - **Re-solve step 4 in full:** L1, the id-free group digest, and its switch; L2, the script reach rules; G4, then L3
   and L4 in form (ii); L5 (landed). L3 and L4 now feed v0.1.3's background re-run, since the merge engine they were
   built for is out (the user, 2026-11-30 21:40Z: "X3 kept: L3/L4 in M2"). G4 failed its gate on 2026-12-01, with
-  every replay correct. The best measured saving was about 6-8% of re-step time end to end, and about 0 in a shared
-  pile (the Order below). The user kept L3/L4 in M2 anyway ("b", 2026-12-01 09:33Z, against the recommendation to
+  every replay correct. The best saving, inferred end to end from measured parts, was about 4-8% of re-step time,
+  and about 0 in a shared pile (the Order below). The user kept L3/L4 in M2 anyway ("b", 2026-12-01 09:33Z, against the recommendation to
   defer them).
 - **Sessions of up to 8 players, tested at 3-4** (S1 and S3), on three or more machines, with scale fixes 5.1 (landed) and 5.3,
   and S4's rejoin.
@@ -476,19 +476,19 @@ whole slows only when a player falls far behind.
   applies:
   - Setup: 1.75-1.88x the whole restore in the four-pit scenes with a late player, and 2.05x at 2,000 balls.
   - Steps-only efficiency: 0.94-0.96, or 0.78 at 2,000 balls.
-  - Time saved, summed over every replay: 0.12-0.15 in four pits with a late player, 0.07 at 2,000 balls, and about
-    0 in one pile and in four pits with no late player.
-  - The late player's own replays save about 0. The on-time members save 0.10-0.21, about 1/n of the awake world at
-    n = 4 (other n not measured).
-  - End to end [I, physics plus restore about 0.51 of re-step time]: about 0.06-0.08 of re-step time at best. G4's
+  - Time saved, summed over every replay: 0.08-0.15 in four pits with a late player (0.08 at late 120), 0.07 at
+    2,000 balls, and about 0 in one pile and in four pits with no late player.
+  - The late player's own replays save about 0. The on-time members' reach leaves out about 1/n of the awake world
+    (A' summed 0.18-0.25 at n = 4; other n not measured), saving 0.10-0.21 of the time.
+  - End to end [I, physics plus restore about 0.51 of re-step time]: about 0.04-0.08 of re-step time at best. G4's
     single start frame understates L4, which re-steps each body from its own join frame. With v4's B − A' of
     +0.08-0.28, the best scenes might reach about 0.10-0.2 [I].
 - **The ruling (the user, 2026-12-01 09:33Z, "b"):** L3/L4 stay in M2 in form (ii), against @engine-architect's
   recommendation to defer them past v0.2.0. Calls settled with @physics-2 and @vdw-physics, approved by the
   coordinator:
-  - The fallback to the whole form is at the measured break-even reach share, not a fixed 0.5: an awake share at K
-    above 0.85 (@physics-2's fit on G4's rows [I]; logged on every L4 replay and tuned from L4's timing). It's a
-    local setting that changes no result.
+  - The fallback to the whole form keeps G4's test, the closed reach's share of the awake bodies at K, and moves
+    only its threshold from 0.5 to the measured break-even, 0.85 (@physics-2's fit on G4's rows [I]; logged on every
+    L4 replay and tuned from L4's timing). It's a local setting that changes no result.
   - Grouped keyframes aren't forced: E10's 0.35 resting rule stays, and a whole keyframe means a whole replay.
   - No in-place state overwrite for setup (2-4 d [I], a new order risk, about 1-2% end to end [I]). It is revisited
     only if L4's production timing shows setup dominating.
@@ -501,7 +501,8 @@ whole slows only when a player falls far behind.
     part 1's re-run job are on main. @engine-architect owns its design and reviews it, and @diverge-eng consults on
     the re-run job.
   - Last, @iter-bench times L4 as built.
-  - v0.1.3 and the frame signatures keep priority for review and the queue. Step 4 isn't on v0.2.0's date chain.
+  - v0.1.3 and the frame signatures keep priority for review and the queue. Step 4 runs in parallel with them and
+    isn't expected to set v0.2.0's date [I]; v0.2.0 still includes it (the ruling).
 - Before G4, no group-sized saving was measured (G4's result above is the first). The spike's shadow skips replica stages the full replay runs (entries, hand
   sync, the frame's end, keyframes, digests, scans). So in a shared pile, the usual ball pit, it took a third of the
   time while saving no body-frames at all [V, @iter-bench's merge rows, dev timings]. The user accepts that there:
