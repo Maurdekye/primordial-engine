@@ -762,7 +762,8 @@ pub struct Sim {
     closed: std::collections::BTreeSet<MemberKey>,
     /// Every key this machine has seen among its session's members, and the epoch it last looked at: a link that goes
     /// down for a key never among them is a joiner that never got in (a member takes an introduced joiner's link, J),
-    /// not a player who left.
+    /// not a player who left. Refreshed once per epoch at a tick, so a key admitted and gone again within one tick
+    /// gets no notice (@world-chunks' Low): it had no time to play.
     was_member: (std::collections::BTreeSet<MemberKey>, Option<u64>),
     /// The menu's note about a member's link ([`Sim::with_link_notes`]), and whether this machine opened the session.
     link_notes: Option<(crate::leave::LinkNotes, bool)>,
