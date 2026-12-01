@@ -121,7 +121,8 @@ def main():
             print(f"workflow_check: {path}: {e}", file=sys.stderr)
             return 2
         for start, body, shell in blocks(lines):
-            if shell and not shell.startswith("bash"):
+            # sh's syntax is a subset of bash's, so bash -n covers an sh block too.
+            if shell and not (shell.startswith("bash") or shell == "sh" or shell.startswith("sh ")):
                 skipped += 1
                 print(f"workflow_check: {path}:{start}: run with {shell}, not checked")
                 continue
