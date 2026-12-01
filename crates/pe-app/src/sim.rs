@@ -1759,10 +1759,7 @@ impl Sim {
             .or_else(|| self.status_flash.as_ref().map(|(l, _)| l.clone()))
             .or_else(|| self.hand_feel.as_ref().and_then(|f| f.status()));
         // Others not responding (crate::responding), after this machine's own state.
-        let line = match (line, &self.status_others) {
-            (Some(line), Some(others)) => Some(format!("{line} · {others}")),
-            (line, others) => line.or_else(|| others.clone()),
-        };
+        let line = crate::responding::compose(line, self.status_others.as_deref());
         // A deliberate slowdown is always on the line while it is on (crate::slowframe), so a recorded run is never
         // taken for a really slow machine.
         self.slow_frame_shown = self.slow_frame.as_ref().map_or(0, |f| f.ms());
@@ -1869,6 +1866,7 @@ impl Sim {
             linked: &linked,
             members: self.agree.members().len(),
             started: self.link_notes.as_ref().is_some_and(|(_, o)| *o),
+            join_grace_frames: crate::join::T_JOIN.as_secs() * u64::from(self.clock.rate_hz()),
         };
         let said = self.responding.observe(&reading);
         self.notices.extend(said.notices);
@@ -3171,9 +3169,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         }
         let now = host();
         let ticked = sim.tick(now).map(|(p, _)| p);
-        if let Some(gap) = wait_ended.map(|t| t.elapsed())
-            && gap >= stall::STUCK_AFTER
-        {
+        if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
         }
         // The tick trace times the loop's own work after the tick (crate::trace); no clock read without one.

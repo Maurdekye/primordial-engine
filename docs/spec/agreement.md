@@ -1106,7 +1106,9 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
     timeout of k's for this member's current view or the one before, or a non-voter's advancing `Progress`. That is
     stricter than *hearing k* below, whose window is 4 views. The bound is 5 s, or twice the current view's timeout if
     that is longer, since a healthy member that isn't leading and sends no input signs about one timeout per view;
-    with head announcements (v0.1.3 part 2) it becomes 5 s. It is local, reads only, and is in no vote. pe-app sets
+    with head announcements (v0.1.3 part 2) it becomes 5 s. `joining` lists the members admitted that this member
+    hasn't heard acting since their admission: a joiner signs nothing until it has started, fetched the cut's state
+    and simulated to the present, so pe-app gives it `T_join` first. It is local, reads only, and is in no vote. pe-app sets
     `silence_s` to infinity, so the tally below removes nobody: a silent machine is never dropped (the user, 11-29,
     Q2 b), and its players are told instead. M2's F6 removes votes and timeouts, and must keep this read alive on
     head announcements.

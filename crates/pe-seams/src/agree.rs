@@ -683,6 +683,10 @@ pub struct NotHeard {
     /// timeout if that is longer, since a healthy member that isn't leading and sends no input signs about one timeout
     /// per view (@fable-reviewer's M1).
     pub bound_frames: u64,
+    /// Members admitted that this member hasn't heard acting since their admission: a joiner signs nothing until it has
+    /// its start, has fetched the cut's state and has simulated to the present, so pe-app gives it its join time
+    /// (`T_join`) before saying it isn't responding (@fable-reviewer's M1 on f96bf00d).
+    pub joining: Vec<MemberKey>,
 }
 
 #[cfg(test)]

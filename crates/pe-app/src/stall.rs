@@ -213,6 +213,22 @@ mod tests {
         Box::leak(Box::new(Beat::new("the test loop", SIM_PHASES)))
     }
 
+    /// The frame loop's reading of the simulation's beat (crate::responding): nothing while off or under 2 s in a
+    /// phase, the time in it from 2 s.
+    #[test]
+    fn a_beat_is_stuck_from_two_seconds_in_one_phase() {
+        let b = beat();
+        assert_eq!(b.stuck_at(100 * S), None, "off");
+        b.enter_at(sim_phase::DRIVE, 10 * S);
+        assert_eq!(b.stuck_at(11 * S), None, "1 s");
+        assert_eq!(b.stuck_at(12 * S), Some(Duration::from_secs(2)));
+        assert_eq!(b.stuck_at(18 * S), Some(Duration::from_secs(8)));
+        b.enter_at(sim_phase::EVENTS, 18 * S);
+        assert_eq!(b.stuck_at(18 * S + S / 2), None, "moved on");
+        b.off();
+        assert_eq!(b.stuck_at(90 * S), None, "off again");
+    }
+
     /// The pure reading: nothing while a phase is short or the loop is off; one line at the threshold naming the
     /// phase, none at the next poll, one again after [`REPEAT_EVERY`]; and the resume with its length.
     #[test]

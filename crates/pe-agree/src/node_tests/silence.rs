@@ -541,7 +541,7 @@ fn an_old_entry_of_a_frozen_member_fetched_late_doesnt_end_its_silence() {
     // 0, so it fetched them). They move member 0's clock for member 2 only to their own stamps, so at 6.5 s member 0
     // still reads it past the bound.
     let mut s = sim(3, 501, f64::INFINITY);
-    s.link_down = Some((2, 0, 500, i64::MAX));
+    s.link_down = Some((2, 0, 500, 100_000));
     s.down_from[2] = 1_000;
     s.run(6_500);
     // One entry every 50 ms from 50 ms (`every_ms`): those at 550-1000 ms are the 11th to the 20th.
@@ -555,4 +555,29 @@ fn an_old_entry_of_a_frozen_member_fetched_late_doesnt_end_its_silence() {
     let (frames, bound) = not_heard(&s, 0, 2);
     assert!(frames >= bound, "a late old entry moved member 0's clock for member 2: {frames} of {bound}");
     assert!(frames >= 5 * 60, "member 2 last acted about 1 s in: {frames} frames at 6.5 s");
+}
+
+#[test]
+fn a_member_admitted_and_not_yet_acting_is_listed_as_joining_until_it_acts() {
+    // @fable-reviewer's M1 on f96bf00d: a joiner signs nothing until it has started, fetched the cut's state and
+    // simulated to the present. Members 0 and 1 admit member 2, which stays absent for 8 s: member 0 lists it as
+    // joining (pe-app then gives it T_join before saying it isn't responding), however far past the bound its silence
+    // goes. Once it starts and acts, it is no longer joining, and is heard.
+    let mut s = Sim::build(3, 2, 511, |_, c| c.silence_s = f64::INFINITY);
+    s.drive_protocol = true;
+    s.run(1_000);
+    admit(&mut s, 0, 2, pe_seams::ROLE_ADMIN);
+    s.run_to_epoch(0, 1, 5_000);
+    s.run(s.now / MS + 8_000);
+    let n = Agreement::not_heard(&s.nodes[0]);
+    let key = s.keys.key(2);
+    assert_eq!(n.joining, vec![key], "member 2 is joining at member 0");
+    let (frames, bound) = not_heard(&s, 0, 2);
+    assert!(frames >= bound, "8 s without a sign of member 2: {frames} of {bound}");
+    assert!(Agreement::not_heard(&s.nodes[1]).joining.contains(&key), "and at member 1");
+    s.join(2, 0, &[0, 1], Some((1, 0)));
+    s.run(s.now / MS + 2_000);
+    let n = Agreement::not_heard(&s.nodes[0]);
+    assert!(n.joining.is_empty(), "member 2 acted: {:?}", n.joining);
+    assert!(not_heard(&s, 0, 2).0 < 60, "member 2 is heard: {:?}", not_heard(&s, 0, 2));
 }

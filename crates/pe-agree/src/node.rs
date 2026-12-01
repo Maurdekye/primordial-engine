@@ -24,7 +24,7 @@
 //! Back-stamp verdicts read only the new segment (the node keeps each chain's highest final stamp), so pe-log may
 //! later prune final chains.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected, Verdict};
@@ -673,6 +673,8 @@ pub struct Node {
     /// [`SILENCE_VIEWS`], so a relayed vote from a few views back doesn't hide a frozen member. Set to the present when
     /// a member is first seen at a tick.
     acting: BTreeMap<MemberKey, Frame>,
+    /// (S3 v1.20.) Members admitted that this member hasn't heard acting since their admission: [`pe_seams::agree::NotHeard::joining`].
+    joined: BTreeSet<MemberKey>,
     /// Per member, when this member's next silence vote against it may be offered in this epoch (host ns): `silence_s`
     /// after one it signed, or [`SILENCE_RETRY_NS`] after an offer the driver didn't sign (@chunks-reviewer's Low 2 on
     /// 544655cf).
@@ -1287,6 +1289,7 @@ impl Node {
             tally: Tally::new(start),
             heard_new: BTreeMap::new(),
             acting: BTreeMap::new(),
+            joined: BTreeSet::new(),
             voted: BTreeMap::new(),
             departed_due: BTreeMap::new(),
             settled: BTreeMap::new(),
@@ -1442,6 +1445,7 @@ impl Node {
             let stamp = self.present.map_or(e.entry.stamp, |p| e.entry.stamp.min(p));
             let a = self.acting.entry(author).or_insert(stamp);
             *a = (*a).max(stamp);
+            self.joined.remove(&author);
             *seen = e.entry.seq;
             self.seen_stamp.insert(key, e.entry.stamp.min(horizon));
         }
@@ -3248,10 +3252,13 @@ impl Node {
         for k in &leavers {
             self.heard_new.remove(k);
             self.acting.remove(k);
+            self.joined.remove(k);
         }
         let admitted_roles: Vec<(MemberKey, u32)> = changes.admits.into_iter().map(|(k, (_, r))| (k, r)).collect();
         let admitted: Vec<MemberKey> = admitted_roles.iter().map(|(k, _)| *k).collect();
         self.gov = self.gov.next(&admitted_roles, &leavers);
+        // Not heard acting yet: the joiner's clock starts at the next tick, and pe-app gives it `T_join` (S3 v1.20).
+        self.joined.extend(admitted.iter().copied().filter(|k| *k != self.me));
         self.cfg.members.retain(|m| !leavers.contains(m));
         self.cfg.members.extend(admitted.iter().copied());
         self.cfg.members.sort();
@@ -3904,6 +3911,7 @@ impl Node {
             *h = (*h).max(p);
             let a = self.acting.entry(from).or_insert(p);
             *a = (*a).max(p);
+            self.joined.remove(&from);
         }
     }
 
@@ -4263,6 +4271,7 @@ impl Node {
         {
             let a = self.acting.entry(voter).or_insert(p);
             *a = (*a).max(p);
+            self.joined.remove(&voter);
         }
         if view.saturating_add(SILENCE_VIEWS) < self.core.view() {
             return;
@@ -5032,7 +5041,11 @@ impl Agreement for Node {
         let view_timeout = u64::try_from(self.core.timeout()).unwrap_or(0);
         let bound_ns = (NOT_RESPONDING_S * 1e9) as u64;
         let bound_ns = bound_ns.max(view_timeout.saturating_mul(2));
-        pe_seams::agree::NotHeard { members, bound_frames: (bound_ns.saturating_mul(rate)).div_ceil(1_000_000_000) }
+        pe_seams::agree::NotHeard {
+            members,
+            bound_frames: (bound_ns.saturating_mul(rate)).div_ceil(1_000_000_000),
+            joining: self.joined.iter().copied().collect(),
+        }
     }
 
     fn ready_root(&mut self, package: PackageId, x: CutRef, root: Hash) {

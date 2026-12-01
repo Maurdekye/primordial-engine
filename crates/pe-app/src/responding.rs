@@ -16,6 +16,7 @@
 //!   says how long it was stuck when it resumes ([`was_stuck`]).
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use pe_seams::{MemberKey, NotHeard};
 
@@ -35,6 +36,10 @@ pub struct Reading<'a> {
     pub members: usize,
     /// Whether this machine started the session: its menu's button is New session, else Leave this domain.
     pub started: bool,
+    /// The bound for a member admitted and not yet heard acting ([`NotHeard::joining`]): pe-app's `T_join` in frames,
+    /// since a joiner signs nothing until it has started, fetched the cut's state and simulated to the present
+    /// (@fable-reviewer's M1).
+    pub join_grace_frames: u64,
 }
 
 /// What [`Responding::observe`] says.
@@ -48,32 +53,46 @@ pub struct Said {
     pub quiet: Vec<(MemberKey, u32)>,
 }
 
-/// The members this machine shows as not responding, each with the longest silence shown, seconds.
+/// The members this machine shows as not responding: each with the longest silence shown, seconds, and the bound
+/// it was shown at, frames.
 #[derive(Clone, Debug, Default)]
 pub struct Responding {
-    shown: BTreeMap<MemberKey, f64>,
+    shown: BTreeMap<MemberKey, (f64, u64)>,
 }
 
 impl Responding {
     /// Who isn't responding now, and what changed since the last reading.
     pub fn observe(&mut self, r: &Reading) -> Said {
         let rate = f64::from(r.rate_hz.max(1));
-        let quiet: Vec<(MemberKey, f64)> = (r.not_heard.members.iter())
-            .filter(|(k, f)| *f >= r.not_heard.bound_frames && (r.linked)(*k))
-            .map(|(k, f)| (*k, *f as f64 / rate))
+        let bound = |k: &MemberKey| {
+            let b = if r.not_heard.joining.contains(k) {
+                r.not_heard.bound_frames.max(r.join_grace_frames)
+            } else {
+                r.not_heard.bound_frames
+            };
+            // A member shown stays shown until its silence falls under the bound it was shown at, too, so a bound
+            // that rose meanwhile (a view timeout backing off) can't take it down while it is still silent (L1).
+            self.shown.get(k).map_or(b, |(_, at)| b.min(*at))
+        };
+        let quiet: Vec<(MemberKey, f64, u64)> = (r.not_heard.members.iter())
+            .filter(|(k, f)| *f >= bound(k) && (r.linked)(*k))
+            .map(|(k, f)| (*k, *f as f64 / rate, bound(k)))
             .collect();
         let mut said = Said::default();
-        for (k, s) in &quiet {
+        for (k, s, b) in &quiet {
             match self.shown.get_mut(k) {
-                Some(longest) => *longest = longest.max(*s),
+                Some((longest, _)) => *longest = longest.max(*s),
                 None => {
                     said.notices.push(not_responding(*k));
-                    self.shown.insert(*k, *s);
+                    self.shown.insert(*k, (*s, *b));
                 }
             }
         }
-        let ended: Vec<(MemberKey, f64)> =
-            (self.shown.iter()).filter(|(k, _)| !quiet.iter().any(|(q, _)| q == *k)).map(|(k, s)| (*k, *s)).collect();
+        let quiet: Vec<(MemberKey, f64)> = quiet.into_iter().map(|(k, s, _)| (k, s)).collect();
+        let ended: Vec<(MemberKey, f64)> = (self.shown.iter())
+            .filter(|(k, _)| !quiet.iter().any(|(q, _)| q == *k))
+            .map(|(k, (s, _))| (*k, *s))
+            .collect();
         for (k, s) in ended {
             self.shown.remove(&k);
             // Heard again on its link. One whose link went down or closed is the link's lines' (leave.rs).
@@ -93,7 +112,7 @@ pub fn status(quiet: &[(MemberKey, f64)], members: usize, started: bool) -> Opti
     let keys: Vec<MemberKey> = quiet.iter().map(|(k, _)| *k).collect();
     let who = names(&keys);
     let verb = if keys.len() == 1 { "isn't" } else { "aren't" };
-    let line = format!("{} {verb} responding ({longest:.0} s)", capitalized(who.clone()));
+    let line = format!("{} {verb} responding ({} s)", capitalized(who.clone()), whole(longest));
     if longest < LONG_S {
         return Some(line);
     }
@@ -108,6 +127,26 @@ pub fn status(quiet: &[(MemberKey, f64)], members: usize, started: bool) -> Opti
         let are = if keys.len() == 1 { "is" } else { "are" };
         format!("{line} — nobody can join until {them} {are} back; start a new session to carry on without them")
     })
+}
+
+/// Whole seconds, floored, as every line here and pe-api say them (@fable-reviewer's L2).
+fn whole(secs: f64) -> u64 {
+    secs.max(0.0).floor() as u64
+}
+
+/// The status line: this machine's own state first, then the others' part, joined by " · " (app.md 4).
+pub fn compose(own: Option<String>, others: Option<&str>) -> Option<String> {
+    match (own, others) {
+        (Some(own), Some(others)) => Some(format!("{own} · {others}")),
+        (own, others) => own.or_else(|| others.map(str::to_string)),
+    }
+}
+
+/// How long the simulation loop was stuck, if `STUCK_AFTER` or more: a tick that ends that long after its planned
+/// wait ended (`wait_ended`; `None` after a wait planned past the threshold, which is on purpose).
+pub fn stuck_for(wait_ended: Option<Instant>, tick_ended: Instant) -> Option<Duration> {
+    let gap = tick_ended.saturating_duration_since(wait_ended?);
+    (gap >= crate::stall::STUCK_AFTER).then_some(gap)
 }
 
 /// "player 1a2b, player 3c4d and player 5e6f".
@@ -127,17 +166,17 @@ pub fn not_responding(m: MemberKey) -> String {
 
 /// The console and the notices, when `m` is heard again after `secs` not responding.
 pub fn responding_again(m: MemberKey, secs: f64) -> String {
-    format!("{} is responding again, after {secs:.0} s.", capitalized(player(m)))
+    format!("{} is responding again, after {} s.", capitalized(player(m)), whole(secs))
 }
 
 /// The frame loop's line while this machine's simulation is stuck for `secs`.
 pub fn this_game_stuck(secs: f64) -> String {
-    format!("This game isn't responding ({secs:.0} s)")
+    format!("This game isn't responding ({} s)", whole(secs))
 }
 
 /// The console and the notices, when this machine's simulation resumes after `secs` stuck.
 pub fn was_stuck(secs: f64) -> String {
-    format!("This game was stuck for {secs:.0} s; catching up.")
+    format!("This game was stuck for {} s; catching up.", whole(secs))
 }
 
 #[cfg(test)]
@@ -148,11 +187,64 @@ mod tests {
     const B: MemberKey = MemberKey([0x3c; 32]);
 
     fn heard(members: &[(MemberKey, u64)], bound: u64) -> NotHeard {
-        NotHeard { members: members.to_vec(), bound_frames: bound }
+        NotHeard { members: members.to_vec(), bound_frames: bound, joining: Vec::new() }
     }
 
     fn read(r: &mut Responding, nh: &NotHeard, linked: &dyn Fn(MemberKey) -> bool, members: usize) -> Said {
-        r.observe(&Reading { not_heard: nh, rate_hz: 60, linked, members, started: true })
+        r.observe(&Reading { not_heard: nh, rate_hz: 60, linked, members, started: true, join_grace_frames: 1_800 })
+    }
+
+    #[test]
+    fn a_joiner_gets_its_join_time_before_it_is_shown() {
+        // M1: admitted, not yet heard acting, so 20 s of silence is its import, not a fault; past T_join it is shown.
+        let mut r = Responding::default();
+        let up = |_: MemberKey| true;
+        let joining = |f: u64| NotHeard { members: vec![(A, f)], bound_frames: 300, joining: vec![A] };
+        assert_eq!(read(&mut r, &joining(1_200), &up, 3), Said::default(), "20 s into its join");
+        let s = read(&mut r, &joining(1_800), &up, 3);
+        let line = s.status.expect("shown past T_join");
+        assert!(line.starts_with("Player 1a1a1a1a isn't responding (30 s) — nobody can join"), "{line}");
+    }
+
+    #[test]
+    fn a_member_shown_stays_shown_while_the_bound_rises_over_its_silence() {
+        // L1: shown at a bound of 300; the bound then doubles while its silence is 400 frames: still not responding.
+        let mut r = Responding::default();
+        let up = |_: MemberKey| true;
+        read(&mut r, &heard(&[(A, 320)], 300), &up, 3);
+        let s = read(&mut r, &heard(&[(A, 400)], 612), &up, 3);
+        assert!(s.notices.is_empty() && s.status.is_some(), "{s:?}");
+        let s = read(&mut r, &heard(&[(A, 10)], 612), &up, 3);
+        assert_eq!(s.notices, vec!["Player 1a1a1a1a is responding again, after 6 s.".to_string()]);
+    }
+
+    #[test]
+    fn seconds_are_floored_everywhere() {
+        // L2: 29.9 s reads 29, never "30 s" half a second before the advice.
+        assert_eq!(status(&[(A, 29.9)], 2, true).as_deref(), Some("Player 1a1a1a1a isn't responding (29 s)"));
+        assert_eq!(responding_again(A, 12.9), "Player 1a1a1a1a is responding again, after 12 s.");
+    }
+
+    #[test]
+    fn the_status_line_puts_this_machine_s_own_state_first() {
+        let others = "Player 1a1a1a1a isn't responding (12 s)";
+        assert_eq!(
+            compose(Some("Behind by 3.2 s".into()), Some(others)).as_deref(),
+            Some("Behind by 3.2 s · Player 1a1a1a1a isn't responding (12 s)")
+        );
+        assert_eq!(compose(None, Some(others)).as_deref(), Some(others));
+        assert_eq!(compose(Some("Behind by 3.2 s".into()), None).as_deref(), Some("Behind by 3.2 s"));
+        assert_eq!(compose(None, None), None);
+    }
+
+    #[test]
+    fn the_simulation_was_stuck_when_a_tick_ends_two_seconds_or_more_after_its_wait() {
+        let t = Instant::now();
+        assert_eq!(stuck_for(Some(t), t + Duration::from_millis(16)), None, "a normal tick");
+        assert_eq!(stuck_for(Some(t), t + Duration::from_millis(1_999)), None, "under the threshold");
+        assert_eq!(stuck_for(Some(t), t + Duration::from_secs(14)), Some(Duration::from_secs(14)));
+        assert_eq!(stuck_for(None, t + Duration::from_secs(14)), None, "after a wait planned past it, on purpose");
+        assert_eq!(stuck_for(Some(t + Duration::from_secs(1)), t), None, "woken before the wait's end");
     }
 
     #[test]
@@ -212,7 +304,7 @@ mod tests {
 
     #[test]
     fn the_silent_side_s_lines() {
-        assert_eq!(this_game_stuck(8.4), "This game isn't responding (8 s)");
+        assert_eq!(this_game_stuck(8.9), "This game isn't responding (8 s)");
         assert_eq!(was_stuck(14.0), "This game was stuck for 14 s; catching up.");
     }
 }

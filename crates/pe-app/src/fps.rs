@@ -147,15 +147,17 @@ impl FpsUi {
     }
 
     /// Where the label goes this frame: under the wrist button while the left wrist is tracked, at the top of the
-    /// window, or nowhere (the headset with the wrist untracked).
-    fn place(input: &UiInput) -> Option<(WorldPose, f64)> {
+    /// window, or nowhere (the headset with the wrist untracked). While this machine's simulation is `stuck`, the
+    /// headset without a wrist gets it ahead of the head, as the window does, so a frozen player sees it without
+    /// looking at their wrist (@fable-reviewer's M3, @coordinator-opus).
+    fn place(input: &UiInput, stuck: bool) -> Option<(WorldPose, f64)> {
         if let Some(w) = input.wrist {
             let button = wrist_place(&w, input.scale);
             let pos = button.moved(button.rot * DVec3::new(0.0, -BELOW_WRIST * input.scale, 0.0)).pos;
             return Some((WorldPose { pos, rot: button.rot }, WRIST_SCALE * input.scale));
         }
         // The window draws no rays; the headset always does.
-        if input.draw_rays {
+        if input.draw_rays && !stuck {
             return None;
         }
         let head = input.head;
@@ -185,7 +187,8 @@ impl FpsUi {
     fn frame_ui(&mut self, input: &UiInput) -> UiOutput {
         let mut out = self.inner.as_mut().map(|u| u.frame(input)).unwrap_or_default();
         let fps = self.counter.frame(input.now);
-        match (fps, Self::place(input)) {
+        let stuck = (self.sim_stuck)();
+        match (fps, Self::place(input, stuck.is_some())) {
             (Some(n), Some((pose, scale))) => {
                 let mut lines = vec![format!("{n} fps")];
                 let mut tones = vec![Tone::Plain];
@@ -199,7 +202,7 @@ impl FpsUi {
                 }
                 // This machine's simulation stuck while its frames still draw: the others hear nothing from it, and
                 // its status line, which the simulation sets, can't say so (crate::responding).
-                if let Some(d) = (self.sim_stuck)() {
+                if let Some(d) = stuck {
                     lines.push(crate::responding::this_game_stuck(d.as_secs_f64()));
                     tones.push(Tone::Bad);
                 }
@@ -304,6 +307,26 @@ mod tests {
         let gap = (out.overlays[0].pose.pos - wrist_place(&grip, 1.0).pos).0;
         let len = (gap[0] * gap[0] + gap[1] * gap[1] + gap[2] * gap[2]).sqrt();
         assert!((len - BELOW_WRIST).abs() < 1e-9, "just below the button: {gap:?}");
+    }
+
+    /// While this machine's simulation is stuck, the label says so, and in the headset with the wrist untracked it
+    /// shows ahead of the head instead of nowhere (M3). Unstuck, the headset without a wrist shows nothing, as before.
+    #[test]
+    fn a_stuck_simulation_shows_on_the_label_ahead_of_the_head_in_the_headset() {
+        static OFF: AtomicBool = AtomicBool::new(false);
+        let mut ui = FpsUi::with_lag(None, Arc::default(), &OFF);
+        ui.sim_stuck = || Some(std::time::Duration::from_millis(8_900));
+        let mut out = UiOutput::default();
+        for i in 0..=61 {
+            out = ui.frame(&input(None, true, HostTime(i * 1_000_000_000 / 60)));
+        }
+        assert_eq!(out.overlays.len(), 1, "the headset, no wrist, stuck: a label");
+        let d = out.overlays[0].pose.pos - Pos::ORIGIN;
+        assert!((d.0[2] + WINDOW_AHEAD).abs() < 1e-9 && d.0[1] > 1.6, "ahead of the head: {d:?}");
+        let lines = ui.label.as_ref().map(|p| p.spec.lines.clone()).unwrap();
+        assert_eq!(lines.last().map(String::as_str), Some("This game isn't responding (8 s)"), "{lines:?}");
+        ui.sim_stuck = || None;
+        assert!(ui.frame(&input(None, true, HostTime(62 * 1_000_000_000 / 60))).overlays.is_empty(), "unstuck");
     }
 
     /// The lag readout under the count (crate::lag): its lines while it is on and figures have come, coloured; off,
