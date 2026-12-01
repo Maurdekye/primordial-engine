@@ -1603,6 +1603,14 @@ mod tests {
         let (mc, kept_c) = player(73);
         assert!(mc.asker().ask(Want::Join(fresh)));
         joined(&mc.asker(), "C");
+        let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a running session");
+        let key = |k: &Kept| api(k).me().expect("a player");
+        // C has just joined, so under load it may have no verified cut yet when A introduces D, and then it can't
+        // tell whether A is an admin (tier 2's unix runs, @world-chunks' WSL runs). Made certain here: C can't tell
+        // for 2 s after its first introduction, and B never can, so B takes D's link only once D is a member there,
+        // or when D dials it again. Only this test's B and C (seeds 72 and 73) get introductions at n >= 3.
+        let blind = [(key(&kept_c), Some(Duration::from_secs(2))), (key(&kept_b), None)];
+        crate::net::BLIND.lock().unwrap_or_else(|e| e.into_inner()).extend(blind);
         // D, by A's address, once A's admin opens it to the LAN (pressed again if pe-api refuses under load).
         let access = a.access.as_ref().expect("A's access handle");
         access.set(Visibility::Lan);
@@ -1628,9 +1636,7 @@ mod tests {
         );
         // Every member's link to every later one is up: a direct link, not only the cuts A relays. Read on the earlier
         // member's side, where only pe-net's `LinkUp` adds a key (a joiner starts with every member listed).
-        let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a running session");
         let here = |k: &Kept| api(k).here();
-        let key = |k: &Kept| api(k).me().expect("a player");
         let (b_key, c_key, d_key) = (key(&kept_b), key(&kept_c), key(&kept_d));
         for (who, k, later) in
             [("A", &kept_a, vec![b_key, c_key, d_key]), ("B", &kept_b, vec![c_key, d_key]), ("C", &kept_c, vec![d_key])]
@@ -1657,6 +1663,7 @@ mod tests {
                 hands(&k.slot)
             );
         }
+        crate::net::BLIND.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| b.0 != b_key && b.0 != c_key);
         md.quit();
         mc.quit();
         mb.quit();

@@ -22,7 +22,7 @@
 //!   itself; every pe-agree signature commits to it. A join from a cut keeps this: the welcome's line is the fixed one,
 //!   and its record names the session's.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -1064,6 +1064,7 @@ impl Endpoint {
         self.command(Command::SetClockMembers(others(&members, self.me)))?;
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
         let mut hook = MemberHook::new(control, self.me, self.addrs.clone(), welcome);
+        hook.start_mesh();
         // Every member takes joins, by address and as an admin, as the machine that started the session does: the
         // session stays joinable through any member, and while anyone is in it (the user, 11-30: "there is no host").
         // Its invite is the same kind the session's first one is, pinned to the session as B joined it.
@@ -1505,6 +1506,17 @@ pub struct MemberHook {
     held: BTreeMap<MemberKey, (HostTime, Vec<SocketAddr>)>,
     /// Joiners whose connection this member admitted on an introduction, and when, until agreement names them.
     pending: BTreeMap<MemberKey, HostTime>,
+    /// Introductions this member couldn't judge yet: by whom, of whom, and when. It had no agreed world, so it
+    /// couldn't tell whether the introducer is an admin (a member that has just joined has none until its first
+    /// verified cut). Judged again each tick, at most [`MAX_HELD`], each for [`PENDING`].
+    unjudged: Vec<(MemberKey, MemberKey, HostTime)>,
+    /// A new member's dials to the members it has no link to ([`MESH_FOR`]), if this machine has just joined.
+    mesh: Option<Mesh>,
+    /// The peers whose link came up since this hook started.
+    linked: BTreeSet<MemberKey>,
+    /// [`BLIND`]'s end for this member, once its first introduction arrived (tests only).
+    #[cfg(test)]
+    blind_until: Option<Option<HostTime>>,
     me: MemberKey,
     /// The inviter's joiners whose E pe-diverge is to keep servable ([`NetHook::take_expected`]).
     expected: Vec<(MemberKey, CutRef)>,
@@ -1525,6 +1537,27 @@ pub const MAX_HELD: usize = 64;
 /// How long a joiner admitted on an introduction may stay a non-member before its link is closed: the inviter's steps
 /// (app.md 4) each get `T_join`, and a failed join closes its own links first.
 pub const PENDING: Duration = Duration::from_secs(crate::join::T_JOIN.as_secs() * 6);
+
+/// How long a machine that has just joined keeps dialling the members it has no link to (transport.md 6.7: the
+/// joiner connects to any member it was missing). Its first dial to a member can be refused before that member
+/// knows of the join: the introduction came before the member could judge it, or the dial's hold ran out first.
+pub const MESH_FOR: Duration = Duration::from_secs(60);
+
+/// The gap between those dials' rounds. A dial still connecting or held isn't repeated (pe-net's `dial_member`).
+pub const MESH_GAP: Duration = Duration::from_secs(2);
+
+/// A new member's dials to the members it has no link to: until when (set at its first tick), and the next round.
+#[derive(Debug, Default)]
+struct Mesh {
+    until: Option<HostTime>,
+    next: HostTime,
+}
+
+/// Tests only: a member whose key is here can't tell admins from its world, as if it had no agreed world yet, for
+/// this long after the first introduction it gets (`None`: for good). It stands in for a member that has just
+/// joined and has no verified cut yet when a later joiner's introduction arrives (J's n = 4 fault under load).
+#[cfg(test)]
+pub(crate) static BLIND: std::sync::Mutex<Vec<(MemberKey, Option<Duration>)>> = std::sync::Mutex::new(Vec::new());
 
 impl MemberHook {
     /// The hook of a member at `addrs` that sends `welcome`, whose members' addresses seed the book.
@@ -1548,6 +1581,11 @@ impl MemberHook {
             introduced: BTreeMap::new(),
             held: BTreeMap::new(),
             pending: BTreeMap::new(),
+            unjudged: Vec::new(),
+            mesh: None,
+            linked: BTreeSet::new(),
+            #[cfg(test)]
+            blind_until: None,
             me,
             expected: Vec::new(),
             clock_epoch: None,
@@ -1576,20 +1614,53 @@ impl MemberHook {
         if self.clock_epoch.replace(epoch).is_some_and(|e| e != epoch) {
             self.command(Command::SetClockMembers(others(&members, self.me)));
         }
-        if !introduced.is_empty() {
-            let admins = world.access().1;
-            for (by, peer) in introduced {
-                if members.contains(&peer) || peer == DEV_MEMBER {
+        // This tick's introductions, and those kept from earlier ticks.
+        let fresh = !introduced.is_empty();
+        let mut intros = std::mem::take(&mut self.unjudged);
+        intros.extend(introduced.into_iter().map(|(by, peer)| (by, peer, now)));
+        if !intros.is_empty() {
+            let admins = world.admins();
+            #[cfg(test)]
+            let admins = self.blind(admins, fresh);
+            for (by, peer, at) in intros {
+                if members.contains(&peer) || peer == DEV_MEMBER || now >= at.plus(PENDING) {
                     continue;
                 }
-                if !(members.contains(&by) && admins.contains(&by)) {
+                if !members.contains(&by) {
+                    crate::err!("net: {} introduced {}, but isn't a member: ignored", short(&by), short(&peer));
+                    continue;
+                }
+                let Some(admins) = admins.as_ref() else {
+                    // No agreed world yet, so whether `by` is an admin can't be told: kept and judged again, not lost
+                    // while its joiner's dial runs out (J's n = 4 fault under load, @world-chunks' runs).
+                    if self.unjudged.len() < MAX_HELD {
+                        self.unjudged.push((by, peer, at));
+                    }
+                    continue;
+                };
+                if !admins.contains(&by) {
                     crate::err!("net: {} introduced {}, but isn't an admin: ignored", short(&by), short(&peer));
                     continue;
                 }
-                self.introduced.insert(peer, now);
+                self.introduced.insert(peer, at);
                 if let Some((_, addrs)) = self.held.remove(&peer) {
                     self.admit_joiner(peer, addrs, &members);
                 }
+            }
+        }
+        #[cfg(not(test))]
+        let _ = fresh;
+        // A held dial whose key is a member here now: agreement admitted it, whatever became of its introduction.
+        let in_now: Vec<MemberKey> = self.held.keys().filter(|k| members.contains(k)).copied().collect();
+        for peer in in_now {
+            if let Some((_, addrs)) = self.held.remove(&peer) {
+                crate::out!("net: {} is a member now: taking its held link", short(&peer));
+                if !addrs.is_empty() {
+                    crate::recent::note(peer, &addrs);
+                    self.book.insert(peer, addrs);
+                }
+                let welcome = self.welcome_for(&members);
+                self.command(Command::Admit { peer, welcome });
             }
         }
         let late: Vec<MemberKey> =
@@ -1607,6 +1678,48 @@ impl MemberHook {
             crate::err!("net: {} was let in but never became a member: closing its link", short(&peer));
             self.pending.remove(&peer);
             self.command(Command::Refuse { peer, refusal: not_admitted(peer) });
+        }
+    }
+
+    /// A machine that has just joined: dial the members it has no link to, for [`MESH_FOR`] (transport.md 6.7).
+    fn start_mesh(&mut self) {
+        self.mesh = Some(Mesh::default());
+    }
+
+    /// The new member's dials, a round each [`MESH_GAP`], to each member whose link hasn't come up here.
+    fn tick_mesh(&mut self, members: &[MemberKey]) {
+        let now = self.now;
+        let Some(m) = self.mesh.as_mut() else { return };
+        if now >= *m.until.get_or_insert(now.plus(MESH_FOR)) {
+            self.mesh = None;
+            return;
+        }
+        if now < m.next {
+            return;
+        }
+        m.next = now.plus(MESH_GAP);
+        let missing: Vec<(MemberKey, Vec<SocketAddr>)> = members
+            .iter()
+            .filter(|k| **k != self.me && **k != DEV_MEMBER && !self.linked.contains(k))
+            .filter_map(|k| self.book.get(k).filter(|a| !a.is_empty()).map(|a| (*k, a.clone())))
+            .collect();
+        for (peer, addrs) in missing {
+            self.command(Command::Connect { peer, addrs });
+        }
+    }
+
+    /// [`BLIND`]: `None` for a blind member, from its first introduction until its time is up.
+    #[cfg(test)]
+    fn blind(&mut self, admins: Option<Vec<MemberKey>>, fresh: bool) -> Option<Vec<MemberKey>> {
+        let blind = BLIND.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == self.me).map(|b| b.1);
+        let Some(d) = blind else { return admins };
+        if self.blind_until.is_none() && fresh {
+            self.blind_until = Some(d.map(|d| self.now.plus(d)));
+        }
+        match self.blind_until {
+            Some(None) => None,
+            Some(Some(until)) if self.now < until => None,
+            _ => admins,
         }
     }
 
@@ -1731,7 +1844,10 @@ impl NetHook for MemberHook {
                 }
                 self.act(&members);
             }
-            NetEvent::LinkUp { peer } => crate::err!("net: link to {} up", short(peer)),
+            NetEvent::LinkUp { peer } => {
+                crate::err!("net: link to {} up", short(peer));
+                self.linked.insert(*peer);
+            }
             _ => {}
         }
     }
@@ -1749,6 +1865,7 @@ impl NetHook for MemberHook {
             log_lifecycle(&l);
         }
         self.tick_joiners(introduced, &*agree, world);
+        self.tick_mesh(&agree.members());
         if let Some(i) = &mut self.inviter {
             i.on_tick(&*agree, world.verified_cut(), now);
             self.offer_scripts(world);

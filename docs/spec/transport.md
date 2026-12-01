@@ -1,6 +1,7 @@
 # pe-net: the transport
 
-Status: draft 1.18, 2026-11-29 (1.18 by @voice-eng: the voice tier per link, 3.7; 1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
+Status: draft 1.19, 2026-12-01 (1.19 by @browser-eng: a member that can't judge an introduction yet keeps it, a held
+dial whose key became a member is taken, and a new member dials any member it is missing, 6.7; 1.18 by @voice-eng: the voice tier per link, 3.7; 1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
 other members take its dial, 6.7, for joins at n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by
 address; 1.14 and before by @shader-lang, WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
 clock and lanes are in progress on branch `net/pe-net`. Draft 1.3 limits redundant rides to spare space on a link
@@ -987,6 +988,19 @@ These are the application error codes on a QUIC close. The joiner's app shows th
     undecided for `HOLD` (5 s, under `T_welcome`), and admits it, with its own welcome, once a member that is an
     admin of the agreed world has introduced that key. Otherwise it refuses it, "not admitted", as before. An
     introduction by anyone else is ignored and logged.
+  - **An introduction the member can't judge yet waits** (1.19). A member that has just joined has no agreed world
+    until its first verified cut, so it can't tell whether the introducer is an admin. Before 1.19 it ignored the
+    record as if the introducer weren't one; under load, a fourth player's introduction met the third player in that
+    state, and their link never came up (tier 2's unix runs of pe-app's four-player test). It now keeps the record,
+    at most `MAX_HELD` (64), each for `PENDING`, and judges it again each tick. A record from a non-member is still
+    ignored at once.
+  - **A held dial whose key has become a member is taken** (1.19): agreement admitted it, whatever became of its
+    introduction. It is welcomed as a member's reconnection is.
+  - **A new member dials any member it is missing** (1.19; 5.4's "the joiner connects to any it was missing"). For
+    `MESH_FOR` (60 s) after its start record, every `MESH_GAP` (2 s), it dials each member on its list whose link
+    hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`). pe-net skips a member
+    whose connection is live, held or being dialled. This covers a first dial refused before that member knew of
+    the join: its hold ran out first. The member then takes it as a member's dial, or holds it until it is one.
   - **It is a link, not a membership.** The joiner stays off the member's clock list (5.3), so the member's
     midpoint never counts it, and it takes no rendezvous from it. Both come from the member list, which changes at
     the epoch switch: from 1.16 every member gives pe-net the new epoch's members then (`set_clock_members`), not only

@@ -868,6 +868,11 @@ pub trait WorldFacts {
     fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
         (pe_world::components::Visibility::Closed, Vec::new())
     }
+    /// The agreed world's admins as [`WorldFacts::access`] reads them, or `None` while there is no agreed world yet,
+    /// so who is an admin can't be told: a member that has just joined has none until its first verified cut.
+    fn admins(&self) -> Option<Vec<MemberKey>> {
+        Some(self.access().1)
+    }
 }
 
 /// The replica's present world, as the hook asks it: pe-world's snapshot, read only when asked.
@@ -907,6 +912,10 @@ impl WorldFacts for ReplicaFacts<'_> {
             }
             None => (pe_world::components::Visibility::Closed, Vec::new()),
         }
+    }
+
+    fn admins(&self) -> Option<Vec<MemberKey>> {
+        crate::api::agreed_of(self.0).map(|_| self.access().1)
     }
 }
 

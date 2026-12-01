@@ -577,6 +577,20 @@ impl Core {
         self.drive(now);
     }
 
+    /// Dial `peer` at `addrs` with no token, as the welcome's mesh does (6.7): a new member connects to any member it
+    /// was missing, such as one that refused its first dial before it knew of the join. Skipped while a connection to
+    /// it is live or a dial to it is pending.
+    pub fn dial_member(&mut self, now: HostTime, peer: PeerId, addrs: &[SocketAddr]) {
+        let live = self.peers.get(&peer).and_then(|h| self.conns.get(h)).is_some_and(|c| !c.closed);
+        if peer == self.me() || live || self.dialling(&peer) {
+            return;
+        }
+        for a in addrs {
+            self.dials.push((now, *a, peer, Vec::new()));
+        }
+        self.drive(now);
+    }
+
     /// Take a joiner's reply code (2.4): dial its addresses at once. My Initial packets are the punch packets; the
     /// lower-client-key rule keeps one connection if both dials succeed.
     pub fn take_reply(&mut self, now: HostTime, reply: &Reply) {

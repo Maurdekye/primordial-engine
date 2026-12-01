@@ -73,6 +73,12 @@ pub enum Command {
         rate: pe_seams::SimRate,
     },
     SetClockMembers(Vec<PeerId>),
+    /// Dial a member with no link to it, without a token, as the welcome's mesh dials do (transport.md 6.7: a new
+    /// member connects to any member it was missing). Nothing happens if a connection to it is live or being dialled.
+    Connect {
+        peer: PeerId,
+        addrs: Vec<std::net::SocketAddr>,
+    },
     /// The status card queries are answered with, and the visibility whose sources it answers, or `None` for none
     /// (transport.md 6.8). A card over `status::MAX_CARD` is ignored: the app's encoder keeps within it.
     SetStatus(Option<(Vec<u8>, pe_net_crypto::status::Visibility)>),
@@ -476,6 +482,7 @@ fn run(
                 Command::SetMember(m) => core.set_member(m),
                 Command::StartFirstMember { epoch_ns, rate } => core.start_first_member(now, epoch_ns, rate),
                 Command::SetClockMembers(m) => core.set_clock_members(m),
+                Command::Connect { peer, addrs } => core.dial_member(now, peer, &addrs),
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);
                 }
