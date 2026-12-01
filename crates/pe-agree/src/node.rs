@@ -4121,14 +4121,10 @@ impl Node {
         if !self.verifier.verify(&h.author, &codec::heads_signing_bytes(self.cfg.line, &h), &h.sig) {
             return Err(self.fault(from, Some(h.author), FaultKind::BadSignature, "a head announcement".into()));
         }
-        // No author stamps past this member's present plus the frame tolerance (an entry's stamp gets the same bound),
-        // so a next-stamp frame past it is a lie, and one lie moves the horizon no further than that
-        // (@engine-architect's L3). Before this member has a present there is nothing to judge by: the next comes.
-        let Some(p) = self.present else { return Ok(()) };
-        if h.next.0 > p.0.saturating_add(self.tolerance_frames()) {
-            let detail = format!("a head announcement's next-stamp frame {} past the present {}", h.next.0, p.0);
-            return Err(self.fault(from, Some(h.author), FaultKind::Protocol, detail));
-        }
+        // The signed next-stamp frame is kept as is, so the never-back check compares signed values. An honest one may
+        // be a stamp lead (up to 3 s) past this member's present, so it is no fault: the horizon clamps it where it
+        // counts it, at the present plus the frame tolerance, as `Progress` is clamped, so one lie moves the horizon no
+        // further than that (@fable-reviewer and @engine-architect on e69000341).
         self.announced.insert(h.author, (h.next, h.chains, at));
         Ok(())
     }
@@ -4859,6 +4855,10 @@ impl EntrySource for Node {
             let mut any = false;
             let admitted = self.admitted_at.get(m).copied();
             let ann = self.announced.get(m);
+            // An announced next-stamp frame counts at most up to this member's present plus the frame tolerance, and
+            // not at all before it has a present.
+            let cap = self.present.map(|p| Frame(p.0.saturating_add(self.tolerance_frames())));
+            let counted = |next: Frame| cap.map(|c| next.min(c));
             for &key in keys.iter().filter(|k| k.author == *m) {
                 let fin = self.final_high.get(&key).copied();
                 let linked = self.pred_head.get(&key).and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp);
@@ -4871,8 +4871,9 @@ impl EntrySource for Node {
                 // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way.
                 if let Some((next, cs, _)) = ann
                     && cs.iter().any(|c| c.chain == key.chain && self.linked_seq(&key) >= c.seq)
+                    && let Some(n) = counted(*next)
                 {
-                    h = h.max(*next);
+                    h = h.max(n);
                 }
                 low = Some(low.map_or(h, |l| l.min(h)));
             }
@@ -4886,8 +4887,10 @@ impl EntrySource for Node {
                     if keys.contains(&key) {
                         continue;
                     }
-                    if self.linked_seq(&key) >= c.seq {
-                        let h = admitted.map_or(*next, |f| f.max(*next));
+                    if self.linked_seq(&key) >= c.seq
+                        && let Some(n) = counted(*next)
+                    {
+                        let h = admitted.map_or(n, |f| f.max(n));
                         low = Some(low.map_or(h, |l| l.min(h)));
                         any = true;
                     } else {

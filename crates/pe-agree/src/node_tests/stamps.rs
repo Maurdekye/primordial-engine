@@ -443,38 +443,41 @@ fn a_lost_tail_in_a_stall_is_fetched_once_its_author_announces_its_head() {
     assert!(filled_at.is_some_and(|t| t <= 4_000), "the tail filled at {filled_at:?} ms (lost until 3,000 ms)");
 }
 
-/// P2-3 (@engine-architect's L3): a signed announcement whose next-stamp frame is past the receiver's present plus the
-/// frame tolerance is refused as a Protocol fault, the bound an entry's stamp gets, so one lie can't move the horizon
-/// further. One within it is taken.
+/// P2-3 (@fable-reviewer and @engine-architect on e69000341): an honest author stamps a lead ahead of its present
+/// (pe-app's stamp-ahead, up to 3 s), so its next-stamp frame sits that far past a receiver's present. Member 2 of 3
+/// stamps 1.5 s ahead: no receiver faults it, and nobody's horizon passes its present plus the frame tolerance.
 #[test]
-fn an_announced_next_stamp_frame_past_the_present_is_refused() {
+fn a_next_stamp_frame_a_lead_ahead_is_no_fault_and_counts_only_to_the_present() {
     let mut s = Sim::with(3, 1903, |_| {});
     s.clock = Clock(60);
-    s.run(2_000);
-    let line = Agreement::line(&s.nodes[0]);
-    let p = present_frame(&s);
-    let at = HostTime(s.now);
-    let send = |s: &mut Sim, next: u64, at: HostTime| {
-        let mut h = crate::codec::Heads {
-            author: s.keys.key(1),
-            next: Frame(next),
-            chains: Vec::new(),
-            sig: pe_seams::Signature([0; 64]),
-        };
-        h.sig = pe_seams::Signer::sign(&s.keys.signer(1), &crate::codec::heads_signing_bytes(line, &h));
-        let bytes = crate::codec::encode(&crate::codec::Wire::Heads(h));
-        Agreement::receive(&mut s.nodes[0], s.keys.key(1), Lane::Protocol, &bytes, at)
-    };
-    let far = send(&mut s, p + 100_000, at);
-    assert!(far.as_ref().is_err_and(|f| f.kind == pe_seams::FaultKind::Protocol), "{far:?}");
-    let near = send(&mut s, p + 5, HostTime(at.0 + 200_000_000));
-    assert!(near.is_ok(), "{near:?}");
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.stamp_lead[2] = 90;
+    let tolerance = 6; // frame_tolerance_s 0.1 s at 60 Hz
+    let mut worst = 0i64;
+    for t in (200..=3_000).step_by(100) {
+        s.run(t);
+        let p = present_frame(&s) as i64;
+        for i in 0..3 {
+            let h = s.nodes[i].horizon().expect("a horizon").0 as i64;
+            worst = worst.max(h - p);
+        }
+    }
+    let faults: Vec<_> = (0..3)
+        .flat_map(|i| {
+            s.events[i].iter().filter_map(|e| if let AgreeEvent::Fault(f) = e { Some(f.clone()) } else { None })
+        })
+        .collect();
+    eprintln!("horizon at most {worst} frames past the present; faults {faults:?}");
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(worst <= tolerance, "a horizon {worst} frames past the present");
+    // Its entries still reach the others and are final at their stamps.
+    assert!(s.final_frame(0).0 > 60, "final {:?}", s.final_frame(0));
 }
 
 /// P2-3 (@fable-reviewer's M1 on 0abe2c891): an author that signs a wild announcement, its real chain at seq
-/// `u64::MAX` and a next-stamp frame at the maximum, while gaps sit below on a lossy link. The frame is refused, the
-/// seq is asked for within the refetch's bounds, nothing overflows (a debug build would panic), and the members lied
-/// to finalize as before.
+/// `u64::MAX` and a next-stamp frame at the maximum, while gaps sit below on a lossy link. The frame counts only up
+/// to the receiver's present plus the frame tolerance, the seq is asked for within the refetch's bounds, nothing
+/// overflows (a debug build would panic), and the members lied to finalize as before.
 #[test]
 fn a_signed_wild_announcement_is_bounded_and_overflows_nothing() {
     let mut s = Sim::with(3, 1904, |_| {});
@@ -511,7 +514,7 @@ fn a_signed_wild_announcement_is_bounded_and_overflows_nothing() {
             &bytes,
             HostTime(s.now + k * 200_000_000),
         );
-        assert_eq!(r.is_err(), next == u64::MAX, "announcement {k}: {r:?}");
+        assert!(r.is_ok(), "announcement {k}: {r:?}");
     }
     s.run(4_500);
     // Finality goes on for the members that were lied to. The liar's own stalls [V, seed 1904: final height 9 at
@@ -521,5 +524,7 @@ fn a_signed_wild_announcement_is_bounded_and_overflows_nothing() {
     eprintln!("finals {:?} at present {}", (0..3).map(|i| s.final_frame(i)).collect::<Vec<_>>(), present_frame(&s));
     for i in [0, 2] {
         assert!(s.final_frame(i).0 + 120 >= present_frame(&s), "member {i} final {:?}", s.final_frame(i));
+        let h = s.nodes[i].horizon().expect("a horizon");
+        assert!(h.0 <= present_frame(&s) + 6, "member {i}: horizon {h:?} past the present");
     }
 }

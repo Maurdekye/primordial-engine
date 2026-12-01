@@ -920,9 +920,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     100 ms per author, and never one whose next-stamp frame is below the last taken. The announced heads count as
     known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
     one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
-    announcements go on. A next-stamp frame past the receiver's present plus the frame tolerance is refused as a
-    Protocol fault, the bound an entry's stamp gets. A false one within it breaks the horizon's promise for that
-    author's later entries: one below the replica's tail fails the base rule, and with no donor until the entry log on
+    announcements go on. The signed next-stamp frame is kept as sent (the never-back check compares signed values)
+    and is no fault however far ahead: an honest one sits a stamp lead (up to 3 s) past the present. The horizon counts
+    it at most up to the receiver's present plus the frame tolerance, as `Progress` is clamped, and not at all before
+    the receiver has a present, so one lie moves the horizon no further than that. A false one within it breaks the
+    horizon's promise for that author's later entries: one below the replica's tail fails the base rule, and with no donor until the entry log on
     disk serves those frames (P2-8) the replica repairs at rung 2 (@engine-architect's L3). Honest drivers can't make
     one, as pe-app clamps its stamps (row: no own entry below the floor through a rung-2 repair). The current chain's
     head is the higher of the linked head and the last own entry, and a chain held only as a final head (a joiner's
