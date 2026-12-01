@@ -881,8 +881,10 @@ pub struct Manager {
     view: Arc<Mutex<View>>,
     cancel: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
     invite: CurrentInvite,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// The manager's thread; it ends with the run's final leave, if a session was running.
+    thread: Option<std::thread::JoinHandle<Option<sim::LeaveOutcome>>>,
 }
 
 /// What the menu and the console send through: cheap to clone.
@@ -893,13 +895,18 @@ pub struct Asker {
     cancel: Arc<AtomicBool>,
     /// Set by a Quit and never cleared: the manager starts nothing more, whatever it was doing (@design-reviewer's M1).
     quitting: Arc<AtomicBool>,
+    /// Cuts the run's final leave short: set by a second Quit, or by a Cancel after the Quit. The first Quit doesn't
+    /// set it, so the quitting member's `Leave` goes out and it votes until the others confirm it (app.md 4); `cancel`,
+    /// which the first Quit does set, is the swap's: it stops a join in flight and cuts a leave for another session.
+    cut: Arc<AtomicBool>,
     /// The running opener's current invite ([`Kept::invite`]).
     invite: CurrentInvite,
 }
 
 impl Asker {
     /// Asks for `w`. Cancel and Quit also set the swap's cancel at once, which a join's waits and a leave's wait see
-    /// within a few milliseconds. Once a join has said it is ready, Cancel is refused (design d3, L2): `false`. The
+    /// within a few milliseconds; the run's final leave sees only `cut`, which a second Quit, or a Cancel after the
+    /// Quit, sets. Once a join has said it is ready, Cancel is refused (design d3, L2): `false`. The
     /// check and the store happen under the view's lock, which the join's `ready` also takes, so a Cancel either
     /// comes before `JoinReady` (and it isn't sent) or is refused.
     pub fn ask(&self, w: Want) -> bool {
@@ -910,9 +917,14 @@ impl Asker {
                     return false;
                 }
                 self.cancel.store(true, Ordering::Release);
+                if self.quitting.load(Ordering::Acquire) {
+                    self.cut.store(true, Ordering::Release);
+                }
             }
             Want::Quit => {
-                self.quitting.store(true, Ordering::Release);
+                if self.quitting.swap(true, Ordering::AcqRel) {
+                    self.cut.store(true, Ordering::Release);
+                }
                 self.cancel.store(true, Ordering::Release);
             }
             _ => {}
@@ -947,12 +959,13 @@ impl Manager {
         let view = Arc::new(Mutex::new(View { role: Some(first.role.clone()), ..View::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let quitting = Arc::new(AtomicBool::new(false));
-        let (v, c, q, t) = (view.clone(), cancel.clone(), quitting.clone(), tx.clone());
+        let cut = Arc::new(AtomicBool::new(false));
+        let (v, c, q, k, t) = (view.clone(), cancel.clone(), quitting.clone(), cut.clone(), tx.clone());
         let invite = kept.invite.clone();
         let thread = std::thread::Builder::new()
             .name("pe-session".into())
-            .spawn(move || manage(&spec, &kept, first, &rx, &t, &v, &c, &q))?;
-        Ok(Manager { tx, view, cancel, quitting, invite, thread: Some(thread) })
+            .spawn(move || manage(&spec, &kept, first, &rx, &t, &v, &c, &q, &k))?;
+        Ok(Manager { tx, view, cancel, quitting, cut, invite, thread: Some(thread) })
     }
 
     pub fn asker(&self) -> Asker {
@@ -961,24 +974,26 @@ impl Manager {
             view: self.view.clone(),
             cancel: self.cancel.clone(),
             quitting: self.quitting.clone(),
+            cut: self.cut.clone(),
             invite: self.invite.clone(),
         }
     }
 
-    /// Ends the run: the running session leaves (or a join in flight stops), and the manager's thread is joined.
-    pub fn quit(mut self) {
+    /// Ends the run: the running session leaves gracefully (or a join in flight stops), and the manager's thread is
+    /// joined. Returns how the final leave ended, if a session was running then.
+    pub fn quit(mut self) -> Option<sim::LeaveOutcome> {
         let _ = self.asker().ask(Want::Quit);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.thread.take().and_then(|t| t.join().ok().flatten())
     }
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
         if let Some(t) = self.thread.take() {
+            // Dropped without `quit`: no graceful leave is waited for.
             self.quitting.store(true, Ordering::Release);
             self.cancel.store(true, Ordering::Release);
+            self.cut.store(true, Ordering::Release);
             let _ = self.tx.send(Want::Quit);
             let _ = t.join();
         }
@@ -996,7 +1011,8 @@ fn set_view(view: &Mutex<View>, f: impl FnOnce(&mut View)) {
 }
 
 /// The manager's loop: one want at a time, until Quit. A Quit is sticky (`quitting`): whatever is under way when it
-/// comes, the manager starts nothing more (@design-reviewer's M1).
+/// comes, the manager starts nothing more (@design-reviewer's M1). Returns how the run's final leave ended, if a session
+/// was running then; only `cut` cuts that leave short.
 #[allow(clippy::too_many_arguments)]
 fn manage(
     spec: &Spec,
@@ -1007,7 +1023,8 @@ fn manage(
     view: &Mutex<View>,
     cancel: &AtomicBool,
     quitting: &AtomicBool,
-) {
+    cut: &AtomicBool,
+) -> Option<sim::LeaveOutcome> {
     let mut ordinal = first.ordinal;
     let mut current = Some(first);
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
@@ -1086,8 +1103,11 @@ fn manage(
         };
         // The flag isn't cleared here: a Cancel pressed since the Join (it is queued behind it) cuts the leave short
         // and cancels the join below. A stray Cancel clears it in its own turn above.
+        // A Quit that came while this want was handled (past the check at the loop's top; an address probe can take
+        // seconds) makes this the run's final leave, so it reads `cut` as the one after the loop does.
         if let Some(r) = current.take() {
-            stop(r, kept, view, cancel);
+            let flag = if quitting.load(Ordering::Acquire) { cut } else { cancel };
+            let _ = stop(r, kept, view, flag);
         }
         if quitting.load(Ordering::Acquire) {
             break;
@@ -1156,14 +1176,15 @@ fn manage(
             break;
         }
     }
-    if let Some(r) = current.take() {
-        stop(r, kept, view, cancel);
-    }
+    // The run's final leave reads `cut`, not the swap's `cancel`, which the Quit itself set: with `cancel` the leave was
+    // cut short before it went out, so the others saw this member's link drop, and at n >= 3 lost their quorum.
+    let leave = current.take().and_then(|r| stop(r, kept, view, cut));
     kept.status.set_override(None);
+    leave
 }
 
-/// Stops `r`, showing the leave on the menu and the status line.
-fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) {
+/// Stops `r`, showing the leave on the menu and the status line. Returns how its leave ended, if it was networked.
+fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Option<sim::LeaveOutcome> {
     let bound = r.networked.then_some(crate::leave::MAX_WAIT);
     let step = Step::Leaving { since: Instant::now(), bound };
     kept.status.set_override(Some(step.line(Instant::now())));
@@ -1175,6 +1196,7 @@ fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) {
             v.failure = Some(format!("The last session left work running: {}", report.left_behind.join(", ")))
         });
     }
+    report.leave
 }
 
 /// Starts the session `next` asks for. A join that fails or is cancelled falls back to a session of this machine's
@@ -2149,6 +2171,86 @@ mod tests {
         assert!(matches!(after_redial_wait(Err(RecvTimeoutError::Disconnected), false, redial()), RedialStep::Closed));
     }
 
+    /// A player's quit at n = 3 is a graceful leave (app.md 4): C's `Leave` goes out and the two others confirm it, so
+    /// they go on at n = 2 instead of seeing C's link drop below their quorum. Over loopback: A opens, B and C join by
+    /// invite, then C's manager quits. Red with the run's final leave cut short by the Quit's own `cancel` (main before
+    /// it): the leave never went out (`NotSent`), and A and B said C "left before the session could confirm it" (seen
+    /// in the S1 harness's n = 3 runs on PC and laptop).
+    #[test]
+    fn a_quit_at_three_players_settles_the_leave() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let port_a = free_port();
+        let (mut spec_a, kept_a) = (spec(81, port_a), kept());
+        spec_a.preset = pe_world::preset::Preset::Plane;
+        let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
+        let a_key = a.me.expect("A's member");
+        let player = |seed: u8| {
+            let (spec, kept) = (spec(seed, free_port()), kept());
+            let own = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
+            Manager::spawn(spec, kept, own).expect("its manager")
+        };
+        let joined = |m: &Manager, who: &str| {
+            let ask = m.asker();
+            assert!(
+                until(Duration::from_secs(90), || {
+                    let v = ask.view();
+                    v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+                }),
+                "{who}'s join ended: {:?}",
+                ask.view()
+            );
+            let v = ask.view();
+            assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "{who} joined A's session");
+        };
+        let first = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let mb = player(82);
+        assert!(mb.asker().ask(Want::Join(first.clone())));
+        joined(&mb, "B");
+        assert!(
+            until(Duration::from_secs(30), || a.current_invite().is_some_and(|i| i.id != first.id)),
+            "a fresh invite once B is in"
+        );
+        let mc = player(83);
+        assert!(mc.asker().ask(Want::Join(a.current_invite().unwrap())));
+        joined(&mc, "C");
+        let asked = Instant::now();
+        let outcome = mc.quit();
+        assert!(matches!(outcome, Some(sim::LeaveOutcome::Settled { .. })), "C's leave: {outcome:?}");
+        assert!(asked.elapsed() < crate::leave::MAX_WAIT, "the quit took {:?}", asked.elapsed());
+        mb.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// A first Quit stops a join in flight (`cancel`) but leaves the run's final leave to go out; a second Quit, or a
+    /// Cancel after the Quit, cuts that leave short (`cut`).
+    #[test]
+    fn only_a_second_quit_or_a_cancel_after_it_cuts_the_final_leave_short() {
+        let asker = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ask = Asker {
+                tx,
+                view: Default::default(),
+                cancel: Default::default(),
+                quitting: Default::default(),
+                cut: Default::default(),
+                invite: Default::default(),
+            };
+            (ask, rx)
+        };
+        let flags = |a: &Asker| [&a.quitting, &a.cancel, &a.cut].map(|f| f.load(Ordering::Acquire));
+        let (a, _rx) = asker();
+        assert!(a.ask(Want::Quit));
+        assert_eq!(flags(&a), [true, true, false], "a first Quit: quitting and the swap's cancel, not cut");
+        assert!(a.ask(Want::Quit));
+        assert_eq!(flags(&a), [true, true, true], "a second Quit cuts the leave short");
+        let (b, _rx) = asker();
+        assert!(b.ask(Want::Cancel));
+        assert_eq!(flags(&b), [false, true, false], "a Cancel alone cuts nothing final");
+        assert!(b.ask(Want::Quit));
+        assert!(b.ask(Want::Cancel));
+        assert_eq!(flags(&b), [true, true, true], "a Cancel after the Quit cuts the leave short");
+    }
+
     /// Cancel is refused once the join told the inviter it is ready (L2), and doesn't touch the swap's flag.
     #[test]
     fn cancel_is_refused_once_the_join_said_it_is_ready() {
@@ -2164,6 +2266,7 @@ mod tests {
             view: view.clone(),
             cancel: cancel.clone(),
             quitting: Default::default(),
+            cut: Default::default(),
             invite: Default::default(),
         };
         assert!(!ask.ask(Want::Cancel));
