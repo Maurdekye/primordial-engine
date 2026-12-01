@@ -97,7 +97,9 @@ export PE_XR_LOG=1 PE_CUT_LOG="$logs/cuts.txt" PE_TICK_TRACE="$logs/trace.txt"
 # A Steam Audio trial kit carries libphonon.so; a build without the trial feature ignores these.
 export PE_STEAM_AUDIO_LOG="$logs/steam-audio.txt"
 [ -n "${PE_STEAM_AUDIO_LIB:-}" ] || [ ! -e "$here/libphonon.so" ] || export PE_STEAM_AUDIO_LIB="$here/libphonon.so"
-# No script toolchain: both machines' build ids must say the same (@engine-architect).
+# The kit's own toolchain only (toolchain/ beside pe-app, which pe-app takes first): never a CARGO left in the
+# environment, whose toolchain would give another build id, so a kit without one builds no script rather
+# than another toolchain's (@engine-architect).
 unset CARGO
 args=()
 case " $* " in *" --headless "*) ;; *) [ "${PE_KIT_NO_VR:-0}" = 1 ] || args+=(--vr) ;; esac

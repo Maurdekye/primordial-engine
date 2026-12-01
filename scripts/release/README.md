@@ -35,3 +35,8 @@ profile paths, mail ids, e-mail addresses outside the licence files, and tailnet
 absolute build paths a binary keeps for a person to read. Its `--allow` file accepts hits found to be harmless
 (a third-party author's address, a byte run in a binary). Like the term file, it stays out of the repository,
 and so does the scan's output.
+
+Each kit carries the build service's Rust toolchain (`toolchain/`) and pe-sdk, so scripted worlds open and join
+(`scripts/friend-kit/kit_toolchain.py`). `scripts/friend-kit/toolchain.sha256` lists the toolchain's files as rustup
+installed them; the kit refuses a copy that differs, and `assetscan.py --upstream` skips the e-mail, profile and
+tailnet checks only for files with exactly those bytes (cargo names crate authors, std's docs name `/home/xyz`).

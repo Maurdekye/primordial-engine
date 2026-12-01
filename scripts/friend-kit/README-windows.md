@@ -2,6 +2,10 @@
 
 The Windows side of the friend test: this PC opens the session in VR, and the friend joins from Linux (README.md).
 
+The kit also carries `toolchain/` (the Rust compiler that builds a world's scripts, about 440 MB) and `pe-sdk/` (what
+scripts build against). Keep both beside `pe-app.exe`: without them, a world with scripts (the tower game) can't be
+opened or joined. Nothing needs installing; the kit uses its own copy, never another Rust on the machine.
+
 ## Before the session
 
 1. **The headset's OpenXR runtime** is the active one (SteamVR, Virtual Desktop or the Oculus app). The first lines

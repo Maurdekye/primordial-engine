@@ -91,10 +91,11 @@ use crate::world::DEV_MEMBER;
 pub fn build_id() -> &'static [u8] {
     static ID: OnceLock<Vec<u8>> = OnceLock::new();
     ID.get_or_init(|| {
-        let scripts = pe_logic::build::Toolchain::current()
+        let scripts = crate::builds::toolchain()
+            .as_ref()
             .ok()
             .zip(crate::builds::sdk().as_ref().ok())
-            .and_then(|(tc, (sdk, _))| pe_logic::build::build_identity(&tc, sdk).ok())
+            .and_then(|((tc, _), (sdk, _))| pe_logic::build::build_identity(tc, sdk).ok())
             .map(|b| hex6(&b))
             .unwrap_or_else(|| "unavailable".into());
         let (settings, run) = runner_settings();
@@ -3612,10 +3613,12 @@ B's console {notices_b:?}",
         for part in [src, scripts, core] {
             assert!(part.len() == 12 && part.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
         }
-        let tc = pe_logic::build::Toolchain::current().expect("a toolchain under cargo");
+        let (tc, from) = crate::builds::toolchain().as_ref().expect("a toolchain under cargo");
+        assert_eq!(*from, crate::builds::ToolchainFrom::Cargo);
+        assert_eq!(*tc, pe_logic::build::Toolchain::current().unwrap());
         assert_eq!(
             scripts,
-            hex6(&pe_logic::build::build_identity(&tc, &crate::builds::sdk().as_ref().unwrap().0).unwrap())
+            hex6(&pe_logic::build::build_identity(tc, &crate::builds::sdk().as_ref().unwrap().0).unwrap())
         );
         // The core part is the identity main.rs's runner reports, from the same settings (Q1; S2 v1.7), with this
         // build's pe-agree consensus hash, the one its records name.

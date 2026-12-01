@@ -17,6 +17,9 @@
 # (the registry's sources, named by panic locations) is remapped to /cargo. The build fails if the binary still names
 # $HOME.
 #
+# The kit carries the build service's minimal toolchain (toolchain/, about 400 MiB) and pe-sdk (pe-sdk/), from the
+# toolchain rust-toolchain.toml pins and this commit (kit_toolchain.py), so scripted worlds open and join.
+#
 # Optional, for a trial build (@audio-eval's Steam Audio trial):
 #   PE_KIT_FEATURES   cargo features for pe-app, e.g. steam-audio-trial; the kit's name gets them as a suffix
 #   PE_KIT_EXTRA      files (WSL paths, space-separated) copied into the kit beside pe-app, e.g. libphonon.so
@@ -104,6 +107,10 @@ cp "$base/target/release/pe-app" "$out/"
 kit=scripts/friend-kit
 [ -e "$kit/run.sh" ] || { kit=$here; echo "build-linux: $sha has no scripts/friend-kit; using $kit's"; }
 cp "$kit/run.sh" "$kit/collect-logs.sh" "$kit/README.md" "$out/"
+# The build service's toolchain and pe-sdk, beside pe-app, so the kit can open and join scripted worlds
+# (kit_toolchain.py, run in the checkout at $sha; pe-app's builds::toolchain and builds::sdk find them there).
+[ -e "$kit/kit_toolchain.py" ] || { echo "build-linux: $kit has no kit_toolchain.py" >&2; exit 2; }
+python3 -B -I "$kit/kit_toolchain.py" "$out"
 chmod +x "$out/pe-app" "$out/run.sh" "$out/collect-logs.sh"
 extra=()
 for f in ${PE_KIT_EXTRA:-}; do cp "$f" "$out/"; extra+=("$(basename "$f")"); done

@@ -10,17 +10,24 @@ It FAILS on:
 It NOTES, without failing, the absolute build paths a binary keeps (a drive path, /mnt/<drive>, /var/tmp): cargo
 records the crate folders it compiled, and a review reads them to confirm they name nothing private.
 
-usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--allow <file>] <archive>...
+usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>]
+       <archive>...
   --terms    the term file (default: $PE_PUBLISH_TERMS, else scripts/publish_terms.local).
   --no-terms run without one (a machine with no local term file); the scan says so.
   --allow    hits to accept, one per line, # comments: each the token a FAIL line shows (the match with the
              printable, non-space bytes around it), such as a third-party author's address or a byte run in a
              binary that only looks like a term. Keep it beside the term file, out of the repository.
+  --upstream the pinned Rust toolchain's file list (scripts/friend-kit/toolchain.sha256). A file under a kit's
+             toolchain/ whose sha256 that list gives for its path is rust-lang's own published bytes: its e-mail,
+             user profile and tailnet matches are the toolchain's (crate authors in cargo, std's doc examples such as
+             /home/xyz and an example of the shared address range), so those checks skip it; the terms and mail ids are
+             still checked.
 A FAIL line shows the token, term matches included, so the output is for the local review only; never paste it
 into anything public. The release workflow runs it with --no-terms in a public log: there a FAIL line can show
 only what the archive it scanned already holds, and the failure stops the run before that archive is uploaded.
 Exit 0 when nothing fails, 1 when something does, 2 on an error.
 """
+import hashlib
 import os
 import re
 import sys
@@ -101,7 +108,7 @@ def members(path):
 
 def main():
     args = sys.argv[1:]
-    terms_path, no_terms, allow_path, archives = os.environ.get("PE_PUBLISH_TERMS"), False, None, []
+    terms_path, no_terms, allow_path, upstream_path, archives = os.environ.get("PE_PUBLISH_TERMS"), False, None, None, []
     while args:
         a = args.pop(0)
         if a == "--terms":
@@ -110,10 +117,12 @@ def main():
             no_terms = True
         elif a == "--allow":
             allow_path = args.pop(0) if args else die("--allow needs a file")
+        elif a == "--upstream":
+            upstream_path = args.pop(0) if args else die("--upstream needs a file")
         else:
             archives.append(a)
     if not archives:
-        die("usage: assetscan.py [--terms <file>] [--no-terms] [--allow <file>] <archive>...")
+        die("usage: assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>] <archive>...")
     terms = []
     if not no_terms:
         terms_path = terms_path or os.path.join(os.path.dirname(__file__), "..", "publish_terms.local")
@@ -124,23 +133,36 @@ def main():
     if allow_path:
         allowed = {l.strip().encode() for l in open(allow_path, encoding="utf-8") if l.strip() and not l.startswith("#")}
 
-    failed, notes, files = 0, defaultdict(Counter), 0
+    upstream = defaultdict(set)
+    if upstream_path:
+        for line in open(upstream_path, encoding="utf-8"):
+            if line.strip() and not line.startswith("#"):
+                digest, _host, path = line.split()
+                upstream[path].add(digest)
+        if not upstream:
+            die(f"{upstream_path} lists no file")
+
+    failed, notes, files, from_upstream = 0, defaultdict(Counter), 0, 0
     for archive in archives:
         for name, data in members(archive):
             files += 1
             base = name.rsplit("/", 1)[-1]
             hits = []
+            # A kit's toolchain file with the bytes rust-lang published (--upstream): only the terms and mail ids apply.
+            rel = name.split("/toolchain/", 1)[1] if "/toolchain/" in name else None
+            ours = not (rel and hashlib.sha256(data).hexdigest() in upstream.get(rel, ()))
+            from_upstream += not ours
             for label, rx in terms:
                 found = Counter(token(data, m) for m in rx.finditer(data))
                 for text, n in found.most_common():
                     if text not in allowed:
                         hits.append(f"{label}: {show(text)} x{n}")
-            for m in PROFILE.finditer(data):
+            for m in PROFILE.finditer(data) if ours else ():
                 user = m.group(1).strip().decode("utf-8", "replace")
                 if user.lower() not in GENERIC_USERS and token(data, m) not in allowed:
                     hits.append(f"user profile path: {show(token(data, m))}")
             for label, rx in FAILS.items():
-                if label == "e-mail" and LICENCE_FILE.match(base):
+                if label == "e-mail" and LICENCE_FILE.match(base) or not ours and label != "mail id":
                     continue
                 found = Counter(token(data, m) for m in rx.finditer(data))
                 for text, n in found.most_common():
@@ -156,6 +178,9 @@ def main():
         print(f"NOTE {label}: {sum(c.values())} matches, {len(c)} distinct; most common:")
         for text, n in c.most_common(8):
             print(f"       {n:5}  {text}")
+    if upstream_path:
+        print(f"assetscan: {from_upstream} file(s) are the pinned toolchain's own bytes ({os.path.basename(upstream_path)}): "
+              "their e-mail, profile and tailnet checks skipped")
     print(f"assetscan: {files} files in {len(archives)} archive(s); {'no term file' if no_terms else f'{len(terms)} terms'}; "
           f"{'FAIL: ' + str(failed) + ' file(s)' if failed else 'PASS'}")
     sys.exit(1 if failed else 0)

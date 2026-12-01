@@ -19,6 +19,13 @@ Licence: BSD-3-Clause. Xiph's COPYING is next to the library in each archive as 
 libopus-build.txt, the record of how it was built from Xiph's release tarball.
 
 {{end}}
+## The Rust toolchain (toolchain/, unmodified: cargo, rustc, LLVM, rust-lld and the wasm32 standard library)
+
+pe-app's build service compiles a world's scripts with it (scripts/friend-kit/kit_toolchain.py). Licence: Rust and
+Cargo are MIT OR Apache-2.0; LLVM and rust-lld are Apache-2.0 WITH LLVM-exception. Their own licence and copyright
+texts are in toolchain/ as LICENSE-rust-COPYRIGHT.html, LICENSE-rust-COPYRIGHT-library.html and LICENSE-cargo-*,
+and toolchain/TOOLCHAIN.txt names the release and every file's SHA-256.
+
 ## Standard licence texts
 
 ### Apache-2.0

@@ -597,10 +597,13 @@ fn main() {
     // Others share the world (`--open` or `--join`): the quit then leaves gracefully (app.md 4).
     // Which sources this build came from, and its commit (app.md 4, "The build id").
     pe_app::out!("{}", pe_app::net::source_line());
-    // Which pe-sdk scripts build against: PE_SDK, beside the executable, or the source tree (builds::sdk).
-    match pe_app::builds::sdk_line() {
-        Ok(line) => pe_app::out!("{line}"),
-        Err(warning) => pe_app::err!("{warning}"),
+    // Which pe-sdk scripts build against: PE_SDK, beside the executable, or the source tree (builds::sdk); and which
+    // toolchain builds them: a kit's copy beside the executable, or CARGO's (builds::toolchain).
+    for line in [pe_app::builds::sdk_line(), pe_app::builds::toolchain_line()] {
+        match line {
+            Ok(line) => pe_app::out!("{line}"),
+            Err(warning) => pe_app::err!("{warning}"),
+        }
     }
     // A deliberate test fault on this machine only (M1 demo step 7, pe-app's `fault`), armed before any replica is made.
     // `--check-replay` replays from the genesis record, which only the opener has, and a test fault would replay too.

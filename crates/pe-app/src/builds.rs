@@ -165,6 +165,67 @@ pub fn sdk_line() -> Result<String, String> {
     }
 }
 
+/// Where this process found the Rust toolchain its build service runs ([`toolchain`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolchainFrom {
+    /// A `toolchain` folder beside the executable, its programs in `toolchain/bin`: the minimal copy a kit carries
+    /// (scripts/friend-kit), until D75 fetches and checks the pinned toolchain.
+    BesideExe,
+    /// The `CARGO` variable, which cargo sets to its own executable for what it runs: the dev engine's and the tests'.
+    Cargo,
+}
+
+impl ToolchainFrom {
+    fn why(self) -> &'static str {
+        match self {
+            ToolchainFrom::BesideExe => "beside the executable",
+            ToolchainFrom::Cargo => "from CARGO",
+        }
+    }
+}
+
+/// The toolchain from the first of: a `toolchain` folder beside `exe` (its `bin` must hold cargo and rustc), and the
+/// folder of `cargo` (the `CARGO` variable; empty counts as unset). As for pe-sdk ([`locate_sdk`]), the first one
+/// present is the answer, and one that isn't a toolchain is refused by name, never passed over for the next: a kit's
+/// botched copy must not quietly build with whatever cargo started the process. Its place reaches neither a module
+/// (builds remap the sysroot) nor B (which hashes the compiler's release lines and the wasm32 std's files).
+pub fn locate_toolchain(
+    cargo: Option<OsString>,
+    exe: Option<&Path>,
+) -> Result<(pe_logic::build::Toolchain, ToolchainFrom), String> {
+    let beside = exe.and_then(Path::parent).map(|d| d.join("toolchain")).filter(|d| d.exists());
+    let (bin, from) = if let Some(dir) = beside {
+        (dir.join("bin"), ToolchainFrom::BesideExe)
+    } else if let Some(c) = cargo.filter(|c| !c.is_empty()) {
+        let c = PathBuf::from(c);
+        let dir = c.parent().map(Path::to_path_buf).ok_or(format!("CARGO ({}) has no folder", c.display()))?;
+        (dir, ToolchainFrom::Cargo)
+    } else {
+        return Err("no toolchain folder beside the executable, and CARGO is not set".into());
+    };
+    pe_logic::build::Toolchain::in_bin(&bin)
+        .map(|tc| (tc, from))
+        .map_err(|e| format!("the toolchain at {} ({}) is refused: {e}", bin.display(), from.why()))
+}
+
+/// This process's toolchain ([`locate_toolchain`] with `CARGO` and the running executable), found once, so the build id
+/// and the build service can't use two different ones. An error leaves this machine without a build service.
+pub fn toolchain() -> &'static Result<(pe_logic::build::Toolchain, ToolchainFrom), String> {
+    static TC: OnceLock<Result<(pe_logic::build::Toolchain, ToolchainFrom), String>> = OnceLock::new();
+    TC.get_or_init(|| locate_toolchain(std::env::var_os("CARGO"), std::env::current_exe().ok().as_deref()))
+}
+
+/// The console's start line for [`toolchain`], as [`sdk_line`] is for pe-sdk: an info line, or, as `Err`, the warning
+/// that this machine has no toolchain, for stderr.
+pub fn toolchain_line() -> Result<String, String> {
+    match toolchain() {
+        Ok((tc, from)) => {
+            Ok(format!("scripts: toolchain at {} ({})", tc.cargo.parent().unwrap_or(&tc.cargo).display(), from.why()))
+        }
+        Err(e) => Err(format!("pe-app: scripts: no toolchain, so this machine builds no script: {e}")),
+    }
+}
+
 /// A version this machine built (the machine's side of api.md 7.1's `Built`).
 #[derive(Clone)]
 pub struct Built {
@@ -1323,6 +1384,45 @@ mod tests {
         let e = locate_sdk(Some("some-relative-sdk".into()), Some(&exe)).unwrap_err();
         let abs = std::path::absolute("some-relative-sdk").unwrap();
         assert!(e.contains(&abs.display().to_string()), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `toolchain` folder beside the executable first (a kit's copy), then CARGO's folder; the first present must be
+    /// a toolchain, and one that isn't is refused by name rather than passed over for CARGO's.
+    #[test]
+    fn the_toolchain_comes_from_beside_the_exe_then_from_cargo() {
+        // Next to the test binary, in the target folder: no working files on the system drive.
+        let root = std::env::current_exe().unwrap().parent().unwrap().join(format!("pe-app-tc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("pe-app.exe");
+        let bin = root.join("toolchain").join("bin");
+        let file = |dir: &Path, n: &str| dir.join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+        let cargo = std::env::var_os("CARGO").expect("cargo runs the tests");
+        let under_cargo = pe_logic::build::Toolchain::current().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Nothing beside the executable: CARGO's folder; neither: none, said so.
+        assert_eq!(locate_toolchain(Some(cargo.clone()), Some(&exe)), Ok((under_cargo.clone(), ToolchainFrom::Cargo)));
+        assert_eq!(locate_toolchain(Some(cargo.clone()), None), Ok((under_cargo.clone(), ToolchainFrom::Cargo)));
+        let e = locate_toolchain(None, Some(&exe)).unwrap_err();
+        assert!(e.contains("CARGO is not set"), "{e}");
+        assert!(locate_toolchain(Some("".into()), Some(&exe)).unwrap_err().contains("CARGO is not set"));
+        // A toolchain folder beside it that lacks rustc is refused, by name, not passed over for CARGO's.
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(file(&bin, "cargo"), b"").unwrap();
+        let e = locate_toolchain(Some(cargo.clone()), Some(&exe)).unwrap_err();
+        assert!(e.contains(&bin.display().to_string()) && e.contains("beside the executable"), "{e}");
+        assert!(e.contains(&file(&bin, "rustc").display().to_string()), "{e}");
+        // With both programs it is the answer, ahead of CARGO.
+        std::fs::write(file(&bin, "rustc"), b"").unwrap();
+        let (tc, from) = locate_toolchain(Some(cargo.clone()), Some(&exe)).unwrap();
+        assert_eq!(from, ToolchainFrom::BesideExe);
+        assert_eq!(tc, pe_logic::build::Toolchain::in_bin(&bin).unwrap());
+        assert_eq!(locate_toolchain(None, Some(&exe)).unwrap().1, ToolchainFrom::BesideExe);
+        // rustup's proxies in that bin are refused too (pe-logic's own check, named with the folder).
+        std::fs::write(file(&bin, "rustup"), b"").unwrap();
+        let e = locate_toolchain(Some(cargo), Some(&exe)).unwrap_err();
+        assert!(e.contains("rustup") && e.contains("beside the executable"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

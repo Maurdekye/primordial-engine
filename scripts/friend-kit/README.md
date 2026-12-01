@@ -3,6 +3,10 @@
 A prototype build for one test session: two people in VR on a flat plane, spawning and throwing physics objects
 together. This kit is the Linux side: Fedora with an NVIDIA GPU and a Quest 3 through WiVRn.
 
+The kit also carries `toolchain/` (the Rust compiler that builds a world's scripts, about 500 MB) and `pe-sdk/` (what
+scripts build against). Keep both beside `pe-app`: without them, a world with scripts (the tower game) can't be
+opened or joined. Nothing needs installing; the kit uses its own copy, never another Rust on the machine.
+
 ## Before the session
 
 1. **The GPU driver:** any working Vulkan driver for your GPU: NVIDIA's proprietary driver, or Mesa's NVK. The

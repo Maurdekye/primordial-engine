@@ -55,6 +55,10 @@ built=$(tr -d '\r' < build-id.txt | sed -n 's/^pe-app .* (commit \([0-9a-f]\{12\
 echo "== 1. checksums"
 sha256sum -c SHA256SUMS
 echo "== 2. asset scan"
+# The kits' toolchain/ files that are rust-lang's own bytes, as this checkout's list gives them (a list that doesn't
+# match the kits exempts nothing, so the scan fails rather than passes).
+up="$here/../friend-kit/toolchain.sha256"
+[ -f "$up" ] && scan+=(--upstream "$up")
 python -I "$here/assetscan.py" ${scan[@]+"${scan[@]}"} "${assets[@]:0:${#assets[@]}-1}" | grep -v '^      ' || die "the asset scan failed"
 echo "== 3. gitleaks"
 # As scripts/gate.sh finds it: PE_GITLEAKS, then the main checkout's .tools (scripts/install_gitleaks.sh), then PATH.

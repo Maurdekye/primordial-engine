@@ -25,6 +25,9 @@
 # locations) is remapped to /cargo, and the build fails if the binary still names the profile (as in build-linux.sh,
 # @coordinator-opus). The worktree's own path stays, because pe-logic and pe-app keep their crate
 # folders.
+#
+# The kit carries the build service's minimal toolchain (toolchain/, 62 files, about 440 MiB) and pe-sdk (pe-sdk/),
+# from the toolchain rust-toolchain.toml pins and this commit (kit_toolchain.py), so scripted worlds open and join.
 set -euo pipefail
 case ${PE_KIT_VOICE:-on} in
   on) voice_on=1 ;;
@@ -82,6 +85,9 @@ if [ "${named:-0}" != 0 ]; then
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 cp "$here/run-windows.ps1" "$here/README-windows.md" "$out/"
+# The build service's toolchain and pe-sdk, beside pe-app.exe, so the kit can open and join scripted worlds
+# (kit_toolchain.py; pe-app's builds::toolchain and builds::sdk find them there).
+python -B -I "$here/kit_toolchain.py" "$out"
 extra=()
 for f in ${PE_KIT_EXTRA:-}; do cp "$f" "$out/"; extra+=("$(basename "$f")"); done
 echo "$sha${features:+ features: $features}" > "$out/COMMIT"

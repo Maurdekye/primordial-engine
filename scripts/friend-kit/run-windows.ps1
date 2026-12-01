@@ -106,7 +106,9 @@ $env:PE_TICK_TRACE = Join-Path $logs 'trace.txt'
 $env:PE_STEAM_AUDIO_LOG = Join-Path $logs 'steam-audio.txt'
 $phonon = Join-Path $here 'phonon.dll'
 if (-not $env:PE_STEAM_AUDIO_LIB -and (Test-Path $phonon)) { $env:PE_STEAM_AUDIO_LIB = $phonon }
-# No script toolchain: both machines' build ids must say the same (@engine-architect).
+# The kit's own toolchain only (toolchain\ beside pe-app.exe, which pe-app takes first): never a CARGO left in the
+# environment, whose toolchain would give another build id, so a kit without one builds no script rather
+# than another toolchain's (@engine-architect).
 Remove-Item Env:CARGO -ErrorAction SilentlyContinue
 
 $argv = @()

@@ -676,7 +676,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
 /// A build service over this session's runner, with the build folder beside the identity file: the session's, and a
 /// joiner's before it is admitted.
 fn join_builder(inbox: pe_replica::logic::ModuleInbox, identity: &std::path::Path) -> Result<Arc<Builder>, String> {
-    let toolchain = pe_logic::build::Toolchain::current().map_err(|e| e.to_string())?;
+    let toolchain = builds::toolchain().clone()?.0;
     let sdk = builds::sdk().clone()?.0;
     let config = builds::BuildConfig::new(toolchain, sdk, builds::build_dir(identity));
     Ok(Arc::new(Builder::new(config, inbox).map_err(|e| e.to_string())?))
