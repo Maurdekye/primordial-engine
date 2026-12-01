@@ -179,6 +179,26 @@ fn wanted_cuts_get_the_copy_s_root_only_where_its_vector_matches() {
     assert_eq!(job.unmatched, 1, "the cut without the push");
 }
 
+/// A cut asked for after the copy passed its frame without the late push the cut's set holds (the push not fed yet)
+/// is kept, not dropped: once the push is fed, the copy restarts below it, passes it with the set's vector and roots
+/// it. The live thread asks for a cut once per job, so a dropped one stayed `Pending` for good: pe-app's dark row
+/// stalled at 654 about one run in four (2026-12-01), on whether a cut's ask or the late frame reached the job first.
+#[test]
+fn a_cut_asked_for_before_its_late_entry_is_fed_is_rooted_after_the_restart() {
+    let world = pit();
+    let (all, without, _) = pushes(&world, 140, 30);
+    let mut want = oracle(&world, &all, 120);
+    let mut job = job(&world);
+    feed(&mut job, &without, 0, 120);
+    job.step(1_000).expect("stepped");
+    job.want(cut(64), all.vector_below(64));
+    assert_eq!((job.take_roots(), job.unmatched), (vec![], 1), "passed without the push");
+    assert_eq!(job.feed(Frame(30), all.set(30), Frame(120)).expect("fed"), Fed::Restarted(Frame(16)));
+    job.step(1_000).expect("stepped");
+    assert_eq!(job.take_roots(), [(cut(64), want.grid_root(Frame(64)).expect("a root"))]);
+    assert_eq!(job.vector(), want.vector());
+}
+
 /// A frame fed after the copy passed it restarts the copy from its own newest kept state at or below it (fable's
 /// point 3), and the job then reaches the oracle's state. The same set fed again restarts nothing.
 #[test]
