@@ -1103,8 +1103,11 @@ fn manage(
         };
         // The flag isn't cleared here: a Cancel pressed since the Join (it is queued behind it) cuts the leave short
         // and cancels the join below. A stray Cancel clears it in its own turn above.
+        // A Quit that came while this want was handled (past the check at the loop's top; an address probe can take
+        // seconds) makes this the run's final leave, so it reads `cut` as the one after the loop does.
         if let Some(r) = current.take() {
-            let _ = stop(r, kept, view, cancel);
+            let flag = if quitting.load(Ordering::Acquire) { cut } else { cancel };
+            let _ = stop(r, kept, view, flag);
         }
         if quitting.load(Ordering::Acquire) {
             break;
