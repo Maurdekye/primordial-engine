@@ -358,3 +358,20 @@ fn undoing_a_hand_edit_restores_the_editors_own_value_and_only_the_editor_may() 
     };
     assert!(matches!(reason(&edit(&mut f.w, 5, &mut f.b, vec![ahead])), Reason::Invalid { .. }));
 }
+
+/// A `RestoreFeed` an editor builds by hand takes only a value a publish would (@world-model's Medium): a non-finite
+/// float is refused.
+#[test]
+fn a_restore_takes_only_a_value_a_publish_would() {
+    let mut f = fx();
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Max))])));
+    let restore = |v: f32| Op::RestoreFeed {
+        id: oid(LAMP),
+        component: Light::ID,
+        field: INTENSITY,
+        member: f.kb,
+        row: Some(pe_world::per_player::FeedValue { value: v.to_le_bytes().to_vec(), frame: Frame(1), index: 0 }),
+    };
+    assert!(matches!(reason(&edit(&mut f.w, 2, &mut f.b, vec![restore(f32::NAN)])), Reason::Invalid { .. }));
+    assert!(applied(&edit(&mut f.w, 2, &mut f.b, vec![restore(2.0)])));
+}

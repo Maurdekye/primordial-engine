@@ -1553,9 +1553,6 @@ impl World {
         Ok(())
     }
 
-    /// `SetFieldMode` (logic.md 7.4; @world-model): an eligible field (Q-A4), a selector that reads its
-    /// kind, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
-    /// decoupled drops the field's published values on the object, since nothing reads them any more.
     /// `SetField` and `SetFieldIn` (logic.md 7.4; the user's ruling A): a field decoupled on the object takes the value
     /// as the editor's own published value, with the shared value untouched, unless `scope` is `Everyone`. The editor's
     /// value is a publish in every respect but the entry's class: its rights are a publish's (a member, a decoupled
@@ -1615,14 +1612,12 @@ impl World {
         if !self.store.exists(id) {
             return Err(self.absent(id));
         }
-        let bad = || invalid_field(c, u32::from(field));
         if let Some(r) = row {
-            let desc = self.store.registry().get(c).ok_or_else(bad)?;
-            let f = desc.fields().get(field as usize).ok_or_else(bad)?;
-            let len = (f.kind.size() as usize).saturating_mul(f.count as usize);
+            // The value a publish would take (the field's size and kind, the row's rules), from no later than now.
+            self.check_feed_value(id, c, field, &r.value).map_err(|_| invalid_field(c, u32::from(field)))?;
             let now = (cx.frame, if self.input_seq.0 == cx.frame { self.input_seq.1 } else { 0 });
-            if r.value.len() != len || (r.frame, r.index) > now {
-                return Err(bad());
+            if (r.frame, r.index) > now {
+                return Err(invalid_field(c, u32::from(field)));
             }
         }
         let key = FeedKey { object: id, component: c, field, member };
@@ -1640,6 +1635,9 @@ impl World {
         Ok(())
     }
 
+    /// `SetFieldMode` (logic.md 7.4; @world-model): an eligible field (Q-A4), a selector that reads its
+    /// kind, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
+    /// decoupled drops the field's published values on the object, since nothing reads them any more.
     fn op_set_field_mode(
         &mut self,
         cx: &mut Cx,

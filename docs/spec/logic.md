@@ -1411,7 +1411,8 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
     not input limits, and the mode is read at apply, so a late edit re-run after a mode change follows the new mode.
   - Its inverse is `RestoreFeed { id, component, field, member, row }` (tag 15): the editor's own feed row back as it
     was, or removed. Only `member`'s own entry applies it (`NoPermission` otherwise), so no one sets another's input,
-    and only with a row from no later than now.
+    and only with a value a publish would take and a row from no later than now. An undo of another member's hand
+    edit is therefore refused whole, an admin's included.
   - `SetRow` writes a whole row as the shared value, as before; a hand edit of one field is a `SetField`.
 - **`SetFieldMode { id, component, field, mode }`** (pe-world `edit.rs`, tag 12) writes or removes an object row.
   The mode is decoupled with a selector, desynchronized (locked), or `None`. `None` removes the object row, so the

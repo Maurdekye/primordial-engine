@@ -574,6 +574,23 @@ impl World {
         if self.mode_of(object, component, field).is_none_or(|m| m.mode != Mode::Decoupled) {
             return Err(invalid());
         }
+        self.check_feed_value(object, component, field, &value)?;
+        let key = FeedKey { object, component, field, member: author };
+        Arc::make_mut(&mut self.per_player).feed.insert(key, FeedValue { value, frame, index });
+        Ok(())
+    }
+
+    /// Whether `value` may be a member's value of field `field` of `component` on `object` (logic.md 7.4): the field's
+    /// size, valid for its kind, and keeping the row's own rules, checked on the object's row with the value patched
+    /// in, as an edit of the row would be (a non-finite float, a bool byte of 2 and a spot angle past pi/2 are
+    /// refused). A publish and a `RestoreFeed` both check it.
+    pub(crate) fn check_feed_value(
+        &self,
+        object: ObjectId,
+        component: pe_sim::ComponentId,
+        field: u16,
+        value: &[u8],
+    ) -> Result<(), Reason> {
         let desc = self.store.registry().get(component).ok_or_else(invalid)?;
         let f = desc.fields().get(field as usize).ok_or_else(invalid)?;
         let len = (f.kind.size() as usize).saturating_mul(f.count as usize);
@@ -581,13 +598,11 @@ impl World {
             return Err(invalid());
         }
         let mut row = self.store.get_raw(component, object).ok_or_else(invalid)?.to_vec();
-        row.get_mut(f.offset as usize..f.offset as usize + len).ok_or_else(invalid)?.copy_from_slice(&value);
+        row.get_mut(f.offset as usize..f.offset as usize + len).ok_or_else(invalid)?.copy_from_slice(value);
         // The row's own rules, as an edit of it would be checked: a published spot angle past pi/2 is refused.
         if desc.invalid_field(&row).is_some() || crate::apply::row_rules(component, &row).is_err() {
             return Err(invalid());
         }
-        let key = FeedKey { object, component, field, member: author };
-        Arc::make_mut(&mut self.per_player).feed.insert(key, FeedValue { value, frame, index });
         Ok(())
     }
 

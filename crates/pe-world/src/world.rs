@@ -178,7 +178,8 @@ pub struct World {
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
     /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
-    /// its frame's applied order (logic.md 7.4). Not state: a frame is always applied from its start. Keeping it out
+    /// its frame's applied order (logic.md 7.4); an edit that turns into its author's publish takes the next one too.
+    /// Not state: a frame is always applied from its start. Keeping it out
     /// of the root is sound only because a save is a whole `World` clone at a frame boundary (`PeWorld::save`) and an
     /// imported world's (0, 0) behaves like any earlier frame; a save made field by field must keep it.
     pub(crate) input_seq: (Frame, u32),
