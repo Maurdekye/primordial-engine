@@ -49,6 +49,9 @@ pub struct CoalesceStats {
     pub urgent: u64,
     /// Held frames raised to the final cut's.
     pub clamped: u64,
+    /// (S2 v1.15) Held frames below the final cut's let go where they are: an entry there that the final cut doesn't
+    /// include (pending) would be lost to a raise, since the floor's state lacks it.
+    pub unclamped: u64,
     /// Held changes let go early by this member's own grasp edge ([`Coalesce::flush`]).
     pub flushed: u64,
 }
@@ -143,10 +146,19 @@ impl Coalesce {
             }
         }
         let held = held.map(|f| match source.final_cut() {
-            Some(c) if f < c.cut.at.frame => {
-                self.stats.clamped += 1;
-                c.cut.at.frame
-            }
+            // With a history below the floor (S2 v1.15, @diverge-eng's rule), raise only when the final cut includes
+            // every entry from `f` up to its frame: then the floor's state holds them all. Otherwise let go at the
+            // lowest frame with one it doesn't include, for the replica's re-run.
+            Some(c) if f < c.cut.at.frame => match source.horizon().and_then(|_| not_included(source, &c.cut, f)) {
+                Some(g) => {
+                    self.stats.unclamped += 1;
+                    g
+                }
+                None => {
+                    self.stats.clamped += 1;
+                    c.cut.at.frame
+                }
+            },
             _ => f,
         });
         match (urgent, held) {
@@ -154,6 +166,15 @@ impl Coalesce {
             (a, b) => a.or(b),
         }
     }
+}
+
+/// The lowest frame in `from..cut`'s frame holding an entry `cut` doesn't include, or one no longer kept (nothing
+/// proves it included). `None` when the cut includes everything there.
+fn not_included(source: &dyn EntrySource, cut: &Cut, from: Frame) -> Option<Frame> {
+    (from.0..cut.at.frame.0).map(Frame).find(|&f| match source.entries_at(f) {
+        Some(v) => v.iter().any(|e| !cut.includes(&e.entry.chain, e.entry.seq)),
+        None => true,
+    })
 }
 
 /// Whether every entry stepped in `from..to` is a pose that changes no grip and no jump.
@@ -256,6 +277,16 @@ impl EntrySource for Coalesced<'_> {
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
         self.inner.void_reason(entry)
     }
+    // The history below the floor (S2 v1.15): forwarded, or the replica would see the provided defaults.
+    fn horizon(&self) -> Option<Frame> {
+        self.inner.horizon()
+    }
+    fn keep_from(&mut self, tail: Frame) {
+        self.inner.keep_from(tail)
+    }
+    fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.inner.entries_spilled(frame)
+    }
     fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
         self.inner.arrived_at(entry)
     }
@@ -276,6 +307,7 @@ mod tests {
     struct Src {
         frames: BTreeMap<u64, Vec<SignedEntry>>,
         fin: Option<FinalCut>,
+        horizon: Option<Frame>,
     }
 
     impl EntrySource for Src {
@@ -291,6 +323,9 @@ mod tests {
         fn keep_final_from(&mut self, _: Frame, _: Frame) {}
         fn take_changed_from(&mut self) -> Option<Frame> {
             None
+        }
+        fn horizon(&self) -> Option<Frame> {
+            self.horizon
         }
     }
 
@@ -343,7 +378,7 @@ mod tests {
             assert_eq!(at(&mut c, ms, Some(53 + (ms as u64 - 110) / 10), 70, &src), None, "{ms} ms");
         }
         assert_eq!(at(&mut c, 210, Some(60), 70, &src), Some(Frame(53)));
-        assert_eq!(c.stats, CoalesceStats { held: 13, released: 2, urgent: 0, clamped: 0, flushed: 0 });
+        assert_eq!(c.stats, CoalesceStats { held: 13, released: 2, urgent: 0, clamped: 0, unclamped: 0, flushed: 0 });
         // A change at or past the stepped frame is no rollback: dropped, and it lets nothing held go.
         assert_eq!(at(&mut c, 220, Some(68), 71, &src), None);
         assert_eq!(at(&mut c, 230, Some(71), 71, &src), None);
@@ -414,6 +449,43 @@ mod tests {
         // A source's own urgent change below the final cut passes as it is: the replica judges that one.
         let edge = Src { fin: Some(final_at(43)), ..poses(&keys, 0..100, 42) };
         assert_eq!(c.filter(Some(Frame(41)), Frame(48), &edge), Some(Frame(41)));
+    }
+
+    /// A final cut at `frame` that includes member 1's chain up to `seq`.
+    fn final_including(frame: u64, src: &Src, seq: u64) -> FinalCut {
+        let mut fc = final_at(frame);
+        let e = src.frames.values().flatten().find(|e| e.entry.seq == seq).expect("an entry at that seq");
+        fc.cut.heads =
+            vec![pe_seams::agree::ChainHead { author: e.entry.author, chain: e.entry.chain, seq, entry: e.id() }];
+        fc
+    }
+
+    #[test]
+    fn a_pending_pose_below_the_final_cut_is_let_go_where_it_is() {
+        // S2 v1.15 (@diverge-eng's rule): with a history horizon, a held change below the final cut's frame is raised
+        // to the cut's frame only when the cut includes every entry from it up; a pending one (stamped below the
+        // final frame, not in the cut) is let go at its own frame, or it would be lost.
+        let keys = TestKeys::new(5, 2);
+        let mut src = poses(&keys, 0..100, u64::MAX);
+        src.horizon = Some(Frame(10));
+        // Member 1's poses are seqs 1.. at frames 0..; the cut at 43 includes seqs up to 39 (frames 0..=38): the poses
+        // at 39..43 are pending.
+        src.fin = Some(final_including(43, &src, 39));
+        let mut c = Coalesce::default();
+        assert_eq!(at(&mut c, 0, Some(36), 46, &src), None);
+        assert_eq!(at(&mut c, 100, None, 48, &src), Some(Frame(39)), "let go at the first pending pose");
+        assert_eq!((c.stats.clamped, c.stats.unclamped), (0, 1));
+        // A cut that includes every pose below it: raised as before.
+        src.fin = Some(final_including(43, &src, 43));
+        assert_eq!(at(&mut c, 200, Some(36), 50, &src), None);
+        assert_eq!(at(&mut c, 300, None, 51, &src), Some(Frame(43)));
+        assert_eq!((c.stats.clamped, c.stats.unclamped), (1, 1));
+        // With no horizon (a source with no history below its floor): raised as before.
+        src.horizon = None;
+        src.fin = Some(final_including(43, &src, 39));
+        assert_eq!(at(&mut c, 400, Some(36), 52, &src), None);
+        assert_eq!(at(&mut c, 500, None, 53, &src), Some(Frame(43)));
+        assert_eq!((c.stats.clamped, c.stats.unclamped), (2, 1));
     }
 
     #[test]

@@ -223,20 +223,12 @@ fn two_members_leave_in_one_cut_at_6() {
 }
 
 #[test]
-fn a_late_author_is_voided_at_the_same_cut_everywhere_at_7() {
+fn a_late_author_is_final_at_the_same_cut_everywhere_at_7() {
     let mut s = Sim::new(7, 75);
     s.stamp_lag[6] = 60;
     s.run(4_000);
     s.assert_same_final_log();
-    let v0 = s.voids(0);
-    assert!(!v0.is_empty(), "the lagging author's entries should be void as late");
-    assert!(v0.iter().all(|v| v.1 == VoidReason::Late));
-    for i in 1..7 {
-        let vi = s.voids(i);
-        let common = v0.len().min(vi.len());
-        assert!(common > 0, "member {i} decided no void");
-        assert_eq!(v0[..common], vi[..common], "member {i} decided a void differently");
-    }
+    late_author_final_alike(&s, 6);
 }
 
 #[test]

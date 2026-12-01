@@ -206,21 +206,36 @@ pub enum GroupSel {
 /// in tests.
 pub trait EntrySource {
     /// The newest final cut whose entries this member holds in full, once there is one: the replica's floor follows
-    /// it, and nothing at or below its frame changes again. It can lag the line's newest final cut
-    /// ([`crate::AgreeEvent::CutFinal`]): a member that was not among a cut's voters may learn the cut is final while
-    /// some of its entries are still on their way. Those entries then arrive as changes below the line's final frame
-    /// ([`EntrySource::take_changed_from`]), and the replica re-simulates them, down to its own floor. S3 reports a
-    /// cut here only once this member holds every entry it names, void ones included ([`crate::agree`],
-    /// "Dissemination before finality" and "No cut without its entries").
+    /// it. It can lag the line's newest final cut ([`crate::AgreeEvent::CutFinal`]): a member that was not among a
+    /// cut's voters may learn the cut is final while some of its entries are still on their way. S3 reports a cut
+    /// here only once this member holds every entry it names, void ones included ([`crate::agree`], "Dissemination
+    /// before finality" and "No cut without its entries").
+    ///
+    /// (S2 v1.15; v0.1.3 design note 2.3.) Frames at or below it can still change: an entry stamped below the final
+    /// frame that no final cut includes yet is pending, and applied at its stamp ([`EntrySource::entries_at`]), so its
+    /// arrival, or a later void of it, changes those frames ([`EntrySource::take_changed_from`]). Only frames below
+    /// [`EntrySource::horizon`] never change again.
     fn final_cut(&self) -> Option<&FinalCut>;
-    /// The entries to simulate at `frame`, in agreed order: final ones, then the predicted rest. Entries voided by a
-    /// final cut are absent, and so are pending ones: stamped below the final cut's frame, and in no final cut yet
-    /// (S3 v1.1). `None` when `frame` is below [`EntrySource::kept_from`]: its entries are no longer kept, which is
-    /// never the same as a frame kept and empty, `Some(&[])` (S3 v1.2).
+    /// The entries to simulate at `frame`: exactly what a step at `frame` applies, world-refused ones included (a
+    /// refusal is the world's verdict, taken in the step). (S2 v1.15; v0.1.3 design note 2.3 and 5.) Every entry held
+    /// here and stamped at `frame` is in, final, predicted or pending alike (pending: stamped below the final cut's
+    /// frame and in no final cut yet), along each chain's linked prefix: an entry past a hole or a fork in its chain
+    /// waits until the chain links to it. Absent are entries a final cut voided ([`EntrySource::void_reason`]:
+    /// back-stamped, a fork, or a membership rule's no effect), entries stamped below their author's admission frame
+    /// (void at their cut whatever comes, S3 v1.20), and entries S3 rejected (they are not their claimed author's). The order is a function of the frame's set alone,
+    /// never of what is final here: two members holding the same entries at `frame` return them in the same order
+    /// (pe-agree: its tie order, seeded by the line; a source serves one line, so a line switch is a new source and a
+    /// new history). An entry in it that is voided later (filling a hole reveals it back-stamped,
+    /// say) leaves as a change at its stamp.
+    ///
+    /// `None` when `frame` is below [`EntrySource::kept_from`]: its entries are no longer kept in memory, which is
+    /// never the same as a frame kept and empty, `Some(&[])` (S3 v1.2). Below it, [`EntrySource::entries_spilled`].
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]>;
     /// The entries to simulate at `frame` for a root at `cut`, or for a replay to it: exactly what the final log
-    /// would hold at `frame` were `cut` final, with the same entries, the same verdicts (late, back-stamped, forks)
-    /// and the same order (S3 v1.4; @coordinator-opus, after @harness-eng's pipelined-void repro).
+    /// would hold at `frame` were `cut` final, with the same entries, the same verdicts (back-stamped, forks,
+    /// membership rules) and the same order as [`EntrySource::entries_at`] (S3 v1.4; @coordinator-opus, after
+    /// @harness-eng's pipelined-void repro). (S2 v1.15) Below the cut's frame, that is every entry the cut includes,
+    /// at any depth: one stamped below the final frame and first included by `cut` is in, at its stamp.
     /// It is a function of the cut and its ancestry only: for a cut whose parent is not final yet it applies the
     /// verdicts that parent will reach, and two cuts at one height each get their own answer. Nothing in it is
     /// local state about cuts in flight. `cut` is a final cut or one from [`crate::Agreement::wants_roots`]; at or
@@ -252,7 +267,10 @@ pub trait EntrySource {
     /// member that stays diverged pins only its own memory, and only for a bounded time. Before the first call, both
     /// are frame 0.
     fn keep_final_from(&mut self, cv: Frame, floor: Frame);
-    /// The earliest frame whose entries changed since the last call, if any.
+    /// The earliest frame whose entries changed since the last call, if any. (S2 v1.15) At any depth: below the final
+    /// frame, below the replica's floor, and below [`EntrySource::horizon`] too (the last resort: a bug, or a chain
+    /// this member wrongly took as gap-free). The replica routes it: ordinary rollback at or above its floor, a
+    /// background re-run below it, and its last resort below its tail.
     fn take_changed_from(&mut self) -> Option<Frame>;
     /// The history horizon (v0.1.3 design note 2.3), in the replica's terms, where a state at frame `k` has stepped
     /// the frames below `k`: every entry with an effect stamped below `h` is already known here, so a state at a frame
@@ -260,6 +278,14 @@ pub trait EntrySource {
     /// the final cut changes, and the replica keeps no history below its floor. It should never go back; a replica
     /// clamps to the largest it has been given and counts each lower one. A source may give `None` until it knows:
     /// the replica keeps the world's first state whatever the horizon.
+    ///
+    /// (S2 v1.15; pe-agree.) `h` is the minimum, over every present member and every chain of each, of `H_a`: the
+    /// stamp of the author's highest entry held here with no hole below it (not one more: the author may stamp another
+    /// entry at that frame), raised to the next-stamp frame of the author's latest signed head announcement once that
+    /// announcement names the same entry (from P2-3, which adds the announcements; until then an idle author holds `h`
+    /// at its last stamp). A member admitted at a reconfiguring cut counts from that cut's frame until
+    /// its chain says more; its entries stamped before its admission have no effect. A high seq that arrives first
+    /// never moves `H_a` past the hole below it. `None` until every present chain has an entry or an announcement.
     fn horizon(&self) -> Option<Frame> {
         None
     }
@@ -273,13 +299,22 @@ pub trait EntrySource {
     }
     /// S3's verdict on an entry a final cut it has reported voided: [`crate::AgreeEvent::Voided`]'s reason. The
     /// replica's [`Outcome::Dropped`] record copies it, so every honest member gives one entry the same reason (S2
-    /// v1.5; @design-reviewer's Medium on f13cd045). `None` for an entry no final cut has voided (yet): a pending one
-    /// reads `Late`, which is how S3 voids it once a later cut includes it, since judge tests late first and its
-    /// stamp is then below that cut's previous final frame. A source that never voids keeps this default. A source
-    /// that voids keeps each reason at least as long as it keeps the entry's frame ([`EntrySource::kept_from`]), so
-    /// a replica that re-steps the frame reads the same reason (@design-reviewer's nit on 00c27528; S2 v1.6).
+    /// v1.5; @design-reviewer's Medium on f13cd045). `None` for an entry no final cut has voided (yet). (S2 v1.15)
+    /// Never [`crate::agree::VoidReason::Late`] from pe-agree: a pending entry is applied at its stamp, and answers
+    /// `None`. A source that never voids keeps this default. A source that voids keeps each reason at least as long as
+    /// it keeps the entry's frame ([`EntrySource::kept_from`]), so a replica that re-steps the frame reads the same
+    /// reason (@design-reviewer's nit on 00c27528; S2 v1.6).
     fn void_reason(&self, entry: &EntryRef) -> Option<VoidReason> {
         let _ = entry;
+        None
+    }
+    /// (S2 v1.15; v0.1.3 design note 2.3, the last resort.) The entries at `frame` below [`EntrySource::kept_from`],
+    /// from the entry log kept on disk since the world's start: the set and order [`EntrySource::entries_at`] would
+    /// give, owned because they are read from disk. `None` when the source keeps no log there, the default, which
+    /// the replica treats as a failure of the job that asked, never as an empty frame. Read only for a re-run below
+    /// the replica's tail, a bounded number of frames per tick.
+    fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        let _ = frame;
         None
     }
     /// When an entry arrived on this machine, if it came from the network: for "play a new effect only if its cause

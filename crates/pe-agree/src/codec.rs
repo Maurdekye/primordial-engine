@@ -302,8 +302,8 @@ impl W {
 const START_TAG: &[u8] = b"pe.agree.start";
 /// 2 (S3 v1.14): the keys awaiting departure follow `final_high`. 3 (S3 v1.16): the non-voters. 4 (S3 v1.17): the
 /// merge records (checkpoints, the running byte count at E, the accepted packages). 5 (S3 v1.19): the landing rules'
-/// state (grid cuts, the landing queue, the previous verdict).
-const START_VERSION: u8 = 5;
+/// state (grid cuts, the landing queue, the previous verdict). 6 (S3 v1.20): each member's latest admission.
+const START_VERSION: u8 = 6;
 
 /// A joiner's start record ([`crate::epoch::EpochStart`]): tag, version, the epoch, the certificate (count, then each
 /// block as a proposal encodes it, and its certificate), the members, the governance state, the head entries and the
@@ -367,6 +367,12 @@ pub fn encode_start(s: &crate::epoch::EpochStart) -> Vec<u8> {
         w.u64(f.0);
     }
     w.landings(&s.landings);
+    assert!(s.admitted.len() <= MAX_SIGNERS, "{} admissions, over MAX_SIGNERS", s.admitted.len());
+    w.u32(s.admitted.len() as u32);
+    for (k, f) in &s.admitted {
+        w.b32(&k.0);
+        w.u64(f.0);
+    }
     w.0
 }
 
@@ -430,6 +436,11 @@ pub fn decode_start(bytes: &[u8]) -> Result<crate::epoch::EpochStart, DecodeErro
         merged.push((PackageId(r.hash()?), r.hash()?, Frame(r.u64()?)));
     }
     let landings = r.landings()?;
+    let n = r.count(MAX_SIGNERS)?;
+    let mut admitted = Vec::with_capacity(n);
+    for _ in 0..n {
+        admitted.push((MemberKey(r.b32()?), Frame(r.u64()?)));
+    }
     // Sorted, distinct, members only, and at least one voter left: else no core could run. Rows by height, packages
     // by id.
     if !r.0.is_empty()
@@ -438,6 +449,8 @@ pub fn decode_start(bytes: &[u8]) -> Result<crate::epoch::EpochStart, DecodeErro
         || non_voters.windows(2).any(|w| w[0] >= w[1])
         || non_voters.iter().any(|k| !members.contains(k))
         || non_voters.len() >= members.len()
+        || admitted.windows(2).any(|w| w[0].0 >= w[1].0)
+        || admitted.iter().any(|(k, _)| !members.contains(k))
     {
         return Err(DecodeError);
     }
@@ -454,6 +467,7 @@ pub fn decode_start(bytes: &[u8]) -> Result<crate::epoch::EpochStart, DecodeErro
         total,
         merged,
         landings,
+        admitted,
     })
 }
 
@@ -923,6 +937,7 @@ mod tests {
             total: 900,
             merged: vec![(PackageId(Hash::of("p", b"")), Hash::of("s", b""), Frame(60))],
             landings: start_landings(),
+            admitted: Vec::new(),
         }
     }
 
@@ -977,6 +992,21 @@ mod tests {
         // Unsorted, not a member, or no voter left.
         for bad in [vec![c, b], vec![MemberKey([9; 32])], vec![a, b, c]] {
             s.non_voters = bad;
+            assert_eq!(decode_start(&encode_start(&s)), Err(DecodeError));
+        }
+    }
+
+    /// Start v6: each member's latest admission frame round-trips; an unsorted set or a non-member is refused.
+    #[test]
+    fn a_start_record_keeps_its_admissions_and_refuses_a_bad_set() {
+        let (a, b, c) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let mut s = start_awaiting(0);
+        s.members = vec![a, b, c];
+        let good = vec![(b, Frame(60)), (c, Frame(120))];
+        s.admitted = good.clone();
+        assert_eq!(decode_start(&encode_start(&s)).unwrap().admitted, good);
+        for bad in [vec![good[1], good[0]], vec![(MemberKey([9; 32]), Frame(60))]] {
+            s.admitted = bad;
             assert_eq!(decode_start(&encode_start(&s)), Err(DecodeError));
         }
     }

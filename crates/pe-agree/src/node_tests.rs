@@ -594,6 +594,7 @@ impl Sim {
             let e = self.builders[i].next_unsigned(Class::Input, stamp, Bytes::from(vec![i as u8; 8]));
             if let Ok(s) = self.nodes[i].submit(e) {
                 self.submitted[i].push(s.id());
+                self.submitted_at[i].push(stamp);
             } else {
                 // Refused locally (too late): the builder's chain moved on without it, so start a fresh chain.
                 self.builders[i] = EntryBuilder::new(&self.keys, i);
@@ -821,14 +822,20 @@ impl Sim {
         self.nodes[i].final_cut().map_or(Frame(0), |c| c.cut.at.frame)
     }
 
-    /// The final log every member reports agrees, frame by frame, below the lowest final frame.
+    /// The final log every member reports agrees, frame by frame, below the lowest final frame: each member's log of
+    /// the lowest member's final cut (`entries_at` also serves pending entries, which members may hold differently).
     fn assert_same_final_log(&self) -> usize {
-        let low = (0..self.nodes.len()).map(|i| self.final_frame(i)).min().unwrap();
+        let lowest = (0..self.nodes.len()).min_by_key(|&i| self.final_frame(i)).unwrap();
+        let Some(cut) = self.nodes[lowest].final_cut().map(|c| c.cut.clone()) else { return 0 };
+        let low = cut.at.frame;
+        let log = |i: usize, f: u64| {
+            self.nodes[i].entries_for_cut(&cut, Frame(f)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>())
+        };
         let mut count = 0;
         for f in 0..low.0 {
-            let a = self.nodes[0].entries_at(Frame(f)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>());
+            let a = log(0, f);
             for i in 1..self.nodes.len() {
-                let b = self.nodes[i].entries_at(Frame(f)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>());
+                let b = log(i, f);
                 assert_eq!(a, b, "members 0 and {i} differ at frame {f}");
             }
             count += a.map_or(0, |v| v.len());
@@ -836,7 +843,9 @@ impl Sim {
         count
     }
 
-    /// Every cut a member rooted that became final: what it answered for the root is exactly the final log there.
+    /// Every cut a member rooted that became final: what it answered for the root is exactly that cut's final log
+    /// there (`entries_for_cut` on the final cut: a later cut may make more final below its frame, and `entries_at`
+    /// also serves pending entries).
     /// Returns how many rooted cuts were checked and how many entries they voided below their own frame.
     fn assert_roots_match_the_final_log(&self) -> (usize, usize) {
         let (mut checked, mut voided) = (0, 0);
@@ -851,7 +860,7 @@ impl Sim {
                 }
                 checked += 1;
                 for (f, ids) in answer {
-                    let Some(fin) = self.nodes[i].entries_at(*f) else { continue };
+                    let Some(fin) = self.nodes[i].entries_for_cut(cut, *f) else { continue };
                     let fin: Vec<EntryRef> = fin.iter().map(|e| e.id()).collect();
                     assert_eq!(*ids, fin, "member {i}: root of {:?} at frame {f:?} differs from the final log", cut.at);
                 }
@@ -870,6 +879,29 @@ impl Sim {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The submitted entries member `i` made final below the frame of its previous final cut, with the final cut that
+    /// made each final, in submission order per author. A cut had passed each one's stamp before any final cut
+    /// included it: before S3 v1.20 each was void as `Late`; now each is final at its stamp (a deep change for the
+    /// replica). The waits and caps that kept cuts from passing a backlog are measured by this.
+    fn passed(&self, i: usize) -> Vec<(EntryRef, CutRef)> {
+        let finals: BTreeMap<u64, CutRef> = self.events[i]
+            .iter()
+            .filter_map(|e| if let AgreeEvent::CutFinal { cut, .. } = e { Some((cut.height, *cut)) } else { None })
+            .collect();
+        let mut out = Vec::new();
+        for a in 0..self.nodes.len() {
+            for (id, f) in self.submitted[a].iter().zip(&self.submitted_at[a]) {
+                let Some(h) = self.nodes[i].final_height(id) else { continue };
+                let Some(at) = finals.get(&h) else { continue };
+                let prev = finals.range(..h).next_back().map_or(Frame(0), |(_, c)| c.frame);
+                if *f < prev {
+                    out.push((*id, *at));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -896,20 +928,30 @@ fn two_members_agree_on_the_final_log() {
 }
 
 #[test]
-fn a_late_author_is_voided_at_the_same_cut_everywhere() {
-    // Member 3 stamps its entries 60 frames (1 s) in the past: once a final cut's frame has passed a stamp, an entry
-    // first included by a later cut is late. Every member names the same deciding cut for each void.
+fn a_late_author_is_final_at_the_same_cut_everywhere() {
+    // Member 3 stamps its entries 60 frames (1 s) in the past: a final cut's frame passes each stamp before a cut
+    // includes it. Before S3 v1.20 each was void as late; now each is final at its stamp, made final by the same cut at
+    // every member, and nothing is voided.
     let mut s = Sim::new(4, 5);
     s.stamp_lag[3] = 60;
     s.run(4_000);
     s.assert_same_final_log();
-    let v0 = s.voids(0);
-    assert!(!v0.is_empty(), "the lagging author's entries should be void as late");
-    assert!(v0.iter().all(|v| v.1 == VoidReason::Late));
-    for i in 1..4 {
-        let vi = s.voids(i);
-        let common = v0.len().min(vi.len());
-        assert_eq!(v0[..common], vi[..common], "member {i} decided a void differently");
+    late_author_final_alike(&s, 3);
+}
+
+/// Every member made the same of `author`'s entries final below an earlier final frame, each by the same cut, and none
+/// of anyone's entries are void.
+fn late_author_final_alike(s: &Sim, author: usize) {
+    let theirs = &s.submitted[author];
+    let p0 = s.passed(0);
+    assert!(!p0.is_empty(), "the lagging author's entries should be final below an earlier final frame");
+    assert!(p0.iter().all(|p| theirs.contains(&p.0)), "only the lagging author's entries are passed: {p0:?}");
+    for i in 0..s.nodes.len() {
+        assert_eq!(s.voids(i), Vec::new(), "member {i} voided entries");
+        let pi = s.passed(i);
+        let common = p0.len().min(pi.len());
+        assert!(common > 0, "member {i} made none of them final");
+        assert_eq!(p0[..common], pi[..common], "member {i} made one final at another cut");
     }
 }
 
@@ -1010,21 +1052,23 @@ fn no_signature_check_holds_a_forged_entry() {
 }
 
 #[test]
-fn a_leader_naming_its_present_voids_honest_entries_in_flight() {
-    // The regression case behind cut_lag_s (coordinator): with no lag, entries still in flight when a
-    // cut passes their stamp are late. With the default (adaptive) lag, the same run voids nothing. The no-lag half
-    // also needs F3 S2's progress cap off: the q-th member's stepped frame reaches the leader a link delay late, which
-    // is itself a lag.
+fn a_leader_naming_its_present_passes_honest_entries_in_flight() {
+    // The regression case behind cut_lag_s (coordinator): with no lag, cuts pass the stamps of entries still in
+    // flight, so they are final only below an earlier final frame (void as late before S3 v1.20; now a deep change
+    // for the replica). With the default (adaptive) lag, the same run passes none. The no-lag half also needs F3 S2's
+    // progress cap off: the q-th member's stepped frame reaches the leader a link delay late, which is itself a lag.
     #[cfg(feature = "mutants")]
     {
         let mut s = Sim::with(4, 1, no_lag_no_progress_cap);
         s.run(4_000);
         s.assert_same_final_log();
-        assert!(!s.voids(0).is_empty(), "with no lag, in-flight honest entries should be late");
+        assert!(!s.passed(0).is_empty(), "with no lag, cuts should pass in-flight honest entries");
+        assert_eq!(s.voids(0), Vec::new(), "nothing is void as late");
     }
     let mut s = Sim::new(4, 1);
     s.run(4_000);
     assert!(s.voids(0).is_empty(), "{:?}", s.voids(0));
+    assert!(s.passed(0).is_empty(), "{:?}", s.passed(0));
 }
 
 /// No cut lag and no progress cap (F3 S2): the leader names its present, so entries in flight when a cut passes their
@@ -1044,14 +1088,18 @@ fn no_lag_no_progress_cap(c: &mut NodeConfig) {
 #[test]
 fn void_reason_answers_each_final_void() {
     // S2's `void_reason` (S2 v1.6; P15 in the harness reads it): every entry a final cut voided answers with the
-    // reason the Voided event gave, on every member, and an effective entry answers None. It needs voids, so it runs
-    // with no lag and no progress cap (F3 S2).
+    // reason the Voided event gave, on every member, and an effective entry answers None. It runs with no lag and no
+    // progress cap (F3 S2), so cuts pass entries in flight: each of those answers None too (S2 v1.15: never `Late`).
+    // The voids with a reason are the governance fold's (`void_reason` is checked there too).
     let mut s = Sim::with(4, 1, no_lag_no_progress_cap);
     s.run(4_000);
     for i in 0..4 {
-        let voids = s.voids(i);
-        assert!(!voids.is_empty(), "member {i}: with no lag, in-flight honest entries should be late");
-        for (entry, reason, _) in &voids {
+        let passed = s.passed(i);
+        assert!(!passed.is_empty(), "member {i}: with no lag, cuts should pass in-flight honest entries");
+        for (entry, _) in &passed {
+            assert_eq!(EntrySource::void_reason(&s.nodes[i], entry), None, "member {i}: a passed entry");
+        }
+        for (entry, reason, _) in &s.voids(i) {
             assert_eq!(EntrySource::void_reason(&s.nodes[i], entry), Some(*reason), "member {i}");
         }
         let f = s.final_frame(i);
@@ -2042,9 +2090,9 @@ fn an_abandoned_cuts_replacement_applies_an_entry_below_its_frame() {
             })
             .collect();
         assert!(!below.is_empty(), "seed {seed}: no held entry below A's frame {:?} became final", a.at.frame);
-        // Held entries stamped below the parent of the cut that first includes them are rightly late; none is
-        // voided otherwise.
-        assert!(s.voids(0).iter().filter(|v| held.contains(&v.0)).all(|v| v.1 == VoidReason::Late));
+        // Held entries stamped below the parent of the cut that first includes them are final at their stamps there
+        // (S3 v1.20; they were void as late before); none is voided.
+        assert!(!s.voids(0).iter().any(|v| held.contains(&v.0)), "seed {seed}: a held entry was voided");
         // Every member rooted the replacement, so its root over those entries was checked against the final log.
         for i in 0..3 {
             assert!(s.rooted[i].iter().any(|r| r.0.at == fin), "seed {seed}: member {i} never rooted the replacement");
@@ -2164,7 +2212,7 @@ fn a_stall_of_25_s_drops_an_honest_authors_overflow_without_blame() {
     }
     s.assert_same_final_log();
     let low = (0..2).map(|i| s.final_frame(i)).min().unwrap();
-    let late = s.voids(1).iter().filter(|v| v.1 == VoidReason::Late).count();
+    let late = s.passed(1).len();
     eprintln!("member 1: {drops} stall drops in the stall; final {low:?}; {late} entries void as late");
     assert!(drops > 0, "member 1's queue never overflowed: the test doesn't bite");
     assert!(low.0 > 45 * 60, "finality didn't resume: {low:?}");
@@ -2325,7 +2373,7 @@ fn a_25_second_outage_at_the_hand_floor_voids_nothing_and_blames_no_one() {
     // the rest waited 2,150 ms, none void. This sim has no replica, so it can't show the receiver falling behind
     // re-simulating a token-paced flush (@engine-architect's k8-inproc does).
     let (s, waited) = outage_flush_run(25_000, 72);
-    let late = s.voids(1).iter().filter(|v| v.1 == VoidReason::Late && s.submitted[0].contains(&v.0)).count();
+    let late = s.passed(1).iter().filter(|v| s.submitted[0].contains(&v.0)).count();
     eprintln!(
         "25 s outage: member 1 admitted {} on the allowance, {} stall drops; waited {waited} ms; {late} of member 0's entries void as late",
         s.nodes[1].outage_admitted(),
@@ -2400,7 +2448,7 @@ fn at_the_default_pending_cap_a_member_12_s_behind_defers_none_of_the_others_ent
     // (12 s at 120 a second, about 1,440): past the four seconds' 1,020, at which member 1 deferred them (the run
     // above), and well inside 10,200, so member 1 holds every one as it arrives.
     let (s, _, deferred) = deferral_run_with(12_000, 81, |_| {});
-    let late = s.voids(1).iter().filter(|v| v.1 == VoidReason::Late && s.submitted[0].contains(&v.0)).count();
+    let late = s.passed(1).iter().filter(|v| s.submitted[0].contains(&v.0)).count();
     eprintln!(
         "default cap, member 1 12 s behind: deferred up to {deferred} of member 0's entries; {late} void as late"
     );
@@ -2648,7 +2696,8 @@ fn outage_run_with(n: u32, dark_ms: i64, run_ms: i64, seed: u64, f: impl Fn(&mut
     (s, from, until)
 }
 
-/// Late voids at member `i` of entries stamped in [from, until), as (hands, edits).
+/// Entries stamped in [from, until) that member `i` made final below an earlier final frame ([`Sim::passed`]), as
+/// (hands, edits). Before S3 v1.20 these were the Late voids; the outage rules exist to keep them at none.
 fn outage_voids(s: &Sim, i: usize, from: Frame, until: Frame) -> (usize, usize) {
     let edits: Vec<EntryRef> = s.edits.iter().flatten().map(|e| e.0).collect();
     let stamped: Vec<EntryRef> = (0..s.nodes.len())
@@ -2656,8 +2705,7 @@ fn outage_voids(s: &Sim, i: usize, from: Frame, until: Frame) -> (usize, usize) 
         .filter(|(_, f)| **f >= from && **f < until)
         .map(|(e, _)| *e)
         .collect();
-    let late: Vec<EntryRef> =
-        s.voids(i).into_iter().filter(|v| v.1 == VoidReason::Late && stamped.contains(&v.0)).map(|v| v.0).collect();
+    let late: Vec<EntryRef> = s.passed(i).into_iter().filter(|v| stamped.contains(&v.0)).map(|v| v.0).collect();
     let e = late.iter().filter(|v| edits.contains(v)).count();
     (late.len() - e, e)
 }
@@ -2719,7 +2767,8 @@ fn each_side_of_the_outage_rule_alone() {
 
 /// Four members at 120 Hz, two hands a frame and an edit every 10 frames each; what member 3 sends member 0 is lost
 /// for 10 s from 3 s, so member 0 learns of member 3's entries only from the others' heads. Returns the sim and
-/// member 3's Late voids (hands, edits) at member 0 among entries stamped while the link was down.
+/// member 3's entries passed (void as Late before S3 v1.20) at member 0, (hands, edits), among those stamped while the
+/// link was down.
 fn one_link_run(seed: u64, f: impl Fn(&mut NodeConfig)) -> (Sim, (usize, usize)) {
     let mut s = Sim::with(4, seed, f);
     s.clock = Clock(120);
@@ -2739,8 +2788,7 @@ fn one_link_run(seed: u64, f: impl Fn(&mut NodeConfig)) -> (Sim, (usize, usize))
         .filter(|(_, f)| **f >= from && **f < until)
         .map(|(e, _)| *e)
         .collect();
-    let late: Vec<EntryRef> =
-        s.voids(0).into_iter().filter(|v| v.1 == VoidReason::Late && stamped.contains(&v.0)).map(|v| v.0).collect();
+    let late: Vec<EntryRef> = s.passed(0).into_iter().filter(|v| stamped.contains(&v.0)).map(|v| v.0).collect();
     let e = late.iter().filter(|v| edits.contains(v)).count();
     (s, (late.len() - e, e))
 }
@@ -3205,7 +3253,7 @@ fn repeated_stall_run(silence_s: Option<f64>, period: i64, len: i64, who: Option
         }
     }
     s.assert_same_final_log();
-    let late = s.voids(0).iter().filter(|v| matches!(v.1, VoidReason::Late)).count() as i64;
+    let late = s.passed(0).len() as i64;
     let edits: Vec<EntryRef> = s.edits[1].iter().map(|e| e.0).collect();
     let edit_voids = s.voids(0).iter().filter(|v| edits.contains(&v.0)).count() as i64;
     [late, edit_voids, worst, ms(lag_sum / lag_n.max(1)), ms(report), ms(cut_lag as i64)]
@@ -3813,7 +3861,9 @@ impl Sim {
 
     /// Whether `id` is in member `i`'s final log below frame `below`.
     fn is_final(&self, i: usize, id: EntryRef, below: Frame) -> bool {
-        (0..below.0).any(|f| self.nodes[i].entries_at(Frame(f)).is_some_and(|v| v.iter().any(|e| e.id() == id)))
+        let Some(cut) = self.nodes[i].final_cut().map(|c| c.cut.clone()) else { return false };
+        (0..below.0)
+            .any(|f| self.nodes[i].entries_for_cut(&cut, Frame(f)).is_some_and(|v| v.iter().any(|e| e.id() == id)))
     }
 }
 
@@ -4020,6 +4070,20 @@ fn a_start_is_refused_for_another_epoch_a_forged_vote_or_a_key_not_admitted() {
     let mut start = crate::codec::decode_start(&bytes).unwrap();
     start.chain.truncate(1);
     assert!(matches!(join(&crate::codec::encode_start(&start), 0, 1), Err(StartError::Certificate(_))));
+    // Start v6's admission rows (@fable-reviewer's Low on 390fcb0e1): the joiner's own at E's frame, none later.
+    let good = crate::codec::decode_start(&bytes).unwrap();
+    let e_frame = good.e().unwrap().at.frame;
+    assert_eq!(good.admitted, vec![(s.keys.key(1), e_frame)]);
+    let mut start = good.clone();
+    start.admitted[0].1 = Frame(e_frame.0 - 1);
+    assert_eq!(join(&crate::codec::encode_start(&start), 0, 1), Err(StartError::Malformed), "own row not at E");
+    let mut start = good.clone();
+    start.admitted.clear();
+    assert_eq!(join(&crate::codec::encode_start(&start), 0, 1), Err(StartError::Malformed), "own row missing");
+    let mut start = good;
+    start.admitted.push((s.keys.key(0), Frame(e_frame.0 + 1)));
+    start.admitted.sort();
+    assert_eq!(join(&crate::codec::encode_start(&start), 0, 1), Err(StartError::Malformed), "a row after E");
 }
 
 #[test]
@@ -4516,3 +4580,5 @@ mod remove;
 mod silence;
 /// Non-voters (S3 v1.16).
 mod voters;
+// v0.1.3 part 2, P2-1: no entry is late.
+mod stamps;

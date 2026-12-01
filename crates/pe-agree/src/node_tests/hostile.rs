@@ -483,13 +483,17 @@ impl Sim {
         v
     }
 
-    /// The final log the given members report agrees, frame by frame, below their lowest final frame.
+    /// The final log the given members report agrees, frame by frame, below their lowest final frame: each one's log
+    /// of the lowest member's final cut (`entries_at` also serves pending entries, which members may hold differently).
     fn assert_same_final_log_of(&self, who: &[usize]) -> usize {
-        let low = who.iter().map(|&i| self.final_frame(i)).min().unwrap();
+        let lowest = *who.iter().min_by_key(|&&i| self.final_frame(i)).unwrap();
+        let Some(cut) = self.nodes[lowest].final_cut().map(|c| c.cut.clone()) else { return 0 };
+        let low = cut.at.frame;
         let mut count = 0;
         for f in 0..low.0 {
-            let ids =
-                |i: usize| self.nodes[i].entries_at(Frame(f)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>());
+            let ids = |i: usize| {
+                self.nodes[i].entries_for_cut(&cut, Frame(f)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>())
+            };
             let a = ids(who[0]);
             for &i in &who[1..] {
                 assert_eq!(a, ids(i), "members {} and {i} differ at frame {f}", who[0]);

@@ -7848,6 +7848,140 @@ pub(crate) mod tests {
         assert!(seen.largest_lead.iter().any(|&l| l > 12), "{seen:?}");
     }
 
+    /// What one member of [`dark_member_run`] shows at the end (its voids: none since P2-1, 560 as `Late` before).
+    #[derive(Debug)]
+    struct DarkSeen {
+        /// Its published final frame.
+        final_frame: u64,
+        diverged: u64,
+        damaged: u64,
+        rung_failures: u64,
+        voids: usize,
+    }
+
+    /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over
+    /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`.
+    /// What each member shows after `frames` frames.
+    fn dark_member_run(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<DarkSeen> {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        const LINK_NS: i64 = 25_000_000;
+        let ns = |s: f64| (s * 1e9) as i64;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(13, 3);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let k: Vec<MemberKey> = (0..3).map(|i| keys.key(i)).collect();
+        for a in 0..3 {
+            for b in (0..3).filter(|&b| b != a) {
+                hub.delay.lock().expect("the delays").insert((k[a], k[b]), LINK_NS);
+                hub.in_order.lock().expect("the in-order links").insert((k[a], k[b]), 0);
+            }
+        }
+        let w = (ns(dark.0), ns(dark.1));
+        for a in 0..2 {
+            hub.dark.lock().expect("the dark windows").extend([((k[a], k[2]), w), ((k[2], k[a]), w)]);
+        }
+        let mut sims = Vec::new();
+        for i in 0..3 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let mut config = NodeConfig::new(line, members.clone(), genesis);
+            config.keep_s = keep_s;
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_event_log(log.clone())
+                .with_diverge(pe_diverge::Config::default(), None)
+                .expect("pe-diverge");
+            sims.push((sim, slot, log));
+        }
+        for f in 1..=frames {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (sim, _, _) in sims.iter_mut() {
+                sim.tick(now);
+            }
+        }
+        sims.iter()
+            .map(|(sim, slot, log)| {
+                let d = sim.diverge_counters().expect("pe-diverge");
+                let voids =
+                    log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
+                DarkSeen {
+                    final_frame: slot.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0),
+                    diverged: d.diverged,
+                    damaged: d.damaged,
+                    rung_failures: d.rung_failures,
+                    voids,
+                }
+            })
+            .collect()
+    }
+
+    /// What's wrong with a [`dark_member_run`]'s outcome, if anything. Every member's finality should reach the
+    /// present (within the cut lag), with no divergence, no failed rung and no void; only member 2 may be damaged, once
+    /// (more than `keep_s` behind its final cut, it imports at rung 2).
+    fn dark_member_faults(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<String> {
+        let seen = dark_member_run(keep_s, dark, frames);
+        println!("keep_s {keep_s}, dark {dark:?}: {seen:?}");
+        let mut out = Vec::new();
+        for (i, m) in seen.iter().enumerate() {
+            let at = format!("keep_s {keep_s}, dark {dark:?}, member {i}: {m:?}");
+            if m.final_frame + 60 < frames {
+                out.push(format!("{at}: finality didn't reach the present"));
+            }
+            if (m.diverged, m.rung_failures, m.voids) != (0, 0, 0) || m.damaged > u64::from(i == 2) {
+                out.push(format!("{at}: diverged, failed a rung, voided or damaged"));
+            }
+        }
+        out
+    }
+
+    /// @fable-reviewer's M1 on 67e61e31b (P2-1): a member dark for a while, playing on, then back, with every frame
+    /// still kept in memory (`keep_s` 70): 0.5 s, and 8 s (a long background re-run from memory, the case players hit
+    /// most). The gate for P2-1 with pe-app's re-runs (@coordinator-opus, after @fable-reviewer): every member
+    /// finalizes to the present with no divergence.
+    ///
+    /// Red at P2-1 [V, release, measured on 87c0122e2]. Its late entries reach the replica, which pe-app runs without
+    /// re-runs (`with_reruns` is not called; `FaultWorld` isn't `Clone`), so a change below the replica's floor counts
+    /// a fault and isn't acted on. With 0.5 s dark, each member diverges once at the cut after the window (all three
+    /// take the same root there, not the one they voted for it), with 2 failed rungs each; finality goes on. With 8 s
+    /// dark the same: every member reaches frame 1182, each diverged once with 2 failed rungs. On P2-1's
+    /// base df07ac88c (late entries void as `Late`) there's no divergence. With `with_reruns().with_swaps(15)` forced
+    /// on (FaultWorld made `Clone`, not committed), there's no divergence but every member's published final frame
+    /// stops at 204 of 540.
+    #[test]
+    #[ignore = "red until P2-1's late entries are re-run in pe-app: release only"]
+    fn a_member_dark_for_a_while_then_back_finalizes_with_the_others_and_never_diverges() {
+        let mut faults = dark_member_faults(70.0, (3.0, 3.5), 9 * 60);
+        faults.extend(dark_member_faults(70.0, (3.0, 11.0), 20 * 60));
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// The known limit until P2-8 (agreement.md 5; @fable-reviewer's M1 on 67e61e31b): member 2 dark for 8 s with
+    /// `keep_s` 4, playing on, then back. Its dark entries reach the others stamped below what they keep in memory:
+    /// final, and served by nobody until `entries_spilled` (P2-8). Re-runs alone can't pass it; until P2-8, what
+    /// pe-app's re-runs should show here is that member 2 goes to repair (rung 2) rather than hanging.
+    ///
+    /// [V, release, on 87c0122e2] Members 0 and 1 finalize to frame 1182 but diverge once (2 failed rungs); member 2's
+    /// final frame stops at 372 for good (diverged 8, damaged 1, 16 failed rungs). On P2-1's base df07ac88c all three
+    /// reach 1182 with no divergence (560 entries void as `Late`; member 2 damaged once, cured at rung 2).
+    #[test]
+    #[ignore = "red until P2-8 (entries_spilled) and pe-app's re-runs: release only"]
+    fn p2_8_a_member_dark_past_keep_s_then_back_finalizes_with_the_others() {
+        let faults = dark_member_faults(4.0, (3.0, 11.0), 20 * 60);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
     /// A machine that sends late for a while, as one re-stepping a backlog does: B's messages reach A 1.2 s late for
     /// 6 s, from 3 s. B's lead rises by about the excess, as stamp-ahead is designed to (1.225 s is 73.5 frames, less
     /// the 6-frame margin, plus 3: the fixed-link acceptance's 66-72 at 1.2 s), A's stays 0, and nothing is voided.

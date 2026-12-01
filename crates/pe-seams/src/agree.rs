@@ -18,10 +18,14 @@
 //!   honest members apply and void the same entries, at the same cut. An entry that only its faulty author holds is
 //!   out of scope. pe-agree relays each new entry once (the fast path), and keeps the promise by fetching what a cut
 //!   names, from any voter, before it reports the cut.
-//! - **Only an included entry can be void** (S3 v1.1): a cut voids the late and back-stamped entries it includes
-//!   ([`VoidReason`]). An entry stamped below a final cut's frame that no final cut includes yet is pending: it is
-//!   held but never applied, on any member, until the first cut whose head passes it voids it as
-//!   [`VoidReason::Late`]. Two different entries at one seq of a chain are a fork fault, never two pending entries.
+//! - **Only an included entry can be void** (S3 v1.1): a cut voids the back-stamped entries it includes
+//!   ([`VoidReason`]). **No entry is late** (S3 v1.20; the user's stamps-alone ruling, v0.1.3 design note 5): an
+//!   entry stamped below a final cut's frame that no final cut includes yet is pending, and applied at its stamp on
+//!   every member that holds it ([`EntrySource::entries_at`]), and the first cut whose head passes it makes it final
+//!   at its stamp, with no verdict from its lateness. Frames below the final frame therefore change when it arrives;
+//!   the replica re-runs them ([`EntrySource::take_changed_from`], [`EntrySource::horizon`]). pe-agree never voids as
+//!   [`VoidReason::Late`] and never refuses [`SubmitError::TooLate`]. Two different entries at one seq of a chain are
+//!   a fork fault, never two pending entries.
 //! - **No cut without its entries** (S3 v1.1): [`Agreement::wants_roots`] and [`EntrySource::final_cut`] never hand
 //!   over a cut unless this member holds every entry it newly includes, void ones among them: for each author,
 //!   every entry after the head the previous final cut named, up to the head this cut names. The d1 rule is S3's
@@ -30,10 +34,10 @@
 //! - **A cut's root is a function of the cut and its ancestry** (S3 v1.4; @coordinator-opus, after
 //!   @harness-eng's pipelined-void repro): for every cut handed over for roots, and every final cut,
 //!   [`crate::EntrySource::entries_for_cut`] answers exactly what the final log yields at that cut were it final:
-//!   the same entries, verdicts and order. A cut handed over while its parent is in flight therefore leaves out the
-//!   entries it includes only to void them (stamped below the parent's frame and not in it), so the root a quorum
-//!   certifies is the one the final log replays to. Nothing speculative enters [`crate::EntrySource::entries_at`]
-//!   or the pending set; two candidates at one height each get their own answer.
+//!   the same entries, verdicts and order, so the root a quorum certifies is the one the final log replays to. (S3
+//!   v1.20) With no late verdict, a cut's verdicts depend on its parent only through forks, while a cut's order
+//!   still picks between two forked entries. Nothing speculative enters [`crate::EntrySource::entries_at`] or the
+//!   pending set; two candidates at one height each get their own answer.
 //! - **Retention for rung 1** (S3 v1.2): the replica tells S3 what it still needs
 //!   ([`EntrySource::keep_final_from`]): `Cv`'s frame, for rung 1's replay, and its floor, for re-simulation, both
 //!   forward only. S3 never trims a final entry at or above the floor except by the time cap: `T_diverge` (one
@@ -43,7 +47,9 @@
 //!   any time, a running replay included: the replica copes ([`crate::Replica::advance`]), so S3 never waits for it.
 //!   [`EntrySource::kept_from`] reports what is kept, truthfully, and [`EntrySource::entries_at`] answers `None`
 //!   below it. The window serves rung 1, and a merge only while it lasts ([`Agreement::final_entries`]); the world
-//!   record on disk is separate and not bounded by it.
+//!   record on disk is separate and not bounded by it. (S3 v1.20) It also keeps from the tail the replica names
+//!   ([`EntrySource::keep_from`]) for its history below the floor, and the entries below what it keeps in memory
+//!   are read from the entry log on disk ([`EntrySource::entries_spilled`]).
 //! - **Membership changes at a final cut** (S3 v1.7; agreement.md 8, `Leave` first): a member leaves by submitting
 //!   a `Leave` entry (class Protocol), its last. The members change only when the reconfiguring cut E that makes it
 //!   effective is final ([`Agreement::members`] answers the new epoch's from then on), and E is the last cut of the
@@ -121,8 +127,9 @@ pub struct CutRef {
 }
 
 /// A cut: a frame `f`, and for each author the last entry included. It covers the entries stamped below `f` that it
-/// includes; an entry it includes that is late or back-stamped is void ([`VoidReason`]). An entry stamped below a
-/// final cut's frame that the cut does not include is not void but pending, until a later cut includes it (S3 v1.1).
+/// includes; an entry it includes that is back-stamped is void ([`VoidReason`]). An entry stamped below a final
+/// cut's frame that the cut does not include is not void but pending, until a later cut includes it (S3 v1.1), and
+/// applied at its stamp meanwhile (S3 v1.20).
 /// The root it is final with is in [`FinalCut`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cut {
@@ -248,7 +255,9 @@ pub enum SubmitError {
     /// The envelope is not this member's next entry (wrong author, chain, seq or prev).
     NotNext,
     Shape(EntryError),
-    /// Stamped below the newest final cut's frame: it would be void.
+    /// Stamped below the newest final cut's frame. (S3 v1.20) pe-agree never returns it: an entry stamped below the
+    /// final frame is applied at its stamp. It stays for sources that still void late entries (the lockstep harness,
+    /// pe-app's stand-in).
     TooLate,
     /// (S3 v1.7; agreement.md 3, outage item, @api-eng.) Stamped below this member's own chain's last
     /// stamp: `submit` refuses it, so an honest member never signs an entry that would be void as
@@ -300,10 +309,10 @@ pub enum AgreeEvent {
         cut: CutRef,
         roots: Vec<(Hash, Vec<(MemberKey, SelfTest)>)>,
     },
-    /// A final cut voided an entry (late, or stamped below its author's previous stamp). Queued no later than the call
-    /// in which [`EntrySource::final_cut`] first reports `cut`, so a driver that acts when `final_cut` moves has the
-    /// cut's voids already drained, while a `CutFinal` event may come a tick or more before them (S3 v1.6;
-    /// @design-reviewer's Medium on app.md draft 5).
+    /// A final cut voided an entry (stamped below its author's previous stamp, or a membership rule's no effect).
+    /// Queued no later than the call in which [`EntrySource::final_cut`] first reports `cut`, so a driver that acts
+    /// when `final_cut` moves has the cut's voids already drained, while a `CutFinal` event may come a tick or more
+    /// before them (S3 v1.6; @design-reviewer's Medium on app.md draft 5).
     Voided {
         entry: EntryRef,
         author: MemberKey,
@@ -398,8 +407,9 @@ pub enum AgreeEvent {
 /// Why an entry was voided at a cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VoidReason {
-    /// Stamped below the previous final cut's frame: an earlier final cut did not include it, so it can no longer be
-    /// applied at its stamp.
+    /// Stamped below the previous final cut's frame. (S3 v1.20) pe-agree never voids as `Late`: such an entry is
+    /// applied at its stamp. The reason stays for records made before, and for sources that still void late entries
+    /// (the lockstep harness).
     Late,
     /// Stamped below an earlier stamp in its author's chain.
     BackStamped,
@@ -421,6 +431,11 @@ pub enum VoidReason {
     /// for such a k, or stamped at or before k's newest final entry in the epoch, or below the epoch's first cut. A
     /// `Remove{k, Departed}` of a k that doesn't await departure and isn't a member (a duplicate).
     NoChange,
+    /// (S3 v1.20; v0.1.3 note 2.3.) Stamped below its author's admission frame: the frame of the reconfiguring cut
+    /// that admitted it (the latest, for a key admitted again). Strictly below: an entry stamped at that frame is
+    /// effective. A member from the line's genesis has no admission frame. pe-agree leaves such an entry out of the
+    /// served view too, so it never applies.
+    BeforeAdmission,
 }
 
 /// (S3 v1.8; agreement.md 3, stamp-ahead.) One member's report of how late this member's own entries reach it: the
@@ -492,8 +507,11 @@ pub trait Agreement: EntrySource + Send {
     fn release_votes_from(&mut self, frame: Frame);
 
     /// The final log between two final cuts, in agreed order: the fault bundle and the merge read it here, never from
-    /// a node's internals; rung 1's replay reads the same log through [`EntrySource::entries_at`]. `None` when the
-    /// log from `from` is no longer kept ([`EntrySource::kept_from`], S3 v1.2). The window keeps the log since `Cv`
+    /// a node's internals; rung 1's replay reads the same log through [`EntrySource::entries_at`]. (S3 v1.20) By
+    /// height: every entry a final cut in `(from, to]` made final, at its stamp, which may lie below `from`'s frame, so
+    /// ranges that chain hold each final entry exactly once. A caller that needs `from`'s state as a base checks that
+    /// no entry in the range is stamped below `from`'s frame. `None` when the log from `from` is no longer kept whole
+    /// ([`EntrySource::kept_from`], S3 v1.2). The window keeps the log since `Cv`
     /// for up to `T_diverge`, which covers a split healed within `T_diverge` (divergence.md 9 and 11.1), unless the
     /// byte limit trimmed it sooner. Where a merge's base and log come from beyond that (the split point's log, or
     /// the world record, M3) is settled with the merge engine (M2); this window promises nothing more.

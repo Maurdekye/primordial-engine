@@ -5,6 +5,10 @@ Draft v0, 2026-11-11, @world-chunks. Implements seam S3 (`pe_seams::agree`) and 
 review); a rule here that the model checks names its property or control. Every time limit is a duration in seconds,
 never a count of frames (user ruling).
 
+**No entry is late** (S3 v1.20, v0.1.3 part 2; section 5, "No entry is late"). Since then pe-agree voids nothing as
+`Late` and never refuses `TooLate`: an entry is applied at its stamp however late it arrives. Text below that says an
+entry is or was void as late describes pe-agree before v1.20 (the rules it motivated, and their measurements).
+
 Decided (coordinator, @fable-reviewer concurring): the two-chain rule with a lock (chained HotStuff /
 Jolteon), as modelled. Stay on the published rules: any departure from Jolteon gets its own control in the model, and
 @design-reviewer's review of the model finishes before pe-agree builds on it.
@@ -42,9 +46,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   highest stamp through its final head, so a verdict walks only the cut's new segment (Medium 3).
   - **Not built yet:** the floor per key across chains (a new chain's entries may not be stamped below the key's last
     stamp on any chain this member holds; model v1 checks the restart case). It comes with restart, section 8.
-- **Pending, never applied.** A held entry no final cut includes yet is pending on every member. The replica may
-  predict it locally, flagged unvalidated; that prediction is a display hint only, never a trace event and never
-  part of a vote or a verdict.
+- **Pending, applied at its stamp** (S3 v1.20; before it, pending entries stamped below the final frame were never
+  applied). A held entry no final cut includes yet is pending. The replica applies it at its stamp, like a predicted
+  one ([`EntrySource::entries_at`]), and the first cut whose head passes it makes it final there; it is never part of a
+  vote or a verdict before that cut.
 - **The rate budget** counts every entry an author makes this member hold: received from the author or fetched, and held while
   pending, including those that end up void, with a small cap on pending entries per author. Only entries a cut this
   member is checking or finalizing names are solicited and pass without a token; entries named only by a vote's heads
@@ -236,8 +241,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - **Retention.** Final entries are kept from the later of the driver's Cv frame and a cap: the one-minute divergence
   bound plus a margin, as a duration converted with the world's SimRate, and limited in bytes. `kept_from()` says
   where the log is complete; below it `entries_at` answers "not kept", never an empty set (coordinator).
-  `void_reason(entry)` (S2 v1.6) gives the reason a final cut voided an entry for (late, back-stamped, after a
-  leave, last member), kept as long as the entry's frame is kept; `None` for an entry no final cut voided.
+  `void_reason(entry)` (S2 v1.6) gives the reason a final cut voided an entry for (back-stamped, after a leave, last
+  member, the membership rules), kept as long as the entry's frame is kept; `None` for an entry no final cut voided,
+  and never `Late` (S2 v1.15).
 
 ## 3. Cuts (pe-agree)
 
@@ -308,7 +314,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   after a stall and a link whose round trip exceeds the cadence doesn't fall behind without limit. Proposals come on a
   cadence that is a duration in the world's settings. A cut includes, for each author, its chain up to the head it
   names, all stamped below its frame; it extends its parent's heads. An entry a cut covers that is stamped below the
-  parent's frame is late, and void.
+  parent's frame takes effect at its stamp (S3 v1.20; it was void as late before).
 - **The cut grid** (@engine-architect). Every cut's frame is a multiple of the world's cut interval
   (`cut_interval_s`, 0.1 s) in frames at the world's rate (`NodeConfig::cut_every`: 6 frames at 60 Hz, 9 at 90, 12 at
   120; at least 1), counted from frame 0. The leader names the latest grid frame at or below its present less the lag,
@@ -480,10 +486,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     at 2 s. Stamp-ahead keeps links up to its clamp (about 4 s) out of this regime.
 - **Finality: two-chain.** A cut is final when its child, proposed in the very next view, is certified. On good links
   that is about two cut intervals.
-- **Verdicts at the cut** (S3 v1.1, coordinator). Only an included entry can be void. A final cut's
-  newly included entries take effect in chain order, except: `BackStamped` (section 2), and `Late` (stamped below the
-  previous final cut's frame). Every honest member names the same deciding cut for each verdict (harness P4). A fork
-  of an included entry is the fork fault, not a second pending entry.
+- **Verdicts at the cut** (S3 v1.1, coordinator; S3 v1.20). Only an included entry can be void. A final cut's
+  newly included entries take effect at their stamps, in chain order, except `BackStamped` (section 2) and the
+  membership rules (section 8). Stamps alone decide: no verdict comes from how late an entry was included (`Late`,
+  stamped below the previous final cut's frame, is gone). Every honest member names the same deciding cut for each
+  verdict (harness P4). A fork of an included entry is the fork fault, not a second pending entry.
 - **An outage's entries are delayed, never void as late** (coordinator, from @design-reviewer and @fable-reviewer; @shader-lang's blackout test). After an outage the
   leader names its present less the lag, over a parent from before the outage. It holds little of the others'
   backlog yet, and a vote checks only what a cut includes, so without these rules the backlog stamped below that
@@ -838,7 +845,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - **A cut's root is over its own final log** (pe-seams v1.6 `EntrySource::entries_for_cut`; @harness-eng's
   pipelined-void finding, coordinator). For a cut handed out for roots, or the final cut,
   the entries returned at each frame below the cut's frame are exactly what the final log yields there if the cut
-  becomes final: the same entries, verdicts (late, back-stamped, forks) and order. The answer is computed from the
+  becomes final: the same entries, verdicts (back-stamped, forks, the membership rules) and order. The answer is computed from the
   cut's own ancestry, never from local in-flight state: each block from just above the final cut up to the cut's is
   judged against its parent, as at finalization. Below the core's committed block, which the core prunes, the walk
   continues through the final blocks still waiting for their entries. So two candidates at one height each get their
@@ -870,6 +877,63 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     claim slots with fabricated chain ids until checked entries reach them; a genuinely new chain of that author is
     then not claimable from votes until one of its entries arrives directly, which is fine while entries are
     broadcast.
+
+- **No entry is late** (S3 v1.20, S2 v1.15; the user's stamps-alone ruling, v0.1.3 design note 2.3 and 5; part 2,
+  P2-1).
+  - *Pending entries are served.* `entries_at(f)` holds every entry held here and stamped at `f`: final, predicted
+    and pending alike, along each chain's linked prefix. An entry past a hole or a fork in its chain is held but not
+    served until the chain links to it: it may turn out back-stamped, and served early it would cost two re-runs
+    (@fable-reviewer's M2 on 67e61e31b; the code always did this, the text said otherwise). The order is a function of
+    the frame's set alone (the seeded rank, then author, chain and seq), so what is final here never reorders a frame.
+  - *The admission frame* (S3 v1.20, start v6; v0.1.3 note 2.3; @fable-reviewer's M3 on 67e61e31b). An entry stamped
+    below its author's latest admission frame, the frame of the reconfiguring cut E that admitted it, has no effect:
+    the membership rules void it as `BeforeAdmission` before any other rule, and it is never served. Strictly below:
+    an entry stamped at E's frame is effective. A member from the line's genesis has no admission frame. Before
+    v1.20, `Late` at the first cut after E did this; the horizon leans on it (a joiner counts from E). Every member
+    records E's frame at its epoch switch, and a joiner takes every member's from its start record (start v6), so
+    all decide alike. It holds on any chain of the key: an honest key that left has every entry before its `Leave`
+    final by then (a cut includes a chain's prefix), so on a chain from before only entries signed after leaving, or
+    a removed key's unsent ones, meet it (a removed member's unsent actions have no claim; @fable-reviewer agreed).
+  - *Changes at any depth.* An entry that arrives stamped below the final frame changes its frame:
+    `take_changed_from` reports it, below the replica's floor and below the horizon too. The replica routes it
+    (rollback, a background re-run, or its last resort).
+  - *Final at its stamp.* The first cut whose head passes a pending entry makes it final at its stamp. A cut's own
+    log (`entries_for_cut`) holds, below its frame, every entry it includes at any depth: for the final cut or an
+    older final one, the final entries its heads include, so an entry made final only by a later cut is not in an
+    older cut's log.
+  - *`submit` never refuses `TooLate`.* `BelowOwnStamp`, `NotNext` and `AfterLeave` stay (they catch this machine's
+    own bugs).
+  - *The history horizon* (`horizon()`): the lowest, over every present member and every chain of it held here, of
+    the highest stamp its contiguous prefix reaches (through the final head, or the linked head beyond it). A member
+    with no chain held counts from its admission frame, or else from the first frame this member knows (the line's
+    first cut, or E for a joiner): a member that never inputs (an agent-only seat) holds it low rather than `None`,
+    which would leave the replica no re-runs (@fable-reviewer's Low on 67e61e31b). It never goes back. Head
+    announcements (P2-3) will raise it past an idle author's last stamp.
+  - *Retention for the replica's history* (`keep_from(tail)`): entries from the tail on are kept, down to the time
+    cap (`keep_s`); the byte limit doesn't trim at or above the tail. Below what is kept, the entry log on disk will
+    serve them (`entries_spilled`, P2-8).
+  - *`final_entries(from, to)`* is by height (@fable-reviewer on 67e61e31b): every entry a final cut in
+    `(from, to]` made final, at its stamp, which may lie below `from`'s frame. Ranges that chain hold each final entry
+    exactly once. `None` if the range isn't kept whole: `from` below `kept_from`, or a cut in it made final an entry
+    stamped below `kept_from`. A caller that needs a base (the merge, the fault bundle) applies the replica's
+    valid-base rule: `from`'s state is a base only if no entry in the range is stamped below `from`'s frame;
+    otherwise it needs an older base, or the merge is refused. That is a function of the final log, so every member
+    decides it alike; which of the two is the merge owner's call.
+  - *Known limit, until P2-8* (@fable-reviewer's M1 on 67e61e31b; a release rule: no user kit is cut from a main
+    with P2-1 and without P2-8). An entry that arrives stamped below `kept_from` is final, but no member serves it
+    from memory: `entries_at` and `entries_for_cut` answer `None` there, and `entries_spilled` comes with P2-8. Before
+    P2-1 it was void as `Late`, alike everywhere. It happens at n >= 3 when a member is dark for longer than `keep_s`
+    while it keeps playing, then returns (with the silence tally off it is no longer removed at 30 s).
+    `pe-app`'s test of it pins what the replica then does. Each such frame is reported as a change once, on
+    arrival: a cut that makes a served entry final, or voids one never served, changes nothing below `kept_from`.
+  - *Known limit, until P2-2 and P2-3:* deferral can still drop overflow, and the leader's waits (section 3) still
+    end; an entry they delay is now late-but-applied, a re-run rather than a void.
+  - Tests (`node_tests/stamps.rs`): a late author applied at its stamps everywhere; an entry stamped below the final
+    frame accepted at `submit` and served at once; a dark member's backlog after repeated unfilled waits (three 6 s
+    blackouts at n = 3; its 20 % loss version is P2-3's) final at its stamps with no void; a late arrival served at
+    its stamp and reported below the final frame; an older final cut's log, and `final_entries` by height; the
+    horizon, from the first frame before any chain; a joiner's entry stamped one frame below E void as
+    `BeforeAdmission` and never served at any member, and its next, at E's frame, final there.
 
 ## 6. Mutations (feature `mutants`, never in production state)
 
@@ -1011,7 +1075,8 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
     membership rules beside `Leave`'s, in the final log's order, on final and certified ancestry alike, so every member
     makes the same `Admit`s effective. An `Admit` takes effect if its author is a member and the fold admits it; else it
     is void as `NotAuthorized` (a malformed `Admit` too). One whose key is a member, or admitted earlier in the epoch,
-    is void as `NoChange`. S2 applies an effective `Admit`'s world side: pe-replica calls `World::admit` with the role
+    is void as `NoChange`. (S3 v1.20) The admitted key's entries stamped below E's frame are void as
+    `BeforeAdmission` (section 5, "No entry is late"). S2 applies an effective `Admit`'s world side: pe-replica calls `World::admit` with the role
     the payload names, at the entry's frame, so the world at E holds the joiner's member row, role and hands (its
     `Admit` arm beside the `Leave` arm; @coordinator-opus). Where the hands stand is provisional until
     @world-model's spawn rule (app.md 4, "Joining from a cut").
@@ -1344,12 +1409,15 @@ with S7 row 4a's Part 2 (@ticket:primordial-engine/s7-row-4a-pe-agree-pe-seams-t
   stamped at the present, above the intents' `top`, and goes into the next cut.
 - **Inclusion** (rule 7, amendment 1). A leader's cut stops each chain before a pending `M` until q voters (the
   leader included) are known to hold its package. Only that chain waits. It's a guard: an offered `M` doesn't wait.
-  An `M` signed by hand before q voters hold its package waits, and once a cut passes its stamp it is void as late,
-  with no verdict. Entries behind it on its chain may be late too. An `M` that is past the merge window from its
-  base no longer waits (L2).
-- **The vote gate** (rule 7; L5). A voter offers no root for a candidate that includes an unexpired `M` whose
-  package it doesn't hold (`wants_roots` withholds the cut). So a final cut that includes `M` means q voters hold
-  its package, and a silent B blocks nothing (rule 8).
+  An `M` signed by hand before q voters hold its package waits (before S3 v1.20, once a cut passed its stamp it was
+  void as late, with no verdict; since v1.20 it waits until it expires, and is then refused). An `M` that is past
+  the merge window from its base no longer waits (L2). **Expiry is judged at the cut's frame** (S3 v1.20): `M` is
+  expired for a cut whose frame is more than the window past its base, which is exactly when `BaseNotKept` refuses
+  it at that cut, never by the present. Judged by the present, a cut lagging it could include `M` with no holder
+  quorum and accept it (found when v1.20 stopped voiding a delayed `M`).
+- **The vote gate** (rule 7; L5). A voter offers no root for a candidate that includes an `M` unexpired at the
+  candidate's frame whose package it doesn't hold (`wants_roots` withholds the cut). So a final cut that can accept
+  `M` means q voters hold its package, and a silent B blocks nothing (rule 8).
 - **Checkpoints and the running byte count** (the coordinator's ruling (e), with @fable-reviewer's fixes). Every
   member counts the effective final entries' bytes, each entry as its payload plus 200, through each final cut. A
   final cut is a checkpoint when it is the first final cut in its 1 s bucket of frames (frame / rate), and so are

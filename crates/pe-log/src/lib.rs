@@ -77,9 +77,8 @@ pub enum Verdict {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoidReason {
-    /// Stamped below the parent cut's frame.
-    Late,
-    /// Stamped below an earlier entry's stamp in its chain.
+    /// Stamped below an earlier entry's stamp in its chain. (No verdict comes from lateness: an entry stamped below
+    /// the parent cut's frame is applied at its stamp, v0.1.3 design note 5.)
     BackStamped,
     /// Another entry at the same (chain, seq) is the one a final cut covers.
     Fork,
@@ -228,15 +227,15 @@ impl ChainLog {
     }
 
     /// The verdicts a final cut gives on chain `key`: on each entry it newly covers (`from` back from `head`), and on
-    /// every held fork of one. `parent_frame` is the parent cut's frame. `high_before` is the highest stamp on the chain
-    /// through `from` (void entries included), which the caller keeps per chain, so only the new segment is walked: a
-    /// stamp below it is back-stamped. Returns the verdicts and the highest stamp through `head`.
+    /// every held fork of one. `high_before` is the highest stamp on the chain through `from` (void entries included),
+    /// which the caller keeps per chain, so only the new segment is walked: a stamp below it is back-stamped. Returns
+    /// the verdicts and the highest stamp through `head`. Stamps alone decide: an entry stamped below the parent cut's
+    /// frame is effective like any other.
     pub fn judge(
         &self,
         key: &ChainKey,
         from: Option<EntryRef>,
         head: EntryRef,
-        parent_frame: Frame,
         high_before: Option<Frame>,
     ) -> Result<Judged, SegmentError> {
         let seg = self.segment(key, from, head)?;
@@ -245,9 +244,7 @@ impl ChainLog {
         let mut out = Vec::new();
         for x in seg {
             let e = &chain.by_id[&x].entry;
-            let v = if e.stamp < parent_frame {
-                Verdict::Void(VoidReason::Late)
-            } else if high.is_some_and(|h| e.stamp < h) {
+            let v = if high.is_some_and(|h| e.stamp < h) {
                 Verdict::Void(VoidReason::BackStamped)
             } else {
                 Verdict::Effective
@@ -334,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn judge_voids_late_back_stamped_and_forks() {
+    fn judge_voids_back_stamped_and_forks_never_late() {
         let (keys, mut b, mut log) = setup();
         // seq 1 at 5, seq 2 back-stamped at 4, seq 3 at 5 (equal to the earlier high: valid).
         let e1 = next(&mut b, 5);
@@ -344,7 +341,7 @@ mod tests {
         for e in [&e1, &e2, &e3] {
             log.insert(e.clone(), &keys).unwrap();
         }
-        let v = log.judge(&key, None, e3.id(), Frame(0), None).unwrap().0;
+        let v = log.judge(&key, None, e3.id(), None).unwrap().0;
         assert_eq!(
             v,
             vec![
@@ -353,16 +350,14 @@ mod tests {
                 (e3.id(), Verdict::Effective)
             ]
         );
-        // Covered after a cut whose frame is 6: all three are late.
-        let v = log.judge(&key, None, e3.id(), Frame(6), None).unwrap().0;
-        assert!(v.iter().all(|(_, x)| *x == Verdict::Void(VoidReason::Late)));
+        // Covered after a cut whose frame is 6, above all three stamps: the same verdicts (stamps alone decide).
         // A fork of seq 3 that the member holds is void once seq 3 is covered.
         let mut fork = e3.entry.clone();
         fork.payload = Bytes::from_static(b"y");
         let fork = b.sign(fork);
         log.insert(fork.clone(), &keys).unwrap();
-        let high = log.judge(&key, None, e2.id(), Frame(0), None).unwrap().1;
-        let v = log.judge(&key, Some(e2.id()), e3.id(), Frame(0), high).unwrap().0;
+        let high = log.judge(&key, None, e2.id(), None).unwrap().1;
+        let v = log.judge(&key, Some(e2.id()), e3.id(), high).unwrap().0;
         assert_eq!(v, vec![(e3.id(), Verdict::Effective), (fork.id(), Verdict::Void(VoidReason::Fork))]);
     }
 
@@ -373,11 +368,8 @@ mod tests {
         let (e1, e2) = (next(&mut b, 2), next(&mut b, 1));
         let key = ChainKey::of(&e1);
         log.insert(e2.clone(), &keys).unwrap();
-        assert_eq!(log.judge(&key, None, e2.id(), Frame(0), None), Err(SegmentError::Missing(e1.id())));
+        assert_eq!(log.judge(&key, None, e2.id(), None), Err(SegmentError::Missing(e1.id())));
         log.insert(e1, &keys).unwrap();
-        assert_eq!(
-            log.judge(&key, None, e2.id(), Frame(0), None).unwrap().0[1].1,
-            Verdict::Void(VoidReason::BackStamped)
-        );
+        assert_eq!(log.judge(&key, None, e2.id(), None).unwrap().0[1].1, Verdict::Void(VoidReason::BackStamped));
     }
 }

@@ -220,11 +220,12 @@ fn the_window_and_the_budget_refuse_alike() {
 }
 
 #[test]
-fn an_m_signed_by_hand_that_waits_past_a_cut_is_void_as_late_and_its_chain_goes_on() {
+fn an_m_signed_by_hand_that_waits_past_a_cut_is_decided_at_its_stamp_and_its_chain_goes_on() {
     // B signs `M` by hand before it stores the package: nobody can serve it, so a leader stops B's chain before `M`
-    // (rule 7) while the other chains go on. Once a cut passes `M`'s stamp, `M` is void as late like any entry; its
-    // window then ends (L2), and B's chain goes on. pe-app never does this: it offers the package and signs the `M`
-    // that `take_protocol` offers.
+    // (rule 7) while the other chains go on, and cuts pass `M`'s stamp. Once its window ends (L2) the stop lifts. Since
+    // S3 v1.20 nothing is void as late: a cut includes `M`, it is decided at its stamp alike everywhere (never
+    // accepted, since no voter held the package), and B's chain goes on. pe-app never does this: it offers the
+    // package and signs the `M` that `take_protocol` offers.
     let mut s = Sim::with(4, 1751, |c| c.merge_window_s = 3.0);
     s.run(1_000);
     let (p, _) = package(&s, 3, genesis_ref(), 1, None, 5, Frame(10));
@@ -232,14 +233,21 @@ fn an_m_signed_by_hand_that_waits_past_a_cut_is_void_as_late_and_its_chain_goes_
     let before = s.final_frame(0);
     s.run(7_000);
     assert!(s.final_frame(0).0 > before.0 + 120, "the other chains waited too");
-    for i in 0..4 {
-        assert!(verdicts(&s, m)[i].is_none(), "member {i} decided a late M");
-        assert_eq!(s.voids(i).iter().find(|v| v.0 == m).map(|v| v.1), Some(VoidReason::Late), "member {i}");
-    }
-    let late = *s.submitted[3].last().unwrap();
+    let later = *s.submitted[3].last().unwrap();
     s.run(9_000);
+    let outcome = decided_alike(&s, m);
+    eprintln!("the hand-signed M: {outcome:?}; passed at member 0: {}", s.passed(0).iter().any(|v| v.0 == m));
+    assert_ne!(outcome, MergeOutcome::Accepted, "no voter held the package");
+    for i in 0..4 {
+        assert_eq!(s.voids(i), Vec::new(), "member {i} voided entries");
+        assert!(
+            s.passed(i).iter().any(|v| v.0 == m),
+            "member {i}: no cut passed M's stamp first; the test doesn't bite"
+        );
+    }
+    let fc = s.nodes[0].final_cut().unwrap().cut.clone();
     assert!(
-        (0..s.final_frame(0).0).filter_map(|f| s.nodes[0].entries_at(Frame(f))).flatten().any(|e| e.id() == late),
+        (0..fc.at.frame.0).filter_map(|f| s.nodes[0].entries_for_cut(&fc, Frame(f))).flatten().any(|e| e.id() == later),
         "B's chain stayed stopped after M expired"
     );
 }
@@ -363,9 +371,10 @@ fn an_accepted_package_stays_with_its_holders_when_the_author_pushes_two_newer_o
 }
 
 #[test]
-fn bs_own_m_that_goes_late_is_offered_again_and_accepted() {
+fn bs_own_m_delayed_past_the_cuts_is_accepted_at_its_stamp() {
     // M1: B's sends are held for 1.5 s just after its driver signs `M`, so the others' final cuts pass its stamp
-    // first and it is void as late everywhere. B offers it again, and the second `M` is accepted alike.
+    // first. Before S3 v1.20 it was void as late everywhere and B offered it again; now it is final at its stamp once
+    // B's sends flow, and accepted alike, with no second `M`.
     // The driver signs nothing until the voters hold the package; then B's sends are held from the moment it signs.
     let mut s = Sim::new(4, 1751);
     s.run(1_500);
@@ -382,14 +391,15 @@ fn bs_own_m_that_goes_late_is_offered_again_and_accepted() {
     let first = driven_m(&s, 3, id).expect("no M offered");
     s.run(at + 10_000);
     for i in 0..4 {
-        let late = s.voids(i).iter().any(|v| v.0 == first && v.1 == VoidReason::Late);
-        assert!(late, "member {i}: the first M isn't void as late; the test doesn't bite");
+        assert!(
+            s.passed(i).iter().any(|v| v.0 == first),
+            "member {i}: no cut passed M's stamp first; the test doesn't bite"
+        );
+        assert_eq!(s.voids(i), Vec::new(), "member {i} voided entries");
     }
     let ms = driven_ms(&s, 3, id);
-    assert!(ms.len() >= 2, "B didn't offer M again: {ms:?}");
-    let decided: Vec<EntryRef> = ms.iter().copied().filter(|m| verdicts(&s, *m)[0].is_some()).collect();
-    assert_eq!(decided.len(), 1, "one M of it decided: {decided:?}");
-    assert_eq!(decided_alike(&s, decided[0]), MergeOutcome::Accepted);
+    assert_eq!(ms, vec![first], "B offered M again");
+    assert_eq!(decided_alike(&s, first), MergeOutcome::Accepted);
     assert!(s.assert_same_final_log() > 0);
 }
 

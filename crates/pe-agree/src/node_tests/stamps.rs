@@ -1,0 +1,287 @@
+//! v0.1.3 part 2, P2-1 (design note 2.3 and 5; S2 v1.15, S3 v1.20): no entry is late. An entry stamped below the
+//! final frame that no final cut includes yet is pending: it is applied at its stamp (`entries_at`), the change is
+//! reported however deep it is (`take_changed_from`), and the first cut that passes it makes it final at its stamp.
+//! Nothing is voided as `Late`, and `submit` never refuses `TooLate`. The history horizon comes from each present
+//! chain's contiguous prefix.
+
+use super::*;
+
+/// The entries member `i`'s final log holds at frame `f`: what `entries_for_cut` answers for its final cut.
+fn final_ids(s: &Sim, i: usize, f: Frame) -> Vec<EntryRef> {
+    let Some(fc) = s.nodes[i].final_cut() else { return Vec::new() };
+    let cut = fc.cut.clone();
+    s.nodes[i].entries_for_cut(&cut, f).unwrap_or_default().iter().map(|e| e.id()).collect()
+}
+
+/// How many of `author`'s entries member `i` made final below an earlier final frame (void as `Late` before v1.20).
+fn passed_of(s: &Sim, i: usize, author: usize) -> usize {
+    let theirs = &s.submitted[author];
+    s.passed(i).iter().filter(|v| theirs.contains(&v.0)).count()
+}
+
+/// Every entry `author` submitted with a stamp below `below` is in member `i`'s final log at its stamp. Returns how
+/// many were checked.
+fn assert_final_at_stamps(s: &Sim, i: usize, author: usize, below: Frame, what: &str) -> usize {
+    let mut by_frame: BTreeMap<Frame, Vec<EntryRef>> = BTreeMap::new();
+    let kept = s.nodes[i].kept_from();
+    for (id, f) in s.submitted[author].iter().zip(&s.submitted_at[author]) {
+        if *f < below && *f >= kept {
+            by_frame.entry(*f).or_default().push(*id);
+        }
+    }
+    let mut n = 0;
+    for (f, ids) in by_frame {
+        let fin = final_ids(s, i, f);
+        for id in ids {
+            assert!(fin.contains(&id), "{what}: member {i} lacks {author}'s entry {id:?} at its stamp {f:?}");
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn a_late_author_is_applied_at_its_stamps_everywhere() {
+    // Member 3 stamps its entries 60 frames (1 s) in the past, so a final cut's frame has passed each stamp before
+    // any cut can include it. Under stamps alone each is final at its stamp, the same at every member.
+    let mut s = Sim::new(4, 5);
+    s.stamp_lag[3] = 60;
+    s.run(4_000);
+    s.assert_same_final_log();
+    for i in 0..4 {
+        assert_eq!(s.voids(i), Vec::new(), "member {i} voided entries");
+    }
+    // `every_ms` members don't record stamps: look the entries up in member 0's final log.
+    let low = (0..4).map(|i| s.final_frame(i)).min().unwrap();
+    let fin: Vec<EntryRef> = (0..low.0).flat_map(|f| final_ids(&s, 0, Frame(f))).collect();
+    let theirs = &s.submitted[3];
+    assert!(theirs.len() > 40, "member 3 submitted only {}", theirs.len());
+    let held = theirs.iter().filter(|e| fin.contains(e)).count();
+    // Its last second's entries may still be above the lowest final frame or in flight.
+    assert!(held + 60 >= theirs.len(), "only {held} of member 3's {} entries are final", theirs.len());
+}
+
+#[test]
+fn an_entry_stamped_below_the_final_frame_is_accepted_at_submit() {
+    // Member 2 of 3 has signed nothing yet (q = 2 finalizes without it); its first entry is stamped 20 frames below
+    // member 2's final frame.
+    let mut s = Sim::new(3, 7);
+    s.every_ms[2] = 0;
+    s.run(2_000);
+    let ff = s.final_frame(2);
+    assert!(ff.0 > 30, "final frame {ff:?}");
+    let stamp = Frame(ff.0 - 20);
+    let _ = s.nodes[2].take_changed_from();
+    let e = s.builders[2].next_unsigned(Class::Input, stamp, Bytes::from_static(b"late"));
+    let signed = s.nodes[2].submit(e).expect("an entry stamped below the final frame is never refused");
+    // Applied at its stamp at once, below the final frame, and reported as a change there.
+    assert!(s.nodes[2].entries_at(stamp).unwrap().iter().any(|x| x.id() == signed.id()));
+    assert_eq!(s.nodes[2].take_changed_from(), Some(stamp));
+    s.run(4_000);
+    s.assert_same_final_log();
+    for i in 0..3 {
+        assert!(final_ids(&s, i, stamp).contains(&signed.id()), "member {i}: not final at its stamp");
+        assert_eq!(s.voids(i), Vec::new());
+    }
+}
+
+/// n members at 120 Hz, two hands a frame and an edit every 10 frames each; member `n - 1` loses every message to or
+/// from it in `dark` windows (ms). Returns the sim.
+fn dark_run(n: u32, seed: u64, dark: &[(i64, i64)], loss: Option<i64>, run_ms: i64) -> Sim {
+    let mut s = Sim::with(n, seed, |_| {});
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); n as usize];
+    s.edit_every = vec![10; n as usize];
+    let k = n as usize - 1;
+    s.loss = loss.map(|l| (k, l));
+    for &(a, b) in dark {
+        s.run(a);
+        s.partition = Some((k, a, b));
+    }
+    s.run(run_ms);
+    s
+}
+
+#[test]
+fn a_dark_members_backlog_is_final_at_its_stamps_after_repeated_unfilled_waits() {
+    // The window the coordinator named for the M2 landing (ruling (a)): member 2 of 3 is dark three times for 6 s, so
+    // the others' waits for its claimed backlog run out unfilled and are halved, and cuts pass its stamps before its
+    // entries arrive. Before P2-1 these end void as `Late`; now each is final at its stamp at every member.
+    // With 20 % loss on member 2's links as well, every member fills its holes in the others' chains one entry per
+    // round trip, walking back from the head, so after a dark window catch-up takes far longer than the run [V, seed
+    // 72: member 2 at final height 4 while the others passed 260, and the run past 50 minutes as its unfinal stretch
+    // grew]. That case is part 2's hole fetch (P2-3, a range per hole), and its red.
+    for seed in [71, 72] {
+        let s = dark_run(3, seed, &[(3_000, 9_000), (12_000, 18_000), (21_000, 27_000)], None, 45_000);
+        let passed: Vec<usize> = (0..3).map(|i| passed_of(&s, i, 2)).collect();
+        let low = (0..3).map(|i| s.final_frame(i)).min().unwrap();
+        eprintln!("seed {seed}: member 2's entries passed per member {passed:?}; lowest final frame {low:?}");
+        // Member 2's own cuts include its entries as it makes them; the others' cuts pass them while it is dark.
+        assert!(
+            passed[..2].iter().all(|&n| n > 0),
+            "seed {seed}: no cut passed member 2's entries; the test doesn't bite"
+        );
+        for i in 0..3 {
+            assert_eq!(s.voids(i), Vec::new(), "seed {seed}: member {i} voided entries");
+        }
+        s.assert_same_final_log();
+        // Its entries stamped up to 3 s before the end are final everywhere (the last 3 s may still be on their way).
+        let below = Frame(low.0.min(120 * 42));
+        let n = (0..3).map(|i| assert_final_at_stamps(&s, i, 2, below, &format!("seed {seed}"))).min().unwrap();
+        assert!(n > 5_000, "seed {seed}: only {n} of member 2's entries checked");
+    }
+}
+
+#[test]
+fn a_late_arrival_is_served_at_its_stamp_and_reported_below_the_final_frame() {
+    // Member 2 of 3 is dark from 1 s to 3 s: members 0 and 1 go on finalizing. When it returns, its entries from the
+    // dark window reach member 0 stamped below member 0's final frame: they are in `entries_at` at their stamps at
+    // once (pending), and the change is reported there.
+    let mut s = Sim::new(3, 9);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.run(1_000);
+    s.partition = Some((2, 1_000, 3_000));
+    s.run(3_000);
+    let ff = s.final_frame(0);
+    assert!(ff.0 > 120, "members 0 and 1 should finalize while 2 is dark: final frame {ff:?}");
+    let _ = s.nodes[0].take_changed_from();
+    let dark: Vec<(EntryRef, Frame)> = s.submitted[2]
+        .iter()
+        .zip(&s.submitted_at[2])
+        .filter(|(_, f)| f.0 >= 70 && f.0 < 170)
+        .map(|(e, f)| (*e, *f))
+        .collect();
+    assert!(dark.len() > 50);
+    let lowest = dark.iter().map(|d| d.1).min().unwrap();
+    let mut changed: Option<Frame> = None;
+    let mut served_at = None;
+    for _ in 0..100 {
+        s.run(s.now / MS + 10);
+        if let Some(c) = s.nodes[0].take_changed_from() {
+            changed = Some(changed.map_or(c, |x| x.min(c)));
+        }
+        let (e, f) = dark[0];
+        if s.nodes[0].entries_at(f).is_some_and(|v| v.iter().any(|x| x.id() == e)) {
+            served_at = Some(s.now / MS);
+            break;
+        }
+    }
+    let at = served_at.expect("member 2's first dark entry never reached member 0's entries_at");
+    let c = changed.expect("no change reported");
+    assert!(c <= lowest, "change reported from {c:?}, above the dark entry's stamp {lowest:?}");
+    assert!(c < ff, "change {c:?} should be below the final frame {ff:?}");
+    eprintln!("served at {at} ms; change from {c:?}; final frame then {ff:?}");
+    s.run(8_000);
+    s.assert_same_final_log();
+    for i in 0..3 {
+        assert_eq!(s.voids(i), Vec::new(), "member {i} voided entries");
+        assert_final_at_stamps(&s, i, 2, Frame(170), "after the return");
+    }
+}
+
+#[test]
+fn an_older_final_cuts_log_leaves_out_what_only_a_later_cut_includes() {
+    // A pending entry first included by a later final cut is in that cut's log at its stamp, and not in the log of
+    // the older final cut it was stamped under: entries_for_cut on a final cut is a function of the cut.
+    let mut s = Sim::new(3, 11);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.run(1_000);
+    s.partition = Some((2, 1_000, 3_000));
+    s.run(3_000);
+    let older = s.nodes[0].final_cut().unwrap().cut.clone();
+    s.run(8_000);
+    let newer = s.nodes[0].final_cut().unwrap().cut.clone();
+    assert!(newer.at.height > older.at.height);
+    // Member 2's entry from the dark window, as member 0 holds it at its stamp in the newer cut's log.
+    let (e, f) = s.submitted[2]
+        .iter()
+        .zip(&s.submitted_at[2])
+        .find(|(_, f)| f.0 >= 90 && f.0 < 150)
+        .map(|(e, f)| (*e, *f))
+        .expect("a dark entry");
+    let held = s.nodes[0].entries_for_cut(&newer, f).unwrap().into_iter().find(|x| x.id() == e);
+    let held = held.expect("the newer final cut's log lacks the dark entry at its stamp");
+    assert!(!older.includes(&held.entry.chain, held.entry.seq), "the older final cut already includes it");
+    let old_log: Vec<EntryRef> = s.nodes[0].entries_for_cut(&older, f).unwrap().iter().map(|x| x.id()).collect();
+    let new_log: Vec<EntryRef> = s.nodes[0].entries_for_cut(&newer, f).unwrap().iter().map(|x| x.id()).collect();
+    assert!(!old_log.contains(&e), "the older final cut's log holds an entry it doesn't include");
+    assert!(new_log.contains(&e), "the newer final cut's log lacks the entry at its stamp");
+    // final_entries by height (@fable-reviewer on 67e61e31b): the entry is in the range of the cut that made it final,
+    // though stamped below that range's `from`, and ranges that chain hold every final entry exactly once.
+    let genesis = CutRef { line: older.at.line, height: 0, frame: Frame(0) };
+    let first = s.nodes[0].final_entries(&genesis, &older.at).expect("kept from genesis");
+    let second = s.nodes[0].final_entries(&older.at, &newer.at).expect("kept");
+    assert!(f < older.at.frame, "the dark entry {f:?} isn't below the older cut's frame");
+    assert!(!first.iter().any(|x| x.id() == e) && second.iter().any(|x| x.id() == e));
+    let both = s.nodes[0].final_entries(&genesis, &newer.at).unwrap();
+    let mut chained: Vec<EntryRef> = first.iter().chain(&second).map(|x| x.id()).collect();
+    let mut whole: Vec<EntryRef> = both.iter().map(|x| x.id()).collect();
+    assert_eq!(chained.len(), whole.len(), "an entry in two ranges, or in none");
+    chained.sort();
+    whole.sort();
+    assert_eq!(chained, whole);
+}
+
+#[test]
+fn the_horizon_is_the_lowest_contiguous_prefix_and_never_goes_back() {
+    let mut s = Sim::new(3, 13);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    // No chain has an entry yet: each member counts from the line's first frame (@fable-reviewer's Low on 67e61e31b,
+    // which found `None` here, so the replica ran no re-runs while a member never input).
+    assert_eq!(s.nodes[0].horizon(), Some(Frame(0)), "no chain has an entry yet");
+    s.run(1_000);
+    let h1 = s.nodes[0].horizon().expect("every present chain has entries");
+    // Below every author's highest linked stamp (about 60 here), and not far below.
+    assert!(h1.0 > 30 && h1.0 <= 60, "horizon {h1:?} at 1 s");
+    // Member 2 dark: its chain's prefix at member 0 stops, so the horizon stops with it.
+    s.partition = Some((2, 1_000, 3_000));
+    s.run(2_900);
+    let h2 = s.nodes[0].horizon().unwrap();
+    assert!(h2 >= h1, "the horizon went back: {h1:?} -> {h2:?}");
+    assert!(h2.0 <= 66, "the horizon passed member 2's hole: {h2:?}");
+    // It comes back: the hole is filled, and the horizon moves on.
+    s.run(6_000);
+    let h3 = s.nodes[0].horizon().unwrap();
+    assert!(h3.0 > 300, "horizon {h3:?} after member 2's return");
+}
+
+#[test]
+fn a_joiners_entry_stamped_below_its_admission_frame_has_no_effect_anywhere() {
+    // @fable-reviewer's M3 on 67e61e31b (v0.1.3 note 2.3): before P2-1, `Late` voided it at the first cut after E.
+    // Now `BeforeAdmission` does, from the start record at the joiner. Strictly below: one stamped at E's frame applies.
+    use pe_seams::agree::VoidReason as Why;
+    for seed in [1791u64, 1792] {
+        let mut s = Sim::with_joiners(4, 3, seed);
+        s.run(1_500);
+        admit(&mut s, 0, 3, 3);
+        s.run_to_epoch(0, 1, 3_000);
+        s.join(3, 0, &[0, 1, 2], None);
+        let e_frame = s.nodes[3].final_cut().expect("E").cut.at.frame;
+        assert!(e_frame.0 > 1, "seed {seed}: E at {e_frame:?}");
+        let below = s.builders[3].next_unsigned(Class::Input, Frame(e_frame.0 - 1), Bytes::from_static(b"before"));
+        let below = s.nodes[3].submit(below).expect("submit refuses no stamp below the final frame");
+        let at = s.builders[3].next_unsigned(Class::Input, e_frame, Bytes::from_static(b"at"));
+        let at = s.nodes[3].submit(at).expect("an entry at E's frame");
+        let served = |s: &Sim, i: usize| {
+            s.nodes[i].entries_at(below.entry.stamp).is_some_and(|v| v.iter().any(|x| x.id() == below.id()))
+        };
+        s.run(s.now / MS + 300);
+        for i in 0..4 {
+            assert!(!served(&s, i), "seed {seed}: member {i} serves the entry from before the admission");
+        }
+        s.run(s.now / MS + 4_000);
+        // The joiner keeps nothing below E.
+        s.assert_same_final_log_among(&[0, 1, 2], Frame(0));
+        s.assert_same_final_log_among(&[0, 1, 2, 3], e_frame);
+        for i in 0..4 {
+            assert!(!served(&s, i), "seed {seed}: member {i} serves the entry from before the admission");
+            let why: Vec<Why> = s.voids(i).iter().filter(|v| v.0 == below.id()).map(|v| v.1).collect();
+            assert_eq!(why, vec![Why::BeforeAdmission], "seed {seed}: member {i}");
+            assert!(s.voids(i).iter().all(|v| v.0 != at.id()), "seed {seed}: member {i} voided the entry at E");
+            assert!(final_ids(&s, i, e_frame).contains(&at.id()), "seed {seed}: member {i}: not final at E's frame");
+        }
+    }
+}

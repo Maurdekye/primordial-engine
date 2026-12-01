@@ -69,12 +69,10 @@ fn watch(s: &mut Sim, author: usize, at: usize, from_ms: i64, until_ms: i64, end
         }
     }
     let mine: Vec<EntryRef> = s.submitted[author].clone();
-    let late = (0..s.nodes.len())
-        .map(|i| s.voids(i).into_iter().filter(|v| v.1 == VoidReason::Late && mine.contains(&v.0)).count())
-        .sum();
+    let late = (0..s.nodes.len()).map(|i| s.passed(i).into_iter().filter(|v| mine.contains(&v.0)).count()).sum();
     if std::env::var_os("PE_NORELAY_TALLY").is_some() {
         // When the late ones were stamped, ms, and their delay at the watched member.
-        let late0: Vec<EntryRef> = s.voids(0).into_iter().filter(|v| v.1 == VoidReason::Late).map(|v| v.0).collect();
+        let late0: Vec<EntryRef> = s.passed(0).into_iter().map(|v| v.0).collect();
         let mut at: Vec<(i64, i64)> = s.submitted[author]
             .iter()
             .zip(&s.submitted_at[author])
@@ -277,8 +275,8 @@ fn across_a_dead_pair_each_ones_votes_count_in_the_others_views() {
     );
     assert!(c_cast > 0 && a_cast > 0, "no votes in each other's views: {c_cast}, {a_cast}");
     assert_eq!((c_at_a, a_at_c), (c_cast, a_cast), "a vote cast didn't cross the dead pair");
-    let late: usize = (0..4).map(|i| s.voids(i).iter().filter(|v| v.1 == VoidReason::Late).count()).sum();
-    assert_eq!(late, 0, "entries voided as late");
+    let late: usize = (0..4).map(|i| s.passed(i).len()).sum();
+    assert_eq!(late, 0, "entries made final below an earlier final frame (late)");
 }
 
 #[test]
@@ -316,7 +314,7 @@ fn diag_outage_backlog_at_four() {
             .filter_map(|(e, _)| got.get(e).map(|g| (g / MS - 13_000, edits.contains(e))))
             .collect();
         d.sort_unstable();
-        let late: usize = s.voids(0).iter().filter(|v| v.1 == VoidReason::Late).count();
+        let late: usize = s.passed(0).len();
         eprintln!(
             "relay {relay}: {} of member 3's outage entries reached 0, after the outage's end: first {:?} median {:?} last {:?}; Late at 0: {late}; final {:?}",
             d.len(),

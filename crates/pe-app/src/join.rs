@@ -1823,6 +1823,7 @@ mod tests {
             total: 0,
             merged: Vec::new(),
             landings: pe_agree::ready::Landings::new(30),
+            admitted: Vec::new(),
         })
     }
 

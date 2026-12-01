@@ -10,11 +10,14 @@
 //!   [`Agreement::wants_roots`], unless a hold covers its frame. The driver answers with [`Agreement::vote`].
 //! - **Finality:** the core reports final blocks in chain order. The node reports each through
 //!   [`EntrySource::final_cut`] only once it holds every entry the cut newly includes and the chains before them, and
-//!   then gives each its verdict (pe-log's `judge`): late or back-stamped entries are void ([`AgreeEvent::Voided`],
-//!   naming the deciding cut); the rest are final, in agreed order.
-//! - **The log the replica reads:** per frame, the final entries and then the predicted rest: linked entries beyond
-//!   the final cut stamped at or above its frame. Entries stamped below the final frame that no final cut includes are
-//!   pending and absent. Same-frame order: the seeded rank (D37), then the author, chain and seq.
+//!   then gives each its verdict (pe-log's `judge`): back-stamped entries are void ([`AgreeEvent::Voided`], naming the
+//!   deciding cut); the rest are final at their stamps, however late they came (S3 v1.20, stamps alone).
+//! - **The log the replica reads:** per frame, the final entries and the predicted rest: every linked entry beyond the
+//!   final cut, at any stamp. One stamped below the final frame that no final cut includes yet is pending, and served
+//!   at its stamp like any other (S2 v1.15). Same-frame order, a function of the set alone: the seeded rank (D37), then
+//!   the author, chain and seq.
+//! - **The history horizon** (S2 v1.15): the lowest, over every present member's chains, of the stamp its contiguous
+//!   prefix reaches here.
 //! - **Retention:** final entries are kept from the later of the replica's `Cv` and the time cap (`keep_s` behind the
 //!   final frame), and below the replica's floor also within a byte limit.
 //!
@@ -24,7 +27,7 @@
 //! Back-stamp verdicts read only the new segment (the node keeps each chain's highest final stamp), so pe-log may
 //! later prune final chains.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected, Verdict};
@@ -317,7 +320,9 @@ impl NodeConfig {
         // v17: no new setting, but the leader rule changes (v0.1.3, the seed-71 stall): a view's leader counts the
         // timed-out views since its parent (each one's leader goes into the window in turn), and the window holds two
         // at n = 3 (agreement.md 3).
-        let mut h = Hasher::new("pe.agree.consensus.v17");
+        // v18: no new setting, but no entry is late (S3 v1.20, v0.1.3 P2-1): a pending entry is final at its stamp
+        // where builds before it voided it as `Late`, and a merge's expiry is judged at the cut's frame.
+        let mut h = Hasher::new("pe.agree.consensus.v18");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(pending_s.to_bits());
@@ -468,6 +473,20 @@ pub struct Node {
     predicted: BTreeMap<Frame, Vec<SignedEntry>>,
     pred_head: BTreeMap<ChainKey, (u64, EntryRef)>,
     view_by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
+    /// The highest horizon given out (S2 v1.15): it never goes back.
+    horizon_high: std::cell::Cell<Option<Frame>>,
+    /// Per member admitted at a reconfiguring cut, that cut's frame (its latest admission; S3 v1.20): from this
+    /// member's own epoch switches, and a joiner's start record. Its entries stamped below it have no effect
+    /// (`BeforeAdmission`), so it counts in the horizon from there until its chain says more.
+    admitted_at: BTreeMap<MemberKey, Frame>,
+    /// The tail the replica's history below its floor needs (`keep_from`), forward only.
+    keep_tail: Option<Frame>,
+    /// Per final entry kept: the height of the cut that made it final (`final_entries` between two cuts, S3 v1.20).
+    final_at: HashMap<EntryRef, u64>,
+    /// Per final cut that made an entry final below its parent's frame: the cut's frame and the lowest such stamp, by
+    /// height. `final_entries` reads it to know how far below `from` its range reaches. Kept for cuts at or above
+    /// `kept_from`.
+    late_low: BTreeMap<u64, (Frame, Frame)>,
     changed_from: Option<Frame>,
     kept_from: Frame,
     keep_cv: Frame,
@@ -1126,6 +1145,7 @@ impl Node {
             let _ = node.log.insert(h, node.verifier.as_ref());
         }
         node.final_high = start.final_high.into_iter().collect();
+        node.admitted_at = start.admitted.into_iter().collect();
         node.tally.awaiting = start.awaiting.into_iter().collect();
         // The merge records at E (start v4): E's own row is the record's, with its running byte count.
         node.checkpoints = start.checkpoints.iter().map(|(h, f, t)| (*h, (*f, *t))).collect();
@@ -1215,6 +1235,11 @@ impl Node {
             predicted: BTreeMap::new(),
             pred_head: BTreeMap::new(),
             view_by_frame: BTreeMap::new(),
+            horizon_high: std::cell::Cell::new(None),
+            admitted_at: BTreeMap::new(),
+            keep_tail: None,
+            final_at: HashMap::new(),
+            late_low: BTreeMap::new(),
             changed_from: None,
             kept_from: start,
             keep_cv: start,
@@ -2310,6 +2335,12 @@ impl Node {
 
     // ---- the log the replica reads ----
 
+    /// Tests: the height of the final cut that made `id` final here, while it is kept.
+    #[cfg(test)]
+    pub(crate) fn final_height(&self, id: &EntryRef) -> Option<u64> {
+        self.final_at.get(id).copied()
+    }
+
     fn order(&self, v: &mut [SignedEntry]) {
         let line = self.cfg.line;
         v.sort_by_cached_key(|e| {
@@ -2318,17 +2349,30 @@ impl Node {
     }
 
     fn rebuild(&mut self, f: Frame) {
+        self.rebuild_reporting(f, true);
+    }
+
+    /// [`Node::rebuild`]; below `kept_from`, where no view is kept to compare, the frame is reported as changed only
+    /// if `changed`.
+    fn rebuild_reporting(&mut self, f: Frame, changed: bool) {
         if let Some(mut fv) = self.final_by_frame.remove(&f) {
             self.order(&mut fv);
             self.final_by_frame.insert(f, fv);
         }
+        if f < self.kept_from {
+            // Not served from memory any more; still a change the replica routes (S2 v1.15).
+            if changed {
+                self.changed_from = Some(self.changed_from.map_or(f, |c| c.min(f)));
+            }
+            return;
+        }
+        // Final and predicted alike, in one order that depends on the set alone (S2 v1.15): what is final here
+        // never reorders a frame.
         let mut v: Vec<SignedEntry> = self.final_by_frame.get(&f).cloned().unwrap_or_default();
-        let fin = v.len();
         if let Some(p) = self.predicted.get(&f) {
             v.extend(p.iter().cloned());
         }
-        self.order(&mut v[..fin]);
-        self.order(&mut v[fin..]);
+        self.order(&mut v);
         let old = self.view_by_frame.get(&f);
         if old.map(|o| o.as_slice()) != Some(v.as_slice()) && !(old.is_none() && v.is_empty()) {
             self.changed_from = Some(self.changed_from.map_or(f, |c| c.min(f)));
@@ -2354,7 +2398,6 @@ impl Node {
             (Some(p), _) => Some(p),
             (None, f) => f,
         };
-        let ff = self.final_frame();
         let mut touched = Vec::new();
         loop {
             let next = self.log.next_of(&key, head.map(|h| h.1));
@@ -2363,10 +2406,14 @@ impl Node {
             }
             let e = next[0].clone();
             head = Some((e.entry.seq, e.id()));
-            if e.entry.stamp >= ff {
-                touched.push(e.entry.stamp);
-                self.predicted.entry(e.entry.stamp).or_default().push(e);
+            if self.before_admission(&e) {
+                // Void at its cut whatever comes (S3 v1.20): never served, so never applied and then taken back
+                // (@fable-reviewer's point 1 on the M3 plan).
+                continue;
             }
+            // At any stamp: one below the final frame is pending, and applied at its stamp (S2 v1.15).
+            touched.push(e.entry.stamp);
+            self.predicted.entry(e.entry.stamp).or_default().push(e);
         }
         if let Some(h) = head {
             self.pred_head.insert(key, h);
@@ -2394,7 +2441,7 @@ impl Node {
                 if from == Some(h.entry) {
                     continue;
                 }
-                match self.log.judge(&key, from, h.entry, parent.at.frame, self.final_high.get(&key).copied()) {
+                match self.log.judge(&key, from, h.entry, self.final_high.get(&key).copied()) {
                     Ok((v, high)) => {
                         verdicts.extend(v.into_iter().map(|(id, v)| (key, id, v)));
                         if let Some(f) = high {
@@ -2426,16 +2473,15 @@ impl Node {
             let old_ff = parent.at.frame;
             let mut touched: Vec<Frame> = Vec::new();
             let mut effective: Vec<SignedEntry> = Vec::new();
+            let mut judged: Vec<(Frame, EntryRef)> = Vec::new();
             for (key, id, v) in verdicts {
                 let Some(e) = self.log.get(&key, &id).cloned() else { continue };
+                judged.push((e.entry.stamp, id));
                 if let Some(c) = self.pending_by_author.get_mut(&key.author) {
                     *c = c.saturating_sub(1);
                 }
                 match v {
                     Verdict::Effective => effective.push(e),
-                    Verdict::Void(pe_log::VoidReason::Late) => {
-                        self.voided(&e, pe_seams::agree::VoidReason::Late, at);
-                    }
                     Verdict::Void(pe_log::VoidReason::BackStamped) => {
                         self.voided(&e, pe_seams::agree::VoidReason::BackStamped, at);
                     }
@@ -2449,6 +2495,7 @@ impl Node {
             let (effective, mut after) = self.membership_rules(effective, &mut changes, &mut tally);
             self.tally = tally;
             let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
+            let finals: HashSet<EntryRef> = effective.iter().map(|e| e.id()).collect();
             for e in effective {
                 if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
                     pe_seams::Remove::of(&e)
@@ -2458,6 +2505,11 @@ impl Node {
                 }
                 touched.push(e.entry.stamp);
                 self.final_bytes += e.entry.payload.len() + 200;
+                self.final_at.insert(e.id(), at.height);
+                if e.entry.stamp < old_ff {
+                    let row = self.late_low.entry(at.height).or_insert((at.frame, e.entry.stamp));
+                    row.1 = row.1.min(e.entry.stamp);
+                }
                 self.final_by_frame.entry(e.entry.stamp).or_default().push(e);
             }
             for (e, reason) in after {
@@ -2481,17 +2533,30 @@ impl Node {
             self.abstained.progressed(own_final);
             self.final_block = block.id();
             self.final_cut = Some(FinalCut { cut: block.cut.clone(), root: qc.root, voters: qc.votes.clone() });
-            // Predictions below the new final frame end: final now, or pending (absent).
-            let gone: Vec<Frame> = self.predicted.range(old_ff..at.frame).map(|(f, _)| *f).collect();
-            for f in gone {
-                self.predicted.remove(&f);
-                touched.push(f);
+            // The entries this cut judged leave the prediction: final now, or void. The rest stay predicted at their
+            // stamps, pending ones below the new final frame included (S2 v1.15). Below `kept_from` no view is kept to
+            // compare, so a frame is reported only if its set changed: an entry served and now final, or never served
+            // and now void, changes nothing (@fable-reviewer's M1 on 67e61e31b: it was reported on arrival and again here).
+            let mut changed_below: HashSet<Frame> = HashSet::new();
+            for (stamp, id) in judged {
+                let mut served = false;
+                if let Some(v) = self.predicted.get_mut(&stamp) {
+                    let n = v.len();
+                    v.retain(|e| e.id() != id);
+                    served = v.len() != n;
+                    if v.is_empty() {
+                        self.predicted.remove(&stamp);
+                    }
+                }
+                if served != finals.contains(&id) {
+                    changed_below.insert(stamp);
+                }
+                touched.push(stamp);
             }
-            // Predicted entries the cut includes at or above... none: a cut covers stamps below its frame.
             touched.sort();
             touched.dedup();
             for f in touched {
-                self.rebuild(f);
+                self.rebuild_reporting(f, changed_below.contains(&f));
             }
             let keys: Vec<ChainKey> =
                 block.cut.heads.iter().map(|h| ChainKey { author: h.author, chain: h.chain }).collect();
@@ -2506,7 +2571,8 @@ impl Node {
     }
 
     /// The membership rules over one cut's newly effective entries (agreement.md 8), with `changes` the changes made
-    /// effective earlier in this epoch. In the final log's order:
+    /// effective earlier in this epoch. First, an entry stamped below its author's latest admission frame is void as
+    /// `BeforeAdmission` (S3 v1.20). Then, in the final log's order:
     /// - an entry of a key after its `Leave` is void as `AfterLeave`;
     /// - a member's first `Leave` takes effect, unless it would leave the epoch with no members (void as `LastMember`,
     ///   @design-reviewer's L1), counting the admits made effective before it;
@@ -2529,6 +2595,34 @@ impl Node {
     ///
     /// Returns the effective entries and the voided ones with their reasons.
     fn membership_rules(
+        &self,
+        mut es: Vec<SignedEntry>,
+        changes: &mut Changes,
+        tally: &mut Tally,
+    ) -> (Vec<SignedEntry>, Vec<(SignedEntry, pe_seams::agree::VoidReason)>) {
+        // Before anything else: an entry stamped below its author's admission frame has no effect at all (S3 v1.20),
+        // so it is neither a change nor heard by the tally.
+        let mut before = Vec::new();
+        if !self.admitted_at.is_empty() {
+            let (b, rest): (Vec<_>, Vec<_>) = es.into_iter().partition(|e| self.before_admission(e));
+            before = b.into_iter().map(|e| (e, pe_seams::agree::VoidReason::BeforeAdmission)).collect();
+            es = rest;
+        }
+        let (eff, mut after) = self.membership_rules_admitted(es, changes, tally);
+        after.extend(before);
+        (eff, after)
+    }
+
+    /// Whether `e` is stamped below its author's latest admission frame (S3 v1.20; v0.1.3 note 2.3): void as
+    /// `BeforeAdmission`, and never served. Strictly below: an entry stamped at the frame is effective. On any chain:
+    /// an honest key that left has every entry before its `Leave` final by then (a cut includes a chain's prefix), so
+    /// on a chain from before only a removed key's unsent entries, or ones signed after leaving, meet this.
+    fn before_admission(&self, e: &SignedEntry) -> bool {
+        self.admitted_at.get(&e.entry.author).is_some_and(|f| e.entry.stamp < *f)
+    }
+
+    /// [`Node::membership_rules`] over entries past the admission rule.
+    fn membership_rules_admitted(
         &self,
         mut es: Vec<SignedEntry>,
         changes: &mut Changes,
@@ -2722,9 +2816,12 @@ impl Node {
     }
 
     /// Past the merge window from its base, an `M` no longer holds its author's chain, nor a voter's root (L2): it is
-    /// then included, and refused as `BaseNotKept`.
-    fn merge_expired(&self, m: &PendingM) -> bool {
-        self.present.is_some_and(|p| p.0 > m.base.0.saturating_add(self.merge_window_frames()))
+    /// then included, and refused as `BaseNotKept`. Judged at `frame`, the frame of the cut a leader builds or a voter
+    /// roots: `merge_verdict` refuses by the including cut's frame, so a cut that could still accept `M` (its frame
+    /// within the window) is held to rule 7 and the vote gate whatever the present. Judged by the present, a cut that
+    /// lags it could include `M` with no holder quorum and accept it (seen once v1.20 stopped voiding a delayed `M`).
+    fn merge_expired_at(&self, m: &PendingM, frame: Frame) -> bool {
+        frame.0 > m.base.0.saturating_add(self.merge_window_frames())
     }
 
     /// Whether q voters hold `id`, this member included (ruling B: only current voters' hints count).
@@ -2787,10 +2884,10 @@ impl Node {
 
     /// The merge entries a leader's cut stops before (rule 7, amendment 1): unexpired, and not yet known to be held by
     /// q voters. Only their authors' chains wait.
-    fn merges_waiting(&self) -> std::collections::BTreeSet<(ChainKey, u64)> {
+    fn merges_waiting(&self, frame: Frame) -> std::collections::BTreeSet<(ChainKey, u64)> {
         self.pending_m
             .iter()
-            .filter(|(_, m)| !self.merge_expired(m) && !self.quorum_holds(&m.id))
+            .filter(|(_, m)| !self.merge_expired_at(m, frame) && !self.quorum_holds(&m.id))
             .map(|(k, _)| *k)
             .collect()
     }
@@ -2803,7 +2900,7 @@ impl Node {
         }
         self.pending_m.iter().any(|((key, seq), m)| {
             !self.packages.holds(&m.id)
-                && !self.merge_expired(m)
+                && !self.merge_expired_at(m, cut.at.frame)
                 && cut
                     .heads
                     .binary_search_by(|h| h.chain.cmp(&key.chain))
@@ -2922,7 +3019,10 @@ impl Node {
         let lost: Vec<(PackageId, MemberKey)> = self
             .pending_m
             .iter()
-            .filter(|(_, m)| !self.merge_expired(m) && !self.packages.holds(&m.id) && !self.packages.is_wanted(&m.id))
+            .filter(|(_, m)| {
+                let present = self.present.unwrap_or(Frame(0));
+                !self.merge_expired_at(m, present) && !self.packages.holds(&m.id) && !self.packages.is_wanted(&m.id)
+            })
             .map(|((key, _), m)| (m.id, key.author))
             .collect();
         for (id, author) in lost {
@@ -2967,8 +3067,7 @@ impl Node {
             if from == Some(h.entry) {
                 continue;
             }
-            let (v, _) =
-                self.log.judge(&key, from, h.entry, parent.at.frame, self.final_high.get(&key).copied()).ok()?;
+            let (v, _) = self.log.judge(&key, from, h.entry, self.final_high.get(&key).copied()).ok()?;
             for (id, v) in v {
                 if v == Verdict::Effective {
                     effective.push(self.log.get(&key, &id)?.clone());
@@ -3256,6 +3355,15 @@ impl Node {
         }
         let admitted_roles: Vec<(MemberKey, u32)> = changes.admits.into_iter().map(|(k, (_, r))| (k, r)).collect();
         let admitted: Vec<MemberKey> = admitted_roles.iter().map(|(k, _)| *k).collect();
+        // Its entries stamped below E's frame have no effect (S3 v1.20), and the horizon counts it from E's frame until
+        // its chain says more (S2 v1.15). Leavers first, so a key in both would keep its admission (not reachable: an
+        // `Admit` of a current member is `NoChange`; @fable-reviewer's Low on 390fcb0e1).
+        for k in &leavers {
+            self.admitted_at.remove(k);
+        }
+        for k in &admitted {
+            self.admitted_at.insert(*k, e.cut.at.frame);
+        }
         self.gov = self.gov.next(&admitted_roles, &leavers);
         // Not heard acting yet: the joiner's clock starts at the next tick, and pe-app gives it `T_join` (S3 v1.20).
         self.joined.extend(admitted.iter().copied().filter(|k| *k != self.me));
@@ -3302,6 +3410,7 @@ impl Node {
                 total: self.final_total,
                 merged: self.merged.iter().map(|(id, (seg, f))| (*id, *seg, *f)).collect(),
                 landings: self.landings.for_start(),
+                admitted: self.admitted_at.iter().map(|(k, f)| (*k, *f)).collect(),
             })
         });
         // Kept to serve a member that misses E once the old core is gone (agreement.md 8).
@@ -3535,23 +3644,6 @@ impl Node {
 
     /// A final cut at `cut` voided `e`: report it, and keep the reason for `void_reason`.
     fn voided(&mut self, e: &SignedEntry, reason: pe_seams::agree::VoidReason, cut: CutRef) {
-        if e.entry.author == self.me
-            && reason == pe_seams::agree::VoidReason::Late
-            && let Some(Some(m)) = MergePayload::of(e)
-        {
-            // B's own `M` went late (a leader's hints lagged, a voter blipped): offer it again (M1). A second `M`
-            // that is final is `AlreadyMerged`, a no-op.
-            let id = m.commitment.id();
-            if self.own_in_log.remove(&id) {
-                self.own_offers.insert(id, None);
-            }
-        }
-        if e.entry.author == self.me
-            && reason == pe_seams::agree::VoidReason::Late
-            && let Some(Some(r)) = ReadyPayload::of(e)
-        {
-            self.landings.own(&r, false);
-        }
         self.void_reasons.insert(e.id(), (e.entry.stamp, reason));
         self.events.push(AgreeEvent::Voided { entry: e.id(), author: e.entry.author, reason, cut });
     }
@@ -3564,11 +3656,18 @@ impl Node {
         if let Some(p) = pin {
             to = to.min(p);
         }
+        // The replica's tail (S2 v1.15) pins down to the time cap only.
+        let tail = self.keep_tail.map(|t| t.max(cap));
+        if let Some(t) = tail {
+            to = to.min(t);
+        }
         loop {
             let first = self.final_by_frame.keys().next().copied();
             match first {
                 Some(f) if f < to => {}
-                Some(f) if self.final_bytes > self.cfg.keep_bytes && f < self.keep_floor => {
+                Some(f)
+                    if self.final_bytes > self.cfg.keep_bytes && f < self.keep_floor && tail.is_none_or(|t| f < t) =>
+                {
                     if pin.is_some_and(|p| f >= p) {
                         // Kept over the cap (ruling C): the merge window bounds how long.
                         self.pinned_over_cap += 1;
@@ -3581,11 +3680,15 @@ impl Node {
             let f = first.expect("matched above");
             if let Some(v) = self.final_by_frame.remove(&f) {
                 self.final_bytes = self.final_bytes.saturating_sub(v.iter().map(entry_bytes).sum());
+                for e in &v {
+                    self.final_at.remove(&e.id());
+                }
             }
             self.view_by_frame.remove(&f);
         }
         if to > self.kept_from {
             self.kept_from = to;
+            self.late_low.retain(|_, (f, _)| *f >= to);
             let stale: Vec<Frame> = self.view_by_frame.range(..to).map(|(f, _)| *f).collect();
             for f in stale {
                 self.view_by_frame.remove(&f);
@@ -4127,7 +4230,7 @@ impl Node {
                 if from == Some(h.entry) {
                     continue;
                 }
-                match self.log.judge(&key, from, h.entry, parent.at.frame, highs.get(&key).copied()) {
+                match self.log.judge(&key, from, h.entry, highs.get(&key).copied()) {
                     Ok((verdicts, high)) => {
                         if let Some(f) = high {
                             highs.insert(key, f);
@@ -4460,8 +4563,11 @@ impl EntrySource for Node {
     /// own ancestry, never from local in-flight state: each block from just above the final cut up to the cut's is
     /// judged against its parent, as at finalization. The verdicts are computed once per cut, and kept until the final
     /// cut moves or an entry arrives (pe-replica asks for every frame up to the cut; @design-reviewer).
-    /// `None` below `kept_from`, or for a cut that doesn't descend from the final cut or whose entries aren't all
-    /// held (`wants_roots` never hands such a cut out).
+    /// (S2 v1.15) Below the cut's frame, at any depth: the final entries the cut includes (for the final cut or an
+    /// older one, those its heads include, so an entry made final only by a later cut is not in an older cut's log),
+    /// plus, for a cut above the final one, the entries its blocks make effective. `None` below `kept_from`, or for a
+    /// cut that doesn't descend from the final cut or whose entries aren't all held (`wants_roots` never hands such a
+    /// cut out).
     fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         if frame < self.kept_from {
             return None;
@@ -4469,24 +4575,26 @@ impl EntrySource for Node {
         if frame >= cut.at.frame {
             return self.entries_at(frame).map(|v| v.to_vec());
         }
-        if frame < self.final_frame() {
-            // Final already: no later cut makes an entry stamped below the final frame effective (it would be late).
-            return Some(self.final_by_frame.get(&frame).cloned().unwrap_or_default());
+        let fin = self.final_by_frame.get(&frame);
+        if cut.at.height <= self.final_heads.at.height {
+            // The final cut or an older final one: its final log is the final entries its heads include.
+            let all = fin.map(|v| v.as_slice()).unwrap_or(&[]);
+            return Some(all.iter().filter(|e| cut.includes(&e.entry.chain, e.entry.seq)).cloned().collect());
         }
         let version = (self.final_block, self.inserted);
-        if let Some(c) = self.root_cache.borrow().as_ref().filter(|c| c.cut == *cut && c.version == version) {
-            return Some(c.by_frame.get(&frame).cloned().unwrap_or_default());
+        let cached = self.root_cache.borrow().as_ref().filter(|c| c.cut == *cut && c.version == version).is_some();
+        if !cached {
+            let chain = self.ancestry(cut)?;
+            let mut by_frame: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
+            for e in self.effective_in(&chain).ok()? {
+                by_frame.entry(e.entry.stamp).or_default().push(e);
+            }
+            *self.root_cache.borrow_mut() = Some(RootCache { cut: cut.clone(), version, by_frame });
         }
-        let chain = self.ancestry(cut)?;
-        let mut by_frame: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
-        for e in self.effective_in(&chain).ok()? {
-            by_frame.entry(e.entry.stamp).or_default().push(e);
-        }
-        for v in by_frame.values_mut() {
-            self.order(v);
-        }
-        let out = by_frame.get(&frame).cloned().unwrap_or_default();
-        *self.root_cache.borrow_mut() = Some(RootCache { cut: cut.clone(), version, by_frame });
+        let cache = self.root_cache.borrow();
+        let more = cache.as_ref().and_then(|c| c.by_frame.get(&frame));
+        let mut out: Vec<SignedEntry> = fin.into_iter().chain(more).flatten().cloned().collect();
+        self.order(&mut out);
         Some(out)
     }
 
@@ -4509,6 +4617,51 @@ impl EntrySource for Node {
 
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed_from.take()
+    }
+
+    /// The lowest, over every present member and every chain of it held here, of the stamp its contiguous prefix
+    /// reaches (S2 v1.15): the highest stamp through the final head or the linked head beyond it. A member with no
+    /// chain held counts from its admission frame, or from the first frame this member knows if it has none (its
+    /// entries below it are void, `BeforeAdmission`). `None` only with no members; never back.
+    ///
+    /// Every chain counts, an old one too: a member that started a new chain (a restart from its save) leaves its old
+    /// chain's last stamp holding the horizon there (@engine-architect's L2). That's bounded: `keep_from` keeps entries
+    /// only down to the time cap, and below it the replica's last resort applies. P2-3's announcements, which name a
+    /// member's current head, let a chain that ended stop counting.
+    fn horizon(&self) -> Option<Frame> {
+        let mut low: Option<Frame> = None;
+        let keys = self.log.keys();
+        for m in &self.cfg.members {
+            let mut any = false;
+            let admitted = self.admitted_at.get(m).copied();
+            for &key in keys.iter().filter(|k| k.author == *m) {
+                let fin = self.final_high.get(&key).copied();
+                let linked = self.pred_head.get(&key).and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp);
+                let Some(h) = fin.max(linked) else { continue };
+                any = true;
+                // Nothing of its author stamped below its admission frame has effect, on any chain (S3 v1.20), so an
+                // old chain of a key admitted again holds the horizon no lower than that (@fable-reviewer's Low).
+                let h = admitted.map_or(h, |f| h.max(f));
+                low = Some(low.map_or(h, |l| l.min(h)));
+            }
+            if !any {
+                // A member with no chain here counts from its admission, or else from the first frame this member
+                // knows (the line's first cut, or E for a joiner): never above a stamp it can still send
+                // (@fable-reviewer's Low on 67e61e31b: a member that never inputs left the horizon `None`).
+                let f = self.admitted_at.get(m).copied().unwrap_or(self.cfg.genesis.at.frame);
+                low = Some(low.map_or(f, |l| l.min(f)));
+            }
+        }
+        let h = low.max(self.horizon_high.get());
+        self.horizon_high.set(h);
+        h
+    }
+
+    /// The tail of the replica's history below its floor (S2 v1.15): entries from it on are kept in memory, down to
+    /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
+    fn keep_from(&mut self, tail: Frame) {
+        self.keep_tail = Some(self.keep_tail.map_or(tail, |t| t.max(tail)));
+        self.trim();
     }
 
     /// The network arrival, also for an entry that then waited in its author's queue: such an entry first reaches
@@ -4560,9 +4713,7 @@ impl Agreement for Node {
             Some((k, seq, id)) if k == key && entry.seq == seq + 1 && entry.prev == Some(id) => {}
             _ => return Err(SubmitError::NotNext),
         }
-        if entry.stamp < self.final_frame() {
-            return Err(SubmitError::TooLate);
-        }
+        // Stamped below the final frame is no refusal (S3 v1.20): it is applied at its stamp.
         if self.left {
             return Err(SubmitError::AfterLeave);
         }
@@ -4910,7 +5061,7 @@ impl Agreement for Node {
             let frame = Frame(below / k * k);
             let uncapped = Frame(present.0.saturating_sub(lag) / k * k);
             if now >= lead.not_before && frame > lead.parent.frame() {
-                let waiting = self.merges_waiting();
+                let waiting = self.merges_waiting(frame);
                 let cut = cuts::build_until(&self.log, &lead.parent.cut, frame, &self.cfg.members, &|e| {
                     !waiting.is_empty() && waiting.contains(&(ChainKey::of(e), e.entry.seq))
                 });
@@ -4972,12 +5123,27 @@ impl Agreement for Node {
         }
     }
 
+    /// By height (S3 v1.20, @fable-reviewer on 67e61e31b): every entry a final cut in `(from, to]` made final, at its
+    /// stamp, which may lie below `from`'s frame. Ranges that chain cover each final entry exactly once.
     fn final_entries(&self, from: &CutRef, to: &CutRef) -> Option<Vec<SignedEntry>> {
         // The whole range must be kept and final: never a partial log.
-        if from.frame < self.kept_from || to.frame < from.frame || to.frame > self.final_heads.at.frame {
+        if from.frame < self.kept_from
+            || to.height < from.height
+            || to.frame < from.frame
+            || to.frame > self.final_heads.at.frame
+        {
             return None;
         }
-        Some(self.final_by_frame.range(from.frame..to.frame).flat_map(|(_, v)| v.iter().cloned()).collect())
+        // How far below `from` the range reaches: an entry stamped below what is kept is served from disk (P2-8), so
+        // the range isn't kept whole.
+        let low = self.late_low.range(from.height + 1..=to.height).map(|(_, (_, l))| *l).min();
+        if low.is_some_and(|l| l < self.kept_from) {
+            return None;
+        }
+        let low = low.map_or(from.frame, |l| l.min(from.frame));
+        let in_range =
+            |e: &&SignedEntry| self.final_at.get(&e.id()).is_some_and(|h| *h > from.height && *h <= to.height);
+        Some(self.final_by_frame.range(low..to.frame).flat_map(|(_, v)| v.iter().filter(in_range).cloned()).collect())
     }
 
     fn members(&self) -> Vec<MemberKey> {

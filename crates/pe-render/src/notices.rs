@@ -335,6 +335,7 @@ impl Notices {
             VoidReason::LastMember => "You are the session's last member, so your leave wasn't applied.",
             VoidReason::NotAuthorized => "Your invite wasn't applied: you may not admit players.",
             VoidReason::NoChange => "That player is already in the session.",
+            VoidReason::BeforeAdmission => "An action of yours from before you joined was dropped.",
         };
         self.tell(text.to_string(), None, now);
     }

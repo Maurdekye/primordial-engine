@@ -11,7 +11,8 @@
 //!   members and governance state, the head entries of E's chains (each is checked against the head E names) and each
 //!   chain's highest final stamp. (S3 v1.17, start v4) Also the merge records at E: the window's checkpoint rows, the
 //!   running byte count at E, and the packages accepted within the window (agreement.md 8a; the coordinator's ruling
-//!   (e)). A joiner checks it is among the members. Deriving the members from E's own changes would need E's entries,
+//!   (e)). (S3 v1.20, start v6) And each member's latest admission frame. A joiner
+//!   checks it is among the members. Deriving the members from E's own changes would need E's entries,
 //!   which a joiner doesn't hold. A digest over the rows waits with the rest of this list.
 //! - **One epoch only:** a joiner whose invite pins an epoch before the one that ended at E can't start yet (it would
 //!   need the chain of certificates from the pinned epoch to E and each epoch's entries).
@@ -54,6 +55,10 @@ pub struct EpochStart {
     /// (S3 v1.19, start v5.) The landing rules' state at E: the grid, the landing queue with its counted `Ready`
     /// signatures, and the previous verdict's height (no own digests).
     pub landings: crate::ready::Landings,
+    /// (S3 v1.20, start v6; v0.1.3 note 2.3.) Every member admitted at a reconfiguring cut, with that cut's frame (its
+    /// latest admission), by key. An entry of the key stamped below it has no effect (`BeforeAdmission`). A member from
+    /// the line's genesis has none.
+    pub admitted: Vec<(MemberKey, Frame)>,
 }
 
 /// Most checkpoint rows in a start record: one per second of a 10-minute window, plus the reconfiguring cuts in it.
@@ -117,6 +122,14 @@ impl EpochStart {
             if !h.verify(verifier) {
                 return Err(StartError::BadHead);
             }
+        }
+        // (S3 v1.20) The admission frames are trusted as `final_high` is, but two things are checked
+        // (@fable-reviewer's Low on 390fcb0e1): no one was admitted later than E, and this member, if it wasn't a
+        // member of the ending epoch, was admitted at E itself.
+        let mine = self.admitted.iter().find(|(k, _)| *k == me).map(|(_, f)| *f);
+        let new = members.binary_search(&me).is_err();
+        if (new && mine != Some(e.at.frame)) || self.admitted.iter().any(|(_, f)| *f > e.at.frame) {
+            return Err(StartError::Malformed);
         }
         Ok(e)
     }
