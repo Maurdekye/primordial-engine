@@ -807,6 +807,8 @@ pub struct Sim {
     quiet_published: Vec<(MemberKey, u32)>,
     /// The lag readout's figures ([`Sim::with_lag`], [`crate::lag`]), sampled at each tick's end.
     lag: Option<crate::lag::LagSink>,
+    /// The group-tint debug view's groups ([`Sim::with_groups`], pe_render::groups), read at each new view while on.
+    groups: Option<(Arc<pe_render::groups::GroupSlot>, &'static AtomicBool)>,
     /// A line shown for a while when no own status is up: a player joined (the user's ruling).
     status_flash: Option<(String, Instant)>,
     /// How long it shows: [`STATUS_FLASH`], shorter in tests.
@@ -1235,6 +1237,7 @@ impl Sim {
             on_join_failed: None,
             status: None,
             lag: None,
+            groups: None,
             status_own: None,
             responding: Default::default(),
             status_others: None,
@@ -1657,6 +1660,14 @@ impl Sim {
     /// [`crate::join::catching_up_status`] from its start until the replica first reaches the present.
     pub fn with_status(mut self, status: Arc<pe_render::notices::StatusLine>) -> Sim {
         self.status = Some(status);
+        self
+    }
+
+    /// While the group-tint debug view is on, write the live physics groups to `slot` at each new view, read at the
+    /// view's own frame (pe_render::groups; display only). The slot's frames from an earlier session are dropped.
+    pub fn with_groups(mut self, slot: Arc<pe_render::groups::GroupSlot>) -> Sim {
+        slot.clear();
+        self.groups = Some((slot, pe_render::groups::shown()));
         self
     }
 
@@ -2776,6 +2787,14 @@ impl Sim {
                     out = Arc::new(released_local(&out, &let_go));
                 }
             }
+            // The group tint's groups go up before the view, so the presenter finds them with it. Only a reading at
+            // the view's own frame is kept (S2 v1.18).
+            if let Some((slot, on)) = &self.groups
+                && on.load(Ordering::Relaxed)
+                && let Some(g) = self.replica.physics_groups().filter(|g| g.frame == out.frame)
+            {
+                slot.push(g);
+            }
             self.slot.publish(out.clone());
             if let Some(p) = self.published.as_ref().filter(|p| p.frame < out.frame) {
                 self.rig_before = Some((p.sim_time, p.local_rig));
@@ -3343,6 +3362,36 @@ pub(crate) mod tests {
             v.objects.iter().filter(|o| o.flags.contains(ViewFlags::OWN_HAND)).map(|o| o.hand_of).collect();
         assert_eq!(hands.len(), 2, "{hands:?}");
         assert!(hands.contains(&Some((me, Hand::Left))) && hands.contains(&Some((me, Hand::Right))), "{hands:?}");
+    }
+
+    /// The group tint's groups (pe_render::groups): while on, each published view's frame has a reading taken at that
+    /// frame, and every ball the view draws is in a group; while off, nothing is read.
+    #[test]
+    fn the_group_tint_reads_the_groups_at_each_published_view_s_frame_while_on() {
+        use pe_seams::Shape;
+        static ON: AtomicBool = AtomicBool::new(false);
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (mut s, slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
+        let groups = Arc::new(pe_render::groups::GroupSlot::default());
+        s.groups = Some((groups.clone(), &ON));
+        s.tick(clock.host_time_of(Frame(1))).expect("ticked");
+        let v = slot.newest().expect("published");
+        assert!(groups.at(v.frame).is_none(), "off: nothing read");
+        ON.store(true, Ordering::Relaxed);
+        let ball = Some(Shape::Sphere { radius: pe_world::preset::BALL_R as f32 });
+        let mut checked = 0;
+        for f in 2..40 {
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+            let v = slot.newest().expect("published");
+            let g = groups.at(v.frame).expect("a reading at the view's own frame");
+            assert_eq!(g.frame, v.frame);
+            let grouped: std::collections::BTreeSet<_> = g.groups.iter().flat_map(|g| g.members.iter()).collect();
+            let balls: Vec<_> = v.objects.iter().filter(|o| o.shape == ball).map(|o| o.id).collect();
+            assert_eq!(balls.len(), pe_world::preset::BALLS);
+            assert!(balls.iter().all(|b| grouped.contains(b)), "every ball in a group at frame {:?}", v.frame);
+            checked += 1;
+        }
+        assert!(checked > 30);
     }
 
     /// Both of the local player's hands, tracked and open, at fixed rig-frame poses either side of `centre`.

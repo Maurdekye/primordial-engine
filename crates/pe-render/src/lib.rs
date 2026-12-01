@@ -31,6 +31,7 @@ pub mod drawn_time;
 pub mod effects;
 pub mod gnomon;
 pub mod gpu;
+pub mod groups;
 pub mod hands;
 pub mod labels;
 pub mod menu;

@@ -4905,6 +4905,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let faults = self.runner.as_ref().map(|r| r.faults()).unwrap_or_default();
         pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults }
     }
+
+    fn physics_groups(&self) -> Option<pe_seams::PhysicsGroups> {
+        let (groups, statics) = self.physics.live_groups();
+        let groups =
+            groups.into_iter().map(|g| pe_seams::PhysicsGroup { members: g.members, asleep: g.asleep }).collect();
+        Some(pe_seams::PhysicsGroups { frame: self.frame, groups, statics })
+    }
 }
 
 /// Forks (logic.md 10.4.1; @vdw-physics): a private replica on this machine, at the state of `Cv`,

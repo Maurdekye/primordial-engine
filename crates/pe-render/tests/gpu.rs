@@ -195,6 +195,74 @@ fn a_highlighted_object_is_outlined_and_named() {
     assert_eq!(stray, 0, "pixels changed away from the ball and its label");
 }
 
+/// The group-tint debug view, drawn and read back in-process (no screen capture): the two balls, one group, come out
+/// the same colour where they were red and blue; the capsule, asleep and alone, darker than when awake; the floor, a
+/// static, dark; the sky untouched.
+#[test]
+fn the_group_tint_draws_one_colour_per_group_and_asleep_darker() {
+    use pe_render::groups::group_color;
+    use pe_seams::{Frame, PhysicsGroup, PhysicsGroups};
+    let Some(mut r) = renderer() else { return };
+    let size = [256u32, 144];
+    let (plain_scene, cam) = scene_at(Pos::ORIGIN);
+    let groups = |asleep: bool| PhysicsGroups {
+        frame: Frame(1),
+        groups: vec![
+            PhysicsGroup { members: vec![ObjectId::from_u128(2), ObjectId::from_u128(3)], asleep: false },
+            PhysicsGroup { members: vec![ObjectId::from_u128(4)], asleep },
+        ],
+        statics: vec![ObjectId::from_u128(1)],
+    };
+    let draw = |r: &mut Renderer, g: Option<&PhysicsGroups>| {
+        let mut s = plain_scene.clone();
+        if let Some(g) = g {
+            s.tint_groups(g);
+        }
+        capture(r, &s, cam, size)
+    };
+    let plain = draw(&mut r, None);
+    let awake = draw(&mut r, Some(&groups(false)));
+    let asleep = draw(&mut r, Some(&groups(true)));
+    let v = visible_list(&plain_scene, &cam, size);
+    let centre = |im: &Image, id: u128| {
+        let b = v.iter().find(|v| v.id == ObjectId::from_u128(id)).unwrap().rect;
+        let (x, y) = (((b[0] + b[2]) / 2.0) as u32, ((b[1] + b[3]) / 2.0) as u32);
+        let i = ((y * size[0] + x) * 4) as usize;
+        [im.rgba[i] as f32, im.rgba[i + 1] as f32, im.rgba[i + 2] as f32]
+    };
+    let chroma = |c: [f32; 3]| {
+        let sum = c[0] + c[1] + c[2] + 1e-3;
+        [c[0] / sum, c[1] / sum, c[2] / sum]
+    };
+    let apart = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (chroma(a)[i] - chroma(b)[i]).abs()).fold(0.0, f32::max);
+    eprintln!(
+        "balls plain {:?} {:?}, tinted {:?} {:?}",
+        centre(&plain, 2),
+        centre(&plain, 3),
+        centre(&awake, 2),
+        centre(&awake, 3)
+    );
+    assert!(apart(centre(&plain, 2), centre(&plain, 3)) > 0.15, "untinted, red and blue");
+    assert!(apart(centre(&awake, 2), centre(&awake, 3)) < 0.06, "one group, one colour");
+    let want = group_color(ObjectId::from_u128(2), false);
+    let top = |c: [f32; 3]| (0..3).max_by(|&i, &j| c[i].total_cmp(&c[j])).unwrap();
+    assert_eq!(top(centre(&awake, 2)), top(want), "the group's hue: {want:?}");
+    let luma = |c: [f32; 3]| c[0] + c[1] + c[2];
+    let (cap_awake, cap_asleep) = (centre(&awake, 4), centre(&asleep, 4));
+    eprintln!("capsule awake {cap_awake:?}, asleep {cap_asleep:?}");
+    assert!(luma(cap_asleep) < 0.6 * luma(cap_awake), "asleep is darker");
+    assert!(apart(cap_asleep, cap_awake) < 0.08, "the same hue");
+    // The floor's near edge, below the objects: a static, dark.
+    let floor = |im: &Image| {
+        let i = (((size[1] - 4) * size[0] + size[0] / 2) * 4) as usize;
+        luma([im.rgba[i] as f32, im.rgba[i + 1] as f32, im.rgba[i + 2] as f32])
+    };
+    assert!(floor(&awake) < 0.5 * floor(&plain), "floor {} against {}", floor(&awake), floor(&plain));
+    // The sky (the top row): nothing drawn there changes.
+    let row = (size[0] * 4) as usize;
+    assert_eq!(plain.rgba[..row], awake.rgba[..row], "the sky");
+}
+
 #[test]
 fn no_adapter_is_capture_unavailable() {
     // An empty request can never find a backend: refused before wgpu's instance, as on a platform with none built.

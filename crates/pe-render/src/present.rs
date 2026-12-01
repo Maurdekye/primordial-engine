@@ -191,6 +191,8 @@ pub struct Presenter {
     counters: RenderCounters,
     notices: Option<Notices>,
     status: Option<Arc<StatusLine>>,
+    /// The physics groups by frame, for the group-tint debug view ([`Presenter::set_groups`]).
+    groups: Option<(Arc<crate::groups::GroupSlot>, &'static std::sync::atomic::AtomicBool)>,
     /// Where the own hands are drawn, as another thread switches it ([`Presenter::set_own_hands_switch`]).
     own_hands: Option<Arc<OwnHandsSwitch>>,
     /// At the last switch: the mode it ended, and the run's counters until then ([`Presenter::take_own_hands_window`]).
@@ -227,6 +229,7 @@ impl Presenter {
             counters: RenderCounters::new(),
             notices: None,
             status: None,
+            groups: None,
             own_hands: None,
             own_hands_ended: None,
             rig: RigTrack::default(),
@@ -345,6 +348,12 @@ impl Presenter {
     /// Show `status`'s line, while it holds one, in every frame from here on.
     pub fn set_status(&mut self, status: Arc<StatusLine>) {
         self.status = Some(status);
+    }
+
+    /// While the group-tint view is on ([`crate::groups::shown`]), tint each frame's objects by the groups `slot` holds
+    /// for that frame's view, and leave a frame whose view has none untinted.
+    pub fn set_groups(&mut self, slot: Arc<crate::groups::GroupSlot>) {
+        self.groups = Some((slot, crate::groups::shown()));
     }
 
     /// Draw the own hands where `switch` says, read at every frame from here on (1.10's `draw latched|simulated`).
@@ -480,6 +489,12 @@ impl Presenter {
         if self.display.settings().own_hands == OwnHands::LateLatched {
             crate::hands::draw_tracked_joints(&mut scene, newest, local, &rig.unwrap_or(newest.local_rig));
         }
+        if let Some(g) = (self.groups.as_ref())
+            .filter(|(_, on)| on.load(std::sync::atomic::Ordering::Relaxed))
+            .and_then(|(slot, _)| slot.at(newest.frame))
+        {
+            scene.tint_groups(&g);
+        }
         scene.environment = self.environment;
         let status = self.status.as_ref().and_then(|s| s.get());
         PresentedFrame { scene, display, effects, notices, status }
@@ -548,6 +563,52 @@ mod tests {
         assert_eq!(p.frame(&view(3), &local, &[]).status.as_deref(), Some("Joining: catching up…"));
         status.set(None);
         assert_eq!(p.frame(&view(4), &local, &[]).status, None, "taken down");
+    }
+
+    /// The group tint: on, a view is tinted with the groups read at its own frame, and a view whose frame has none is
+    /// drawn as it is; off, nothing is tinted.
+    #[test]
+    fn the_group_tint_uses_only_the_view_s_own_frame_and_only_while_on() {
+        use pe_seams::{ObjectClass, PhysicsGroup, PhysicsGroups, Shape, ViewFlags, ViewObject};
+        static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let ball = pe_seams::ObjectId::from_u128(7);
+        let with_ball = |f: u64| {
+            let mut v = (*view(f)).clone();
+            v.objects.push(ViewObject {
+                id: ball,
+                class: ObjectClass::World,
+                pos: Pos::ORIGIN,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                shape: Some(Shape::Sphere { radius: 0.2 }),
+                appearance: None,
+                light: None,
+                radius: 0.2,
+                hand_of: None,
+                body_of: None,
+                held_by: None,
+                flags: ViewFlags::default(),
+                version: None,
+            });
+            Arc::new(v)
+        };
+        let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+        let slot = Arc::new(crate::groups::GroupSlot::default());
+        p.groups = Some((slot.clone(), &ON));
+        slot.push(PhysicsGroups {
+            frame: Frame(3),
+            groups: vec![PhysicsGroup { members: vec![ball], asleep: false }],
+            statics: vec![],
+        });
+        let local = LocalPresentation { display_time: HostTime::from_millis(50), hands: [None, None] };
+        let tinted = crate::groups::group_color(ball, false);
+        let rgb = |f: &PresentedFrame| f.scene.items[0].appearance.base_color[..3].to_vec();
+        assert_ne!(rgb(&p.frame(&with_ball(3), &local, &[])), tinted, "off");
+        ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rgb(&p.frame(&with_ball(3), &local, &[])), tinted, "on, the view's frame");
+        assert_ne!(rgb(&p.frame(&with_ball(4), &local, &[])), tinted, "no groups read at frame 4");
     }
 
     /// 1.10's `draw latched|simulated`: a switch another thread sets reaches the display layer at the next frame, and

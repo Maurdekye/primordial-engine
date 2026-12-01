@@ -1268,6 +1268,10 @@ ruling 3). The calls, and what the replica does behind each:
   state: each active script it didn't run, with why (its module isn't held here, or the bind's refusal), and each
   script's last fault with its system and fault (the world keeps only its frame and code, logic.md 3.6). pe-app logs
   each change and gives it to pe-api's `scripts_not_running` (api.md 5.1). Empty by default.
+- **`physics_groups()`** (S2 v1.18; the group-tint debug view) is the live state's physics groups, the units re-solve
+  step 4 hashes and restores (a replay's reach is made of them), with whether each sleeps and the static bodies, at the frame the state is at.
+  pe-app reads it when it publishes a view, only while the tint is on, and keeps it only if its frame is the view's.
+  Display only. `None` by default; pe-replica answers from pe-physics `live_groups`.
 - **The group selector:** `GroupSel::Domain` or `Objects`. Every import acts as `Domain` until history-free physics
   exists (6.3).
 - **Unchanged since the proposal:**

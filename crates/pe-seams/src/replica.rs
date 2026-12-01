@@ -850,6 +850,34 @@ pub trait Replica: Send {
     fn script_notes(&self) -> ScriptNotes {
         ScriptNotes::default()
     }
+
+    /// The physics groups of the live state, at the frame it is at ([`PhysicsGroups::frame`], the next frame to step,
+    /// as [`Replica::frame`]): for the group-tint debug view only, never world state or a vote. Read on the simulation
+    /// thread, which keeps them only for a view of the same frame. `None` by default (S2 v1.18).
+    fn physics_groups(&self) -> Option<PhysicsGroups> {
+        None
+    }
+}
+
+/// One physics group: the unit re-solve step 4 hashes and restores (an island, or a non-static body with no island;
+/// pe-physics `LiveGroup`). A replay's reach is made of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhysicsGroup {
+    /// Its members, sorted; the least is its key, which is not an identity across frames.
+    pub members: Vec<ObjectId>,
+    /// Its bodies sleep.
+    pub asleep: bool,
+}
+
+/// The live physics groups at a frame ([`Replica::physics_groups`]; S2 v1.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhysicsGroups {
+    /// The state they were read from: the one a view of this frame shows.
+    pub frame: Frame,
+    /// By key.
+    pub groups: Vec<PhysicsGroup>,
+    /// The static bodies, in no group, sorted.
+    pub statics: Vec<ObjectId>,
 }
 
 /// What a replica's runner says about its scripts ([`Replica::script_notes`]), keyed by the script's asset id.

@@ -734,6 +734,31 @@ view), the head moves by the velocity its last two views measure, over the same 
 while the player walks. That speed is capped at 8 m/s [I], since a head can jump between views without walking there
 (a correction, a room-scale step, a spawn). A head names no object (id `NONE`, as the hand markers), so no highlight or label lands on it.
 
+### 8.4 The group-tint debug view
+
+The user asked (2026-11-30) for a debug view that colour-codes groups of related physics objects. A group is the unit
+re-solve step 4 hashes and restores: an island, awake or asleep, or a non-static body with no island (pe-physics
+`live_groups`, the same grouping `group_digests` hashes). A replay's reach is made of several groups, closed over
+couplings, so the tint is not the replay set. Display only, off by default; the console's
+`groups on|off`, the desktop window's G and the Settings page's "Physics groups" button switch it
+(`pe_render::groups`).
+
+- **Where the groups come from:** while the view is on, pe-app's simulation thread reads the live physics groups
+  through S2's `physics_groups()` (replica.md 8) each time it publishes a new view, and keeps the reading only if it
+  is at the view's own frame. It pushes the reading before the view, into a slot of the last 16 frames. A re-step
+  after a rollback replaces that frame's reading.
+- **What is drawn:** the presenter tints a view's objects only with the reading at that view's frame. A view with
+  none is drawn untinted, so a frame is never shown with another frame's grouping. Each member of a group is drawn
+  in a hue hashed from the group's least member, and an asleep group in the same hue, darker. A static body is dark
+  grey, an object with no body light grey. Markers naming no object (hand markers, heads) keep their look. The own
+  hands and what they hold are tinted too. Outlines and ghosts stay.
+- **Stable colours:** keying the hue by the least member means a merge keeps the colour of the part whose least
+  member is least, and a split leaves it with the part that keeps that member, so colours don't flicker as groups
+  change. Two groups can still get similar hues.
+- **Tests:** a GPU readback on the software adapter (pe-render tests/gpu.rs, no screen capture), the presenter's
+  frame rule (present.rs), the colour rules and the slot (groups.rs), and the grouping itself (pe-physics
+  tests/live_groups.rs).
+
 ## 9. The desktop hand
 
 B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the same").
