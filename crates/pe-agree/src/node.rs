@@ -322,7 +322,8 @@ impl NodeConfig {
         // at n = 3 (agreement.md 3).
         // v18: no new setting, but no entry is late (S3 v1.20, v0.1.3 P2-1): a pending entry is final at its stamp
         // where builds before it voided it as `Late`, and a merge's expiry is judged at the cut's frame.
-        let mut h = Hasher::new("pe.agree.consensus.v18");
+        // v19: no new setting, but members announce their chains' heads (Wire::Heads, v0.1.3 P2-3), a wire change.
+        let mut h = Hasher::new("pe.agree.consensus.v19");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(pending_s.to_bits());
@@ -521,6 +522,11 @@ pub struct Node {
     progress: BTreeMap<MemberKey, Frame>,
     /// When this member last sent its own `Progress` (ns).
     progress_sent: Option<i64>,
+    /// (v0.1.3 P2-3) When this member last sent its head announcement to every other member.
+    heads_sent: Option<i64>,
+    /// (v0.1.3 P2-3) Each other member's latest verified head announcement, its next-stamp frame and its chains' heads,
+    /// and when it came (one is checked per [`HEADS_MIN_NS`] per author).
+    announced: BTreeMap<MemberKey, (Frame, Vec<pe_seams::ChainHead>, HostTime)>,
     /// (S3 v1.17; agreement.md 8a) The packages this member holds or is fetching.
     packages: crate::packages::Packages,
     /// Each other member's latest holder hint (ruling B): counted only while that member votes.
@@ -937,6 +943,14 @@ struct Retired {
     bodies: BTreeMap<BlockId, core::Proposal>,
 }
 
+/// (v0.1.3 P2-3; design note 5.) A member announces its chains' heads to every other member this often, on a timer of
+/// its own: cuts stop in a stall, and a lost tail (a burst's last entries lost, the author quiet since) shows nowhere
+/// else.
+const HEADS_EVERY_NS: i64 = 250_000_000;
+/// An author's announcements are checked at most once in this long: an honest one sends one per [`HEADS_EVERY_NS`] and
+/// one per link back, and one ignored costs only until the next.
+const HEADS_MIN_NS: i64 = 100_000_000;
+
 /// How many ended epochs a member keeps to serve members that missed them (each at most 256 committed blocks).
 const RETIRED_EPOCHS: usize = 8;
 /// A member still in an ended epoch asks again for its certificate after this, doubling up to [`EPOCH_ASK_MAX_NS`].
@@ -1017,6 +1031,8 @@ const MAX_VOTE_CHAINS: usize = 4;
 const RANGE_GIVE_UP: u32 = 5;
 /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
 const GAP_WAIT_NS: i64 = 150_000_000;
+/// At most this many holes of one chain asked for in one round of the range refetch (v0.1.3 P2-3).
+const MAX_HOLES: usize = 32;
 /// (A'), scale fix 5.1: the gap wait for an author whose link to this member is silent or lossy. Nothing relays its
 /// entries, so a hole there is a loss, not a reorder.
 const GAP_WAIT_DEGRADED_NS: i64 = 40_000_000;
@@ -1260,6 +1276,8 @@ impl Node {
             importing: false,
             progress: BTreeMap::new(),
             progress_sent: None,
+            heads_sent: None,
+            announced: BTreeMap::new(),
             packages: crate::packages::Packages::default(),
             holder_hints: BTreeMap::new(),
             pending_m: BTreeMap::new(),
@@ -1913,8 +1931,12 @@ impl Node {
         let mut asks: Vec<(ChainKey, u64, u32, u32, bool)> = Vec::new();
         let mut give_up: Vec<ChainKey> = Vec::new();
         let mut new_gaps: Vec<(ChainKey, u64)> = Vec::new();
+        let announced = self
+            .announced
+            .iter()
+            .flat_map(|(a, (_, cs, _))| cs.iter().map(|c| ChainKey { author: *a, chain: c.chain }));
         let keys: std::collections::BTreeSet<ChainKey> =
-            self.seen_high.keys().chain(self.vote_high.keys()).copied().collect();
+            self.seen_high.keys().chain(self.vote_high.keys()).copied().chain(announced).collect();
         for key in &keys {
             if key.author == self.me {
                 continue;
@@ -1925,6 +1947,9 @@ impl Node {
             if high < next {
                 continue;
             }
+            // Only votes claim the gap: no entry checked beyond it, and its author didn't announce it (P2-3). A gap the
+            // author signed for is asked for until it fills.
+            let vote_only = checked < next && self.announced_seq(key) < next;
             let held = self.by_seq.get(key);
             let waiting = self.deferred.get(&key.author);
             let lo = (key.chain, next, EntryRef(Hash([0; 32])));
@@ -1942,7 +1967,7 @@ impl Node {
                         continue;
                     }
                     // Only a vote claims the gap (no checked entry beyond it), and nobody answered: forget the claim.
-                    if t + 1 >= RANGE_GIVE_UP && checked < next {
+                    if t + 1 >= RANGE_GIVE_UP && vote_only {
                         give_up.push(*key);
                         continue;
                     }
@@ -1950,7 +1975,7 @@ impl Node {
                 }
                 _ => match self.gap_since.get(key) {
                     Some(&(f, since))
-                        if f == next && now.saturating_sub(since) >= self.gap_wait_ns(key.author, checked < next) =>
+                        if f == next && now.saturating_sub(since) >= self.gap_wait_ns(key.author, vote_only) =>
                     {
                         0
                     }
@@ -1961,7 +1986,7 @@ impl Node {
                     }
                 },
             };
-            asks.push((*key, next, count, tries, checked < next));
+            asks.push((*key, next, count, tries, vote_only));
         }
         for key in give_up {
             if let Some((seq, voter)) = self.vote_high.remove(&key) {
@@ -1978,13 +2003,22 @@ impl Node {
             self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
             self.gap_since.remove(&key);
             self.range_asked.insert(key, (next, now, tries));
-            let w = Wire::FetchRange { author: key.author, chain: key.chain, from_seq: next, count };
+            // The lowest hole, then every other hole above it in the same round (v0.1.3 P2-3): under loss a chain's
+            // holes are many and small, and asking only the lowest filled one per round trip, slower than an author
+            // makes entries [V: 35-60 entries/s against 250/s after a dark window at 20 % loss].
+            let mut ranges = vec![(next, count)];
+            let budget = (MAX_FETCH as u64).saturating_sub(u64::from(count));
+            ranges.extend(self.holes_above(&key, next + u64::from(count), budget));
             // (A'), scale fix 5.1: the author alone first, unless its link to this member is silent or lossy; then
             // the author and the best-linked peers whose votes hold the gap, a few more on each retry. Never everyone:
             // a congested downlink would get n - 1 answers.
-            let b = Bytes::from(codec::encode(&w));
-            for to in self.ask_targets(key, next, tries, vote_only) {
-                self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: b.clone() });
+            let targets = self.ask_targets(key, next, tries, vote_only);
+            for (from_seq, count) in ranges {
+                let w = Wire::FetchRange { author: key.author, chain: key.chain, from_seq, count };
+                let b = Bytes::from(codec::encode(&w));
+                for to in &targets {
+                    self.out.push(Outgoing { to: *to, lane: Lane::Protocol, bytes: b.clone() });
+                }
             }
         }
         let done: Vec<ChainKey> =
@@ -2005,10 +2039,43 @@ impl Node {
         }
     }
 
+    /// The holes of `key`'s chain from seq `from` up to its highest known seq (`range_high`): each run of seqs neither
+    /// held nor waiting in the author's queue, as (first seq, count), lowest first, at most [`MAX_HOLES`] of them and
+    /// `budget` entries in all.
+    fn holes_above(&self, key: &ChainKey, from: u64, budget: u64) -> Vec<(u64, u32)> {
+        let high = self.range_high(key);
+        if from > high || budget == 0 {
+            return Vec::new();
+        }
+        let mut have: std::collections::BTreeSet<u64> =
+            self.by_seq.get(key).map(|m| m.range(from..=high).map(|(s, _)| *s).collect()).unwrap_or_default();
+        if let Some(q) = self.deferred.get(&key.author) {
+            let lo = (key.chain, from, EntryRef(Hash([0; 32])));
+            have.extend(q.entries.range(lo..).take_while(|(k, _)| k.0 == key.chain && k.1 <= high).map(|(k, _)| k.1));
+        }
+        let mut out = Vec::new();
+        let mut left = budget;
+        let mut s = from;
+        while s <= high && left > 0 && out.len() < MAX_HOLES {
+            match have.range(s..).next() {
+                Some(&h) if h == s => s += 1,
+                next => {
+                    let end = next.copied().unwrap_or(high + 1);
+                    let n = (end - s).min(left).min(MAX_FETCH as u64);
+                    out.push((s, n as u32));
+                    left -= n;
+                    s = end;
+                }
+            }
+        }
+        out
+    }
+
     /// The highest seq known on a chain: checked, or claimed by a vote not yet given up.
     fn range_high(&self, key: &ChainKey) -> u64 {
         let checked = self.seen_high.get(key).copied().unwrap_or(0);
-        self.vote_high.get(key).map_or(checked, |(s, _)| checked.max(*s))
+        let high = self.vote_high.get(key).map_or(checked, |(s, _)| checked.max(*s));
+        high.max(self.announced_seq(key))
     }
 
     /// Build the lateness reports this member's votes and timeouts carry, when a sample or a final cut came since the
@@ -3980,6 +4047,80 @@ impl Node {
         self.stepped.or(self.present)
     }
 
+    /// (v0.1.3 P2-3) The lowest frame this member will stamp an entry at from now on: its current chain's last stamp, or
+    /// the highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
+    /// frame (the line's first frame if it has none). Never back.
+    pub(crate) fn own_next(&self) -> Frame {
+        let last = self.my_head.and_then(|(k, _, id)| self.log.get(&k, &id)).map(|e| e.entry.stamp);
+        let floor = self.admitted_at.get(&self.me).copied().unwrap_or(self.cfg.genesis.at.frame);
+        [last, self.stepped].into_iter().flatten().fold(floor, Frame::max)
+    }
+
+    /// (v0.1.3 P2-3) Send this member's head announcement: to `to`, or to every other member (the timer's).
+    fn send_heads(&mut self, to: Option<MemberKey>) {
+        let mut chains: Vec<pe_seams::ChainHead> = self
+            .pred_head
+            .iter()
+            .filter(|(k, _)| k.author == self.me)
+            .map(|(k, (seq, id))| pe_seams::ChainHead { chain: k.chain, author: self.me, seq: *seq, entry: *id })
+            .collect();
+        if let Some((k, seq, id)) = self.my_head
+            && !chains.iter().any(|c| c.chain == k.chain)
+        {
+            chains.push(pe_seams::ChainHead { chain: k.chain, author: self.me, seq, entry: id });
+        }
+        // The current chain first, then the longest: a member past `MAX_ANN_CHAINS` chains names its latest.
+        let cur = self.my_head.map(|(k, _, _)| k.chain);
+        chains.sort_by_key(|c| (Some(c.chain) != cur, std::cmp::Reverse(c.seq)));
+        chains.truncate(codec::MAX_ANN_CHAINS);
+        chains.sort();
+        let mut h = codec::Heads { author: self.me, next: self.own_next(), chains, sig: pe_seams::Signature([0; 64]) };
+        h.sig = self.signer.sign(&codec::heads_signing_bytes(self.cfg.line, &h));
+        let w = Wire::Heads(h);
+        match to {
+            Some(m) => {
+                let bytes = Bytes::from(codec::encode(&w));
+                self.out.push(Outgoing { to: m, lane: Lane::Protocol, bytes });
+            }
+            None => {
+                self.heads_sent = Some(self.now.0);
+                self.send_all(Lane::Protocol, &w, &[]);
+            }
+        }
+    }
+
+    /// (v0.1.3 P2-3) A head announcement: only from its author, a member, signed, and never behind the author's last
+    /// (its next-stamp frame never goes back). Its heads count as known seqs for the range refetch, so a lost tail is
+    /// fetched and asked again until it fills; with them held, the author's chains no longer hold the horizon below
+    /// its next-stamp frame.
+    fn take_heads(&mut self, from: PeerId, h: codec::Heads, at: HostTime) -> Result<(), Fault> {
+        if h.author != from || self.relaying.is_some() {
+            let detail = "a head announcement not from its author".to_string();
+            return Err(self.fault(from, Some(h.author), FaultKind::Protocol, detail));
+        }
+        if h.author == self.me || !self.cfg.members.contains(&h.author) {
+            return Ok(());
+        }
+        if let Some((next, _, when)) = self.announced.get(&h.author)
+            && (h.next < *next || at.0.saturating_sub(when.0) < HEADS_MIN_NS)
+        {
+            return Ok(());
+        }
+        if !self.verifier.verify(&h.author, &codec::heads_signing_bytes(self.cfg.line, &h), &h.sig) {
+            return Err(self.fault(from, Some(h.author), FaultKind::BadSignature, "a head announcement".into()));
+        }
+        self.announced.insert(h.author, (h.next, h.chains, at));
+        Ok(())
+    }
+
+    /// The seq `key`'s author last announced for that chain (0 if none).
+    fn announced_seq(&self, key: &ChainKey) -> u64 {
+        self.announced
+            .get(&key.author)
+            .and_then(|(_, cs, _)| cs.iter().find(|c| c.chain == key.chain))
+            .map_or(0, |c| c.seq)
+    }
+
     /// Send this member's `Progress` once a cut interval (F3 S2): its stepped frame and its linked heads beyond its
     /// final cut, to every other member of its epoch.
     fn send_progress(&mut self) {
@@ -4681,14 +4822,23 @@ impl EntrySource for Node {
     ///
     /// Every chain counts, an old one too: a member that started a new chain (a restart from its save) leaves its old
     /// chain's last stamp holding the horizon there (@engine-architect's L2). That's bounded: `keep_from` keeps entries
-    /// only down to the time cap, and below it the replica's last resort applies. P2-3's announcements, which name a
-    /// member's current head, let a chain that ended stop counting.
+    /// only down to the time cap, and below it the replica's last resort applies. P2-3's announcements let it stop: a
+    /// chain held through the head its author last announced counts from the announcement's next-stamp frame, which
+    /// also lets the horizon pass an idle author. A chain announced but not held at all counts from the admission
+    /// frame, and this member's own chains from its own next-stamp frame.
     fn horizon(&self) -> Option<Frame> {
         let mut low: Option<Frame> = None;
         let keys = self.log.keys();
         for m in &self.cfg.members {
+            if *m == self.me {
+                // This member's own entries are all here, and it stamps none below its next-stamp frame (P2-3).
+                let h = self.own_next();
+                low = Some(low.map_or(h, |l| l.min(h)));
+                continue;
+            }
             let mut any = false;
             let admitted = self.admitted_at.get(m).copied();
+            let ann = self.announced.get(m);
             for &key in keys.iter().filter(|k| k.author == *m) {
                 let fin = self.final_high.get(&key).copied();
                 let linked = self.pred_head.get(&key).and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp);
@@ -4696,8 +4846,22 @@ impl EntrySource for Node {
                 any = true;
                 // Nothing of its author stamped below its admission frame has effect, on any chain (S3 v1.20), so an
                 // old chain of a key admitted again holds the horizon no lower than that (@fable-reviewer's Low).
-                let h = admitted.map_or(h, |f| h.max(f));
+                let mut h = admitted.map_or(h, |f| h.max(f));
+                // Held through the head its author last announced for it: it stamps nothing there below its
+                // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way.
+                if let Some((next, cs, _)) = ann
+                    && cs.iter().any(|c| c.chain == key.chain && self.linked_seq(&key) >= c.seq)
+                {
+                    h = h.max(*next);
+                }
                 low = Some(low.map_or(h, |l| l.min(h)));
+            }
+            // A chain its author announced that isn't held here at all: none of it is held through, so it counts from
+            // the author's admission, as a member with no chain does.
+            if let Some((_, cs, _)) = ann
+                && cs.iter().any(|c| !keys.contains(&ChainKey { author: *m, chain: c.chain }))
+            {
+                any = false;
             }
             if !any {
                 // A member with no chain here counts from its admission, or else from the first frame this member
@@ -4849,6 +5013,15 @@ impl Agreement for Node {
         // A forwarded message says nothing of its origin's link to this member (scale fix 5.1).
         let silence =
             if self.relaying.is_some() { None } else { self.heard.insert(from, at).map(|t| at.0.saturating_sub(t.0)) };
+        // A peer heard first, or again after a silence (its link back, say): it hears this member's heads at once, as
+        // sends to a lost connection were dropped (@shader-lang's pe-net audit, L1/L2; v0.1.3 P2-3).
+        if self.relaying.is_none()
+            && from != self.me
+            && self.cfg.members.contains(&from)
+            && silence.is_none_or(|ns| ns > outage_silence_ns(self.cfg.outage_silence_s))
+        {
+            self.send_heads(Some(from));
+        }
         if let Some(ns) = silence.filter(|ns| *ns > outage_silence_ns(self.cfg.outage_silence_s))
             && let Some(p) = self.frame_of(at)
         {
@@ -4993,6 +5166,7 @@ impl Agreement for Node {
                 Ok(())
             }
             Wire::EpochCert { epoch, proposals, top } => self.take_epoch_cert(from, epoch, proposals, top, at),
+            Wire::Heads(h) => self.take_heads(from, h, at),
             Wire::Progress { stepped, heads, holds } => {
                 self.take_hint(from, holds);
                 self.take_progress(from, stepped, heads, at);
@@ -5099,6 +5273,9 @@ impl Agreement for Node {
             (a, b) => a.or(b),
         };
         self.send_progress();
+        if self.heads_sent.is_none_or(|t| now.0.saturating_sub(t) >= HEADS_EVERY_NS) {
+            self.send_heads(None);
+        }
         self.judge_led();
         self.ask_packages(now);
         self.push_offers(now);

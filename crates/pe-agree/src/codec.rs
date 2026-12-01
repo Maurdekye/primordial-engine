@@ -17,6 +17,34 @@ pub const MAX_SIGNERS: usize = 256;
 pub const MAX_FETCH: usize = 256;
 /// Most package ids in one `Progress` hint (the coordinator's ruling B).
 pub const MAX_HOLDS: usize = 8;
+/// Most chains one head announcement names (v0.1.3 P2-3): the author's current chain and its latest few before it.
+pub const MAX_ANN_CHAINS: usize = 4;
+
+/// (v0.1.3 P2-3; design note 2.3 and 5.) A head announcement, signed by its author: the head of each of its chains,
+/// and `next`, the lowest frame it will stamp an entry at from now on. Sent every 250 ms and to a peer heard after a
+/// silence, independent of cuts, which stop in a stall: it reveals a lost tail (the last entries of a burst lost, the
+/// author quiet since), and lets the horizon pass an idle author.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heads {
+    pub author: MemberKey,
+    pub next: Frame,
+    /// At most [`MAX_ANN_CHAINS`], each `author`'s.
+    pub chains: Vec<ChainHead>,
+    pub sig: Signature,
+}
+
+/// What a [`Heads`]' author signs: a domain tag, the line, then the announcement without its signature.
+pub fn heads_signing_bytes(line: LineId, h: &Heads) -> Vec<u8> {
+    let mut w = W(b"pe.agree.heads.v1".to_vec());
+    w.b32(&line.0.0);
+    w.b32(&h.author.0);
+    w.u64(h.next.0);
+    w.u32(h.chains.len() as u32);
+    for c in &h.chains {
+        w.head(c);
+    }
+    w.0
+}
 
 /// Everything pe-agree sends.
 #[allow(clippy::large_enum_variant)] // decoded one at a time, never stored in bulk
@@ -62,6 +90,8 @@ pub enum Wire {
     /// forwarder, as [`encode`] gave it, possibly in its epoch envelope. Signed by its own signer, so a forwarder can
     /// only withhold or delay it. Never nested, and never a block fetch.
     Relayed { origin: MemberKey, inner: Vec<u8> },
+    /// (v0.1.3 P2-3) A head announcement, sent by its author to every other member.
+    Heads(Heads),
 }
 
 /// The most bytes a [`Wire::Relayed`] message carries (a proposal with every head is about 110 kB).
@@ -88,6 +118,8 @@ const T_PACKAGE: u8 = 15;
 const T_RELAY_FOR: u8 = 16;
 const T_RELAY_REFUSED: u8 = 17;
 const T_RELAYED: u8 = 18;
+/// 22: 19-21 are the ranged catch-up's (the block-fetch cliff, agree/block-cliff).
+const T_HEADS: u8 = 22;
 
 struct W(Vec<u8>);
 
@@ -710,6 +742,16 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             w.u8(T_RELAY_REFUSED);
             w.b32(&author.0);
         }
+        Wire::Heads(h) => {
+            w.u8(T_HEADS);
+            w.b32(&h.author.0);
+            w.u64(h.next.0);
+            w.u32(h.chains.len() as u32);
+            for c in &h.chains {
+                w.head(c);
+            }
+            w.sig(&h.sig);
+        }
         Wire::Relayed { origin, inner } => {
             w.u8(T_RELAYED);
             w.b32(&origin.0);
@@ -868,6 +910,20 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
             Wire::RelayFor { author, on }
         }
         T_RELAY_REFUSED => Wire::RelayRefused { author: MemberKey(r.b32()?) },
+        T_HEADS => {
+            let author = MemberKey(r.b32()?);
+            let next = Frame(r.u64()?);
+            let n = r.count(MAX_ANN_CHAINS)?;
+            let mut chains = Vec::with_capacity(n);
+            for _ in 0..n {
+                let c = r.head()?;
+                if c.author != author {
+                    return Err(DecodeError);
+                }
+                chains.push(c);
+            }
+            Wire::Heads(Heads { author, next, chains, sig: r.sig()? })
+        }
         T_RELAYED => {
             let origin = MemberKey(r.b32()?);
             let len = r.u32()? as usize;
@@ -1118,6 +1174,17 @@ mod tests {
                 }],
                 holds: vec![PackageId(h(b"p"))],
             },
+            Wire::Heads(Heads {
+                author: MemberKey([5; 32]),
+                next: Frame(77),
+                chains: vec![ChainHead {
+                    chain: ChainId(h(b"c")),
+                    author: MemberKey([5; 32]),
+                    seq: 9,
+                    entry: EntryRef(h(b"e")),
+                }],
+                sig: Signature([3; 64]),
+            }),
             Wire::FetchPackage { id: PackageId(h(b"p")), from: 3 },
             Wire::Package { p: sample_commitment(), from: 0, intents: vec![sample_intent()] },
             Wire::Package { p: sample_commitment(), from: 5, intents: Vec::new() },

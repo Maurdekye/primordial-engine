@@ -851,6 +851,9 @@ pub struct Sim {
     cant_resync: bool,
     /// Agreement's `spill_misses` last seen, and when the player was last told of one (P2-8).
     spill_told: (u64, Option<HostTime>),
+    /// The highest frame passed to agreement's `stepped`: no entry is stamped below it (S3 v1.22, the next-stamp frame
+    /// pe-agree announces, v0.1.3 P2-3), even after a resync puts the replica back.
+    stamp_floor: Frame,
     /// The cut log, when `PE_CUT_LOG` names a file ([`Sim::with_cut_log`], [`crate::cutlog`]).
     cut_log: Option<crate::cutlog::CutLog>,
 }
@@ -1272,6 +1275,7 @@ impl Sim {
             resyncing: false,
             cant_resync: false,
             spill_told: (0, None),
+            stamp_floor: Frame(0),
             cut_log: None,
         }
     }
@@ -2415,7 +2419,7 @@ impl Sim {
         // Never into a frame already stepped: while the shown present holds (the present moved on as the lead shrank by
         // a frame) an edit, a `Leave` or an `Admit` stamped at it would be stepped again, a rollback with no one else's
         // input (the 11-27 host's solo ones). Hand entries wait for a new shown present instead (`fresh`).
-        let stamp = stamp.max(self.replica.frame());
+        let stamp = stamp.max(self.replica.frame()).max(self.stamp_floor);
         // The graceful quit (app.md 4): once asked, this member's `Leave` goes out first in the frame, at the frame's
         // stamp (never below the chain's last, which a lead may hold above the present), and it is the chain's last
         // entry. No edit or hand entry follows it, and an edit still queued is refused as agreement would refuse it.
@@ -2665,7 +2669,9 @@ impl Sim {
         // 3. Agreement's time. Its messages go to the network's outbox; a full queue is pe-net's local fault, never
         // a stall (transport.md 7). A world alone has nowhere to send them. First the replica's stepped frame, which
         // agreement reports to its peers and leads by (F3 S2): a slow replica's votes then come for cuts it can root.
-        self.agree.stepped(self.replica.frame());
+        let stepped = self.replica.frame();
+        self.stamp_floor = self.stamp_floor.max(stepped);
+        self.agree.stepped(stepped);
         let out = self.agree.tick(now, &*self.clock);
         match &mut self.net {
             Some(net) => {

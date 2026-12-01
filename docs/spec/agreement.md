@@ -907,8 +907,23 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     the highest stamp its contiguous prefix reaches (through the final head, or the linked head beyond it). A member
     with no chain held counts from its admission frame, or else from the first frame this member knows (the line's
     first cut, or E for a joiner): a member that never inputs (an agent-only seat) holds it low rather than `None`,
-    which would leave the replica no re-runs (@fable-reviewer's Low on 67e61e31b). It never goes back. Head
-    announcements (P2-3) will raise it past an idle author's last stamp.
+    which would leave the replica no re-runs (@fable-reviewer's Low on 67e61e31b). It never goes back. A chain held
+    through the head its author last announced counts from the announcement's next-stamp frame instead, and a chain
+    the author announced that isn't held at all counts from its admission; this member's own chains count from its
+    own next-stamp frame (P2-3, below).
+  - *Head announcements* (`Wire::Heads`, v0.1.3 P2-3, design note 2.3 and 5; consensus v19). Every 250 ms, and at once
+    to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
+    L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its
+    next-stamp frame: the highest of its current chain's last stamp, the highest frame its driver passed to `stepped`
+    (S3 v1.22: the driver stamps nothing below it; pe-app clamps its stamps there) and its admission frame. Signed by
+    the author (domain `pe.agree.heads.v1`, with the line), taken only from the author itself, at most one checked per
+    100 ms per author, and never one whose next-stamp frame is below the last taken. The announced heads count as
+    known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
+    one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
+    announcements go on. A false next-stamp frame costs only speed (the replica's last resort applies an entry below
+    the horizon). Tests (node_tests/stamps.rs): an idle author's announcements let the horizon pass its last stamp
+    (red: the horizon stays at its last stamp, frame 60 against a present of 240); a lost tail in a stall fills
+    within a second (a guard: the stalled view's timeouts carry heads too).
   - *Retention for the replica's history* (`keep_from(tail)`): entries from the tail on are kept, down to the time
     cap (`keep_s`); the byte limit doesn't trim at or above the tail. Below what is kept, the entry log on disk
     serves them (`entries_spilled`, P2-8, next).

@@ -331,6 +331,18 @@ impl Sim {
                     Wire::EpochCert { epoch, proposals, top }
                 }
             },
+            // (v0.1.3 P2-3) A wild next-stamp frame or wild heads under the old signature, or a stale one again.
+            Wire::Heads(mut h) => match self.rng.next() % 3 {
+                0 => {
+                    h.next = Frame(self.wild(h.next.0));
+                    Wire::Heads(h)
+                }
+                1 => {
+                    h.chains = self.twist_heads(h.chains);
+                    Wire::Heads(h)
+                }
+                _ => Wire::Heads(h),
+            },
             Wire::Progress { stepped, heads, mut holds } => match self.rng.next() % 4 {
                 0 => Wire::Progress { stepped: Frame(self.wild(stepped.0)), heads, holds },
                 1 => {
