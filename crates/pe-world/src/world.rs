@@ -323,6 +323,12 @@ impl World {
         &self.cycle_pins
     }
 
+    /// [`World::cycle_pins`], shared: the same `Arc` until a `SetCycleBreak` changes the table, so a logic stage can
+    /// tell an unchanged table by pointer.
+    pub fn cycle_pins_shared(&self) -> Arc<crate::cycle_pins::Pins> {
+        Arc::clone(&self.cycle_pins)
+    }
+
     /// `id`'s tombstone, noted as a read of its existence (`crate::putback`: existence covers the tombstone).
     pub fn tombstone(&self, id: ObjectId) -> Option<&Tombstone> {
         self.store.note(pe_sim::StoreRead::Exists(id));

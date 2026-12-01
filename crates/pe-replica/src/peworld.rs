@@ -516,7 +516,7 @@ impl WorldModel for PeWorld {
         let (line, rate_hz) = (self.world.line(), self.world.rate().hz());
         let before = self.world.clone();
         let view = self.world.per_player_view();
-        let pins = self.world.cycle_pins().clone();
+        let pins = self.world.cycle_pins_shared();
         let mut out = self.world.logic_stage(|store, guard, faulted, check, acts| {
             let world = StageWorld {
                 frame,

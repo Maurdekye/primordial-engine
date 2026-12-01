@@ -74,8 +74,9 @@ pub struct StageWorld<'a> {
     pub acts: Option<&'a pe_world::acts::StageActs>,
     /// The world's per-player tables at the stage's start (logic.md 7.4); `None` when no field is per-player.
     pub per_player: Option<&'a pe_world::per_player::PerPlayerView>,
-    /// The world's pinned cycle breaks (logic.md 3.5; pe-world `cycle_pins`), in key order.
-    pub pins: &'a pe_world::cycle_pins::Pins,
+    /// The world's pinned cycle breaks (logic.md 3.5; pe-world `cycle_pins`), in key order. Shared, so the runner
+    /// rebuilds its own list only when the table changed (`World::cycle_pins_shared`).
+    pub pins: &'a std::sync::Arc<pe_world::cycle_pins::Pins>,
 }
 
 /// An event a script emitted (logic.md 3.2), for the frame's effects.
@@ -230,7 +231,7 @@ fn run_fixture_stage(
     let guard = |_: ObjectId| false;
     let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
     let frame = store.frame();
-    let no_pins = pe_world::cycle_pins::Pins::new();
+    let no_pins = std::sync::Arc::<pe_world::cycle_pins::Pins>::default();
     let world = StageWorld {
         frame,
         line: fx.line,

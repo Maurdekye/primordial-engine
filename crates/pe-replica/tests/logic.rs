@@ -1659,7 +1659,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
-                pins: &pe_world::cycle_pins::Pins::new(),
+                pins: &std::sync::Arc::default(),
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -2091,7 +2091,7 @@ mod lamp {
             let faulted = BTreeSet::new();
             let guard = |_: ObjectId| false;
             let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
-            let no_pins = pe_world::cycle_pins::Pins::new();
+            let no_pins = std::sync::Arc::<pe_world::cycle_pins::Pins>::default();
             let world = |frame| StageWorld {
                 frame: Frame(frame),
                 line: fx.line,
@@ -2193,7 +2193,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
-                pins: &pe_world::cycle_pins::Pins::new(),
+                pins: &std::sync::Arc::default(),
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -2317,7 +2317,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
-                pins: &pe_world::cycle_pins::Pins::new(),
+                pins: &std::sync::Arc::default(),
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -2371,7 +2371,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
-                pins: &pe_world::cycle_pins::Pins::new(),
+                pins: &std::sync::Arc::default(),
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);

@@ -433,6 +433,9 @@ pub struct LogicRunner {
     /// code (3.6). Only scripts the world marks faulted: a fault a rollback undid, or a script that left, is dropped
     /// at the next stage (@shader-reviewer's Low on F5), so the text is the fault the world's frame names.
     faults: BTreeMap<AssetId, String>,
+    /// The world's pin table as last given, and the pins that cut from it, in its key order: rebuilt only when the
+    /// stage's table is another `Arc` (@fable-reviewer's L4).
+    pins: Option<(Arc<pe_world::cycle_pins::Pins>, Vec<run::CyclePin>)>,
 }
 
 impl LogicRunner {
@@ -456,6 +459,7 @@ impl LogicRunner {
             refused: BTreeMap::new(),
             why: BTreeMap::new(),
             faults: BTreeMap::new(),
+            pins: None,
         }
     }
 
@@ -741,12 +745,22 @@ impl ScriptRunner for LogicRunner {
         ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
         ctx.physics = Some(physics_fields());
         // The rows that cut, in the world's key order (a `Kept` row waits for a script's own `prev`, manifest v3).
-        let pins: Vec<run::CyclePin> = (world.pins.iter())
-            .filter(|(_, r)| **r == pe_world::cycle_pins::PinRow::Cut)
-            .map(|(k, _)| run::CyclePin { script: Hash(k.script), system: k.system.clone(), component: k.component })
-            .collect();
-        ctx.pins = &pins;
+        if !self.pins.as_ref().is_some_and(|(t, _)| Arc::ptr_eq(t, world.pins)) {
+            let cut = (world.pins.iter())
+                .filter(|(_, r)| **r == pe_world::cycle_pins::PinRow::Cut)
+                .map(|(k, _)| run::CyclePin {
+                    script: Hash(k.script),
+                    system: k.system.clone(),
+                    component: k.component,
+                })
+                .collect();
+            self.pins = Some((Arc::clone(world.pins), cut));
+        }
+        let pins = self.pins.take().expect("set just above");
+        ctx.pins = &pins.1;
         let r = self.logic.run_stage(store, &mut ctx);
+        drop(ctx);
+        self.pins = Some(pins);
         let mut out = StageOutcome { missing, fp_resets: r.fp_resets, ..StageOutcome::default() };
         self.faults.retain(|a, _| world.faulted.contains(a));
         for f in &r.faults {

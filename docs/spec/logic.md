@@ -359,9 +359,9 @@ into the module, so they are the same bytes on every machine [I; to check with t
       a pinned `prev` edge: the reader runs before that writer. A pin whose read is on no cycle cuts nothing and is
       kept for when one forms (the user: cuts exist only where a cycle has to be broken).
     - The default rule still breaks any cycle left, but never picks a member with a pinned edge into it from inside
-      the cycle. If every member has one, the pinned edge of the last pin in key order goes instead. A declared stage
-      outranks a pin: a `post_physics` reader can't run before a writer on an earlier side. Either way the pin is
-      reported "not fully cut".
+      the cycle. If every member has one, a pinned edge goes instead: of the edges whose drop frees their member, the
+      one of the last pin in key order, else the last pin's. A declared stage outranks a pin: a `post_physics` reader
+      can't run before a writer on an earlier side. Either way the pin is reported "not fully cut".
     - The order is a pure function of the script rows and the pins, and is recomputed when either changes; replay
       uses the pins in force at each frame.
     - **A player reaches it** through pe-app's console: `cycles` lists every read on a cycle in this machine's last

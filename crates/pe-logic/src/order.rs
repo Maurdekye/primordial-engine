@@ -28,8 +28,9 @@
 //! writer's read edge into the reader is dropped (reported as a [`Break`]), and a pinned `prev` edge takes its place:
 //! the reader runs before that writer and reads the field one step late. A pin whose read is on no cycle is
 //! [`PinUse::Unused`], kept for when one forms. A cycle that remains is broken by the default rule, which never picks
-//! a member with a pinned edge into it from inside the cycle (F1). If every member has one, the pinned edge with the
-//! highest pin index is dropped instead, and that pin is [`PinUse::NotHonoured`].
+//! a member with a pinned edge into it from inside the cycle (F1). If every member has one, a pinned edge is dropped
+//! instead: the highest pin's among those whose drop frees their member, else the highest pin's. That pin is
+//! [`PinUse::NotHonoured`].
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -469,11 +470,23 @@ impl<'a, K: Ord + Clone, F: Ord + Clone> Graph<'a, K, F> {
         };
         let first = comp.iter().copied().filter(|&v| !held(self, v, true)).min_by_key(|&v| self.rank(v));
         let Some(first) = first else {
-            // Only pinned members: the pinned edge of the highest pin goes, and the cycle is sorted again.
-            let e = (comp.iter())
+            // Only held members: a pinned edge goes, and the cycle is sorted again. The highest pin's edge whose drop
+            // frees its member (no other hard or pinned edge into it from the cycle), so one drop is enough; if none
+            // would, the highest pin's (@fable-reviewer's L3).
+            let pinned: Vec<usize> = (comp.iter())
                 .flat_map(|&v| self.into[v].iter().copied())
                 .filter(|&e| comp.contains(&self.edges[e].from) && self.edges[e].pin.is_some())
-                .max_by_key(|&e| (self.edges[e].pin, e))
+                .collect();
+            let frees = |e: usize| {
+                let to = self.edges[e].to;
+                !self.into[to].iter().any(|&x| {
+                    let edge = &self.edges[x];
+                    x != e && comp.contains(&edge.from) && (edge.hard || edge.pin.is_some())
+                })
+            };
+            let highest = |es: &mut dyn Iterator<Item = usize>| es.max_by_key(|&e| (self.edges[e].pin, e));
+            let e = highest(&mut pinned.iter().copied().filter(|&e| frees(e)))
+                .or_else(|| highest(&mut pinned.iter().copied()))
                 .expect("hard edges can't cycle on their own, so a member is held by a pinned edge");
             let edge = self.edges[e].clone();
             let k = edge.pin.expect("pinned");
@@ -645,6 +658,24 @@ mod tests {
                 Break { from: At::System(0), to: At::System(1), why: Why::Read(("E", "e")) },
             ]
         );
+    }
+
+    /// @fable-reviewer's L3: when only pinned members are left, the edge that goes is the highest pin's among those
+    /// whose drop frees their member. Here A holds B by pin 0, and B holds A by pins 1 and 2: dropping pin 2's edge
+    /// (the highest) would leave A held by pin 1, so pin 0's goes, B runs first, and pins 1 and 2 stand.
+    #[test]
+    fn the_fallback_drops_a_pin_that_frees_its_member() {
+        let nodes = [node(0), node(1)];
+        let mut g = Graph::new(&nodes, &Physics::default());
+        for (k, (from, to)) in [(0, 1), (1, 0), (1, 0)].into_iter().enumerate() {
+            let at = g.edges.len();
+            g.edge(from, to, false, Some(Why::Prev(("A", "x"))));
+            g.edges[at].pin = Some(k);
+            g.pins.push(PinUse::Cut);
+        }
+        let o = g.run();
+        assert_eq!(o.pre, vec![1, 0]);
+        assert_eq!(o.pins, vec![PinUse::NotHonoured, PinUse::Cut, PinUse::Cut]);
     }
 
     /// A pin on a read that closes no cycle cuts nothing (the user: cuts only where a cycle must be broken).
