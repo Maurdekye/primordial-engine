@@ -661,6 +661,28 @@ pub trait Agreement: EntrySource + Send {
     fn awaiting_departure(&self) -> Vec<MemberKey> {
         Vec::new()
     }
+
+    /// (S3 v1.20; agreement.md 8, "Not responding".) Who this member hasn't heard acting lately, for pe-app's
+    /// "<player> isn't responding" (app.md 4): each other member of the epoch with the frames since the newest frame of
+    /// new content it signed that this member holds, and the bound past which pe-app says so. Local by design: each
+    /// member judges by what it has heard, on its own clock. Empty in a source with no one to hear.
+    fn not_heard(&self) -> NotHeard {
+        NotHeard::default()
+    }
+}
+
+/// (S3 v1.20.) [`Agreement::not_heard`]'s answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotHeard {
+    /// Each other member of the epoch, ascending by key, with the frames since this member last heard it acting: the
+    /// newest frame of new content it signed that this member holds. That is an entry's own stamp (so its old entries
+    /// arriving late show when it last acted, not now), or the present for its vote or timeout in this member's
+    /// current view or the one before. A non-voter's advancing `Progress` counts as a vote does.
+    pub members: Vec<(MemberKey, u64)>,
+    /// Frames of that silence past which a member counts as not responding here: 5 s, or twice the current view's
+    /// timeout if that is longer, since a healthy member that isn't leading and sends no input signs about one timeout
+    /// per view (@fable-reviewer's M1).
+    pub bound_frames: u64,
 }
 
 #[cfg(test)]

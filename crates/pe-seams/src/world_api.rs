@@ -339,6 +339,11 @@ pub struct MemberInfo {
     pub name: String,
     pub role: String,
     pub here: bool,
+    /// (S6 v1.16; api.md 5.1.) Linked, but this machine hasn't heard it acting for this many seconds, past the bound
+    /// at which its players are told "<player> isn't responding" (app.md 4). Judged by this machine alone. Left out
+    /// while it is heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_responding_s: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

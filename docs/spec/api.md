@@ -321,6 +321,9 @@ with `not_ready`.
 - `session` carries `health`, read from the view, never inferred from two frame numbers: `agreed`, or
   `{"repairing": {"since": frame}}`. `watch`'s `session` items report each change of it as `health_changed`:
   `repairing` before the rest of its view's news, `agreed` after the repair's verdicts.
+- `session`'s `members` give each linked member this machine hasn't heard acting past the bound
+  `not_responding_s`: the seconds since (S6 v1.16; app.md 4, "A member that isn't responding"; agreement.md 8). It is
+  this machine's judgement alone, and left out while the member is heard.
 - `session` lists `scripts_not_running`: each script this machine can't run, with `script` (`"a:…"`), `object`
   (for a bind that fails on one object; left out when the script can't run at all), `since_frame` (the frame it
   stopped running from, or never ran from, here) and `why` (its module isn't held on this machine, or it won't
@@ -1344,6 +1347,8 @@ advice):
   - **S6 v1.15** (v0.1.3's corrections, @engine-architect while @api-eng is halted; reviewer @diverge-eng):
     `Outcome.corrected` and `ChangeItem.corrected`, left out when false: the item replaces a final one, after a late
     change was re-run in below the final frame (5.4, 7).
+  - **S6 v1.16** (a member that isn't responding, @api-eng): `MemberInfo.not_responding_s: Option<u32>`, left out
+    while the member is heard; from `SessionFacts.not_responding` (5.1).
 
 ## 12. Open points, and whose they are
 

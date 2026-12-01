@@ -811,11 +811,18 @@ fn interval_ms(node: &NodeConfig) -> Result<u32, GenesisError> {
 }
 
 /// pe-agree's configuration of a session: every setting the members must share is this build's, pe-agree's
-/// defaults. net.rs may change only the local ones ([`Genesis::ball_pit`]), which `consensus_hash` leaves out, and
-/// today changes none. One function for [`consensus_hash`] and [`Genesis::start`], so the hash a record carries and
+/// defaults but one. net.rs may change only the local ones ([`Genesis::ball_pit`]), which `consensus_hash` leaves out,
+/// and today changes none. One function for [`consensus_hash`] and [`Genesis::start`], so the hash a record carries and
 /// the configuration a machine runs can't drift apart.
+///
+/// The one: the silence tally is off (`silence_s` infinite, which pe-agree reads as "never removes"). The user ruled
+/// that a silent machine is never dropped (11-29, Q2 b), after accepting the 30 s removal on 11-27; the later ruling
+/// stands (@coordinator-opus). Players are told instead ([`crate::responding`]). `silence_s` is in the consensus hash,
+/// so a build with the tally on and one with it off refuse each other.
 fn node_config(line: LineId, members: Vec<MemberKey>, genesis: Cut) -> NodeConfig {
-    NodeConfig::new(line, members, genesis)
+    let mut c = NodeConfig::new(line, members, genesis);
+    c.silence_s = f64::INFINITY;
+    c
 }
 
 /// A fresh session nonce from the operating system's randomness (getrandom, the source pe-net-crypto uses).

@@ -112,6 +112,8 @@ pub struct FpsUi {
     /// The readout's figures, and whether it is on.
     lag: Arc<crate::lag::LagReadout>,
     lag_shown: &'static AtomicBool,
+    /// How long this machine's simulation loop has been stuck, if it is (the stall watch's [`crate::stall::SIM`]).
+    sim_stuck: fn() -> Option<std::time::Duration>,
 }
 
 impl Drop for FpsUi {
@@ -132,7 +134,16 @@ impl FpsUi {
         lag: Arc<crate::lag::LagReadout>,
         lag_shown: &'static AtomicBool,
     ) -> FpsUi {
-        FpsUi { inner, counter: FpsCounter::default(), label: None, timing: FrameTiming::default(), lag, lag_shown }
+        let sim_stuck = || crate::stall::SIM.stuck();
+        FpsUi {
+            inner,
+            counter: FpsCounter::default(),
+            label: None,
+            timing: FrameTiming::default(),
+            lag,
+            lag_shown,
+            sim_stuck,
+        }
     }
 
     /// Where the label goes this frame: under the wrist button while the left wrist is tracked, at the top of the
@@ -185,6 +196,12 @@ impl FpsUi {
                         lines.push(text);
                         tones.push(tone);
                     }
+                }
+                // This machine's simulation stuck while its frames still draw: the others hear nothing from it, and
+                // its status line, which the simulation sets, can't say so (crate::responding).
+                if let Some(d) = (self.sim_stuck)() {
+                    lines.push(crate::responding::this_game_stuck(d.as_secs_f64()));
+                    tones.push(Tone::Bad);
                 }
                 let spec = PanelSpec { lines, ..Default::default() };
                 let p = self.label.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));

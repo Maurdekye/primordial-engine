@@ -103,6 +103,9 @@ pub struct SessionFacts {
     /// (app.md 4, "A world with scripts: an M1 limit"): the joiner's import carries no script archive, so it could
     /// neither build nor attest a script still pending at the reconfiguring cut.
     pub joining: bool,
+    /// (S6 v1.16.) Members linked here that this machine hasn't heard acting past the bound, with the seconds since
+    /// (pe-app's `responding`; app.md 4, "A member that isn't responding"). `MemberInfo::not_responding_s`.
+    pub not_responding: Vec<(MemberId, u32)>,
 }
 
 /// A script this machine can't run, as pe-app knows it (S6 v1.9's `ScriptNotRunning`).
@@ -1199,16 +1202,30 @@ impl<S: WorldSource + 'static> Api<S> {
         let snap = self.src.latest();
         let role = |m: MemberId| role_of(snap.perms(m.into()).unwrap_or(0));
         let name = |m: MemberId| self.src.member_name(m).unwrap_or_default();
+        let quiet = |m: MemberId| facts.not_responding.iter().find(|(k, _)| *k == m).map(|(_, s)| *s);
         let mut members: Vec<MemberInfo> = snap
             .members()
             .map(|(k, p)| {
                 let m: MemberId = k.into();
-                MemberInfo { member: m, name: name(m), role: role_of(p).0.into(), here: facts.here.contains(&m) }
+                MemberInfo {
+                    member: m,
+                    name: name(m),
+                    role: role_of(p).0.into(),
+                    here: facts.here.contains(&m),
+                    not_responding_s: quiet(m),
+                }
             })
             .collect();
         for m in &facts.here {
             if snap.perms((*m).into()).is_none() {
-                members.push(MemberInfo { member: *m, name: name(*m), role: role_of(0).0.into(), here: true });
+                let not_responding_s = quiet(*m);
+                members.push(MemberInfo {
+                    member: *m,
+                    name: name(*m),
+                    role: role_of(0).0.into(),
+                    here: true,
+                    not_responding_s,
+                });
             }
         }
         let kept = members.iter().any(|m| m.here && m.role == "admin");
@@ -1615,6 +1632,7 @@ mod tests {
                 agents_move_user: MOVE_OK.with(|c| c.get()),
                 scripts_not_running: NOT_RUNNING.with(|c| c.borrow().clone()),
                 joining: JOINING.with(|c| c.get()),
+                not_responding: Vec::new(),
             }
         }
     }

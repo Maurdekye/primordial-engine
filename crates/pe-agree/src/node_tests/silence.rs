@@ -455,3 +455,81 @@ fn silence_votes_against_a_non_voter_from_separate_blips_never_add_up() {
         s.assert_same_final_log();
     }
 }
+
+/// Member `i`'s [`Agreement::not_heard`] frames for member `k`, and its bound.
+fn not_heard(s: &Sim, i: usize, k: usize) -> (u64, u64) {
+    let n = Agreement::not_heard(&s.nodes[i]);
+    let key = s.keys.key(k);
+    let frames = n.members.iter().find(|(m, _)| *m == key).map(|(_, f)| *f).expect("k is a member here");
+    assert!(n.members.iter().all(|(m, _)| *m != s.keys.key(i)), "member {i} lists itself");
+    (frames, n.bound_frames)
+}
+
+#[test]
+fn a_frozen_member_is_not_heard_acting_and_the_live_ones_are_at_3_with_the_tally_off() {
+    // "Not responding" (S3 v1.20): member 2 stops at 1 s. With the tally off (v0.1.3: a silent machine is never
+    // dropped) nobody is removed, and each live member reads member 2 past the bound within a second of 5 s, the other
+    // live member well under it all along.
+    for seed in [481u64, 482] {
+        let mut s = sim(3, seed, f64::INFINITY);
+        s.down_from[2] = 1_000;
+        s.run(3_000);
+        for (i, live) in [(0, 1), (1, 0)] {
+            let (frames, bound) = not_heard(&s, i, 2);
+            assert!(bound >= 300, "seed {seed}: the bound is at least 5 s at 60 Hz: {bound}");
+            assert!(frames < bound, "seed {seed}: member {i} reads 2 past the bound at 3 s: {frames} of {bound}");
+            assert!(not_heard(&s, i, live).0 < 30, "seed {seed}: member {i} reads live {live} as quiet");
+        }
+        let mut seen = [None; 2];
+        while s.now / MS < 12_000 {
+            let next = s.now / MS + 50;
+            s.run(next);
+            for (i, seen) in seen.iter_mut().enumerate() {
+                let (frames, bound) = not_heard(&s, i, 2);
+                if frames >= bound && seen.is_none() {
+                    *seen = Some(s.now / MS);
+                }
+                let live = 1 - i;
+                assert!(not_heard(&s, i, live).0 < bound / 4, "seed {seed}: member {i} reads live {live} as quiet");
+            }
+        }
+        for (i, at) in seen.iter().enumerate() {
+            let at = at.unwrap_or_else(|| panic!("seed {seed}: member {i} never read member 2 past the bound"));
+            eprintln!("seed {seed}: member {i} reads member 2 not responding at {at} ms");
+            assert!((5_900..=7_500).contains(&at), "seed {seed}: member {i} at {at} ms");
+        }
+        for i in 0..2 {
+            assert_eq!(s.nodes[i].members(), keys_of(&s, &[0, 1, 2]), "seed {seed}: the tally is off");
+            assert!(s.protocol[i].is_empty(), "seed {seed}: member {i} signed {:?}", s.protocol[i]);
+        }
+    }
+}
+
+#[test]
+fn a_member_whose_sends_come_back_is_heard_acting_again() {
+    // Member 2's sends are lost from 1 s to 8 s while it keeps playing; then they arrive again, and with them its
+    // entries from the gap, which carry their own stamps. Member 0 reads it past the bound before, and fresh within a
+    // second after.
+    let mut s = sim(3, 491, f64::INFINITY);
+    s.mute = Some((2, 1_000, 8_000));
+    s.run(7_800);
+    let (frames, bound) = not_heard(&s, 0, 2);
+    assert!(frames >= bound, "muted for 6.8 s: {frames} of {bound}");
+    s.run(9_000);
+    let (frames, _) = not_heard(&s, 0, 2);
+    assert!(frames < 60, "a second after its sends came back: {frames} frames");
+}
+
+#[test]
+fn at_2_the_bound_stays_5_s_while_the_other_member_is_down() {
+    // At n = 2 a lone member forms no timeout certificate while member 1 is down, so its view (and its view's timeout)
+    // never moves on, and the bound stays 5 s: member 0 reads member 1 past it 5 s after it went down, and never
+    // removes it. [V] The bound was 300 frames at 30 s.
+    let mut s = sim(2, 223, f64::INFINITY);
+    s.down_from[1] = 1_000;
+    s.run(30_000);
+    let (frames, bound) = not_heard(&s, 0, 1);
+    assert_eq!(bound, 300, "5 s at 60 Hz");
+    assert!(frames >= bound, "29 s down: {frames} of {bound}");
+    assert_eq!(s.nodes[0].members(), keys_of(&s, &[0, 1]));
+}

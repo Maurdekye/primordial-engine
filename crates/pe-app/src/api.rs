@@ -146,6 +146,9 @@ struct Inner {
     joining: bool,
     /// The scripts this machine can't run, as the attester last found them (`Attester::not_running`).
     scripts_not_running: Vec<(AssetId, Frame, String)>,
+    /// Members linked here that this machine hasn't heard acting past the bound, with the seconds since (the
+    /// simulation's `crate::responding`; S6 v1.16).
+    not_responding: Vec<(MemberKey, u32)>,
     /// The scripts this machine's runner doesn't run, or that faulted, as the simulation thread last found them
     /// (`crate::scripts::ScriptWatch::not_running`).
     runner_not_running: Vec<(AssetId, Frame, String)>,
@@ -170,6 +173,7 @@ impl ApiShared {
             caught_up_once: false,
             joining: false,
             scripts_not_running: Vec::new(),
+            not_responding: Vec::new(),
             runner_not_running: Vec::new(),
         };
         ApiShared { facts, keep_frames, inner: Mutex::new(inner), fresh: Condvar::new() }
@@ -240,6 +244,11 @@ impl ApiShared {
 
     /// The scripts this machine can't run, for session_info (S6's `scripts_not_running`): the attester's thread
     /// sets them after each pass (builds.rs).
+    /// Who isn't responding here, from the simulation thread (crate::responding).
+    pub fn not_responding(&self, list: Vec<(MemberKey, u32)>) {
+        self.lock().not_responding = list;
+    }
+
     pub fn scripts_not_running(&self, list: Vec<(AssetId, Frame, String)>) {
         self.lock().scripts_not_running = list;
     }
@@ -372,6 +381,7 @@ impl WorldSource for ApiWorld {
             tick_hz: self.0.facts.rate.hz(),
             agents_move_user: false,
             joining: g.joining,
+            not_responding: g.not_responding.iter().map(|(k, s)| (MemberId::from(*k), *s)).collect(),
             // The attester's (not built here) first, then the runner's for any other script.
             scripts_not_running: (g.scripts_not_running.iter())
                 .chain(

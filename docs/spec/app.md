@@ -954,6 +954,26 @@ with @fable-reviewer's refinements, and):
    stays, and the console says nothing more about that member's link, unless the other side's redial still reaches
    this one: then it is back, and the note comes down.
 
+   **A member that isn't responding** (v0.1.3; after the 11-28 live test, where a member's game stopped sending for
+   156 s while its link stayed up and nobody was told): a member whose link is up but that this machine hasn't heard
+   acting past pe-agree's bound (5 s, or twice the current view's timeout if longer, until head announcements; S3
+   `not_heard`, agreement.md 8) isn't responding here. Each machine judges by what it hears, on its own clock, and
+   nobody is removed (pe-app sets `silence_s` to infinity: a silent machine is never dropped, the user's Q2 b).
+   - The status line says "Player 1a2b isn't responding (12 s)" ("Player 1a2b and player 3c4d aren't responding",
+     giving the longest), after this machine's own state ("Behind by …", "Resyncing …", the re-run's "Late actions …")
+     and " · ". From 30 s it says what's true. At n = 2: "— you can keep playing; your changes reach them when
+     they're back, or press New session and they can join you by address" (Leave this domain on a member that
+     joined). At n >= 3: "— nobody can join until player 1a2b is back; start a new session to carry on without them"
+     (v0.1.3's join guard).
+   - The console and the in-world notices say "Player 1a2b isn't responding." when it starts and "Player 1a2b is
+     responding again, after 12 s." when it ends. A member whose link drops or closes gets the link's lines above
+     instead.
+   - pe-api's session gives the seconds as `not_responding_s` on the member (api.md 5.1).
+   - **The silent side:** a machine whose simulation is stuck while its frames still draw shows "This game isn't
+     responding (8 s)" on its frame counter's label (the stall watch's simulation beat, past 2 s). When the
+     simulation resumes after 2 s or more, the console and the notices say "This game was stuck for 14 s; catching
+     up." A frozen frame loop or process shows nothing until it resumes; the stall watch logs it.
+
    M1 keeps no world past any quit (saves are M5), so a stranded member loses nothing a normal quit doesn't; "delayed,
    never lost" is about edits within a live session. In M1 these lines go to the console only, in
    both modes. A window or headset overlay, and a "stranded" health state in S5 for pe-render to show, come later.

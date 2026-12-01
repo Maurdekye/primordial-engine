@@ -49,7 +49,7 @@ pub mod test_util;
 
 pub use agree::{
     AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, Fault, FaultKind, FinalCut, LEAVE, LatenessReport,
-    Outgoing, SelfTest, SubmitError, VoidReason, VoteResult, is_leave, quorum,
+    NotHeard, Outgoing, SelfTest, SubmitError, VoidReason, VoteResult, is_leave, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier};
 pub use gov::{ADMIT, Admit, GovState, GovVerdict, REMOVE, ROLE_ADMIN, Remove, RemoveReason, VOTER, Voter};

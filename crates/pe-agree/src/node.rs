@@ -667,6 +667,12 @@ pub struct Node {
     /// The silence clock: per member, the newest frame of new content signed by it that this member holds (an entry's
     /// stamp, or the present for a current vote or timeout). Set to the present when first looked at.
     heard_new: BTreeMap<MemberKey, Frame>,
+    /// (S3 v1.20, "Not responding".) Per member, the newest frame it was heard acting, for [`Agreement::not_heard`]:
+    /// an entry's own stamp (never past the present), or the present for a vote or timeout in this member's current
+    /// view or the one before, or a non-voter's advancing `Progress`. Stricter than `heard_new`, whose vote window is
+    /// [`SILENCE_VIEWS`], so a relayed vote from a few views back doesn't hide a frozen member. Set to the present when
+    /// a member is first seen at a tick.
+    acting: BTreeMap<MemberKey, Frame>,
     /// Per member, when this member's next silence vote against it may be offered in this epoch (host ns): `silence_s`
     /// after one it signed, or [`SILENCE_RETRY_NS`] after an offer the driver didn't sign (@chunks-reviewer's Low 2 on
     /// 544655cf).
@@ -867,6 +873,10 @@ const OLD_EPOCH_KEEP_NS: i64 = 30_000_000_000;
 /// A vote or timeout for a view at least this far below this member's own is old content: it doesn't reset its
 /// signer's silence clock ("Silent members").
 const SILENCE_VIEWS: u64 = 4;
+
+/// (S3 v1.20, "Not responding".) Seconds of not hearing a member acting before pe-app says it isn't responding, at
+/// least; twice the current view's timeout when that is longer ([`Agreement::not_heard`]).
+const NOT_RESPONDING_S: f64 = 5.0;
 
 /// How soon a silence vote the driver didn't sign is offered again (host ns).
 const SILENCE_RETRY_NS: i64 = 1_000_000_000;
@@ -1276,6 +1286,7 @@ impl Node {
             left: false,
             tally: Tally::new(start),
             heard_new: BTreeMap::new(),
+            acting: BTreeMap::new(),
             voted: BTreeMap::new(),
             departed_due: BTreeMap::new(),
             settled: BTreeMap::new(),
@@ -1428,6 +1439,9 @@ impl Node {
             // New content signed by the author: its silence clock moves to the entry's stamp ("Silent members").
             let h = self.heard_new.entry(author).or_insert(e.entry.stamp);
             *h = (*h).max(e.entry.stamp);
+            let stamp = self.present.map_or(e.entry.stamp, |p| e.entry.stamp.min(p));
+            let a = self.acting.entry(author).or_insert(stamp);
+            *a = (*a).max(stamp);
             *seen = e.entry.seq;
             self.seen_stamp.insert(key, e.entry.stamp.min(horizon));
         }
@@ -3233,6 +3247,7 @@ impl Node {
         let leavers: Vec<MemberKey> = changes.leaves.into_keys().collect();
         for k in &leavers {
             self.heard_new.remove(k);
+            self.acting.remove(k);
         }
         let admitted_roles: Vec<(MemberKey, u32)> = changes.admits.into_iter().map(|(k, (_, r))| (k, r)).collect();
         let admitted: Vec<MemberKey> = admitted_roles.iter().map(|(k, _)| *k).collect();
@@ -3887,6 +3902,8 @@ impl Node {
         if self.cfg.non_voters.contains(&from) && before.is_some_and(|b| stepped > b) {
             let h = self.heard_new.entry(from).or_insert(p);
             *h = (*h).max(p);
+            let a = self.acting.entry(from).or_insert(p);
+            *a = (*a).max(p);
         }
     }
 
@@ -4237,6 +4254,12 @@ impl Node {
     /// (within [`SILENCE_VIEWS`] of this member's), so `voter`'s silence clock moves to the present. A replayed old
     /// vote, relayed by anyone, moves nothing ("Silent members").
     fn heard_vote(&mut self, voter: MemberKey, view: u64) {
+        if let Some(p) = self.present
+            && view.saturating_add(1) >= self.core.view()
+        {
+            let a = self.acting.entry(voter).or_insert(p);
+            *a = (*a).max(p);
+        }
         if view.saturating_add(SILENCE_VIEWS) < self.core.view() {
             return;
         }
@@ -4820,6 +4843,13 @@ impl Agreement for Node {
         self.rate_hz = rate;
         self.ticked = true;
         self.present = clock.frame_at(now);
+        if let Some(p) = self.present {
+            for k in &self.cfg.members {
+                if *k != self.me {
+                    self.acting.entry(*k).or_insert(p);
+                }
+            }
+        }
         self.end_import();
         self.admit_deferred(now);
         self.ask_ranges();
@@ -4986,6 +5016,19 @@ impl Agreement for Node {
 
     fn awaiting_departure(&self) -> Vec<MemberKey> {
         self.tally.awaiting.iter().copied().collect()
+    }
+
+    fn not_heard(&self) -> pe_seams::agree::NotHeard {
+        let Some(p) = self.present else { return Default::default() };
+        let members = (self.cfg.members.iter())
+            .filter(|k| **k != self.me)
+            .map(|k| (*k, p.0.saturating_sub(self.acting.get(k).map_or(p.0, |f| f.0))))
+            .collect();
+        let rate = u64::from(self.rate_hz.max(1));
+        let view_timeout = u64::try_from(self.core.timeout()).unwrap_or(0);
+        let bound_ns = (NOT_RESPONDING_S * 1e9) as u64;
+        let bound_ns = bound_ns.max(view_timeout.saturating_mul(2));
+        pe_seams::agree::NotHeard { members, bound_frames: (bound_ns.saturating_mul(rate)).div_ceil(1_000_000_000) }
     }
 
     fn ready_root(&mut self, package: PackageId, x: CutRef, root: Hash) {

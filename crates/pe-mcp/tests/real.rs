@@ -69,6 +69,7 @@ impl WorldSource for Src {
             agents_move_user: false,
             scripts_not_running: vec![],
             joining: false,
+            not_responding: Vec::new(),
         }
     }
 }

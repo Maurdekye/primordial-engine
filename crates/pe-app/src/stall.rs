@@ -132,6 +132,18 @@ impl Beat {
         self.at.store(0, Relaxed);
     }
 
+    /// How long the loop has been in its current phase, if it is watched and that is [`STUCK_AFTER`] or more: read by
+    /// the frame loop to say on screen that the simulation isn't responding ([`crate::responding`]). One relaxed load.
+    pub fn stuck(&self) -> Option<Duration> {
+        self.stuck_at(now_ns())
+    }
+
+    fn stuck_at(&self, now: u64) -> Option<Duration> {
+        let at = self.at.load(Relaxed);
+        let d = now.saturating_sub(at);
+        (at != 0 && d >= nanos(STUCK_AFTER)).then(|| Duration::from_nanos(d))
+    }
+
     fn phase_name(&self, phase: u8) -> &'static str {
         self.phases.get(usize::from(phase)).copied().unwrap_or("an unknown phase")
     }

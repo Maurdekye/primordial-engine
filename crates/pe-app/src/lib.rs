@@ -51,6 +51,7 @@ pub mod recent;
 pub mod replay;
 #[cfg(test)]
 mod resolve_cost;
+pub mod responding;
 pub mod scripted;
 pub mod scripts;
 pub mod session;

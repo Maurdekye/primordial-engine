@@ -794,6 +794,12 @@ pub struct Sim {
     status: Option<Arc<pe_render::notices::StatusLine>>,
     /// The status this simulation put up ([`Sim::set_status`]): it takes the line over the hand-feel pair.
     status_own: Option<String>,
+    /// Who isn't responding here ([`crate::responding`]), and the status line's part about them, after this machine's
+    /// own state.
+    responding: crate::responding::Responding,
+    status_others: Option<String>,
+    /// The not-responding list pe-api last got (S6 v1.16).
+    quiet_published: Vec<(MemberKey, u32)>,
     /// The lag readout's figures ([`Sim::with_lag`], [`crate::lag`]), sampled at each tick's end.
     lag: Option<crate::lag::LagSink>,
     /// A line shown for a while when no own status is up: a player joined (the user's ruling).
@@ -1224,6 +1230,9 @@ impl Sim {
             status: None,
             lag: None,
             status_own: None,
+            responding: Default::default(),
+            status_others: None,
+            quiet_published: Vec::new(),
             status_flash: None,
             status_flash_for: STATUS_FLASH,
             hand_feel: None,
@@ -1749,6 +1758,11 @@ impl Sim {
             .clone()
             .or_else(|| self.status_flash.as_ref().map(|(l, _)| l.clone()))
             .or_else(|| self.hand_feel.as_ref().and_then(|f| f.status()));
+        // Others not responding (crate::responding), after this machine's own state.
+        let line = match (line, &self.status_others) {
+            (Some(line), Some(others)) => Some(format!("{line} · {others}")),
+            (line, others) => line.or_else(|| others.clone()),
+        };
         // A deliberate slowdown is always on the line while it is on (crate::slowframe), so a recorded run is never
         // taken for a really slow machine.
         self.slow_frame_shown = self.slow_frame.as_ref().map_or(0, |f| f.ms());
@@ -1843,6 +1857,33 @@ impl Sim {
     /// behind by half a second or more; slow for a minute, it freezes and resyncs at the newest final cut, which at
     /// `n` >= 3 the others certified without it. At `n = 2` every cut needs this member's own vote, so no newer
     /// final cut exists: it says so and keeps trying to catch up.
+    /// Who isn't responding here (crate::responding): pe-agree's `not_heard`, for members whose link is up. A member
+    /// whose link dropped or closed has the link's own lines (`link_quiet`, `link_down`, `link_lost`).
+    fn watch_responding(&mut self) {
+        let not_heard = if self.leaving == Leaving::Staying { self.agree.not_heard() } else { Default::default() };
+        let (down, quiet, closed) = (&self.down, &self.quiet, &self.closed);
+        let linked = |k: MemberKey| !down.contains(&k) && !quiet.contains(&k) && !closed.contains(&k);
+        let reading = crate::responding::Reading {
+            not_heard: &not_heard,
+            rate_hz: self.clock.rate_hz(),
+            linked: &linked,
+            members: self.agree.members().len(),
+            started: self.link_notes.as_ref().is_some_and(|(_, o)| *o),
+        };
+        let said = self.responding.observe(&reading);
+        self.notices.extend(said.notices);
+        if said.quiet != self.quiet_published {
+            if let Some(api) = &self.api {
+                api.ports.shared.not_responding(said.quiet.clone());
+            }
+            self.quiet_published = said.quiet;
+        }
+        if said.status != self.status_others {
+            self.status_others = said.status;
+            self.show_status();
+        }
+    }
+
     fn watch_lag(&mut self, p: Frame, now: HostTime) {
         use crate::slow::Verdict;
         let rate = f64::from(self.clock.rate_hz().max(1));
@@ -2590,6 +2631,7 @@ impl Sim {
         }
         if !self.importing() {
             self.watch_lag(p, now);
+            self.watch_responding();
         }
         // `PE_CUT_LOG` (crate::cutlog): each finalize result with the root its cut is final with. The driver
         // finalizes only `final_cut()`, so a result is always for it. The poll flushes within a second even when no
@@ -3120,12 +3162,20 @@ pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThre
 }
 
 fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> SimStats {
+    // When the loop's planned wait ended: a tick that ends the stall watch's `STUCK_AFTER` or more after that was
+    // stuck, and its player is told how long once it resumes (crate::responding).
+    let mut wait_ended: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
         if shared.leave.load(Ordering::Acquire) {
             sim.leave();
         }
         let now = host();
         let ticked = sim.tick(now).map(|(p, _)| p);
+        if let Some(gap) = wait_ended.map(|t| t.elapsed())
+            && gap >= stall::STUCK_AFTER
+        {
+            sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
+        }
         // The tick trace times the loop's own work after the tick (crate::trace); no clock read without one.
         let tick_end = sim.trace.is_some().then(|| host());
         // The graceful quit's standing for the owner's wait, and the console's lines (app.md 4).
@@ -3151,6 +3201,9 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         } else {
             stall::SIM.off();
         }
+        let planned = Duration::from_nanos(left.max(0) as u64);
+        // A wait planned past the threshold is on purpose, as above: nothing to tell after it.
+        wait_ended = (planned < stall::STUCK_AFTER).then(|| Instant::now() + planned);
         if left > 0 {
             let start = Instant::now();
             thread::park_timeout(Duration::from_nanos(left as u64));
@@ -7709,6 +7762,91 @@ pub(crate) mod tests {
         let drained = seen.last_over_12[1].expect("B's lead rose past 12") - end;
         assert!(drained <= bound, "B's lead over 12 until {drained} frames after the stretch, bound {bound}: {seen:?}");
         assert!(seen.lead_at_end[1] <= 12, "B's lead hadn't drained by the end: {seen:?}");
+    }
+
+    /// A member that isn't responding (app.md 4; crate::responding): two members of a small ball pit over the test Hub
+    /// on scripted time, as `outage_run`; B's whole simulation stops from 3 s to 33 s (its network link stays up: the
+    /// Hub never reports it down), then runs again. A's status line says B isn't responding once pe-agree's bound has
+    /// passed (5 s: at n = 2 a lone member forms no timeout certificate, so its view timeout doesn't back off), with
+    /// the n = 2 advice from 30 s; A's console says when it starts and when B is heard again; nobody is removed. The
+    /// red control is this test on its base: A says nothing. [V, release] Shown 5.0 s after B stopped, the advice at
+    /// 30 s, down within a frame of B's return.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "40 s of two members in the ball pit: release (--include-ignored)")]
+    fn a_member_whose_simulation_stops_with_its_link_up_is_shown_as_not_responding() {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::Pos;
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(12, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let (a, b) = (keys.key(0), keys.key(1));
+        hub.delay.lock().expect("the delays").extend([((a, b), 25_000_000), ((b, a), 25_000_000)]);
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let mut sims = Vec::new();
+        for i in 0..2 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let mut config = NodeConfig::new(line, members.clone(), genesis);
+            config.silence_s = f64::INFINITY;
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let mut sim =
+                Sim::new(Box::new(node), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+                    .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                    .with_transport(Box::new(Port::new(me, hub.clone())), None);
+            if i == 0 {
+                sim = sim.with_status(status.clone());
+            }
+            sims.push(sim);
+        }
+        let hz = u64::from(RATE.hz());
+        let (stop, resume, end) = (3 * hz, 33 * hz, 40 * hz);
+        let (mut shown_at, mut advice_at, mut cleared_at) = (None, None, None);
+        let mut lines = Vec::new();
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            sims[0].tick(now);
+            if !(stop..resume).contains(&f) {
+                sims[1].tick(now);
+            }
+            lines.extend(
+                sims[0].take_notices().into_iter().filter(|l| l.contains("responding") && !l.starts_with("status:")),
+            );
+            let line = status.get().unwrap_or_default();
+            if line.contains("isn't responding") {
+                shown_at.get_or_insert(f);
+                if line.contains("you can keep playing") {
+                    advice_at.get_or_insert(f);
+                }
+            } else if shown_at.is_some() {
+                cleared_at.get_or_insert(f);
+            }
+        }
+        let secs = |f: Option<u64>| f.map(|f| f as f64 / hz as f64);
+        println!(
+            "shown {:?} s, advice {:?} s, cleared {:?} s; lines {lines:?}",
+            secs(shown_at),
+            secs(advice_at),
+            secs(cleared_at)
+        );
+        let shown = shown_at.expect("A's status line never said B isn't responding");
+        assert!(shown >= stop + 4 * hz && shown <= stop + 7 * hz, "shown at {} s", secs(Some(shown)).unwrap());
+        let advice = advice_at.expect("no n = 2 advice from 30 s");
+        assert!(advice >= stop + 30 * hz - hz && advice < resume, "advice at {} s", secs(Some(advice)).unwrap());
+        let cleared = cleared_at.expect("the line didn't come down after B resumed");
+        assert!(cleared >= resume && cleared <= resume + 2 * hz, "cleared at {} s", secs(Some(cleared)).unwrap());
+        let player = crate::leave::player(b);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(&player) && lines[0].ends_with("isn't responding."), "{lines:?}");
+        assert!(lines[1].contains(&player) && lines[1].contains("is responding again, after"), "{lines:?}");
+        assert_eq!(sims[0].agree.members().len(), 2, "nobody is removed");
     }
 
     fn with_replica(replica: Box<dyn Replica>, clock: Arc<dyn FrameClock>, budget: Budget) -> (Sim, Arc<FrameSlot>) {

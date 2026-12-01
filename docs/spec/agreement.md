@@ -1099,8 +1099,19 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
     of q = 2). Tests: pe-agree node_tests/remove.rs, pe-replica tests/peworld.rs. The consensus hash is v11. Who is authorized, for `Admit` too, is governance's (admins, the user's ruling); in the model it
     is abstract, and the Byzantine member runs both authorized (it may sign `Remove{honest}` and `Admit{sybil}`) and
     not (@design-reviewer, Low 4).
+  - **Not responding (S3 v1.20; @api-eng's note, reviewed by @world-chunks and @fable-reviewer).** `Agreement::not_heard`
+    gives, per other member of the epoch, the frames since this member last heard it *acting*, and the bound past which
+    pe-app tells its player "<player> isn't responding" (app.md 4). Acting is an entry of k's (the clock moves to its
+    own stamp, never past the present, so old entries arriving late show when k last acted, not now), a vote or
+    timeout of k's for this member's current view or the one before, or a non-voter's advancing `Progress`. That is
+    stricter than *hearing k* below, whose window is 4 views. The bound is 5 s, or twice the current view's timeout if
+    that is longer, since a healthy member that isn't leading and sends no input signs about one timeout per view;
+    with head announcements (v0.1.3 part 2) it becomes 5 s. It is local, reads only, and is in no vote. pe-app sets
+    `silence_s` to infinity, so the tally below removes nobody: a silent machine is never dropped (the user, 11-29,
+    Q2 b), and its players are told instead. M2's F6 removes votes and timeouts, and must keep this read alive on
+    head announcements.
   - **Silent members (S3 v1.14; the user's 30 s rule; @world-chunks's silence-removal design, rev 4 approved by
-    @design-reviewer; the coordinator's rulings).**
+    @design-reviewer; the coordinator's rulings).** Off in pe-app since v0.1.3 (`silence_s` infinite; above).
     A member silent for `silence_s` (30 s, a world setting in the consensus hash) is removed at a cut and may rejoin.
     Silence is local, so no one member's word removes anyone:
     - *Hearing k* is new signed content by k reaching this member by any route: a chain entry above the highest seq
