@@ -472,6 +472,11 @@ pub struct AgreeStats {
     /// (S3 v1.18; agreement.md 3, "Implausible chains".) Implausible pairs this member found in other members' signed
     /// chains, for the admin indicators' "implausible reports". It removes nobody. 0 from a source without it.
     pub implausible: u64,
+    /// (S3 v1.21; v0.1.3 P2-8.) How often `EntrySource::entries_spilled` had nothing to give below `kept_from`: the
+    /// history a late entry's re-run needed is no longer on this machine (past the spill's cap, a failed disk, or no
+    /// spill), so the replica repairs from the other members instead. The app tells the player. 0 from a source
+    /// without a spill.
+    pub spill_misses: u64,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].

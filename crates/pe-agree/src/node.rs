@@ -672,6 +672,11 @@ pub struct Node {
     /// The start record of the epoch this member is in, if it began at a reconfiguring cut: what a joiner admitted at
     /// it starts from ([`Node::epoch_start`]).
     start: Option<Vec<u8>>,
+    /// The entry log on disk (P2-8): every frame `trim` drops from memory, for `entries_spilled`. `None` keeps no log
+    /// there (the seam's default answer).
+    spill: Option<std::cell::RefCell<Box<dyn crate::spill::SpillLog>>>,
+    /// `entries_spilled` answers below `kept_from` with nothing to give (`AgreeStats::spill_misses`).
+    spill_misses: std::cell::Cell<u64>,
     /// A joiner's: the world's root at E, certified by the start it joined from.
     start_root: Option<Hash>,
     /// A joiner's: the members that left at the E it started from, told that it has E final (as a remaining member
@@ -1306,6 +1311,8 @@ impl Node {
             own_unbudgeted: false,
             old_epoch: None,
             start: None,
+            spill: None,
+            spill_misses: std::cell::Cell::new(0),
             start_root: None,
             greet: None,
             gov: cfg.genesis_gov.clone(),
@@ -4262,6 +4269,21 @@ impl Node {
         self.core.epoch()
     }
 
+    /// Keep the entry log on disk in `spill` (v0.1.3 P2-8): each frame of final entries leaving memory is appended
+    /// there first, and `entries_spilled` reads it back. A local setting: members may differ.
+    pub fn with_spill(mut self, spill: Box<dyn crate::spill::SpillLog>) -> Node {
+        self.spill = Some(std::cell::RefCell::new(spill));
+        self
+    }
+
+    /// The spill's bytes on disk, and whether it broke (diagnostics; `None` without one).
+    pub fn spill_state(&self) -> Option<(u64, bool)> {
+        self.spill.as_ref().map(|s| {
+            let s = s.borrow();
+            (s.bytes(), s.broken())
+        })
+    }
+
     /// The start record of the epoch this member is in (agreement.md 8): what a member admitted at its reconfiguring
     /// cut E starts from with [`Node::join`]. The inviter's app sends it to the joiner (app.md 4). `None` in epoch 0,
     /// and if this member no longer held E's certified chain when E became final here.
@@ -5289,6 +5311,7 @@ impl Agreement for Node {
             view: self.core.view(),
             recasts: self.recasts,
             implausible: self.implausible.values().sum(),
+            spill_misses: self.spill_misses.get(),
         }
     }
 

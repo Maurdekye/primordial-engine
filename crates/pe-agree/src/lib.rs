@@ -20,6 +20,7 @@ pub mod journal;
 pub mod node;
 pub mod packages;
 pub mod ready;
+pub mod spill;
 pub mod store;
 
 pub use node::{LEAVE, Node, NodeConfig, RateBudget, VoterRule, is_leave};

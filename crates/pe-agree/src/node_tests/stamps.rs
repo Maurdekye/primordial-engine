@@ -285,3 +285,83 @@ fn a_joiners_entry_stamped_below_its_admission_frame_has_no_effect_anywhere() {
         }
     }
 }
+
+/// Give every member of `s` a spill on an in-memory file system (P2-8).
+fn spill_all(s: &mut Sim) {
+    let nodes = std::mem::take(&mut s.nodes);
+    s.nodes = nodes
+        .into_iter()
+        .map(|n| {
+            let spill = crate::spill::Spill::create(
+                crate::store::SimFs::new(),
+                std::path::Path::new("spill"),
+                crate::spill::DEFAULT_CAP_BYTES,
+            )
+            .unwrap();
+            n.with_spill(Box::new(spill))
+        })
+        .collect();
+}
+
+#[test]
+fn frames_trimmed_from_memory_read_back_from_the_spill_as_they_were_served() {
+    // P2-8: with keep_s 2 s, frames older than that leave memory; the spill gives back the same set and order.
+    let mut s = Sim::with(3, 1801, |c| c.keep_s = 2.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_all(&mut s);
+    s.run(2_500);
+    let ids = |v: &[pe_seams::SignedEntry]| v.iter().map(|e| e.id()).collect::<Vec<_>>();
+    let before: Vec<(Frame, Vec<EntryRef>)> =
+        (30..90).map(|f| (Frame(f), ids(s.nodes[0].entries_at(Frame(f)).expect("kept at 2.5 s")))).collect();
+    assert!(before.iter().map(|(_, v)| v.len()).sum::<usize>() > 100);
+    s.run(7_000);
+    let kept = s.nodes[0].kept_from();
+    assert!(kept.0 > 90, "frames 30-90 still kept from {kept:?}");
+    for (f, want) in before {
+        assert_eq!(s.nodes[0].entries_at(f), None, "frame {f:?} still in memory");
+        let got = s.nodes[0].entries_spilled(f).map(|v| ids(&v));
+        assert_eq!(got, Some(want), "frame {f:?} from the spill");
+    }
+    assert_eq!(s.nodes[0].entries_spilled(kept), None, "at kept_from, entries_at answers");
+    assert_eq!(s.nodes[0].stats().spill_misses, 0);
+    // Without a spill, a frame below kept_from has nothing to give: counted, so the app tells the player (P2-8).
+    let mut bare = Sim::with(3, 1803, |c| c.keep_s = 1.0);
+    bare.run(3_000);
+    assert!(bare.nodes[0].kept_from().0 > 10);
+    assert_eq!(bare.nodes[0].entries_spilled(Frame(10)), None);
+    assert_eq!(bare.nodes[0].stats().spill_misses, 1);
+    assert_eq!(s.nodes[0].spill_state().map(|(_, broken)| broken), Some(false));
+}
+
+#[test]
+fn a_dark_members_entries_final_below_kept_from_are_served_from_the_spill() {
+    // P2-8, the case @fable-reviewer's M1 found: member 2 dark for 4 s, playing on, with keep_s 1 s. Its entries reach
+    // the others stamped below what they keep in memory and become final there: before the spill, nobody could serve
+    // them. Now each is in its frame's entries_spilled at every member, and the frame isn't served from memory.
+    let mut s = Sim::with(3, 1802, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_all(&mut s);
+    s.run(1_000);
+    s.partition = Some((2, 1_000, 5_000));
+    s.run(9_000);
+    let dark: Vec<(EntryRef, Frame)> = s.submitted[2]
+        .iter()
+        .zip(&s.submitted_at[2])
+        .filter(|(_, f)| f.0 >= 70 && f.0 < 230)
+        .map(|(e, f)| (*e, *f))
+        .collect();
+    assert!(dark.len() > 100);
+    for i in 0..2 {
+        assert!(s.nodes[i].kept_from().0 > 300, "member {i} still keeps the dark frames in memory");
+        for (e, f) in &dark {
+            assert_eq!(s.nodes[i].entries_at(*f), None);
+            let got = s.nodes[i].entries_spilled(*f).expect("frame not covered by the spill");
+            assert!(got.iter().any(|x| x.id() == *e), "member {i}: member 2's entry at {f:?} isn't in the spill");
+        }
+    }
+    for i in 0..3 {
+        assert_eq!(s.voids(i), Vec::new(), "member {i} voided entries");
+    }
+}

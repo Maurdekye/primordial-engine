@@ -770,6 +770,7 @@ impl Agreement for LockstepAgreement {
             view: 0,
             recasts: 0,
             implausible: 0,
+            spill_misses: 0,
         }
     }
 
