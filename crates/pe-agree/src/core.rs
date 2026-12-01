@@ -25,7 +25,7 @@
 //!
 //! Sans-IO: time comes in as [`HostTime`], messages as values. Bad input is an `Err(CoreFault)`, never a panic.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use pe_seams::{
     Cut, CutRef, Frame, Hash, Hasher, HostTime, LineId, MemberKey, SelfTest, Signature, Signer, Verifier, quorum,
@@ -455,7 +455,7 @@ pub struct Core {
     orphans: BTreeMap<(u64, MemberKey), Proposal>,
     /// Blocks taken in after their parent arrived later than they did (a child before its parent).
     orphans_adopted: u64,
-    /// Steps the gap walks have taken (`gap_below`), for the test of their cost.
+    /// Steps the gap walks have taken (`gap_below_in`), for the test of their cost.
     #[cfg(test)]
     gap_steps: std::cell::Cell<u64>,
     shared_cuts: std::cell::Cell<u64>,
@@ -864,34 +864,64 @@ impl Core {
     /// The first block below `id` this member lacks: `id` itself if it is neither held, held as an orphan, nor the
     /// committed block or the genesis; else the same walk from the orphan's parent. `None` once the walk reaches a held
     /// block (its ancestry is complete) or the committed one.
-    fn gap_below(&self, mut id: BlockId) -> Option<BlockId> {
-        let parents: BTreeMap<BlockId, BlockId> =
-            self.orphans.values().map(|o| (o.block.id(), o.block.parent)).collect();
-        for _ in 0..=parents.len() {
+    fn gap_below(&self, id: BlockId) -> Option<BlockId> {
+        self.gap_below_in(&self.orphan_parents(), &mut HashMap::new(), id)
+    }
+
+    /// Each held orphan's parent, by the orphan's id: what [`Core::gap_below_in`] walks through.
+    fn orphan_parents(&self) -> HashMap<BlockId, BlockId> {
+        self.orphans.values().map(|o| (o.block.id(), o.block.parent)).collect()
+    }
+
+    /// [`Core::gap_below`] over `parents` built once, with `memo` holding each orphan a walk has passed and the walk's
+    /// answer, so walks that meet share the rest. Orphans hanging off one gap then cost one walk between them, not one
+    /// each: S1's slow member held hundreds, and a walk per orphan per tick made each tick quadratic in them
+    /// (@shader-lang's profile of S-slow, 2026-12-01).
+    fn gap_below_in(
+        &self,
+        parents: &HashMap<BlockId, BlockId>,
+        memo: &mut HashMap<BlockId, Option<BlockId>>,
+        mut id: BlockId,
+    ) -> Option<BlockId> {
+        let mut path = Vec::new();
+        let answer = loop {
             #[cfg(test)]
             self.gap_steps.set(self.gap_steps.get() + 1);
+            if let Some(a) = memo.get(&id) {
+                break *a;
+            }
             if id == self.committed || id == self.genesis_id || self.blocks.contains_key(&id) {
-                return None;
+                break None;
             }
             match parents.get(&id) {
-                Some(p) => id = *p,
-                None => return Some(id),
+                // More steps than orphans: a cycle, which honest parents never make.
+                Some(_) if path.len() > parents.len() => break None,
+                Some(p) => {
+                    path.push(id);
+                    id = *p;
+                }
+                None => break Some(id),
             }
+        };
+        for x in path {
+            memo.insert(x, answer);
         }
-        None
+        answer
     }
 
     /// The blocks this member still needs and lacks, lowest first: the first missing block below the commit target,
     /// then the first missing block below each orphan held. At most `REFETCH_GAPS`.
     fn gaps(&self) -> Vec<BlockId> {
-        let mut out: Vec<BlockId> = self.target_gap().into_iter().collect();
+        let parents = self.orphan_parents();
+        let mut memo = HashMap::new();
+        let mut out: Vec<BlockId> = self.target_gap_in(&parents, &mut memo).into_iter().collect();
         // Oldest first (orphans are keyed by view): the gaps nearest the commit, and a first gap that a newer orphan
         // can't displace.
         for o in self.orphans.values() {
             if out.len() >= REFETCH_GAPS {
                 break;
             }
-            if let Some(g) = self.gap_below(o.block.parent)
+            if let Some(g) = self.gap_below_in(&parents, &mut memo, o.block.parent)
                 && !out.contains(&g)
             {
                 out.push(g);
@@ -904,6 +934,15 @@ impl Core {
     /// The first block below the commit target (or the target itself) that this member lacks: the walk down held blocks
     /// to the committed one, then on through held orphans (`gap_below`).
     fn target_gap(&self) -> Option<BlockId> {
+        self.target_gap_in(&self.orphan_parents(), &mut HashMap::new())
+    }
+
+    /// [`Core::target_gap`] over `parents` and `memo` ([`Core::gap_below_in`]).
+    fn target_gap_in(
+        &self,
+        parents: &HashMap<BlockId, BlockId>,
+        memo: &mut HashMap<BlockId, Option<BlockId>>,
+    ) -> Option<BlockId> {
         let mut x = self.commit_target?;
         for _ in 0..=self.blocks.len() {
             if x == self.committed || x == self.genesis_id {
@@ -911,13 +950,13 @@ impl Core {
             }
             match self.blocks.get(&x) {
                 Some(s) => x = s.proposal.block.parent,
-                None => return self.gap_below(x),
+                None => return self.gap_below_in(parents, memo, x),
             }
         }
         None
     }
 
-    /// How many steps the gap walks have taken (`gap_below`), for the test of their cost.
+    /// How many steps the gap walks have taken (`gap_below_in`), for the test of their cost.
     #[cfg(test)]
     pub(crate) fn gap_steps(&self) -> u64 {
         self.gap_steps.get()
@@ -1332,9 +1371,10 @@ impl Core {
         // fetched whose parent is still missing). The rest (blocks committed meanwhile, ids nobody serves) would only
         // grow the set.
         let mut needed: BTreeSet<BlockId> = self.orphans.values().map(|o| o.block.id()).collect();
-        let parents: Vec<BlockId> = self.orphans.values().map(|o| o.block.parent).collect();
-        needed.extend(parents.into_iter().filter_map(|p| self.gap_below(p)));
-        needed.extend(self.target_gap());
+        let parents = self.orphan_parents();
+        let mut memo = HashMap::new();
+        needed.extend(self.orphans.values().filter_map(|o| self.gap_below_in(&parents, &mut memo, o.block.parent)));
+        needed.extend(self.target_gap_in(&parents, &mut memo));
         self.requested.retain(|id| needed.contains(id));
         self.pending_votes.retain(|_, pv| pv.view >= cv);
         self.verdicts.retain(|c, _| c.height >= h);
