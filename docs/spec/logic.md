@@ -321,11 +321,77 @@ into the module, so they are the same bytes on every machine [I; to check with t
 
 - A frame runs stages in a fixed order. Proposed for M1, to agree with WS-state: **inputs applied → logic
   `pre_physics` → physics step → logic `post_physics` → events published**.
-- Within a stage, systems run in a total order: by script asset id, then by the system's index in its manifest.
-  v0 runs them one after another, and each sees the writes of those before it.
-- Later (M2), systems with disjoint write sets and no read of each other's writes may run in parallel. The rule is
-  that the result equals the sequential order exactly, which a dependency graph built from the manifests gives
-  [I].
+- Systems run one after another, and each sees the writes of those before it. Their order comes from what they
+  read and write (the user's rule, 2026-11-28): a value written and read within a frame is written first and read
+  second, unless a cycle forbids it. Only a cycle delays a value, by one step, and the delay is reported. The order
+  is `pe_logic::order` (`Rule::FieldGraph`, the default) [V: pe-logic's unit tests and `tests/order.rs`]:
+  - **Nodes.** Every system of every bound script, plus the physics step (PHYSICS). A system's key is its script's
+    age (`born`, the frame its asset first activated, carried forward by every later version and never taken from a
+    commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
+  - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
+    younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one write can hide the other's
+    on an object carrying both scripts. Each pure reader runs after every writer, so it sees the write that stands.
+    A `prev` read runs before every writer, so it sees the value from before this step's script writes (this step's
+    hand edits are already in it). A field's hook system (later) is its last writer whatever its age. A system
+    that gives the physics step input through host calls runs before PHYSICS.
+  - **Stages.** A declared stage is a hard edge: before PHYSICS for `pre_physics`, after it for `post_physics`. It is
+    never the edge a cycle drops. A soft edge the declared stages can never meet (from `post_physics` or PHYSICS back
+    to `pre_physics`, or from `post_physics` to PHYSICS) is reported at once and left out of the graph. So a
+    `pre_physics` reader of what a `post_physics` system writes reads it one step late, and pulls no other system of
+    its stage into a cycle. A system with no declared stage runs `pre_physics` if it sorts before PHYSICS,
+    otherwise `post_physics` (manifest v3) [I].
+  - **Sort.** Strongly connected components (Tarjan), then Kahn's sort of the condensed graph, taking the component
+    with the lowest key first. In a cycle, the lowest-keyed member with no hard edge into it from inside the cycle
+    runs first. Its incoming edges from the cycle are dropped, and the rest is sorted again the same way. Hard edges
+    only run into or out of PHYSICS, so such a member always exists. Each dropped edge is reported: a read as "read
+    one step late", a chain edge as "X's write stands over Y's", a `prev` read as "sees this step's write".
+  - **Pinned breaks** (the user, 2026-11-29: where a cycle breaks must be "determinsitic and controllable by the
+    player"; @coordinator-opus's ruling of 2026-12-01 after @fable-reviewer). The world keeps a table of pins
+    (world-model.md 6.6, table 11). A pin names one read: a script asset's system, by name, reading a component. It is
+    set by a `SetCycleBreak` edit through the log, under the world's edit right (the right to edit the script), so no
+    machine and no player holds authority over it. The table holds at most 256 rows; a new row past that is refused
+    (`TooLarge`), the same on every machine. Rows key on the asset, so a new version of the script keeps them; a
+    renamed system no longer matches its row. A row is three-way: `Cut`, `Kept` (no row's effect today; it will keep
+    a read that a script's own `prev` would cut, manifest v3), or no row.
+    - Pins apply one at a time, in the table's key order. A pin applies only where its read lies on a cycle: some
+      writer of the component and the reader are in one strongly connected component of the graph as the earlier
+      pins left it. Then each such writer's read edge is dropped (reported as "read one step late") and replaced by
+      a pinned `prev` edge: the reader runs before that writer. A pin whose read is on no cycle cuts nothing and is
+      kept for when one forms (the user: cuts exist only where a cycle has to be broken).
+    - The default rule still breaks any cycle left, but never picks a member with a pinned edge into it from inside
+      the cycle. If every member has one, the pinned edge of the last pin in key order goes instead. A declared stage
+      outranks a pin: a `post_physics` reader can't run before a writer on an earlier side. Either way the pin is
+      reported "not fully cut".
+    - The order is a pure function of the script rows and the pins, and is recomputed when either changes; replay
+      uses the pins in force at each frame.
+    - **A player reaches it** through pe-app's console: `cycles` lists every read on a cycle in this machine's last
+      order (reading this step's value, late by default, or late by a pin) and each pin that cuts nothing or not
+      fully; `cut <n>` pins line `n`, and `cut <n> default` clears it. A dash button can come later on the same data.
+      M2 limit: a pin lives in the world, not the script, so a script placed in another world gets the default break
+      there until a pin is set (the author's `prev` comes with manifest v3).
+  - **When.** The order is computed at each frame's `pre_physics`, from the scripts bound then, and used for both of
+    the frame's stages. It is recomputed only when that set (asset, age, module, tag) changes, so replay uses the
+    order in force at each frame. A script that binds only at `post_physics` runs from the next frame. A machine
+    that lacks a module reports the frame missing and runs it again with the full order once the module arrives [I:
+    pe-replica's test of it comes with the next increment].
+  - **What counts.** A bound component read or written, and a component in `reads` (other objects), count. Not yet
+    [I]: a create of an object carrying a component (a write of it, for its readers), physics queries by host call
+    (reads of the physics step's output), and host calls that give the physics step input. PHYSICS's own reads and
+    writes are one table, pe-replica's `physics_fields` [V: a test checks the writes]: it reads `Body`, `Shape`,
+    `Transform`, `Node`, `Name`, `Folder` (a body under a folder is never built), `Hand` and `Player`, and writes
+    `Transform` and `BodyState`. A player's `moved` and `prev_feet` are written by the world's frame end, between
+    frames. The order's version (`pe_logic::order::ORDER_VERSION`) is in the runner's identity and changes whenever the
+    same world could order differently, so two runners that order differently never share an identity.
+  - **Grain.** Manifests v1 and v2 declare whole components, so a system reads or writes each as one field. A
+    `pe.Pose` read counts as reading `Transform`. Manifest v3 declares fields: `write: [t: Transform { mut position,
+    rotation }]` writes `position` and reads `rotation`. A write to a field not marked `mut` faults the script
+    (`InvalidRow`, naming the field, comparing only that field's bytes). A read of an undeclared field can't be
+    detected; it sees whatever the order gives [I].
+  - **The old order.** `Rule::KeyThenIndex` runs each stage by asset id, then the system's index, as before this rule.
+    It keeps the runner identity runners had then, so a replay of a recording made before it selects it by the
+    recording's engine version, never by a manifest's version.
+- Later (M2), systems with disjoint write sets and no read of each other's writes may run in parallel, at component
+  grain for bound rows. The rule is that the result equals the sequential order exactly [I].
 
 ### 3.5a What a stage reports for re-solve step 4
 

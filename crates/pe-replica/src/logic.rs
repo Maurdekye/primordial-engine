@@ -33,7 +33,7 @@ use pe_world::script::AssetId;
 #[cfg(feature = "logic")]
 mod runner;
 #[cfg(feature = "logic")]
-pub use runner::{Described, LogicRunner, ModuleInbox};
+pub use runner::{Described, LogicRunner, ModuleInbox, physics_fields};
 
 /// One script a logic stage runs: its row of the world's modules table (world-model.md 5.4 and 7.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +46,9 @@ pub struct ScriptRow {
     pub version: Hash,
     /// The version's component ids, ascending, its tag among them.
     pub components: Vec<ComponentId>,
+    /// The frame the asset first activated (world-model.md 6.6's `born`): its age in the order within a frame
+    /// (logic.md 3.5).
+    pub born: Frame,
 }
 
 /// A runner's reason for a script whose module it doesn't hold ([`ScriptRunner::why_missing`]): on this machine, the
@@ -71,6 +74,8 @@ pub struct StageWorld<'a> {
     pub acts: Option<&'a pe_world::acts::StageActs>,
     /// The world's per-player tables at the stage's start (logic.md 7.4); `None` when no field is per-player.
     pub per_player: Option<&'a pe_world::per_player::PerPlayerView>,
+    /// The world's pinned cycle breaks (logic.md 3.5; pe-world `cycle_pins`), in key order.
+    pub pins: &'a pe_world::cycle_pins::Pins,
 }
 
 /// An event a script emitted (logic.md 3.2), for the frame's effects.
@@ -130,6 +135,11 @@ pub trait ScriptRunner: Send {
     /// only its frame and code (logic.md 3.6). The default has none.
     fn faults(&self) -> std::collections::BTreeMap<AssetId, String> {
         std::collections::BTreeMap::new()
+    }
+    /// The reads on cycles in its last order, and the world's pins (logic.md 3.5): this machine's, for pe-app's
+    /// `cycles`. The default has none.
+    fn cycle_notes(&self) -> Vec<pe_seams::replica::CycleNote> {
+        Vec::new()
     }
     /// Blocks until it holds `module`, for a replica about to step into a frame whose version it lacks: the merge's
     /// off-loop copies (divergence.md row 4b), on the merge's own thread, never the simulation's. Ends with
@@ -229,6 +239,7 @@ fn run_fixture_stage(
     let guard = |_: ObjectId| false;
     let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
     let frame = store.frame();
+    let no_pins = pe_world::cycle_pins::Pins::new();
     let world = StageWorld {
         frame,
         line: fx.line,
@@ -238,6 +249,7 @@ fn run_fixture_stage(
         check: &check,
         acts: None,
         per_player: None,
+        pins: &no_pins,
     };
     r.run_stage(stage, &fx.scripts, store, &world)
 }

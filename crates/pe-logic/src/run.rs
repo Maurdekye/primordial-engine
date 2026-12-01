@@ -35,7 +35,7 @@ use crate::pose;
 use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
 
 /// A script asset's key: its stable asset id, the same for every version (the `modules` table's row, 6.1), never a
-/// version's hash. Scripts run in key order within a stage (3.5), a fault names the script by it, and the spawn mark
+/// version's hash. Ties in the order within a frame go by it (3.5), a fault names the script by it, and the spawn mark
 /// names it, so a new version can still destroy what an earlier one spawned (3.3).
 pub type ScriptKey = Hash;
 
@@ -51,6 +51,8 @@ pub struct RunSettings {
     /// `code.test`'s run C. A script that keeps nothing in its memory from one call to the next gives the same rows
     /// either way, so, like `skip_unchanged`, it is not part of the runner's identity.
     pub reset: Reset,
+    /// How a frame's systems are ordered (3.5).
+    pub order: Rule,
 }
 
 /// When an instance is reset to its state after instantiation (logic.md 5.1, 10.4.2).
@@ -67,9 +69,65 @@ pub enum Reset {
 
 impl Default for RunSettings {
     fn default() -> Self {
-        RunSettings { fuel_per_call: 50_000_000, skip_unchanged: true, reset: Reset::PerFrame }
+        RunSettings { fuel_per_call: 50_000_000, skip_unchanged: true, reset: Reset::PerFrame, order: Rule::FieldGraph }
     }
 }
+
+/// How a frame's systems are ordered (logic.md 3.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rule {
+    /// The order before field ordering: each stage on its own, by script key, then by the system's index in its
+    /// manifest. Kept so a world recorded under it replays (M3+ replayability): a replay selects it by the recording's
+    /// engine version, never by a manifest's version, and its runner identity is the one runners had then.
+    KeyThenIndex,
+    /// By the graph of the fields systems read and write ([`crate::order`]), computed once per frame at
+    /// `pre_physics` from the scripts bound then, and used for both stages.
+    #[default]
+    FieldGraph,
+}
+
+/// A field as the order sees it: a component and the field's index in it, or [`WHOLE`].
+pub type Field = (ComponentId, u32);
+
+/// The field index that stands for a whole component, at the component grain of manifests v1 and v2.
+pub const WHOLE: u32 = u32::MAX;
+
+/// A system's place key: its script's age (the frame its asset first activated), the script's key, the system's index.
+pub type SystemKey = (u64, ScriptKey, u32);
+
+/// A pinned cycle break as the world gives it (pe-world `cycle_pins`; 3.5): script `script`'s system named `system`
+/// reads `component` one step late wherever that read closes a cycle. Only the rows that cut, in the world's key order,
+/// which is the order they apply in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CyclePin {
+    pub script: ScriptKey,
+    pub system: String,
+    pub component: ComponentId,
+}
+
+/// One frame's order of the bound scripts' systems (3.5), and what it was computed from.
+#[derive(Clone, Debug)]
+pub struct FrameOrder {
+    /// Each script's key, age, module and tag, in key order, and the pins: the order is recomputed when these change.
+    of: Vec<(ScriptKey, u64, Hash, ComponentId)>,
+    of_pins: Vec<CyclePin>,
+    /// What became of each pin, in the world's order: a pin naming no running system is unused.
+    pub pins: Vec<(CyclePin, crate::order::PinUse)>,
+    /// Every read on a cycle with no pins, as (writer, reader, field): what a pin can cut (pe-app's `cycles`).
+    pub cycle_reads: Vec<(OrderAt, OrderAt, Field)>,
+    /// The systems of each stage, in order, by script key and plan index.
+    pub pre: Vec<(ScriptKey, usize)>,
+    pub post: Vec<(ScriptKey, usize)>,
+    /// Every dependency a cycle dropped, by system ([`crate::order::Break`]): a node is (script key, plan index), or
+    /// None for the physics step.
+    pub breaks: Vec<OrderBreak>,
+}
+
+/// A system in a [`FrameOrder`]: its script's key and its plan index. None for the physics step.
+pub type OrderAt = Option<(ScriptKey, usize)>;
+
+/// A dependency a cycle dropped: from, to, and why ([`crate::order::Break`]).
+pub type OrderBreak = (OrderAt, OrderAt, crate::order::Why<Field>);
 
 /// An engine component a script may bind (logic.md 3.2; world-model.md 7.9): its name in a manifest (`pe.Light`, as
 /// `pe_sdk::engine` declares it), its id, and whether scripts may write it. The world exports the table; a script may
@@ -279,6 +337,9 @@ pub struct Loaded {
     /// What the area holds from the last accepted call this stage, for the copy-in skip.
     resident: Vec<Resident>,
     resident_ids: Vec<ObjectId>,
+    /// The frame the script's asset first activated: its age in the order (3.5). 0 until the caller sets it, which
+    /// leaves the key to decide.
+    born: u64,
 }
 
 impl Loaded {
@@ -418,7 +479,13 @@ impl Loaded {
             inst,
             resident: Vec::new(),
             resident_ids: Vec::new(),
+            born: 0,
         })
+    }
+
+    /// The name of its system at plan index `pi` (a [`FrameOrder`]'s index).
+    pub fn system_name(&self, pi: usize) -> Option<&str> {
+        self.plans.get(pi).map(|p| p.name.as_str())
     }
 
     pub fn key(&self) -> ScriptKey {
@@ -435,6 +502,48 @@ impl Loaded {
         join.sort();
         join.dedup();
         join
+    }
+
+    /// Sets the frame the script's asset first activated (world-model.md 6.6's `born`), its age in the order (3.5).
+    pub fn set_born(&mut self, born: Frame) {
+        self.born = born.0;
+    }
+
+    pub fn born(&self) -> Frame {
+        Frame(self.born)
+    }
+
+    /// The fields each of this script's systems reads and writes, for the order (3.5), at component grain: a bound
+    /// or other-object component counts as one field, [`WHOLE`], so one dropped dependency is one break. `pe.Pose`
+    /// counts as `Transform`, which the host computes it from.
+    fn nodes(&self) -> Vec<crate::order::Node<SystemKey, Field>> {
+        use crate::order::{Node, Side};
+        let fields = |id: ComponentId| {
+            let id = if id == pose::ID { ComponentId::TRANSFORM } else { id };
+            std::iter::once((id, WHOLE))
+        };
+        self.plans
+            .iter()
+            .map(|p| {
+                let mut n = Node::new((self.born, self.key, p.index));
+                n.stage = Some(match p.stage {
+                    Stage::PrePhysics => Side::Pre,
+                    Stage::PostPhysics => Side::Post,
+                });
+                for b in &p.bound {
+                    match b.access {
+                        Access::Read => n.reads.extend(fields(b.id)),
+                        Access::Write => n.writes.extend(fields(b.id)),
+                    }
+                }
+                for &(id, _) in &p.reads_other {
+                    n.reads.extend(fields(id));
+                }
+                let writes = n.writes.clone();
+                n.reads.retain(|f| !writes.contains(f));
+                n
+            })
+            .collect()
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -638,6 +747,10 @@ pub struct StageCtx<'a> {
     /// The world's per-player tables (7.4), a snapshot at the start of the stage: a decoupled field reads as its
     /// selector's result. None: no field is per-player.
     pub per_player: Option<Arc<dyn PerPlayer>>,
+    /// The fields the physics step reads and writes, for the order (3.5). None: no fields.
+    pub physics: Option<&'a crate::order::Physics<Field>>,
+    /// The world's pinned cycle breaks (3.5), in its order. Empty: the default rule breaks every cycle.
+    pub pins: &'a [CyclePin],
 }
 
 impl<'a> StageCtx<'a> {
@@ -652,6 +765,8 @@ impl<'a> StageCtx<'a> {
             validate: None,
             acts: None,
             per_player: None,
+            physics: None,
+            pins: &[],
         }
     }
 }
@@ -863,15 +978,24 @@ pub struct Logic {
     spawns: BTreeMap<ObjectId, u32>,
     /// Scripts that faulted this frame: they run no more systems until the next frame's check of `faulted`.
     faulted_now: BTreeSet<ScriptKey>,
+    /// The order in force ([`Rule::FieldGraph`]): computed at a frame's `pre_physics`, when the bound scripts changed.
+    order: Option<FrameOrder>,
 }
 
 impl Logic {
     /// A world's logic, with no script bound yet.
     pub fn new(settings: RunSettings) -> Logic {
-        Logic { scripts: Vec::new(), settings, frame: None, spawns: BTreeMap::new(), faulted_now: BTreeSet::new() }
+        Logic {
+            scripts: Vec::new(),
+            settings,
+            frame: None,
+            spawns: BTreeMap::new(),
+            faulted_now: BTreeSet::new(),
+            order: None,
+        }
     }
 
-    /// Add a bound script. Scripts run in key order; a key already present is replaced.
+    /// Add a bound script, kept in key order; a key already present is replaced.
     pub fn insert(&mut self, s: Loaded) {
         match self.scripts.binary_search_by_key(&s.key, |l| l.key) {
             Ok(i) => self.scripts[i] = s,
@@ -888,6 +1012,80 @@ impl Logic {
         self.scripts.iter()
     }
 
+    /// The order in force, under [`Rule::FieldGraph`], once a frame has run.
+    pub fn order(&self) -> Option<&FrameOrder> {
+        self.order.as_ref()
+    }
+
+    /// Computes the order from the scripts bound now, unless it was computed from the same ones.
+    fn plan_order(&mut self, physics: &crate::order::Physics<Field>, pins: &[CyclePin]) {
+        let of: Vec<_> = self.scripts.iter().map(|l| (l.key, l.born, l.script.module_hash(), l.tag)).collect();
+        if self.order.as_ref().is_some_and(|o| o.of == of && o.of_pins == pins) {
+            return;
+        }
+        let mut nodes = Vec::new();
+        let mut at = Vec::new();
+        for l in &self.scripts {
+            for (pi, n) in l.nodes().into_iter().enumerate() {
+                nodes.push(n);
+                at.push((l.key, pi));
+            }
+        }
+        // Each pin's reader by its script and system name; one naming no running system reads as past the nodes,
+        // which the order counts unused. The field is the component at this grain (`pe.Pose` counts as `Transform`).
+        let graph_pins: Vec<crate::order::Pin<Field>> = (pins.iter())
+            .map(|p| {
+                let reader = (self.scripts.iter())
+                    .find(|l| l.key == p.script)
+                    .and_then(|l| {
+                        let pi = l.plans.iter().position(|plan| plan.name == p.system)?;
+                        at.iter().position(|&a| a == (l.key, pi))
+                    })
+                    .unwrap_or(usize::MAX);
+                let c = if p.component == pose::ID { ComponentId::TRANSFORM } else { p.component };
+                crate::order::Pin { reader, field: (c, WHOLE) }
+            })
+            .collect();
+        let o = crate::order::order_pinned(&nodes, physics, &graph_pins);
+        let place = |a: crate::order::At| match a {
+            crate::order::At::System(i) => Some(at[i]),
+            crate::order::At::Physics => None,
+        };
+        let cycle_reads =
+            (crate::order::cycle_reads(&nodes, physics).into_iter()).map(|(w, r, f)| (place(w), place(r), f)).collect();
+        self.order = Some(FrameOrder {
+            of,
+            cycle_reads,
+            of_pins: pins.to_vec(),
+            pins: pins.iter().cloned().zip(o.pins.iter().copied()).collect(),
+            pre: o.pre.iter().map(|&i| at[i]).collect(),
+            post: o.post.iter().map(|&i| at[i]).collect(),
+            breaks: o.breaks.into_iter().map(|b| (place(b.from), place(b.to), b.why)).collect(),
+        });
+    }
+
+    /// The calls of this stage, in order: (script index, plan index).
+    fn calls(&self, stage: Stage) -> Vec<(usize, usize)> {
+        let index = |key: &ScriptKey| self.scripts.binary_search_by_key(key, |l| l.key).ok();
+        match (self.settings.order, &self.order) {
+            (Rule::FieldGraph, Some(o)) => {
+                let list = if stage == Stage::PrePhysics { &o.pre } else { &o.post };
+                // A script replaced under the same key since the plan (`insert`) may not have that plan, or not at
+                // this stage: its call is skipped, never run out of place.
+                list.iter()
+                    .filter_map(|(key, pi)| index(key).map(|si| (si, *pi)))
+                    .filter(|&(si, pi)| self.scripts[si].plans.get(pi).is_some_and(|p| p.stage == stage))
+                    .collect()
+            }
+            _ => (0..self.scripts.len())
+                .flat_map(|si| {
+                    let plans = &self.scripts[si].plans;
+                    (0..plans.len()).filter(move |&pi| plans[pi].stage == stage).map(move |pi| (si, pi))
+                })
+                .collect(),
+        }
+    }
+
     /// Run one logic stage of the store's current frame. `pre_physics` starts the frame: every instance is reset
     /// and the created-id counts restart. Scripts in `faulted` (world state the caller keeps, 3.6) do not run.
     /// The thread must have [`crate::Settings::thread_stack`] of native stack.
@@ -901,20 +1099,33 @@ impl Logic {
             self.spawns.clear();
             self.faulted_now.clear();
             self.frame = Some(frame);
+            if self.settings.order == Rule::FieldGraph {
+                let none = crate::order::Physics::default();
+                self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins);
+            }
         }
         let mut report = StageReport::default();
         let settings = self.settings;
-        for si in 0..self.scripts.len() {
+        // The area's columns are trusted only within a stage (the engine's own systems run between stages), and only
+        // between consecutive calls of one script (another script's call may have written the rows since).
+        for s in &mut self.scripts {
+            s.resident.clear();
+            s.resident_ids.clear();
+        }
+        let mut last = None;
+        let mut gathers: BTreeMap<usize, Gather> = BTreeMap::new();
+        for (si, pi) in self.calls(stage) {
             let script = &mut self.scripts[si];
-            // The area's columns are trusted only within a stage: between stages the engine's own systems run.
-            script.resident.clear();
-            script.resident_ids.clear();
-            let key = script.key;
-            let mut gather = Gather::default();
-            for pi in 0..script.plans.len() {
-                if script.plans[pi].stage != stage {
-                    continue;
-                }
+            if last != Some(si) {
+                script.resident.clear();
+                script.resident_ids.clear();
+                last = Some(si);
+            }
+            {
+                let key = script.key;
+                // A script's touches gather over all its calls in this stage, which the order may interleave with
+                // other scripts' calls; each script's are reported at the end, in script order, as before.
+                let gather = gathers.entry(si).or_default();
                 let plan = script.plans[pi].clone();
                 // A skipped system (the script is faulted, 3.6) still reports its bound objects: whether it is
                 // faulted can differ between two histories (re-solve step 4). Its join is not a call's host work.
@@ -935,7 +1146,7 @@ impl Logic {
                     settings,
                     Checks { validate: ctx.validate, guard: ctx.guard, per_player: ctx.per_player.as_ref() },
                     &mut report,
-                    &mut gather,
+                    gather,
                 );
                 let fault = match outcome {
                     Ok((rows, cmds, held)) if rows.is_empty() && cmds.is_empty() => {
@@ -951,7 +1162,7 @@ impl Logic {
                         let mut part = StageReport::default();
                         part.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
                         let tag = (script.tag, script.tag_size);
-                        let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part, gather: &mut gather };
+                        let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part, gather: &mut *gather };
                         match a.apply(key, &plan, store, ctx, rows, cmds) {
                             Ok(()) => {
                                 report.absorb(part);
@@ -975,7 +1186,9 @@ impl Logic {
                     self.faulted_now.insert(key);
                 }
             }
-            report.touches.extend(gather.finish(key));
+        }
+        for (si, script) in self.scripts.iter().enumerate() {
+            report.touches.extend(gathers.remove(&si).unwrap_or_default().finish(script.key));
         }
         report
     }

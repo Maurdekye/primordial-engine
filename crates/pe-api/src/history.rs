@@ -151,6 +151,11 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
                 None => "made a field shared again".to_string(),
                 Some(_) => "made a field per-player".to_string(),
             },
+            Op::SetCycleBreak { system, pin, .. } => match pin {
+                Some(pe_world::cycle_pins::PinRow::Cut) => format!("pinned a cycle break at {system}'s read"),
+                Some(pe_world::cycle_pins::PinRow::Kept) => format!("kept {system}'s read unbroken"),
+                None => format!("cleared the cycle pin at {system}'s read"),
+            },
         })
         .collect();
     let mut s = String::new();

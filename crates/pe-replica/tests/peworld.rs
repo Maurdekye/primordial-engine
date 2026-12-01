@@ -2114,6 +2114,41 @@ fn a_throw_leaves_at_the_hand_s_speed_with_no_cap() {
     }
 }
 
+/// A grab, a hold and a throw change only the physics table's writes (logic.md 3.5) and the `Hand` rows the hand's
+/// input writes at the input stage: grabbing, holding and throwing write no other component (@vdw-physics). The
+/// ball is a world body, so its `BodyState` changes at cut frames.
+#[cfg(feature = "logic")]
+#[test]
+fn a_grab_hold_and_throw_write_only_the_physics_table_s_fields() {
+    let throw = Input::Throw { object: oid(BALL), linear: [0.0, 6.0, 0.0], angular: [0.0; 3] };
+    let (world, entries) = held_then(pit_ball(), 0.03, true, throw);
+    let mut s = Source::default();
+    entries.into_iter().for_each(|e| s.add(e));
+    let mut r = replica_of(world);
+    let hand = pe_world::components::ids::HAND;
+    let allowed: Vec<pe_sim::ComponentId> =
+        pe_replica::logic::physics_fields().writes.iter().map(|f| f.0).chain([hand]).collect();
+    let (mut moved, mut cut) = (false, false);
+    r.advance(Frame(1), &mut s);
+    for f in 1..60u64 {
+        let before = r.world().world().store().clone();
+        r.advance(Frame(f + 1), &mut s);
+        let after = r.world().world().store();
+        for d in after.registry().iter() {
+            let c = d.id();
+            if before.column_raw(c) != after.column_raw(c) {
+                assert!(allowed.contains(&c), "frame {f}: {} changed, and the physics table doesn't list it", d.name());
+                moved |= c == pe_sim::ComponentId::TRANSFORM;
+                cut |= c == pe_world::components::ids::BODY_STATE;
+            }
+        }
+    }
+    assert!(moved, "the ball was lifted and thrown");
+    assert!(cut, "the moving ball's BodyState changes at cut frames");
+    assert_eq!(r.physics().joint_count(), 0, "released");
+    assert_eq!(r.faults(), 0);
+}
+
 /// The weak-throw fix's scene (world-model.md 8.1; @item:primordial-engine/throws-leave-at-the-hand-s-speed-letting-go-
 /// carr): a ball of `shape` and radius `r` on the floor at x = 2, the hand touching it, closed from frame 2. It is
 /// grabbed at frame 6 (unless `grab` is false), lifted 0.48 m from frame 10 and held still, and at frame 40 the hand

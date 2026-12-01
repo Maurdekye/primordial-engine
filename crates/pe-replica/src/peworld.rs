@@ -499,6 +499,7 @@ impl WorldModel for PeWorld {
                 module: m.author_module,
                 version: m.v(),
                 components: m.components.clone(),
+                born: m.born,
             })
             .collect();
         if scripts.is_empty() {
@@ -507,9 +508,19 @@ impl WorldModel for PeWorld {
         let (line, rate_hz) = (self.world.line(), self.world.rate().hz());
         let before = self.world.clone();
         let view = self.world.per_player_view();
+        let pins = self.world.cycle_pins().clone();
         let mut out = self.world.logic_stage(|store, guard, faulted, check, acts| {
-            let world =
-                StageWorld { frame, line, rate_hz, guard, faulted, check, acts: Some(acts), per_player: view.as_ref() };
+            let world = StageWorld {
+                frame,
+                line,
+                rate_hz,
+                guard,
+                faulted,
+                check,
+                acts: Some(acts),
+                per_player: view.as_ref(),
+                pins: &pins,
+            };
             runner.run_stage(stage, &scripts, store, &world)
         });
         let mut footprint = self.world.after_logic(frame, &out.report);

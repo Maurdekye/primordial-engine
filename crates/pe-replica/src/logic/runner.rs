@@ -356,17 +356,48 @@ fn engine_table() -> Vec<EngineComponent<'static>> {
         .collect()
 }
 
+/// The fields the physics step reads and writes, as the order within a frame sees it (logic.md 3.5), at component
+/// grain: the engine components a script may name. From the replica's physics stage (the movers, the hands, the step
+/// and the write-back; @vdw-physics). It reads bodies, shapes, poses, the hierarchy (compound shapes, world poses),
+/// names (inert template folders), hands and players, and writes poses, and `BodyState` at cut frames. It writes no hand or player row: `end_frame` writes a
+/// player's `moved` and `prev_feet`, as world state between frames. `tests/players.rs` checks the writes.
+pub fn physics_fields() -> &'static pe_logic::order::Physics<pe_logic::run::Field> {
+    use pe_world::components::ids;
+    static TABLE: std::sync::OnceLock<pe_logic::order::Physics<pe_logic::run::Field>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let whole = |c: ComponentId| (c, pe_logic::run::WHOLE);
+        pe_logic::order::Physics {
+            reads: [
+                ids::BODY,
+                ids::SHAPE,
+                ComponentId::TRANSFORM,
+                ComponentId::NODE,
+                ids::NAME,
+                // A body under a folder is never built (pe-world `templates::inert_in`; @vdw-physics).
+                ids::FOLDER,
+                ids::HAND,
+                ids::PLAYER,
+            ]
+            .into_iter()
+            .map(whole)
+            .collect(),
+            writes: [ComponentId::TRANSFORM, ids::BODY_STATE].into_iter().map(whole).collect(),
+        }
+    })
+}
+
 /// What a row binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Binding {
     module: Hash,
     version: Hash,
     components: Vec<ComponentId>,
+    born: pe_core::Frame,
 }
 
 impl Binding {
     fn of(row: &ScriptRow) -> Binding {
-        Binding { module: row.module, version: row.version, components: row.components.clone() }
+        Binding { module: row.module, version: row.version, components: row.components.clone(), born: row.born }
     }
 }
 
@@ -510,8 +541,11 @@ impl LogicRunner {
         }
         let script = held.script.clone();
         debug_assert_eq!(script.module_hash(), row.module, "a held module is keyed by its metered bytes' hash");
-        Loaded::bind(Hash(row.asset), script, held.manifest.clone(), &own, tag, &engine_table(), registry)
-            .map_err(|e| (e.0, true))
+        let mut loaded =
+            Loaded::bind(Hash(row.asset), script, held.manifest.clone(), &own, tag, &engine_table(), registry)
+                .map_err(|e| (e.0, true))?;
+        loaded.set_born(row.born);
+        Ok(loaded)
     }
 
     /// Makes the bound scripts exactly `scripts`' rows that bind; returns the rows that don't.
@@ -586,6 +620,52 @@ impl ScriptRunner for LogicRunner {
         self.faults.clone()
     }
 
+    fn cycle_notes(&self) -> Vec<pe_seams::replica::CycleNote> {
+        use pe_logic::order::{PinUse, Why};
+        use pe_seams::replica::{CycleHow, CycleNote};
+        let Some(order) = self.logic.order() else { return Vec::new() };
+        let name = |at: run::OrderAt| -> Option<([u8; 32], String)> {
+            let (key, pi) = at?;
+            let l = self.logic.scripts().find(|l| l.key() == key)?;
+            Some((key.0, l.system_name(pi)?.to_string()))
+        };
+        let pinned = |at: run::OrderAt, c: ComponentId| {
+            (order.pins.iter()).any(|(p, u)| {
+                *u != PinUse::Unused
+                    && name(at).is_some_and(|(a, s)| a == p.script.0 && s == p.system)
+                    && (p.component == c || (p.component == pe_logic::pose::ID && c == ComponentId::TRANSFORM))
+            })
+        };
+        let mut notes: Vec<CycleNote> = (order.cycle_reads.iter())
+            .map(|&(w, r, (c, _))| {
+                let late = order
+                    .breaks
+                    .iter()
+                    .any(|(f, t, why)| *f == w && *t == r && matches!(why, Why::Read((x, _)) if *x == c));
+                let how = match (late, pinned(r, c)) {
+                    (false, _) => CycleHow::OnTime,
+                    (true, true) => CycleHow::Pinned,
+                    (true, false) => CycleHow::Late,
+                };
+                CycleNote { reader: name(r), writer: name(w), component: c.0, how }
+            })
+            .collect();
+        for (p, u) in &order.pins {
+            let how = match u {
+                PinUse::Cut => continue,
+                PinUse::Unused => CycleHow::PinUnused,
+                PinUse::NotHonoured => CycleHow::PinNotHonoured,
+            };
+            notes.push(CycleNote {
+                reader: Some((p.script.0, p.system.clone())),
+                writer: None,
+                component: p.component.0,
+                how,
+            });
+        }
+        notes
+    }
+
     /// Waits until the module set holds `module` and takes it, the build service reports it failed, or `cancel` is set
     /// (checked every [`WAIT_SLICE`]). Only between frames: what it takes counts from the frame it is called before.
     fn wait_loaded(&mut self, module: &Hash, cancel: &AtomicBool) -> Result<(), Waited> {
@@ -650,6 +730,13 @@ impl ScriptRunner for LogicRunner {
         ctx.validate = Some(world.check);
         ctx.acts = world.acts;
         ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
+        ctx.physics = Some(physics_fields());
+        // The rows that cut, in the world's key order (a `Kept` row waits for a script's own `prev`, manifest v3).
+        let pins: Vec<run::CyclePin> = (world.pins.iter())
+            .filter(|(_, r)| **r == pe_world::cycle_pins::PinRow::Cut)
+            .map(|(k, _)| run::CyclePin { script: Hash(k.script), system: k.system.clone(), component: k.component })
+            .collect();
+        ctx.pins = &pins;
         let r = self.logic.run_stage(store, &mut ctx);
         let mut out = StageOutcome { missing, fp_resets: r.fp_resets, ..StageOutcome::default() };
         self.faults.retain(|a, _| world.faulted.contains(a));

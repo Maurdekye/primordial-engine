@@ -20,6 +20,7 @@ pub mod build;
 pub mod feed;
 pub mod manifest;
 pub mod meter;
+pub mod order;
 pub mod pose;
 pub mod run;
 pub mod runtime;
@@ -60,8 +61,13 @@ pub fn identity(settings: &Settings, run: &run::RunSettings) -> Vec<u8> {
     b.push(*nan_observe as u8);
     b.extend_from_slice(&(*max_wasm_stack as u64).to_le_bytes());
     b.extend_from_slice(&(*max_memory as u64).to_le_bytes());
-    let run::RunSettings { fuel_per_call, skip_unchanged: _, reset: _ } = run;
+    let run::RunSettings { fuel_per_call, skip_unchanged: _, reset: _, order } = run;
     b.extend_from_slice(&fuel_per_call.to_le_bytes());
+    // Only the field graph adds bytes, so `KeyThenIndex` keeps the identity runners had before it (3.5).
+    if *order == run::Rule::FieldGraph {
+        b.extend_from_slice(b"order.field-graph");
+        b.extend_from_slice(&order::ORDER_VERSION.to_le_bytes());
+    }
     b
 }
 

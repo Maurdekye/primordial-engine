@@ -31,6 +31,7 @@ pub mod clock;
 pub mod coalesce;
 pub mod console;
 pub mod cutlog;
+pub mod cycles;
 pub mod diverge;
 pub mod fault;
 pub mod fps;

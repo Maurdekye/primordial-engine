@@ -529,6 +529,7 @@ impl World {
             table::LINES => self.branch = Arc::default(),
             table::FIELD_MODES => Arc::make_mut(&mut self.per_player).modes.clear(),
             table::FEED => Arc::make_mut(&mut self.per_player).feed.clear(),
+            table::CYCLE_PINS => self.cycle_pins = Arc::default(),
             _ => {}
         }
     }
@@ -543,6 +544,7 @@ impl World {
                 Arc::make_mut(&mut self.per_player).modes = crate::per_player::Tables::modes_from(&entries)?
             }
             table::FEED => Arc::make_mut(&mut self.per_player).feed = crate::per_player::Tables::feed_from(&entries)?,
+            table::CYCLE_PINS => self.cycle_pins = Arc::new(crate::cycle_pins::from_entries(&entries)?),
             table::MODULES => {
                 let (mut m, mut p) = (BTreeMap::new(), BTreeMap::new());
                 for (k, v) in entries {

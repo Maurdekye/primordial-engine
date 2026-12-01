@@ -273,7 +273,7 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Op::Copy { source, parent, .. } => tgt(source) || tgt(parent),
         Op::Undelete { id: o } => id(o),
         Op::CommitScript { base, .. } => base.is_some_and(|b| m.entries.contains_key(&b.entry)),
-        Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } => false,
+        Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => false,
     });
     if pre || op {
         return Some(true);
@@ -320,7 +320,7 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
             }
             Op::Undelete { id } => *id = m.id(*id),
             Op::CommitScript { base, .. } => *base = base.map(|b| m.version(b)),
-            Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } => {}
+            Op::Register { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } | Op::SetCycleBreak { .. } => {}
         }
     }
     for s in &slots.refs {

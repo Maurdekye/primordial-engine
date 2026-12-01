@@ -16,6 +16,7 @@ mod apply;
 pub mod branch;
 pub mod components;
 pub mod content;
+pub mod cycle_pins;
 pub mod default_body;
 pub mod edit;
 mod import;

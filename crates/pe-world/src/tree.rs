@@ -55,7 +55,9 @@ pub mod table {
     /// Per-player fields (logic.md 7.4): which fields are per-player, and each member's published values.
     pub const FIELD_MODES: u8 = 9;
     pub const FEED: u8 = 10;
-    pub const COUNT: usize = 11;
+    /// Pinned cycle breaks (logic.md 3.5).
+    pub const CYCLE_PINS: u8 = 11;
+    pub const COUNT: usize = 12;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -507,6 +509,7 @@ impl World {
             table::LINES => e = self.branch.entries(),
             table::FIELD_MODES => e = self.per_player.mode_entries(),
             table::FEED => e = self.per_player.feed_entries(),
+            table::CYCLE_PINS => e = crate::cycle_pins::entries(&self.cycle_pins),
             _ => {}
         }
         e.sort();

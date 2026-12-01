@@ -175,6 +175,8 @@ pub struct World {
     pub(crate) stage_start: Option<SimStore>,
     /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
     pub(crate) per_player: Arc<crate::per_player::Tables>,
+    /// The pinned cycle breaks (logic.md 3.5): where a cycle of script reads is cut.
+    pub(crate) cycle_pins: Arc<crate::cycle_pins::Pins>,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
     /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
@@ -211,6 +213,7 @@ impl World {
             script_ids: Arc::new(BTreeMap::new()),
             stage_start: None,
             per_player: Arc::default(),
+            cycle_pins: Arc::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
         }
@@ -307,6 +310,11 @@ impl World {
     /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
     pub fn per_player(&self) -> &crate::per_player::Tables {
         &self.per_player
+    }
+
+    /// The pinned cycle breaks (logic.md 3.5), in key order: the order they apply in.
+    pub fn cycle_pins(&self) -> &crate::cycle_pins::Pins {
+        &self.cycle_pins
     }
 
     /// `id`'s tombstone, noted as a read of its existence (`crate::putback`: existence covers the tombstone).

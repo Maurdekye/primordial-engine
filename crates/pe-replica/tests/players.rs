@@ -177,6 +177,46 @@ fn a_body_walks_where_its_stick_points_and_its_hands_go_with_it() {
     assert_eq!(r.faults(), 0);
 }
 
+/// The physics step writes only what the order's table says it writes (pe-replica `physics_fields`, logic.md 3.5): over
+/// frames with no entries and no scripts, while a body walks and its hand follows, the only components whose rows
+/// change are `Transform` and `BodyState` (the table's writes) and `Player`, whose `moved` and `prev_feet` the world's
+/// `end_frame` writes.
+#[cfg(feature = "logic")]
+#[test]
+fn the_physics_step_writes_only_the_order_s_physics_fields() {
+    use pe_sim::ComponentId;
+    let world = plane();
+    let body = body_of(&world, 0);
+    let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
+    let pose = BodyHandPose { offset: Offset([0.3, 1.2, -0.4]), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
+    s.add(input(&mut b, 1, &walk(body, [0, 127], 0, 59)));
+    let mut r = replica_of(world, Some(member(0)));
+    let table = pe_replica::logic::physics_fields();
+    let allowed: Vec<ComponentId> =
+        table.writes.iter().map(|f| f.0).chain([pe_world::components::ids::PLAYER]).collect();
+    // The plane's only world body is the static ground (players and hands are the replica's own bodies), so its
+    // `BodyState` never changes here; peworld.rs's grab-and-throw test checks that write.
+    let mut moved = false;
+    for f in 10..40u64 {
+        r.advance(Frame(f), &mut s);
+        let before = r.world().world().store().clone();
+        r.advance(Frame(f + 1), &mut s);
+        let after = r.world().world().store();
+        for d in after.registry().iter() {
+            let c = d.id();
+            if before.column_raw(c) != after.column_raw(c) {
+                assert!(allowed.contains(&c), "frame {f}: {} changed, and the physics table doesn't list it", d.name());
+                moved |= c == ComponentId::TRANSFORM;
+            }
+        }
+    }
+    assert!(moved, "the body walked, so poses changed");
+    assert_eq!(r.faults(), 0);
+}
+
 /// A press (the press count rising) jumps once, about 0.9 m, and the body lands where it stood; the first sample a
 /// body gets adopts its count without a jump, and a re-sent count never jumps again.
 #[test]

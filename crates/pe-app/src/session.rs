@@ -517,6 +517,7 @@ pub fn start_with(
         running.spawner = crate::spawn::install(ports.api(), me);
         running.index = crate::index::install(ports.api(), me);
         let access = crate::address::install_access(ports.api(), me);
+        crate::cycles::install(ports.queue.clone());
         if !matches!(running.role, Role::Joiner { .. }) {
             // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
             // that joined takes the domain's as it is.
@@ -737,6 +738,7 @@ impl Running {
         }
         if let Some(a) = self.access.take() {
             crate::address::uninstall_access_if(&a);
+            crate::cycles::uninstall();
         }
         if let Some(s) = self.spawner.take() {
             // Only this session's own: in tests an opener and a joiner share one process, and each stops its own.

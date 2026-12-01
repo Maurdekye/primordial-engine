@@ -195,8 +195,9 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // which changes both hands' rows and the row's hashed description; and again when the config gained item 8, the
     // blob-shapes byte (6.6, @coordinator-opus); and again when the tables node gained the two per-player tables
     // (logic.md 7.4), empty here; and again when the pit gained its `World settings` root with the `Access` row (pit
-    // version 2, 11-30; regenerated on Windows only, not re-run under WSL).
-    assert_eq!(r.to_string(), "e66d3a247a2a03c9d4d078ef543fa35b9ac5836b1da19c80724e09276600bb76");
+    // version 2, 11-30; regenerated on Windows only, not re-run under WSL); and again when the tables node gained the
+    // cycle pins (logic.md 3.5, table 11), empty here.
+    assert_eq!(r.to_string(), "b1bc77ebed68c250ebf0300f6b3f0298bfa55654287963f6fb58c5c2d2a8ceef");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

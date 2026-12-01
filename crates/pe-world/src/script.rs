@@ -47,6 +47,10 @@ pub struct ModuleRow {
     pub activate_at: Frame,
     /// The frame and kind (pe-logic's `Fault::code()`, 1 to 13) of the fault that stopped it, until its next commit.
     pub faulted: Option<(Frame, u8)>,
+    /// The frame the asset first activated (an activation with no current row), carried forward by every later
+    /// activation and never taken from a commit: the script's age in the order within a frame (logic.md 3.5). Never
+    /// after `activate_at`.
+    pub born: Frame,
 }
 
 impl ModuleRow {
@@ -78,6 +82,7 @@ impl ModuleRow {
                 b.push(k);
             }
         }
+        b.extend_from_slice(&self.born.0.to_le_bytes());
         b
     }
 
@@ -115,7 +120,8 @@ impl ModuleRow {
             }
             _ => return None,
         };
-        if !r.0.is_empty() {
+        let born = Frame(u64::from_le_bytes(r.arr()?));
+        if !r.0.is_empty() || born > activate_at {
             return None;
         }
         Some(ModuleRow {
@@ -127,6 +133,7 @@ impl ModuleRow {
             components,
             activate_at,
             faulted,
+            born,
         })
     }
 }
@@ -1220,6 +1227,32 @@ mod tests {
             failed: vec![(b, Frame(6), BuildFailure::Mismatch), (c, Frame(7), BuildFailure::Local)],
             void: Some((Frame(7), VoidKind::QuorumUnreachable)),
         }
+    }
+
+    /// `born` round-trips, and decoding stays strict: a row without it, a born after the activation, or anything after
+    /// it does not decode (one row, one byte string).
+    #[test]
+    fn born_round_trips_and_decodes_strictly() {
+        let row = ModuleRow {
+            version: Version { entry: EntryRef(Hash([4; 32])), op: 2 },
+            source: BlobRef { hash: [5; 32], len: 64 },
+            toolchain: Hash([1; 32]),
+            sdk: Hash([2; 32]),
+            author_module: Hash([3; 32]),
+            components: vec![ComponentId(1 << 40)],
+            activate_at: Frame(9),
+            faulted: Some((Frame(12), 3)),
+            born: Frame(4),
+        };
+        assert_eq!(ModuleRow::from_bytes(&row.to_bytes()), Some(row.clone()));
+        let b = row.to_bytes();
+        let old = &b[..b.len() - 8];
+        assert_eq!(ModuleRow::from_bytes(old), None, "a row without born");
+        let later = ModuleRow { born: Frame(10), ..row.clone() };
+        assert_eq!(ModuleRow::from_bytes(&later.to_bytes()), None, "born after the activation");
+        let mut long = row.to_bytes();
+        long.push(0);
+        assert_eq!(ModuleRow::from_bytes(&long), None, "strict: nothing after born");
     }
 
     /// The pending row's failures round-trip, and decoding is strict: out of order, a non-voter, a voter that also

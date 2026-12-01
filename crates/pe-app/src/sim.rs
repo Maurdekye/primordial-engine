@@ -2997,7 +2997,10 @@ impl Sim {
         if let Some(s) = crate::api::snapshot_of(&*self.replica) {
             // What each active script does here, logged on a change and given to pe-api (crate::scripts, F5).
             let mut watch = self.scripts.borrow_mut();
-            for line in watch.update(&s, &self.replica.script_notes()) {
+            let notes = self.replica.script_notes();
+            // The order's cycles and the world's pins, for the console's `cycles` (crate::cycles).
+            crate::cycles::refresh(&s, &notes.cycles);
+            for line in watch.update(&s, &notes) {
                 match line {
                     crate::scripts::Line::Out(l) => crate::out!("{l}"),
                     crate::scripts::Line::Err(l) => crate::err!("{l}"),

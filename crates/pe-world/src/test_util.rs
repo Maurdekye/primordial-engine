@@ -47,13 +47,15 @@ pub enum Kind {
     FieldMode,
     /// The feed table (logic.md 7.4): a member's published value's place in its frame.
     Feed,
+    /// The pinned cycle breaks (logic.md 3.5): a pin's row.
+    CyclePin,
     /// A row's edit version alone (7.3), its bytes unchanged: hashed in the object's leaf, read by preconditions and
     /// merges, and the damage a repair comparing only row bytes would miss (@chunks-reviewer).
     RowVersion,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [
+    pub const ALL: [Kind; 16] = [
         Kind::Field,
         Kind::Governance,
         Kind::Claim,
@@ -68,6 +70,7 @@ impl Kind {
         Kind::PushWindow,
         Kind::FieldMode,
         Kind::Feed,
+        Kind::CyclePin,
         Kind::RowVersion,
     ];
 }
@@ -144,6 +147,7 @@ pub fn five_kinds() -> World {
         components,
         activate_at: Frame(1),
         faulted: None,
+        born: Frame(1),
     };
     let pending = PendingCommit {
         version: Version { entry: EntryRef(Hash([10; 32])), op: 1 },
@@ -173,6 +177,8 @@ pub fn five_kinds() -> World {
         FeedKey { object: lamp, component: id, field: 1, member: b },
         FeedValue { value: 0.75f32.to_le_bytes().to_vec(), frame: Frame(4), index: 0 },
     );
+    let pin = crate::cycle_pins::PinKey { script: ASSET, component: id, system: "blink".into() };
+    Arc::make_mut(&mut w.cycle_pins).insert(pin, crate::cycle_pins::PinRow::Cut);
     w
 }
 
@@ -193,6 +199,7 @@ pub fn five_kinds() -> World {
 /// - `PushWindow`: the first member's newest push grows by 0.001 N·s;
 /// - `FieldMode`: the first field modes row's selector becomes the owner;
 /// - `Feed`: the first feed row's index grows by one;
+/// - `CyclePin`: the first pin row becomes `Kept`;
 /// - `RowVersion`: the first object with a `Transform` has that row's version name the next op of its entry.
 pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
     match kind {
@@ -275,6 +282,11 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let k = *w.per_player.feed.keys().next()?;
             Arc::make_mut(&mut w.per_player).feed.get_mut(&k)?.index += 1;
             Some(LeafKey::Table(table::FEED))
+        }
+        Kind::CyclePin => {
+            let k = w.cycle_pins.keys().next()?.clone();
+            *Arc::make_mut(&mut w.cycle_pins).get_mut(&k)? = crate::cycle_pins::PinRow::Kept;
+            Some(LeafKey::Table(table::CYCLE_PINS))
         }
         Kind::RowVersion => {
             let c = ComponentId::TRANSFORM;

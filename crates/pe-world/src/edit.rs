@@ -196,6 +196,16 @@ pub enum Op {
         member: MemberKey,
         row: Option<crate::per_player::FeedValue>,
     },
+    /// Pins where a cycle of script reads breaks (logic.md 3.5; pe-world `cycle_pins`): `script`'s system `system`
+    /// reading `component`. `Some(Cut)` cuts a cycle through that read there, `Some(Kept)` keeps it (against a
+    /// script's own `prev`, later), and `None` removes the row. Under the world's edit right, the right to edit the
+    /// script; the script must be one the world has, current or pending.
+    SetCycleBreak {
+        script: crate::script::AssetId,
+        system: String,
+        component: ComponentId,
+        pin: Option<crate::cycle_pins::PinRow>,
+    },
 }
 
 /// Whose value a field edit sets (logic.md 7.4; the user's ruling A, 2026-11-28: "a hand edit of a per-player field
@@ -535,6 +545,17 @@ impl Transaction {
                     crate::per_player::encode_mode(&mut b, mode);
                     w.raw(&b);
                 }
+                Op::SetCycleBreak { script, system, component, pin } => {
+                    w.u8(13);
+                    w.raw(script);
+                    w.text(system);
+                    w.u128(component.0);
+                    w.u8(match pin {
+                        None => 0,
+                        Some(crate::cycle_pins::PinRow::Cut) => 1,
+                        Some(crate::cycle_pins::PinRow::Kept) => 2,
+                    });
+                }
                 Op::SetFieldIn { id, component, instance, field, value, scope } => {
                     w.u8(14);
                     w.target(*id);
@@ -841,6 +862,21 @@ impl<'a> R<'a> {
                     let first = self.u8()?;
                     let mode = crate::per_player::decode_mode(first, || self.arr())?;
                     Op::SetFieldMode { id, component, field, mode }
+                }
+                13 => {
+                    let script = self.arr()?;
+                    let system = self.text(crate::cycle_pins::MAX_SYSTEM_NAME)?;
+                    if !crate::cycle_pins::valid_system(&system) {
+                        return None;
+                    }
+                    let component = self.component()?;
+                    let pin = match self.u8()? {
+                        0 => None,
+                        1 => Some(crate::cycle_pins::PinRow::Cut),
+                        2 => Some(crate::cycle_pins::PinRow::Kept),
+                        _ => return None,
+                    };
+                    Op::SetCycleBreak { script, system, component, pin }
                 }
                 14 => Op::SetFieldIn {
                     id: self.target()?,

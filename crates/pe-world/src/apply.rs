@@ -749,6 +749,9 @@ impl World {
                 let id = self.live(cx, *id)?;
                 self.op_set_field_mode(cx, id, *component, *field, *mode)
             }
+            Op::SetCycleBreak { script, system, component, pin } => {
+                self.op_set_cycle_break(cx, *script, system, *component, *pin)
+            }
             Op::Register { components, modes } => {
                 let (asset, v) = cx.script.ok_or_else(invalid)?;
                 // Each declared mode passes `SetFieldMode`'s field checks (logic.md 7.4): an eligible field of a
@@ -779,6 +782,8 @@ impl World {
                     components: Vec::new(),
                     activate_at: Frame(*activate_at),
                     faulted: None,
+                    // Not the row's: activation sets it from the current row, never from the commit (logic.md 3.5).
+                    born: Frame(*activate_at),
                 };
                 // A new asset only by `New(k)`; `Existing` names one the world knows (current or pending), never a
                 // creation (@coordinator-opus).
@@ -946,6 +951,10 @@ impl World {
             // component-wide rows the asset's components had (the same ones, for the same source).
             self.set_declared(&old_components, &p.modes);
         }
+        let activate_at = Frame(frame.0 + 1);
+        // The asset's age (logic.md 3.5): born at an activation with no current row, then carried forward, never taken
+        // from the commit.
+        let born = self.modules.get(&a).map_or(activate_at, |m| m.born);
         let row = ModuleRow {
             version: p.version,
             source: p.source,
@@ -953,8 +962,9 @@ impl World {
             sdk: p.sdk,
             author_module: p.author_module,
             components: p.components.clone(),
-            activate_at: Frame(frame.0 + 1),
+            activate_at,
             faulted: None,
+            born,
         };
         Arc::make_mut(&mut self.modules).insert(a, row);
         Ok(report)
@@ -1691,6 +1701,40 @@ impl World {
             t.feed.retain(|k, _| !(k.object == id && k.component == c && k.field == field));
         }
         cx.undo.push(Op::SetFieldMode { id: Target::Existing(id), component: c, field, mode: prior });
+        Ok(())
+    }
+
+    /// `SetCycleBreak` (logic.md 3.5): one row of the pinned cycle breaks. `Invalid` for a script the world doesn't
+    /// have or a bad system name; `TooLarge` for a new row past [`crate::cycle_pins::MAX_PINS`], the same on every
+    /// machine. The world's edit right is the transaction's. The row isn't noted for the put-back, whose table reads
+    /// can't key a row by name; put-backs are outside M2.
+    fn op_set_cycle_break(
+        &mut self,
+        cx: &mut Cx,
+        script: crate::script::AssetId,
+        system: &str,
+        component: ComponentId,
+        pin: Option<crate::cycle_pins::PinRow>,
+    ) -> Result<(), Reason> {
+        use crate::cycle_pins::{MAX_PINS, PinKey, valid_system};
+        // Through `module_of` and `pending_of`, so the put-back sees the module row read (the pin row itself it can't).
+        if !valid_system(system) || (self.module_of(&script).is_none() && self.pending_of(&script).is_none()) {
+            return Err(invalid());
+        }
+        let key = PinKey { script, component, system: system.to_string() };
+        let prior = self.cycle_pins.get(&key).copied();
+        if prior == pin {
+            return Ok(());
+        }
+        if prior.is_none() && self.cycle_pins.len() >= MAX_PINS {
+            return Err(Reason::TooLarge { limit: MAX_PINS as u32 });
+        }
+        let t = Arc::make_mut(&mut self.cycle_pins);
+        match pin {
+            Some(r) => t.insert(key, r),
+            None => t.remove(&key),
+        };
+        cx.undo.push(Op::SetCycleBreak { script, system: system.to_string(), component, pin: prior });
         Ok(())
     }
 

@@ -497,6 +497,18 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 }
                 continue;
             }
+            // Where cycles of script reads break (logic.md 3.5): `cycles` lists them, `cut <n> [default]` pins one.
+            if line == "cycles" {
+                pe_app::out!("{}", pe_app::cycles::on_cycles());
+                continue;
+            }
+            if let Some(args) = line.strip_prefix("cut").filter(|a| a.is_empty() || a.starts_with(' ')) {
+                match pe_app::cycles::on_cut(args) {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
             if line == "fault" {
                 match pe_app::fault::on_command(pe_app::fault::armed().as_deref()) {
                     Ok(said) => pe_app::out!("{said}"),

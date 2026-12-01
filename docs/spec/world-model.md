@@ -20,8 +20,8 @@ ruling, cited by message id. Where this file and a user ruling disagree, the rul
   referenced by a 256-bit hash. The ball-pit template is a set of edits, not code.
 - **Everything that matters is hashed** in one tree: objects, their components, edit versions and physics state, and
   the world tables (the component registry, script versions and their pending commits, governance, claims,
-  cooldowns, tombstones, pending hand packs, push windows, field modes and the feed). The root goes in every cut. A mismatch descends to
-  the objects that differ, in a few rounds.
+  cooldowns, tombstones, pending hand packs, push windows, field modes, the feed and the cycle pins). The root goes in
+  every cut. A mismatch descends to the objects that differ, in a few rounds.
 - **One edit entry, three conflict rules,** applied in the agreed order:
   1. *exclusive holds* (grabs): the first wins;
   2. *edits with a precondition* (the version the author read): refused if stale, naming the entry that won;
@@ -1602,12 +1602,15 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     into a default joiner; non-default gravity, an import, then a rung-1 replay on the joiner, its root compared with
     the host's; and one test that sets every simulation setting to a non-default value, imports into a bare joiner,
     steps both sides and compares roots.
-- **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules,
-  3 governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed. 6.2's list
-  gains hand packs and push windows, which 8.1 already puts in the root, and the last two (logic.md 7.4, per-player
-  fields): both are empty in a world with no per-player field, but they are always in the tables node, so adding
-  them moved every world's root once (@logic-eng, U3). The lines table is empty unless the world branched (2.4), as in all of M1's
-  sessions.
+- **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules, 3
+  governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle
+  pins. 6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
+  per-player fields): both are empty in a world with no per-player field, but they are always in the tables node, so
+  adding them moved every world's root once (@logic-eng, U3). The cycle pins (logic.md 3.5) moved it once more: key
+  `asset (32) ‖ component u128 BE ‖ system name (1-64 bytes)`, value one byte (1 `Cut`, 0 `Kept`), at most 256 rows,
+  set by `SetCycleBreak { script, system, component, pin }` (pe-world `edit.rs`, tag 13) under the edit right on a
+  script the world has. A pin row isn't noted for the put-back, whose table reads can't key a row by name (put-backs
+  are outside M2). The lines table is empty unless the world branched (2.4), as in all of M1's sessions.
 - **A table's hash** (the "sorted-map hash") = `H("pe.table" ‖ index u8 ‖ count u64 ‖ for each entry in key order:
   lp(key bytes) ‖ lp(value bytes))`. An empty table hashes the same way with count 0; it is never omitted, because
   the tables root names each table by position. A table's export record is its whole entry list (`count ‖ entries`,
@@ -1652,8 +1655,13 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     current row, bit 1: a pending commit; at least one), then `u32 len ‖ current row` if present, then the pending
     commit if present. The current row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖
     toolchain (32) ‖ sdk (32) ‖ author_module (32) ‖ component count u32 ‖ the version's component ids, u128 each,
-    strictly ascending (the tag among them) ‖ activate_at u64 ‖ faulted (a byte 0, or 1 ‖ frame u64 ‖ kind u8)`. V is
-    `source.hash`, stored once (@chunks-reviewer's L1). Decoding is strict: a repeated or out-of-order id, a faulted
+    strictly ascending (the tag among them) ‖ activate_at u64 ‖ faulted (a byte 0, or 1 ‖ frame u64 ‖ kind u8) ‖
+    born u64`. V is `source.hash`, stored once (@chunks-reviewer's L1). `born` is the frame the asset first
+    activated, its age in the order within a frame (logic.md 3.5): set at an activation that finds no current row
+    (the asset's first activation, or its first after its row was removed), copied forward by every later activation,
+    never taken from a commit, and never after `activate_at`. Decoding is strict here too: a row without `born` does
+    not decode. No released build saves a world; the fault bundles v0.1.0 writes replay only under their own runner
+    identity, which the order's version changed. Decoding is strict: a repeated or out-of-order id, a faulted
     byte other than 0 or 1, or a kind that is not one of pe-logic's `Fault::code()` values 1 to 13 (logic.md 3.6) does
     not decode; `HostStack` has no code, since it is one machine's own fault and never world state. The pending commit
     is `version entry (32) ‖ op u32 ‖ author (32) ‖ source (hash 32 ‖ len u64) ‖ toolchain (32) ‖ sdk (32) ‖
@@ -2282,7 +2290,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   - **`end_frame(f)` activates, then voids** (in asset order). A pending commit with at least `q` counted
     attestations, so `F` is the `q`-th smallest counted stamp, activates at the end of `F`: the re-key below, its
     limits judged again for the author, who must still hold `EDIT`, and then the asset's row (version = the commit,
-    the hashes, the component ids, `activate_at = F + 1`, no faulted mark), so the new version runs from `F + 1`. A
+    the hashes, the component ids, `activate_at = F + 1`, no faulted mark, `born` copied from the current row or
+    `F + 1` if there is none), so the new version runs from `F + 1`. A
     re-key now over `MAX_REKEY_ROWS`, or now losing data on an object its committer may not edit, voids the commit
     instead, as `RekeyTooLarge` or `RekeyBlockedAtActivation`, and an author who has lost `EDIT` since the commit
     voids it as `AuthorRevokedAtActivation`: revoking someone's rights stops their pending code too

@@ -110,7 +110,11 @@ fn touched(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSnapsho
             }
             // A script's ops create, delete and move nothing; an activation's re-key reaches watch through S5's
             // `FrameView.activations`, not an entry (@coordinator-opus).
-            Op::Register { .. } | Op::CommitScript { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } => {}
+            Op::Register { .. }
+            | Op::CommitScript { .. }
+            | Op::AttestBuild { .. }
+            | Op::BuildFailed { .. }
+            | Op::SetCycleBreak { .. } => {}
         }
     }
     t
@@ -140,7 +144,11 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
             | Op::SetFieldIn { id, .. }
             | Op::SetFieldMode { id, .. } => at(id),
             Op::RestoreFeed { id, .. } => Some((*id).into()),
-            Op::Register { .. } | Op::CommitScript { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } => None,
+            Op::Register { .. }
+            | Op::CommitScript { .. }
+            | Op::AttestBuild { .. }
+            | Op::BuildFailed { .. }
+            | Op::SetCycleBreak { .. } => None,
         });
     }
     ids

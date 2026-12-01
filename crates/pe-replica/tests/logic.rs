@@ -826,6 +826,7 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
         module: m.author_module,
         version: m.v(),
         components: m.components.clone(),
+        born: m.born,
     };
     w.modules().iter().map(row).collect()
 }
@@ -833,7 +834,13 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
 /// `w`'s store and scripts for the conformance check, and a script whose module no runner holds.
 fn fixture_of(w: &World) -> Fixture {
     let mut scripts = rows_of(w);
-    scripts.push(ScriptRow { asset: [8; 32], module: Hash([4; 32]), version: v1(), components: vec![tag()] });
+    scripts.push(ScriptRow {
+        asset: [8; 32],
+        module: Hash([4; 32]),
+        version: v1(),
+        components: vec![tag()],
+        born: Frame(0),
+    });
     Fixture { store: w.store().clone(), scripts, line: LineId::origin(), rate_hz: 60, frames: 8 }
 }
 
@@ -1652,6 +1659,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
+                pins: &pe_world::cycle_pins::Pins::new(),
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -2083,6 +2091,7 @@ mod lamp {
             let faulted = BTreeSet::new();
             let guard = |_: ObjectId| false;
             let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+            let no_pins = pe_world::cycle_pins::Pins::new();
             let world = |frame| StageWorld {
                 frame: Frame(frame),
                 line: fx.line,
@@ -2092,6 +2101,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
+                pins: &no_pins,
             };
             assert!(inbox.load(b"not a module").is_err());
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world(0));
@@ -2183,6 +2193,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
+                pins: &pe_world::cycle_pins::Pins::new(),
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -2306,6 +2317,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
+                pins: &pe_world::cycle_pins::Pins::new(),
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -2345,7 +2357,7 @@ mod lamp {
                 registry.register(d).unwrap();
             }
             ids.sort();
-            let row = ScriptRow { asset: [8; 32], module, version: v(), components: ids };
+            let row = ScriptRow { asset: [8; 32], module, version: v(), components: ids, born: Frame(0) };
             let mut store = SimStore::new(Arc::new(registry), 1);
             let faulted = BTreeSet::new();
             let guard = |_: ObjectId| false;
@@ -2359,6 +2371,7 @@ mod lamp {
                 check: &check,
                 acts: None,
                 per_player: None,
+                pins: &pe_world::cycle_pins::Pins::new(),
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);

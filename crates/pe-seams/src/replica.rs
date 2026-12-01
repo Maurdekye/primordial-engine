@@ -889,6 +889,35 @@ pub struct ScriptNotes {
     /// step, rollback re-steps included, and dropped once the world no longer marks it (a rollback undid it, or the
     /// script left).
     pub faults: std::collections::BTreeMap<[u8; 32], String>,
+    /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
+    pub cycles: Vec<CycleNote>,
+}
+
+/// One read in the order's cycles, or one pin ([`ScriptNotes::cycles`]). A system is a script's asset and the
+/// system's name; `None` is the physics step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CycleNote {
+    pub reader: Option<([u8; 32], String)>,
+    /// The system that writes what `reader` reads; `None` for the physics step, and for a pin's note.
+    pub writer: Option<([u8; 32], String)>,
+    pub component: u128,
+    pub how: CycleHow,
+}
+
+/// How a [`CycleNote`]'s read stands this step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CycleHow {
+    /// On a cycle, read this step's value: the cycle is cut elsewhere.
+    OnTime,
+    /// Read one step late: the default rule (oldest first) cut the cycle here.
+    Late,
+    /// Read one step late: the world's pin cut the cycle here.
+    Pinned,
+    /// A pin that cuts nothing: its read is on no cycle, or its script or system isn't running.
+    PinUnused,
+    /// A pin cut only part of its read: a declared stage or another pin kept the reader after at least one writer.
+    /// The read's own notes say, writer by writer, whether it is read late or this step.
+    PinNotHonoured,
 }
 
 /// This machine's late-entry re-runs ([`Replica::rerun_status`], S2 v1.16).

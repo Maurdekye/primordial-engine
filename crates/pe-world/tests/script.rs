@@ -291,6 +291,25 @@ fn a_new_version_rekeys_rows_and_supersedes_the_old_ids() {
     }
 }
 
+/// An asset's `born` is its first activation, and a later version keeps it (logic.md 3.5: an edit keeps a script's
+/// place in the order).
+#[test]
+fn a_new_version_keeps_the_assets_born() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let first = f.w.modules()[&asset()].clone();
+    assert_eq!(first.born, first.activate_at, "born at the first activation");
+    let mut t = commit(asset(), Some(first.version), 2, 1);
+    if let Some(Op::CommitScript { activate_at, .. }) = t.ops.last_mut() {
+        *activate_at = 4;
+    }
+    ok(&run_at(&mut f.w, &mut f.a, &t, 4));
+    ok(&run_at(&mut f.w, &mut f.b, &attest_of(&t), 4));
+    f.w.end_frame(Frame(4));
+    let m = &f.w.modules()[&asset()];
+    assert_eq!((m.v(), m.activate_at, m.born), (v_of(2), Frame(5), first.born), "the new version keeps born");
+}
+
 #[test]
 fn the_same_source_rewrites_only_the_modules_row() {
     let mut f = fx();
@@ -1192,4 +1211,47 @@ fn declared_modes_activate_and_a_field_turned_synchronized_drops_and_lists_its_v
     assert_eq!(rekeyed(&end).per_player, vec![drop(None, true), drop(Some(oid(LAMP)), false)]);
     assert_eq!(f.w.per_player().modes.keys().copied().collect::<Vec<_>>(), vec![wide(blink(5).id(), 2)]);
     assert!(f.w.per_player().feed.is_empty(), "phase is synchronized now");
+}
+
+/// `SetCycleBreak` (logic.md 3.5): a row of the pinned cycle breaks, in the root, for a script the world has, under the
+/// edit right; removing it restores the root; a 257th row is refused the same everywhere; the op round-trips.
+#[test]
+fn a_cycle_pin_is_a_world_row_set_through_an_edit() {
+    use pe_world::cycle_pins::{MAX_PINS, PinKey, PinRow};
+    let mut f = fx();
+    with_v1(&mut f);
+    let pin = |component: u128, row: Option<PinRow>| Op::SetCycleBreak {
+        script: asset(),
+        system: "blink".into(),
+        component: ComponentId(component),
+        pin: row,
+    };
+    let before = f.w.root();
+    let cut = tx(vec![pin(8, Some(PinRow::Cut))]);
+    assert_eq!(Transaction::decode(&cut.encode()), Some(cut.clone()));
+    ok(&run(&mut f.w, &mut f.a, &cut));
+    let key = PinKey { script: asset(), component: ComponentId(8), system: "blink".into() };
+    assert_eq!(f.w.cycle_pins().get(&key), Some(&PinRow::Cut));
+    assert_ne!(f.w.root(), before, "the pins are in the root");
+    // The same row again changes nothing; removing it gives the old root back.
+    let pinned = f.w.root();
+    ok(&run(&mut f.w, &mut f.a, &cut));
+    assert_eq!(f.w.root(), pinned);
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![pin(8, None)])));
+    assert!(f.w.cycle_pins().is_empty());
+    assert_eq!(f.w.root(), before);
+    // A script the world doesn't have.
+    let stranger =
+        Op::SetCycleBreak { script: [7; 32], system: "blink".into(), component: ids::LIGHT, pin: Some(PinRow::Cut) };
+    assert!(matches!(refused(&run(&mut f.w, &mut f.a, &tx(vec![stranger]))), Reason::Invalid { .. }));
+    // The cap: MAX_PINS rows, then a new one is refused; changing an existing row still works.
+    for c in 0..MAX_PINS as u128 {
+        ok(&run(&mut f.w, &mut f.a, &tx(vec![pin(1000 + c, Some(PinRow::Cut))])));
+    }
+    assert_eq!(
+        refused(&run(&mut f.w, &mut f.a, &tx(vec![pin(1, Some(PinRow::Cut))]))),
+        Reason::TooLarge { limit: MAX_PINS as u32 }
+    );
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![pin(1000, Some(PinRow::Kept))])));
+    assert_eq!(f.w.cycle_pins().len(), MAX_PINS);
 }
