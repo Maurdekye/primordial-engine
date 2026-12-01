@@ -374,3 +374,71 @@ fn a_dark_members_entries_final_below_kept_from_are_served_from_the_spill() {
         assert_eq!(s.voids(i), Vec::new(), "member {i} voided entries");
     }
 }
+
+#[test]
+fn after_a_dark_window_on_a_lossy_link_the_holes_fill_fast_enough_to_catch_up() {
+    // v0.1.3 P2-3: member 2 of 3 is dark from 2 s to 5 s, and loses 20 % of everything to or from it throughout. The
+    // range refetch asked only a chain's lowest hole per round, so its scattered one- and two-entry holes filled one
+    // per round trip: 35-60 entries a second against the 250 a second each author makes, and member 2 never caught
+    // up [V: final frame 24-48 at 10 s against the others' 1,056-1,068]. Asking every hole in a round, it catches up.
+    for seed in [71u64, 72] {
+        let s = dark_run(3, seed, &[(2_000, 5_000)], Some(200), 10_000);
+        let fin: Vec<Frame> = (0..3).map(|i| s.final_frame(i)).collect();
+        eprintln!("seed {seed}: final frames at 10 s {fin:?}");
+        assert!(fin.iter().all(|f| f.0 >= 120 * 8), "seed {seed}: a member's finality didn't catch up: {fin:?}");
+        assert_eq!((0..3).map(|i| s.voids(i).len()).sum::<usize>(), 0, "seed {seed}: voids");
+    }
+}
+
+/// P2-3 (design note 2.3): member 2 of 3 stops making entries at 1 s but stays connected. Its chain is held through
+/// its head everywhere, and its announcements name that head with its next-stamp frame (its replica's stepped frame),
+/// so the others' horizon follows the present instead of staying at member 2's last stamp.
+#[test]
+fn an_idle_authors_announcements_let_the_horizon_pass_its_last_stamp() {
+    let mut s = Sim::with(3, 1901, |_| {});
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.run(1_000);
+    s.per_frame[2] = None;
+    s.every_ms[2] = 0;
+    let last = *s.submitted_at[2].last().expect("member 2 made entries");
+    s.run(4_000);
+    let p = present_frame(&s);
+    for i in 0..3 {
+        let h = s.nodes[i].horizon().expect("a horizon");
+        eprintln!("member {i}: horizon {h:?} at present {p}; member 2's last stamp {last:?}");
+        assert!(h.0 + 40 >= p, "member {i}: horizon {h:?} at present {p}, member 2's last stamp {last:?}");
+    }
+}
+
+/// P2-3 (design note 5, the lost tail): n = 4 with members 2 and 3 down from 2 s, so no cut is made (quorum 3). The
+/// last 0.3 s of member 0's entries are lost on its link to member 1, and member 0 makes none after. Member 1 fetches
+/// them within a second. A guard, not a red: the timeouts of a stalled view carry heads too, so without announcements
+/// the tail filled by 3,300 ms here, against 3,200 ms with them [V, seed 1902].
+#[test]
+fn a_lost_tail_in_a_stall_is_fetched_once_its_author_announces_its_head() {
+    let mut s = Sim::with(4, 1902, |_| {});
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)), Some((1, 0)), None, None];
+    s.every_ms = vec![0; 4];
+    s.down_from = vec![i64::MAX, i64::MAX, 2_000, 2_000];
+    s.link_down = Some((0, 1, 2_700, 3_000));
+    s.run(3_000);
+    s.per_frame[0] = None;
+    assert_eq!(s.submitted_at[0].last().map(|f| f.0 / 6), Some(30), "member 0 was making entries to the end");
+    let tail: Vec<(EntryRef, Frame)> =
+        s.submitted[0].iter().zip(&s.submitted_at[0]).filter(|(_, f)| f.0 >= 162).map(|(e, f)| (*e, *f)).collect();
+    assert!(tail.len() >= 10, "{} entries in the tail", tail.len());
+    let held = |s: &Sim| {
+        tail.iter().filter(|(e, f)| s.nodes[1].entries_at(*f).is_some_and(|v| v.iter().any(|x| x.id() == *e))).count()
+    };
+    let mut filled_at = None;
+    for t in (3_100..=6_000).step_by(100) {
+        s.run(t);
+        if filled_at.is_none() && held(&s) == tail.len() {
+            filled_at = Some(t);
+        }
+    }
+    eprintln!("member 1 holds {} of member 0's {} tail entries; all from {filled_at:?} ms", held(&s), tail.len());
+    assert!(filled_at.is_some_and(|t| t <= 4_000), "the tail filled at {filled_at:?} ms (lost until 3,000 ms)");
+}
