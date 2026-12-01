@@ -59,6 +59,8 @@ echo "== 2. asset scan"
 # match the kits exempts nothing, so the scan fails rather than passes).
 up="$here/../friend-kit/toolchain.sha256"
 [ -f "$up" ] && scan+=(--upstream "$up")
+# The reviewed public stems (e-mail check only); the private --allow file, if given, still applies too.
+[ -f "$here/assetscan-public.txt" ] && scan+=(--public "$here/assetscan-public.txt")
 python -I "$here/assetscan.py" ${scan[@]+"${scan[@]}"} "${assets[@]:0:${#assets[@]}-1}" | grep -v '^      ' || die "the asset scan failed"
 echo "== 3. gitleaks"
 # As scripts/gate.sh finds it: PE_GITLEAKS, then the main checkout's .tools (scripts/install_gitleaks.sh), then PATH.

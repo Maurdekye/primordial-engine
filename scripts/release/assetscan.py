@@ -11,7 +11,7 @@ It NOTES, without failing, the absolute build paths a binary keeps (a drive path
 records the crate folders it compiled, and a review reads them to confirm they name nothing private.
 
 usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>]
-       <archive>...
+       [--public <file>] <archive>...
   --terms    the term file (default: $PE_PUBLISH_TERMS, else scripts/publish_terms.local).
   --no-terms run without one (a machine with no local term file); the scan says so.
   --allow    hits to accept, one per line, # comments: each the token a FAIL line shows (the match with the
@@ -22,6 +22,11 @@ usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--a
              user profile and tailnet matches are the toolchain's (crate authors in cargo, std's doc examples such as
              /home/xyz and an example of the shared address range), so those checks skip it; the terms and mail ids are
              still checked.
+  --public   scripts/release/assetscan-public.txt: public stems (each holding '@') that are not ours to hide, each
+             with its reason, such as a font designer's address inside an embedded font, or pe-api's component
+             names (`Transform@engine`). An e-mail match that contains one is allowed; the stems apply to the
+             e-mail check only, never to the terms, mail ids, profile paths or tailnet addresses. Unlike --allow,
+             the list is in the repository, so it names nothing private, and its tokens hold no term.
 A FAIL line shows the token, term matches included, so the output is for the local review only; never paste it
 into anything public. The release workflow runs it with --no-terms in a public log: there a FAIL line can show
 only what the archive it scanned already holds, and the failure stops the run before that archive is uploaded.
@@ -109,6 +114,7 @@ def members(path):
 def main():
     args = sys.argv[1:]
     terms_path, no_terms, allow_path, upstream_path, archives = os.environ.get("PE_PUBLISH_TERMS"), False, None, None, []
+    public_path = None
     while args:
         a = args.pop(0)
         if a == "--terms":
@@ -117,12 +123,15 @@ def main():
             no_terms = True
         elif a == "--allow":
             allow_path = args.pop(0) if args else die("--allow needs a file")
+        elif a == "--public":
+            public_path = args.pop(0) if args else die("--public needs a file")
         elif a == "--upstream":
             upstream_path = args.pop(0) if args else die("--upstream needs a file")
         else:
             archives.append(a)
     if not archives:
-        die("usage: assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>] <archive>...")
+        die("usage: assetscan.py [--terms <file>] [--no-terms] [--allow <file>] [--upstream <file>] [--public <file>] "
+            "<archive>...")
     terms = []
     if not no_terms:
         terms_path = terms_path or os.path.join(os.path.dirname(__file__), "..", "publish_terms.local")
@@ -141,6 +150,18 @@ def main():
                 upstream[path].add(digest)
         if not upstream:
             die(f"{upstream_path} lists no file")
+
+    stems = []
+    if public_path:
+        for line in open(public_path, encoding="utf-8"):
+            if line.strip() and not line.startswith("#"):
+                stem = line.strip()
+                if "@" not in stem or " " in stem:
+                    die(f"{public_path}: {stem!r} is not a stem holding '@'")
+                stems.append(stem.encode())
+        if not stems:
+            die(f"{public_path} lists no stem")
+    public_hits = Counter()
 
     failed, notes, files, from_upstream = 0, defaultdict(Counter), 0, 0
     for archive in archives:
@@ -164,7 +185,18 @@ def main():
             for label, rx in FAILS.items():
                 if label == "e-mail" and LICENCE_FILE.match(base) or not ours and label != "mail id":
                     continue
-                found = Counter(token(data, m) for m in rx.finditer(data))
+                ms = list(rx.finditer(data))
+                if label == "e-mail" and stems:
+                    # The public stems: an e-mail match that holds one is not ours (--public).
+                    kept = []
+                    for m in ms:
+                        stem = next((st for st in stems if st in m.group(0)), None)
+                        if stem:
+                            public_hits[stem.decode()] += 1
+                        else:
+                            kept.append(m)
+                    ms = kept
+                found = Counter(token(data, m) for m in ms)
                 for text, n in found.most_common():
                     if text not in allowed:
                         hits.append(f"{label}: {show(text)} x{n}")
@@ -178,6 +210,8 @@ def main():
         print(f"NOTE {label}: {sum(c.values())} matches, {len(c)} distinct; most common:")
         for text, n in c.most_common(8):
             print(f"       {n:5}  {text}")
+    for stem, n in sorted(public_hits.items()):
+        print(f"assetscan: {n} e-mail match(es) hold the public stem {stem} ({os.path.basename(public_path)})")
     if upstream_path:
         print(f"assetscan: {from_upstream} file(s) are the pinned toolchain's own bytes ({os.path.basename(upstream_path)}): "
               "their e-mail, profile and tailnet checks skipped")
