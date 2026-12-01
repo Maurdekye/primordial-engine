@@ -1179,6 +1179,9 @@ Gated, unless marked:
    - a wrong key fails;
    - each guard refuses with its reason, and the joiner shows it;
    - a close before the welcome counts as a refusal;
+   - so does a `NotAdmitted` close after it: a join by address is welcomed at once, so its inviter's refusal ("the
+     players changed": another player got in first) closes a link already up. pe-net reports it as `Refused` before
+     the `LinkDown`, and the joiner names it (`a_refusal_after_the_welcome_reaches_the_joiner_named`);
    - the joiner sends nothing above the transport before the welcome;
    - with the inviter's inbound blocked (a headless run), the two-way invite connects (the fallback, 2.4);
    - by hand, on Windows: after the user really declines the prompt (block rules left behind), the two-way
