@@ -1501,13 +1501,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.forget_after(t);
         self.live.insert(t, root);
         let image = self.ring.get(t).map(|k| k.image.clone());
-        if let Some(image) = image
-            && let Ok(global) = self.physics.physics_hash().map(Hash)
-        {
-            let transfer = Bytes::from(swap.transfer.to_bytes());
-            let (world, vector) = (self.world.save(), swap.vector.clone());
-            let held = Held { frame: t, world, vector, image, transfer, global, epoch: self.epoch, mark: None };
-            self.held.insert(root, held);
+        if let Some(image) = image {
+            // The root just checked covers this hash, so a failure here is a fault, as `keyframe`'s is.
+            match self.physics.physics_hash().map(Hash) {
+                Ok(global) => {
+                    let transfer = Bytes::from(swap.transfer.to_bytes());
+                    let (world, vector) = (self.world.save(), swap.vector.clone());
+                    let held = Held { frame: t, world, vector, image, transfer, global, epoch: self.epoch, mark: None };
+                    self.held.insert(root, held);
+                }
+                Err(_) => self.faults += 1,
+            }
         }
         // P6: the copy's saved states below T become bases for a follow-up (its vectors decide where they serve). A
         // state an earlier copy saved at the same frame gives way (newest wins, as for `rerun_passed`).

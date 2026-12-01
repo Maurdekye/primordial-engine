@@ -75,11 +75,6 @@ impl Default for ShapeGeometry {
     }
 }
 
-/// Internal shape. (b3Shape)
-///
-/// A single-material shape keeps its material inline. Multi-material meshes and
-/// compounds own a heap array in [`Self::materials`]. Reach materials the same
-/// way for both via [`Shape::shape_materials`].
 /// A shape's canonical key: its owner's whole object id, then the shape's place on its body (from 1). Neither part is
 /// truncated, so two shapes of different owners or places never share a key.
 pub type CanonicalKey = (u128, u32);
@@ -87,6 +82,11 @@ pub type CanonicalKey = (u128, u32);
 /// No key: the canonical order falls back to the shape id (`(0, id)`, before every keyed shape).
 pub const UNKEYED: CanonicalKey = (0, 0);
 
+/// Internal shape. (b3Shape)
+///
+/// A single-material shape keeps its material inline. Multi-material meshes and
+/// compounds own a heap array in [`Self::materials`]. Reach materials the same
+/// way for both via [`Shape::shape_materials`].
 #[derive(Debug, Clone)]
 pub struct Shape {
     pub id: i32,

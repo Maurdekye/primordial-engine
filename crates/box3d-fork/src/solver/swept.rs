@@ -1186,9 +1186,7 @@ impl SweptPass {
                 .min()
                 .expect("a swept pair has a non-static endpoint");
             let count = island.pairs.len() as u128;
-            // The key folded to one number for the rotation only (a shared value is harmless here); it is the narrow
-            // key's value (id << 8 | place) for every id and place the narrow key held, so no order moves.
-            let key = key.0.wrapping_shl(8) | u128::from(key.1 & 0xff);
+            let key = rotation_key(key);
             island.first = ((u128::from(world.step_index) % count + key % count) % count) as usize;
         }
         islands
@@ -2037,7 +2035,35 @@ fn proxy_radius(proxy: &ShapeProxy, center: Vec3) -> f32 {
 }
 
 /// Re-solve spike: a body's place in the canonical order (its first shape's key, else its id).
+/// A canonical key folded to one number, for a swept island's rotation only (a shared value is harmless there). It is
+/// the narrow key's value: id << 8 | place for a keyed shape (every id and place the narrow key held), and the
+/// fallback's own number (the shape id, or the body id for a shapeless body) for an unkeyed one, so no rotation moves,
+/// canonical or not.
+fn rotation_key(key: crate::shape::CanonicalKey) -> u128 {
+    if key.0 == 0 { u128::from(key.1) } else { key.0.wrapping_shl(8) | u128::from(key.1 & 0xff) }
+}
+
 fn body_key(world: &World, body_id: i32) -> crate::shape::CanonicalKey {
     let s = world.bodies[body_id as usize].head_shape_id;
     if s == NULL_INDEX { (0, body_id as u32) } else { crate::contact::collide::canonical_shape_key(world, s) }
+}
+
+#[cfg(test)]
+mod rotation_key_tests {
+    use super::rotation_key;
+
+    /// The fold is the narrow key's value for keyed and unkeyed shapes alike, so the wide key moves no swept island's
+    /// rotation, in a canonical world or not (an unkeyed shape's fallback is its shape id, past 255 too).
+    #[test]
+    fn the_rotation_key_is_the_narrow_key_s_value() {
+        assert_eq!(rotation_key((7, 3)), (7 << 8) | 3);
+        assert_eq!(rotation_key((u128::from(u32::MAX), 255)), (u128::from(u32::MAX) << 8) | 255);
+        for sid in [0u32, 1, 255, 256, 257, 4_000] {
+            assert_eq!(rotation_key((0, sid)), u128::from(sid), "unkeyed shape {sid}");
+            // An island of 3 pairs rotates by the key mod 3: shape 257 starts at pair 2, as before the wide key.
+            if sid == 257 {
+                assert_eq!(rotation_key((0, sid)) % 3, 2);
+            }
+        }
+    }
 }

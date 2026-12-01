@@ -115,6 +115,8 @@ impl PhysicsWorld {
         let body = |b: i32| match self.objects.get(&(b + 1)) {
             Some(o) => o.to_u128(),
             None if Some(b) == anchor => ANCHOR_KEY,
+            // Unreachable while every body but the anchor is bound (the encoder refuses one that isn't); were two such
+            // bodies to swap slots, their slot prints would match.
             None => 0,
         };
         let (none, joint) = (|_: i32| Vec::new(), |_: i32| (0, Vec::new()));

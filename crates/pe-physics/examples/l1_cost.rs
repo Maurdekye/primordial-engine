@@ -1,7 +1,9 @@
 //! The cost of L1's id-free physics hash (re-solve step 4, track Q): in the ball pit (500 and 850 balls, 6 cm, 18 g,
 //! dropped in rows of 16 and layered upwards), the time of `physics_hash` (every group's digest and the shared
 //! digest, composed) against `check_hash` (the whole-image hash it replaces as `physics_global`), and of
-//! `group_digests` alone. Both are measured every 30 frames over 600 frames (10 s at 60 Hz): while the balls fall,
+//! `group_digests` alone. It also times a root's physics part as pe-replica's `physics_rows` takes it, before and
+//! after the switch: the transfer serialized and its bytes hashed (`CheckHash::of`, the old `physics_global`), against
+//! the transfer serialized (still kept for snapshots) plus `physics_hash`. Both are measured every 30 frames over 600 frames (10 s at 60 Hz): while the balls fall,
 //! while they settle and once most sleep. It also reports the group count and the step time.
 //!
 //! Every configuration runs `runs` times (default 3), interleaved so that drift hits all. Release only:
@@ -9,7 +11,7 @@
 
 use std::time::Instant;
 
-use pe_physics::{BodyDesc, BodyKind, Geometry, ObjectId, PhysicsConfig, PhysicsWorld, ShapeDesc};
+use pe_physics::{BodyDesc, BodyKind, CheckHash, Geometry, ObjectId, PhysicsConfig, PhysicsWorld, ShapeDesc};
 
 const DT: f32 = 1.0 / 60.0;
 const FRAMES: usize = 600;
@@ -57,8 +59,8 @@ fn build(balls: u32) -> PhysicsWorld {
     pw
 }
 
-/// One sample: frame, step µs, check_hash µs, physics_hash µs, group_digests µs, groups.
-type Sample = (usize, f64, f64, f64, f64, usize);
+/// One sample: frame, step µs, check_hash µs, physics_hash µs, group_digests µs, groups, root before µs, root after µs.
+type Sample = (usize, f64, f64, f64, f64, usize, f64, f64);
 
 fn micros(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e6
@@ -82,8 +84,16 @@ fn run(balls: u32) -> Vec<Sample> {
             let t = Instant::now();
             let g = pw.group_digests().expect("group digests");
             let groups_us = micros(t);
-            std::hint::black_box((c, p));
-            out.push((f, step_us / EVERY as f64, check, phys, groups_us, g.len()));
+            let t = Instant::now();
+            let bytes = pw.save_transfer().expect("transfer").to_bytes();
+            let old = CheckHash::of(&bytes);
+            let before = micros(t);
+            let t = Instant::now();
+            let bytes2 = pw.save_transfer().expect("transfer").to_bytes();
+            let new = pw.physics_hash().expect("physics hash");
+            let after = micros(t);
+            std::hint::black_box((c, p, old, new, bytes.len(), bytes2.len()));
+            out.push((f, step_us / EVERY as f64, check, phys, groups_us, g.len(), before, after));
             step_us = 0.0;
         }
     }
@@ -102,25 +112,31 @@ fn main() {
     }
     for (k, &n) in counts.iter().enumerate() {
         println!("== {n} balls, {runs} runs (min over runs per frame; µs) ==");
-        println!("frame  step  check_hash  physics_hash  group_digests  groups  ratio");
+        println!("frame  step  check_hash  physics_hash  group_digests  groups  ratio  root_before  root_after  added");
         let rows = all[k][0].len();
-        let (mut sc, mut sp) = (0.0, 0.0);
+        let (mut sc, mut sp, mut sb, mut sa) = (0.0, 0.0, 0.0, 0.0);
         for i in 0..rows {
             let min = |f: fn(&Sample) -> f64| all[k].iter().map(|r| f(&r[i])).fold(f64::INFINITY, f64::min);
             let (step, check, phys, groups) = (min(|s| s.1), min(|s| s.2), min(|s| s.3), min(|s| s.4));
+            let (before, after) = (min(|s| s.6), min(|s| s.7));
             let s = &all[k][0][i];
             assert!(all[k].iter().all(|r| r[i].5 == s.5), "the group count is the same in every run");
             sc += check;
             sp += phys;
+            sb += before;
+            sa += after;
             println!(
-                "{:5} {:6.0} {:11.0} {:13.0} {:14.0} {:7} {:6.2}",
+                "{:5} {:6.0} {:11.0} {:13.0} {:14.0} {:7} {:6.2} {:12.0} {:11.0} {:6.0}",
                 s.0,
                 step,
                 check,
                 phys,
                 groups,
                 s.5,
-                phys / check
+                phys / check,
+                before,
+                after,
+                after - before
             );
         }
         println!(
@@ -128,6 +144,13 @@ fn main() {
             sc / rows as f64,
             sp / rows as f64,
             sp / sc
+        );
+        println!(
+            "mean root physics part: before {:.0} µs, after {:.0} µs, added {:.0} µs ({:.2}x)",
+            sb / rows as f64,
+            sa / rows as f64,
+            (sa - sb) / rows as f64,
+            sa / sb
         );
     }
 }

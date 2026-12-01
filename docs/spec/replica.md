@@ -843,6 +843,9 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   shared part (statics, world state) and each group's (an island, or a lone non-static body) digest in key order
   [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. An import rebuilds the world
   from the canonical transfer and compares its `physics_hash` with the root's (`PhysicsWorld::from_transfer_hashed`).
+  So an import accepts any transfer that rebuilds to the root's `physics_hash`, whatever its ids, slots and order:
+  the root binds the content, not the transfer's bytes. That is sound only because the id-free hash is complete
+  (5.2).
   Until L1's switch it was the whole image's check hash (`check_hash`, BLAKE3 over the transfer bytes), which pe-physics
   still offers as a local diagnostic.
 
@@ -921,6 +924,11 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     - pe-world's `write_physics`, 4.9-5.9 ms. It rewrote every `BodyState` row then, so every object's leaf was
       rehashed, sleeping balls' included;
     - the root, 0.3-0.4 ms.
+  - **Since L1's switch** (5.1) the physics part computes `physics_hash` beside the transfer, which is still
+    serialized for snapshots (5.4), where it had hashed the bytes it serialized. Measured [V, pe-physics's `l1_cost`
+    example, release, idle priority on a loaded machine, min of 3 runs per frame, mean over 20 frames in 600]: 2.2 to
+    3.5 ms at 500 balls (+1.3 ms a root), and 3.9 to 8.0 ms at 850 (+4.0 ms; that pit stays one awake island, so a
+    cache of sleeping islands' digests would not reach it).
   - At 200 balls, alone on the laptop, a take_root costs 3.1 ms.
   - With a cut every 8 frames at 60 Hz that is about 1.2 ms a frame of the live history. The cost per second follows
     the cut interval, not the tick rate.
@@ -962,7 +970,9 @@ c9e2829a. The kept grid frames: @coordinator-opus]
 - **The transfer is serialized once.** Every take_root serializes the canonical transfer (before L1, `physics_global`
   was its check hash; since L1 it is the world's `physics_hash`, 5.1). take_root keeps those bytes and the hash
   (`Taken`), and a computed root's snapshot takes them instead of serializing and hashing the same state again. That
-  saved about 4 ms a root at 500 balls.
+  saved about 4 ms a root at 500 balls, measured before L1. Since L1 a take_root pays for both the serialization and
+  `physics_hash` (about 3.5 ms at 500 balls and 8.0 ms at 850 for the physics part, 5.3), and the snapshot still
+  reuses both.
 - **Kept until the floor passes, for at most 16 grid frames** (`LIVE_KEPT`). Each live grid frame keeps its transfer
   and its keyframe until the floor passes its frame, so a late vote or `finalize` still takes the live root.
   - Why [V, 2026-11-18]: with only the newest four grid frames' transfers and the ring's keyframe, a matched vote more
