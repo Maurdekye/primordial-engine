@@ -678,8 +678,11 @@ fn main() {
     // The simulation reads hands only up to the newest sample (shown.rs), so pe-xr extrapolates past it for at most
     // its own display period, which a read never needs (xr.md 6.2): the ring's lookahead stays at zero.
     let desktop_hand = Arc::new(DesktopHandFeed::default());
-    // Scripted hands (scripted.rs) over the desktop hand: `--hands` or the console's `hands` plays a script.
-    let scripted = Arc::new(ScriptedHands::new(slot.clone(), desktop_hand.clone()));
+    // The desktop's keys and look (friend-test L4b), which a script's body steps stand in for.
+    let desktop_moves = Arc::new(DesktopMoveFeed::default());
+    // Scripted hands (scripted.rs) over the desktop hand, and their body steps over the desktop's locomotion: `--hands`
+    // or the console's `hands` plays a script.
+    let scripted = Arc::new(ScriptedHands::new(slot.clone(), desktop_hand.clone()).with_moves(desktop_moves.clone()));
     if let Some(what) = &options.hands {
         match pe_app::scripted::load(what) {
             Ok(script) => scripted.start(script),
@@ -687,12 +690,11 @@ fn main() {
         }
     }
     pe_app::scripted::install(scripted.clone());
-    let hands = Arc::new(SwitchedHands::new(ring.clone(), scripted));
-    // The local player's locomotion (friend-test L4b), switched with the hands: the desktop's keys and look, and
-    // pe-xr's move ring (L4a) while an XR session runs, written each focused display frame.
-    let desktop_moves = Arc::new(DesktopMoveFeed::default());
+    let hands = Arc::new(SwitchedHands::new(ring.clone(), scripted.clone()));
+    // The local player's locomotion (friend-test L4b), switched with the hands: the desktop's keys and look (or a
+    // script's body steps), and pe-xr's move ring (L4a) while an XR session runs, written each focused display frame.
     let vr_moves = Arc::new(MoveRing::default());
-    let moves = Arc::new(SwitchedMove::new(vr_moves.clone(), desktop_moves.clone()));
+    let moves = Arc::new(SwitchedMove::new(vr_moves.clone(), scripted));
     // B (app.md 3): the display lead the VR sink measures under Shown, for the simulation's shown present.
     let display_lead = Arc::new(pe_app::shown::DisplayLead::default());
     // The window's status line (render.md 8.1): a joiner's "Joining: catching up…", and a swap's steps.

@@ -37,12 +37,32 @@
 //! when `hands <routine|file>` is typed into its console; `hands stop` hands the hands back to the desktop. Each step
 //! that starts says so in the log (`hands: right reach top: object 0x.. at ...`), so a checker can tie the world's
 //! grabs and throws to the script.
+//!
+//! A script may also move the member's body, on lines `body <step>`, played in order beside the hands from the same
+//! time 0. They stand in for the desktop's keys and look (`with_moves`), in a window or headless, and never for VR's
+//! move ring. A script with no body lines leaves the desktop's locomotion as it was.
+//!
+//! | step | what the body does |
+//! |---|---|
+//! | `walk <x> <y> <s>` | holds the stick at `x` right, `y` forward (each -1 to 1, relative to the heading) for `s` seconds, then lets go |
+//! | `turn <deg> <s>` | turns the heading `deg` degrees (positive to the left) at an even rate over `s` seconds |
+//! | `jump` | one jump press |
+//! | `wait <s>` | stands still |
+//!
+//! The heading and the jump presses start from the desktop's at the script's time 0 (headless: heading 0, facing -Z)
+//! and are cumulative, so after the last step the body keeps the heading it ended with. Locomotion stays the script's
+//! after its last step, the stick at rest, until `hands stop` hands it back to the desktop's keys. The head stands
+//! over the rig's origin at the desktop's eye height, looking along the heading, and each body step that starts says
+//! so in the log (`hands: body walk 0 1 for 2 s`).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pe_render::present::FrameSlot;
-use pe_seams::{FrameView, Hand, HandFeed, HandInput, HandSource, HostTime, ObjectClass, ObjectId, Pos, RigPose};
+use pe_seams::{
+    FrameView, Hand, HandFeed, HandInput, HandSource, HostTime, MoveFeed, MoveInput, ObjectClass, ObjectId, Pos,
+    RigPose,
+};
 
 /// The routines `--hands` and the console's `hands` know by name.
 pub const ROUTINES: &[(&str, &str)] = &[
@@ -151,11 +171,54 @@ impl Step {
     }
 }
 
-/// A script: each hand's steps, left then right.
+/// One step of the body's locomotion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BodyStep {
+    /// The stick, x right and y forward, held for the seconds.
+    Walk([f32; 2], f64),
+    /// Degrees to turn, positive to the left, over the seconds.
+    Turn(f64, f64),
+    Jump,
+    Wait(f64),
+}
+
+impl BodyStep {
+    fn secs(&self) -> f64 {
+        match *self {
+            BodyStep::Walk(_, s) | BodyStep::Turn(_, s) | BodyStep::Wait(s) => s,
+            BodyStep::Jump => 0.0,
+        }
+    }
+}
+
+/// The body's locomotion `t` seconds into its steps: the stick, the turn so far in degrees, and the jump presses so
+/// far. Before its first step and after its last the stick is at rest; the turn and the presses are cumulative.
+pub fn body_at(steps: &[BodyStep], t: f64) -> ([f32; 2], f64, u32) {
+    let (mut start, mut turned, mut jumps) = (0.0, 0.0, 0u32);
+    for step in steps {
+        if t < start {
+            break;
+        }
+        let secs = step.secs();
+        let into = t - start;
+        match *step {
+            BodyStep::Walk(stick, _) if into < secs => return (stick, turned, jumps),
+            BodyStep::Turn(deg, _) if into < secs => return ([0.0; 2], turned + deg * into / secs, jumps),
+            BodyStep::Turn(deg, _) => turned += deg,
+            BodyStep::Jump => jumps += 1,
+            BodyStep::Walk(..) | BodyStep::Wait(_) => {}
+        }
+        start += secs;
+    }
+    ([0.0; 2], turned, jumps)
+}
+
+/// A script: each hand's steps, left then right, and the body's.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Script {
     pub name: String,
     pub hands: [Vec<Step>; 2],
+    pub body: Vec<BodyStep>,
 }
 
 /// The script a routine's name or a file's path gives: a name in [`ROUTINES`] first, then a file.
@@ -183,7 +246,8 @@ pub fn parse(name: &str, text: &str) -> Result<Script, String> {
         let hand = match w[0] {
             "left" => 0,
             "right" => 1,
-            _ => return Err(bad("a line starts with `left` or `right`")),
+            "body" => 2,
+            _ => return Err(bad("a line starts with `left`, `right` or `body`")),
         };
         let num = |i: usize| -> Result<f64, String> {
             let v: f64 =
@@ -196,6 +260,24 @@ pub fn parse(name: &str, text: &str) -> Result<Script, String> {
         };
         let v3 =
             |i: usize| -> Result<[f32; 3], String> { Ok([num(i)? as f32, num(i + 1)? as f32, num(i + 2)? as f32]) };
+        if hand == 2 {
+            let unit = |i: usize| -> Result<f32, String> {
+                let v = num(i)?;
+                if (-1.0..=1.0).contains(&v) { Ok(v as f32) } else { Err(bad("the stick runs from -1 to 1")) }
+            };
+            let (step, words) = match *w.get(1).ok_or_else(|| bad("the step is missing"))? {
+                "walk" => (BodyStep::Walk([unit(2)?, unit(3)?], secs(4)?), 5),
+                "turn" => (BodyStep::Turn(num(2)?, secs(3)?), 4),
+                "jump" => (BodyStep::Jump, 2),
+                "wait" => (BodyStep::Wait(secs(2)?), 3),
+                _ => return Err(bad("unknown body step")),
+            };
+            if w.len() != words {
+                return Err(bad(&format!("this step takes {} words", words)));
+            }
+            s.body.push(step);
+            continue;
+        }
         let (step, words) = match *w.get(1).ok_or_else(|| bad("the step is missing"))? {
             "rest" => (Step::Rest(secs(2)?), 3),
             "move" => (Step::Move(v3(2)?, secs(5)?), 6),
@@ -221,7 +303,7 @@ pub fn parse(name: &str, text: &str) -> Result<Script, String> {
         }
         s.hands[hand].push(step);
     }
-    if s.hands.iter().all(Vec::is_empty) {
+    if s.hands.iter().all(Vec::is_empty) && s.body.is_empty() {
         return Err(format!("{name}: no steps"));
     }
     Ok(s)
@@ -263,12 +345,19 @@ struct Play {
     /// The host time of the first read after the script was set: its time 0.
     t0: Option<HostTime>,
     tracks: [Track; 2],
+    /// The body steps logged as started so far.
+    body_logged: usize,
+    /// The desktop's heading and jump presses at the script's time 0, which the body's turns and presses add to, so
+    /// a window's view doesn't snap and its body doesn't jump when a script takes over.
+    body_base: Option<(u32, u32)>,
 }
 
 /// The scripted hands over the desktop hand: while a script plays, its hands; otherwise the desktop's.
 pub struct ScriptedHands {
     slot: Arc<FrameSlot>,
     desktop: Arc<dyn HandFeed>,
+    /// The desktop's locomotion, which a script with no body steps leaves as it is (`with_moves`).
+    desktop_moves: Option<Arc<dyn MoveFeed>>,
     play: Mutex<Option<Play>>,
     /// The last discontinuity counter handed out (`Track::discontinuity`).
     bumps: AtomicU32,
@@ -276,7 +365,14 @@ pub struct ScriptedHands {
 
 impl ScriptedHands {
     pub fn new(slot: Arc<FrameSlot>, desktop: Arc<dyn HandFeed>) -> ScriptedHands {
-        ScriptedHands { slot, desktop, play: Mutex::new(None), bumps: AtomicU32::new(0) }
+        ScriptedHands { slot, desktop, desktop_moves: None, play: Mutex::new(None), bumps: AtomicU32::new(0) }
+    }
+
+    /// The scripted hands as the local player's locomotion too, over the desktop's: a script's body steps while it has
+    /// any, `desktop` otherwise.
+    pub fn with_moves(mut self, desktop: Arc<dyn MoveFeed>) -> ScriptedHands {
+        self.desktop_moves = Some(desktop);
+        self
     }
 
     /// Plays `script` from the next read on, replacing any script playing.
@@ -284,12 +380,13 @@ impl ScriptedHands {
         let n = self.bumps.fetch_add(1, Ordering::Relaxed) + 1;
         let tracks = [0, 1].map(|i| Track { steps: script.hands[i].clone(), discontinuity: n, ..Track::default() });
         crate::out!(
-            "hands: playing `{}` ({} left steps, {} right)",
+            "hands: playing `{}` ({} left steps, {} right, {} body)",
             script.name,
             tracks[0].steps.len(),
-            tracks[1].steps.len()
+            tracks[1].steps.len(),
+            script.body.len()
         );
-        *self.play.lock().expect("the play") = Some(Play { script, t0: None, tracks });
+        *self.play.lock().expect("the play") = Some(Play { script, t0: None, tracks, body_logged: 0, body_base: None });
     }
 
     /// Stops the script: the desktop hand answers again.
@@ -343,6 +440,56 @@ impl HandFeed for ScriptedHands {
             closed: state.closed,
             discontinuity: play.tracks[i].discontinuity,
         })
+    }
+}
+
+impl MoveFeed for ScriptedHands {
+    fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+        let mut guard = self.play.lock().expect("the play");
+        let Some(play) = guard.as_mut().filter(|p| !p.script.body.is_empty()) else {
+            drop(guard);
+            return self.desktop_moves.as_ref().and_then(|d| d.move_at(at));
+        };
+        let t0 = *play.t0.get_or_insert(at);
+        let t = ((at.0 - t0.0) as f64 / 1e9).max(0.0);
+        let desktop = &self.desktop_moves;
+        let (base_heading, base_jumps) = *play.body_base.get_or_insert_with(|| {
+            desktop.as_ref().and_then(|d| d.move_at(at)).map_or((0, 0), |m| (m.heading, m.jumps))
+        });
+        // Say each step that has started, in order.
+        let mut start: f64 = play.script.body[..play.body_logged].iter().map(BodyStep::secs).sum();
+        while let Some(step) = play.script.body.get(play.body_logged).filter(|_| t >= start) {
+            crate::out!("hands: body {}", body_text(step));
+            start += step.secs();
+            play.body_logged += 1;
+        }
+        let (stick, turned, jumps) = body_at(&play.script.body, t);
+        let turns = turned / 360.0;
+        let heading = base_heading.wrapping_add(((turns - turns.floor()) * 4_294_967_296.0).round() as u64 as u32);
+        Some(MoveInput {
+            sampled_at: at,
+            stick,
+            stick_yaw: 0.0,
+            heading,
+            jumps: base_jumps.wrapping_add(jumps),
+            // Level and straight ahead in the rig: the heading turns the rig itself (pe-render's desktop look).
+            head: RigPose { position: [0.0, EYE_HEIGHT, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] },
+            tracked: true,
+        })
+    }
+}
+
+/// The eye height of a scripted body's head over the rig's origin, m: the desktop walker's (pe-render
+/// `DesktopMoveSettings`).
+const EYE_HEIGHT: f32 = 1.6;
+
+/// A body step as the log says it.
+fn body_text(step: &BodyStep) -> String {
+    match *step {
+        BodyStep::Walk([x, y], s) => format!("walk {x} {y} for {s} s"),
+        BodyStep::Turn(deg, s) => format!("turn {deg} deg over {s} s"),
+        BodyStep::Jump => "jump".to_string(),
+        BodyStep::Wait(s) => format!("wait {s} s"),
     }
 }
 
@@ -577,6 +724,78 @@ mod tests {
 
     fn secs(s: f64) -> HostTime {
         HostTime(1_000_000_000 + (s * 1e9) as i64)
+    }
+
+    /// A desktop locomotion that always walks forward with heading 7: what a script with no body steps hands back.
+    struct Forward;
+    impl MoveFeed for Forward {
+        fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+            Some(MoveInput {
+                sampled_at: at,
+                stick: [0.0, 1.0],
+                stick_yaw: 0.0,
+                heading: 7,
+                jumps: 3,
+                head: RigPose { position: [0.0, 1.6, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] },
+                tracked: true,
+            })
+        }
+    }
+
+    #[test]
+    fn body_lines_read_each_step_and_refuse_what_they_cannot_read() {
+        let s = parse("t", "body walk 0 1 2\nbody turn 180 0.5\nbody jump\nbody wait 1\n").expect("a body-only script");
+        assert_eq!(
+            s.body,
+            [BodyStep::Walk([0.0, 1.0], 2.0), BodyStep::Turn(180.0, 0.5), BodyStep::Jump, BodyStep::Wait(1.0)]
+        );
+        assert!(s.hands.iter().all(Vec::is_empty), "no hand steps");
+        for bad in [
+            "body walk 0 1.5 1",
+            "body walk 0 1",
+            "body turn 90",
+            "body jump high",
+            "body fly 1",
+            "body wait -1",
+            "body",
+        ] {
+            assert!(parse("t", bad).is_err(), "`{bad}` refused");
+        }
+    }
+
+    #[test]
+    fn the_body_walks_then_turns_at_an_even_rate_and_keeps_its_heading_after_the_last_step() {
+        let steps = [BodyStep::Walk([0.5, 1.0], 2.0), BodyStep::Turn(90.0, 1.0), BodyStep::Jump, BodyStep::Wait(1.0)];
+        assert_eq!(body_at(&steps, 0.0), ([0.5, 1.0], 0.0, 0));
+        assert_eq!(body_at(&steps, 1.9), ([0.5, 1.0], 0.0, 0));
+        assert_eq!(body_at(&steps, 2.5), ([0.0, 0.0], 45.0, 0), "halfway through the turn, the stick let go");
+        assert_eq!(body_at(&steps, 3.0), ([0.0, 0.0], 90.0, 1), "the turn done, the jump pressed");
+        assert_eq!(body_at(&steps, 100.0), ([0.0, 0.0], 90.0, 1), "after the last step");
+        assert_eq!(body_at(&[], 1.0), ([0.0, 0.0], 0.0, 0));
+    }
+
+    #[test]
+    fn body_steps_stand_in_for_the_desktops_locomotion_and_a_script_without_them_leaves_it() {
+        let h = ScriptedHands::new(Arc::new(FrameSlot::new()), Arc::new(Never)).with_moves(Arc::new(Forward));
+        assert_eq!(h.move_at(secs(0.0)).map(|m| m.heading), Some(7), "no script: the desktop's");
+        h.start(parse("hands", "right close\n").expect("parsed"));
+        assert_eq!(h.move_at(secs(0.0)).map(|m| m.heading), Some(7), "a script with no body steps: the desktop's");
+        h.start(parse("body", "body walk 0 1 1\nbody turn 180 1\nbody jump\n").expect("parsed"));
+        let m = h.move_at(secs(10.0)).expect("the body's");
+        assert_eq!(
+            (m.stick, m.heading, m.jumps),
+            ([0.0, 1.0], 7, 3),
+            "time 0 is the first read: walking from the desktop's"
+        );
+        let m = h.move_at(secs(11.5)).expect("the body's");
+        assert_eq!((m.stick, m.heading, m.jumps), ([0.0, 0.0], 7 + (1 << 30), 3), "a quarter turn, half way through");
+        let m = h.move_at(secs(13.0)).expect("the body's");
+        assert_eq!((m.stick, m.heading, m.jumps), ([0.0, 0.0], 7 + (1 << 31), 4), "facing +Z, one jump");
+        assert_eq!(m.head.orientation, [0.0, 0.0, 0.0, 1.0], "the heading turns the rig, not the head");
+        h.stop();
+        assert_eq!(h.move_at(secs(14.0)).map(|m| m.heading), Some(7), "stopped: the desktop's again");
+        let alone = ScriptedHands::new(Arc::new(FrameSlot::new()), Arc::new(Never));
+        assert_eq!(alone.move_at(secs(0.0)), None, "no desktop locomotion: none");
     }
 
     #[test]
