@@ -187,4 +187,32 @@ mod tests {
         let fed: Vec<_> = w.per_player.feed.keys().map(|k| k.object).collect();
         assert_eq!(fed, vec![body_a]);
     }
+
+    /// A leaver's published values stay (logic.md 7.4, Q-A2: "leavers drop out of gathers; latest may still be
+    /// theirs"): gathers count members only, so they no longer count it, but `Latest` may still read it.
+    #[test]
+    fn a_leavers_published_value_stays_so_the_latest_may_still_be_theirs() {
+        let (ka, kb) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let line = m1_line();
+        let mut w = plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
+        w.admit(line, ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+        w.admit(line, kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+        let body_a = ObjectId::body(line, ka, 0, Frame(0));
+        let c = ComponentId(2000);
+        let t = Arc::make_mut(&mut w.per_player);
+        t.modes.insert(
+            ModeKey { component: c, field: 0, object: Some(body_a) },
+            ModeRow { mode: Mode::Decoupled, selector: Selector::Latest },
+        );
+        for (member, frame) in [(ka, 1), (kb, 2)] {
+            t.feed.insert(
+                FeedKey { object: body_a, component: c, field: 0, member },
+                FeedValue { value: vec![frame as u8; 4], frame: Frame(frame), index: 0 },
+            );
+        }
+        w.leave(kb, EntryRef(Hash([0x1e; 32]))).unwrap();
+        let fed: Vec<_> = w.per_player.feed.keys().map(|k| k.member).collect();
+        assert_eq!(fed, vec![ka, kb], "B's value is still the latest");
+        assert!(!w.members.contains_key(&kb), "but B is no member, so no gather counts it");
+    }
 }
