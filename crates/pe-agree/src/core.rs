@@ -455,6 +455,9 @@ pub struct Core {
     orphans: BTreeMap<(u64, MemberKey), Proposal>,
     /// Blocks taken in after their parent arrived later than they did (a child before its parent).
     orphans_adopted: u64,
+    /// Steps the gap walks have taken (`gap_below`), for the test of their cost.
+    #[cfg(test)]
+    gap_steps: std::cell::Cell<u64>,
     shared_cuts: std::cell::Cell<u64>,
     /// Votes for a block not yet held: at most one per voter, the highest view, counted when the block arrives.
     pending_votes: BTreeMap<MemberKey, Vote>,
@@ -595,6 +598,8 @@ impl Core {
             certs,
             orphans: BTreeMap::new(),
             orphans_adopted: 0,
+            #[cfg(test)]
+            gap_steps: std::cell::Cell::new(0),
             shared_cuts: std::cell::Cell::new(0),
             pending_votes: BTreeMap::new(),
             requested: BTreeSet::new(),
@@ -863,6 +868,8 @@ impl Core {
         let parents: BTreeMap<BlockId, BlockId> =
             self.orphans.values().map(|o| (o.block.id(), o.block.parent)).collect();
         for _ in 0..=parents.len() {
+            #[cfg(test)]
+            self.gap_steps.set(self.gap_steps.get() + 1);
             if id == self.committed || id == self.genesis_id || self.blocks.contains_key(&id) {
                 return None;
             }
@@ -908,6 +915,18 @@ impl Core {
             }
         }
         None
+    }
+
+    /// How many steps the gap walks have taken (`gap_below`), for the test of their cost.
+    #[cfg(test)]
+    pub(crate) fn gap_steps(&self) -> u64 {
+        self.gap_steps.get()
+    }
+
+    /// How many orphans this member holds.
+    #[cfg(test)]
+    pub(crate) fn orphan_count(&self) -> usize {
+        self.orphans.len()
     }
 
     /// Ask again for the blocks still missing once a gap has stayed open past its back-off (1 s doubling to 8 s; see

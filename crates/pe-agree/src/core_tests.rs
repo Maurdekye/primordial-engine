@@ -59,6 +59,8 @@ struct Sim {
     /// (member, from ms, until ms): it proposes nothing in that window and spares its views, as pe-agree's node does
     /// while its backlog cap stops its cut; it still votes.
     no_lead: Option<(usize, i64, i64)>,
+    /// (member, from ms): the block fetches it sends from then on are lost, so a gap below it never fills.
+    no_fetch: Option<(usize, i64)>,
 }
 
 fn root_of(cut: &Cut, wrong: bool) -> Hash {
@@ -92,11 +94,19 @@ impl Sim {
             inflated: Default::default(),
             partition: None,
             no_lead: None,
+            no_fetch: None,
         }
     }
 
     fn send(&mut self, from: usize, to: usize, msg: Msg) {
         if self.roles[to] == Role::Crashed || to == from {
+            return;
+        }
+        if let Some((k, a)) = self.no_fetch
+            && from == k
+            && self.now >= a * MS
+            && matches!(msg, Msg::Fetch(_))
+        {
             return;
         }
         if let Some((k, a, b)) = self.partition
@@ -681,4 +691,23 @@ fn an_epoch_certificate_is_a_short_certified_chain_from_e_however_far_the_line_w
         );
         eprintln!("seed {seed}: E at view {}, top {top}: {} blocks", e.view, chain.len());
     }
+}
+
+#[test]
+fn orphans_over_one_gap_cost_a_tick_linear_steps_not_quadratic() {
+    // @shader-lang's profile of S1's S-slow (2026-12-01): a member that can't fill a gap holds an orphan per view, and
+    // each tick walked from every orphan down to the gap, rebuilding a map of all orphans per walk: quadratic in them.
+    // Member 1 is cut off for 1 s, then its block fetches are lost, so the gap below its orphans never fills.
+    let mut s = Sim::new(4, 7, vec![Role::Honest; 4], fast());
+    s.partition = Some((1, 1_000, 2_000));
+    s.no_fetch = Some((1, 1_000));
+    s.run(8_000);
+    let orphans = s.nodes[1].orphan_count();
+    assert!(orphans >= 60, "only {orphans} orphans: the run doesn't test the cost");
+    let before = s.nodes[1].gap_steps();
+    s.run(8_001);
+    let steps = s.nodes[1].gap_steps() - before;
+    eprintln!("{steps} gap-walk steps in one tick over {orphans} orphans");
+    // One tick: a gap walk over the orphans (and the commit target's), each orphan passed once, plus the memo's hits.
+    assert!(steps <= 4 * orphans as u64 + 16, "{steps} gap-walk steps in one tick over {orphans} orphans");
 }
