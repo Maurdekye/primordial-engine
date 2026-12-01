@@ -163,15 +163,19 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     b.wait_for("session 22: joining", Duration::from_secs(60));
     std::thread::sleep(Duration::from_millis(500));
     b.type_line("cancel");
-    // A admits an address joiner at once, so the join may be past cancelling already: then B is in A's session, and
-    // a `new` leaves it. Either way session 22's threads must end.
+    // A admits an address joiner at once, so the cancel can land on any side of the join: before B said it is ready
+    // (taken: session 23 opens), after it (refused: LET_IN), or once the join is over, which on a fast loopback can
+    // happen inside the sleep above (session 22 joined; a cancel with nothing in flight is taken and says nothing;
+    // macOS tier 2 run 46733030332). In the last two B is in A's session, and a `new` leaves it. Either way session
+    // 22's threads must end.
+    let settled = |c: &str| c.contains("session 23: open") || c.contains(LET_IN) || c.contains(JOINED);
     let end = Instant::now() + Duration::from_secs(60);
-    while !b.console().contains("session 23: open") && !b.console().contains(LET_IN) {
-        assert!(Instant::now() < end, "no session 23 nor a refused cancel; console:\n{}", b.console());
+    while !settled(&b.console()) {
+        assert!(Instant::now() < end, "no session 23, refused cancel or finished join; console:\n{}", b.console());
         std::thread::sleep(Duration::from_millis(50));
     }
     if !b.console().contains("session 23: open") {
-        eprintln!("the cancel came after A let B in: leaving with `new`");
+        eprintln!("the cancel came after A let B in, or after the join: leaving with `new`");
         b.type_line("new");
         b.wait_for("session 23: open", Duration::from_secs(60));
     }
@@ -189,6 +193,9 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
 
 /// What the console says when a cancel comes after the opener let this machine in (pe-app's main.rs).
 const LET_IN: &str = "they've let this machine in: the join can't be cancelled now";
+
+/// What the console says once B's join to A is over (session.rs, `swap_in`).
+const JOINED: &str = "session 22: joined";
 
 /// The test fault belongs to session 1 (app.md 4.1, D5): after `new`, the console says it ended, a typed `fault`
 /// is refused as ended, and session 2 runs without it.
