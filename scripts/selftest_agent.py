@@ -13,14 +13,16 @@ It reads PE_MCP_URL and PE_MCP_TOKEN, as pe-app gives them to its agent, and wai
          refuses it, naming the fix; the agent applies that fix and commits again. Then the script is
          attached once active, its Light replaced (a plain `add` of the Light the Lamp has must be refused first:
          F6) and its Blink added; then Light.intensity sampled every `--sample-every` s for `--sample-s` s
-  limit  the world filled to its shape limit (520) by one bulk `duplicate`, then one more shape, which must be
-         refused for the limit
+  limit  on a world with a Limits row, its shape limit set to 520 (admin), the world filled to it by one bulk
+         `duplicate`, then one more shape, which must be refused for the limit; on a world without one (the ball
+         pit: the build's limit, 52,000), logged as skipped
 Steps run in the order given. `--hold-s` keeps sampling the lamp, if step 6 ran, until pe-app ends the agent or the
 time runs out, so T3's timeline (a fault, the repair, the leave) happens while the lamp is watched.
 
 Out (`--out`, else the run folder T3 made, found from PE_CUT_LOG's folder's parent, plus `agent`):
   lamp.jsonl   {"t": <Unix seconds>, "intensity": <float>}, one a sample (T4's lamp and lamp_through_split)
-  limit.jsonl  {"shapes": <n>, "ok": <bool>, "error": <text or null>} for 520 and 521 (T4's limit)
+  limit.jsonl  {"shapes": <n>, "ok": <bool>, "error": <text or null>} for 520 and 521 (T4's limit), or one
+               {"shapes": null, "ok": null, "error": null, "skipped": "the build's limit, 52,000"}
   steps.jsonl  every call and check: {"t", "step", "what", "ok", "code", "message", "details", "ms"}; when the
                lamp doesn't blink, the Lamp, session_info and history_list as "dump: ..." rows
 Exit 0 when every check passed, 1 when one failed, 2 when it can't start. Standard library only.
@@ -35,6 +37,9 @@ import urllib.error
 import urllib.request
 
 SHAPE_LIMIT = 520
+# The root carrying a world's `Limits` row (pe-world `preset::plane_names::SETTINGS`).
+SETTINGS = "/World settings"
+SKIPPED = "the build's limit, 52,000"
 ROOT = "/Ball pit"
 LAMP = "/Ball pit/Lamp"
 
@@ -139,7 +144,9 @@ class Agent:
         ok, r = self.m.tool(name, args)
         self.write("steps", {"t": round(t0, 3), "step": self.step, "what": what, "ok": ok,
                              "code": None if ok else r.get("code"), "message": None if ok else r.get("message"),
-                             "details": None if ok else r.get("details"), "ms": round((time.time() - t0) * 1e3)})
+                             "details": None if ok else r.get("details"), "ms": round((time.time() - t0) * 1e3),
+                             "outcome": ({k: r.get(k) for k in ("status", "frame", "final_frame", "change", "changed",
+                                                                "created")} if ok and name == "world_apply" else None)})
         return ok, r
 
     def check(self, what, cond, detail=""):
@@ -310,11 +317,24 @@ class Agent:
     # ---- the shape limit ------------------------------------------------------------------------------------------
 
     def limit(self):
+        """A world with a `Limits` row (plane, tower) has its limit set to SHAPE_LIMIT by the agent, as admin, then
+        filled to it, and one more shape must be refused. The build's own limit, on a world without the row (the ball
+        pit), is 52,000 since the friend test's caps, too many to fill here: the step is logged as skipped."""
         self.step = "limit"
+        settings = self.one("the world settings", SETTINGS, ["Limits"])
+        if not ((settings or {}).get("components") or {}).get("Limits"):
+            self.write("limit", {"shapes": None, "ok": None, "error": None, "skipped": SKIPPED})
+            self.say("limit skipped:", SKIPPED)
+            return
+        ok, r = self.apply(f"Shape limit {SHAPE_LIMIT}", [{"op": "set", "id": settings["id"],
+                                                           "field": "Limits.max_shapes", "value": SHAPE_LIMIT}])
+        if not self.check(f"the world's shape limit set to {SHAPE_LIMIT}", ok, f"{r.get('code')}: {r.get('message')}"):
+            return
         shapes = lambda: ((self.query("count the shapes", {"has": "Shape"}, count_only=True) or {}).get("count"))
         n = shapes()
-        ball = self.one("a ball to copy", ROOT + "/Ball 0")
-        if not self.check("the shape count and a ball", isinstance(n, int) and ball, f"{n} shapes"):
+        shaped = (self.query("a shape to copy", {"has": "Shape"}, limit=1) or {}).get("objects") or []
+        ball = shaped[0] if shaped else None
+        if not self.check("the shape count and a shape", isinstance(n, int) and ball, f"{n} shapes"):
             return
         if n < SHAPE_LIMIT:
             k = SHAPE_LIMIT - n
@@ -331,7 +351,6 @@ class Agent:
         self.write("limit", {"shapes": SHAPE_LIMIT + 1, "ok": ok, "error": None if ok else r.get("message")})
         self.check(f"shape {SHAPE_LIMIT + 1} refused too_large", not ok and r.get("code") == "too_large",
                    f"{r.get('code')}: {r.get('message')}")
-
 
 def out_dir(given):
     if given:
