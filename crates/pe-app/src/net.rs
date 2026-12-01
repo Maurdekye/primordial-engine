@@ -2631,11 +2631,24 @@ mod tests {
         }
     }
 
+    /// The bound on each of [`scripted_join`]'s waits: far past what any of them takes on an idle machine (the whole
+    /// test takes about 2 s), so only a hang reaches it.
+    const LOADED: Duration = Duration::from_secs(60);
+
     /// A opens alone over real UDP on loopback, with pe-api's ports, and commits a script (its archive real, its module
     /// made up, so it stays pending or runs nothing); then B joins from a cut with `builds`. A's simulation, its console,
     /// B's join's outcome and B's key. A's simulation stands still for `stall` once B's reply is pasted, as a test
-    /// starved of the processor under load does.
-    fn scripted_join(builds: StubBuilds, stall: Duration) -> (Sim, Vec<String>, Result<CutJoin, NetError>, MemberKey) {
+    /// starved of the processor under load does. After the join ends, A runs until `settled` holds for its simulation,
+    /// its console and B's key, or for [`LOADED`].
+    ///
+    /// Every wait is a condition with [`LOADED`] as its bound, so a loaded machine slows the test without failing it.
+    /// B's 20 s wait for its welcome and clock once ran out before its build, under pe-app's full release `--lib` run
+    /// on a loaded machine. Both sides' `T_welcome` is 60 s too, for the reason given where they bind.
+    fn scripted_join(
+        builds: StubBuilds,
+        stall: Duration,
+        settled: impl Fn(&Sim, &[String], MemberKey) -> bool,
+    ) -> (Sim, Vec<String>, Result<CutJoin, NetError>, MemberKey) {
         use crate::api::{Facts, Ports};
         use crate::join::T_JOIN;
         use pe_api::queue::Submission;
@@ -2663,7 +2676,7 @@ mod tests {
             .with_diverge(pe_diverge::Config::default(), None)
             .expect("A's pe-diverge");
         let mut notices = Vec::new();
-        let alone = run_until(&mut sim, &host, &mut notices, Duration::from_secs(10), |s| s.stats().finalized > 0);
+        let alone = run_until(&mut sim, &host, &mut notices, LOADED, |s| s.stats().finalized > 0);
         assert!(alone, "A alone finalizes by itself: {:?}", sim.stats());
         let archive: bytes::Bytes = pack_source(&[("src/lib.rs", b"// a script\n".as_slice())]).expect("one").into();
         let v = pe_seams::Hash(pe_world::BlobRef::of(&archive).hash);
@@ -2685,27 +2698,22 @@ mod tests {
         let holds = |s: &Sim| {
             s.world().is_some_and(|w| !w.modules().is_empty() || w.pending().values().any(|c| c.void.is_none()))
         };
-        assert!(run_until(&mut sim, &host, &mut notices, Duration::from_secs(10), holds), "A's world holds the script");
+        assert!(run_until(&mut sim, &host, &mut notices, LOADED, holds), "A's world holds the script");
         let reply = b.reply(&invite);
         b.dial(&invite).unwrap();
         let theirs = invite.clone();
         let joiner = std::thread::spawn(move || {
-            b.join_at_cut_with(
-                &theirs,
-                RATE,
-                Duration::from_secs(20),
-                T_JOIN,
-                &AtomicBool::new(false),
-                &mut || true,
-                &builds,
-            )
+            b.join_at_cut_with(&theirs, RATE, LOADED, T_JOIN, &AtomicBool::new(false), &mut || true, &builds)
         });
         replies.send(reply).unwrap();
         std::thread::sleep(stall);
-        let ended = run_until(&mut sim, &host, &mut notices, Duration::from_secs(30), |_| joiner.is_finished());
+        let ended = run_until(&mut sim, &host, &mut notices, LOADED, |_| joiner.is_finished());
         assert!(ended, "B's join didn't end: A {:?}, A's console {notices:?}", sim.stats());
-        // A little more of A, so its console has the join's end.
-        run_until(&mut sim, &host, &mut notices, Duration::from_millis(300), |_| false);
+        // More of A, until its console has the join's end.
+        let end = Instant::now() + LOADED;
+        while !settled(&sim, &notices, me_b) && Instant::now() < end {
+            run_until(&mut sim, &host, &mut notices, Duration::from_millis(50), |_| false);
+        }
         (sim, notices, joiner.join().unwrap(), me_b)
     }
 
@@ -2723,7 +2731,9 @@ mod tests {
         use crate::join::{building, couldnt_build, couldnt_join};
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (sim, notices, joined, me_b) =
-            scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) }, Duration::ZERO);
+            scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) }, Duration::ZERO, |s, n, b| {
+                n.contains(&building(b, 1)) && s.stats().hook_entries == 1
+            });
         let cj = joined.expect("B starts agreement at E");
         let label = seen.lock().unwrap().clone();
         assert_eq!(label.len(), 1, "B built the one script: {label:?}");
@@ -2734,7 +2744,10 @@ mod tests {
 
         let fail = PrebuildFail { reason: "Compile".into(), detail: "error[E0425]: cannot find value `x`".into() };
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (sim, notices, joined, me_b) = scripted_join(StubBuilds { seen: seen.clone(), outcome: Err(fail) }, STALL);
+        let (sim, notices, joined, me_b) =
+            scripted_join(StubBuilds { seen: seen.clone(), outcome: Err(fail) }, STALL, |_, n, b| {
+                seen.lock().unwrap().first().is_some_and(|l| n.contains(&couldnt_join(b, &couldnt_build(l))))
+            });
         let Some(label) = seen.lock().unwrap().first().cloned() else {
             panic!("B never reached its build: {:?}; A's console {notices:?}", joined.map(|_| ()))
         };
