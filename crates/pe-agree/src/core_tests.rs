@@ -652,3 +652,33 @@ fn a_member_cut_off_while_the_others_go_on_finalizes_again() {
         assert!(s.finals[1].len() >= before + 20, "seed {seed}: member 1 stuck at {before} finals");
     }
 }
+
+#[test]
+fn an_epoch_certificate_is_a_short_certified_chain_from_e_however_far_the_line_went_on() {
+    // Finding A: the certificate walked down from the highest certificate, so a member whose core had gone more than
+    // MAX_CERT_BLOCKS blocks past E (its finality lagging when it switched epochs) had no start record for a joiner.
+    // Here E is an early final block and the line goes on for about 100 more.
+    for seed in [3u64, 4] {
+        let mut s = Sim::new(4, seed, vec![Role::Honest; 4], fast());
+        s.run(1_000);
+        let e = s.finals[0][3].clone();
+        s.run(6_000);
+        let top = s.nodes[0].high_qc().view;
+        assert!(top > e.view + crate::epoch::MAX_CERT_BLOCKS as u64, "seed {seed}: E at view {}, top {top}", e.view);
+        let chain = s.nodes[0].certified_chain(e.id()).expect("no certificate for E");
+        assert_eq!(chain[0].0.id(), e.id(), "seed {seed}: the chain doesn't start at E");
+        assert!(chain.len() <= crate::epoch::MAX_CERT_BLOCKS, "seed {seed}: {} blocks", chain.len());
+        for (b, qc) in &chain {
+            assert_eq!((qc.block, qc.view), (b.id(), b.view), "seed {seed}: a certificate of another block");
+            assert!(qc.votes.len() >= 3, "seed {seed}: fewer votes than the quorum");
+        }
+        for w in chain.windows(2) {
+            assert_eq!(w[1].0.parent, w[0].0.id(), "seed {seed}: not a chain");
+        }
+        assert!(
+            chain.windows(2).any(|w| w[1].0.view == w[0].0.view + 1),
+            "seed {seed}: no block in it is final under the two-chain rule"
+        );
+        eprintln!("seed {seed}: E at view {}, top {top}: {} blocks", e.view, chain.len());
+    }
+}
