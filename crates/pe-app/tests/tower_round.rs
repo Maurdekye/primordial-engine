@@ -83,8 +83,10 @@ fn tx(ops: Vec<Op>) -> Transaction {
 
 impl Game {
     /// A three-member tower world with the game installed: built for real, committed by member 0 at frame 1, attested
-    /// by member 1 at frame 2, and phase 2 (resolved by pe-api against the world as it is) applied at frame 5.
-    fn new() -> Game {
+    /// by member 1 at frame 2, and phase 2 (resolved by pe-api against the world as it is) applied at frame 5. Each
+    /// test builds in its own folder `dir`: two builds in one folder at once collide on its files when tests run in
+    /// parallel.
+    fn new(dir: &str) -> Game {
         let keys = TestKeys::new(5, 3);
         let s = Session {
             seed: 5,
@@ -103,7 +105,7 @@ impl Game {
             ..BuildConfig::new(
                 Toolchain::current().unwrap_or_else(|e| panic!("{e}")),
                 pe_logic::build::engine_sdk(),
-                PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("b").join("tower-round"),
+                PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("b").join(dir),
             )
         };
         let builder = Builder::new(config, runner.inbox()).expect("a builder");
@@ -297,7 +299,7 @@ fn big_stack(f: impl FnOnce() + Send + 'static) {
 #[test]
 fn a_round_the_cannon_wins_when_every_tower_player_falls() {
     big_stack(|| {
-        let mut g = Game::new();
+        let mut g = Game::new("tower-round-cannon");
         assert_eq!(g.copies(), 0, "the base starts empty");
         g.press_start();
         assert_eq!(g.field("phase"), 1, "the button started a round");
@@ -352,7 +354,7 @@ fn a_round_the_cannon_wins_when_every_tower_player_falls() {
 #[test]
 fn a_round_the_tower_wins_when_a_player_holds_the_base() {
     big_stack(|| {
-        let mut g = Game::new();
+        let mut g = Game::new("tower-round-tower");
         g.press_start();
         assert_eq!(g.field("phase"), 1);
         g.advance_to(g.frame + 30);
