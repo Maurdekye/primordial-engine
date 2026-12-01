@@ -60,7 +60,8 @@ case "$(uname -s)" in
     ninja="$vs/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
     for f in "$vcvars" "$cmake" "$ninja"; do [ -f "$f" ] || { echo "build-libopus: missing $f" >&2; exit 2; }; done
     # A static C runtime, so the DLL needs no Visual C++ redistributable on the player's machine.
-    win_opts=(-DOPUS_STATIC_RUNTIME=ON -DCMAKE_MAKE_PROGRAM="$ninja")
+    # The Windows cmake.exe takes Ninja's path in Windows form (a Git Bash /c/... path leaves it no make program).
+    win_opts=(-DOPUS_STATIC_RUNTIME=ON -DCMAKE_MAKE_PROGRAM="$(cygpath -w "$ninja")")
     cmd_file="$work/build.cmd"
     {
       echo "@echo off"

@@ -74,6 +74,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          # Whole history: build-linux.sh fetches the commit from this checkout, and git refuses to fetch a shallow root.
+          fetch-depth: 0
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml pins it)
         run: |
