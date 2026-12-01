@@ -7863,6 +7863,12 @@ pub(crate) mod tests {
     /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`.
     /// What each member shows after `frames` frames.
     fn dark_member_run(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<DarkSeen> {
+        dark_member_run_at(keep_s, dark, frames, None)
+    }
+
+    /// [`dark_member_run`], each member's stepping budget measuring `cost` a frame when given (a slow machine: fewer
+    /// frames a tick, so the others' cuts lag member 2's entries), its wall time otherwise.
+    fn dark_member_run_at(keep_s: f64, dark: (f64, f64), frames: u64, cost: Option<Duration>) -> Vec<DarkSeen> {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
@@ -7896,7 +7902,8 @@ pub(crate) mod tests {
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let slot = Arc::new(FrameSlot::new());
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+            let budget = cost.map_or(Budget::new(RATE), |c| Budget::new(RATE).with_fixed_cost(c));
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
                 .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_event_log(log.clone())
@@ -7931,8 +7938,13 @@ pub(crate) mod tests {
     /// present (within the cut lag), with no divergence, no failed rung and no void; only member 2 may be damaged, once
     /// (more than `keep_s` behind its final cut, it imports at rung 2).
     fn dark_member_faults(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<String> {
-        let seen = dark_member_run(keep_s, dark, frames);
-        println!("keep_s {keep_s}, dark {dark:?}: {seen:?}");
+        dark_member_faults_at(keep_s, dark, frames, None)
+    }
+
+    /// [`dark_member_faults`] on [`dark_member_run_at`].
+    fn dark_member_faults_at(keep_s: f64, dark: (f64, f64), frames: u64, cost: Option<Duration>) -> Vec<String> {
+        let seen = dark_member_run_at(keep_s, dark, frames, cost);
+        println!("keep_s {keep_s}, dark {dark:?}, cost {cost:?}: {seen:?}");
         let mut out = Vec::new();
         for (i, m) in seen.iter().enumerate() {
             let at = format!("keep_s {keep_s}, dark {dark:?}, member {i}: {m:?}");
@@ -7964,6 +7976,22 @@ pub(crate) mod tests {
     fn a_member_dark_for_a_while_then_back_finalizes_with_the_others_and_never_diverges() {
         let mut faults = dark_member_faults(70.0, (3.0, 3.5), 9 * 60);
         faults.extend(dark_member_faults(70.0, (3.0, 11.0), 20 * 60));
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// The same 8 s dark window on slow machines: each member's budget measures 2 ms, then 3 ms, a frame, so the
+    /// others step fewer frames a tick and their cuts lag member 2's entries. Member 2's first cut after its return
+    /// leaves out some of its own dark entries (held over), so its re-run's copy, which stepped them, roots no cut
+    /// until one includes them all. Red at cfa6ab412 [V, release]: member 2's finality stopped at 654 in every run
+    /// (6 of 12 runs failed on a loaded machine without a fixed cost); a cut the copy can't root is rooted from its
+    /// own entries now.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
+    fn a_member_dark_for_a_while_then_back_finalizes_on_a_slow_machine() {
+        let mut faults = Vec::new();
+        for ms in [2, 3] {
+            faults.extend(dark_member_faults_at(70.0, (3.0, 11.0), 20 * 60, Some(Duration::from_millis(ms))));
+        }
         assert!(faults.is_empty(), "{faults:#?}");
     }
 
