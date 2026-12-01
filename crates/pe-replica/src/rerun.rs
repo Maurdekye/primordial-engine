@@ -445,7 +445,10 @@ pub struct RerunJob<W: WorldModel + Clone> {
     states: BTreeMap<Frame, CopyState<W::Saved>>,
     /// Cut-grid frames passed: the copy's vector and root there, the newest [`PASSED_KEPT`].
     passed: BTreeMap<Frame, (Vector, Hash)>,
-    /// Wanted cuts not reached yet: at their frame, the set's vector.
+    /// Wanted cuts not answered yet, at their frame, with the set's vector: those not reached yet, and those the copy
+    /// passed with another vector, which a restart below them (a late frame fed) may still match. The live thread asks
+    /// for a cut once per job, so a dropped one stayed `Pending` for good (the 1-in-4 stall at 654 in pe-app's dark
+    /// row, 2026-12-01).
     wants: BTreeMap<Frame, Vec<(CutRef, Vector)>>,
     /// Roots taken for wanted cuts, until the live thread takes them.
     roots: Vec<(CutRef, Hash)>,
@@ -454,7 +457,8 @@ pub struct RerunJob<W: WorldModel + Clone> {
     swap_floor: Frame,
     swap: Option<Swap<W::Saved>>,
     swap_taken: bool,
-    /// Wanted cuts neither the copy matched nor will (its frame passed with another vector, or too long ago).
+    /// Times a wanted cut's frame was passed with another vector than its set's (it is kept for a restart below it,
+    /// until the copy's oldest kept state passes it).
     pub unmatched: u64,
     /// Restarts from its own kept states.
     pub restarts: u64,
@@ -539,15 +543,19 @@ impl<W: WorldModel + Clone> RerunJob<W> {
     }
 
     /// My root at `cut` is wanted, and its set's vector at its frame is `set`. Taken when the copy reaches that frame
-    /// with that vector, or at once if it passed it so; otherwise never (counted unmatched: the live line, or nobody).
+    /// with that vector, or at once if it passed it so. Passed with another vector, it is counted unmatched and kept:
+    /// a frame fed below it restarts the copy, which may pass it again with the set's vector (the late entry the set
+    /// holds, fed after the cut was asked for). Otherwise it is the live line's cut, or nobody's.
     pub fn want(&mut self, cut: CutRef, set: Vector) {
         let f = cut.frame;
         if f < self.copy.frame() {
             match self.passed.get(&f) {
-                Some((v, root)) if *v == set => self.roots.push((cut, *root)),
+                Some((v, root)) if *v == set => {
+                    self.roots.push((cut, *root));
+                    return;
+                }
                 _ => self.unmatched += 1,
             }
-            return;
         }
         self.wants.entry(f).or_default().push((cut, set));
     }
@@ -623,12 +631,16 @@ impl<W: WorldModel + Clone> RerunJob<W> {
     /// The copy reached grid frame `at` with root `root`: wanted cuts there whose set's vector is the copy's get it.
     fn passed(&mut self, at: Frame, root: Hash) {
         let vector = self.copy.replica().vector().clone();
-        for (cut, set) in self.wants.remove(&at).unwrap_or_default() {
-            if set == vector {
-                self.roots.push((cut, root));
-            } else {
-                self.unmatched += 1;
-            }
+        let (matched, other): (Vec<_>, Vec<_>) =
+            self.wants.remove(&at).unwrap_or_default().into_iter().partition(|(_, set)| *set == vector);
+        self.roots.extend(matched.into_iter().map(|(cut, _)| (cut, root)));
+        self.unmatched += other.len() as u64;
+        if !other.is_empty() {
+            self.wants.insert(at, other);
+        }
+        // Below the oldest kept state no restart reaches: those cuts stay unanswered.
+        if let Some(&oldest) = self.states.keys().next() {
+            self.wants = self.wants.split_off(&oldest);
         }
         self.passed.insert(at, (vector, root));
         while self.passed.len() > PASSED_KEPT {
