@@ -314,6 +314,11 @@ fn frames_trimmed_from_memory_read_back_from_the_spill_as_they_were_served() {
     let ids = |v: &[pe_seams::SignedEntry]| v.iter().map(|e| e.id()).collect::<Vec<_>>();
     let before: Vec<(Frame, Vec<EntryRef>)> =
         (30..90).map(|f| (Frame(f), ids(s.nodes[0].entries_at(Frame(f)).expect("kept at 2.5 s")))).collect();
+    // A final cut's log there too (`entries_for_cut`, what the replica's root and fold read; @diverge-eng).
+    let cut = s.nodes[0].final_cut().expect("a final cut at 2.5 s").cut.clone();
+    let logged: Vec<(Frame, Vec<EntryRef>)> = (30..90)
+        .map(|f| (Frame(f), ids(&s.nodes[0].entries_for_cut(&cut, Frame(f)).expect("kept at 2.5 s"))))
+        .collect();
     assert!(before.iter().map(|(_, v)| v.len()).sum::<usize>() > 100);
     s.run(7_000);
     let kept = s.nodes[0].kept_from();
@@ -322,6 +327,10 @@ fn frames_trimmed_from_memory_read_back_from_the_spill_as_they_were_served() {
         assert_eq!(s.nodes[0].entries_at(f), None, "frame {f:?} still in memory");
         let got = s.nodes[0].entries_spilled(f).map(|v| ids(&v));
         assert_eq!(got, Some(want), "frame {f:?} from the spill");
+    }
+    for (f, want) in logged {
+        let got = s.nodes[0].entries_for_cut(&cut, f).map(|v| ids(&v));
+        assert_eq!(got, Some(want), "frame {f:?}: the final cut's log from the spill");
     }
     assert_eq!(s.nodes[0].entries_spilled(kept), None, "at kept_from, entries_at answers");
     assert_eq!(s.nodes[0].stats().spill_misses, 0);

@@ -4275,6 +4275,20 @@ impl Node {
 
     /// Keep the entry log on disk in `spill` (v0.1.3 P2-8): each frame of final entries leaving memory is appended
     /// there first, and `entries_spilled` reads it back. A local setting: members may differ.
+    /// A frame below `kept_from`: its final entries from the spill, with any made final there since it was spilled,
+    /// in `order`. `None` (counted in `spill_misses`) without a spill or where it no longer covers the frame.
+    fn spilled_final(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        let Some(mut v) = self.spill.as_ref().and_then(|s| s.borrow_mut().read(frame)) else {
+            self.spill_misses.set(self.spill_misses.get() + 1);
+            return None;
+        };
+        v.extend(self.final_by_frame.get(&frame).into_iter().flatten().cloned());
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|e| seen.insert(e.id()));
+        self.order(&mut v);
+        Some(v)
+    }
+
     pub fn with_spill(mut self, spill: Box<dyn crate::spill::SpillLog>) -> Node {
         self.spill = Some(std::cell::RefCell::new(spill));
         self
@@ -4595,13 +4609,18 @@ impl EntrySource for Node {
     /// cut that doesn't descend from the final cut or whose entries aren't all held (`wants_roots` never hands such a
     /// cut out).
     fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
-        if frame < self.kept_from {
-            return None;
-        }
+        // Below `kept_from` the frame's final entries come from the entry log on disk (P2-8), or there are none to give.
+        let spilled = if frame < self.kept_from { Some(self.spilled_final(frame)?) } else { None };
         if frame >= cut.at.frame {
-            return self.entries_at(frame).map(|v| v.to_vec());
+            return match spilled {
+                Some(_) => self.entries_spilled(frame),
+                None => self.entries_at(frame).map(|v| v.to_vec()),
+            };
         }
-        let fin = self.final_by_frame.get(&frame);
+        let fin: Option<&Vec<SignedEntry>> = match &spilled {
+            Some(v) => Some(v),
+            None => self.final_by_frame.get(&frame),
+        };
         if cut.at.height <= self.final_heads.at.height {
             // The final cut or an older final one: its final log is the final entries its heads include.
             let all = fin.map(|v| v.as_slice()).unwrap_or(&[]);
@@ -4704,11 +4723,7 @@ impl EntrySource for Node {
         if frame >= self.kept_from {
             return None;
         }
-        let Some(mut v) = self.spill.as_ref().and_then(|s| s.borrow_mut().read(frame)) else {
-            self.spill_misses.set(self.spill_misses.get() + 1);
-            return None;
-        };
-        v.extend(self.final_by_frame.get(&frame).into_iter().flatten().cloned());
+        let mut v = self.spilled_final(frame)?;
         v.extend(self.predicted.get(&frame).into_iter().flatten().cloned());
         let mut seen = std::collections::HashSet::new();
         v.retain(|e| seen.insert(e.id()));
