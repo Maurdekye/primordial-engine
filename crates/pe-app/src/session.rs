@@ -2169,10 +2169,19 @@ mod tests {
         let dropped = "Couldn't join: couldn't join the session: refused: the inviter's link closed";
         assert!(dial_again_by_address(Some(dropped), 0), "a link dropped before it got in: J's D under load");
         // Two joins by address at once (the S1 harness): the second is refused, named, and dials again.
-        let refused = net::NetError::Refused(format!("NotAdmitted: not admitted: {}", crate::join::PLAYERS_CHANGED));
-        let said = join_failure(refused, opener).0;
+        let after_welcome =
+            |why: &str| net::NetError::Refused(format!("the inviter's link closed: NotAdmitted: {why}"));
+        let said = join_failure(after_welcome(&format!("not admitted: {}", crate::join::PLAYERS_CHANGED)), opener).0;
         assert_eq!(said, "couldn't join the session: another player got in first, or one left meanwhile: join again");
         assert!(dial_again_by_address(Some(&format!("Couldn't join: {said}")), 0), "it dials again");
+        // Any other refusal after the welcome dials again as a closed link did, and says why.
+        let said =
+            join_failure(after_welcome("not admitted: this machine no longer held the epoch's certified cut"), opener)
+                .0;
+        assert!(
+            said.contains("certified cut") && dial_again_by_address(Some(&format!("Couldn't join: {said}")), 0),
+            "{said}"
+        );
         assert!(!dial_again_by_address(Some("Couldn't join: refused: NotAdmitted: not admitted: full"), 0));
         assert!(!dial_again_by_address(None, 0), "joined");
     }

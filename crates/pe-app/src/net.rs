@@ -910,7 +910,7 @@ impl Endpoint {
                 match l {
                     Lifecycle::ClockReady => clock = true,
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
-                        return self.fail(NetError::Refused(format!("{:?}: {}", refusal.code, refusal.detail)));
+                        return self.fail(closed_refusing(&refusal));
                     }
                     other => log_lifecycle(&other),
                 }
@@ -972,7 +972,7 @@ impl Endpoint {
             while let Some(l) = self.handle.poll_lifecycle() {
                 match l {
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
-                        return self.fail(NetError::Refused(format!("{:?}: {}", refusal.code, refusal.detail)));
+                        return self.fail(closed_refusing(&refusal));
                     }
                     other => log_lifecycle(&other),
                 }
@@ -1189,7 +1189,7 @@ impl Endpoint {
         while let Some(l) = self.handle.poll_lifecycle() {
             match l {
                 Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
-                    return Err(NetError::Refused(format!("{:?}: {}", refusal.code, refusal.detail)));
+                    return Err(closed_refusing(&refusal));
                 }
                 other => log_lifecycle(&other),
             }
@@ -1430,6 +1430,13 @@ fn not_admitted(peer: MemberKey) -> Refusal {
 ///   build, the physics self-test or the line. A redial would meet the same mismatch, and before K3 the joiner waited
 ///   out its whole timeout (pe-app's is 300 s) with only a log line to say why. Both sides run the same guards, so
 ///   which of the two refusals arrives first is a race. This side's other closes, `T_welcome`'s, aren't final.
+/// The inviter's refusal after its welcome: the link was up, so the refusal closed it (transport.md 9.4). Said as the
+/// closed link it is, with its reason: a join by address dials again on a closed link (session.rs, `LINK_CLOSED`), as
+/// it did when such a close arrived bare, and the reason says why if the dials run out.
+fn closed_refusing(refusal: &Refusal) -> NetError {
+    NetError::Refused(format!("the inviter's link closed: {:?}: {}", refusal.code, refusal.detail))
+}
+
 fn welcome_refusal(refusal: &Refusal, by_me: bool) -> Option<NetError> {
     if !by_me {
         return (refusal.code != CloseCode::Overloaded)
