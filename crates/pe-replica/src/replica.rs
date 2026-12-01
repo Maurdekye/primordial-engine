@@ -1131,7 +1131,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // feed). Each came at or above the horizon of its time, and the feed only moves up, so the tail never goes
         // back for them.
         let feeding = self.rerun.as_ref().map(|_| self.rerun_fed);
-        let waiting = [self.rerun_pending, self.rerun_followup, feeding].into_iter().flatten().min();
+        // A held-over entry of mine whose re-run hasn't started: a later cut may still include it, and the cut that
+        // does starts its re-run from its frame, at or above the tail only ([`Self::rerun_root`]). So the tail stays at
+        // or below it, and the source keeps its frame. The horizon doesn't hold the tail there: my own entries are
+        // known here. Before this, a member back from 8 s dark on a slow machine had its tail pass its 548 held-over
+        // dark poses (179-640) to 642. The source dropped those frames (settle then gave them `Unknown`), the later
+        // cuts that included them started no re-run, and no cut from 726 on was ever rooted: finality stopped at 654
+        // (pe-app's dark row, 2026-12-01). Each joins at or above the tail of its time ([`Self::settle`] holds over
+        // frames at or above my last agreed cut's), so the tail never goes back for one.
+        let held_over = (self.held_over.values()).filter(|(_, _, started)| !started).map(|(f, ..)| *f).min();
+        let waiting = [self.rerun_pending, self.rerun_followup, feeding, held_over].into_iter().flatten().min();
         let h = waiting.map_or(h, |w| h.min(w)).min(floor);
         let kept = self.kept.range(..=h).next_back().map(|(f, _)| *f);
         let derived = self.derived.range(..=h).next_back().map(|(f, _)| *f);

@@ -1097,6 +1097,40 @@ fn the_job_parks_at_or_above_the_floor_when_finality_is_near_the_present() {
     assert!(live.rerun_floor().is_some_and(|t| t >= Frame(160)), "T {:?}", live.rerun_floor());
 }
 
+/// A held-over push whose re-run hasn't started holds the tail told to the source at or below its frame, however far
+/// the horizon goes, so the source keeps the frame a later cut that includes it re-runs from: the final cuts at 64,
+/// 72, 80 and 88 leave the author's push at 60 out (its chain's head stays at 64's) while the horizon rises with them.
+/// Before this the tail passed 60, the source could drop the frame, and the cut that included the push started no
+/// re-run: pe-app's dark row (2026-12-01), where a member back from 8 s dark stopped finalizing at 654.
+#[test]
+fn a_held_over_push_holds_the_tail_at_or_below_its_frame() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 56, Some(0), None);
+    let c64 = cut_at(&s, 8, 64);
+    let push = late.expect("held back");
+    let chain = push.entry.chain;
+    let before = c64.heads.iter().find(|h| h.chain == chain).copied();
+    s.add(push);
+    live.advance(Frame(64), &mut s);
+    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
+    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
+    for (height, f) in [(9, 72), (10, 80), (11, 88)] {
+        s.horizon = Some(Frame(f));
+        live.advance(Frame(f), &mut s);
+        let mut cut = cut_at(&s, height, f);
+        cut.heads.retain(|h| h.chain != chain);
+        cut.heads.extend(before);
+        cut.heads.sort_by_key(|h| h.chain);
+        let root = live.root_at_cut(&cut, &mut s).expect("a root without the push");
+        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    live.advance(Frame(90), &mut s);
+    assert_eq!(live.floor_frame(), Frame(88));
+    assert!(!s.tails.is_empty() && s.tails.iter().all(|t| t.0 <= 60), "the tails: {:?}", s.tails);
+    assert_eq!(live.faults(), 0);
+}
+
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
 /// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
 #[test]

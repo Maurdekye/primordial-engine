@@ -7980,11 +7980,11 @@ pub(crate) mod tests {
     }
 
     /// The same 8 s dark window on slow machines: each member's budget measures 2 ms, then 3 ms, a frame, so the
-    /// others step fewer frames a tick and their cuts lag member 2's entries. Member 2's first cut after its return
-    /// leaves out some of its own dark entries (held over), so its re-run's copy, which stepped them, roots no cut
-    /// until one includes them all. Red at cfa6ab412 [V, release]: member 2's finality stopped at 654 in every run
-    /// (6 of 12 runs failed on a loaded machine without a fixed cost); a cut the copy can't root is rooted from its
-    /// own entries now.
+    /// others step fewer frames a tick and their cuts lag member 2's entries. Member 2's first cuts after its return
+    /// leave out its own dark entries (held over), while its horizon passes them (they are its own). Red at cfa6ab412
+    /// [V, release]: member 2's tail passed them, the source dropped their frames, the later cuts that included them
+    /// started no re-run, and its finality stopped at 654 in every run (6 of 12 failed on a loaded machine without a
+    /// fixed cost). A held-over entry now holds the tail at or below its frame (pe-replica).
     #[test]
     #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
     fn a_member_dark_for_a_while_then_back_finalizes_on_a_slow_machine() {
