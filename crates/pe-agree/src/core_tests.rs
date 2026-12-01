@@ -710,4 +710,10 @@ fn orphans_over_one_gap_cost_a_tick_linear_steps_not_quadratic() {
     eprintln!("{steps} gap-walk steps in one tick over {orphans} orphans");
     // One tick: a gap walk over the orphans (and the commit target's), each orphan passed once, plus the memo's hits.
     assert!(steps <= 4 * orphans as u64 + 16, "{steps} gap-walk steps in one tick over {orphans} orphans");
+    // The full list, which a tick builds only when a re-send is due: the same bound.
+    let before = s.nodes[1].gap_steps();
+    let gaps = s.nodes[1].gaps();
+    let steps = s.nodes[1].gap_steps() - before;
+    eprintln!("{steps} gap-walk steps for the {} gaps below {orphans} orphans", gaps.len());
+    assert!(!gaps.is_empty() && steps <= 4 * orphans as u64 + 16, "{steps} steps for the gaps {gaps:?}");
 }

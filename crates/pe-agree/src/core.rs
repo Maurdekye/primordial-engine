@@ -910,18 +910,21 @@ impl Core {
     }
 
     /// The blocks this member still needs and lacks, lowest first: the first missing block below the commit target,
-    /// then the first missing block below each orphan held. At most `REFETCH_GAPS`.
-    fn gaps(&self) -> Vec<BlockId> {
-        let parents = self.orphan_parents();
-        let mut memo = HashMap::new();
-        let mut out: Vec<BlockId> = self.target_gap_in(&parents, &mut memo).into_iter().collect();
+    /// then the first missing block below each orphan held. At most `REFETCH_GAPS`. Over `parents` and `memo`
+    /// ([`Core::gap_below_in`]).
+    fn gaps_in(
+        &self,
+        parents: &HashMap<BlockId, BlockId>,
+        memo: &mut HashMap<BlockId, Option<BlockId>>,
+    ) -> Vec<BlockId> {
+        let mut out: Vec<BlockId> = self.target_gap_in(parents, memo).into_iter().collect();
         // Oldest first (orphans are keyed by view): the gaps nearest the commit, and a first gap that a newer orphan
         // can't displace.
         for o in self.orphans.values() {
             if out.len() >= REFETCH_GAPS {
                 break;
             }
-            if let Some(g) = self.gap_below_in(&parents, &mut memo, o.block.parent)
+            if let Some(g) = self.gap_below_in(parents, memo, o.block.parent)
                 && !out.contains(&g)
             {
                 out.push(g);
@@ -931,13 +934,18 @@ impl Core {
         out
     }
 
-    /// The first block below the commit target (or the target itself) that this member lacks: the walk down held blocks
-    /// to the committed one, then on through held orphans (`gap_below`).
-    fn target_gap(&self) -> Option<BlockId> {
-        self.target_gap_in(&self.orphan_parents(), &mut HashMap::new())
+    /// The lowest of [`Core::gaps_in`] without the rest: what the re-send timer follows on every tick.
+    fn first_gap_in(
+        &self,
+        parents: &HashMap<BlockId, BlockId>,
+        memo: &mut HashMap<BlockId, Option<BlockId>>,
+    ) -> Option<BlockId> {
+        self.target_gap_in(parents, memo)
+            .or_else(|| self.orphans.values().find_map(|o| self.gap_below_in(parents, memo, o.block.parent)))
     }
 
-    /// [`Core::target_gap`] over `parents` and `memo` ([`Core::gap_below_in`]).
+    /// The first block below the commit target (or the target itself) that this member lacks: the walk down held blocks
+    /// to the committed one, then on through held orphans ([`Core::gap_below_in`], over `parents` and `memo`).
     fn target_gap_in(
         &self,
         parents: &HashMap<BlockId, BlockId>,
@@ -962,6 +970,12 @@ impl Core {
         self.gap_steps.get()
     }
 
+    /// [`Core::gaps_in`] on its own, for the test of its cost.
+    #[cfg(test)]
+    pub(crate) fn gaps(&self) -> Vec<BlockId> {
+        self.gaps_in(&self.orphan_parents(), &mut HashMap::new())
+    }
+
     /// How many orphans this member holds.
     #[cfg(test)]
     pub(crate) fn orphan_count(&self) -> usize {
@@ -975,15 +989,17 @@ impl Core {
             self.refetch = None;
             return;
         }
-        let gaps = self.gaps();
-        let Some(first) = gaps.first().copied() else {
+        // Every tick follows the lowest gap; the rest only when a re-send is due (@coordinator-opus).
+        let parents = self.orphan_parents();
+        let mut memo = HashMap::new();
+        let Some(first) = self.first_gap_in(&parents, &mut memo) else {
             self.refetch = None;
             return;
         };
         let (next, send) = refetch_step(self.refetch, first, now);
         self.refetch = Some(next);
         if send {
-            for id in gaps {
+            for id in self.gaps_in(&parents, &mut memo) {
                 self.requested.insert(id);
                 self.out.push((To::All, Msg::Fetch(id)));
                 self.refetches += 1;
