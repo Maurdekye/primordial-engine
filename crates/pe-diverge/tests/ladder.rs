@@ -1898,3 +1898,89 @@ fn a_link_too_slow_for_a_repair_is_named() {
     assert!(c.overtaken_in_a_row >= 3, "{c:?}");
     assert_eq!(c.link_too_slow, 1, "noted once per run of overtakes: {c:?}");
 }
+
+// ---- script modules in rung 2 (divergence.md 4.2) ----
+
+/// The module the victim's imported rows name and it lacks: the lamp's source length.
+fn lamp() -> (Hash, u64) {
+    (Hash([0x1a; 32]), 1_438)
+}
+
+/// The victim repairs by rung 2 while a module its world names is lacking, so its vote holds stand.
+fn holding_net() -> Net {
+    let mut net = Net::new(3, 40, &[]);
+    let (m, len) = lamp();
+    net.peers[VICTIM].r.module_srcs = vec![(m, len), (Hash([0x2b; 32]), 900)];
+    net.peers[VICTIM].r.modules_held.insert(Hash([0x2b; 32]));
+    net.peers[VICTIM].r.holds = vec![0];
+    damage_cv(&mut net, &[5]);
+    net
+}
+
+/// The import matched, but the vote holds of a module it lacks stand: the repair waits, no cure counted, and the
+/// final cuts arriving meanwhile count no fresh divergence. Once the module comes and the holds clear, it is cured.
+#[test]
+fn a_rung_2_repair_waits_on_its_module_holds_and_is_cured_when_they_clear() {
+    let mut net = holding_net();
+    net.run(120);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert_eq!((c.diverged, c.cured_by_rung[1], c.module_missing), (1, 0, 0), "{c:?}");
+    assert!(!net.peers[VICTIM].r.imports.is_empty(), "the import was made");
+    let (m, _) = lamp();
+    net.peers[VICTIM].r.modules_held.insert(m);
+    net.peers[VICTIM].r.holds.clear();
+    net.run(20);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert_eq!((c.diverged, c.cured_by_rung[1], c.module_missing), (1, 1, 0), "{c:?}");
+}
+
+/// A module that never comes: past `T_module` (W_fg + the lamp's 1,438 bytes at 1 KB/s + one 20 s build, 23.4 s) the
+/// repair ends as `ModuleMissing`, naming the lacking module only. Its own streak, which only a cure resets, stops the
+/// ladder at the third in a row.
+#[test]
+fn a_module_that_never_comes_ends_the_repair_as_module_missing_past_t_module() {
+    let mut net = holding_net();
+    let t_module = pe_seams::module_wait(&[lamp().1], pe_diverge::Config::default().w_fg);
+    let frames = (t_module.as_secs_f64() * 60.0) as u64;
+    net.run(frames - 60);
+    assert_eq!(net.peers[VICTIM].d.counters().module_missing, 0, "not before T_module");
+    net.run(120);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert_eq!(c.module_missing, 1, "{c:?}");
+    let failed: Vec<String> = (net.peers[VICTIM].events.iter())
+        .filter_map(|e| match e {
+            pe_seams::DivergeEvent::RungFailed { why, .. } => Some(why.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(failed.iter().any(|w| w == "ModuleMissing: 1a1a1a1a1a1a1a1a"), "{failed:?}");
+    // Two more faults, each repaired by an import whose module never comes. The imports' own agreed cuts don't reset
+    // the streak (@engine-architect's M1): the third ModuleMissing in a row stops the ladder, with a bundle.
+    for _ in 0..2 {
+        damage_cv(&mut net, &[5]);
+        net.run(frames + 120);
+    }
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert_eq!((c.module_missing, c.diverged, c.cured_by_rung[1], c.repairs_stuck), (3, 3, 0, 1), "{c:?}");
+    assert!(bundles(&net, VICTIM).iter().any(|b| b.stuck.iter().any(|s| s.contains("ModuleMissing: 1a1a"))));
+    // Stopped: a fourth fault starts no repair before the probe.
+    let imports = net.peers[VICTIM].r.imports.len();
+    damage_cv(&mut net, &[5]);
+    net.run(120);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert!(c.stuck_skipped > 0 && net.peers[VICTIM].r.imports.len() == imports, "{c:?}");
+}
+
+/// A lacking module that fails to build here is build asymmetry, not a module still to come: the repair ends at
+/// once, counted apart and never toward the stop rule.
+#[test]
+fn a_module_that_fails_to_build_ends_the_waiting_repair_at_once() {
+    let mut net = holding_net();
+    net.run(120);
+    net.peers[VICTIM].d.module_build_failed(Hash([0x2b; 32]));
+    assert_eq!(net.peers[VICTIM].d.counters().module_build_failures, 0, "a module it doesn't wait on: nothing");
+    net.peers[VICTIM].d.module_build_failed(lamp().0);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert_eq!((c.module_build_failures, c.module_missing, c.repairs_stuck), (1, 0, 0), "{c:?}");
+    assert!(net.peers[VICTIM].d.notes().iter().any(|n| n.contains("ModuleBuildFailed: 1a1a1a1a1a1a1a1a")));
+}

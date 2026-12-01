@@ -828,6 +828,17 @@ pub trait Replica: Send {
         None
     }
 
+    /// (S2 v1.18; divergence.md 4.2, script modules) The modules this replica's world names, each with its source's
+    /// length: every row of the modules table (active, or scheduled at a later `activate_at`; a faulted row too, since a
+    /// replay up to its fault needs the module) and every pending commit not voided. Each by its `author_module`, the
+    /// hash [`Replica::module`] takes (`Hash::of("pe.logic.module", metered bytes)`), never the source's blob hash; the
+    /// length is the row's or commit's `source.len`, the archive's (logic.md 4.1a, R-L1). Deduplicated by hash and
+    /// sorted. pe-diverge keeps those [`Replica::module`] lacks, for [`module_wait`] and for `ModuleMissing`'s names. A
+    /// world without scripts, the default, names none.
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        Vec::new()
+    }
+
     /// The identity of the script runner this replica steps with ([`RunnerIdentity`]): the hello compares it, and a
     /// fault bundle records it so that an offline replay refuses another runner (divergence.md 6). `None` without a
     /// runner, the default; such a replica refuses, locally, to step a world with module rows (@coordinator-opus; S2 v1.7).
@@ -949,6 +960,20 @@ pub struct RerunJob {
 /// @fable-reviewer).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RunnerIdentity(pub Bytes);
+
+/// How long a machine waits for the modules it lacks before giving up (divergence.md 4.2's `T_module`, agreed between
+/// pe-diverge and pe-replica): `w_fg + sum(S) / R_thin + n T_build` over the `n` modules, each `S` its source's length
+/// in bytes (logic.md 4.1a), with `R_thin` = 1 KB/s (the thin links' floor) and `T_build` = 20 s (the measured top).
+/// A joiner's held start (app.md 4) and a rung-2 repair both use it, so both sides compute it alike: the constants are
+/// part of S2 (v1.18), and changing them is a seam change.
+pub fn module_wait(source_lengths: &[u64], w_fg: std::time::Duration) -> std::time::Duration {
+    const R_THIN: u64 = 1_000;
+    const T_BUILD: std::time::Duration = std::time::Duration::from_secs(20);
+    let bytes: u64 = source_lengths.iter().copied().fold(0, u64::saturating_add);
+    let n = u32::try_from(source_lengths.len()).unwrap_or(u32::MAX);
+    w_fg.saturating_add(std::time::Duration::from_millis(bytes.saturating_mul(1_000) / R_THIN))
+        .saturating_add(T_BUILD.saturating_mul(n))
+}
 
 #[cfg(test)]
 mod tests {

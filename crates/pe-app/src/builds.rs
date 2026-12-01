@@ -902,6 +902,10 @@ pub struct Failure {
     pub tx: Transaction,
 }
 
+/// How [`Attester::not_running`] begins the reason of a script whose build failed on this machine: pe-api shows it,
+/// and the simulation thread tells pe-diverge ([`crate::api::ApiShared::builds_failed_here`]).
+pub const BUILD_FAILED_HERE: &str = "its build here failed";
+
 /// What one [`Attester::pass`] did.
 #[derive(Debug, Default)]
 pub struct Pass {
@@ -955,7 +959,7 @@ impl Attester {
                 continue;
             }
             let why = match self.failed.get(&key) {
-                Some(f) => format!("its build here failed: {}", f.lines().next().unwrap_or_default()),
+                Some(f) => format!("{BUILD_FAILED_HERE}: {}", f.lines().next().unwrap_or_default()),
                 None => "its module isn't built on this machine yet".to_string(),
             };
             out.push((asset, row.activate_at, why));

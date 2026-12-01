@@ -409,6 +409,11 @@ pub struct Mock {
     unheld: BTreeSet<u64>,
     /// Every list `set_served` was given (S2 v1.9), in order.
     pub served: Vec<Vec<Hash>>,
+    /// Script modules (divergence.md 4.2): the vote holds (frames), the modules the world names with their source
+    /// lengths (S2 v1.18), and those this machine holds.
+    pub holds: Vec<u64>,
+    pub module_srcs: Vec<(Hash, u64)>,
+    pub modules_held: BTreeSet<Hash>,
 }
 
 impl Mock {
@@ -437,6 +442,9 @@ impl Mock {
             root_pending: 0,
             unheld: BTreeSet::new(),
             served: Vec::new(),
+            holds: Vec::new(),
+            module_srcs: Vec::new(),
+            modules_held: BTreeSet::new(),
             refuse: None,
             named: (1..=objects).filter(|k| k % 4 == 1).map(spread).collect(),
             sizes: BTreeMap::new(),
@@ -593,6 +601,15 @@ impl Mock {
 impl Replica for Mock {
     fn domain(&self) -> DomainId {
         DOMAIN
+    }
+    fn vote_holds(&self) -> Vec<Frame> {
+        self.holds.iter().copied().map(Frame).collect()
+    }
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        self.module_srcs.clone()
+    }
+    fn module(&self, hash: &Hash) -> Option<Bytes> {
+        self.modules_held.contains(hash).then(|| Bytes::from_static(b"module"))
     }
     fn frame(&self) -> Frame {
         Frame(self.now + 1)

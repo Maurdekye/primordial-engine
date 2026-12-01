@@ -20,6 +20,8 @@ bytemuck = "1.25"
 pe-replica = { path = "../pe-replica", features = ["logic", "test-util"] }
 pe-seams = { path = "../pe-seams", features = ["test-util"] }
 pe-sim = { path = "../pe-sim" }
+# The scripted bundle replay test builds the lamp (logic.md appendix A) with pe-logic's build service.
+pe-logic = { path = "../pe-logic" }
 # `test-util`: the damage M1's "What the hash covers" injects (tests/kinds.rs).
 pe-world = { path = "../pe-world", features = ["test-util"] }
 

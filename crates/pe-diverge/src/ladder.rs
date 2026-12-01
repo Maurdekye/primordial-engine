@@ -144,11 +144,21 @@ enum Phase {
         asked: Pull,
     },
     Physics,
-    /// The import is with the replica, which answered `Pending`: asked again, unchanged, on each tick (S2 v1.1).
+    /// The import is with the replica, which answered `Pending`: asked again, unchanged, on each tick (S2 v1.1). Once
+    /// it matched, `held` while the replica's vote holds name a frame at or below the cut's (divergence.md 4.2: the
+    /// import's rows name modules this machine lacks): asked again on each tick until they clear.
     Importing {
         import: Box<CutImport>,
         mine: Vec<Record>,
+        held: Option<Holding>,
     },
+}
+
+/// A matched import waiting on the replica's vote holds (divergence.md 4.2, script modules): since when (the import),
+/// and every module the world named that this machine lacked while it waited, with its source's length.
+struct Holding {
+    since: HostTime,
+    lacking: BTreeMap<Hash, u64>,
 }
 
 /// The pull request in flight in [`Phase::Parts`].
@@ -370,17 +380,25 @@ struct Evidence {
     /// bundle whose `cut` is that cut (@shader-reviewer on 18198b28 and 076bb902: the argument that they always
     /// match, made a check).
     to: Option<(CutRef, Vec<ChainHead>)>,
+    /// The script runner's identity and the world's modules (6), as at the capture: bytes within `B_evidence`, then
+    /// hashes alone.
+    scripts: ScriptEvidence,
 }
 
-/// A bundle's replay evidence: `state_at_cv`, `entries`, `cut_heads`.
-type EvidenceParts = (Bytes, Vec<Bytes>, Vec<ChainHead>);
+/// A bundle's `runner` and `modules` (6).
+type ScriptEvidence = (Option<Bytes>, Vec<(Hash, Option<Bytes>)>);
+
+/// A bundle's replay evidence: `state_at_cv`, `entries`, `cut_heads`, and its scripts' `runner` and `modules`.
+type EvidenceParts = (Bytes, Vec<Bytes>, Vec<ChainHead>, ScriptEvidence);
 
 impl Evidence {
     /// The state, entries and heads for a bundle at `cut`, all three together, if the evidence was last extended to
     /// `cut`; otherwise none of them, since entries extended to another cut would replay to a wrong root at `cut`.
     fn for_cut(&self, cut: CutRef) -> Option<EvidenceParts> {
         match &self.to {
-            Some((at, heads)) if *at == cut => Some((self.state.clone(), self.entries.clone(), heads.clone())),
+            Some((at, heads)) if *at == cut => {
+                Some((self.state.clone(), self.entries.clone(), heads.clone(), self.scripts.clone()))
+            }
             _ => None,
         }
     }
@@ -466,6 +484,11 @@ pub struct Diverge {
     /// failure).
     wanted_since: Option<HostTime>,
     donor_turn: usize,
+    /// Rung-2 repairs ended as `ModuleMissing` since the last one cured by its holds clearing (4.2), and, once
+    /// `n_stuck` of them came in a row, when the next probe may start one (@engine-architect's M1 on the item: the held
+    /// import's own agreed cuts say its rows match, not that this machine can run them, so they don't reset this).
+    module_missing_streak: u32,
+    module_stuck: Option<HostTime>,
     /// The line this machine's session is on: set by the first final cut, and moved only by [`Diverge::switch_line`].
     /// A final cut or split of another line is stale.
     line: Option<LineId>,
@@ -532,6 +555,8 @@ impl Diverge {
             trusted_votes: Vec::new(),
             wanted_since: None,
             donor_turn: 0,
+            module_missing_streak: 0,
+            module_stuck: None,
             line: None,
             servable: BTreeMap::new(),
             buckets: BTreeMap::new(),
@@ -873,6 +898,13 @@ impl Diverge {
                     if matches!(self.join, Some(Join::Joining { cut }) if cut == fc.cut.at) {
                         self.joined(fc.cut.at);
                     }
+                } else if self
+                    .repair
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.phase, Phase::Importing { held: Some(_), .. }))
+                {
+                    // The imported state agreed, but its module holds still stand: the repair is finished, and its
+                    // cure counted, only once they clear (4.2; `check_holds`).
                 } else if let Some(mut rep) = self.repair.take()
                     && let Phase::Importing { mine, .. } = std::mem::replace(&mut rep.phase, Phase::Physics)
                 {
@@ -905,8 +937,11 @@ impl Diverge {
             // 960 KiB mesh is 8 s at 1 Mbit/s): it is not overtaken while its source keeps serving it, for at most
             // `t_join` from its start, the bound a source keeps a served root for (4.2, step 3; 4.5a). A silent
             // source still times out at `t_join_peer`.
+            // A repair waiting on its module holds has its own limit, `T_module` (`check_holds`), not `W_fg`.
             let fetching = self.repair.as_ref().is_some_and(|r| {
-                matches!(r.phase, Phase::Records { .. } | Phase::Parts { .. }) && now <= r.started.plus(self.cfg.t_join)
+                (matches!(r.phase, Phase::Records { .. } | Phase::Parts { .. })
+                    && now <= r.started.plus(self.cfg.t_join))
+                    || matches!(r.phase, Phase::Importing { held: Some(_), .. })
             });
             if !is_final || (lag > frames_ceil(self.cfg.w_fg, clock.rate_hz()) && !fetching) {
                 // A split's replay or repair is moot once a cut is final; a repair the data came too late for
@@ -923,6 +958,21 @@ impl Diverge {
             } else {
                 self.pending = Some(fc.clone());
                 return;
+            }
+        }
+        // Stopped for a module that never came (4.2, `n_stuck` ModuleMissing in a row): while this machine still lacks
+        // a module its world names, no repair starts but one probe every `t_stuck_probe`; once it has them all, the
+        // ladder runs again.
+        if let Some(probe) = self.module_stuck {
+            let lacking = replica.module_sources().iter().any(|(m, _)| replica.module(m).is_none());
+            if !lacking {
+                self.module_stuck = None;
+                self.module_missing_streak = 0;
+            } else if now < probe {
+                self.counters.stuck_skipped += 1;
+                return;
+            } else {
+                self.module_stuck = Some(now.plus(self.cfg.t_stuck_probe));
             }
         }
         if let Some(st) = &mut self.stuck {
@@ -1711,7 +1761,8 @@ impl Diverge {
                     physics,
                 };
                 let state = state.encode().ok().filter(|b| b.len() <= max)?;
-                Some(Evidence { key, state, entries: Vec::new(), upto: cut.at.frame, to: None })
+                let scripts = script_evidence(replica, max.saturating_sub(state.len()));
+                Some(Evidence { key, state, entries: Vec::new(), upto: cut.at.frame, to: None, scripts })
             }),
         };
         // The entries stamped from `Cv`'s frame up to the cut's: what a replay from `Cv` steps.
@@ -2287,7 +2338,7 @@ impl Diverge {
             absent: rep.absent.iter().copied().collect(),
             physics: rep.image.clone(),
         };
-        rep.phase = Phase::Importing { import: Box::new(import), mine };
+        rep.phase = Phase::Importing { import: Box::new(import), mine, held: None };
         self.try_import(replica, source, now, clock);
     }
 
@@ -2299,11 +2350,26 @@ impl Diverge {
         now: HostTime,
         clock: &dyn FrameClock,
     ) {
+        let joining = self.joining();
         let Some(rep) = &mut self.repair else { return };
-        let Phase::Importing { import, .. } = &rep.phase else { return };
+        let Phase::Importing { import, held, .. } = &rep.phase else { return };
+        if held.is_some() {
+            return self.check_holds(replica, source, now, clock);
+        }
         let result = replica.import_at_cut(&GroupSel::Domain, (**import).clone(), source);
         match result {
             Err(ImportError::Pending) => {}
+            // The import's rows name a module this machine lacks (or hasn't replayed with): the repair is finished only
+            // once the replica's vote holds name no frame at or below the cut's (divergence.md 4.2). A join's import is
+            // not held here: pe-app's held start covers it (app.md 4).
+            Ok(root)
+                if root == rep.target && !joining && replica.vote_holds().iter().any(|f| *f <= rep.cut.at.frame) =>
+            {
+                if let Phase::Importing { held, .. } = &mut rep.phase {
+                    *held = Some(Holding { since: now, lacking: BTreeMap::new() });
+                }
+                self.check_holds(replica, source, now, clock);
+            }
             Ok(root) if root == rep.target => {
                 let mut rep = self.repair.take().expect("checked above");
                 let Phase::Importing { mine, .. } = std::mem::replace(&mut rep.phase, Phase::Physics) else {
@@ -2358,6 +2424,89 @@ impl Diverge {
                 self.after_repair(replica, source, now, clock);
             }
         }
+    }
+
+    /// A matched import waiting on the replica's vote holds (divergence.md 4.2): cured once they name no frame at or
+    /// below the cut's. Past `T_module` from the import, over every module this machine lacked while waiting (a commit
+    /// scheduled after the import can add one: the deadline is recomputed over the union, never kept from the first
+    /// look, @engine-architect), it ends as `ModuleMissing`, naming them, toward the stop rule; the newest final cut then
+    /// starts the next repair.
+    fn check_holds(
+        &mut self,
+        replica: &mut dyn Replica,
+        source: &mut dyn EntrySource,
+        now: HostTime,
+        clock: &dyn FrameClock,
+    ) {
+        let w_fg = self.cfg.w_fg;
+        let Some(rep) = &mut self.repair else { return };
+        let cut = rep.at();
+        let Phase::Importing { held: Some(h), .. } = &mut rep.phase else { return };
+        if !replica.vote_holds().iter().any(|f| *f <= cut.frame) {
+            self.module_missing_streak = 0;
+            self.module_stuck = None;
+            let mut rep = self.repair.take().expect("checked above");
+            let Phase::Importing { mine, .. } = std::mem::replace(&mut rep.phase, Phase::Physics) else {
+                unreachable!("checked above")
+            };
+            return self.cured(rep, mine, replica, source, now, clock);
+        }
+        for (module, len) in replica.module_sources() {
+            if replica.module(&module).is_none() {
+                h.lacking.insert(module, len);
+            }
+        }
+        let lengths: Vec<u64> = h.lacking.values().copied().collect();
+        if now <= h.since.plus(pe_seams::module_wait(&lengths, w_fg)) {
+            return;
+        }
+        let names: Vec<String> = h.lacking.keys().map(short).collect();
+        self.repair = None;
+        self.last_leaves = Vec::new();
+        if names.is_empty() {
+            // The holds stood only for modules this machine holds but hasn't replayed with yet: its own lateness, which
+            // the replica works off by itself (@engine-architect's L1). Named apart, and never toward a stop.
+            self.notes
+                .push(format!("rung 2 at {cut:?}: holds with no lacking module past W_fg (this machine's replay)"));
+            self.fail(2, cut, "holds with no lacking module");
+        } else {
+            // Its own streak, reset only by a cure (M1): `n_stuck` in a row stop the ladder for modules (`module_stuck`),
+            // with the stop's bundle naming them, until this machine has them.
+            self.counters.module_missing += 1;
+            self.module_missing_streak += 1;
+            let why = format!("ModuleMissing: {}", names.join(", "));
+            if self.module_missing_streak >= self.cfg.n_stuck {
+                self.fail(2, cut, &why);
+                self.note_failure(cut, FailKey { rung: 2, why, leaves: Vec::new() }, true);
+                self.module_stuck = Some(now.plus(self.cfg.t_stuck_probe));
+            } else {
+                self.fail(2, cut, &why);
+            }
+        }
+        self.after_repair(replica, source, now, clock);
+    }
+
+    /// The embedding's build service failed to build `module` here (logic.md 6.2b). If a rung-2 repair waits on its
+    /// hold, that is build asymmetry, which the user ruled a split at once (Q2 (a)), not a module still to come: the
+    /// repair ends now, counted as `module_build_failures` and never toward the stop rule. The member's leave at once is
+    /// the build-asymmetry item's (@engine-architect's backlog), not built here.
+    pub fn module_build_failed(&mut self, module: Hash) {
+        let waiting = self.repair.as_ref().is_some_and(
+            |r| matches!(&r.phase, Phase::Importing { held: Some(h), .. } if h.lacking.contains_key(&module)),
+        );
+        if !waiting {
+            return;
+        }
+        let cut = self.repair.as_ref().map(Repair::at).expect("checked above");
+        self.repair = None;
+        self.counters.module_build_failures += 1;
+        let why = format!(
+            "ModuleBuildFailed: {} failed to build here (build asymmetry, logic.md 6.2b); this machine's leave is the \
+             build-asymmetry item's, not built here",
+            short(&module)
+        );
+        self.notes.push(format!("rung 2 at {cut:?}: {why}"));
+        self.fail(2, cut, &why);
     }
 
     fn cured(
@@ -2471,7 +2620,7 @@ impl Diverge {
         // The evidence goes with the repair it was captured for, and only that one (@design-reviewer, Medium): the
         // cure's bundle takes it, and nothing after it needs it.
         let ev = self.evidence.take_if(|e| rep.evidence && Some(e.key) == rep.from_cv);
-        let (state_at_cv, entries, cut_heads) = self.parts(ev.map(|e| e.for_cut(cut)));
+        let (state_at_cv, entries, cut_heads, (runner, modules)) = self.parts(ev.map(|e| e.for_cut(cut)));
         self.bundle(FaultBundle {
             cv: rep.from_cv,
             cut,
@@ -2487,6 +2636,8 @@ impl Diverge {
             state_at_cv,
             cut_heads,
             entries,
+            runner,
+            modules,
             ..FaultBundle::default()
         });
         self.note_recurrence(cut, &differing, now);
@@ -2607,7 +2758,8 @@ impl Diverge {
             why: named.join("; "),
         });
         // Root splits' failures never reach here (`refused`), so the evidence of the current `Cv` is this one's.
-        let (state_at_cv, entries, cut_heads) = self.parts(self.evidence_at_cv().map(|e| e.for_cut(cut)));
+        let (state_at_cv, entries, cut_heads, (runner, modules)) =
+            self.parts(self.evidence_at_cv().map(|e| e.for_cut(cut)));
         self.bundle(FaultBundle {
             cv: self.cv,
             cut,
@@ -2617,6 +2769,8 @@ impl Diverge {
             state_at_cv,
             entries,
             cut_heads,
+            runner,
+            modules,
             ..FaultBundle::default()
         });
         self.stuck = Some(Stuck { any: sticky, key, probe_at: None });
@@ -2657,6 +2811,29 @@ impl Diverge {
         self.events.push(DivergeEvent::BundleWritten { cut: b.cut, name: b.name() });
         self.actions.push(Action::WriteBundle(Box::new(b)));
     }
+}
+
+/// The script evidence of a bundle (divergence.md 6): the runner's identity, and each module the world names
+/// (`Replica::module_sources`, by hash) with its metered bytes (`Replica::module`) while they fit in `room`, the
+/// evidence's bytes left under `B_evidence`; past it, and for a module this machine lacks, the hash alone. In hash order,
+/// so two machines' bundles for one fault carry the same modules.
+fn script_evidence(replica: &dyn Replica, mut room: usize) -> ScriptEvidence {
+    let runner = replica.runner_identity().map(|r| r.0);
+    let mut full = false;
+    let modules = (replica.module_sources().into_iter())
+        .map(|(h, _)| {
+            let bytes = replica.module(&h).filter(|b| !full && b.len() <= room);
+            full |= bytes.is_none() && replica.module(&h).is_some();
+            room -= bytes.as_ref().map_or(0, Bytes::len);
+            (h, bytes)
+        })
+        .collect();
+    (runner, modules)
+}
+
+/// A module hash, short, for a failure key's name and a note: its first eight bytes in hex.
+fn short(h: &Hash) -> String {
+    h.0[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A repair's differing leaves: records fetched, the physics image, and leaves named absent; sorted, once each.
@@ -2944,13 +3121,20 @@ mod tests {
             seq: 5,
             entry: pe_seams::EntryRef(Hash([4; 32])),
         };
-        let mut ev =
-            Evidence { key: (c, Hash::ZERO), state: Bytes::new(), entries: Vec::new(), upto: c.frame, to: None };
+        let scripts = (Some(Bytes::from_static(b"runner")), vec![(Hash([5; 32]), None)]);
+        let mut ev = Evidence {
+            key: (c, Hash::ZERO),
+            state: Bytes::new(),
+            entries: Vec::new(),
+            upto: c.frame,
+            to: None,
+            scripts: scripts.clone(),
+        };
         ev.state = Bytes::from_static(&[7; 4]);
         ev.entries = vec![Bytes::from_static(&[8; 3])];
         assert_eq!(ev.for_cut(c), None, "nothing extended yet: no evidence");
         ev.to = Some((c, vec![head]));
-        assert_eq!(ev.for_cut(c), Some((ev.state.clone(), ev.entries.clone(), vec![head])));
+        assert_eq!(ev.for_cut(c), Some((ev.state.clone(), ev.entries.clone(), vec![head], scripts)));
         assert_eq!(ev.for_cut(CutRef { height: 4, ..c }), None, "another height: none of it");
         assert_eq!(ev.for_cut(CutRef { line: LineId(Hash([9; 32])), ..c }), None, "another line: none of it");
         assert_eq!(ev.for_cut(CutRef { frame: Frame(32), ..c }), None, "another frame: none of it");

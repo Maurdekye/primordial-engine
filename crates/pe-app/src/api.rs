@@ -253,6 +253,16 @@ impl ApiShared {
         self.lock().scripts_not_running = list;
     }
 
+    /// The scripts whose build failed on this machine, as the attester last found them (`Attester::not_running`'s
+    /// "its build here failed"), for pe-diverge: a rung-2 repair waiting on such a module's hold ends at once
+    /// (divergence.md 4.2, build asymmetry).
+    pub fn builds_failed_here(&self) -> Vec<AssetId> {
+        (self.lock().scripts_not_running.iter())
+            .filter(|(_, _, why)| why.starts_with(crate::builds::BUILD_FAILED_HERE))
+            .map(|(asset, _, _)| *asset)
+            .collect()
+    }
+
     /// The scripts this machine's runner doesn't run (a bind it refused, with why) or that faulted, for session_info
     /// with the attester's: the simulation thread sets them after each publication (crate::scripts).
     pub fn runner_not_running(&self, list: Vec<(AssetId, Frame, String)>) {

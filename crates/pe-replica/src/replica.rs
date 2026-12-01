@@ -4936,6 +4936,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         holds.into_iter().collect()
     }
 
+    /// The modules its world names (S2 v1.18), from the world model.
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        self.world.module_sources()
+    }
+
     /// Its runner's identity (crate::logic), or `None` without one.
     fn runner_identity(&self) -> Option<RunnerIdentity> {
         self.runner.as_ref().map(|r| RunnerIdentity(r.identity()))

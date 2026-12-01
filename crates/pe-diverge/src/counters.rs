@@ -86,4 +86,11 @@ pub struct Counters {
     /// cut a re-run copy rooted; @engine-architect's M1), and asks answered `NotYet` for want of a root at all.
     pub refresh_unservable: u64,
     pub refresh_not_yet: u64,
+    /// Rung-2 repairs that waited past `T_module` on the vote holds of modules the import's rows name and this machine
+    /// lacks (divergence.md 4.2): each restarts at the newest final cut and counts toward the stop rule as
+    /// `ModuleMissing`, naming the modules.
+    pub module_missing: u64,
+    /// Rung-2 repairs ended at once because a module they waited on failed to build here (build asymmetry, logic.md
+    /// 6.2b): not toward the stop rule. The member's leave is the build-asymmetry item's, not built here.
+    pub module_build_failures: u64,
 }

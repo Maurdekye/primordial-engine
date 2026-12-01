@@ -2795,6 +2795,20 @@ impl Sim {
             };
             if let Some(api) = &self.api {
                 self.feed_api(api, &out);
+                // A module whose build failed here, which a rung-2 repair may wait on (divergence.md 4.2): pe-diverge
+                // ends that wait at once (build asymmetry), by the module's hash, the row's `author_module`.
+                if let Some(d) = self.diverge.as_mut() {
+                    let failed = api.ports.shared.builds_failed_here();
+                    if !failed.is_empty()
+                        && let Some(s) = crate::api::snapshot_of(&*self.replica)
+                    {
+                        for asset in failed {
+                            if let Some(row) = s.modules().get(&asset) {
+                                d.d.module_build_failed(row.author_module);
+                            }
+                        }
+                    }
+                }
             }
             if self.net.is_some() {
                 self.blobs.on_view(&out, &*self.replica, &*self.agree);
@@ -6320,6 +6334,9 @@ pub(crate) mod tests {
         }
         fn refresh_wanted(&self) -> Option<pe_seams::Cut> {
             self.inner.refresh_wanted()
+        }
+        fn module_sources(&self) -> Vec<(pe_seams::Hash, u64)> {
+            self.inner.module_sources()
         }
         fn rerun_status(&self) -> pe_seams::RerunStatus {
             let Some((during, gap)) = &self.stalled else { return self.inner.rerun_status() };

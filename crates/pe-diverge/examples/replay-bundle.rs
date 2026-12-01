@@ -1,4 +1,12 @@
-//! `replay-bundle <file.pefault> [--max-frames N]` (divergence.md 6): replay a fault bundle on this machine and build.
+//! `replay-bundle <file.pefault> [--max-frames N] [--allow-runner-mismatch]` (divergence.md 6): replay a fault bundle
+//! on this machine and build.
+//!
+//! **Script modules:** before loading any module it compares this build's script runner's identity with the bundle's,
+//! and refuses a mismatch, printing both, unless `--allow-runner-mismatch`, which runs anyway and marks every line it
+//! prints. A bundle with no identity over a state with module rows is refused the same way. It loads each carried
+//! module with pe-logic's `load_metered` (its bytes must hash to the hash they're filed under), and the world's rows
+//! activate them at their frames as live. A module the state names that the bundle carries only by hash, or not at
+//! all, is named, and the replay stops.
 //!
 //! It imports the bundle's state at `Cv` into an empty replica over the real world (pe-replica's `PeWorld`), steps the
 //! bundle's entries, and prints this build's root at every frame from `Cv` up to the cut that diverged (`C`), then
@@ -45,6 +53,8 @@ pub struct Report {
     pub objects: Vec<(ObjectId, Option<Hash>)>,
     /// Carried entries that `C` does not include (a later cut does): left out of every frame's cut.
     pub not_in_c: usize,
+    /// Run with `--allow-runner-mismatch` on a runner whose identity differs from the bundle's: every line is marked.
+    pub other_runner: bool,
 }
 
 impl Report {
@@ -91,13 +101,19 @@ pub fn cut_at(cv: &Cut, entries: &[SignedEntry], c: &CutRef, frame: u64) -> Cut 
     Cut { at: CutRef { line: c.line, height: c.height, frame: Frame(frame) }, heads: heads.into_values().collect() }
 }
 
-/// Replay `b` on this build, at most `max_frames` frames from `Cv`.
-pub fn replay(b: &FaultBundle, max_frames: u64) -> Result<Report, String> {
-    replay_with(b, max_frames, BlobStore::default())
+/// Replay `b` on this build, at most `max_frames` frames from `Cv`, refusing a runner whose identity differs from the
+/// bundle's unless `allow_other_runner`.
+pub fn replay(b: &FaultBundle, max_frames: u64, allow_other_runner: bool) -> Result<Report, String> {
+    replay_with(b, max_frames, BlobStore::default(), allow_other_runner)
 }
 
 /// [`replay`], with a local blob store: blobs are not in the bundle (they are content-addressed, outside the tree).
-pub fn replay_with(b: &FaultBundle, max_frames: u64, blobs: BlobStore) -> Result<Report, String> {
+pub fn replay_with(
+    b: &FaultBundle,
+    max_frames: u64,
+    blobs: BlobStore,
+    allow_other_runner: bool,
+) -> Result<Report, String> {
     if b.state_at_cv.is_empty() {
         return Err("the bundle carries no state at Cv (evidence_skipped, or a root split's bundle)".into());
     }
@@ -112,9 +128,33 @@ pub fn replay_with(b: &FaultBundle, max_frames: u64, blobs: BlobStore) -> Result
     let config = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(clock));
     let mut world = World::new(0, blobs);
     world.set_rate(rate);
-    // TODO(@diverge-eng, divergence.md 6): refuse a bundle whose runner identity isn't this runner's, and load the
-    // bundle's modules into it, once bundles carry them.
-    let runner = Box::new(LogicRunner::with_defaults().map_err(|e| format!("no script runner: {e}"))?);
+    let runner = LogicRunner::with_defaults().map_err(|e| format!("no script runner: {e}"))?;
+    // The runner's identity first, before any module is loaded (divergence.md 6).
+    let mine = pe_replica::ScriptRunner::identity(&runner);
+    let other_runner = match &b.runner {
+        Some(theirs) if *theirs == mine => false,
+        Some(theirs) if allow_other_runner => {
+            eprintln!("runner differs: the bundle's {}, this build's {}", hex_bytes(theirs), hex_bytes(&mine));
+            true
+        }
+        Some(theirs) => {
+            return Err(format!(
+                "the bundle's script runner differs from this build's (bundle {}, here {}); \
+                 --allow-runner-mismatch replays anyway",
+                hex_bytes(theirs),
+                hex_bytes(&mine)
+            ));
+        }
+        None => false,
+    };
+    // The carried modules, each checked against the hash it is filed under, then loaded as metered.
+    let inbox = runner.inbox();
+    for (h, bytes) in &b.modules {
+        if let Some(bytes) = bytes {
+            inbox.load_metered(bytes, *h).map_err(|e| format!("module {} does not load: {e:?}", hex(h)))?;
+        }
+    }
+    let runner = Box::new(runner);
     let mut replica = ReplicaImpl::new(PeWorld::new(world, state.domain), config)
         .map_err(|e| format!("no replica: {e:?}"))?
         .with_runner(runner);
@@ -141,6 +181,16 @@ pub fn replay_with(b: &FaultBundle, max_frames: u64, blobs: BlobStore) -> Result
             return Err(format!("blob {h} is not in the local store"));
         }
         Err(e) => return Err(format!("the state at Cv does not import: {e:?}")),
+    }
+    // Modules the state names: a bundle without a runner identity over them is refused, as is one that lacks one.
+    let named = replica.module_sources();
+    if !named.is_empty() && b.runner.is_none() && !allow_other_runner {
+        return Err("the state has script modules, but the bundle records no runner identity".into());
+    }
+    for (h, _) in &named {
+        if !b.modules.iter().any(|(m, bytes)| m == h && bytes.is_some()) {
+            return Err(format!("module {} is named by the state but not carried by the bundle", hex(h)));
+        }
     }
     // A mesh the local store lacks would show as a false divergence: name it and stop (@design-reviewer and
     // @shader-reviewer on 59c742c7).
@@ -182,17 +232,21 @@ pub fn replay_with(b: &FaultBundle, max_frames: u64, blobs: BlobStore) -> Result
         Some(tree) => tree.object_hashes(&ids),
         None => Vec::new(),
     };
-    Ok(Report { cv, c, roots, at_c, objects, not_in_c })
+    Ok(Report { cv, c, roots, at_c, objects, not_in_c, other_runner })
 }
 
 fn hex(h: &Hash) -> String {
     h.0.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn hex_bytes(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some(path) = args.get(1) else {
-        eprintln!("usage: replay-bundle <file.pefault> [--max-frames N]");
+        eprintln!("usage: replay-bundle <file.pefault> [--max-frames N] [--allow-runner-mismatch]");
         std::process::exit(2);
     };
     let max = match args.iter().position(|a| a == "--max-frames") {
@@ -207,10 +261,25 @@ fn main() {
         eprintln!("not a fault bundle: {e:?}");
         std::process::exit(1);
     });
-    let r = replay(&b, max).unwrap_or_else(|e| {
+    let allow = args.iter().any(|a| a == "--allow-runner-mismatch");
+    // pe-logic's runner needs its own native stack (logic.md 3.6): the replay runs on a thread that has it.
+    let stack = LogicRunner::with_defaults().map_or(64 << 20, |r| r.thread_stack());
+    let worker = b.clone();
+    let result = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || replay(&worker, max, allow))
+        .expect("a replay thread")
+        .join()
+        .unwrap_or_else(|_| Err("the replay panicked".into()));
+    let r = result.unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
+    // Every line marked when the runner differs from the bundle's (`--allow-runner-mismatch`).
+    let mark = if r.other_runner { "[other runner] " } else { "" };
+    macro_rules! println {
+        ($($t:tt)*) => { std::println!("{mark}{}", format!($($t)*)) };
+    }
     if r.not_in_c > 0 {
         println!(
             "note: {} carried entries are not in the cut at {} (a later cut includes them); left out",

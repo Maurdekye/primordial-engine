@@ -338,13 +338,30 @@ equals the quorum's root. Throughout, the machine keeps simulating and drawing: 
     instead of sitting below it for ever [design-reviewer, Low 1]. The list is sorted and deduplicated. pe-diverge
     never needs the missing set.
   - **Finished.** The repair is finished only when `vote_holds()` names no frame at or below `C.frame`. Until then
-    pe-diverge asks again on each tick, as for `Pending`, and counts the cure when the holds clear. Holds above
+    pe-diverge asks again on each tick, as for `Pending`, and counts the cure when the holds clear. A final cut that
+    agrees meanwhile moves `Cv` but neither ends the wait nor counts a cure, and one answered `NotReady` is kept for
+    later as usual: neither is a fresh divergence [V, pe-diverge tests/ladder.rs]. A join's import isn't held here:
+    pe-app's held start covers it (4.5). Holds above
     `C.frame` are ordinary pending activations, not the repair's. Activation itself never waits: the module is
     active at its row's frame on every machine, and readiness changes only whether this machine may vote.
   - **A module that does not come** [C]: a repair still waiting on its holds past `T_module` restarts
     at the newest final cut, as a repair overtaken past `W_fg` does, and the wait counts toward the stop rule (4.3)
     under its own failure key, `ModuleMissing`, naming the module hashes. A module no source serves then stops the
     ladder with a bundle that names it, instead of holding the vote forever. Waiting without a limit is ruled out.
+    As built: `T_module` runs from the import, over every module the world names (`Replica::module_sources`, S2
+    v1.18) that `Replica::module` lacked at any point of the wait, so a commit scheduled after the import adds to it
+    (@engine-architect). The failure's reason is `ModuleMissing: ` and the short hashes. Counted as `module_missing`,
+    in a streak of its own that only a cure (the holds clearing) resets, never the held import's own agreed cuts:
+    they say its rows match, not that this machine can run them (@engine-architect's M1 on the item). `n_stuck` in
+    a row stop the ladder for modules: a bundle names them, and while this machine still lacks a module its world
+    names no repair starts but one probe every `t_stuck_probe`; once it has them all, the ladder runs again. Holds
+    that stand past the wait with no lacking module (a module held but not yet replayed with: this machine's own
+    lateness) end the repair as "holds with no lacking module", never toward a stop.
+  - **A module that fails to build here** is not one still to come: it is build asymmetry, which the user ruled a
+    split at once (logic.md 6.2b, Q2 (a)). The embedding tells pe-diverge (`Diverge::module_build_failed(hash)`;
+    pe-app passes the attester's failed builds), and a repair waiting on that module's hold ends at once, counted as
+    `module_build_failures`, never toward the stop rule. The member's leave at once is the build-asymmetry item's, not
+    built here (@engine-architect).
   - **Why not `W_fg`** [V sizes, I times]: the wait is the source's transfer plus a clean build. The thin links run
     at 8-32 kbit/s, 1-4 KB/s (plan, M1 thin links), so `W_fg`'s 2 s carries 2-8 KB of source. The lamp's source is
     1,438 bytes, but the 6.4k-line benchmark guest's (`spikes/iter-bench/guests/logic_mono`) is 188,839 bytes:
@@ -358,7 +375,8 @@ equals the quorum's root. Throughout, the machine keeps simulating and drawing: 
     r2 Medium]. The benchmark guest alone gets 2 + 189 + 20 = 211 s, two of them 2 + 378 + 40 = 420 s, and the lamp 23
     s. Each row gives its source's length (logic.md 4.1a, R-L1: the source is one blob, named with its `u64` length in
     `ModuleRow::source`), so `T_module` is known from the rows before any byte is fetched. One pure function computes
-    it, `pe_replica::module_wait`, which the rung-2 repair and the join wait (4.5) both call.
+    it, `pe_seams::module_wait` (S2 v1.18; pe-replica re-exports it as `logic::module_wait`), which the rung-2 repair
+    and the join wait (4.5) both call. Its constants are part of S2.
 
 ### 4.2a Physics: one canonical image per domain
 
@@ -457,9 +475,14 @@ a `Damaged` cut takes (4.2): every leaf and the physics image, nothing named abs
   votes from the first cut after `E` (`E` is already final for it). At `n = 2` nothing after `E` becomes final
   until it votes, so `E` stays servable. On `Failed`, pe-app gives up: the joiner says it couldn't join and quits
   [R @engine-architect]. A join again at a newer cut matters only at `n >= 3` (M2).
-- **Script modules** (@item:primordial-engine/ws-diverge-script-modules-in-rung-2-repair-fault): once that item
-  lands, a join also waits until `Replica::vote_holds()` names nothing at or below `E`, with 4.2's `T_module`
-  deadline, so a joiner never steps a world whose modules it lacks.
+- **Script modules: the held start** (app.md 4; built by @logic-eng, on main): a joiner waits until
+  `Replica::vote_holds()` names nothing at or below `E` before it steps, so it never steps a world whose modules it
+  lacks. The wait is `min(T_module, merge_window_s - 30 s)`: 4.2's `T_module` over the imported world's modules (an
+  upper bound: all of them, not only those it lacks), and never past 570 s with pe-agree's default 600 s merge window,
+  since a history pin past the window lapses (S3 v1.17) and the joiner would have nothing to catch up from. Past it
+  the join fails, naming why. While it is held, the final log is pinned at `E`, so the history it catches up from
+  stays (@shader-reviewer, @logic-eng). A join's rung-2 import is not held by 4.2's repair wait: the held start
+  covers it.
 
 ### 4.5b A joiner's refresh (v0.1.3; a stopgap that M2's frame signatures remove)
 
@@ -657,11 +680,14 @@ Written on every repair past rung 1, and on every root split (file 14, 4.6).
   is always that cut, now checked, not argued];
 - **script modules** [C]: the runner's identity (`Replica::runner_identity`, canonical bytes, 11.1),
   and the metered bytes of every module that the state at `Cv` or an entry up to `C` names (`Replica::module`),
-  each under its hash. They are taken in order of (`activate_at`, hash) until the evidence reaches `B_evidence`,
-  and the rest are kept as hashes only, so two machines' bundles for one fault carry the same modules
-  [design-reviewer, Low 2]. A replay then needs a store that holds the rest. A world without modules carries none.
-  The bundle is a local file, so this sends no module anywhere (logic.md Q3c). This is a later version of the
-  bundle format; the code waits for the seams (11.1);
+  each under its hash. They are taken in hash order until the evidence reaches `B_evidence`, and the rest are kept
+  as hashes only, so two machines' bundles for one fault carry the same modules [design-reviewer, Low 2]. (As built:
+  the modules the world names at the capture, `Replica::module_sources`; hash order, since S2 gives no
+  `activate_at` per module, and it is as deterministic.) A replay then needs a store that holds the rest. A world
+  without modules carries none. The bundle is a local file, so this sends no module anywhere (logic.md Q3c).
+  Bundle format version 6 (`runner`, `modules`). Known gap [I]: a script commit inside `[Cv, C)` whose module the
+  capture's world didn't name yet is not carried, and replay-bundle checks only the modules the imported state names,
+  so such a bundle replays to a false divergence rather than being refused up front (@engine-architect's L3);
 - the ids of the differing objects; their records under my root and under the quorum's;
 - the rung reached, the sources used, and the times taken;
 - for a ladder that stopped (4.3), each repeated failure named: the rung, the reason and the differing leaves
@@ -738,6 +764,7 @@ exposes them (WS-api). They are measured in every harness scenario (plan 4.1, ru
 | `recasts` | Votes cast again in the pinned views of a split cut (5), at most one a view, not counting pe-diverge's revotes: with `root_splits`, roughly how many views a split episode took | pe-agree, through S3 |
 | `bundles_written` | Bundles written | pe-diverge |
 | `joins`, `join_failures` | Joins from a final cut (4.5) whose import matched its root, and joins that failed. Neither is a divergence, a cure or a rung failure | pe-diverge |
+| `module_missing`, `module_build_failures` | Rung-2 repairs that waited past `T_module` on the holds of modules this machine lacks (toward the stop rule), and those ended at once by a module that failed to build here (build asymmetry, never toward the stop rule) (4.2) | pe-diverge |
 | `corrections_per_min` | Drawn objects whose drawn pose had to blend or jump after a correction, per minute | pe-render (section 8) |
 | `visible_error` | Mean and max distance between drawn and simulated pose, over objects in view, per second | pe-render |
 | `snaps_in_view` | Corrections that jumped rather than blended while in view | pe-render |
@@ -2095,7 +2122,11 @@ pub trait Replica {
     and pe-logic's version [design-reviewer, Medium; @engine-architect: "build id" is the runner's];
   - `module(&self, hash: &Hash) -> Option<Bytes>`, the metered bytes as `author_module` hashes them;
   - `vote_holds(&self) -> Vec<Frame>`, level-triggered, which pe-app reconciles with S3's `hold_votes_from` and
-    `release_votes_from`. An import resets it to what the imported state requires (4.2).
+    `release_votes_from`. An import resets it to what the imported state requires (4.2);
+  - (S2 v1.18) `module_sources(&self) -> Vec<(Hash, u64)>`: the modules the world names (every modules row, faulted
+    ones too, and every pending commit not voided), by `author_module`, with each source's length; deduplicated and
+    sorted. With `module`, it gives the modules this machine lacks, for `T_module` and `ModuleMissing` (4.2) and for
+    a bundle's modules (6). And the pure `pe_seams::module_wait(lengths, w_fg)`, `T_module` itself.
 
   pe-diverge reads the first two for bundles (6) and the third to finish a rung-2 repair (4.2). @vdw-physics's
   runner fills them in `ReplicaImpl`.

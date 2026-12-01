@@ -174,6 +174,15 @@ impl ModuleInbox {
         Ok(hash)
     }
 
+    /// Takes a module's metered bytes as a fault bundle carries them (divergence.md 6), checked by pe-logic's
+    /// `load_metered`: their hash must be `expected`, the row's `author_module`, and they must pass the metered checks
+    /// and compile on this inbox's engine. They are never metered again. The runner takes it at the start of its next
+    /// frame. The caller compares the bundle's runner identity with this runner's first (pe-logic's `check_identity`).
+    pub fn load_metered(&self, metered: &[u8], expected: Hash) -> Result<Hash, LoadError> {
+        let script = pe_logic::runtime::Script::load_metered(&self.engine, self.settings, metered, expected)?;
+        self.load_script(script)
+    }
+
     /// [`ModuleInbox::describe`] for a module pe-logic has already loaded with this inbox's engine and settings.
     pub fn describe_script(&self, script: &Script, v: &Hash) -> Result<Described, LoadError> {
         let (module, held) = Held::of(script.clone())?;

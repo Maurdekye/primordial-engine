@@ -436,6 +436,11 @@ pub trait WorldModel: Send {
     fn script_activations(&self) -> Vec<(AssetId, Hash, Frame)> {
         Vec::new()
     }
+    /// The modules the world names, each with its source's length (S2 v1.18 `Replica::module_sources`): every modules
+    /// row and every pending commit not voided, by `author_module`. A model without scripts, the default, has none.
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        Vec::new()
+    }
 
     // the author's prediction of its own code commit (logic.md 6.2a's option (i))
 

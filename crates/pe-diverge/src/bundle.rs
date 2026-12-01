@@ -12,8 +12,9 @@ use crate::evidence::{get_heads, put_heads};
 use crate::msg::{DecodeError, EncodeError, Reader, put_bytes, put_cut, put_key, put_record};
 
 /// 2: `stuck` (4.3). 3: `state_at_cv` holds a [`crate::CvState`], and `entries` are filled (6); the layout is v2's.
-/// 4: `cut_heads` (@shader-reviewer on 59c742c7). 5: `trusted_imports` (v0.1.3's joiner refresh).
-pub const BUNDLE_VERSION: u8 = 5;
+/// 4: `cut_heads` (@shader-reviewer on 59c742c7). 5: `trusted_imports` (v0.1.3's joiner refresh). 6: `runner` and
+/// `modules` (script modules, divergence.md 6).
+pub const BUNDLE_VERSION: u8 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultBundle {
@@ -49,6 +50,11 @@ pub struct FaultBundle {
     /// joiner refresh at `n = 2`, divergence.md 4.5b), with the donor: a divergence through one of them points at the
     /// trust step, not at stepping (@engine-architect's guard 2). Empty in the usual case.
     pub trusted_imports: Vec<(CutRef, MemberKey)>,
+    /// With the replay evidence (6): the script runner's identity (`Replica::runner_identity`, canonical bytes), and
+    /// each module the world names, by hash, with its metered bytes (`Replica::module`) while the evidence stays within
+    /// `B_evidence`, past it the hash alone. A world without modules carries none.
+    pub runner: Option<Bytes>,
+    pub modules: Vec<(Hash, Option<Bytes>)>,
 }
 
 impl Default for FaultBundle {
@@ -71,6 +77,8 @@ impl Default for FaultBundle {
             stuck: Vec::new(),
             cut_heads: Vec::new(),
             trusted_imports: Vec::new(),
+            runner: None,
+            modules: Vec::new(),
         }
     }
 }
@@ -131,6 +139,24 @@ impl FaultBundle {
             put_cut(&mut w, c);
             w.extend_from_slice(&k.0);
         }
+        match &self.runner {
+            Some(r) => {
+                w.push(1);
+                put_bytes(&mut w, r);
+            }
+            None => w.push(0),
+        }
+        w.extend_from_slice(&(self.modules.len() as u32).to_le_bytes());
+        for (h, bytes) in &self.modules {
+            w.extend_from_slice(&h.0);
+            match bytes {
+                Some(b) => {
+                    w.push(1);
+                    put_bytes(&mut w, b);
+                }
+                None => w.push(0),
+            }
+        }
         Ok(Bytes::from(w))
     }
 
@@ -182,6 +208,22 @@ impl FaultBundle {
         for _ in 0..n {
             trusted_imports.push((r.cut()?, MemberKey(r.hash()?.0)));
         }
+        let runner = match r.u8()? {
+            0 => None,
+            1 => Some(r.bytes(usize::MAX)?),
+            _ => return Err(DecodeError::Tag),
+        };
+        let n = bounded(&mut r, 32 + 1)?;
+        let mut modules = Vec::with_capacity(n);
+        for _ in 0..n {
+            let h = r.hash()?;
+            let bytes = match r.u8()? {
+                0 => None,
+                1 => Some(r.bytes(usize::MAX)?),
+                _ => return Err(DecodeError::Tag),
+            };
+            modules.push((h, bytes));
+        }
         if !r.b.is_empty() {
             return Err(DecodeError::Trailing);
         }
@@ -203,6 +245,8 @@ impl FaultBundle {
             stuck,
             cut_heads,
             trusted_imports,
+            runner,
+            modules,
         })
     }
 }
@@ -268,6 +312,8 @@ mod tests {
                 entry: pe_seams::EntryRef(Hash([11; 32])),
             }],
             trusted_imports: vec![(CutRef { line, height: 3, frame: Frame(24) }, MemberKey([12; 32]))],
+            runner: Some(Bytes::from_static(b"wasmtime 99; fuel on")),
+            modules: vec![(Hash([13; 32]), Some(Bytes::from_static(&[0, 97, 115, 109]))), (Hash([14; 32]), None)],
         };
         let e = b.encode().unwrap();
         assert_eq!(FaultBundle::decode(&e), Ok(b.clone()));

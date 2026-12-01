@@ -483,6 +483,14 @@ impl WorldModel for PeWorld {
         self.world.modules().iter().map(|(&asset, m)| (asset, m.author_module, m.activate_at)).collect()
     }
 
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        let rows = self.world.modules().values().map(|m| (m.author_module, m.source.len));
+        let pending =
+            (self.world.pending().values()).filter(|p| p.void.is_none()).map(|p| (p.author_module, p.source.len));
+        let all: std::collections::BTreeMap<Hash, u64> = rows.chain(pending).collect();
+        all.into_iter().collect()
+    }
+
     /// pe-world's hooks around the runner: `World::logic_stage` hands it the store, the guard, the faulted assets and
     /// the row check; `World::after_logic` records what it reported and gives the footprint, whose physics effects are
     /// found as an entry's are (module doc), with every `Transform` write and removal the runner reported. Each event

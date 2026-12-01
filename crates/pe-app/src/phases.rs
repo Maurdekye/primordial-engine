@@ -187,6 +187,10 @@ impl Replica for Timed<'_> {
         self.inner.refresh_wanted()
     }
 
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        self.inner.module_sources()
+    }
+
     fn runner_identity(&self) -> Option<RunnerIdentity> {
         self.inner.runner_identity()
     }
