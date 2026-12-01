@@ -38,7 +38,12 @@ and so does the scan's output.
 
 Each kit carries the build service's Rust toolchain (`toolchain/`) and pe-sdk, so scripted worlds open and join
 (`scripts/friend-kit/kit_toolchain.py`). `scripts/friend-kit/toolchain.sha256` lists the toolchain's files as rustup
-installed them; the kit refuses a copy that differs, and `assetscan.py --upstream` skips the e-mail, profile and
-tailnet checks only for files with exactly those bytes (cargo names crate authors, std's docs name `/home/xyz`).
-`assetscan.py --deps scripts/release/deps.txt` does the same for the run-time libraries and notices fetched from
-their makers' releases, by name and SHA-256: Valve's `libphonon.so` holds a byte run that reads as an e-mail address.
+installed them; the kit refuses a copy that differs, and `assetscan.py --upstream` skips the terms and the e-mail,
+profile and tailnet checks only for files with exactly those bytes (cargo names crate authors, std's docs name
+`/home/xyz`, and the licence pages name many people). `assetscan.py --deps scripts/release/deps.txt` does the same
+for the run-time libraries and notices fetched from their makers' releases, by name and SHA-256: Valve's
+`libphonon.so` holds byte runs that read as an e-mail address or a term. Bytes identical to a maker's public release
+can't carry anything of ours. The mail-id check still runs on them, and their term matches are counted per file in
+a NOTE (a tripwire, without tokens). What we build or generate (pe-app, libopus, `THIRD-PARTY-NOTICES.md`) is never
+pinned and stays fully checked; its harmless hits go in the local `--allow` file. The two pin lists are part of the
+publication guard: a change to either gets the review a scan change gets, and the landing gate names it.

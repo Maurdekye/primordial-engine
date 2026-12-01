@@ -94,6 +94,15 @@ def selection():
     return host, vv, sysroot, files
 
 
+def docs():
+    """The toolchain's licences as (path relative to the sysroot, name in the kit's toolchain/): named so assetscan.py
+    reads them as licence files (their authors' addresses belong there)."""
+    names = {"rust": ["COPYRIGHT.html", "COPYRIGHT-library.html"],
+             "cargo": ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-THIRD-PARTY"]}
+    return [(os.path.join("share", "doc", pkg, n), f"LICENSE-{pkg}-{n[len('LICENSE-'):] if n.startswith('LICENSE-') else n}")
+            for pkg, ns in names.items() for n in ns]
+
+
 def upstream():
     """toolchain.sha256: {(host, path): sha256} of the pinned toolchain's minimal set, from rustup's verified installs."""
     known = {}
@@ -113,25 +122,20 @@ def toolchain(out):
         die(f"{dest} exists")
     for f in files:
         copy(os.path.join(sysroot, f), os.path.join(dest, f))
-    # Every copied file must be the pinned toolchain's own, as toolchain.sha256 lists it for this host: a file that
-    # differs, is missing or is extra stops the kit (a new pinned toolchain regenerates the list with --list).
+    for src, name in docs():
+        if not os.path.isfile(os.path.join(sysroot, src)):
+            die(f"no {os.path.join(sysroot, src)}")
+        shutil.copy2(os.path.join(sysroot, src), os.path.join(dest, name))
+    # Every copied file, the licences included, must be the pinned toolchain's own, as toolchain.sha256 lists it for
+    # this host: a file that differs, is missing or is extra stops the kit (a new pinned toolchain regenerates the
+    # list with --list). The pins are what assetscan.py --upstream trusts, so the licences must be pinned too.
     known = {p: d for (h, p), d in upstream().items() if h == host}
     if not known:
         die(f"{UPSTREAM} lists nothing for {host} (run kit_toolchain.py --list there)")
-    got = {f.replace(os.sep, '/'): sha_file(os.path.join(dest, f)) for f in files}
+    got = {f.replace(os.sep, '/'): sha_file(os.path.join(dest, f)) for f in files + [n for _, n in docs()]}
     for f in sorted(set(known) | set(got)):
         if known.get(f) != got.get(f):
             die(f"toolchain/{f}: {got.get(f, 'missing')} here, {known.get(f, 'not listed')} in {UPSTREAM}")
-    # The licences, named so assetscan.py reads them as licence files (their authors' addresses belong there).
-    docs = {"rust": ["COPYRIGHT.html", "COPYRIGHT-library.html"], "cargo": ["LICENSE-APACHE", "LICENSE-MIT",
-                                                                          "LICENSE-THIRD-PARTY"]}
-    for pkg, names in docs.items():
-        for n in names:
-            src = os.path.join(sysroot, "share", "doc", pkg, n)
-            if not os.path.isfile(src):
-                die(f"no {src}")
-            base = n[len("LICENSE-"):] if n.startswith("LICENSE-") else n
-            shutil.copy2(src, os.path.join(dest, f"LICENSE-{pkg}-{base}"))
     lines = [f"The build service's toolchain (scripts/friend-kit/kit_toolchain.py), from {host}:"]
     lines += [l for l in vv.splitlines() if l.split(":")[0] in ("release", "commit-hash", "LLVM version")]
     total = 0
@@ -174,6 +178,8 @@ def main():
         host, _, sysroot, files = selection()
         for f in files:
             print(f"{sha_file(os.path.join(sysroot, f))}  {host}  {f.replace(os.sep, '/')}")
+        for src, name in docs():
+            print(f"{sha_file(os.path.join(sysroot, src))}  {host}  {name}")
         return
     if len(sys.argv) != 2:
         die("usage: kit_toolchain.py <kit folder> | --list")

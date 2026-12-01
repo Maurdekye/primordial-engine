@@ -248,6 +248,12 @@ EOF
 commit -m "a secret with its exception"
 expect allowlist-from-rev pass "NOTE: this landing changes the gate's allow files" "secret scan of the tree: no leaks" "^gate: PASS"
 
+# 19b. A change to the release's publication guard (here a pin list the asset scan trusts) passes, and is named for
+#      its reviewer (the coordinator's ruling (A), @fable-reviewer's condition 2).
+new_case; printf '# a comment\n' >> "$R/scripts/release/deps.txt"; commit -m "a pin list edit"
+expect publication-guard pass "NOTE: this landing changes the release's publication guard" \
+  "^gate:   scripts/release/deps\.txt$" "^gate: PASS"
+
 # 20. A gitleaks committed under .tools is never run: the gate checks the SHA-256 of whichever binary it finds.
 new_case; mkdir -p "$R/.tools/gitleaks-$want"; cat "$binary" > "$R/.tools/gitleaks-$want/$exe"; chmod +x "$R/.tools/gitleaks-$want/$exe"
 g add -f .tools; g commit -q -m "a gitleaks of our own"

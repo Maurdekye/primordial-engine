@@ -280,6 +280,13 @@ if [ -n "$bsha" ]; then
     echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
     echo "$coded" | sed 's/^/gate:   /'
   fi
+  # The release's publication guard: the asset scan, its public stems and the two pin lists whose files it trusts.
+  guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
+    scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh)
+  if [ -n "$guardd" ]; then
+    echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
+    echo "$guardd" | sed 's/^/gate:   /'
+  fi
 fi
 
 fail=0

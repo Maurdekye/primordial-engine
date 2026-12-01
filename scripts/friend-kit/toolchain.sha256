@@ -129,3 +129,15 @@ a63862cde3b0f9da147c3460ea2f9897194f2510b9e7ea6ff8fd161f4a056d5a  x86_64-unknown
 b3b7b21723680c1899bb898dcd11b687f7647a62efeca968e236544463e64667  x86_64-unknown-linux-gnu  lib/rustlib/wasm32-unknown-unknown/lib/libtest-10df7b4a29b6bb87.rmeta
 7eff55386cf7d777fa7221dc5105bb2ac590246a3a472239a07ba60802d3e506  x86_64-unknown-linux-gnu  lib/rustlib/wasm32-unknown-unknown/lib/libunwind-58c47fe1b2595f7e.rlib
 b333be52183d8ddbf39191582b64898a68f6c77b151c57f3850327e0c274475a  x86_64-unknown-linux-gnu  lib/rustlib/wasm32-unknown-unknown/lib/libunwind-58c47fe1b2595f7e.rmeta
+# The toolchain's licences (share/doc, copied as toolchain/LICENSE-*), pinned 2026-12-01 so assetscan.py --upstream
+# trusts them: kit_toolchain.py --list on Windows; the Linux kit of release trial run 46644647301 held the same bytes.
+d518ae2d76bc7a1f0cbf0069b8deafb56efc39c2614cab74a859ef0b467f8373  x86_64-pc-windows-msvc  LICENSE-rust-COPYRIGHT.html
+5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27  x86_64-pc-windows-msvc  LICENSE-rust-COPYRIGHT-library.html
+8ada45cd9f843acf64e4722ae262c622a2b3b3007c7310ef36ac1061a30f6adb  x86_64-pc-windows-msvc  LICENSE-cargo-APACHE
+23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3  x86_64-pc-windows-msvc  LICENSE-cargo-MIT
+cbc759b1f17a2ac38fe3eb9e9563b1a08ba0f900611c49faaf68b46907b6d898  x86_64-pc-windows-msvc  LICENSE-cargo-THIRD-PARTY
+d518ae2d76bc7a1f0cbf0069b8deafb56efc39c2614cab74a859ef0b467f8373  x86_64-unknown-linux-gnu  LICENSE-rust-COPYRIGHT.html
+5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27  x86_64-unknown-linux-gnu  LICENSE-rust-COPYRIGHT-library.html
+8ada45cd9f843acf64e4722ae262c622a2b3b3007c7310ef36ac1061a30f6adb  x86_64-unknown-linux-gnu  LICENSE-cargo-APACHE
+23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3  x86_64-unknown-linux-gnu  LICENSE-cargo-MIT
+cbc759b1f17a2ac38fe3eb9e9563b1a08ba0f900611c49faaf68b46907b6d898  x86_64-unknown-linux-gnu  LICENSE-cargo-THIRD-PARTY

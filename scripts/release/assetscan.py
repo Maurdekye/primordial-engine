@@ -1,6 +1,6 @@
 """Scans a release's archives, every file inside them, for what must not be published.
 
-It FAILS on:
+It FAILS on (all but the mail ids skip a maker's pinned bytes, --upstream and --deps):
   - the publication terms (scripts/publish_check.sh's term file: names of people and machines, network
     addresses, workspace paths; the list itself is local and never in the repository);
   - a user profile path (C:\\Users\\<name>, /c/Users/<name>, /home/<name>, /Users/<name>) naming a real user;
@@ -16,15 +16,22 @@ usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--a
   --no-terms run without one (a machine with no local term file); the scan says so.
   --allow    hits to accept, one per line, # comments: each the token a FAIL line shows (the match with the
              printable, non-space bytes around it), such as a third-party author's address or a byte run in a
-             binary that only looks like a term. Keep it beside the term file, out of the repository.
+             binary that only looks like a term. Keep it beside the term file, out of the repository. A line
+             `<file>\t<count>\t<token>` (tab-separated; <file> is its path in the kit below the top folder) allows the
+             token only in that file and only exactly <count> times, as the FAIL line's xN gives it: use it for a token
+             that is also a name a term guards (a crate author's first name), so it stays refused everywhere else.
   --upstream the pinned Rust toolchain's file list (scripts/friend-kit/toolchain.sha256). A file under a kit's
              toolchain/ whose sha256 that list gives for its path is rust-lang's own published bytes: its e-mail,
              user profile and tailnet matches are the toolchain's (crate authors in cargo, std's doc examples such as
-             /home/xyz and an example of the shared address range), so those checks skip it; the terms and mail ids are
-             still checked.
+             /home/xyz and an example of the shared address range), so those checks skip it. Its term matches (other
+             people's addresses in the licence pages, byte runs in the libraries) don't fail either: bytes identical to
+             a maker's public release can't carry anything of ours. They are counted per file in a NOTE, a tripwire
+             without tokens. The mail ids are still checked.
   --deps     scripts/release/deps.txt, the run-time libraries and notices a kit carries from their makers' releases.
              A file whose name and sha256 a `file` line gives (such as Valve's libphonon.so, where a byte run reads as
-             an e-mail address) is treated as --upstream treats the toolchain's: the terms and mail ids are checked.
+             an e-mail address) is treated as --upstream treats the toolchain's. Nothing we build or generate is ever
+             pinned (pe-app, libopus, THIRD-PARTY-NOTICES.md): those stay fully checked. The two pin lists are part of
+             the publication guard, and a change to either gets a scan change's review (the gate flags them).
   --public   scripts/release/assetscan-public.txt: public stems (each holding '@') that are not ours to hide, each
              with its reason, such as a font designer's address inside an embedded font, or pe-api's component
              names (`Transform@engine`). An e-mail match that starts with one is allowed (a stem written with a
@@ -144,9 +151,22 @@ def main():
         if not os.path.isfile(terms_path):
             die(f"no term file at {terms_path} (give --terms, or --no-terms to scan without)")
         terms = load_terms(terms_path)
-    allowed = set()
+    # --allow: a line is a token, allowed anywhere, or `<file>\t<count>\t<token>`, allowed only in that file (its
+    # path in the kit below the top folder, so one line serves every version and platform) and only exactly <count>
+    # times: a token that is also a real name stays refused everywhere else, and one more of it anywhere fails.
+    allowed, scoped = set(), {}
     if allow_path:
-        allowed = {l.strip().encode() for l in open(allow_path, encoding="utf-8") if l.strip() and not l.startswith("#")}
+        for line in open(allow_path, encoding="utf-8"):
+            line = line.rstrip("\r\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) == 1:
+                allowed.add(line.strip().encode())
+            elif len(parts) == 3 and parts[1].isdigit() and parts[0] and parts[2]:
+                scoped[(parts[0], parts[2].encode())] = int(parts[1])
+            else:
+                die(f"{allow_path}: bad line (a token, or <file> TAB <count> TAB <token>): {line!r}")
 
     upstream = defaultdict(set)
     if upstream_path:
@@ -165,7 +185,10 @@ def main():
             if parts and parts[0] == "file":
                 if len(parts) != 5:
                     die(f"{deps_path}: bad file line: {line.strip()}")
-                deps[parts[3].rsplit("/", 1)[-1]].add(parts[4])
+                # Member "." is a download used whole (a licence file named by its URL): no kit name to key it by,
+                # so it pins nothing here; licence files skip the e-mail check anyway, and stay term-checked.
+                if parts[3] != ".":
+                    deps[parts[3].rsplit("/", 1)[-1]].add(parts[4])
         if not deps:
             die(f"{deps_path} lists no file")
 
@@ -186,14 +209,19 @@ def main():
                     die(f"{public_path}: a stem matches the term file ({label}); remove it from the public list")
     public_hits = Counter()
 
-    failed, notes, files, from_upstream = 0, defaultdict(Counter), 0, 0
+    failed, notes, files, from_upstream, pinned_terms = 0, defaultdict(Counter), 0, 0, Counter()
     for archive in archives:
         for name, data in members(archive):
             files += 1
             base = name.rsplit("/", 1)[-1]
+            inkit = name.split("/", 1)[1] if "/" in name else name
+            ok = lambda text, n: text in allowed or scoped.get((inkit, text)) == n
             hits = []
-            # A file with the bytes its maker published: a kit's toolchain file (--upstream), or a run-time library or
-            # notice from deps.txt (--deps). Only the terms and mail ids apply to it.
+            # A file with the bytes its maker published, downloaded byte for byte: a kit's toolchain file (--upstream),
+            # or a run-time library or notice from deps.txt (--deps). Only the mail ids fail on it: bytes identical to
+            # rust-lang's or Valve's public release can't carry anything of ours (coordinator's ruling (A), with
+            # @fable-reviewer's conditions). Its term matches are counted as a tripwire NOTE, without their tokens.
+            # What we build or generate (pe-app, libopus, THIRD-PARTY-NOTICES.md) is never pinned, so stays checked.
             rel = name.split("/toolchain/", 1)[1] if "/toolchain/" in name else None
             pins = (upstream.get(rel, set()) if rel else set()) | deps.get(base, set())
             ours = not (pins and hashlib.sha256(data).hexdigest() in pins)
@@ -201,7 +229,9 @@ def main():
             for label, rx in terms:
                 found = Counter(token(data, m) for m in rx.finditer(data))
                 for text, n in found.most_common():
-                    if text not in allowed:
+                    if not ours:
+                        pinned_terms[name] += n
+                    elif not ok(text, n):
                         hits.append(f"{label}: {show(text)} x{n}")
             for m in PROFILE.finditer(data) if ours else ():
                 user = m.group(1).strip().decode("utf-8", "replace")
@@ -229,7 +259,7 @@ def main():
                     ms = kept
                 found = Counter(token(data, m) for m in ms)
                 for text, n in found.most_common():
-                    if text not in allowed:
+                    if not ok(text, n):
                         hits.append(f"{label}: {show(text)} x{n}")
             for label, rx in NOTES.items():
                 for m in rx.finditer(data):
@@ -241,6 +271,10 @@ def main():
         print(f"NOTE {label}: {sum(c.values())} matches, {len(c)} distinct; most common:")
         for text, n in c.most_common(8):
             print(f"       {n:5}  {text}")
+    # The tripwire: a pinned file's term matches, per file, with no token. With new pins, a reviewer reads the new
+    # files' matches locally before accepting them.
+    for name, n in sorted(pinned_terms.items()):
+        print(f"NOTE term matches in a maker's pinned file (not a failure): {n} in {name}")
     for stem, n in sorted(public_hits.items()):
         print(f"assetscan: {n} e-mail match(es) hold the public stem {stem} ({os.path.basename(public_path)})")
     if upstream_path or deps_path:
