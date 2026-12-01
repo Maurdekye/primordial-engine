@@ -1396,6 +1396,23 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
     writes them as the components' component-wide rows in place of the old version's.
   - **A voter** whose build declares other modes fails it the way a description mismatch does (`Refused`); there
     is no new reason.
+- **A hand edit of a per-player field** (the user's ruling A, 2026-11-28: "a hand edit of a per-player field changes
+  the editor's own value, sent as their input; 'set default for everyone' is a separate action"; built as
+  @coordinator-opus ruled, with @fable-reviewer's points). A field edit says whose value it sets:
+  `SetFieldIn { id, component, instance, field, value, scope }` (tag 14), and a plain `SetField` means `ByMode`.
+  - `ByMode`: by the field's mode on the object at apply. Decoupled: the editor's own value. Synchronized: the
+    shared value. Desynchronized: refused, since a local value stays in the client and is never sent.
+  - `Mine`: the editor's own value, refused unless the field is decoupled at apply. The inspector and pe-api pass it
+    when they showed a per-player field.
+  - `Everyone`: the shared value, under the object's edit right: "set default for everyone".
+  - The editor's own value is a publish in every respect but the entry's class. Its rights are a publish's (a member,
+    a decoupled field), not the object's edit right. Its place in the agreed order is the next value of the frame's
+    feed counter, which inputs take too, so it sits exactly where the edit applied. It counts against edit limits,
+    not input limits, and the mode is read at apply, so a late edit re-run after a mode change follows the new mode.
+  - Its inverse is `RestoreFeed { id, component, field, member, row }` (tag 15): the editor's own feed row back as it
+    was, or removed. Only `member`'s own entry applies it (`NoPermission` otherwise), so no one sets another's input,
+    and only with a row from no later than now.
+  - `SetRow` writes a whole row as the shared value, as before; a hand edit of one field is a `SetField`.
 - **`SetFieldMode { id, component, field, mode }`** (pe-world `edit.rs`, tag 12) writes or removes an object row.
   The mode is decoupled with a selector, desynchronized (locked), or `None`. `None` removes the object row, so the
   field falls back to its component-wide row. An object can't make one field shared when its component-wide row

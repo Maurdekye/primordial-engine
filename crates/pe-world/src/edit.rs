@@ -185,6 +185,49 @@ pub enum Op {
     /// selector, desynchronized (locked), or `None`, synchronized, which removes the object's row and falls back to
     /// the component-wide one. Under the object's edit right; never on a hand or a player body.
     SetFieldMode { id: Target, component: ComponentId, field: u16, mode: Option<crate::per_player::ModeRow> },
+    /// `SetField` with whose value it sets ([`Scope`]; logic.md 7.4). A plain `SetField` is [`Scope::ByMode`].
+    SetFieldIn { id: Target, component: ComponentId, instance: u16, field: u16, value: Vec<u8>, scope: Scope },
+    /// The inverse of an edit that set a member's own per-player value (logic.md 7.4): `member`'s feed row of the
+    /// field back to `row`, or removed. Only `member`'s own entry applies it, so no one sets another's input.
+    RestoreFeed {
+        id: ObjectId,
+        component: ComponentId,
+        field: u16,
+        member: MemberKey,
+        row: Option<crate::per_player::FeedValue>,
+    },
+}
+
+/// Whose value a field edit sets (logic.md 7.4; the user's ruling A, 2026-11-28: "a hand edit of a per-player field
+/// changes the editor's own value, sent as their input; 'set default for everyone' is a separate action").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// As the field's mode is at apply: the editor's own value where it is decoupled, the shared value where it is
+    /// synchronized, refused where it is desynchronized (a local value, never sent). For callers that don't know modes.
+    ByMode,
+    /// The editor's own value: refused unless the field is decoupled at apply.
+    Mine,
+    /// The shared value every player without one of their own sees, under the object's edit right.
+    Everyone,
+}
+
+impl Scope {
+    fn code(self) -> u8 {
+        match self {
+            Scope::ByMode => 0,
+            Scope::Mine => 1,
+            Scope::Everyone => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Option<Scope> {
+        match c {
+            0 => Some(Scope::ByMode),
+            1 => Some(Scope::Mine),
+            2 => Some(Scope::Everyone),
+            _ => None,
+        }
+    }
 }
 
 impl Op {
@@ -492,6 +535,31 @@ impl Transaction {
                     crate::per_player::encode_mode(&mut b, mode);
                     w.raw(&b);
                 }
+                Op::SetFieldIn { id, component, instance, field, value, scope } => {
+                    w.u8(14);
+                    w.target(*id);
+                    w.u128(component.0);
+                    w.u16(*instance);
+                    w.u16(*field);
+                    w.bytes(value);
+                    w.u8(scope.code());
+                }
+                Op::RestoreFeed { id, component, field, member, row } => {
+                    w.u8(15);
+                    w.id(*id);
+                    w.u128(component.0);
+                    w.u16(*field);
+                    w.raw(&member.0);
+                    match row {
+                        None => w.u8(0),
+                        Some(r) => {
+                            w.u8(1);
+                            w.bytes(&r.value);
+                            w.raw(&r.frame.0.to_le_bytes());
+                            w.u32(r.index);
+                        }
+                    }
+                }
                 Op::BuildFailed { script, version, reason, toolchain, sdk, module } => {
                     w.u8(11);
                     w.raw(script);
@@ -773,6 +841,33 @@ impl<'a> R<'a> {
                     let first = self.u8()?;
                     let mode = crate::per_player::decode_mode(first, || self.arr())?;
                     Op::SetFieldMode { id, component, field, mode }
+                }
+                14 => Op::SetFieldIn {
+                    id: self.target()?,
+                    component: self.component()?,
+                    instance: self.u16()?,
+                    field: self.u16()?,
+                    value: self.bytes()?,
+                    scope: Scope::from_code(self.u8()?)?,
+                },
+                15 => {
+                    let id = self.id()?;
+                    let component = self.component()?;
+                    let field = self.u16()?;
+                    let member = self.key()?;
+                    let row = match self.u8()? {
+                        0 => None,
+                        1 => {
+                            let value = self.bytes()?;
+                            if value.len() > crate::per_player::MAX_VALUE {
+                                return None;
+                            }
+                            let frame = Frame(u64::from_le_bytes(self.arr()?));
+                            Some(crate::per_player::FeedValue { value, frame, index: self.u32()? })
+                        }
+                        _ => return None,
+                    };
+                    Op::RestoreFeed { id, component, field, member, row }
                 }
                 _ => return None,
             });

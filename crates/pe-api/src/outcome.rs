@@ -257,7 +257,9 @@ fn op_object(op: &Op) -> Option<pe_core::ObjectId> {
         | Op::SetRow { id, .. }
         | Op::SetField { id, .. }
         | Op::RemoveRow { id, .. }
+        | Op::SetFieldIn { id, .. }
         | Op::SetFieldMode { id, .. } => id,
+        Op::RestoreFeed { id, .. } => return Some(*id),
         Op::Reparent { id, .. } => id,
         Op::Copy { source, .. } => source,
         Op::Create { parent, .. } => parent,

@@ -94,7 +94,9 @@ fn touched(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSnapsho
             Op::Undelete { id } => t.created.push((*id).into()),
             Op::Delete { id } => t.deleted.extend(at(id)),
             Op::Reparent { id, .. } => t.reparented.extend(at(id)),
-            Op::SetField { id, component, field, .. } | Op::SetFieldMode { id, component, field, .. } => {
+            Op::SetField { id, component, field, .. }
+            | Op::SetFieldIn { id, component, field, .. }
+            | Op::SetFieldMode { id, component, field, .. } => {
                 t.set.extend(at(id).map(|o| (o, field_name(snap, &names, o, *component, Some(*field)))))
             }
             Op::SetRow { id, row } => {
@@ -102,6 +104,9 @@ fn touched(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSnapsho
             }
             Op::RemoveRow { id, component, .. } => {
                 t.set.extend(at(id).map(|o| (o, field_name(snap, &names, o, *component, None))))
+            }
+            Op::RestoreFeed { id, component, field, .. } => {
+                t.set.push(((*id).into(), field_name(snap, &names, (*id).into(), *component, Some(*field))))
             }
             // A script's ops create, delete and move nothing; an activation's re-key reaches watch through S5's
             // `FrameView.activations`, not an entry (@coordinator-opus).
@@ -132,7 +137,9 @@ pub fn touched_ids(tx: Option<&Transaction>, outcome: &WorldOutcome) -> Vec<Obje
             | Op::SetField { id, .. }
             | Op::SetRow { id, .. }
             | Op::RemoveRow { id, .. }
+            | Op::SetFieldIn { id, .. }
             | Op::SetFieldMode { id, .. } => at(id),
+            Op::RestoreFeed { id, .. } => Some((*id).into()),
             Op::Register { .. } | Op::CommitScript { .. } | Op::AttestBuild { .. } | Op::BuildFailed { .. } => None,
         });
     }

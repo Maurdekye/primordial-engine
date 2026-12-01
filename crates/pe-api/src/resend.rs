@@ -266,7 +266,9 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         | Op::SetRow { id: t, .. }
         | Op::SetField { id: t, .. }
         | Op::RemoveRow { id: t, .. }
+        | Op::SetFieldIn { id: t, .. }
         | Op::SetFieldMode { id: t, .. } => tgt(t),
+        Op::RestoreFeed { id: o, .. } => id(o),
         Op::Reparent { id: t, parent, .. } => tgt(t) || tgt(parent),
         Op::Copy { source, parent, .. } => tgt(source) || tgt(parent),
         Op::Undelete { id: o } => id(o),
@@ -305,7 +307,9 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
             | Op::SetRow { id, .. }
             | Op::SetField { id, .. }
             | Op::RemoveRow { id, .. }
+            | Op::SetFieldIn { id, .. }
             | Op::SetFieldMode { id, .. } => *id = m.target(*id),
+            Op::RestoreFeed { .. } => {}
             Op::Reparent { id, parent, .. } => {
                 *id = m.target(*id);
                 *parent = m.target(*parent);

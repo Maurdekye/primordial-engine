@@ -726,8 +726,14 @@ impl World {
             }
             Op::SetField { id, component, instance, field, value } => {
                 let id = self.live(cx, *id)?;
-                let row = self.field_row(id, *component, *instance, *field, value)?;
-                self.write_row(cx, i, id, *component, *instance, &row, false)
+                self.set_field(cx, i, id, *component, *instance, *field, value, crate::edit::Scope::ByMode)
+            }
+            Op::SetFieldIn { id, component, instance, field, value, scope } => {
+                let id = self.live(cx, *id)?;
+                self.set_field(cx, i, id, *component, *instance, *field, value, *scope)
+            }
+            Op::RestoreFeed { id, component, field, member, row } => {
+                self.op_restore_feed(cx, *id, *component, *field, *member, row.as_ref())
             }
             Op::RemoveRow { id, component, instance, tag } => {
                 let id = self.live(cx, *id)?;
@@ -1550,6 +1556,90 @@ impl World {
     /// `SetFieldMode` (logic.md 7.4; @world-model): an eligible field (Q-A4), a selector that reads its
     /// kind, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
     /// decoupled drops the field's published values on the object, since nothing reads them any more.
+    /// `SetField` and `SetFieldIn` (logic.md 7.4; the user's ruling A): a field decoupled on the object takes the value
+    /// as the editor's own published value, with the shared value untouched, unless `scope` is `Everyone`. The editor's
+    /// value is a publish in every respect but the entry's class: its rights are a publish's (a member, a decoupled
+    /// field), not the object's edit right, and its place in the agreed order is the next value of the frame's feed
+    /// counter, which inputs take too.
+    #[allow(clippy::too_many_arguments)]
+    fn set_field(
+        &mut self,
+        cx: &mut Cx,
+        i: u32,
+        id: ObjectId,
+        c: ComponentId,
+        instance: u16,
+        field: u16,
+        value: &[u8],
+        scope: crate::edit::Scope,
+    ) -> Result<(), Reason> {
+        use crate::edit::Scope;
+        use crate::per_player::Mode;
+        let mode = if instance == 0 { self.mode_of(id, c, field).map(|m| m.mode) } else { None };
+        match (scope, mode) {
+            (Scope::Everyone, _) | (Scope::ByMode, None) => {
+                let row = self.field_row(id, c, instance, field, value)?;
+                self.write_row(cx, i, id, c, instance, &row, false)
+            }
+            (Scope::ByMode | Scope::Mine, Some(Mode::Decoupled)) => {
+                let (frame, author) = (cx.frame, cx.author);
+                let index = if self.input_seq.0 == frame { self.input_seq.1 } else { 0 };
+                let key = crate::per_player::FeedKey { object: id, component: c, field, member: author };
+                let prior = self.per_player.feed.get(&key).cloned();
+                self.publish(frame, index, author, id, c, field, value.to_vec())?;
+                self.input_seq = (frame, index.saturating_add(1));
+                cx.undo.push(Op::RestoreFeed { id, component: c, field, member: author, row: prior });
+                Ok(())
+            }
+            // A desynchronized value is local and never sent; `Mine` needs a decoupled field.
+            (Scope::ByMode, Some(Mode::Desynchronized)) | (Scope::Mine, _) => Err(invalid_field(c, u32::from(field))),
+        }
+    }
+
+    /// `RestoreFeed` (logic.md 7.4): the inverse of an edit that set its author's own value. Only that member's entry
+    /// applies it, and only to a row from no later than now, so it can't put a value ahead of the others' in time. A
+    /// field no longer decoupled has no row to restore: nothing changes.
+    fn op_restore_feed(
+        &mut self,
+        cx: &mut Cx,
+        id: ObjectId,
+        c: ComponentId,
+        field: u16,
+        member: MemberKey,
+        row: Option<&crate::per_player::FeedValue>,
+    ) -> Result<(), Reason> {
+        use crate::per_player::{FeedKey, Mode};
+        if member != cx.author {
+            return Err(Reason::NoPermission);
+        }
+        if !self.store.exists(id) {
+            return Err(self.absent(id));
+        }
+        let bad = || invalid_field(c, u32::from(field));
+        if let Some(r) = row {
+            let desc = self.store.registry().get(c).ok_or_else(bad)?;
+            let f = desc.fields().get(field as usize).ok_or_else(bad)?;
+            let len = (f.kind.size() as usize).saturating_mul(f.count as usize);
+            let now = (cx.frame, if self.input_seq.0 == cx.frame { self.input_seq.1 } else { 0 });
+            if r.value.len() != len || (r.frame, r.index) > now {
+                return Err(bad());
+            }
+        }
+        let key = FeedKey { object: id, component: c, field, member };
+        let now = self.per_player.feed.get(&key).cloned();
+        let decoupled = self.mode_of(id, c, field).is_some_and(|m| m.mode == Mode::Decoupled);
+        if now.as_ref() == row || (row.is_some() && !decoupled) {
+            return Ok(());
+        }
+        let t = Arc::make_mut(&mut self.per_player);
+        match row {
+            Some(r) => t.feed.insert(key, r.clone()),
+            None => t.feed.remove(&key),
+        };
+        cx.undo.push(Op::RestoreFeed { id, component: c, field, member, row: now });
+        Ok(())
+    }
+
     fn op_set_field_mode(
         &mut self,
         cx: &mut Cx,

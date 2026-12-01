@@ -552,7 +552,7 @@ impl World {
     /// (not synchronized, not locked), and the value the field's size, valid for its kind as a row write would be. A
     /// later publish of the same field by the same member replaces it, so the frame's last one is what stays.
     #[allow(clippy::too_many_arguments)]
-    fn publish(
+    pub(crate) fn publish(
         &mut self,
         frame: Frame,
         index: u32,

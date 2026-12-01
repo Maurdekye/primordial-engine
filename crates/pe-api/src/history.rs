@@ -105,6 +105,14 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             Op::Delete { id } => format!("deleted {}", obj(id)),
             Op::Reparent { id, parent, .. } => format!("moved {} under {}", obj(id), obj(parent)),
             Op::SetField { id, component, field: f, .. } => format!("set {} on {}", field(*component, *f), obj(id)),
+            Op::SetFieldIn { id, component, field: f, scope, .. } => match scope {
+                pe_world::edit::Scope::Mine => format!("set their own {} on {}", field(*component, *f), obj(id)),
+                pe_world::edit::Scope::Everyone => {
+                    format!("set {} for everyone on {}", field(*component, *f), obj(id))
+                }
+                pe_world::edit::Scope::ByMode => format!("set {} on {}", field(*component, *f), obj(id)),
+            },
+            Op::RestoreFeed { component, field: f, .. } => format!("restored their own {}", field(*component, *f)),
             Op::SetRow { id, row } => match script_of_tag(row.component) {
                 Some(s) => format!("attached {s} to {}", obj(id)),
                 None => format!("set {} on {}", comp(row.component), obj(id)),

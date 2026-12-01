@@ -280,3 +280,81 @@ fn a_hand_edit_of_a_decoupled_field_sets_the_editors_own_value() {
     let row = &f.w.per_player().feed[&k];
     assert_eq!((row.value.clone(), row.frame, row.index), (3.0f32.to_le_bytes().to_vec(), Frame(2), 1));
 }
+
+/// Whose value an edit sets, said outright (`SetFieldIn`): `Everyone` writes the shared value, `Mine` needs a decoupled
+/// field, and a desynchronized field (local, never sent) refuses a `SetField` that goes by mode.
+#[test]
+fn an_edit_may_say_whose_value_it_sets() {
+    use pe_world::edit::Scope;
+    let mut f = fx();
+    let desync = Some(ModeRow { mode: Mode::Desynchronized, selector: Selector::Latest });
+    let modes = vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Latest)), set_mode(LAMP, COLOR, desync)];
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, modes)));
+    let set_in = |field: u16, value: Vec<u8>, scope| Op::SetFieldIn {
+        id: Target::Existing(oid(LAMP)),
+        component: Light::ID,
+        instance: 0,
+        field,
+        value,
+        scope,
+    };
+    let four = || 4.0f32.to_le_bytes().to_vec();
+    assert!(applied(&edit(&mut f.w, 2, &mut f.b, vec![set_in(INTENSITY, four(), Scope::Everyone)])));
+    assert_eq!(f.w.store().get::<Light>(oid(LAMP)).unwrap().intensity, 4.0, "for everyone: the shared value");
+    assert!(f.w.per_player().feed.is_empty());
+    let bad = |r: Reason| matches!(r, Reason::Invalid { .. });
+    assert!(bad(reason(&edit(&mut f.w, 2, &mut f.b, vec![set_in(RANGE, four(), Scope::Mine)]))), "range is shared");
+    let white = [1.0f32; 3].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let by_mode =
+        Op::SetField { id: Target::Existing(oid(LAMP)), component: Light::ID, instance: 0, field: COLOR, value: white };
+    assert!(bad(reason(&edit(&mut f.w, 2, &mut f.b, vec![by_mode]))), "a desynchronized value is never sent");
+    assert!(applied(&edit(&mut f.w, 2, &mut f.b, vec![set_in(INTENSITY, four(), Scope::Mine)])));
+    assert_eq!(f.w.per_player().feed.len(), 1);
+    let t = Transaction::decode(
+        &Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![set_in(INTENSITY, four(), Scope::Mine)],
+            blobs: vec![],
+        }
+        .encode(),
+    );
+    assert!(t.is_some_and(|t| t.ops == vec![set_in(INTENSITY, four(), Scope::Mine)]), "the op round-trips");
+}
+
+/// The inverse of a hand edit restores the editor's own value (@fable-reviewer): applied by the editor it does, and
+/// no one else may apply it, since it would set another member's input.
+#[test]
+fn undoing_a_hand_edit_restores_the_editors_own_value_and_only_the_editor_may() {
+    let mut f = fx();
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Latest))])));
+    assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INTENSITY, &2.0f32.to_le_bytes()))));
+    let set = Op::SetField {
+        id: Target::Existing(oid(LAMP)),
+        component: Light::ID,
+        instance: 0,
+        field: INTENSITY,
+        value: 3.0f32.to_le_bytes().to_vec(),
+    };
+    let inverse = match edit(&mut f.w, 3, &mut f.b, vec![set]) {
+        Outcome::Applied { inverse: Some(b), .. } => Transaction::decode(&b).unwrap(),
+        o => panic!("{o:?}"),
+    };
+    let k = FeedKey { object: oid(LAMP), component: Light::ID, field: INTENSITY, member: f.kb };
+    assert_eq!(f.w.per_player().feed[&k].frame, Frame(3));
+    assert_eq!(reason(&edit(&mut f.w, 4, &mut f.a, inverse.ops.clone())), Reason::NoPermission, "A can't set B's");
+    assert!(applied(&edit(&mut f.w, 4, &mut f.b, inverse.ops)));
+    let row = &f.w.per_player().feed[&k];
+    assert_eq!((row.value.clone(), row.frame, row.index), (2.0f32.to_le_bytes().to_vec(), Frame(2), 0));
+    // A restore can't place a value ahead of now.
+    let ahead = Op::RestoreFeed {
+        id: oid(LAMP),
+        component: Light::ID,
+        field: INTENSITY,
+        member: f.kb,
+        row: Some(pe_world::per_player::FeedValue { value: 9.0f32.to_le_bytes().to_vec(), frame: Frame(99), index: 0 }),
+    };
+    assert!(matches!(reason(&edit(&mut f.w, 5, &mut f.b, vec![ahead])), Reason::Invalid { .. }));
+}
