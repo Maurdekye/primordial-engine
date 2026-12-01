@@ -1114,6 +1114,40 @@ else
   pass=$((pass + 1)); echo "test_gate: ok   workflow-shell-meant-lines (tr's backslash-n and the pwsh block pass)"
 fi
 
+# 27b. The shell GitHub runs a block with is found in every form (@design-reviewer's low on 12e76dab9): a job's
+#      `defaults: run: shell: pwsh`, a step that starts with its run key and names its shell after it, and one that
+#      starts with its shell key. None of those pwsh blocks is parsed as bash, and a step's own `shell: bash` over
+#      the pwsh job default is still checked (here it is fine), so the landing passes.
+new_case; mkdir -p "$R/.github/workflows"
+cat > "$R/.github/workflows/forms.yml" << 'PLANTED'
+name: forms
+on: workflow_dispatch
+jobs:
+  win:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: job default pwsh
+        run: |
+          if ($true) { Write-Output "pwsh by the job default" }
+      - run: |
+          if ($true) { Write-Output "run first, shell after" }
+        shell: pwsh
+      - shell: pwsh
+        run: |
+          if ($true) { Write-Output "shell first" }
+      - name: bash over the job default
+        shell: bash
+        run: |
+          echo fine
+PLANTED
+commit -m "a workflow with pwsh in every form"
+expect workflow-shell-forms pass "forms\.yml:11: run with pwsh, not checked" "forms\.yml:13: run with pwsh, not checked" \
+  "forms\.yml:17: run with pwsh, not checked" "workflow check: [0-9]+ run block\(s\) checked, 3 with another shell; PASS" \
+  "^gate: PASS"
+
 # 26. The hook, through its trampoline: refuses a merge into main that fails, leaves main where it was, refuses
 #     an update-ref, lets a clean merge in, and runs the base's hook and gate when a landing changes both, also
 #     when it comes as a forced update (git gives the hook zeros as the old value). An update that leaves main

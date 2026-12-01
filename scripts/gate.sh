@@ -280,9 +280,11 @@ if [ -n "$bsha" ]; then
     echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
     echo "$coded" | sed 's/^/gate:   /'
   fi
-  # The release's publication guard: the asset scan, its public stems and the two pin lists whose files it trusts.
+  # The release's publication guard: the asset scan, its public stems, the two pin lists whose files it trusts,
+  # kit_toolchain.py (which files are checked against the pins) and release.yml (the flags the scan is given).
   guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
-    scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh)
+    scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh \
+    scripts/friend-kit/kit_toolchain.py .github/workflows/release.yml)
   if [ -n "$guardd" ]; then
     echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
     echo "$guardd" | sed 's/^/gate:   /'
@@ -615,7 +617,8 @@ else
     r=$?
     msg=$(sed 's/^workflow_check: //' "$tmp/workflow.log" | tail -1)
     case $r in
-      0) echo "gate: workflow check: $msg" ;;
+      0) echo "gate: workflow check: $msg"
+         grep ', not checked$' "$tmp/workflow.log" | sed "s|$(native "$x")/||; s|^workflow_check: |gate:   |" ;;
       1) echo "gate: workflow check: FAIL"
          grep '^workflow_check: FAIL' "$tmp/workflow.log" | sed "s|$(native "$x")/||; s|^workflow_check: |gate:   |"
          fail=1 ;;
