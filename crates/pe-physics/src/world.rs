@@ -250,6 +250,12 @@ pub struct PhysicsWorld {
     /// A new generation ([`fresh_gen`]) whenever the bound bodies or the players may have changed
     /// ([`PhysicsWorld::bodies_gen`]).
     pub(crate) bodies_gen: u64,
+    /// The bodies written at the API since the last [`PhysicsWorld::take_written`] (E10's copy-on-write keyframes).
+    /// Local, in no image.
+    pub(crate) written: crate::grouped::Written,
+    /// A new generation ([`fresh_gen`]) whenever a static body may have been added or removed (statics can't move):
+    /// a grouped image is reassembled only onto the statics it was saved with. Local, in no image.
+    pub(crate) statics_gen: u64,
 }
 
 /// The source of [`PhysicsWorld::bodies_gen`]'s values: each is handed out once in the process.
@@ -504,6 +510,8 @@ impl PhysicsWorld {
             poisoned: false,
             couplings: None,
             bodies_gen: fresh_gen(),
+            written: crate::grouped::Written { all: true, ..Default::default() },
+            statics_gen: fresh_gen(),
         })
     }
 
@@ -541,6 +549,7 @@ impl PhysicsWorld {
     /// The Box3D world, for test scenes and tools only; see the type docs.
     #[cfg(feature = "raw")]
     pub fn raw_mut(&mut self) -> &mut World {
+        self.written.all = true;
         &mut self.world
     }
 
@@ -644,6 +653,10 @@ impl PhysicsWorld {
         self.objects.insert(body.index1, id);
         self.bodies_gen = fresh_gen();
         self.key_added(id, body);
+        self.wrote(id);
+        if desc.kind == BodyKind::Static {
+            self.statics_gen = fresh_gen();
+        }
         Ok(())
     }
 
@@ -652,9 +665,13 @@ impl PhysicsWorld {
         self.usable()?;
         let body = self.bodies.remove(&id).ok_or(PhysicsError::NotBound(id))?;
         self.bodies_gen = fresh_gen();
+        self.wrote(id);
         self.contact_caps.remove(&id);
         self.players.remove(&id);
         self.grounds.remove(&id);
+        if body_get_type(&self.world, body) == BodyType::Static {
+            self.statics_gen = fresh_gen();
+        }
         destroy_body(&mut self.world, body);
         // Its couplings' ends are named while it still has its object.
         self.drain_couplings();
@@ -720,6 +737,7 @@ impl PhysicsWorld {
     /// the two orders; it changes every result. Not in the image or the transfer.
     pub fn set_canonical_rules(&mut self, on: bool) {
         self.world.canonical_contact_order = on;
+        self.written.all = true;
         if on {
             self.set_canonical_keys();
         }
@@ -827,6 +845,7 @@ impl PhysicsWorld {
     pub fn push(&mut self, id: ObjectId, push: Push) -> Result<(), PhysicsError> {
         self.usable()?;
         let body = self.body(id)?;
+        self.wrote(id);
         let w = &mut self.world;
         match push {
             Push::Impulse(i) => {
@@ -862,6 +881,28 @@ impl PhysicsWorld {
     // ---------------------------------------------------------------------------------------
     // Carried state and targets (P2-3: a touch entry's resulting body state, hands)
     // ---------------------------------------------------------------------------------------
+
+    /// Marks `id` written ([`crate::grouped::Written`]).
+    pub(crate) fn wrote(&mut self, id: ObjectId) {
+        if !self.written.all {
+            self.written.ids.insert(id);
+        }
+    }
+
+    /// Marks both ends of the joint in Box3D slot `joint` written (a static end marks nothing that matters).
+    pub(crate) fn wrote_joint(&mut self, joint: i32) {
+        let ends = self.world.joints[joint as usize].edges.map(|e| e.body_id);
+        for b in ends {
+            if let Some(&id) = self.objects.get(&(b + 1)) {
+                self.wrote(id);
+            }
+        }
+    }
+
+    /// The bodies written since the last call ([`crate::grouped::Written`]), and the marks cleared.
+    pub fn take_written(&mut self) -> crate::grouped::Written {
+        std::mem::take(&mut self.written)
+    }
 
     /// A bound kinematic or dynamic body, for a setter.
     fn moving_body(&self, id: ObjectId) -> Result<BodyId, PhysicsError> {
@@ -909,6 +950,7 @@ impl PhysicsWorld {
         body_set_angular_velocity(w, body, vec3(angular));
         body_set_awake(w, body, true);
         body_reset_history(w, body);
+        self.wrote(id);
         Ok(())
     }
 
@@ -920,6 +962,7 @@ impl PhysicsWorld {
         let body = self.moving_body(id)?;
         let q = exact_rotation(&pose)?;
         body_set_transform(&mut self.world, body, pos(pose.position), q);
+        self.wrote(id);
         Ok(())
     }
 
@@ -932,6 +975,7 @@ impl PhysicsWorld {
         bounded(&angular, MAX_SPEED, "angular velocity")?;
         body_set_linear_velocity(&mut self.world, body, vec3(linear));
         body_set_angular_velocity(&mut self.world, body, vec3(angular));
+        self.wrote(id);
         Ok(())
     }
 
@@ -949,6 +993,7 @@ impl PhysicsWorld {
         }
         let target = BoxWorldTransform { p: pos(target.position), q: quat(rotation) };
         body_set_target_transform(&mut self.world, body, target, dt, wake);
+        self.wrote(id);
         Ok(())
     }
 
@@ -1063,6 +1108,7 @@ impl PhysicsWorld {
         self.joints.insert(key, JointEntry { id, kind });
         // Under the rules, the joint's key orders it among joints between the same two bodies (L0).
         self.world.joints[(id.index1 - 1) as usize].canonical_key = key.0;
+        self.wrote_joint(id.index1 - 1);
         self.drain_couplings();
         Ok(())
     }
@@ -1107,12 +1153,14 @@ impl PhysicsWorld {
         motor_joint_set_linear_velocity(&mut self.world, joint.id, vec3(linear));
         motor_joint_set_angular_velocity(&mut self.world, joint.id, vec3(angular));
         joint_wake_bodies(&mut self.world, joint.id);
+        self.wrote_joint(joint.id.index1 - 1);
         Ok(())
     }
 
     pub fn remove_joint(&mut self, key: JointKey) -> Result<(), PhysicsError> {
         self.usable()?;
         let joint = self.joints.remove(&key).ok_or(PhysicsError::UnknownJoint(key.0))?;
+        self.wrote_joint(joint.id.index1 - 1);
         destroy_joint(&mut self.world, joint.id, true);
         self.drain_couplings();
         Ok(())
@@ -1194,6 +1242,7 @@ impl PhysicsWorld {
         }
         for &(id, _, frame) in &moved {
             joint_set_local_frame_a(&mut self.world, id, frame);
+            self.wrote_joint(id.index1 - 1);
         }
         self.world.swept_iteration_budget = self.config.swept_budget;
         // Under the canonical rules every shape and joint needs its key. Every add keys what it adds, and every restore

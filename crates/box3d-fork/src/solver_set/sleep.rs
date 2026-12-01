@@ -51,6 +51,7 @@ pub fn try_sleep_island(world: &mut World, island_id: i32) {
         let sleep_set = &mut world.solver_sets[sleep_set_id as usize];
         *sleep_set = SolverSet::default();
         sleep_set.set_index = sleep_set_id;
+        sleep_set.slept_at = world.step_index;
         sleep_set.body_sims.reserve(body_capacity);
         sleep_set.contact_indices.reserve(contact_capacity);
         sleep_set.joint_sims.reserve(joint_capacity);

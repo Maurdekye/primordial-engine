@@ -94,6 +94,35 @@ pub struct GroupImage {
     pub step_index: u64,
 }
 
+impl GroupImage {
+    /// Its size in memory, in bytes: every record, the vectors they own (shapes, materials, manifolds, a mesh
+    /// contact's triangle cache, islands' member lists) and names. Hull and mesh data are shared with the world and
+    /// not counted.
+    pub fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        let shape = |s: &GroupShape| {
+            size_of::<GroupShape>()
+                + s.name.len()
+                + s.shape.materials.len() * size_of::<crate::geometry::types::SurfaceMaterial>()
+        };
+        let body = |b: &GroupBody| size_of::<GroupBody>() + b.name.len() + b.shapes.iter().map(shape).sum::<usize>();
+        let contact = |c: &GroupContact| {
+            let mesh = match &c.contact.geometry {
+                crate::contact::ContactGeometry::Mesh(m) => {
+                    m.triangle_cache.len() * size_of::<crate::contact::TriangleCache>()
+                }
+                crate::contact::ContactGeometry::Convex(_) => 0,
+            };
+            size_of::<GroupContact>() + c.contact.manifolds.len() * size_of::<crate::manifold::Manifold>() + mesh
+        };
+        size_of::<GroupImage>()
+            + self.bodies.iter().map(body).sum::<usize>()
+            + self.contacts.iter().map(contact).sum::<usize>()
+            + self.joints.len() * size_of::<GroupJoint>()
+            + self.islands.iter().map(|i| size_of::<GroupIsland>() + i.bodies.len() * size_of::<usize>()).sum::<usize>()
+    }
+}
+
 /// Why a group can't be saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupError {

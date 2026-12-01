@@ -197,6 +197,7 @@ pub fn des_solver_set(r: &mut SnapReader<'_>) -> SolverSet {
         contact_indices,
         island_sims,
         set_index,
+        slept_at: 0,
     }
 }
 

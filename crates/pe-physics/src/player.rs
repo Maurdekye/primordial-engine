@@ -479,6 +479,7 @@ impl PhysicsWorld {
         self.players.insert(id, PlayerState::default());
         self.bodies_gen = crate::world::fresh_gen();
         self.key_added(id, body);
+        self.wrote(id);
         Ok(())
     }
 
@@ -526,6 +527,7 @@ impl PhysicsWorld {
         // and its replay after a restore report the same).
         self.grounds.remove(&id);
         self.usable()?;
+        self.wrote(id);
         params.validate()?;
         input.validate()?;
         if !(1.0e-3..=1.0).contains(&dt) {
@@ -577,6 +579,9 @@ impl PhysicsWorld {
             let weight = Vec3 { x: 0.0, y: -params.mass * params.gravity, z: 0.0 };
             body_apply_force(&mut self.world, p.body, weight, p.point, true);
             stood_on = self.objects.get(&p.body.index1).copied();
+            if let Some(on) = stood_on {
+                self.wrote(on);
+            }
         }
         match stood_on {
             Some(object) => self.grounds.insert(id, object),
@@ -833,6 +838,7 @@ impl PhysicsWorld {
             let impulse = min_float(body_get_mass(&self.world, body) * speed, params.max_shove_impulse);
             if impulse > 0.0 {
                 body_apply_linear_impulse(&mut self.world, body, mul_sv(impulse, away), point, true);
+                self.wrote(object);
             }
         }
     }

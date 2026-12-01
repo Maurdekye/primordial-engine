@@ -31,9 +31,44 @@ pub struct BodyGroup {
 }
 
 impl BodyGroup {
+    /// Its size in memory, in bytes ([`GroupImage::bytes`] and the object tables).
+    pub fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<BodyGroup>() - size_of::<GroupImage>()
+            + (self.objects.len() + self.statics.len()) * size_of::<ObjectId>()
+            + self.joints.len() * size_of::<(JointKey, JointKind)>()
+            + self.players.len() * size_of::<(ObjectId, PlayerState)>()
+            + self.image.bytes()
+    }
+
     /// How many contacts (touching or not) and joints the group holds.
     pub fn sizes(&self) -> (usize, usize) {
         (self.image.contacts.len(), self.image.joints.len())
+    }
+
+    /// The image's content for comparing two saves of one group: all but the saving world's step and the links of
+    /// contact and joint edges on outside static bodies (their lists change with other groups' contacts and joints,
+    /// and `insert_group` rewires them).
+    #[cfg(debug_assertions)]
+    pub(crate) fn content(&self) -> String {
+        use box3d_rust::group::GroupRef;
+        let mut g = self.clone();
+        g.image.step_index = 0;
+        for c in &mut g.image.contacts {
+            for (edge, side) in c.contact.edges.iter_mut().zip([c.a.0, c.b.0]) {
+                if matches!(side, GroupRef::Static(_)) {
+                    (edge.prev_key, edge.next_key) = (-1, -1);
+                }
+            }
+        }
+        for j in &mut g.image.joints {
+            for (edge, side) in j.joint.edges.iter_mut().zip([j.a, j.b]) {
+                if matches!(side, GroupRef::Static(_)) {
+                    (edge.prev_key, edge.next_key) = (-1, -1);
+                }
+            }
+        }
+        format!("{g:?}")
     }
 }
 
@@ -126,6 +161,7 @@ impl PhysicsWorld {
             self.bodies.insert(id, body);
             self.objects.insert(body.index1, id);
             self.key_shapes(id, body);
+            self.wrote(id);
         }
         self.players.extend(group.players.iter().copied());
         // New bound bodies: the hand sync's stale-body pass may not reuse an earlier clean pass (`bodies_gen`).
