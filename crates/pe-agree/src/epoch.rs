@@ -29,7 +29,8 @@ pub const MAX_CERT_BLOCKS: usize = 64;
 pub struct EpochStart {
     /// The epoch that ended at E: the one the joiner's invite pins.
     pub epoch: u64,
-    /// E, then its certified descendants in `epoch`, oldest first, each with a certificate of it.
+    /// E, then its certified descendants in `epoch` up to the first block whose parent is in the very previous view
+    /// (the shortest such chain), oldest first, each with a certificate of it.
     pub chain: Vec<(Block, Qc)>,
     /// The next epoch's members, sorted, distinct.
     pub members: Vec<MemberKey>,

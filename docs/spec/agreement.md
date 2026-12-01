@@ -1026,8 +1026,9 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   - **E is the first cut with any effective change**, a `Leave` or an `Admit`; the next epoch's members are the old
     ones less the leavers plus the admitted keys. `LastMember` counts the admits made effective before the `Leave`.
   - **The joiner's start** (crates/pe-agree/src/epoch.rs). When E is final at a member, it records the next epoch's
-    start (`Node::epoch_start`): the epoch certificate (E and its certified descendants up to the highest certified
-    block, each with a quorum certificate of it), the next epoch's members and `GovState`, the head entries E names
+    start (`Node::epoch_start`): the epoch certificate (E and its certified descendants up to the first block whose
+    parent is in the very previous view, the shortest such chain, each with a quorum certificate of it; built upward
+    from E, so a member whose core went far past E before it switched still has one), the next epoch's members and `GovState`, the head entries E names
     and each chain's highest final stamp. The inviter's app sends it to the joiner after E is final (app.md 4, `JoinStart`); the joiner starts with
     `Node::join`, which checks the certificate against the epoch its invite pins: every certificate has a quorum of
     that epoch's members signing under its domain, the blocks chain, every block above E is a suffix cut, and some

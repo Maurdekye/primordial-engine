@@ -737,10 +737,10 @@ impl Core {
         self.shared_cuts.get()
     }
 
-    /// The certified chain from block `to` up to the highest certified block, oldest first, each block with a
-    /// certificate of it: the highest certificate for the top, and each child's `parent_qc` below it. `None` if the
-    /// highest certified block doesn't descend from `to` within [`crate::epoch::MAX_CERT_BLOCKS`] blocks this member
-    /// still holds. An epoch certificate (crate::epoch).
+    /// The shortest certified chain from block `to` up to a block that is final under the two-chain rule, oldest first,
+    /// each block with a certificate of it: `to`, then its certified descendants up to the first block whose parent is
+    /// in the very previous view (that parent is then final, and `to` with it). `None` if this member holds no such
+    /// chain within [`crate::epoch::MAX_CERT_BLOCKS`] blocks. An epoch certificate (crate::epoch).
     pub fn certified_chain(&self, to: BlockId) -> Option<Vec<(Block, Qc)>> {
         let (proposals, top) = self.certified_proposals(to)?;
         Some(crate::epoch::chain_of(&proposals, &top))
@@ -749,23 +749,62 @@ impl Core {
     /// The same chain as [`Core::certified_chain`], as the blocks' proposals (each carries its parent's certificate)
     /// and the top's certificate: what a member that missed the epoch's reconfiguring cut takes in
     /// ([`Core::adopt`]).
+    ///
+    /// Built upward from `to`, over the bodies held (live and committed), breadth first, so it is the shortest. It used
+    /// to walk down from the highest certificate, which failed once the core had gone more than `MAX_CERT_BLOCKS`
+    /// blocks past `to` (a member whose finality lagged its core when it switched epochs) or when the highest
+    /// certified body wasn't held: such a member had no start record to give a joiner (finding A).
     pub fn certified_proposals(&self, to: BlockId) -> Option<(Vec<Proposal>, Qc)> {
-        let mut out = Vec::new();
-        let top = self.high_qc.clone();
-        let mut id = top.block;
-        loop {
-            let p = self.blocks.get(&id).map(|s| &s.proposal).or_else(|| self.history_bodies.get(&id))?;
-            out.push(p.clone());
-            if id == to {
-                break;
+        let bodies = || self.blocks.values().map(|s| &s.proposal).chain(self.history_bodies.values());
+        let body = |id: &BlockId| self.blocks.get(id).map(|s| &s.proposal).or_else(|| self.history_bodies.get(id));
+        let mut children: BTreeMap<BlockId, Vec<&Proposal>> = BTreeMap::new();
+        for p in bodies() {
+            children.entry(p.block.parent).or_default().push(p);
+        }
+        // A certificate of `id`: held, the highest one, or carried by a child held.
+        let qc_of = |id: &BlockId| {
+            self.certs
+                .get(id)
+                .or_else(|| (self.high_qc.block == *id).then_some(&self.high_qc))
+                .or_else(|| children.get(id).and_then(|c| c.iter().map(|p| &p.parent_qc).find(|q| q.block == *id)))
+                .cloned()
+        };
+        let root = body(&to)?;
+        // Breadth first over certified children; `from` links each block reached to its parent in the walk.
+        let mut from: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+        let mut level = vec![root];
+        for _ in 1..crate::epoch::MAX_CERT_BLOCKS {
+            let mut next = Vec::new();
+            for p in level {
+                let pid = p.block.id();
+                for c in children.get(&pid).into_iter().flatten() {
+                    let cid = c.block.id();
+                    if from.contains_key(&cid) || c.block.view <= p.block.view || qc_of(&cid).is_none() {
+                        continue;
+                    }
+                    from.insert(cid, pid);
+                    if c.block.view == p.block.view + 1 {
+                        // `p` is final; the chain ends at `c`, with `c`'s certificate on top.
+                        let top = qc_of(&cid)?;
+                        let mut out = vec![(*c).clone()];
+                        let mut id = pid;
+                        while id != to {
+                            out.push(body(&id)?.clone());
+                            id = *from.get(&id)?;
+                        }
+                        out.push(root.clone());
+                        out.reverse();
+                        return Some((out, top));
+                    }
+                    next.push(*c);
+                }
             }
-            if out.len() >= crate::epoch::MAX_CERT_BLOCKS {
+            if next.is_empty() {
                 return None;
             }
-            id = p.block.parent;
+            level = next;
         }
-        out.reverse();
-        Some((out, top))
+        None
     }
 
     /// The proposals of the recently committed blocks (at most [`HEADER_HISTORY`]), which this member serves to
