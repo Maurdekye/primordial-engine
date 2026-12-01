@@ -2633,16 +2633,21 @@ mod tests {
 
     /// A opens alone over real UDP on loopback, with pe-api's ports, and commits a script (its archive real, its module
     /// made up, so it stays pending or runs nothing); then B joins from a cut with `builds`. A's simulation, its console,
-    /// B's join's outcome and B's key.
-    fn scripted_join(builds: StubBuilds) -> (Sim, Vec<String>, Result<CutJoin, NetError>, MemberKey) {
+    /// B's join's outcome and B's key. A's simulation stands still for `stall` once B's reply is pasted, as a test
+    /// starved of the processor under load does.
+    fn scripted_join(builds: StubBuilds, stall: Duration) -> (Sim, Vec<String>, Result<CutJoin, NetError>, MemberKey) {
         use crate::api::{Facts, Ports};
         use crate::join::T_JOIN;
         use pe_api::queue::Submission;
         use pe_world::edit::{Actor, AssetTarget, Op, Transaction};
         use pe_world::script::{pack_source, tag_desc};
         let host = crate::clock::shared();
-        let a = Endpoint::bind([23; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
-        let mut b = Endpoint::bind([24; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
+        // Neither side closes B's dial for want of a decision while A stands still: a close A reads only after its
+        // welcome fails the join (`Inviter::on_link_down`), which isn't what this test is about.
+        let undecided = |c: &mut Config| c.t_welcome = Duration::from_secs(60);
+        let a = Endpoint::bind_with([23; 32], loopback(), Vec::new(), true, host.clone(), None, undecided).unwrap();
+        let mut b =
+            Endpoint::bind_with([24; 32], loopback(), Vec::new(), false, host.clone(), None, undecided).unwrap();
         let p = OpenParams { epoch_lead: Duration::ZERO, ..params() };
         let Opened { session: s, invite, replies, .. } =
             a.open_alone(&p, Duration::from_secs(600), T_JOIN, runner()).expect("A opens alone");
@@ -2696,6 +2701,7 @@ mod tests {
             )
         });
         replies.send(reply).unwrap();
+        std::thread::sleep(stall);
         let ended = run_until(&mut sim, &host, &mut notices, Duration::from_secs(30), |_| joiner.is_finished());
         assert!(ended, "B's join didn't end: A {:?}, A's console {notices:?}", sim.stats());
         // A little more of A, so its console has the join's end.
@@ -2706,13 +2712,18 @@ mod tests {
     /// A world with a script (joiner archives piece 2, app.md 4): B is sent the script and builds it before its
     /// `JoinReady`, then joins at E as into any world; A's console said B was building. A build that fails refuses B
     /// before any `Admit`: B's error names the script and the failure, and A's console says B's machine couldn't build
-    /// it.
+    /// it. The second join stalls A past B's old 20 s wait for its welcome, so the waits hold when the machine is
+    /// loaded.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only, as a two-machine run (@coordinator-opus): run with --release")]
     fn a_joiner_builds_a_scripted_world_s_script_before_its_admit_or_is_refused_naming_it() {
+        // Past B's old 20 s wait for its welcome and clock: under load a test can stand still this long (pe-app's full
+        // release `--lib` run on a loaded machine once ended B's join before its build).
+        const STALL: Duration = Duration::from_secs(21);
         use crate::join::{building, couldnt_build, couldnt_join};
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (sim, notices, joined, me_b) = scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) });
+        let (sim, notices, joined, me_b) =
+            scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) }, Duration::ZERO);
         let cj = joined.expect("B starts agreement at E");
         let label = seen.lock().unwrap().clone();
         assert_eq!(label.len(), 1, "B built the one script: {label:?}");
@@ -2723,8 +2734,10 @@ mod tests {
 
         let fail = PrebuildFail { reason: "Compile".into(), detail: "error[E0425]: cannot find value `x`".into() };
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (sim, notices, joined, me_b) = scripted_join(StubBuilds { seen: seen.clone(), outcome: Err(fail) });
-        let label = seen.lock().unwrap()[0].clone();
+        let (sim, notices, joined, me_b) = scripted_join(StubBuilds { seen: seen.clone(), outcome: Err(fail) }, STALL);
+        let Some(label) = seen.lock().unwrap().first().cloned() else {
+            panic!("B never reached its build: {:?}; A's console {notices:?}", joined.map(|_| ()))
+        };
         match joined {
             Err(NetError::CantBuild(why)) => {
                 assert!(why.contains(&label) && why.contains("Compile") && why.contains("E0425"), "{why}")
