@@ -7842,7 +7842,7 @@ pub(crate) mod tests {
         assert!(advice >= stop + 30 * hz - hz && advice < resume, "advice at {} s", secs(Some(advice)).unwrap());
         let cleared = cleared_at.expect("the line didn't come down after B resumed");
         assert!(cleared >= resume && cleared <= resume + 2 * hz, "cleared at {} s", secs(Some(cleared)).unwrap());
-        let player = crate::leave::player(b);
+        let player = crate::leave::capitalized(crate::leave::player(b));
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains(&player) && lines[0].ends_with("isn't responding."), "{lines:?}");
         assert!(lines[1].contains(&player) && lines[1].contains("is responding again, after"), "{lines:?}");

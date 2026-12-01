@@ -533,3 +533,26 @@ fn at_2_the_bound_stays_5_s_while_the_other_member_is_down() {
     assert!(frames >= bound, "29 s down: {frames} of {bound}");
     assert_eq!(s.nodes[0].members(), keys_of(&s, &[0, 1]));
 }
+
+#[test]
+fn an_old_entry_of_a_frozen_member_fetched_late_doesnt_end_its_silence() {
+    // @world-chunks' case: member 2's sends to member 0 are lost from 0.5 s while it keeps playing to member 1, and
+    // it goes down at 1 s. Member 0 then gets its 0.5-1 s entries late, through member 1 (they become final at member
+    // 0, so it fetched them). They move member 0's clock for member 2 only to their own stamps, so at 6.5 s member 0
+    // still reads it past the bound.
+    let mut s = sim(3, 501, f64::INFINITY);
+    s.link_down = Some((2, 0, 500, i64::MAX));
+    s.down_from[2] = 1_000;
+    s.run(6_500);
+    // One entry every 50 ms from 50 ms (`every_ms`): those at 550-1000 ms are the 11th to the 20th.
+    let late: Vec<EntryRef> = s.submitted[2].iter().skip(10).take(10).copied().collect();
+    let below = present(&s);
+    assert!(
+        late.iter().any(|id| s.is_final(0, *id, below)),
+        "member 0 never got member 2's 0.5-1 s entries ({} of them)",
+        late.len()
+    );
+    let (frames, bound) = not_heard(&s, 0, 2);
+    assert!(frames >= bound, "a late old entry moved member 0's clock for member 2: {frames} of {bound}");
+    assert!(frames >= 5 * 60, "member 2 last acted about 1 s in: {frames} frames at 6.5 s");
+}

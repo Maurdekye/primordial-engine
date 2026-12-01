@@ -4254,6 +4254,10 @@ impl Node {
     /// (within [`SILENCE_VIEWS`] of this member's), so `voter`'s silence clock moves to the present. A replayed old
     /// vote, relayed by anyone, moves nothing ("Silent members").
     fn heard_vote(&mut self, voter: MemberKey, view: u64) {
+        // `acting` (S3 v1.20): a vote or timeout in this view or the one before moves it to the present, a relayed
+        // duplicate included. While views move on that is bounded by a view, and the bound is at least two view
+        // timeouts, so it can't hide a frozen member. Only something re-delivering k's last vote again and again within
+        // a stuck view could, and nothing does (@world-chunks' Low on f96bf00d).
         if let Some(p) = self.present
             && view.saturating_add(1) >= self.core.view()
         {
