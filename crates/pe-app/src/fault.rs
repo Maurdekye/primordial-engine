@@ -267,6 +267,7 @@ fn target(w: &PeWorld) -> Option<(ObjectId, Shape)> {
 /// pe-replica's `PeWorld` with this machine's injected fault, if one is armed. Every call but `end_frame` is
 /// `PeWorld`'s own, the trait's defaulted ones included, and `end_frame` is too when no fault is armed or it is
 /// another frame.
+#[derive(Clone)]
 pub struct FaultWorld {
     inner: PeWorld,
     fault: Option<Arc<Fault>>,

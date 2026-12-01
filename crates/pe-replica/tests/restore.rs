@@ -58,6 +58,9 @@ struct Source {
     voids: BTreeMap<pe_seams::EntryRef, pe_seams::agree::VoidReason>,
     /// The first frame it keeps (S3 v1.2): 0 unless a test trims.
     kept: Frame,
+    /// Below this it has no entries at all, whatever it promised (`keep_from`): a source that broke its promise, as
+    /// pe-agree's time cap on kept entries (keep_s) does for a member dark longer than it. 0 unless a test drops.
+    gone: Frame,
 }
 
 impl Source {
@@ -75,6 +78,9 @@ impl EntrySource for Source {
         None
     }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        if frame < self.gone {
+            return None;
+        }
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
@@ -780,6 +786,118 @@ fn a_swap_installs_the_copy_and_the_live_line_is_the_oracle_s() {
     let next = (present + 2) / 8 * 8;
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the live root at {next}");
     assert_eq!(live.faults(), faults);
+}
+
+/// P2-1's red in pe-app (2026-12-01), at the replica: a late push and the horizon its own arrival raised come in one
+/// advance, the horizon far past the push. The replica reads the change before it moves the horizon, so its tail
+/// stays at or below the push, and the push is re-run, not counted as a change below the tail; the job reads every
+/// frame it needs (none fails as not kept). The live line ends the oracle's.
+/// Before the fix the tail went past the push at once, and the push was a fault, never re-run.
+#[test]
+fn a_late_push_and_the_horizon_its_arrival_raised_in_one_advance_are_re_run() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(59), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let faults = live.faults();
+    assert!(s.tail.is_some_and(|t| t <= Frame(59)), "the tail before: {:?}", s.tail);
+    s.add(late.expect("held back"));
+    s.horizon = Some(Frame(150));
+    let mut present = 160;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        if present == 162 {
+            assert!(s.tail.is_some_and(|t| t <= Frame(60)), "the tail as the push comes: {:?}", s.tail);
+        }
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.swaps, counts.no_base, counts.failed), (1, 1, 0, 0), "{counts:?}");
+    assert_eq!(live.faults(), faults, "the push isn't a change below the tail");
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
+}
+
+/// P2-1's red in pe-app (2026-12-01), the freeze at 204, at the replica: a swap whose T is the floor (pe-app's floor
+/// runs within the swap window of the present) makes the ring's key at the floor the installed state's, with the
+/// copy's vector, so the live and held vectors there are equal and the cut's heads read as both lines'. Before the
+/// fix that took the live line's path, which at or above T is `Pending` (no line without the late push runs there),
+/// for good: no cut went final again. Now such a cut is rooted from T's held state (C1), and every cut from the floor
+/// to well past T goes final, each with the oracle's root.
+#[test]
+fn after_a_swap_a_cut_at_or_above_t_goes_final() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    // The present waits at the floor until the job reaches it, so the swap's T is the floor: the ring's key there is
+    // then the installed state's, with the copy's vector, the same as the fold's (as in pe-app, whose floor runs
+    // within the swap window of the present).
+    let mut present = 160;
+    for _ in 0..200 {
+        if live.reruns().swaps > 0 {
+            break;
+        }
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("a swap frame");
+    assert_eq!(t, live.floor_frame(), "the swap at the floor");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    // Finalize every cut from the floor on, one at a time, up to well past T: each is rooted and agreed.
+    let mut height = 1000;
+    let mut g = live.floor_frame().0 + K;
+    while g <= t.0 + 4 * K {
+        // At least one advance after each finalize, as each tick has: a final cut at or above T re-bases the live line
+        // on the floor, which the next advance steps back up to the present.
+        loop {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            if present >= g + 2 {
+                break;
+            }
+        }
+        oracle.advance(Frame(present), &mut all);
+        height += 1;
+        let cut = cut_at(&s, height, g);
+        let root = live.root_at_cut(&cut, &mut s);
+        assert_eq!(root.ok(), oracle.grid_root(Frame(g)), "my root at {g} (T {t:?}): {root:?}");
+        let fc = FinalCut { cut, root: root.expect("a root"), voters: vec![] };
+        assert_eq!(live.finalize(&fc, &mut s), Finalized::Agreed, "the cut at {g} (T {t:?}) goes final");
+        g += K;
+    }
+    assert_eq!(live.floor_frame(), Frame(g - K));
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
+}
+
+/// P2-1's red in pe-app (2026-12-01), the dark member stuck at 156, at the replica: a late push arrives after the
+/// source has lost frames its re-run needs (pe-agree's keep_s cap, a member dark longer than it). The re-run can't
+/// start, and the cuts that hold the push go to rung 2 (`Damaged`), rather than waiting for good. An import would end
+/// the repair.
+#[test]
+fn a_re_run_that_can_t_start_sends_the_cuts_holding_the_push_to_repair() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.gone = Frame(120);
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    while live.reruns().no_base == 0 && present < 240 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.no_base), (0, 1), "{counts:?}");
+    present += 8;
+    live.advance(Frame(present), &mut s);
+    let g = (present - 2) / K * K;
+    let cut = cut_at(&s, 1000, g);
+    assert_eq!(live.root_at_cut(&cut, &mut s), Err(RootError::Damaged), "the cut at {g} holds the push");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    let root = oracle.grid_root(Frame(g)).expect("the oracle's root");
+    assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Damaged, "to rung 2");
 }
 
 /// P4 item 0 (@engine-architect): the author's own push, stamped at 60, is stepped on time; the final

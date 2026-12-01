@@ -32,7 +32,7 @@ pub fn open_new(
     let config = crate::genesis::replica_config(&crate::genesis::settings(), rate, clock);
     let replica =
         ReplicaImpl::new(FaultWorld::armed(PeWorld::new(world, DomainId(0))), config).map_err(|e| format!("{e:?}"))?;
-    Ok(Box::new(probed(replica.with_runner(runner))))
+    Ok(Box::new(probed(with_reruns(replica.with_runner(runner)))))
 }
 
 /// The replay costs' probe (pe_replica::costs) this process gives every replica it opens, once [`arm_cost_probe`]
@@ -48,6 +48,17 @@ pub fn arm_cost_probe() -> CostProbe {
 /// This process's replay-cost probe, if armed.
 pub fn cost_probe() -> Option<CostProbe> {
     COST_PROBE.get().cloned()
+}
+
+/// How near the present a late entry's re-run is swapped in, in frames (pe-replica's `with_swaps`, replica.md P4):
+/// the job parks at the first cut-grid frame within this of the present [I: the tests' 15, a quarter second at 60 Hz].
+pub const SWAP_WITHIN: u64 = 15;
+
+/// A replica over this machine's world with late entries re-run on a thread of their own and swapped in (v0.1.3 part
+/// 1; pe-replica P3-P6), as every session's is: without it a change below the floor is a fault, and members diverge
+/// or stop finalizing after a dark spell (P2-1's red, `sim::tests`).
+pub fn with_reruns(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
+    replica.with_reruns().with_swaps(SWAP_WITHIN)
 }
 
 /// `replica`, measuring into this process's replay-cost probe if one is armed.
@@ -123,6 +134,8 @@ pub(crate) fn ball_pit_replica_with(
 
 /// [`ball_pit_replica`] with its replica configuration changed by `tune` before the replica is made: the E1 harness's
 /// knobs (physics workers, keyframe policy, `reuse_live`; crate::resolve_cost). No fault and no process probe.
+/// Unlike every session's replica it runs without re-runs ([`with_reruns`]): E1 measures inline rollback and replay,
+/// and no late entry below its floor arrives in it, so its numbers are the inline path's, not a re-run job's.
 #[cfg(test)]
 pub(crate) fn ball_pit_replica_tuned(
     mut world: World,
@@ -177,5 +190,5 @@ pub(crate) fn ball_pit_replica_over(
     let mut config = crate::genesis::replica_config(&crate::genesis::settings(), rate, clock);
     config.local = Some(me);
     let replica = ReplicaImpl::new(wrap(PeWorld::new(world, DomainId(0))), config).map_err(|e| format!("{e:?}"))?;
-    Ok(probed(replica.with_runner(runner)))
+    Ok(probed(with_reruns(replica.with_runner(runner))))
 }

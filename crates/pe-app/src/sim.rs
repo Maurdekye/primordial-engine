@@ -7951,16 +7951,16 @@ pub(crate) mod tests {
     /// most). The gate for P2-1 with pe-app's re-runs (@coordinator-opus, after @fable-reviewer): every member
     /// finalizes to the present with no divergence.
     ///
-    /// Red at P2-1 [V, release, measured on 87c0122e2]. Its late entries reach the replica, which pe-app runs without
-    /// re-runs (`with_reruns` is not called; `FaultWorld` isn't `Clone`), so a change below the replica's floor counts
-    /// a fault and isn't acted on. With 0.5 s dark, each member diverges once at the cut after the window (all three
-    /// take the same root there, not the one they voted for it), with 2 failed rungs each; finality goes on. With 8 s
-    /// dark the same: every member reaches frame 1182, each diverged once with 2 failed rungs. On P2-1's
-    /// base df07ac88c (late entries void as `Late`) there's no divergence. With `with_reruns().with_swaps(15)` forced
-    /// on (FaultWorld made `Clone`, not committed), there's no divergence but every member's published final frame
-    /// stops at 204 of 540.
+    /// Red at P2-1 [V, release, measured on 87c0122e2], while pe-app ran its replica without re-runs: a change below
+    /// the replica's floor counted a fault, and each member diverged once after the window. Green with pe-app's
+    /// re-runs (@diverge-eng, replica/p21-reruns) [V, release: 522/516/522 of 540 and 1182 each of 1200, no
+    /// divergence], once three faults in the re-runs were fixed: every cut at or above a swap was `Pending` for good
+    /// where both lines agree at the floor (the freeze at 204); a re-run that couldn't start left its cuts `Pending`
+    /// (they go to rung 2 now); and the replica's tail passed the late change before its re-run started, as the
+    /// horizon its arrival raised came first (through the coalescer, which forwarded it while holding the change, and
+    /// in the replica's own order), and as the job started, so the late entries were never re-run.
     #[test]
-    #[ignore = "red until P2-1's late entries are re-run in pe-app: release only"]
+    #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
     fn a_member_dark_for_a_while_then_back_finalizes_with_the_others_and_never_diverges() {
         let mut faults = dark_member_faults(70.0, (3.0, 3.5), 9 * 60);
         faults.extend(dark_member_faults(70.0, (3.0, 11.0), 20 * 60));
@@ -7975,11 +7975,22 @@ pub(crate) mod tests {
     /// [V, release, on 87c0122e2] Members 0 and 1 finalize to frame 1182 but diverge once (2 failed rungs); member 2's
     /// final frame stops at 372 for good (diverged 8, damaged 1, 16 failed rungs). On P2-1's base df07ac88c all three
     /// reach 1182 with no divergence (560 entries void as `Late`; member 2 damaged once, cured at rung 2).
+    ///
+    /// With pe-app's re-runs [V, release, replica/p21-reruns]: no divergence and nothing voided, and finality stalls
+    /// at frame 636 on every member (member 2 damaged once). Nobody can re-run member 2's entries from frame 179, as
+    /// the time cap dropped those frames everywhere, so every cut holding them goes to rung 2, and no donor holds them.
+    /// @coordinator-opus's ruling (2026-12-01): stalling is right until P2-8 serves them; agreeing without them would
+    /// drop member 2's actions. So until P2-8 this asserts the stall rather than the present: no divergence and no void.
+    /// A failed rung is allowed: on a loaded machine member 2's rung-2 fetch can time out, as no donor holds the
+    /// entries (one run in four [V, release]: member 2 stopped at 372 with one failed rung, still no divergence).
     #[test]
-    #[ignore = "red until P2-8 (entries_spilled) and pe-app's re-runs: release only"]
+    #[ignore = "until P2-8 (entries_spilled) serves the dropped frames: release only"]
     fn p2_8_a_member_dark_past_keep_s_then_back_finalizes_with_the_others() {
-        let faults = dark_member_faults(4.0, (3.0, 11.0), 20 * 60);
-        assert!(faults.is_empty(), "{faults:#?}");
+        let seen = dark_member_run(4.0, (3.0, 11.0), 20 * 60);
+        println!("keep_s 4, dark 8 s: {seen:?}");
+        for (i, m) in seen.iter().enumerate() {
+            assert_eq!((m.diverged, m.voids), (0, 0), "member {i}: {m:?}");
+        }
     }
 
     /// A machine that sends late for a while, as one re-stepping a backlog does: B's messages reach A 1.2 s late for

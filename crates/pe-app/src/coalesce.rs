@@ -277,9 +277,13 @@ impl EntrySource for Coalesced<'_> {
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
         self.inner.void_reason(entry)
     }
-    // The history below the floor (S2 v1.15): forwarded, or the replica would see the provided defaults.
+    // The history below the floor (S2 v1.15): forwarded, or the replica would see the provided defaults. Never above
+    // a change held back: the horizon says every entry below it is known, and the replica keeps history from its tail
+    // only, so a horizon that passed a held change would let the tail pass it before the replica hears of it, and the
+    // change would arrive below the tail, never re-run (P2-1's red, 2026-12-01).
     fn horizon(&self) -> Option<Frame> {
-        self.inner.horizon()
+        let h = self.inner.horizon()?;
+        Some(self.coalesce.held.map_or(h, |(f, _)| h.min(f)))
     }
     fn keep_from(&mut self, tail: Frame) {
         self.inner.keep_from(tail)

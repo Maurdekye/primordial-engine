@@ -692,6 +692,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// A late entry below the floor that the live line lacks, until P4 swaps the copy in: the cuts the job covers are
     /// then rooted by vector ([`Self::rerun_root`]).
     rerun_late: bool,
+    /// The lowest change a re-run couldn't start for (no base) or lost (a failed job's base and follow-up), until a job
+    /// starts from a base at or below it, or an import or a replay cancels the re-run's state: meanwhile the covered
+    /// cuts go to rung 2 ([`Self::rerun_root`]).
+    rerun_lost: Option<Frame>,
     /// The set's vector at the job's base, the roots its copy took, the covered cuts' set vectors, and the cuts asked
     /// of it.
     rerun_base_vector: Vector,
@@ -1014,6 +1018,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             reruns: RerunCounts::default(),
             last_rerun: None,
             rerun_late: false,
+            rerun_lost: None,
             rerun_base_vector: Vector::default(),
             rerun_roots: BTreeMap::new(),
             cut_vectors: BTreeMap::new(),
@@ -1120,7 +1125,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn tail(&self) -> Frame {
         let floor = self.floor_frame();
         let Some(h) = self.horizon else { return floor };
-        let h = h.min(floor);
+        // A re-run waiting for its base, a follow-up waiting for the running job, and the running job's next frame to
+        // feed keep the tail at or below them, so the source keeps what they still read (P2-1's red in pe-app,
+        // 2026-12-01: the tail jumped to the floor as the job started, and the source dropped the frames it had yet to
+        // feed). Each came at or above the horizon of its time, and the feed only moves up, so the tail never goes
+        // back for them.
+        let feeding = self.rerun.as_ref().map(|_| self.rerun_fed);
+        let waiting = [self.rerun_pending, self.rerun_followup, feeding].into_iter().flatten().min();
+        let h = waiting.map_or(h, |w| h.min(w)).min(floor);
         let kept = self.kept.range(..=h).next_back().map(|(f, _)| *f);
         let derived = self.derived.range(..=h).next_back().map(|(f, _)| *f);
         let first = self.first.as_ref().map(|(f, _)| *f);
@@ -1226,6 +1238,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && self.rerun_fold(f, source).unwrap_or_else(|| {
                 // A frame below the change isn't kept: no base can be found (the source broke `keep_from`).
                 self.rerun_pending = None;
+                self.lose_rerun(f);
                 self.reruns.no_base += 1;
                 self.faults += 1;
                 false
@@ -1411,11 +1424,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Start a job for a change at `f` from the newest state at or below it that is a valid base for the set (the
     /// fold's marks), or count `no_base` and the protocol fault it was before P3.
     fn start_rerun_at(&mut self, f: Frame) {
+        // A base below the tail the source was told can't be fed (it may have trimmed below it), and starting there
+        // would send the tail back (@engine-architect's L1 on P2-1): a kept cut is held below the tail, and the newest
+        // state at or below `f` may not be a valid base.
+        let fed_from = self.reported_tail.unwrap_or(Frame(0));
         let base = self
             .candidate_frames(f)
             .into_iter()
-            .find(|&k| self.fold_marks.get(&k).is_some_and(|set| self.valid_base(k, set)));
+            .find(|&k| k >= fed_from && self.fold_marks.get(&k).is_some_and(|set| self.valid_base(k, set)));
         let (Some(k), Some(start)) = (base, self.rerun_start) else {
+            self.lose_rerun(f);
             self.reruns.no_base += 1;
             self.faults += 1;
             return;
@@ -1433,6 +1451,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }) {
             Some(mut job) => {
                 job.set_swap_within(self.swap_within);
+                // A job from at or below a lost change re-runs it: its cuts are this job's again (L2).
+                if self.rerun_lost.is_some_and(|l| k <= l) {
+                    self.rerun_lost = None;
+                }
                 self.rerun = Some(job);
                 self.catchup.clear();
                 self.catchup_stalled = false;
@@ -1446,15 +1468,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.rerun_wanted.clear();
                 self.reruns.started += 1;
             }
-            None => self.fail_rerun(),
+            None => {
+                // `fail_rerun` keeps the job's base as lost: this one's, never the last job's.
+                self.rerun_base = k;
+                self.fail_rerun();
+            }
         }
     }
 
     fn fail_rerun(&mut self) {
+        let lost = [Some(self.rerun_base), self.rerun_followup].into_iter().flatten().min();
+        if let Some(l) = lost {
+            self.lose_rerun(l);
+        }
         self.rerun = None;
         self.rerun_followup = None;
         self.reruns.failed += 1;
         self.faults += 1;
+    }
+
+    /// A change at `f` no job will re-run for now: the lowest such is kept (`rerun_lost`).
+    fn lose_rerun(&mut self, f: Frame) {
+        self.rerun_lost = Some(self.rerun_lost.map_or(f, |l| l.min(f)));
     }
 
     /// P4's swap (the note's 3.2; engine-architect's local re-base): the job's copy's state at T, installed as the
@@ -1651,6 +1686,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_followup = None;
         self.rerun_states.clear();
         self.rerun_late = false;
+        self.rerun_lost = None;
         self.rerun_roots.clear();
         self.cut_vectors.clear();
         self.rerun_wanted.clear();
@@ -1697,6 +1733,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(&root) = self.rerun_roots.get(&cut.at) {
             return Some(Ok(root));
         }
+        // A re-run that couldn't start (no base: the source no longer keeps a frame it needs) or failed, with none to
+        // come: the live line lacks the late entries and no line here will root the cuts that hold them. Rung 2
+        // imports a state instead (`Damaged`), rather than every cut waiting for good (P2-1's red in pe-app, a member
+        // dark longer than pe-agree keeps entries, 2026-12-01). An import cancels the re-run's state.
+        if self.rerun_lost.is_some()
+            && self.rerun.is_none()
+            && self.rerun_pending.is_none()
+            && self.rerun_followup.is_none()
+        {
+            return (cut.at.frame >= self.floor_frame()).then_some(Err(RootError::Damaged));
+        }
         let (at, floor) = (cut.at.frame, self.floor_frame());
         if at < floor {
             return None;
@@ -1727,7 +1774,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         // After a swap at T (P4) no line without the late entries runs at or above T.
         let swapped = self.rerun_floor;
-        if all_live {
+        // Both lines agree at the floor (no late entry differs there, as after a swap whose T the floor has reached
+        // below it): the cut is the live line's, except at or above a swap's T, where only the line with the late
+        // entries runs, and the cut is rooted from T's held state (C1) below. Before this, every such cut was
+        // `Pending` for good, and no cut went final again (P2-1's red in pe-app, 2026-12-01).
+        let above_swap = swapped.is_some_and(|(t, _)| at >= t);
+        if all_live && !(all_held && above_swap) {
             return swapped.filter(|(t, _)| at >= *t).map(|_| Err(RootError::Pending));
         }
         if !all_held {
@@ -4349,20 +4401,29 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let mut budget = self.budget;
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
-        // The history horizon (P2): clamped to the largest given, a lower one counted.
+        // The change this advance reports, taken before the horizon moves: a late change and the horizon that its own
+        // arrival raised can come in one call, and the tail must not pass the change before its re-run finds a base
+        // (P2-1's red in pe-app, 2026-12-01: a member back from 8 s dark sent its entries from frame 179 as the horizon
+        // jumped from 178 to 663, so the tail went to 606 and the change counted as below it, never re-run).
+        let changed = source.take_changed_from();
+        // The history horizon (P2): clamped to the largest given, a lower one counted; never above this advance's
+        // change.
         let given = source.horizon();
         if let (Some(old), Some(new)) = (self.horizon, given)
             && new < old
         {
             self.horizon_regressions += 1;
         }
-        self.horizon = given.map(|new| self.horizon.map_or(new, |old| old.max(new)));
+        self.horizon = given.map(|new| {
+            let new = changed.map_or(new, |f| new.min(f));
+            self.horizon.map_or(new, |old| old.max(new))
+        });
         if self.horizon.is_none() {
             self.derived.clear();
             self.derived_bytes = 0;
             self.reported_tail = None;
         }
-        if let Some(f) = source.take_changed_from() {
+        if let Some(f) = changed {
             // Every state kept above `f` now lacks an entry held below its frame: no base for the present set.
             for (_, k) in self.kept.range_mut(Frame(f.0 + 1)..) {
                 k.valid = false;
@@ -4535,6 +4596,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some(r) = self.rerun_root(&cut.cut, &*source) {
             return match (r, self.rerun_floor) {
                 (Ok(mine), Some((t, _))) => self.finalize_rerun(cut, mine, t, &mut *source),
+                (Err(RootError::Damaged), _) => {
+                    self.repairing_since.get_or_insert(at.frame);
+                    Finalized::Damaged
+                }
                 _ => Finalized::NotReady,
             };
         }
