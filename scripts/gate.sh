@@ -48,7 +48,10 @@
 #      with "note", the gate only reports it (until the first four-platform run is green or explained,
 #      coordinator). If GitHub can't be read in time, the gate says so and passes. Where the clone
 #      names a file holding a read-only GitHub token (git config pe.gate.ghtoken, or PE_GATE_GHTOKEN), the check
-#      reads GitHub with it: 5,000 calls an hour instead of this address's 60 (coordinator).
+#      reads GitHub with it: 5,000 calls an hour instead of this address's 60 (coordinator);
+#   6. workflow check: scripts/workflow_check.py over the export's .github/workflows/*.yml. Every `run: |` block
+#      must parse (bash -n), and no line may hold a backslash-n followed by indentation, a line continuation an
+#      edit wrote as two characters (release.yml, 2026-12-01). Seconds, no network.
 # Every git command runs with in-tree attributes off (GIT_ATTR_SOURCE is the empty tree), so a committed
 # .gitattributes can't change what a scan reads.
 #
@@ -591,6 +594,31 @@ case ${t2:-off} in
   *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
 esac
 
+# 6. The workflows' shell: each `run: |` block parses, and no continuation was written as a backslash-n
+#    (scripts/workflow_check.py, the code's copy, over the export's workflow files).
+if ! G show "$code:scripts/workflow_check.py" > "$c/scripts/workflow_check.py" 2> /dev/null; then
+  echo "gate: NOTE: ${code:0:10} has no scripts/workflow_check.py; the workflows' shell not checked"
+else
+  wfs=()
+  for f in "$x"/.github/workflows/*.yml "$x"/.github/workflows/*.yaml; do [ -f "$f" ] && wfs+=("$(native "$f")"); done
+  if [ ${#wfs[@]} = 0 ]; then
+    echo "gate: workflow check: no workflow files"
+  else
+    "$py" -I "$(native "$c/scripts/workflow_check.py")" "${wfs[@]}" > "$tmp/workflow.log" 2>&1
+    r=$?
+    msg=$(sed 's/^workflow_check: //' "$tmp/workflow.log" | tail -1)
+    case $r in
+      0) echo "gate: workflow check: $msg" ;;
+      1) echo "gate: workflow check: FAIL"
+         grep '^workflow_check: FAIL' "$tmp/workflow.log" | sed "s|$(native "$x")/||; s|^workflow_check: |gate:   |"
+         fail=1 ;;
+      *) echo "gate: workflow check: error (exit $r):"
+         sed 's/^/gate:   /' "$tmp/workflow.log" | tail -5
+         fail=1 ;;
+    esac
+  fi
+fi
+
 "$py" -I - "$(native "$tmp")" << 'PYEOF'
 import json, os, sys
 t = sys.argv[1]
@@ -615,7 +643,8 @@ if [ "$fail" != 0 ]; then
   echo "gate: FAIL for ${sha:0:10}: not landable. Fix the finding, or accept a reviewed exception with its reason"
   echo "gate:   (scripts/native_allow.txt for native code; an [[allowlists]] entry in .gitleaks.toml for a false secret;"
   echo "gate:   the publication allowlist, through scripts/publish_allow.py, for a reviewed line that only looks like a term;"
-  echo "gate:   a line in scripts/tier2_explained.txt for a red tier-2 run that is explained)"
+  echo "gate:   a line in scripts/tier2_explained.txt for a red tier-2 run that is explained;"
+  echo "gate:   a workflow check finding has no exception: fix the workflow's run block)"
   exit 1
 fi
 echo "gate: PASS for ${sha:0:10}"

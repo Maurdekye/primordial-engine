@@ -103,7 +103,7 @@ expect() {  # name, pass|fail|error, then the regexes its gate output must match
 
 # 1. A clean change passes.
 new_case; echo "gate self-test" >> "$R/README.md"; commit -m "a clean change"
-expect clean pass "^gate: PASS" "publication check of the new commits: no term"
+expect clean pass "^gate: PASS" "publication check of the new commits: no term" "workflow check: [0-9]+ run block\(s\) checked.*PASS"
 
 # 2. A secret in the tree: found in the commit and in the tree.
 new_case; mkdir -p "$R/notes"; printf 'aws_access_key_id = %s\n' "$(fake aws)" > "$R/notes/creds.txt"; commit -m "notes"
@@ -1070,6 +1070,43 @@ PE_CI_RUNS_URL="http://127.0.0.1:$(cat "$tmp/stall.port")/runs" expect tier2-sta
   "^gate: NOTE: tier 2's state is unknown \(GitHub can't be read: no answer within 20 s; (19|2[0-9]) s\); not blocking" "^gate: PASS"
 kill "$spid" 2> /dev/null; wait "$spid" 2> /dev/null; spid=
 unset PE_GATE_TIER2 PE_CI_RUNS_URL PE_CI_REPO
+
+# 27. The workflow check (step 6): a run block that doesn't parse, and a line continuation written as a
+#     backslash-n (release.yml, 2026-12-01), are both refused and named; a block run by pwsh is not parsed as
+#     bash; and `tr '\n' ' '`, a backslash-n that is meant, passes. The planted file is written from a quoted
+#     here-document, so this file holds its backslashes as they are.
+new_case; mkdir -p "$R/.github/workflows"
+cat > "$R/.github/workflows/planted.yml" << 'PLANTED'
+name: planted
+on: workflow_dispatch
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - name: a continuation written as backslash-n
+        run: |
+          echo one --flag \n            --other "$x"
+      - name: a block that doesn't parse
+        run: |
+          if true; then
+            echo never closed
+      - name: a meant backslash-n
+        run: |
+          printf 'a\nb\n' | tr '\n' ' '
+      - name: pwsh, not bash
+        shell: pwsh
+        run: |
+          if ($true) { Write-Output "fine in pwsh" }
+PLANTED
+commit -m "a planted workflow"
+expect workflow-shell fail "workflow check: FAIL" "planted\.yml:9: a backslash-n followed by indentation" \
+  "planted\.yml:11: the run block doesn't parse" "^gate: FAIL"
+if grep -Eq "planted\.yml:(1[3-9]|2[0-9])" "$tmp/workflow-shell.log"; then
+  bad=$((bad + 1)); echo "test_gate: BAD  workflow-shell-meant-lines (a meant backslash-n or the pwsh block was flagged)"
+  sed 's/^/    /' "$tmp/workflow-shell.log"
+else
+  pass=$((pass + 1)); echo "test_gate: ok   workflow-shell-meant-lines (tr's backslash-n and the pwsh block pass)"
+fi
 
 # 26. The hook, through its trampoline: refuses a merge into main that fails, leaves main where it was, refuses
 #     an update-ref, lets a clean merge in, and runs the base's hook and gate when a landing changes both, also
