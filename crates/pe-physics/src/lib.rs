@@ -52,7 +52,7 @@ pub use coupling::{Bounds, Couplings};
 pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
 pub use digest::BodyDigest;
 pub use error::PhysicsError;
-pub use group::BodyGroup;
+pub use group::{BodyGroup, LiveGroup};
 pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
 pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};

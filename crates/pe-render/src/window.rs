@@ -762,6 +762,13 @@ impl DesktopView {
                     self.pointer.strike = down;
                     return false;
                 }
+                // The group-tint debug view (crate::groups), on or off.
+                if event.physical_key == PhysicalKey::Code(KeyCode::KeyG) {
+                    if down && !event.repeat {
+                        crate::groups::toggle();
+                    }
+                    return false;
+                }
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyR) {
                     self.pointer.turns += u32::from(down && !event.repeat);
                     return false;

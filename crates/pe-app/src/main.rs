@@ -352,6 +352,8 @@ fn presenter(
     let display = DisplaySettings { drawn_time, ..DisplaySettings::default() };
     let mut p = Presenter::new(display, EffectSettings::default(), Environment::default(), rate.hz());
     p.set_status(status.clone());
+    // The group-tint debug view's groups, from each session's simulation (pe_render::groups).
+    p.set_groups(pe_render::groups::slot());
     // The console's `draw latched|simulated` (pe_app::handfeel).
     p.set_own_hands_switch(pe_app::handfeel::console().draw.clone());
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -504,6 +506,14 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
             }
             if let Some(arg) = line.strip_prefix("slow").filter(|a| a.is_empty() || a.starts_with(' ')) {
                 match pe_app::slowframe::on_command(pe_app::slowframe::armed().as_deref(), arg) {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
+            // `groups on|off`: the group-tint debug view (pe_render::groups).
+            if let Some(said) = pe_render::groups::on_command(line) {
+                match said {
                     Ok(said) => pe_app::out!("{said}"),
                     Err(e) => pe_app::err!("pe-app: {e}"),
                 }

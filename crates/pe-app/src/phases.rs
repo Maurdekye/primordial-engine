@@ -198,6 +198,10 @@ impl Replica for Timed<'_> {
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         self.inner.script_notes()
     }
+
+    fn physics_groups(&self) -> Option<pe_seams::PhysicsGroups> {
+        self.inner.physics_groups()
+    }
 }
 
 #[cfg(test)]
@@ -219,5 +223,18 @@ mod tests {
         Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None }.set_served(&served);
         assert_eq!(inner.served(), served);
         assert_eq!(times, PhaseTimes::default(), "nothing to time");
+    }
+
+    /// And `physics_groups` (S2 v1.18): its default `None` would leave the group-tint debug view blank.
+    #[test]
+    fn timed_passes_physics_groups_through() {
+        let rate = SimRate::DEFAULT;
+        let config = ReplicaConfig::new(rate, Duration::from_millis(100), Arc::new(MockClock::new(rate)));
+        let mut inner = ReplicaImpl::new(MockWorld::new(DomainId(0), rate), config).expect("a replica");
+        let direct = inner.physics_groups();
+        assert!(direct.is_some(), "pe-replica answers");
+        let mut times = PhaseTimes::default();
+        let timed = Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None };
+        assert_eq!(timed.physics_groups(), direct);
     }
 }

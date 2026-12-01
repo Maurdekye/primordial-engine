@@ -188,6 +188,8 @@ pub mod id {
     pub const DISMISS: u32 = 10;
     /// Settings: the lag readout on or off (crate::lag).
     pub const LAG: u32 = 11;
+    /// Settings: the group-tint debug view on or off (pe_render::groups).
+    pub const GROUPS: u32 = 12;
     /// The spawn panel's (S4): one per template, in `spawn::Kind::ALL`'s order, then Clear.
     pub const SPAWN: u32 = 20;
     pub const CLEAR: u32 = 31;
@@ -254,6 +256,15 @@ fn lag_label() -> &'static str {
     if crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed) { "Lag readout: on" } else { "Lag readout: off" }
 }
 
+/// The Settings page's switch for the group-tint debug view, saying what it is now.
+fn groups_label() -> &'static str {
+    if pe_render::groups::shown().load(std::sync::atomic::Ordering::Relaxed) {
+        "Physics groups: on"
+    } else {
+        "Physics groups: off"
+    }
+}
+
 /// A button's name for the log.
 fn button_name(b: u32) -> String {
     match b {
@@ -266,6 +277,7 @@ fn button_name(b: u32) -> String {
         id::CLEAR => "Clear".into(),
         id::MIC => "Mic".into(),
         id::LAG => "Lag readout".into(),
+        id::GROUPS => "Physics groups".into(),
         b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
             format!("section {}", Section::ALL[(b - id::SECTION) as usize].name())
         }
@@ -447,7 +459,7 @@ impl Menu {
             Section::Settings => PanelSpec {
                 left: false,
                 title: None,
-                buttons: vec![Button::new(id::LAG, lag_label())],
+                buttons: vec![Button::new(id::LAG, lag_label()), Button::new(id::GROUPS, groups_label())],
                 lines: vec!["Settings will be here: volume, voice,".into(), "comfort, controls, graphics".into()],
             },
         };
@@ -637,6 +649,7 @@ impl Menu {
             }
             id::MIC => Some("Voice chat isn't built yet: this switch will mute you".into()),
             id::LAG => Some(crate::lag::set_shown(!crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed))),
+            id::GROUPS => Some(pe_render::groups::toggle()),
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
                 self.message = None;
@@ -1437,6 +1450,23 @@ mod tests {
         assert_eq!(m.message.as_deref(), Some(if was { "Lag readout off" } else { "Lag readout on" }));
         m.press(id::LAG);
         assert_eq!(crate::lag::shown().load(Ordering::Relaxed), was);
+    }
+
+    /// And the group-tint debug view's (pe_render::groups), the same way; it leaves the switch as it found it.
+    #[test]
+    fn the_settings_page_switches_the_group_tint() {
+        use std::sync::atomic::Ordering;
+        let (mut m, _) = opener(Ok(String::new()), true);
+        let shown = || pe_render::groups::shown().load(Ordering::Relaxed);
+        let was = shown();
+        let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[1].label.clone();
+        assert_eq!(label(&m), if was { "Physics groups: on" } else { "Physics groups: off" });
+        m.press(id::GROUPS);
+        assert_eq!(shown(), !was);
+        assert_eq!(label(&m), if was { "Physics groups: off" } else { "Physics groups: on" });
+        assert_eq!(m.message.as_deref(), Some(if was { "Physics groups tint off" } else { "Physics groups tint on" }));
+        m.press(id::GROUPS);
+        assert_eq!(shown(), was);
     }
 
     /// The menu's log lines.

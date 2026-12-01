@@ -9,6 +9,8 @@
 use box3d_rust::body::make_body_id;
 use box3d_rust::group::{GroupImage, group_closure, insert_group, save_group};
 use box3d_rust::id::JointId;
+use box3d_rust::solver_set::FIRST_SLEEPING_SET;
+use box3d_rust::types::BodyType;
 use pe_core::ids::ObjectId;
 
 use crate::error::PhysicsError;
@@ -28,6 +30,19 @@ pub struct BodyGroup {
     /// body record's extra).
     players: Vec<(ObjectId, PlayerState)>,
     image: GroupImage,
+}
+
+/// One group at this frame, as re-solve step 4 groups bodies ([`box3d_rust::id_free::groups`], the groups
+/// [`PhysicsWorld::group_digests`] hashes): an island, awake or asleep, or a non-static body with no island. For
+/// display (the group-tint debug view); like a digest's key, nothing here is an identity across frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveGroup {
+    /// Its members, sorted; the least is its key.
+    pub members: Vec<ObjectId>,
+    /// It sleeps: its bodies are in a sleeping solver set. An island's bodies share its set, and the id-free encoder
+    /// refuses a sleeping set of more than one island, so any member answers. A body in Box3D's disabled set would
+    /// read as awake; pe-physics never disables a body.
+    pub asleep: bool,
 }
 
 impl BodyGroup {
@@ -66,6 +81,29 @@ impl PhysicsWorld {
             v
         };
         Ok((ids(members), ids(statics)))
+    }
+
+    /// Every group at this frame, by least member, and the static bodies, sorted: [`LiveGroup`]. Only bodies bound to
+    /// an object are listed (not a grab's anchor). O(bodies), with no hashing, so a display may read it each frame.
+    pub fn live_groups(&self) -> (Vec<LiveGroup>, Vec<ObjectId>) {
+        let w = &self.world;
+        let mut groups: Vec<LiveGroup> = box3d_rust::id_free::groups(w)
+            .into_iter()
+            .filter_map(|bodies| {
+                let asleep = bodies.first().is_some_and(|&b| w.bodies[b as usize].set_index >= FIRST_SLEEPING_SET);
+                let mut members: Vec<ObjectId> = bodies.into_iter().filter_map(|b| self.object(b)).collect();
+                members.sort();
+                (!members.is_empty()).then_some(LiveGroup { members, asleep })
+            })
+            .collect();
+        groups.sort_by(|a, b| a.members[0].cmp(&b.members[0]));
+        let statics = (self.objects.iter())
+            .filter(|&(&index1, _)| w.bodies[(index1 - 1) as usize].type_ == BodyType::Static)
+            .map(|(_, &id)| id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        (groups, statics)
     }
 
     /// Saves the group `members`, which must be closed: [`Self::group_of`] of any of them gives them all.

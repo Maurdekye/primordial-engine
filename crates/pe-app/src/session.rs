@@ -617,6 +617,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_shown(kept.display_lead.clone())
         .with_status(kept.status.clone())
         .with_lag(crate::lag::readout())
+        .with_groups(pe_render::groups::slot())
         .with_hand_feel(crate::handfeel::console())
         .with_moves(kept.moves.clone())
         .with_link_notes(kept.link_notes.clone(), opener)
