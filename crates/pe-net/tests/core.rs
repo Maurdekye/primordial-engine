@@ -1885,3 +1885,44 @@ fn a_redial_carries_on_past_the_peer_s_overloaded_close() {
     run_admitting(&mut net, a, b, 6_000);
     assert!(net.up(a, kb) && net.up(b, ka), "up once A admits: {:?}", net.nodes[b].events);
 }
+
+/// A new member's dial to a member it is missing (6.7, 1.19: `Command::Connect`): it carries no token, a refused one
+/// can be dialled again and then links, and while the link is live another is a no-op.
+#[test]
+fn a_member_s_tokenless_dial_after_a_refusal_links_and_is_skipped_while_live() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let d = net.add(4, "10.0.0.4:4433", true, "pe 0.1");
+    let (ka, kd, addr_a) = (net.nodes[a].key, net.nodes[d].key, net.nodes[a].addr);
+    let requests = |n: &Node| {
+        n.events
+            .iter()
+            .filter_map(|e| match e {
+                NetEvent::JoinRequest { peer, hello, .. } => Some((*peer, Hello::decode(hello).unwrap().token)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let now = net.now;
+    net.nodes[d].core.dial_member(now, ka, &[addr_a]);
+    net.run(100);
+    assert_eq!(requests(&net.nodes[a]), vec![(kd, Vec::new())], "one request, with no token");
+    let now = net.now;
+    net.nodes[a].core.refuse(now, kd, Refusal { code: CloseCode::NotAdmitted, detail: "not admitted".into() });
+    net.run(100);
+    assert!(refused(&net.nodes[d]).is_some(), "D was refused");
+    net.nodes[a].events.clear();
+    let now = net.now;
+    net.nodes[d].core.dial_member(now, ka, &[addr_a]);
+    net.run(100);
+    assert_eq!(requests(&net.nodes[a]), vec![(kd, Vec::new())], "dialled again");
+    net.admit_all(a);
+    net.admit_all(d);
+    net.run(200);
+    assert!(net.up(a, kd) && net.up(d, ka), "linked: {:?} / {:?}", net.nodes[a].events, net.nodes[d].events);
+    net.nodes[a].events.clear();
+    let now = net.now;
+    net.nodes[d].core.dial_member(now, ka, &[addr_a]);
+    net.run(100);
+    assert!(requests(&net.nodes[a]).is_empty(), "no dial while the link is live");
+}
