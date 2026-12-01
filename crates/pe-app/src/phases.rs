@@ -179,6 +179,14 @@ impl Replica for Timed<'_> {
         self.inner.vote_holds()
     }
 
+    fn rerun_status(&self) -> pe_seams::RerunStatus {
+        self.inner.rerun_status()
+    }
+
+    fn refresh_wanted(&self) -> Option<Cut> {
+        self.inner.refresh_wanted()
+    }
+
     fn runner_identity(&self) -> Option<RunnerIdentity> {
         self.inner.runner_identity()
     }

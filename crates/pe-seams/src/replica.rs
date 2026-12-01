@@ -812,6 +812,22 @@ pub trait Replica: Send {
         Vec::new()
     }
 
+    /// (S2 v1.16, v0.1.3 P5) This machine's late-entry re-runs (replica.md, P5): the running job's progress, if one
+    /// runs, and the stalls so far. This machine's own figures, never world state. Default: none (a replica without
+    /// re-runs).
+    fn rerun_status(&self) -> RerunStatus {
+        RerunStatus::default()
+    }
+
+    /// (S2 v1.17, v0.1.3's joiner refresh; divergence.md 4.5b) The newest cut asked of this replica whose set holds an
+    /// entry stamped below its last import that the import lacks (it came after the import). Such a cut gets no root
+    /// (`root_at_cut` answers `Pending`, `finalize` `NotReady`) until an import at or past it brings the entry: a
+    /// refresh, which pe-diverge runs as a planned rung-2 import, not a divergence. `None` by default. A stopgap that
+    /// M2's frame signatures remove.
+    fn refresh_wanted(&self) -> Option<Cut> {
+        None
+    }
+
     /// The identity of the script runner this replica steps with ([`RunnerIdentity`]): the hello compares it, and a
     /// fault bundle records it so that an offline replay refuses another runner (divergence.md 6). `None` without a
     /// runner, the default; such a replica refuses, locally, to step a world with module rows (@coordinator-opus; S2 v1.7).
@@ -845,6 +861,25 @@ pub struct ScriptNotes {
     /// step, rollback re-steps included, and dropped once the world no longer marks it (a rollback undid it, or the
     /// script left).
     pub faults: std::collections::BTreeMap<[u8; 32], String>,
+}
+
+/// This machine's late-entry re-runs ([`Replica::rerun_status`], S2 v1.16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RerunStatus {
+    /// The running job, if one runs.
+    pub job: Option<RerunJob>,
+    /// Jobs whose copy ran at most 1.25x real time (replica.md, P5): each kept chasing, as no faster member's result
+    /// is taken in v0.1.3.
+    pub stalls: u64,
+}
+
+/// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present
+/// in frames, and whether it has stalled (its copy at most 1.25x real time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RerunJob {
+    pub age: u64,
+    pub gap: u64,
+    pub stalled: bool,
 }
 
 /// A script runner's identity, as canonical bytes rather than a hash, so that a refusal can say what differed (S2 v1.7;

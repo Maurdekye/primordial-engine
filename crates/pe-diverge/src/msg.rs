@@ -6,9 +6,13 @@
 
 use bytes::Bytes;
 use pe_seams::{
-    CutRef, DomainId, Frame, Hash, LeafKey, LineId, Nibbles, Node, ObjectId, PhysicsImage, Record, TreePath,
+    ChainHead, ChainId, CutRef, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node, ObjectId,
+    PhysicsImage, Record, TreePath,
 };
 
+/// Tags 12-14 (v0.1.3's joiner refresh at `n = 2`) were added within version 3: an older decoder refuses them as an
+/// unknown tag, as it would any newer message, and the rest of the lane still talks between the two (a bump would not).
+///
 /// 2: a record reply carries the inline blobs its records' rows reference (inline blobs phase 3b). 3: blobs up to
 /// [`MAX_BLOB`]; what does not fit a reply is named in it and pulled: blobs by hash, records over the reply budget in
 /// numbered pieces (divergence.md 4.2, step 3; @coordinator-opus).
@@ -114,6 +118,23 @@ pub enum Msg {
         root: Hash,
         retry_after_us: u64,
     },
+    /// v0.1.3's joiner refresh at `n = 2` (divergence.md 4.5b): the sender asks for the receiver's own root at a cut
+    /// not final yet, with the cut's heads, so the receiver roots exactly that set. `root` is zero.
+    RootAsk {
+        cut: CutRef,
+        root: Hash,
+        heads: Vec<ChainHead>,
+    },
+    /// The receiver's answer: its root at the cut, servable to the asker for a refresh.
+    RootAt {
+        cut: CutRef,
+        root: Hash,
+    },
+    /// The receiver has no root there yet (its own copy hasn't reached the cut): ask again later. `root` is zero.
+    NotYet {
+        cut: CutRef,
+        root: Hash,
+    },
 }
 
 /// A record a reply names instead of carrying: its bytes are pulled in pieces, and checked against the target root,
@@ -179,7 +200,10 @@ impl Msg {
             | Msg::PhysicsRequest { cut, root }
             | Msg::PhysicsReply { cut, root, .. }
             | Msg::NotHeld { cut, root }
-            | Msg::Busy { cut, root, .. } => (*cut, *root),
+            | Msg::Busy { cut, root, .. }
+            | Msg::RootAsk { cut, root, .. }
+            | Msg::RootAt { cut, root }
+            | Msg::NotYet { cut, root } => (*cut, *root),
         }
     }
 
@@ -199,6 +223,9 @@ impl Msg {
             Msg::BlobReply { .. } => 9,
             Msg::PieceRequest { .. } => 10,
             Msg::PieceReply { .. } => 11,
+            Msg::RootAsk { .. } => 12,
+            Msg::RootAt { .. } => 13,
+            Msg::NotYet { .. } => 14,
         });
         put_cut(&mut w, &cut);
         w.extend_from_slice(&root.0);
@@ -284,7 +311,16 @@ impl Msg {
                 put_bytes(&mut w, &image.bytes);
             }
             Msg::Busy { retry_after_us, .. } => w.extend_from_slice(&retry_after_us.to_le_bytes()),
-            Msg::PhysicsRequest { .. } | Msg::NotHeld { .. } => {}
+            Msg::RootAsk { heads, .. } => {
+                put_count(&mut w, heads.len())?;
+                for h in heads {
+                    w.extend_from_slice(&h.chain.0.0);
+                    w.extend_from_slice(&h.author.0);
+                    w.extend_from_slice(&h.seq.to_le_bytes());
+                    w.extend_from_slice(&h.entry.0.0);
+                }
+            }
+            Msg::PhysicsRequest { .. } | Msg::NotHeld { .. } | Msg::RootAt { .. } | Msg::NotYet { .. } => {}
         }
         Ok(Bytes::from(w))
     }
@@ -384,6 +420,20 @@ impl Msg {
             }
             6 => Msg::NotHeld { cut, root },
             7 => Msg::Busy { cut, root, retry_after_us: r.u64()? },
+            12 => {
+                let n = r.count(32 + 32 + 8 + 32)?;
+                let mut heads = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let chain = ChainId(r.hash()?);
+                    let author = MemberKey(r.hash()?.0);
+                    let seq = r.u64()?;
+                    let entry = EntryRef(r.hash()?);
+                    heads.push(ChainHead { chain, author, seq, entry });
+                }
+                Msg::RootAsk { cut, root, heads }
+            }
+            13 => Msg::RootAt { cut, root },
+            14 => Msg::NotYet { cut, root },
             _ => return Err(DecodeError::Tag),
         };
         if !r.b.is_empty() {
@@ -829,6 +879,19 @@ mod tests {
             Msg::Busy { cut: cut(), root: Hash([9; 32]), retry_after_us: 12_345 },
             // One key of one byte: the decoder's size check must allow it (found by the pacing test).
             Msg::RecordRequest { cut: cut(), root: Hash([10; 32]), keys: vec![LeafKey::Config] },
+            // v0.1.3's joiner refresh at n = 2.
+            Msg::RootAsk {
+                cut: cut(),
+                root: Hash::ZERO,
+                heads: vec![ChainHead {
+                    chain: ChainId(Hash([11; 32])),
+                    author: MemberKey([12; 32]),
+                    seq: 7,
+                    entry: EntryRef(Hash([13; 32])),
+                }],
+            },
+            Msg::RootAt { cut: cut(), root: Hash([14; 32]) },
+            Msg::NotYet { cut: cut(), root: Hash::ZERO },
         ]
     }
 

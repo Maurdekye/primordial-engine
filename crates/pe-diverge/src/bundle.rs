@@ -12,8 +12,8 @@ use crate::evidence::{get_heads, put_heads};
 use crate::msg::{DecodeError, EncodeError, Reader, put_bytes, put_cut, put_key, put_record};
 
 /// 2: `stuck` (4.3). 3: `state_at_cv` holds a [`crate::CvState`], and `entries` are filled (6); the layout is v2's.
-/// 4: `cut_heads` (@shader-reviewer on 59c742c7).
-pub const BUNDLE_VERSION: u8 = 4;
+/// 4: `cut_heads` (@shader-reviewer on 59c742c7). 5: `trusted_imports` (v0.1.3's joiner refresh).
+pub const BUNDLE_VERSION: u8 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultBundle {
@@ -45,6 +45,10 @@ pub struct FaultBundle {
     /// `C`'s heads, with the evidence (6): a replay takes its root at `C` with exactly the entries `C` includes. The
     /// carried entries can hold more, stamped below `C` but included only by a later cut.
     pub cut_heads: Vec<ChainHead>,
+    /// The cuts at which this machine voted a root it imported on trust from a donor, not one it computed (v0.1.3's
+    /// joiner refresh at `n = 2`, divergence.md 4.5b), with the donor: a divergence through one of them points at the
+    /// trust step, not at stepping (@engine-architect's guard 2). Empty in the usual case.
+    pub trusted_imports: Vec<(CutRef, MemberKey)>,
 }
 
 impl Default for FaultBundle {
@@ -66,6 +70,7 @@ impl Default for FaultBundle {
             entries: Vec::new(),
             stuck: Vec::new(),
             cut_heads: Vec::new(),
+            trusted_imports: Vec::new(),
         }
     }
 }
@@ -121,6 +126,11 @@ impl FaultBundle {
             put_bytes(&mut w, s.as_bytes());
         }
         put_heads(&mut w, &self.cut_heads)?;
+        w.extend_from_slice(&(self.trusted_imports.len() as u32).to_le_bytes());
+        for (c, k) in &self.trusted_imports {
+            put_cut(&mut w, c);
+            w.extend_from_slice(&k.0);
+        }
         Ok(Bytes::from(w))
     }
 
@@ -167,6 +177,11 @@ impl FaultBundle {
             stuck.push(String::from_utf8(r.bytes(usize::MAX)?.to_vec()).map_err(|_| DecodeError::Tag)?);
         }
         let cut_heads = get_heads(&mut r)?;
+        let n = bounded(&mut r, 32 + 8 + 8 + 32)?;
+        let mut trusted_imports = Vec::with_capacity(n);
+        for _ in 0..n {
+            trusted_imports.push((r.cut()?, MemberKey(r.hash()?.0)));
+        }
         if !r.b.is_empty() {
             return Err(DecodeError::Trailing);
         }
@@ -187,6 +202,7 @@ impl FaultBundle {
             entries,
             stuck,
             cut_heads,
+            trusted_imports,
         })
     }
 }
@@ -251,6 +267,7 @@ mod tests {
                 seq: 4,
                 entry: pe_seams::EntryRef(Hash([11; 32])),
             }],
+            trusted_imports: vec![(CutRef { line, height: 3, frame: Frame(24) }, MemberKey([12; 32]))],
         };
         let e = b.encode().unwrap();
         assert_eq!(FaultBundle::decode(&e), Ok(b.clone()));

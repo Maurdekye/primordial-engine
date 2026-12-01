@@ -289,12 +289,13 @@ fn finalize_moves_the_floor_and_nothing_below_it_changes() {
 }
 
 /// v0.1.3 P3 (fable's point 5): a rung-1 replay replaces the history a re-run job was re-running, so it cancels
-/// the job. A replica with re-runs on and a horizon at 0 diverges at 32 (a transient fault); an entry stamped at 9
-/// then arrives after the floor passed it, which starts a job; the replay from `Cv` cancels it.
+/// the job. A replica with re-runs on and a horizon at 0 agrees at 16, then diverges at 24 (a transient fault at 20),
+/// which moves its floor but not `Cv`; an entry stamped at 21 then arrives below the floor, which starts a job. `Cv`
+/// (16) is a valid base for a cut holding it (v0.1.3's base rule), so the replay from `Cv` runs, and cancels the job.
 #[test]
 fn a_rung_one_replay_cancels_a_running_re_run() {
     let mut all = scene();
-    let late = all.iter().position(|e| e.entry.stamp == Frame(9)).map(|i| all.remove(i)).expect("an entry at 9");
+    let late = all.iter().position(|e| e.entry.stamp == Frame(21)).map(|i| all.remove(i)).expect("an entry at 21");
     let (mut good, _) = reference(48);
     let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
     all.iter().cloned().for_each(|e| s.add(e));
@@ -307,17 +308,80 @@ fn a_rung_one_replay_cancels_a_running_re_run() {
     bad.advance(Frame(48), &mut s);
     let r16 = bad.grid_root(Frame(16)).expect("live");
     assert_eq!(bad.finalize(&FinalCut { cut: cut(&all, 2, 16), root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    let r24 = good.grid_root(Frame(24)).expect("live");
+    let f24 = bad.finalize(&FinalCut { cut: cut(&all, 3, 24), root: r24, voters: vec![] }, &mut s);
+    assert!(matches!(f24, Finalized::Diverged { .. }), "{f24:?}");
+    assert!(bad.floor_frame() > Frame(21), "the floor passed 21: {:?}", bad.floor_frame());
     s.add(late.clone());
     bad.advance(Frame(48), &mut s);
     assert_eq!(bad.reruns().started, 1, "{:?}", bad.reruns());
     assert!(bad.rerun_frame().is_some(), "running");
     all.push(late);
     let c32 = cut(&all, 4, 32);
-    let r32 = good.grid_root(Frame(32)).expect("live");
-    let _ = bad.finalize(&FinalCut { cut: c32.clone(), root: r32, voters: vec![] }, &mut s);
     let _ = bad.replay_to(&c32, &mut s);
     assert_eq!(bad.rerun_frame(), None, "the replay cancelled the job");
-    assert_eq!(bad.reruns().done, 0);
+    assert_eq!((bad.reruns().done, bad.reruns().rung1_no_base), (0, 0));
+}
+
+/// @engine-architect's M1 on the base rule: `Cv` stays at 16 while cuts go `Diverged` and the floor moves to 32, and
+/// with the horizon at 24 the tail's state (24) is above `Cv`, while the source still keeps every frame. A late entry
+/// at 27, between the tail and the floor, starts a job whose fold leaves marks. Rung 1 answers `NotKept` for rung 2, counted, and never panics (the fold's range from the tail to
+/// `Cv` would be backwards).
+#[test]
+fn rung_1_with_cv_below_the_tail_is_refused_not_a_panic() {
+    let mut all = scene();
+    let late = all.iter().position(|e| e.entry.stamp == Frame(27)).map(|i| all.remove(i)).expect("an entry at 27");
+    let (mut good, _) = reference(56);
+    let mut s = Source { horizon: Some(Frame(24)), ..Source::default() };
+    all.iter().cloned().for_each(|e| s.add(e));
+    let world = MockWorld::new(DomainId(0), SimRate::DEFAULT);
+    world.glitch_at(Frame(20));
+    let mut config =
+        ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(MockClock::new(SimRate::DEFAULT)));
+    config.cut_every = K;
+    config.kept = pe_replica::KeptPolicy { every: K, window: 10_000, max_bytes: usize::MAX };
+    let mut bad = ReplicaImpl::new(world, config).expect("a replica").with_reruns();
+    bad.advance(Frame(56), &mut s);
+    let r16 = bad.grid_root(Frame(16)).expect("live");
+    assert_eq!(bad.finalize(&FinalCut { cut: cut(&all, 2, 16), root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    for (h, f) in [(3, 24), (4, 32)] {
+        let root = good.grid_root(Frame(f)).expect("live");
+        let out = bad.finalize(&FinalCut { cut: cut(&all, h, f), root, voters: vec![] }, &mut s);
+        assert!(matches!(out, Finalized::Diverged { .. }), "{f}: {out:?}");
+    }
+    // An entry stamped at 27 arrives below the floor: its job folds the set's vector, leaving marks.
+    s.add(late.clone());
+    all.push(late);
+    for f in 57..=120 {
+        bad.advance(Frame(f), &mut s);
+    }
+    assert_eq!(bad.replay_to(&cut(&all, 6, 48), &mut s), Err(RootError::NotKept));
+    assert_eq!(bad.reruns().rung1_no_base, 1);
+}
+
+/// v0.1.3's base rule: an entry stamped at 9 arrives after `Cv` (16) went final, so a cut holding it can't be
+/// replayed from `Cv`, which lacks it: `replay_to` answers `NotKept` for rung 2, counted, and the job runs on.
+#[test]
+fn rung_1_at_a_cut_holding_an_entry_stamped_below_cv_is_refused_while_its_job_runs() {
+    let mut all = scene();
+    let late = all.iter().position(|e| e.entry.stamp == Frame(9)).map(|i| all.remove(i)).expect("an entry at 9");
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    all.iter().cloned().for_each(|e| s.add(e));
+    let mut config =
+        ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(MockClock::new(SimRate::DEFAULT)));
+    config.cut_every = K;
+    let world = MockWorld::new(DomainId(0), SimRate::DEFAULT);
+    let mut r = ReplicaImpl::new(world, config).expect("a replica").with_reruns();
+    r.advance(Frame(48), &mut s);
+    let r16 = r.grid_root(Frame(16)).expect("live");
+    assert_eq!(r.finalize(&FinalCut { cut: cut(&all, 2, 16), root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    s.add(late.clone());
+    r.advance(Frame(48), &mut s);
+    assert!(r.rerun_frame().is_some(), "running");
+    all.push(late);
+    assert_eq!(r.replay_to(&cut(&all, 4, 32), &mut s), Err(RootError::NotKept));
+    assert_eq!(r.reruns().rung1_no_base, 1);
+    assert!(r.rerun_frame().is_some(), "the job runs on");
 }
 
 /// Rung 1: a transient fault after `Cv` makes my root differ at the next final cut; replaying from `Cv` with the
@@ -816,6 +880,51 @@ fn a_joiner_imports_the_whole_state_from_empty() {
     let from_32 = |r: &mut ReplicaImpl<MockWorld>| roots(r, 48).into_iter().filter(|r| r.0 >= 32).collect::<Vec<_>>();
     assert_eq!(from_32(&mut joiner), from_32(&mut good));
     assert_eq!(joiner.faults(), 0);
+}
+
+/// v0.1.3 row B, the joiner's refresh (the design note's 4): a joiner imports at 32 a state without the entry stamped
+/// at 27, which reaches it only afterwards. That is no fault: a cut that includes it gets no root of mine (`Pending`,
+/// and `finalize` waits) and is the refresh wanted. A cut that doesn't include it is rooted as before. An import at
+/// the wanted cut brings the entry, and the joiner roots that cut and goes on.
+#[test]
+fn a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault() {
+    let mut early = scene();
+    let late = early.iter().position(|e| e.entry.stamp == Frame(27)).map(|i| early.remove(i)).expect("27");
+    let mut ds = Source::default();
+    early.iter().cloned().for_each(|e| ds.add(e));
+    let mut donor = replica();
+    donor.advance(Frame(48), &mut ds);
+    let c32 = cut(&early, 4, 32);
+    let import = import_from(&mut donor, &mut ds, &c32);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    early.iter().cloned().for_each(|e| s.add(e));
+    s.take_changed_from();
+    let mut joiner = replica().with_reruns();
+    assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
+    assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
+    joiner.advance(Frame(44), &mut s);
+    // The entry at 27 arrives: the import lacks it.
+    s.add(late.clone());
+    let f0 = joiner.faults();
+    joiner.advance(Frame(48), &mut s);
+    assert_eq!(joiner.faults(), f0, "no protocol fault");
+    let without = cut(&early, 5, 40);
+    assert!(joiner.root_at_cut(&without, &mut s).is_ok(), "a cut without it is rooted as before");
+    let all: Vec<SignedEntry> = early.iter().cloned().chain([late.clone()]).collect();
+    let c40 = cut(&all, 5, 40);
+    assert_eq!(joiner.root_at_cut(&c40, &mut s), Err(RootError::Pending));
+    assert_eq!(joiner.refresh_wanted(), Some(c40.clone()));
+    let (mut good, mut gs) = reference(48);
+    let r40 = good.root_at_cut(&c40, &mut gs).expect("the donor's root");
+    assert_eq!(joiner.finalize(&FinalCut { cut: c40.clone(), root: r40, voters: vec![] }, &mut s), Finalized::NotReady);
+    // The refresh: an import at the wanted cut.
+    let refresh = import_from(&mut good, &mut gs, &c40);
+    import_until_done(&mut joiner, &mut s, &refresh, 48);
+    assert_eq!(joiner.refresh_wanted(), None);
+    assert_eq!(joiner.root_at_cut(&c40, &mut s), Ok(r40));
+    assert_eq!(joiner.finalize(&FinalCut { cut: c40, root: r40, voters: vec![] }, &mut s), Finalized::Agreed);
+    assert_eq!(joiner.faults(), f0);
 }
 
 // ---- the apply order within a frame (world-model.md 8.1; @coordinator-opus's ruling) ----------------

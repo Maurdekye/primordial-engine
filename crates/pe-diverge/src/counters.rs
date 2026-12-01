@@ -75,4 +75,15 @@ pub struct Counters {
     /// and resyncs that failed.
     pub resyncs: u64,
     pub resync_failures: u64,
+    /// v0.1.3's joiner refresh (divergence.md 4.5b): planned imports at a cut holding an entry stamped below this
+    /// machine's last import that the import lacked; those of them made on trust from a donor's root (`n = 2`); and
+    /// those that failed (asked again later). Never a divergence, a bundle or a stop-rule count. A steadily late member
+    /// can make them recur cut after cut: the stopgap's known cost, until M2's frame signatures remove it.
+    pub refreshes: u64,
+    pub refresh_trusted: u64,
+    pub refresh_failures: u64,
+    /// As a donor: refresh asks answered `NotYet` because my root at the cut had no state I hold to serve (a covered
+    /// cut a re-run copy rooted; @engine-architect's M1), and asks answered `NotYet` for want of a root at all.
+    pub refresh_unservable: u64,
+    pub refresh_not_yet: u64,
 }

@@ -739,6 +739,26 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     `a_steadily_late_member_is_re_run_in_chained_follow_ups_never_rewound` (L = 40, r = 4: 23 jobs, every one
     swapped, no restart, spans at most 96 frames, longest unseen action 22 frames, the live line ends at the oracle's
     state).
+- **A copy that can't catch up** (v0.1.3 part (1), P5; the design note's 3.3 as @coordinator-opus ruled, option (B)
+  with @fable-reviewer's fix) [V `replica.rs`].
+  - **The check:** the running job's gap to the live present is sampled every 60 live frames (a second at 60 Hz). Over
+    the last five samples (5 s), a copy that gained on the present less than a quarter of the live frames that passed
+    ran at most 1.25x real time: a stall, counted once per job (`RerunCounts::catchup_stalls`). Only while its gap is
+    above the swap window, where a parked copy waits for a grid frame. The reading follows the latest sample, so a
+    passing hitch doesn't mark the whole job, and a restarted copy starts its samples afresh (@engine-architect's L1,
+    L2). An absolute speed, not the gap's share: "shrank
+    less than 20 % in 5 s" fires on a healthy copy with a long gap (any gap over 25 (r - 1) s; 120 s at 2.3x).
+  - **Reported** (S2 v1.16, `Replica::rerun_status`): the running job's age and gap in live frames, whether it
+    stalled, and the stalls so far. pe-app's status line says "Late actions: this machine is N s behind applying them
+    and isn't catching up" while the reading is a stall (a "Behind by" line, about the shown world, wins), and counts `SimStats::rerun_stalls` and `rerun_age_max_ms`.
+  - **Not built (a v0.1.3 limit):** the stalled copy keeps chasing, slow but never wrong, and nothing is dropped. The
+    import from a faster member (3.3's "take the result") is built only if trials or the laptop run show stalls. 3.3's
+    spread re-step goes with the re-sim frame-budget item. The harm case: a member steadily late while this machine's
+    copy runs near 1x, where the job never ends and its player never sees that member's actions.
+  - Tests [V]: `restore.rs`'s `a_copy_that_cannot_catch_up_is_counted_as_a_stall_and_keeps_chasing` (a copy throttled
+    to ~1.06x counts one stall and is readable while it runs; unthrottled, none); the trigger's unit test
+    `a_stall_is_an_absolute_speed_not_the_gap_s_share` (a 120 s gap at 2.3x and 5.5x is no stall); pe-app's
+    `a_stalled_re_run_shows_on_the_status_line_until_it_ends`.
 - **Not built:** compacting pe-physics's geometry registry after a trim, which the old loop did (review P22-12)
   [V: pe-replica never calls `compact_images`].
 
@@ -968,6 +988,19 @@ It is triggered when a cut at frame g is final with agreed root H and my `root(g
    when there is no `Cv` yet (before the first agreed `finalize`), when the cut is below `Cv`, when S3 has trimmed
    past a, or when `Cv` is held from before my last import (its physics image is the old world's); the ladder then
    goes on to rung 2.
+   - **The base rule** (v0.1.3 part (1), the design note's 4; @engine-architect's ruling: `Cv` or rung 2). With a
+     history horizon (P2), `Cv` is a base only if the cut's set, folded to a, has `Cv`'s held vector. Under
+     stamps-alone a later cut can include an entry stamped below a that came after `Cv` went final. A replay from
+     `Cv` would lack it and diverge again on every replay. The fold starts as P6's does for a covered cut: at the
+     newest of the fold's marks from the tail to a that holds nothing past the cut's heads, else at the tail's own
+     state. It folds the cut's entries on to the cut's frame, where the set must end at the cut's heads (L1). No
+     start, an unkept frame or a set that doesn't end at the heads is no base. Refused: `NotKept`, counted
+     (`RerunCounts::rung1_no_base`, apart from rung 2's other causes, so trials show how often a kept cut below `Cv`
+     would have served). P4's swap case (late entries installed below `Cv`) is one instance, and a debug check holds
+     it to the rule. Kept cuts below `Cv` are not tried as bases (a follow-up if the count says so). Tests [V]:
+     `restore.rs`'s `rung_1_refuses_cv_when_the_cut_holds_an_entry_stamped_below_it_that_cv_lacks`, `replica.rs`'s
+     `rung_1_at_a_cut_holding_an_entry_stamped_below_cv_is_refused_while_its_job_runs` and
+     `a_rung_one_replay_cancels_a_running_re_run` (a late entry above `Cv`: the replay runs).
 2. **Check `Cv`'s state,** recomputing everything the root rests on and ignoring every cached value: pe-world's tree
    `verify` rehashes the rows and tables from scratch (world-model.md 6.4), and the restored physics world's check hash
    must equal the `physics_global` held with it, and the world's root `Cv`'s. A stored hash alone proves nothing about
@@ -997,6 +1030,16 @@ other entries than the cut's (a late entry the cut left out, voided as it went f
 the floor's cut-exact snapshot at once, with the cut-exact outcomes below the floor, and the next call re-simulates
 (`rebase_on_floor`; @chunks-reviewer's M1 on 40f9cca4, option (a) by @coordinator-opus). Test:
 `a_late_entry_voided_as_the_cut_goes_final_is_no_fault_and_leaves_no_wrong_state` [V].
+
+### 6.1a Entries my last import lacks: the refresh (v0.1.3, S2 v1.17)
+
+After an import at cut C (a join's, or rung 2's), an entry stamped below C's frame that C's set left out can arrive
+(stamps-alone: it was late to everyone). Below the import there is no history of mine to re-run, so the change is no
+protocol fault: each such entry (past C's head on its chain) is noted, a cut that includes one gets no root
+(`root_at_cut` `Pending`, `finalize` `NotReady`), and the newest such cut is `refresh_wanted()`. pe-diverge refreshes
+by an import at or past it (divergence.md 4.5b), which clears what it brings. The import's frame and heads are kept
+past the `finalize` that ends a join. Test [V]: `tests/replica.rs`'s
+`a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault`.
 
 ### 6.2 What rung 2 and joining get from the replica
 
