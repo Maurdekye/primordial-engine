@@ -2278,6 +2278,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.physics.save_transfer().ok().map(Arc::new)
     }
 
+    /// Every bound body's pose and velocity, hashed, under the observer's check: what [`reach_probe::Step::states`]
+    /// records after a step, taken here after a restore (a check-only cost).
+    fn observed_states(&self) -> Option<BTreeMap<ObjectId, u64>> {
+        self.reach.as_ref().is_some_and(|o| o.check()).then(|| {
+            let p = &self.physics;
+            p.objects().map(|id| (id, reach_probe::hash_of(&(p.pose(id).ok(), p.velocity(id).ok())))).collect()
+        })
+    }
+
     /// After any physics restore: the coupling log starts over from the world as it is (pe-physics keeps none in its
     /// image), and under the check the canonical keys are set again. The couplings now, or none without the observer.
     fn reach_restore(&mut self) -> Option<Vec<(ObjectId, ObjectId)>> {
@@ -3292,8 +3301,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(active) = self.reach_restore() {
             let reached = self.reached;
             let start = self.shadow_start();
+            let states = self.observed_states();
             if let Some(o) = self.reach.as_deref_mut() {
                 o.rolled_back(k, reached, active, start, replaced_end);
+                o.restored(k, states);
             }
         }
         Some(k)
@@ -4609,8 +4620,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some(active) = self.reach_restore() {
             let reached = self.reached;
             let start = self.shadow_start();
+            let states = self.observed_states();
             if let Some(o) = self.reach.as_deref_mut() {
                 o.rolled_back(cv_frame, reached, active, start, replaced_end);
+                o.restored(cv_frame, states);
             }
         }
         // `Cv`'s keyframe is its held snapshot, the state just restored: under my own prediction it could be the live

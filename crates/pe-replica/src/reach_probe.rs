@@ -680,6 +680,31 @@ impl Observer {
         self.active = active.into_iter().map(|(a, b)| ordered(a, b)).collect();
     }
 
+    /// The state a rollback just restored at `k`, under the check (`None` without it). A restore needn't be the
+    /// replaced history's own state at `k`: the floor's keyframe is its final cut's snapshot (`move_floor`), and
+    /// `Cv`'s is its held one, and either lacks what the live history stepped that the cut left out (a late player's
+    /// own entries, stamped below the cut). Every body whose restored state differs from the replaced history's at `k`
+    /// is seeded at `k`. With no record of the replaced history at `k`, the replay is full (`NoRecord`).
+    pub(crate) fn restored(&mut self, k: Frame, states: Option<BTreeMap<ObjectId, u64>>) {
+        let Some(now) = states else { return };
+        let Some(o) = self.open.as_mut() else { return };
+        let Some(then) = k.0.checked_sub(1).and_then(|f| o.old.states.get(&Frame(f))) else {
+            if k.0 > 0 {
+                o.full.get_or_insert(FullBecause::NoRecord);
+            }
+            return;
+        };
+        let differ: Vec<ObjectId> = now
+            .iter()
+            .filter(|(b, h)| then.get(b) != Some(h))
+            .map(|(b, _)| *b)
+            .chain(then.keys().filter(|b| !now.contains_key(b)).copied())
+            .collect();
+        let before = o.reach.len();
+        o.reach.seed(k, differ);
+        o.seeded += (o.reach.len() - before) as u64;
+    }
+
     /// The replica is back where it had been: an open replay closes.
     pub(crate) fn caught_up(&mut self) {
         self.close();
@@ -691,7 +716,8 @@ impl Observer {
             self.log.trim_to(Frame(floor.0 - 1));
         }
         self.entries.trim_below(floor);
-        self.states = self.states.split_off(&floor);
+        // The state just below `floor` too: a restore at `floor` is compared with it (`restored`).
+        self.states = self.states.split_off(&Frame(floor.0.saturating_sub(1)));
         self.scripts = self.scripts.split_off(&floor);
         self.islands = self.islands.split_off(&floor);
     }

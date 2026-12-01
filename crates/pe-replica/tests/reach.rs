@@ -904,3 +904,58 @@ fn a_rung_one_replay_from_cv_below_the_floor_misses_no_body() {
     assert!(!s.full.contains_key(&pe_replica::reach::FullBecause::NoRecord), "the record held from Cv: {:?}", s.full);
     assert_eq!(s.escapes, 0, "first escapes: {:?}", s.first_escapes);
 }
+
+/// The floor's keyframe is its final cut's snapshot (`move_floor`), and it needn't be the live history's state there:
+/// here the cut at 18 leaves out a push stamped at 15 that the live history stepped (a late player's own entry,
+/// under stamps-alone). A later rollback onto the floor restores that snapshot, so the ball the push moved differs
+/// from the replaced history at the restored frame itself, with no entry differing in the replay. The observer seeds
+/// every body whose restored state differs. G4's escapes on the late player were this case: all at the restored
+/// frame, on the member whose own entries the cuts left out (@iter-bench's diag run, 2026-12-01).
+#[test]
+fn a_rollback_onto_a_floor_snapshot_that_lacks_a_live_entry_misses_no_body() {
+    let (world, ids) = pit(24);
+    let keys = keys();
+    let mut a = EntryBuilder::new(&keys, 0);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let a10 = push(&mut a, 10, ids[0], [0.02, 0.03, 0.01]);
+    let a15 = push(&mut a, 15, ids[1], [-0.02, 0.03, 0.01]);
+    let b19 = push(&mut b, 19, ids[2], [0.01, 0.03, -0.02]);
+    let probe = reach_probe::probe();
+    let mut r = replica(world).with_reach_probe(probe.clone(), true);
+    let mut source = Source::default();
+    source.add(a10.clone());
+    source.add(a15);
+    for f in 1..=24 {
+        r.advance(Frame(f), &mut source);
+    }
+    let head = |e: &SignedEntry| pe_seams::ChainHead {
+        chain: e.entry.chain,
+        author: e.entry.author,
+        seq: e.entry.seq,
+        entry: e.id(),
+    };
+    let c18 = pe_seams::Cut {
+        at: pe_seams::CutRef { line: pe_seams::LineId::origin(), height: 3, frame: Frame(18) },
+        heads: vec![head(&a10)],
+    };
+    // My vote first, as a session's: the root of exactly the cut's set, from a re-step off the live history, which
+    // the quorum agrees.
+    let live18 = r.grid_root(Frame(18)).expect("live at 18");
+    let r18 = r.root_at_cut(&c18, &mut source).expect("my root at the cut's own set");
+    assert_ne!(r18, live18, "the cut's set isn't what the live history stepped");
+    let agreed = r.finalize(&FinalCut { cut: c18, root: r18, voters: vec![] }, &mut source);
+    assert_eq!(agreed, pe_seams::Finalized::Agreed, "the cut's own set gives the agreed root");
+    for f in 25..=30 {
+        r.advance(Frame(f), &mut source);
+    }
+    // A late push stamped at 19: the rollback lands on the floor's keyframe at 18, the cut's snapshot.
+    source.add(b19);
+    for f in 31..=48 {
+        r.advance(Frame(f), &mut source);
+    }
+    assert_eq!(r.faults(), 0);
+    let s = stats(&probe);
+    println!("{s:#?}");
+    assert!(s.replays >= 1 && s.checked_body_frames > 0, "a replay was checked: {s:?}");
+    assert_eq!(s.escapes, 0, "first escapes: {:?}", s.first_escapes);
+}
