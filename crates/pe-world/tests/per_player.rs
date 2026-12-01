@@ -256,3 +256,27 @@ fn the_stage_view_asks_an_owner_only_for_objects_with_published_values() {
     let v = f.w.per_player_view().expect("a mode row");
     assert_eq!(v.owners.into_iter().collect::<Vec<_>>(), vec![(oid(OTHER), f.kb)]);
 }
+
+/// The user's ruling A (2026-11-28; logic.md 7.4): a hand edit of a per-player field changes the editor's own value,
+/// sent as their input, and the shared value stays. A `SetField` that doesn't say whose value goes by the field's mode
+/// at apply: on a decoupled field it is the editor's publish, at the frame's next feed place.
+#[test]
+fn a_hand_edit_of_a_decoupled_field_sets_the_editors_own_value() {
+    let mut f = fx();
+    assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(LAMP, INTENSITY, decoupled(Selector::Latest))])));
+    let base = |w: &World| w.store().get::<Light>(oid(LAMP)).unwrap().intensity;
+    let set = Op::SetField {
+        id: Target::Existing(oid(LAMP)),
+        component: Light::ID,
+        instance: 0,
+        field: INTENSITY,
+        value: 3.0f32.to_le_bytes().to_vec(),
+    };
+    // B publishes at frame 2 (feed place 0), then hand-edits the lamp it doesn't own (place 1).
+    assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INTENSITY, &2.0f32.to_le_bytes()))));
+    assert!(applied(&edit(&mut f.w, 2, &mut f.b, vec![set])));
+    assert_eq!(base(&f.w), 1.0, "the shared value stays");
+    let k = FeedKey { object: oid(LAMP), component: Light::ID, field: INTENSITY, member: f.kb };
+    let row = &f.w.per_player().feed[&k];
+    assert_eq!((row.value.clone(), row.frame, row.index), (3.0f32.to_le_bytes().to_vec(), Frame(2), 1));
+}
