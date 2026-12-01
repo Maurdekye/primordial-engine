@@ -303,7 +303,10 @@ its stamp). This block governs wherever the text below it differs. M2 ships as t
   part 2 and after v0.1.3 ships. F5 (joins) is built after part 2's head announcements.
 - **Re-solve step 4 in full:** L1, the id-free group digest, and its switch; L2, the script reach rules; G4, then L3
   and L4 in form (ii); L5 (landed). L3 and L4 now feed v0.1.3's background re-run, since the merge engine they were
-  built for is out (the user, 2026-11-30 21:40Z: "X3 kept: L3/L4 in M2").
+  built for is out (the user, 2026-11-30 21:40Z: "X3 kept: L3/L4 in M2"). G4 failed its gate on 2026-12-01, with
+  every replay correct. The best measured saving was about 6-8% of re-step time end to end, and about 0 in a shared
+  pile (the Order below). The user kept L3/L4 in M2 anyway ("b", 2026-12-01 09:33Z, against the recommendation to
+  defer them).
 - **Sessions of up to 8 players, tested at 3-4** (S1 and S3), on three or more machines, with scale fixes 5.1 (landed) and 5.3,
   and S4's rejoin.
 - **A1:** slice 1 (forks and `code.test`) and the inspector.
@@ -463,12 +466,42 @@ whole slows only when a player falls far behind.
 **Order:**
 - Re-solve step 4's L3 and L4 stay in M2 (built after S7 as first planned; since 2026-11-30, after G4 and into
   v0.1.3's background re-run), in the in-place form (ii) with a step mask in the fork: the
-  user's ruling of 11-29, "Q1 1", which keeps 11-26's "plan all 4 for m2". Nothing has measured form (ii) yet, so an
-  early go/no-go (step 4's G4: a throwaway step mask) comes before its build. G4 compares like with like: the
-  replica's own re-step with the mask and without it, observer off, in paired runs on the same seeds. It passes when
-  the time saved is at least 0.8 of the body-frame saving. If it fails, the step mask comes off and L4 stays in the
-  scratch-world form (i), which it uses for deep replays (merges) until then.
-- No group-sized saving is measured yet. The spike's shadow skips replica stages the full replay runs (entries, hand
+  user's ruling of 11-29, "Q1 1", which keeps 11-26's "plan all 4 for m2". An early go/no-go (step 4's G4: a
+  throwaway step mask) came before its build. G4 compared like with like: each replay re-stepped three ways (whole,
+  form (i), form (ii)) from the same inputs in a rotating order, with setup timed apart from steps.
+- **G4's result (2026-12-01) [V, @iter-bench's v5 report, spikes/out/iter-bench/g4/v5/report.md on 3793513f4; timed
+  build 3c69ed5d0, E10's grouped restore with a whole-form fallback at K]:** 7,654 of 7,654 timed replays equal the
+  whole replay, with 0 escapes on every member. The gate, as last ruled (steps-only efficiency at least 0.95 where the
+  reach leaves something out, and form (ii)'s setup at most 1.5x the whole form's), FAILS in every scene where it
+  applies:
+  - Setup: 1.75-1.88x the whole restore in the four-pit scenes with a late player, and 2.05x at 2,000 balls.
+  - Steps-only efficiency: 0.94-0.96, or 0.78 at 2,000 balls.
+  - Time saved, summed over every replay: 0.12-0.15 in four pits with a late player, 0.07 at 2,000 balls, and about
+    0 in one pile and in four pits with no late player.
+  - The late player's own replays save about 0. The on-time members save 0.10-0.21, about 1/n of the awake world at
+    n = 4 (other n not measured).
+  - End to end [I, physics plus restore about 0.51 of re-step time]: about 0.06-0.08 of re-step time at best. G4's
+    single start frame understates L4, which re-steps each body from its own join frame. With v4's B − A' of
+    +0.08-0.28, the best scenes might reach about 0.10-0.2 [I].
+- **The ruling (the user, 2026-12-01 09:33Z, "b"):** L3/L4 stay in M2 in form (ii), against @engine-architect's
+  recommendation to defer them past v0.2.0. Calls settled with @physics-2 and @vdw-physics, approved by the
+  coordinator:
+  - The fallback to the whole form is at the measured break-even reach share, not a fixed 0.5. It's a local setting
+    that changes no result.
+  - Grouped keyframes aren't forced: E10's 0.35 resting rule stays, and a whole keyframe means a whole replay.
+  - No in-place state overwrite for setup (2-4 d [I], a new order risk, about 1-2% end to end [I]). It is revisited
+    only if L4's production timing shows setup dominating.
+- **Order and owners (the coordinator, 2026-12-01):**
+  - First, @physics-2 switches L1 (physics_hash in the roots), and @vdw-physics's step 2 and E10 land.
+  - Then, in parallel: @physics-2 makes the step mask production (3-5 d [I]), and @vdw-physics builds L3 (4-6 d
+    [I]): the ring on E10 keyframes, per-group keyframes during a masked replay, and a joining group restored at its
+    own join frame.
+  - Then L4 (6-9 d [I]), built by @physics-2 inside v0.1.3's background re-run job, once the mask, L3 and v0.1.3
+    part 1's re-run job are on main. @engine-architect owns its design and reviews it, and @diverge-eng consults on
+    the re-run job.
+  - Last, @iter-bench times L4 as built.
+  - v0.1.3 and the frame signatures keep priority for review and the queue. Step 4 isn't on v0.2.0's date chain.
+- Before G4, no group-sized saving was measured (G4's result above is the first). The spike's shadow skips replica stages the full replay runs (entries, hand
   sync, the frame's end, keyframes, digests, scans). So in a shared pile, the usual ball pit, it took a third of the
   time while saving no body-frames at all [V, @iter-bench's merge rows, dev timings]. The user accepts that there:
   "in a shared pile thats fine, that re-simulation is unavoidable as far as i can surmise. we will simply go with
