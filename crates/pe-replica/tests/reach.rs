@@ -852,3 +852,55 @@ fn a_script_that_reads_other_objects_makes_the_replay_full() {
     );
     assert_eq!(s.escapes, 0, "escapes {:?}", s.first_escapes);
 }
+
+/// A rung-1 replay re-steps from `Cv`, which stays below the floor once a later cut goes `Diverged` (the floor moves,
+/// `Cv` doesn't). The observer must still hold the replaced history from `Cv` on: here a push stamped at 15, between
+/// `Cv` (12) and the floor (18), is left out of the repaired cut, so the replay drops it, and the ball it moved in the
+/// replaced history must be seeded. With the record trimmed to the floor, it wasn't.
+#[test]
+fn a_rung_one_replay_from_cv_below_the_floor_misses_no_body() {
+    let (world, ids) = pit(24);
+    let keys = keys();
+    let mut a = EntryBuilder::new(&keys, 0);
+    let pushes = [push(&mut a, 10, ids[0], [0.02, 0.03, 0.01]), push(&mut a, 15, ids[1], [-0.02, 0.03, 0.01])];
+    let probe = reach_probe::probe();
+    let mut r = replica(world).with_reach_probe(probe.clone(), true);
+    let mut source = Source::default();
+    pushes.iter().cloned().for_each(|e| source.add(e));
+    for f in 1..=24 {
+        r.advance(Frame(f), &mut source);
+    }
+    let head = |e: &SignedEntry| pe_seams::ChainHead {
+        chain: e.entry.chain,
+        author: e.entry.author,
+        seq: e.entry.seq,
+        entry: e.id(),
+    };
+    let cut = |frame: u64, heads: &[&SignedEntry]| pe_seams::Cut {
+        at: pe_seams::CutRef { line: pe_seams::LineId::origin(), height: frame / 6, frame: Frame(frame) },
+        heads: heads.iter().map(|e| head(e)).collect(),
+    };
+    let c12 = cut(12, &[&pushes[0]]);
+    let r12 = r.grid_root(Frame(12)).expect("live at 12");
+    assert_eq!(r.finalize(&FinalCut { cut: c12, root: r12, voters: vec![] }, &mut source), pe_seams::Finalized::Agreed);
+    // The cut at 18 agreed on another root: mine diverged there, so the floor moves to 18 and `Cv` stays at 12.
+    let c18 = cut(18, &[&pushes[0], &pushes[1]]);
+    let other = pe_seams::Hash([7; 32]);
+    let diverged = r.finalize(&FinalCut { cut: c18, root: other, voters: vec![] }, &mut source);
+    assert!(matches!(diverged, pe_seams::Finalized::Diverged { .. }), "{diverged:?}");
+    for f in 25..=36 {
+        r.advance(Frame(f), &mut source);
+    }
+    // The repaired cut at 30 leaves the push at 15 out (a late entry under stamps-alone): the replay from `Cv` drops it.
+    let c30 = cut(30, &[&pushes[0]]);
+    assert!(r.replay_to(&c30, &mut source).is_ok());
+    for f in 37..=48 {
+        r.advance(Frame(f), &mut source);
+    }
+    assert_eq!(r.faults(), 0);
+    let s = stats(&probe);
+    println!("{s:#?}");
+    assert!(s.checked_body_frames > 0, "the check compared bodies outside the reach");
+    assert!(!s.full.contains_key(&pe_replica::reach::FullBecause::NoRecord), "the record held from Cv: {:?}", s.full);
+    assert_eq!(s.escapes, 0, "first escapes: {:?}", s.first_escapes);
+}

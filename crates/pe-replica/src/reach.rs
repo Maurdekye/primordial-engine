@@ -79,7 +79,7 @@ impl<K: Ord + Copy> CouplingLog<K> {
         Frame(self.start().0.saturating_sub(1))
     }
 
-    fn start(&self) -> Frame {
+    pub fn start(&self) -> Frame {
         *self.before.keys().next().expect("a log has a start")
     }
 
@@ -308,6 +308,9 @@ pub enum FullBecause {
     /// Growth by boxes found no box record of the replaced history for a re-stepped frame (stepped before the record
     /// began), so a group replay couldn't run its box test there.
     NoBoxRecord,
+    /// A re-stepped frame lies below what the observer kept of the replaced history (its record was trimmed), so
+    /// neither seeds nor growth could be taken there. Never expected: the record is kept from `Cv` on.
+    NoRecord,
 }
 
 /// The bodies a replay re-steps, each with the frame it joined at. A body seeded at the change's frame joined there; a

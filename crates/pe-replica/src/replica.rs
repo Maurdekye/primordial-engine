@@ -4395,11 +4395,15 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
             p.trim(floor);
         }
+        // A rung-1 replay restores `Cv`, which stays below the floor while later cuts go `Diverged` (the floor moves,
+        // `Cv` doesn't), and re-steps from there: the observer keeps the replaced history from `Cv` on, or that
+        // replay's seeds and growth lose every frame between.
+        let cv = self.cv.as_ref().map_or(floor, |c| c.0.at.frame);
         if let Some(o) = self.reach.as_deref_mut() {
             if back {
                 o.caught_up();
             }
-            o.trim(floor);
+            o.trim(floor.min(cv));
         }
         self.counters.frames_resimulated += out.resimulated;
         self.counters.corrections += u32::from(out.resimulated > 0);

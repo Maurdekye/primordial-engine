@@ -481,6 +481,10 @@ impl Observer {
                 }
                 o.script_joins += script_closure(&mut o.reach, f, &scripts);
             }
+            // A frame below the replaced history's record can't be seeded or grown from it: full, never a silent miss.
+            if f < o.old.log.start() {
+                o.full.get_or_insert(FullBecause::NoRecord);
+            }
             // Growth over both histories' couplings during f.
             let live = o.old.log.during(f);
             let before: BTreeSet<ObjectId> = o.reach.bodies().map(|(b, _)| b).collect();
