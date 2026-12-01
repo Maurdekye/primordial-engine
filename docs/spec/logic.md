@@ -1345,7 +1345,9 @@ for local scripts; draw and `state_at` systems are new kinds.
 The user put per-player values in M2 (U3). The rulings are 7.1 point 2 and
 world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
 - Q-A2: a gather counts every member in the world's member list at that frame, in member order. A member who never
-  published counts the base value, and leavers drop out.
+  published counts the base value, and leavers drop out. A leaver's published values stay in the feed, so `latest`
+  may still be theirs; they go with their object, or when the field stops being decoupled. The feed therefore
+  holds a row per member who ever published a field, until one of those.
 - Q-A3 (a): a shared script's write to a decoupled field sets the base value.
 - Q-A4, widened (the user, 2026-11-29: "arbitrary fields on components ought to be decoupleable in isolation of
   scripts writing to them or not"; @coordinator-opus's rulings of 2026-11-30): any value field of any component, a

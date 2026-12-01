@@ -218,11 +218,6 @@ impl Tables {
         self.modes.keys().filter(|k| k.object == Some(object)).count()
     }
 
-    /// Drops a leaving member's feed rows (`World::leave`).
-    pub fn drop_member(&mut self, member: MemberKey) {
-        self.feed.retain(|k, _| k.member != member);
-    }
-
     /// Drops an object's rows in both tables (a delete): its object mode rows, returned for its tombstone, and its
     /// feed rows, which an undelete doesn't bring back (they are inputs; the next publish refills them).
     pub fn drop_object(&mut self, object: ObjectId) -> Vec<(ModeKey, ModeRow)> {
@@ -679,12 +674,9 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_takes_both_tables_rows_and_a_leave_the_members() {
+    fn a_delete_takes_both_tables_rows() {
         let mut t = tables();
         let o = ObjectId::from_u128(5);
-        let mut u = t.clone();
-        u.drop_member(MemberKey([1; 32]));
-        assert!(u.feed.is_empty() && u.modes.len() == 3);
         let gone = t.drop_object(o);
         assert_eq!(gone.len(), 2);
         assert!(t.feed.is_empty());

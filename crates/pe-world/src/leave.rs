@@ -134,11 +134,8 @@ impl World {
         let t = Arc::make_mut(&mut w.inputs);
         t.cooldowns.retain(|(m, _), _| *m != member);
         t.pushes.remove(&member);
-        // Its published values go too (logic.md 7.4; @world-model): gathers count only members, and
-        // the table would otherwise grow with every member who ever joined.
-        if w.per_player.feed.keys().any(|k| k.member == member) {
-            Arc::make_mut(&mut w.per_player).drop_member(member);
-        }
+        // Its published values stay (logic.md 7.4, Q-A2): gathers count only members, so they stop counting it, but
+        // `Latest` may still read it. They go with their object, or when the field stops being decoupled.
         w.set_member(member, 0);
         *self = w;
         Ok(report)
