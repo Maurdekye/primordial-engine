@@ -1926,3 +1926,31 @@ fn a_member_s_tokenless_dial_after_a_refusal_links_and_is_skipped_while_live() {
     net.run(100);
     assert!(requests(&net.nodes[a]).is_empty(), "no dial while the link is live");
 }
+
+/// A joiner welcomed at once and then refused (9.4): a join by address's link is up before the inviter decides, and
+/// "the players changed" closes it. The joiner gets the refusal, named, not only a `LinkDown`.
+#[test]
+fn a_refusal_after_the_welcome_reaches_the_joiner_named() {
+    let (mut net, a, b) = joined();
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    assert!(net.up(b, ka), "B's link is up first");
+    let now = net.now;
+    let detail = "not admitted: the players changed since the invite was made";
+    net.nodes[a].core.refuse(now, kb, Refusal { code: CloseCode::NotAdmitted, detail: detail.into() });
+    net.run(200);
+    let refused: Vec<_> = net.nodes[b]
+        .life
+        .iter()
+        .filter_map(|l| match l {
+            Lifecycle::Refused { peer, refusal, by_me: false } if *peer == ka => Some(refusal.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        vec![Refusal { code: CloseCode::NotAdmitted, detail: detail.into() }],
+        "{:?}",
+        net.nodes[b].life
+    );
+    assert!(net.nodes[b].events.contains(&NetEvent::LinkDown { peer: ka }), "and the link is down");
+}

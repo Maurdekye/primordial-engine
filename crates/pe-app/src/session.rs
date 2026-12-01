@@ -386,11 +386,7 @@ pub fn start_with(
             if let (Err(_), Some(b)) = (&joined, &builder) {
                 b.cancel();
             }
-            let mut cj = joined.map_err(|e| match e {
-                net::NetError::Cancelled => Failed("the join was cancelled".into()),
-                e if still_counted(&e.to_string()) => Failed(counted_still(MemberKey(invite.key))),
-                e => Failed(format!("couldn't join the session: {e}")),
-            })?;
+            let mut cj = joined.map_err(|e| join_failure(e, MemberKey(invite.key)))?;
             if kept.voice.is_some() {
                 voice_end = cj.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
             }
@@ -551,7 +547,26 @@ const ADDRESS_REDIAL_AFTER: Duration = Duration::from_millis(500);
 /// fix and the next card already names), or its link closed before it got in ([`LINK_CLOSED`]); at most
 /// [`ADDRESS_REDIALS`] times.
 fn dial_again_by_address(failure: Option<&str>, redials: u32) -> bool {
-    redials < ADDRESS_REDIALS && failure.is_some_and(|f| f.contains(STILL_COUNTED_MARK) || f.contains(LINK_CLOSED))
+    redials < ADDRESS_REDIALS
+        && failure
+            .is_some_and(|f| f.contains(STILL_COUNTED_MARK) || f.contains(LINK_CLOSED) || f.contains(GOT_IN_FIRST))
+}
+
+/// The words of [`crate::join::PLAYERS_CHANGED`] that say why: another joiner's `Admit` or a departure overtook this
+/// join (two friends joining by address at once). The S1 harness's joiner said "the inviter's link closed" instead,
+/// and before that the menu read it as [`counted_still`]'s case.
+const GOT_IN_FIRST: &str = "another player got in first, or one left";
+
+/// What a failed join says, in the menu and in a headless run's log: `through`, the member it was joined through.
+fn join_failure(e: net::NetError, through: MemberKey) -> Failed {
+    match e {
+        net::NetError::Cancelled => Failed("the join was cancelled".into()),
+        e if e.to_string().contains(GOT_IN_FIRST) => {
+            Failed(format!("couldn't join the session: {GOT_IN_FIRST} meanwhile: join again"))
+        }
+        e if still_counted(&e.to_string()) => Failed(counted_still(through)),
+        e => Failed(format!("couldn't join the session: {e}")),
+    }
 }
 
 /// A join's failure when the opener's link closed before it got in, without a refusal this machine read: under load
@@ -2153,6 +2168,11 @@ mod tests {
         assert!(!dial_again_by_address(Some(&changed), ADDRESS_REDIALS), "bounded");
         let dropped = "Couldn't join: couldn't join the session: refused: the inviter's link closed";
         assert!(dial_again_by_address(Some(dropped), 0), "a link dropped before it got in: J's D under load");
+        // Two joins by address at once (the S1 harness): the second is refused, named, and dials again.
+        let refused = net::NetError::Refused(format!("NotAdmitted: not admitted: {}", crate::join::PLAYERS_CHANGED));
+        let said = join_failure(refused, opener).0;
+        assert_eq!(said, "couldn't join the session: another player got in first, or one left meanwhile: join again");
+        assert!(dial_again_by_address(Some(&format!("Couldn't join: {said}")), 0), "it dials again");
         assert!(!dial_again_by_address(Some("Couldn't join: refused: NotAdmitted: not admitted: full"), 0));
         assert!(!dial_again_by_address(None, 0), "joined");
     }

@@ -65,8 +65,12 @@ pub fn couldnt_build(label: &str) -> String {
 }
 
 /// Why a join is refused once the session's members changed since the invite was made: its pin no longer holds, so no
-/// joiner's check of the welcome could pass (app.md 4's M1 limits). After B's join that refuses every third player.
-pub const PLAYERS_CHANGED: &str = "the players changed since the invite was made";
+/// joiner's check of the welcome could pass (app.md 4's M1 limits). In practice a joiner by address (an invite's own
+/// friend gets [`GOT_IN_FIRST`]) that another player's `Admit` or a departure overtook: the card as it is now can
+/// pass, so it joins again (session.rs dials again). The parenthesis says so; the words before it are what older
+/// builds' joiners read as a reason to dial again.
+pub const PLAYERS_CHANGED: &str =
+    "the players changed since the invite was made (another player got in first, or one left)";
 
 /// Why a friend building by invite is refused when another player's `Admit` (or a departure) moved the members its
 /// welcome named: not a use of theirs, so the invite stays live and unbound, and they use it again (@coordinator-opus's

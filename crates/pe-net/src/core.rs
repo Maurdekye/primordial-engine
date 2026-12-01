@@ -1494,6 +1494,18 @@ impl Core {
             self.end_redial(now, peer);
             self.lifecycle.push_back(Lifecycle::Lost { peer });
         }
+        // A link that was up, closed by the peer refusing admission (9.4): a joiner its inviter welcomed at once, as a
+        // join by address is, and then refused, such as "the players changed" when another joiner got in first. It is
+        // a refusal too, so the joiner names it, not only its `LinkDown`.
+        if was_up
+            && primary
+            && let ConnectionError::ApplicationClosed(a) = &reason
+            && a.error_code.into_inner() == CloseCode::NotAdmitted as u64
+        {
+            let refusal =
+                Refusal { code: CloseCode::NotAdmitted, detail: String::from_utf8_lossy(&a.reason).into_owned() };
+            self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: false });
+        }
         if !was_up && !(duplicate && other_live) {
             // A close before the link was up counts as a refusal (9.4), unless I closed it myself (and said so).
             let refusal = match reason {

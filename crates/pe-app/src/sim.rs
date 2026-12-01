@@ -760,6 +760,10 @@ pub struct Sim {
     /// unless the other side's redial still reaches this one, so the console says nothing more about their link
     /// until then (@chunks-reviewer's Low).
     closed: std::collections::BTreeSet<MemberKey>,
+    /// Every key this machine has seen among its session's members, and the epoch it last looked at: a link that goes
+    /// down for a key never among them is a joiner that never got in (a member takes an introduced joiner's link, J),
+    /// not a player who left.
+    was_member: (std::collections::BTreeSet<MemberKey>, Option<u64>),
     /// The menu's note about a member's link ([`Sim::with_link_notes`]), and whether this machine opened the session.
     link_notes: Option<(crate::leave::LinkNotes, bool)>,
     /// What the console should say (app.md 4), drained by [`Sim::take_notices`].
@@ -1217,6 +1221,7 @@ impl Sim {
             down: std::collections::BTreeSet::new(),
             quiet: std::collections::BTreeSet::new(),
             closed: std::collections::BTreeSet::new(),
+            was_member: (std::collections::BTreeSet::new(), None),
             link_notes: None,
             notices: Vec::new(),
             fault: crate::fault::armed(),
@@ -1414,6 +1419,12 @@ impl Sim {
             return;
         }
         let notice = if !self.agree.members().contains(&peer) {
+            if !self.was_member.0.contains(&peer) {
+                // A joiner's link this member took before agreement named it (J), whose join then failed: it never
+                // got in, so it didn't leave (the S1 harness's two joins by address at once).
+                self.quiet.remove(&peer);
+                return;
+            }
             crate::leave::left(peer)
         } else if self.holds_leave_of(peer, present) {
             crate::leave::stranded(peer)
@@ -2284,6 +2295,11 @@ impl Sim {
                     !late
                 });
             }
+        }
+        let epoch = self.agree.epoch();
+        if self.was_member.1 != Some(epoch) {
+            self.was_member.1 = Some(epoch);
+            self.was_member.0.extend(self.agree.members());
         }
         for (peer, up) in links {
             match up {
@@ -8460,6 +8476,14 @@ pub(crate) mod tests {
         f += 1;
         tick_at(&mut pair, &clock, &hub, &[0], f);
         assert_eq!(pair[0].0.take_notices(), vec![crate::leave::left(b)]);
+        // A joiner's link A took before agreement named it (J), whose join then failed: it never got in, so nothing
+        // says it left (the S1 harness's two joins by address at once).
+        let never = MemberKey([0x5a; 32]);
+        pair[0].3.lock().expect("the events").push(NetEvent::LinkUp { peer: never });
+        pair[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: never });
+        f += 1;
+        tick_at(&mut pair, &clock, &hub, &[0], f);
+        assert_eq!(pair[0].0.take_notices(), Vec::<String>::new(), "no leave for a key that was never a member");
     }
 
     /// The remaining member is told at once why the other went (app.md 4, @coordinator-opus). B signs its
