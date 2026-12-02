@@ -9662,6 +9662,130 @@ pub(crate) mod tests {
         }
     }
 
+    /// B walks on the plane (a player body, `Move` and `BodyHand` inputs every frame) for 4 s, then stops, on a fast
+    /// link with no stamp-ahead, so its inputs reach A late and the coalescer holds them. Each view frame: how fast
+    /// A draws B's body parts and hands moving, from their places in consecutive views.
+    fn walk_run(window: Option<Duration>, cost: Option<Duration>, frames: u64) -> Vec<(u64, f32, f32)> {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        struct Walk(HostTime);
+        impl pe_seams::MoveFeed for Walk {
+            fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+                Some(MoveInput {
+                    sampled_at: at,
+                    stick: if at < self.0 { [0.0, 1.0] } else { [0.0, 0.0] },
+                    stick_yaw: 0.0,
+                    heading: 0,
+                    jumps: 0,
+                    head: pe_seams::RigPose { position: [0.0, 1.6, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] },
+                    tracked: true,
+                })
+            }
+        }
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(11, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let (a, b) = (keys.key(0), keys.key(1));
+        hub.delay.lock().expect("the delays").insert((a, b), 25_000_000);
+        hub.delay.lock().expect("the delays").insert((b, a), 25_000_000);
+        let mut world = pe_world::preset::plane_on(line, 7, pe_world::BlobStore::default(), Pos::ORIGIN);
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        for &m in &members {
+            let spawn = world.join_spawn();
+            world.admit(line, m, all, Frame(0), spawn).expect("admitted");
+        }
+        let mut sims = Vec::new();
+        for i in 0..2 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let node = Node::new(
+                NodeConfig::new(line, members.clone(), genesis),
+                Box::new(keys.signer(i)),
+                Box::new(keys.clone()),
+                HostTime(0),
+            );
+            let replica =
+                crate::world::ball_pit(world.clone(), &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let budget = cost.map_or_else(|| Budget::new(RATE), |c| Budget::new(RATE).with_fixed_cost(c));
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
+                .with_coalesce_window(window.unwrap_or(crate::coalesce::WINDOW))
+                .with_local(me, keys.nonce(i, 0), Arc::new(StillHands([0.2, 1.2, -0.4])))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None);
+            if i == 1 {
+                sim = sim.with_moves(Arc::new(Walk(clock.host_time_of(Frame(240)))));
+            }
+            sims.push((sim, slot));
+        }
+        // Drawn speeds: how far B's body (its root) and its hands moved between A's views, per second.
+        let (mut out, mut last): (Vec<(u64, f32, f32)>, Option<(Frame, Vec<(ObjectId, Pos)>)>) = (Vec::new(), None);
+        for f in 1..=frames {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            sims[0].0.tick(now).expect("ticked");
+            sims[1].0.tick(now).expect("ticked");
+            let Some(v) = sims[0].1.newest() else { continue };
+            if last.as_ref().is_some_and(|(lf, _)| *lf == v.frame) {
+                continue;
+            }
+            let now_at: Vec<(ObjectId, Pos, bool)> = v
+                .objects
+                .iter()
+                .filter(|o| o.hand_of.is_some_and(|(m, _)| m == b) || (o.body_of == Some(b) && o.hand_of.is_none()))
+                .map(|o| (o.id, o.pos, o.hand_of.is_some()))
+                .collect();
+            if let Some((lf, before)) = &last {
+                let per_s = 60.0 / (v.frame.0 - lf.0) as f64;
+                let moved = |hand: bool| {
+                    now_at
+                        .iter()
+                        .filter(|x| x.2 == hand)
+                        .filter_map(|x| before.iter().find(|y| y.0 == x.0).map(|y| (x.1 - y.1).0))
+                        .map(|d| (d.iter().map(|c| c * c).sum::<f64>().sqrt() * per_s) as f32)
+                        .fold(0.0, f32::max)
+                };
+                out.push((v.frame.0, moved(false), moved(true)));
+            }
+            last = Some((v.frame, now_at.iter().map(|x| (x.0, x.1)).collect()));
+        }
+        out
+    }
+
+    /// The other player's body and its hands at a loaded machine while its late `Move` and `BodyHand` inputs are held,
+    /// against every late input rolled back at once (@coordinator-opus's check for the coalescer's hand set).
+    ///
+    /// Red [V, release, 1 ms frames]: a held `Move` keeps its last stick sample, so A walks B's body on past its stop for
+    /// up to the window and the release snaps it back: drawn at 13.0 m/s after the stop (5.0 rolled back at once),
+    /// 5.667 while walking (5.0); B's hands ride on the body. Ignored until the coordinator rules whether a held `Move`
+    /// is previewed too.
+    #[test]
+    #[ignore = "red: a held Move isn't previewed yet (the coordinator's ruling); two 8 s runs, release"]
+    fn a_walking_body_and_its_hands_move_while_held_as_rolled_back_at_once() {
+        let cost = Some(Duration::from_millis(1));
+        let frames = 8 * 60;
+        let held = walk_run(None, cost, frames);
+        let each = walk_run(Some(Duration::ZERO), cost, frames);
+        let fastest = |r: &[(u64, f32, f32)], from: u64, to: u64, k: usize| {
+            r.iter()
+                .filter(|x| (from..to).contains(&x.0))
+                .map(|x| if k == 0 { x.1 } else { x.2 })
+                .fold(0.0f32, f32::max)
+        };
+        let rows = [
+            ("body while walking", fastest(&held, 60, 240, 0), fastest(&each, 60, 240, 0)),
+            ("hands while walking", fastest(&held, 60, 240, 1), fastest(&each, 60, 240, 1)),
+            ("body after the stop", fastest(&held, 240, frames, 0), fastest(&each, 240, frames, 0)),
+            ("hands after the stop", fastest(&held, 240, frames, 1), fastest(&each, 240, frames, 1)),
+        ];
+        println!("held against rolled back at once, 1 ms frames: {rows:.3?}");
+        for (what, h, e) in rows {
+            assert!((h - e).abs() <= 1e-3, "{what}: {h:.3} m/s held, {e:.3} rolled back at once");
+        }
+    }
+
     /// A strike through a drain (@coordinator-opus, test 1). B's closed hands sweep at 0.63 m/s, above
     /// the speed test's threshold all run, while its 3 s lead drains. In M1 a player sends only hand inputs, so a strike
     /// is a closed hand pushing balls.
