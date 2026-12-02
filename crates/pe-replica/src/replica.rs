@@ -3459,19 +3459,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// The ring's keyframe at `at` (E10, L3): grouped on the newest key before it, sharing what it can, or whole.
+    ///
+    /// A key saved with no late pose's preview live is never grouped on one saved under it (`set`): a swap clears the
+    /// mark but keeps the ring below T, so a flagged key can still be the newest before it. Such a key is saved
+    /// whole (@engine-architect's merge-order point on L3).
     fn keyframe(&mut self, at: Frame) {
+        let set = self.set_from.is_some();
         let prev =
-            at.0.checked_sub(1).and_then(|b| self.ring.at_or_before(Frame(b))).map(|(_, k)| Arc::clone(&k.image));
+            at.0.checked_sub(1)
+                .and_then(|b| self.ring.at_or_before(Frame(b)))
+                .filter(|(_, k)| set || !k.set)
+                .map(|(_, k)| Arc::clone(&k.image));
         match self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting) {
             Ok((image, _)) => {
                 let stale = self.stale_rows;
-                let key = Key {
-                    world: self.world.save(),
-                    vector: self.vector.clone(),
-                    image: Arc::new(image),
-                    stale,
-                    set: self.set_from.is_some(),
-                };
+                let key =
+                    Key { world: self.world.save(), vector: self.vector.clone(), image: Arc::new(image), stale, set };
                 self.ring.insert(at, key);
                 if let Some(on) = stale {
                     self.ring.depend(at, on);
@@ -3533,9 +3536,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         world.restore(&key.world);
         let (stale, vector) = (key.stale, key.vector.clone());
-        if !key.set {
-            self.set_from = None;
-        }
+        // A key a late pose's preview wrote marks the live history from its frame, even where the mark was cleared
+        // since (a swap keeps the ring below T); any other ends the mark.
+        self.set_from = key.set.then(|| self.set_from.map_or(k, |s| s.min(k)));
         self.body_targets.clear();
         self.frame = k;
         self.stale_rows = stale;
