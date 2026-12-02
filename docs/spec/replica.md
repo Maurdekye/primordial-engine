@@ -1268,7 +1268,11 @@ ruling 3). The calls, and what the replica does behind each:
   floor, `Cv`, the final cuts within `T_keep` (1.5 s by default, and at least the last 2; ruling 7), my root at a cut I
   diverged at until a later `finalize` agrees, my root at each cut I voted on that is not final yet, and each root a
   donor is serving (`set_served`).
-- **`physics_image(&root)`** is one blob with the root's `physics_global` (ruling 5; 6.2).
+- **`physics_image(&root)`** is one blob with the root's `physics_global` (ruling 5; 6.2). Its bytes are not
+  canonical across machines or histories: since the keyframe ring holds E10's grouped keyframes (L3), a state rebuilt
+  from one sits in other Box3D slots than the same state stepped live, and a transfer's bytes carry slots. The
+  `physics_global` is the state's identity: nothing may compare transfer bytes between machines or histories, or
+  address a transfer by a hash of its bytes (@engine-architect's ruling on L3).
 - **`set_served(&roots)`** (S2 v1.9) names the roots this member is serving as a donor, to a resync or a join: each
   stays held until a later call leaves it out (4.1). pe-app's `phases::Timed` forwards it, and a test checks that it
   does.
