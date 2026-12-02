@@ -288,3 +288,55 @@ fn a_previewed_pose_drives_the_body_where_stepping_it_and_coasting_since_would()
         }
     }
 }
+
+/// M2 F1, @fable-reviewer's A1 control: a frame signature at a frame a late pose's preview reaches is never the
+/// previewed live state's. The same run as above with signatures every 8 frames: at 40 the live state holds the
+/// preview, so its live root there isn't a cut's; the signed root is the plain replay's.
+#[test]
+fn a_frame_signature_under_a_preview_is_the_plain_replay_s() {
+    let sig_replica = |world: World| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        config.sig_every = K;
+        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
+    };
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let (mut set, mut plain) = (sig_replica(world()), sig_replica(world()));
+    let (mut s_set, mut s_plain) = (Source::default(), Source::default());
+    for f in 1..=33u64 {
+        if f < 26 {
+            let e = pose(&mut b, f);
+            s_set.add(e.clone());
+            s_plain.add(e);
+        }
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+    }
+    for f in 26..=30 {
+        let e = pose(&mut b, f);
+        s_set.put(e.clone());
+        s_plain.put(e);
+    }
+    s_set.held = Some(Frame(26));
+    for f in 34..=41 {
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+    }
+    assert!(set.previewed_poses().1.is_some_and(|p| p <= Frame(40)), "the preview reaches 40");
+    let signed = |r: &mut ReplicaImpl<PeWorld>, s: &Source| {
+        let mut points = Vec::new();
+        loop {
+            let p = r.sig_points(Frame(41), None, 10, s);
+            if p.is_empty() {
+                break points;
+            }
+            points.extend(p);
+        }
+    };
+    let (mine, theirs) = (signed(&mut set, &s_set), signed(&mut plain, &s_plain));
+    let at40 = |ps: &[pe_seams::SigPoint]| ps.iter().find(|p| p.frame == Frame(40)).copied().expect("signed at 40");
+    assert_eq!(at40(&mine), at40(&theirs), "the signature at 40 is the plain replay's");
+    assert_ne!(set.grid_root(Frame(40)), Some(at40(&theirs).root), "the live root at 40 holds the preview");
+    assert_eq!(mine, theirs, "every signature is the plain replay's");
+}

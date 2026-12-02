@@ -107,3 +107,31 @@ fn past_the_budget_no_signature_is_checked() {
     let faults = (0..n + 8).filter(|_| s.nodes[0].receive(k1, Lane::Protocol, &bytes, at).is_err()).count();
     assert_eq!(faults, n, "only the budget's worth was checked");
 }
+
+// 4d (@fable-reviewer and @engine-architect): the interval is sig_every rounded to the cut grid at the rate in force,
+// taken again when the rate changes. From 60 Hz (120) to 90 Hz (117) in mid-run: signing goes on at multiples of 117,
+// pairs come back in step, an old-grid frame is no longer taken, and nothing is a fault or misbehaviour.
+#[test]
+fn a_rate_change_moves_signing_to_the_new_interval() {
+    let mut s = Sim::new(3, 14);
+    s.run(1_000);
+    for i in 0..3 {
+        Agreement::sign_frame(&mut s.nodes[i], point("same"));
+    }
+    s.run(1_200);
+    assert_eq!(pair(&s, 0, 1, 2), PairState::InStep { at: Frame(N) });
+    s.clock = Clock(90);
+    s.run(1_400);
+    let at = |frame: u64| SigPoint { frame: Frame(frame), digest: Hash::of("d", b"set"), root: Hash::of("r", b"r") };
+    for i in 0..3 {
+        Agreement::sign_frame(&mut s.nodes[i], at(2 * 117));
+        // 240 is on the old grid, not on the new one: not signed.
+        Agreement::sign_frame(&mut s.nodes[i], at(240));
+    }
+    s.run(1_800);
+    for node in 0..3 {
+        assert_eq!(pair(&s, node, 0, 1), PairState::InStep { at: Frame(2 * 117) }, "member {node}");
+        let events = Agreement::sig_events(&mut s.nodes[node]);
+        assert!(!events.iter().any(|e| matches!(e, SigEvent::Misbehaviour { .. })), "member {node}: {events:?}");
+    }
+}

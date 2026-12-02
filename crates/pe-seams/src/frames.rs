@@ -29,6 +29,15 @@ pub fn set_digest(heads: impl IntoIterator<Item = (ChainId, u64, EntryRef)>) -> 
     h.finish()
 }
 
+/// The signature interval in frames (design note 2.1, draft 4d; @fable-reviewer and @engine-architect): `sig_every`
+/// (`N`, a world setting) rounded to the nearest multiple of the cut grid `cut_every`, and at least one grid step, so
+/// every signature frame is a grid frame, where the replica already takes a root. 120 at 60 and 120 Hz, 119 at 72 Hz,
+/// 117 at 90 Hz. Signature frames are its multiples under the rate in force, never counted from a rate change.
+pub fn sig_interval(sig_every: u64, cut_every: u64) -> u64 {
+    let c = cut_every.max(1);
+    ((sig_every.saturating_mul(2) + c) / (2 * c)).max(1) * c
+}
+
 /// What a member signs at a frame: the frame, the set digest of the state there, and the state's root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SigPoint {
@@ -86,6 +95,16 @@ mod tests {
     }
     fn e(n: u8) -> EntryRef {
         EntryRef(Hash::of("e", &[n]))
+    }
+
+    #[test]
+    fn the_signature_interval_is_n_rounded_to_the_cut_grid() {
+        // (rate, the cut grid at 0.1 s, the interval)
+        for (rate, grid, interval) in [(60, 6, 120), (72, 7, 119), (90, 9, 117), (120, 12, 120), (30, 3, 120)] {
+            assert_eq!(sig_interval(120, grid), interval, "at {rate} Hz");
+        }
+        assert_eq!(sig_interval(1, 9), 9, "at least one grid step");
+        assert_eq!(sig_interval(120, 0), 120);
     }
 
     #[test]

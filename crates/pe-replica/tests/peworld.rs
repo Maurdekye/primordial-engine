@@ -4618,6 +4618,36 @@ mod frame_sigs {
         assert_eq!(Some(point.root), r.grid_root(point.frame), "the root of that state");
     }
 
+    // 4d (@fable-reviewer's control): with a cut grid of 9 frames (90 Hz at 0.1 s), N = 120 rounds to 117, so every
+    // signature frame is a grid frame and has its root from the live step; two members sign the same frames alike.
+    #[test]
+    fn at_a_grid_of_nine_signatures_are_every_117_frames_each_with_its_root() {
+        let entries = drops_at(&[3, 50, 130, 240]);
+        let member = || {
+            let mut config = config();
+            (config.cut_every, config.sig_every) = (9, 120);
+            let mut r = ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config).expect("a replica");
+            let mut s = Source::default();
+            entries.iter().cloned().for_each(|e| s.add(e));
+            r.advance(Frame(400), &mut s);
+            let mut points = Vec::new();
+            loop {
+                let p = r.sig_points(Frame(398), None, 10, &s);
+                if p.is_empty() {
+                    break;
+                }
+                points.extend(p);
+            }
+            for p in &points {
+                assert_eq!(Some(p.root), r.grid_root(p.frame), "the root at {:?}", p.frame);
+            }
+            points
+        };
+        let (a, b) = (member(), member());
+        assert_eq!(a.iter().map(|p| p.frame.0).collect::<Vec<_>>(), vec![117, 234, 351]);
+        assert_eq!(a, b, "two members sign the same frames alike");
+    }
+
     // R3 (design note 2.2, "it must be absolute"): a joiner that imported the world at a cut has the same digest at
     // a later signature frame as a member that stepped every entry from genesis.
     #[test]

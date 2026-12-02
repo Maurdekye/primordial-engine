@@ -151,8 +151,9 @@ pub struct ReplicaConfig {
     /// [`GROUPED_MIN_RESTING`] by default. The same roots either way; tests set it past 1 for an all-whole ring to
     /// compare.
     pub keyframe_min_resting: f64,
-    /// (M2 F1) `N`: the live history records its state's heads at every frame that is a multiple of this, for the
-    /// frame signatures ([`ReplicaImpl::sig_heads`]). pe-agree's `sig_every`, a world setting.
+    /// (M2 F1) `N`: the live history records its state's heads at every multiple of `N` rounded to the cut grid
+    /// ([`pe_seams::sig_interval`]), for the frame signatures ([`ReplicaImpl::sig_heads`]). pe-agree's `sig_every`, a
+    /// world setting.
     pub sig_every: u64,
 }
 
@@ -1766,7 +1767,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // (M2 F1) The copy's state at each signature frame it passed: its heads, and its root there (rules 2 and 3).
         for (f, v, root) in &swap.passed {
-            if f.0.is_multiple_of(self.config.sig_every.max(1))
+            if f.0.is_multiple_of(self.sig_interval())
                 && let Some(heads) = self.absolute_heads(v)
             {
                 self.sig_heads.insert(*f, SigState { heads, root: Some(*root) });
@@ -2807,6 +2808,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         root
     }
 
+    /// (M2 F1, 4d) The signature interval: `sig_every` rounded to the cut grid ([`pe_seams::sig_interval`]).
+    fn sig_interval(&self) -> u64 {
+        pe_seams::sig_interval(self.config.sig_every, self.config.cut_every)
+    }
+
     /// (M2 F1) The absolute heads of a state with vector `v` (design note 2.2): the import's heads under it, then each
     /// chain's last stepped entry. `None` for a vector based on a state other than my last import, whose heads I don't
     /// hold.
@@ -2871,7 +2877,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         max: usize,
         source: &dyn EntrySource,
     ) -> Vec<SigPoint> {
-        let n = self.config.sig_every.max(1);
+        let n = self.sig_interval();
         let settled = |f: Frame| horizon.is_some_and(|h| f < h);
         let changed: BTreeSet<Frame> = (self.sig_heads.range(..window_low))
             .filter(|(f, s)| self.sig_signed.get(f).is_some_and(|d| *d != digest_of(&s.heads)))
@@ -3422,7 +3428,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         });
         // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state, unless it is
         // owed (E3) or the state is a preview's (C4, a late pose's), which no cut's root may come from.
-        if live && next.0.is_multiple_of(self.config.sig_every.max(1)) {
+        if live && next.0.is_multiple_of(self.sig_interval()) {
             let root = root.filter(|_| !self.preview_at_or_below(next));
             self.record_sig_heads(next, root);
         }

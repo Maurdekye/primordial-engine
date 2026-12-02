@@ -5687,6 +5687,8 @@ impl Agreement for Node {
             self.rate_anchor.clear();
         }
         self.rate_hz = rate;
+        // (M2 F1, 4d) The signature interval at this rate: sig_every rounded to the cut grid.
+        self.sigs.set_every(pe_seams::sig_interval(self.cfg.sig_every, self.cfg.cut_every(rate)));
         self.ticked = true;
         self.present = clock.frame_at(now);
         if let Some(p) = self.present {

@@ -126,6 +126,13 @@ impl Sigs {
         self.every
     }
 
+    /// The interval in force (design note 2.1, 4d: `sig_every` rounded to the cut grid at the world's rate), taken
+    /// again when the rate changes. Signature frames are absolute multiples of it: a held signature for a frame off the
+    /// new grid simply ages out, and one arriving for such a frame after the change is no longer taken.
+    pub fn set_every(&mut self, every: u64) {
+        self.every = every.max(1);
+    }
+
     /// The durable start counter this member's revisions carry.
     pub fn set_boot(&mut self, boot: u32) {
         self.boot = boot;
