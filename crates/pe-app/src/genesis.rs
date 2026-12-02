@@ -760,6 +760,8 @@ pub(crate) fn settings() -> NodeConfig {
 pub(crate) fn replica_config(node: &NodeConfig, rate: SimRate, clock: Arc<dyn FrameClock>) -> ReplicaConfig {
     let mut config = ReplicaConfig::new(rate, Duration::from_secs_f64(node.cut_interval_s), clock);
     config.cut_every = node.cut_every(rate.hz());
+    // (M2 F1) Signature frames: pe-agree's interval, rounded to this grid by both (note 4d).
+    config.sig_every = node.sig_every;
     config.physics = config.physics.with_workers(physics_workers());
     config.skip_replay_roots = skip_replay_roots();
     // A merge restores at a final cut up to the merge window back (S7 row 4b): the replica keeps final cuts that far.

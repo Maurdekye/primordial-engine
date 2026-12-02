@@ -762,6 +762,7 @@ fn main() {
     // menu's files sit beside it.
     let identity =
         options.identity.clone().map_or_else(net::default_identity_path, Ok).unwrap_or_else(|e| fail(&e.to_string()));
+    net::set_sig_boot_file(&identity);
     let seed = if networked {
         net::identity_seed(&identity)
             .unwrap_or_else(|e| fail(&format!("the identity file {}: {e}", identity.display())))

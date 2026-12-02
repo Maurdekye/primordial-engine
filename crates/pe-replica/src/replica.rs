@@ -5901,6 +5901,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
     }
 
+    fn sig_points_due(&mut self, horizon: Option<Frame>, max: usize, source: &dyn EntrySource) -> Vec<SigPoint> {
+        // Below the floor (the newest final cut) and below a swap's frame no on-loop rollback goes.
+        let low = self.floor_frame().max(self.rerun_floor().unwrap_or(Frame(0)));
+        self.sig_points(low, horizon, max, source)
+    }
+
     fn vote_holds(&self) -> Vec<Frame> {
         let Some(runner) = self.runner.as_deref() else { return Vec::new() };
         let base = self.base_frame();

@@ -412,6 +412,50 @@ pub fn default_identity_path() -> io::Result<PathBuf> {
 /// This machine's identity seed: read from `path` (64 hex digits), or made from the OS's randomness and written there
 /// on first use, readable by its owner only on Unix. The member key and pe-agree's signer both derive from it
 /// (app.md 4 step 2).
+/// (M2 F1) The file this machine's frame-signature start counter is kept in, beside its identity file: set once by main.
+static SIG_BOOT_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// (M2 F1) Keep the frame signatures' start counter beside the identity file at `identity` (`<identity>.sigboot`).
+pub fn set_sig_boot_file(identity: &Path) {
+    let mut name = identity.as_os_str().to_owned();
+    name.push(".sigboot");
+    let _ = SIG_BOOT_FILE.set(PathBuf::from(name));
+}
+
+/// (M2 F1, design note 2.3, engine-architect's L5) The next start counter for this machine's frame-signature
+/// revisions: the stored one plus one, written back durably (a new file, synced, then renamed over the old) before it
+/// is used, so a restart never signs two roots under one revision. A missing file counts as 0; an unreadable one, or
+/// none set (tests, local play), as 0 too, with nothing written.
+pub fn next_sig_boot(path: &Path) -> io::Result<u32> {
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            text.trim().parse::<u32>().map_err(|_| io::Error::other(format!("{}: not a count", path.display())))?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let next = old.checked_add(1).ok_or_else(|| io::Error::other("the start counter is exhausted"))?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, format!("{next}\n").as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(next)
+}
+
+/// (M2 F1) This start's counter for a new node, from [`set_sig_boot_file`]'s file; 0 without one.
+fn sig_boot() -> u32 {
+    let Some(path) = SIG_BOOT_FILE.get() else { return 0 };
+    next_sig_boot(path).unwrap_or_else(|e| {
+        eprintln!("frame signatures: the start counter {}: {e}; signing under start 0", path.display());
+        0
+    })
+}
+
 pub fn identity_seed(path: &Path) -> io::Result<[u8; 32]> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -1308,12 +1352,13 @@ impl Endpoint {
             return self.fail(NetError::Genesis(GenesisError::Agree { record: agree, mine }));
         }
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
-        let node = with_spill(Node::new(
+        let mut node = with_spill(Node::new(
             cfg,
             Box::new(Identity::from_seed(&self.seed)),
             Box::new(StrictVerifier),
             (self.host)(),
         ));
+        node.set_sig_boot(sig_boot());
         let welcome = self.welcome.take().ok_or_else(|| NetError::Core("no welcome".into()))?;
         Ok(Session {
             me: self.me,

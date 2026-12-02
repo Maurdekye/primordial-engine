@@ -43,6 +43,7 @@ use bytes::Bytes;
 
 use crate::agree::{Cut, CutRef, FinalCut, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
+use crate::frames::SigPoint;
 use crate::ids::{EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
@@ -852,6 +853,16 @@ pub trait Replica: Send {
     /// advance, a rollback that removes a commit, or a rebuilt replica never leaves a hold behind. Readiness changes
     /// only whether this machine may vote: activation stays at the row's frame. Empty by default (@coordinator-opus; S2 v1.7).
     fn vote_holds(&self) -> Vec<Frame> {
+        Vec::new()
+    }
+
+    /// (S2 v1.19; M2 F1, @fable-reviewer's design note 2.3) The frame signatures due, at most `max`, oldest first:
+    /// this machine's own state at signature frames that no rollback can change any more (below its rollback floor,
+    /// which while the vote runs is its newest final cut), each with the set digest of the entries it applied and its
+    /// root. `horizon`: the source's h, below which a frame is settled (rule 3). What is returned counts as signed;
+    /// the driver passes each to [`crate::Agreement::sign_frame`]. Empty by default (a replica without signatures).
+    fn sig_points_due(&mut self, horizon: Option<Frame>, max: usize, source: &dyn EntrySource) -> Vec<SigPoint> {
+        let _ = (horizon, max, source);
         Vec::new()
     }
 
