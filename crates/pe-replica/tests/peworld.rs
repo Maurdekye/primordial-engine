@@ -4603,6 +4603,21 @@ mod frame_sigs {
         assert!(r.sig_points(window_low, None, 10, &s).is_empty(), "nothing is signed twice");
     }
 
+    // @api-eng's first call (F5's donor): the signature point of the newest kept state at or below a frame, off the
+    // signature grid as often as not, with its absolute heads and the root of exactly that set.
+    #[test]
+    fn the_newest_kept_state_at_or_below_a_frame_is_signed_on_demand() {
+        let entries = drops_at(&[3, N - 1, N + 2]);
+        let (mut r, s) = run(genesis(), &entries, 4 * N, true);
+        let asked = Frame(N + K + 3);
+        let (point, heads) = r.sig_point_at(asked, &s).expect("a kept state");
+        assert!(point.frame <= asked && point.frame > Frame(0), "the newest kept state at or below {asked:?}");
+        let last = entries.iter().rfind(|e| e.entry.stamp < point.frame).expect("an entry below it");
+        assert_eq!(heads, vec![head(last)], "the entries stamped below {:?}", point.frame);
+        assert_eq!(point.digest, digest(&heads));
+        assert_eq!(Some(point.root), r.grid_root(point.frame), "the root of that state");
+    }
+
     // R3 (design note 2.2, "it must be absolute"): a joiner that imported the world at a cut has the same digest at
     // a later signature frame as a member that stepped every entry from genesis.
     #[test]

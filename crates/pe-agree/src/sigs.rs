@@ -38,6 +38,8 @@ pub const SIG_BURST: u64 = 32;
 /// A sender's signature budget: one more each this many nanoseconds (4 a second: an honest member signs a frame
 /// about every 2 s, plus a re-run's and the settled re-signs).
 pub const SIG_REFILL_NS: i64 = 250_000_000;
+/// The most on-demand signatures remembered for reuse ([`Sigs::on_demand`]).
+pub const MAX_ON_DEMAND: usize = 64;
 /// The most events held for [`Sigs::take_events`]; past it the newest are dropped and counted
 /// ([`Sigs::events_dropped`]), so a member raising events faster than the driver drains them can't grow memory.
 pub const MAX_EVENTS: usize = 1024;
@@ -99,6 +101,8 @@ pub struct Sigs {
     boot: u32,
     signed: u32,
     events_dropped: u64,
+    /// On-demand signatures by (frame, digest): the root and revision signed, for reuse.
+    on_demand: BTreeMap<(Frame, Hash), (Hash, u64)>,
 }
 
 impl Sigs {
@@ -113,6 +117,7 @@ impl Sigs {
             boot: 0,
             signed: 0,
             events_dropped: 0,
+            on_demand: BTreeMap::new(),
         }
     }
 
@@ -153,6 +158,27 @@ impl Sigs {
         let revision = (u64::from(self.boot) << 32) | u64::from(self.signed);
         self.insert(me, point, revision);
         Some(revision)
+    }
+
+    /// (@api-eng's first call, for F5's donor) The revision to sign `point` under for one asker, off the grid or on
+    /// it, kept out of the shared signatures and the pairs: `(revision, true)` for a new signature, or the revision of
+    /// the one already given for the same frame, digest and root, `(revision, false)`, so a donor serving many joiners
+    /// signs each state once. A different root for a frame and digest given before takes a higher revision. At most
+    /// [`MAX_ON_DEMAND`] are remembered, the oldest frames forgotten first.
+    pub fn on_demand(&mut self, point: SigPoint) -> (u64, bool) {
+        let key = (point.frame, point.digest);
+        if let Some(&(root, revision)) = self.on_demand.get(&key)
+            && root == point.root
+        {
+            return (revision, false);
+        }
+        self.signed = self.signed.wrapping_add(1);
+        let revision = (u64::from(self.boot) << 32) | u64::from(self.signed);
+        self.on_demand.insert(key, (point.root, revision));
+        while self.on_demand.len() > MAX_ON_DEMAND {
+            self.on_demand.pop_first();
+        }
+        (revision, true)
     }
 
     /// Take another member's signature, already charged to its sender's budget ([`Sigs::charge`]) and checked as signed

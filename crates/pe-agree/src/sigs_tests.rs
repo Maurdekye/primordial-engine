@@ -193,3 +193,19 @@ fn a_late_match_is_recorded_and_changes_nothing() {
     assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(2 * N) });
     assert_eq!(s.take_events(), vec![SigEvent::Late { a, b, frame: Frame(N), in_step: false }]);
 }
+
+// R9 (@api-eng's first call): an on-demand signature for the same frame, digest and root is the one given before; a
+// different root takes a higher revision; none of it enters the shared signatures or the pairs.
+#[test]
+fn an_on_demand_signature_is_reused_and_kept_apart() {
+    let mut s = Sigs::new(N);
+    s.set_boot(3);
+    let p = |frame: u64, root: &str| SigPoint { frame: Frame(frame), digest: h("d"), root: h(root) };
+    let (r1, fresh) = s.on_demand(p(N + 7, "x"));
+    assert!(fresh);
+    assert_eq!(s.on_demand(p(N + 7, "x")), (r1, false), "the same state is signed once");
+    let (r2, fresh) = s.on_demand(p(N + 7, "y"));
+    assert!(fresh && r2 > r1, "another root, a higher revision");
+    assert_eq!(s.slots(), 0, "kept apart from the shared signatures");
+    assert!(s.pair_states().is_empty());
+}

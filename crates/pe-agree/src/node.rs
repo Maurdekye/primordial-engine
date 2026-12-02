@@ -4525,6 +4525,23 @@ impl Node {
         self.sigs.set_boot(boot);
     }
 
+    /// (M2 F1; @api-eng's first call, for F5's donor) This member's frame signature of `point`, for one asker: signed
+    /// now, or the one given before for the same frame, digest and root, identical. Not sent, not kept among the shared
+    /// signatures and not compared; the caller sends it with the state it serves. `point.frame` may be off the grid.
+    pub fn sign_on_demand(&mut self, point: pe_seams::SigPoint) -> crate::sigs::FrameSig {
+        let (revision, _) = self.sigs.on_demand(point);
+        let mut f = crate::sigs::FrameSig {
+            signer: self.me,
+            frame: point.frame,
+            digest: point.digest,
+            root: point.root,
+            revision,
+            sig: pe_seams::Signature([0; 64]),
+        };
+        f.sig = self.signer.sign(&codec::frame_sig_signing_bytes(self.cfg.line, &f));
+        f
+    }
+
     /// The seq `key`'s author last announced for that chain (0 if none).
     fn announced_seq(&self, key: &ChainKey) -> u64 {
         self.announced

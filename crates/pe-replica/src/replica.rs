@@ -2911,6 +2911,34 @@ impl<W: WorldModel> ReplicaImpl<W> {
         out
     }
 
+    /// (M2 F1; @api-eng's first call, for F5's donor) The signature point of the newest state this replica keeps at or
+    /// below `at_or_below`: a kept cut's state or a ring keyframe, whichever is newer, off the signature grid as often as
+    /// not (kept states thin with age). Its heads are made absolute ([`Self::heads_of_kept`]) and its root is taken by
+    /// [`Self::root_of_set`]. `None` where no such state is kept, its heads can't be made absolute, or its root can't be
+    /// had. pe-agree signs it for the asker alone, outside the shared signatures.
+    pub fn sig_point_at(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<(SigPoint, Vec<ChainHead>)> {
+        let (k, heads) = self.heads_of_kept(at_or_below)?;
+        let root = self.root_of_set(k, &heads, source).ok()?;
+        Some((SigPoint { frame: k, digest: digest_of(&heads), root }, heads))
+    }
+
+    /// (M2 F1) The newest kept state's frame at or below `at_or_below`, and its absolute heads.
+    pub fn heads_of_kept(&self, at_or_below: Frame) -> Option<(Frame, Vec<ChainHead>)> {
+        let ring = self.ring.at_or_before(at_or_below).map(|(k, key)| (k, &key.vector));
+        let kept = self.kept.range(..=at_or_below).next_back().map(|(k, s)| (*k, &s.vector));
+        let (k, vector) = match (ring, kept) {
+            (Some(r), Some(c)) => {
+                if r.0 >= c.0 {
+                    r
+                } else {
+                    c
+                }
+            }
+            (r, c) => r.or(c)?,
+        };
+        Some((k, self.absolute_heads(vector)?))
+    }
+
     /// (M2 F1; @fable-reviewer's A1 and the answer to F1b's question) My root of the state at `at` with exactly `heads`
     /// applied: the cut-root path a vote takes (the live root where the live history stepped exactly that set and took
     /// one there; else an owed keyframe or a re-step from an unflagged base, never a previewed live state), with each
