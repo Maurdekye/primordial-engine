@@ -3101,6 +3101,7 @@ impl Sim {
                 }
             }
             shared.runner_not_running(watch.not_running());
+            shared.order_inputs(notes.order);
             shared.keep(s);
         }
         if let Some(s) = crate::api::agreed_of(&*self.replica) {

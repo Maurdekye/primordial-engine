@@ -137,6 +137,7 @@ mod tests {
             not_run: not_run.iter().map(|(a, w)| (*a, w.to_string())).collect(),
             faults: faults.iter().map(|(a, w)| (*a, w.to_string())).collect(),
             cycles: Vec::new(),
+            order: Default::default(),
         }
     }
 

@@ -800,6 +800,15 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   the build time. It changes nothing. Builds run one at a time per machine at idle priority, so a check may queue
   behind a commit's build; it runs on a worker through the build port (7.1), never the simulation thread, and the call's
   deadline bounds it.
+- **`order` lines** (S6 v1.17; logic.md 3.5, the commit's order preview): a built script's effect on the world's
+  order within a frame, as diagnostics of kind `order`: a write another script's (or the physics step's) can hide, at
+  severity `warning` (a note for PHYSICS unless a body is there now), and changes to the order, gone systems, pin
+  changes and unchecked scripts as `note`. They never refuse: `Diagnostics.ok` stays true. code_check gives them,
+  and so does apply's answer to a `code` change (`Outcome.diagnostics`), dry run and live, unless the change is
+  refused; the Outcome watch and history give for the same change has none. code_check takes an optional `target`, the
+  `a:` id of the script the source would replace; without it the source is checked as a new script, so its own
+  running version shows as another writer (a note says to pass `target`). The build port's `order_notes` computes
+  them from `WorldSource::order_inputs` and the snapshot the answer uses.
 - **A script is an asset, not an object.** It is bound to objects through a `Script` component.
 - **The `code` op** of `apply`: `{"op": "code", "id": <script asset id, or a $ref for a new script>, "source":
   "<text>" | "b:<hash>", "attach": [objects to bind]}`. In M1 the text is one file, `lib.rs`, depending only on
@@ -1349,6 +1358,9 @@ advice):
     change was re-run in below the final frame (5.4, 7).
   - **S6 v1.16** (a member that isn't responding, @api-eng): `MemberInfo.not_responding_s: Option<u32>`, left out
     while the member is heard; from `SessionFacts.not_responding` (5.1).
+  - **S6 v1.17** (the commit's order preview, @logic-eng; reviewer @api-eng): `DiagnosticKind::Order`,
+    `Outcome.diagnostics` (left out when empty), `CodeCheck.target: Option<String>` (7). `target` has no doc
+    description, since the tool list is at its budget.
 
 ## 12. Open points, and whose they are
 

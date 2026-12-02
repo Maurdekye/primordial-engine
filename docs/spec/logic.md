@@ -334,9 +334,8 @@ into the module, so they are the same bytes on every machine [I; to check with t
     age (`born`, the frame its asset first activated, carried forward by every later version and never taken from a
     commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
   - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
-    younger one), so each sees the ones before and the newest write stands. Two scripts may write one field. Not built yet [I]: the commit is to warn that one
-    write can hide the other's on an object carrying both scripts, and to preview changed relative orders and new
-    cycles. Each pure reader runs after every writer, so it sees the write that stands.
+    younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one
+    write can hide the other's (the order preview below). Each pure reader runs after every writer, so it sees the write that stands.
     A `prev` read runs before every writer, so it sees the value from before this step's script writes (this step's
     hand edits are already in it). A field's hook system (later) is its last writer whatever its age. A system
     that gives the physics step input through host calls runs before PHYSICS.
@@ -384,9 +383,12 @@ into the module, so they are the same bytes on every machine [I; to check with t
   - **What counts.** A bound component read or written, and a component in `reads` (other objects), count. Not yet
     [I]: a create of an object carrying a component (a write of it, for its readers), physics queries by host call
     (reads of the physics step's output), and host calls that give the physics step input. PHYSICS's own reads and
-    writes are one table, pe-replica's `physics_fields` [V: a test checks the writes]: it reads `Body`, `Shape`,
-    `Transform`, `Node`, `Name`, `Folder` (a body under a folder is never built), `Hand` and `Player`, and writes
-    `Transform` and `BodyState`. A player's `moved` and `prev_feet` are written by the world's frame end, between
+    writes are one table, pe-replica's `physics_fields` [V: two tests check the writes, field by field for
+    `Transform`]: it reads `Body`, `Shape`, all of `Transform` (its scale sizes the shapes), `Node`, `Name`, `Folder`
+    (a body under a folder is never built), `Hand` and `Player`, and writes `Transform`'s `chunk`, `pos` and `rot`
+    (never its `scale`) and `BodyState`. So a script that writes only a pose's scale runs before PHYSICS, which reads
+    it, but isn't a writer PHYSICS overrides. The step's repair of an out-of-limit row can change any field, but only
+    trusted code can write such a row, and a repair is a fault, not a write the order covers. A player's `moved` and `prev_feet` are written by the world's frame end, between
     frames. The order's version (`pe_logic::order::ORDER_VERSION`) is in the runner's identity and changes whenever the
     same world could order differently, so two runners that order differently never share an identity.
   - **Grain** (manifest v3, SDK 3) [V pe-logic `tests/grain.rs`]. A binding may list the fields it uses. In
@@ -411,6 +413,27 @@ into the module, so they are the same bytes on every machine [I; to check with t
       [I]. A read of an undeclared field can't be detected; it sees whatever the order gives.
     - The `reads:` rule changes the order of some existing worlds, and field grain that of rebuilt scripts, so
       `ORDER_VERSION` is 2.
+  - **The commit's order preview** (rule 5; design-order-preview r2, @coordinator-opus's rulings) [V pe-logic
+    `tests/preview.rs`, pe-app `tests/builds.rs`]. `pe_logic::preview` computes the world's order with and without a
+    script version, through the runner's own `nodes_of` and `world_order`, from what this machine's runner computed
+    its order from (the bound scripts' manifests and ids, and the pins that cut; pe-replica publishes them as plain
+    data with its script notes). code_check, the commit's dry run and the live commit all give its result as
+    diagnostics of kind `order` (api.md 7), never a refusal:
+    - A field the version writes that another script, or PHYSICS, writes too, one line per pair with the fields.
+      Whose write stands comes from the computed order (the one that runs later), not from age: an older
+      `post_physics` writer stands over a newer `pre_physics` one. Against another script it's a warning; against
+      PHYSICS a note, and a warning only when an object the system would run on has a body now. For a new version
+      of a running script it counts the objects both systems run on (its running version's tag and every bound
+      component) in the dry run's snapshot; a new script's tag is on no object yet.
+    - Changes to the order: dropped dependencies that appear or go away (the two orders' break sets, keyed by kind
+      and component, so a field named for the first time changes nothing), and two writers of one field whose
+      order flips, such as two systems of one script reordered in the source. Systems match by script and name.
+    - The replaced script's systems the version no longer has ("gone"), a world pin whose use changes (a renamed
+      system unhooks its pin), and the active scripts this machine isn't running, whose writes it can't check.
+    - At most 20 lines, warnings first, then "and N more". Checked as a new script, a version's own running copy
+      shows as another writer: code_check's `target` names the script it replaces.
+    - Not covered: systems sharing no field can still differ by event order, commands, or two `set_velocity` calls
+      on one body.
   - **The old order.** `Rule::KeyThenIndex` runs each stage by asset id, then the system's index, as before this rule.
     It keeps the runner identity runners had then, so a replay of a recording made before it selects it by the
     recording's engine version, never by a manifest's version.

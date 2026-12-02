@@ -427,6 +427,8 @@ pub struct Builder {
     gate: Gate,
     /// Kills the builds in flight at a session change ([`Builder::cancel`]).
     kill: pe_logic::build::BuildKill,
+    /// The manifests of the modules it built lately, by module hash, for their commit's `order` lines.
+    manifests: Mutex<Vec<(Hash, Arc<pe_logic::manifest::Manifest>)>>,
 }
 
 /// How many versions the build cache keeps.
@@ -487,7 +489,8 @@ impl Builder {
     pub fn new(config: BuildConfig, inbox: ModuleInbox) -> Result<Builder, BuildError> {
         let ids = toolchain_and_sdk(&config.toolchain, &config.sdk)?;
         let kill = pe_logic::build::BuildKill::new();
-        Ok(Builder { config, inbox, ids, built: Mutex::new(Cache::default()), gate: Gate::default(), kill })
+        let manifests = Mutex::new(Vec::new());
+        Ok(Builder { config, inbox, ids, built: Mutex::new(Cache::default()), gate: Gate::default(), kill, manifests })
     }
 
     /// Kills every build in flight, cargo's whole process tree with it, and every build asked for from now on, so the
@@ -715,6 +718,32 @@ impl Builder {
 }
 
 impl Builds for Builder {
+    /// The `order` lines for a module this builder built (crate::order_notes): its own components under the ids the
+    /// build gave them, the engine's by the world's table.
+    fn order_notes(
+        &self,
+        built: &pe_api::builds::Built,
+        replaces: Option<[u8; 32]>,
+        inputs: &pe_seams::replica::OrderInputs,
+        snap: &pe_world::WorldSnapshot,
+    ) -> Vec<Diagnostic> {
+        let manifest = (self.manifests.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter())
+            .find(|(h, _)| *h == built.module)
+            .map(|(_, m)| m.clone());
+        let Some(manifest) = manifest else { return Vec::new() };
+        let ids = (manifest.components.iter())
+            .map(|c| {
+                if c.name == pe_logic::pose::NAME {
+                    return pe_logic::pose::ID;
+                }
+                let engine = pe_world::script::ENGINE_COMPONENTS.iter().find(|e| e.name == c.name).map(|e| e.id);
+                let own = built.components.iter().find(|d| d.name() == c.name).map(|d| d.id());
+                engine.or(own).unwrap_or(pe_sim::ComponentId(0))
+            })
+            .collect();
+        crate::order_notes::notes(&manifest, ids, built.module, replaces, inputs, snap)
+    }
+
     /// An author's build (api.md 7.1): after the attester's builds and the API builds before it, and refused past the
     /// author's time margin, cached or not. rustc's warnings about the script's own source come back with it.
     fn build(&self, archive: &[u8], deadline: Instant) -> Result<pe_api::builds::Built, BuildRefused> {
@@ -766,6 +795,13 @@ impl Builds for Builder {
         // The version's tag with the module's own components: pe-api registers exactly these under the commit, and
         // pe-world refuses a `Register` without exactly one tag (world-model.md 7.9), so without it every live `code`
         // op was refused `Invalid` (@iter-bench's c-to-F probe, 2026-11-17).
+        {
+            let mut m = self.manifests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            m.retain(|(h, _)| *h != b.described.module);
+            m.push((b.described.module, b.described.manifest.clone()));
+            let over = m.len().saturating_sub(CACHED);
+            m.drain(..over);
+        }
         let mut components = b.described.components;
         components.push(tag_desc(&v));
         Ok(pe_api::builds::Built {

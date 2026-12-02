@@ -247,6 +247,8 @@ pub struct Described {
     /// The per-player modes its components declare (logic.md 7.4), under V's ids, ascending by (component, field):
     /// what the commit's `Register` carries beside the descriptions, and a voter's build must give the same.
     pub modes: Vec<pe_world::per_player::Declared>,
+    /// Its manifest, for the commit's order preview (logic.md 3.5).
+    pub manifest: Arc<Manifest>,
 }
 
 impl Described {
@@ -256,7 +258,7 @@ impl Described {
         let components = own_components(manifest, v).map_err(refused)?;
         let systems = manifest.systems.iter().map(|s| s.name.clone()).collect();
         let modes = declared_modes(manifest, &components).map_err(refused)?;
-        Ok(Described { module, components, systems, modes })
+        Ok(Described { module, components, systems, modes, manifest: Arc::new(manifest.clone()) })
     }
 }
 
@@ -365,16 +367,23 @@ fn engine_table() -> Vec<EngineComponent<'static>> {
         .collect()
 }
 
-/// The fields the physics step reads and writes, as the order within a frame sees it (logic.md 3.5), at component
-/// grain: the engine components a script may name. From the replica's physics stage (the movers, the hands, the step
-/// and the write-back; @vdw-physics). It reads bodies, shapes, poses, the hierarchy (compound shapes, world poses),
-/// names (inert template folders), hands and players, and writes poses, and `BodyState` at cut frames. It writes no hand or player row: `end_frame` writes a
-/// player's `moved` and `prev_feet`, as world state between frames. `tests/players.rs` checks the writes.
+/// The fields the physics step reads and writes, as the order within a frame sees it (logic.md 3.5), from the
+/// replica's physics stage (the movers, the hands, the step and the write-back; @vdw-physics). It reads bodies,
+/// shapes, all of a pose (its scale sizes the shapes), the hierarchy (compound shapes, world poses), names (inert
+/// template folders), hands and players. It writes a pose's `chunk`, `pos` and `rot`, never its `scale` (`place`
+/// keeps the old scale), and `BodyState` at cut frames. It writes no hand or player row: `end_frame` writes a
+/// player's `moved` and `prev_feet`, as world state between frames. `tests/players.rs` and peworld's grab-and-throw
+/// test check the writes, field by field for `Transform`.
 pub fn physics_fields() -> &'static pe_logic::order::Physics<pe_logic::run::Field> {
     use pe_world::components::ids;
     static TABLE: std::sync::OnceLock<pe_logic::order::Physics<pe_logic::run::Field>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         let whole = |c: ComponentId| (c, pe_logic::run::WHOLE);
+        let transform = |name: &str| {
+            let fields = <pe_sim::Transform as pe_sim::Component>::fields();
+            let i = fields.iter().position(|f| f.name == name).expect("a Transform field");
+            (ComponentId::TRANSFORM, i as u32)
+        };
         pe_logic::order::Physics {
             reads: [
                 ids::BODY,
@@ -390,7 +399,7 @@ pub fn physics_fields() -> &'static pe_logic::order::Physics<pe_logic::run::Fiel
             .into_iter()
             .map(whole)
             .collect(),
-            writes: [ComponentId::TRANSFORM, ids::BODY_STATE].into_iter().map(whole).collect(),
+            writes: ["chunk", "pos", "rot"].into_iter().map(transform).chain([whole(ids::BODY_STATE)]).collect(),
         }
     })
 }
@@ -633,6 +642,22 @@ impl ScriptRunner for LogicRunner {
         self.faults.clone()
     }
 
+    /// What the order was computed from, for the commit's preview (logic.md 3.5): the bound scripts and the pins that
+    /// cut.
+    fn order_inputs(&self) -> pe_seams::replica::OrderInputs {
+        let scripts = (self.logic.scripts())
+            .map(|l| pe_seams::replica::OrderScript {
+                asset: l.key().0,
+                born: l.born().0,
+                manifest: l.manifest().bytes.clone(),
+                ids: l.component_ids().iter().map(|c| c.0).collect(),
+            })
+            .collect();
+        let pins =
+            (self.pins.iter().flat_map(|(_, p)| p)).map(|p| (p.script.0, p.system.clone(), p.component.0)).collect();
+        pe_seams::replica::OrderInputs { scripts, pins, not_running: Vec::new() }
+    }
+
     fn cycle_notes(&self) -> Vec<pe_seams::replica::CycleNote> {
         use pe_logic::order::{PinUse, Why};
         use pe_seams::replica::{CycleHow, CycleNote};
@@ -663,6 +688,9 @@ impl ScriptRunner for LogicRunner {
                 CycleNote { reader: name(r), writer: name(w), component: c.0, how }
             })
             .collect();
+        // At field grain one read can be on a cycle through several fields of a component: one note each.
+        let mut seen = std::collections::BTreeSet::new();
+        notes.retain(|n| seen.insert((n.reader.clone(), n.writer.clone(), n.component, n.how as u8)));
         for (p, u) in &order.pins {
             let how = match u {
                 PinUse::Cut => continue,

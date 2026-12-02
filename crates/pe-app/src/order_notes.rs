@@ -1,0 +1,386 @@
+//! A commit's `order` lines (logic.md 3.5; design-order-preview r2, @coordinator-opus's rulings): the writes another
+//! script's (or the physics step's) can hide, and the changes the commit makes to the world's order, from what this
+//! machine's runner computed its order from. code_check, the commit's dry run and the live commit all give them; they
+//! are never a refusal.
+//!
+//! - A hidden write is one line per pair (the candidate's system, the other system or PHYSICS), listing the fields,
+//!   with whose write stands from the computed order. Against another script it's a warning; against PHYSICS a note,
+//!   and a warning only when an object the system would run on has a body now. "On N objects" counts only for a new
+//!   version of a running script (a new script's tag is on no object yet), from the dry run's own snapshot, with the
+//!   running version's tag and component ids (a commit re-keys the script's own components, logic.md 6.1).
+//! - The notes that change how the rest reads (scripts this machine isn't running, "checked as a new script") come
+//!   first among the notes; then the order's changes, gone systems and pin changes.
+//! - At most [`CAP`] lines, warnings first, in a fixed order, then "and N more".
+
+use std::sync::Arc;
+
+use pe_logic::manifest::Manifest;
+use pe_logic::order::PinUse;
+use pe_logic::preview::{Decl, Hide, Kind, Preview, Sys, preview};
+use pe_logic::run::{CyclePin, Field, WHOLE};
+use pe_seams::replica::OrderInputs;
+use pe_seams::world_api::{Diagnostic, DiagnosticKind, Severity};
+use pe_seams::{Hash, ObjectId};
+use pe_sim::ComponentId;
+use pe_world::WorldSnapshot;
+
+/// The most `order` lines one answer carries (they land in agents' contexts).
+pub const CAP: usize = 20;
+
+/// What the lines read of the world: the dry run's snapshot, or a test's.
+pub trait View {
+    fn objects(&self) -> Vec<ObjectId>;
+    fn components_on(&self, o: ObjectId) -> Vec<ComponentId>;
+    /// The running version's tag of script `asset`.
+    fn tag_of(&self, asset: [u8; 32]) -> Option<ComponentId>;
+    fn component_name(&self, c: ComponentId) -> Option<String>;
+    fn field_name(&self, c: ComponentId, i: u32) -> Option<String>;
+}
+
+impl View for WorldSnapshot {
+    fn objects(&self) -> Vec<ObjectId> {
+        self.all().to_vec()
+    }
+
+    fn components_on(&self, o: ObjectId) -> Vec<ComponentId> {
+        WorldSnapshot::components_on(self, o)
+    }
+
+    fn tag_of(&self, asset: [u8; 32]) -> Option<ComponentId> {
+        let row = self.modules().get(&asset)?;
+        row.components.iter().copied().find(|&c| self.component_name(c).as_deref() == Some(pe_world::script::TAG_NAME))
+    }
+
+    fn component_name(&self, c: ComponentId) -> Option<String> {
+        self.component_desc(c).map(|d| d.name().to_string())
+    }
+
+    fn field_name(&self, c: ComponentId, i: u32) -> Option<String> {
+        self.component_desc(c)?.fields().get(i as usize).map(|f| f.name.clone())
+    }
+}
+
+/// The `order` lines for `manifest` (the candidate's, its components under `ids`), committed as the new version of
+/// `replaces` or, with `None`, as a new script keyed `fresh`.
+pub fn notes(
+    manifest: &Arc<Manifest>,
+    ids: Vec<ComponentId>,
+    fresh: Hash,
+    replaces: Option<[u8; 32]>,
+    inputs: &OrderInputs,
+    view: &dyn View,
+) -> Vec<Diagnostic> {
+    let world: Vec<Decl> = (inputs.scripts.iter())
+        .filter_map(|s| {
+            let manifest = Arc::new(pe_logic::manifest::decode(&s.manifest).ok()?);
+            Some(Decl {
+                key: Hash(s.asset),
+                born: s.born,
+                manifest,
+                ids: s.ids.iter().map(|&c| ComponentId(c)).collect(),
+            })
+        })
+        .collect();
+    let born = replaces.and_then(|a| world.iter().find(|d| d.key.0 == a)).map_or(u64::MAX, |d| d.born);
+    let key = replaces.map_or(fresh, Hash);
+    let candidate = Decl { key, born, manifest: manifest.clone(), ids };
+    let pins: Vec<CyclePin> = (inputs.pins.iter())
+        .map(|(a, s, c)| CyclePin { script: Hash(*a), system: s.clone(), component: ComponentId(*c) })
+        .collect();
+    let p = preview(&world, &candidate, replaces.map(Hash), pe_replica::logic::physics_fields(), &pins);
+    render(&p, &world, &candidate, replaces.is_some(), inputs.not_running.len(), view)
+}
+
+/// The lines for preview `p`.
+pub fn render(
+    p: &Preview,
+    world: &[Decl],
+    candidate: &Decl,
+    replacing: bool,
+    not_running: usize,
+    view: &dyn View,
+) -> Vec<Diagnostic> {
+    let script = |k: Hash| {
+        if k == candidate.key { "this script".to_string() } else { format!("a:{}", hex(&k.0)) }
+    };
+    let sys = |s: &Sys| match s {
+        None => "PHYSICS".to_string(),
+        Some((k, n)) => format!("{}.{n}", script(*k)),
+    };
+    let component = |c: ComponentId| name_of(c, candidate, world, view);
+    // (rank, line): 0 a warning, 1 a note that changes how the rest reads, 2 any other note.
+    let mut lines: Vec<(u8, Severity, String)> = Vec::new();
+    // The running version, whose tag and component ids objects carry before the commit.
+    let running = world.iter().find(|d| d.key == candidate.key);
+    for h in &p.hides {
+        let objects = match (replacing, running) {
+            (true, Some(r)) => runs_on(candidate, &h.mine, r, view),
+            _ => Vec::new(),
+        };
+        let both = match &h.other {
+            None => {
+                (objects.iter()).filter(|&&o| view.components_on(o).contains(&pe_world::components::ids::BODY)).count()
+            }
+            Some((k, n)) => {
+                let other = world.iter().find(|d| d.key == *k);
+                let theirs = other.map(|d| runs_on(d, n, d, view)).unwrap_or_default();
+                objects.iter().filter(|o| theirs.contains(o)).count()
+            }
+        };
+        let severity = if h.other.is_none() && both == 0 { Severity::Note } else { Severity::Warning };
+        let fields = fields_of(h, candidate, world, view);
+        let (later, earlier) = if h.mine_stands {
+            (format!("this script's {}", h.mine), sys(&h.other))
+        } else {
+            (sys(&h.other), format!("this script's {}", h.mine))
+        };
+        let on = match (both, &h.other) {
+            (0, None) => ", on any object with a body".to_string(),
+            (0, Some(_)) => ", on an object carrying both".to_string(),
+            (n, None) => format!(", on {n} object(s) with a body now"),
+            (n, Some(_)) => format!(", on {n} object(s) carrying both now"),
+        };
+        let rank = if severity == Severity::Warning { 0 } else { 2 };
+        lines.push((rank, severity, format!("{fields}: {later} runs later, so its write can hide {earlier}'s{on}.")));
+    }
+    if not_running > 0 {
+        lines.push((
+            1,
+            Severity::Note,
+            format!(
+                "Order: {not_running} active script(s) aren't running on this machine, so their writes aren't checked."
+            ),
+        ));
+    }
+    // Checked as a new script, its own running version shows as another writer: say how to check a new version.
+    if !replacing && p.hides.iter().any(|h| matches!(&h.other, Some((k, _)) if same_name(world, *k, candidate))) {
+        lines.push((
+            1,
+            Severity::Note,
+            "Order: checked as a new script; pass target (its a: id) to check it as a new version.".to_string(),
+        ));
+    }
+    for c in &p.changes {
+        let what = c.component.map(component).unwrap_or_default();
+        let text = match (c.kind, c.now) {
+            (Kind::Read, true) => {
+                format!("{} now reads {what} one step late (a cycle with {})", sys(&c.to), sys(&c.from))
+            }
+            (Kind::Read, false) => format!("{} now reads {what} this step", sys(&c.to)),
+            (Kind::Stands, true) => format!("{}'s write of {what} now stands over {}'s", sys(&c.from), sys(&c.to)),
+            (Kind::Stands, false) => {
+                format!("{}'s write of {what} no longer stands over {}'s", sys(&c.from), sys(&c.to))
+            }
+            (Kind::Prev, true) => format!("{} now sees {}'s write of {what} from this step", sys(&c.from), sys(&c.to)),
+            (Kind::Prev, false) => format!("{} now reads {what} as last step's", sys(&c.from)),
+            (Kind::FeedsPhysics, true) => format!("{}'s physics input now reaches the next step", sys(&c.from)),
+            (Kind::FeedsPhysics, false) => format!("{}'s physics input now reaches this step", sys(&c.from)),
+        };
+        lines.push((2, Severity::Note, format!("Order: {text}.")));
+    }
+    for g in &p.gone {
+        lines.push((2, Severity::Note, format!("Order: this script's {g} is gone.")));
+    }
+    for pc in &p.pins {
+        let now = match pc.now {
+            PinUse::Cut => "cuts its cycle".to_string(),
+            PinUse::Unused => "cuts nothing (its read is on no cycle, or its system isn't running)".to_string(),
+            PinUse::NotHonoured => "cuts its cycle only in part".to_string(),
+        };
+        let pin = format!("{}.{} reading {}", script(pc.pin.script), pc.pin.system, component(pc.pin.component));
+        lines.push((2, Severity::Note, format!("Order: the world's pin on {pin} now {now}.")));
+    }
+    // Stable: within a rank, the order they were made in, which follows the preview's sorted lists.
+    lines.sort_by_key(|(rank, _, _)| *rank);
+    let more = lines.len().saturating_sub(CAP);
+    let mut out: Vec<Diagnostic> = lines.into_iter().take(CAP).map(|(_, s, m)| order(s, m)).collect();
+    if more > 0 {
+        out.push(order(Severity::Note, format!("Order: and {more} more.")));
+    }
+    out
+}
+
+fn order(severity: Severity, message: String) -> Diagnostic {
+    Diagnostic { kind: DiagnosticKind::Order, severity, message, file: None, line: None, column: None, code: None }
+}
+
+/// The full id, as `a:` ids are written (api.md 7), so a tool can take it.
+fn hex(b: &[u8; 32]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether the running script `k` declares the same components as the candidate, by name: its own running version.
+fn same_name(world: &[Decl], k: Hash, candidate: &Decl) -> bool {
+    let names = |m: &Manifest| m.components.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    world.iter().any(|d| d.key == k && names(&d.manifest) == names(&candidate.manifest))
+}
+
+/// A component's name: from the world's registry, else from a manifest that binds it.
+fn name_of(c: ComponentId, candidate: &Decl, world: &[Decl], view: &dyn View) -> String {
+    if let Some(n) = view.component_name(c) {
+        return n;
+    }
+    (std::iter::once(candidate).chain(world))
+        .find_map(|d| d.ids.iter().position(|&i| i == c).map(|k| d.manifest.components[k].name.clone()))
+        .unwrap_or_else(|| format!("component {}", c.0))
+}
+
+/// The shared fields as "Light.intensity, Light.range", or "all of Light" when both write the whole component.
+fn fields_of(h: &Hide, candidate: &Decl, world: &[Decl], view: &dyn View) -> String {
+    let field = |&(c, i): &Field| {
+        let comp = name_of(c, candidate, world, view);
+        if i == WHOLE {
+            return format!("all of {comp}");
+        }
+        let f = view.field_name(c, i).or_else(|| {
+            let k = candidate.ids.iter().position(|&x| x == c)?;
+            candidate.manifest.components[k].fields.get(i as usize).map(|f| f.name.clone())
+        });
+        format!("{comp}.{}", f.unwrap_or_else(|| i.to_string()))
+    };
+    h.fields.iter().map(field).collect::<Vec<_>>().join(", ")
+}
+
+/// The objects system `system` of script `d` would run on now: those carrying the running version `running`'s tag
+/// and every component the system binds, each by its name in `running` (a component it doesn't have: no objects).
+fn runs_on(d: &Decl, system: &str, running: &Decl, view: &dyn View) -> Vec<ObjectId> {
+    let Some(s) = d.manifest.systems.iter().find(|s| s.name == system) else { return Vec::new() };
+    let Some(tag) = view.tag_of(running.key.0) else { return Vec::new() };
+    let mut bound = Vec::new();
+    for (n, _) in &s.bound {
+        let Some(k) = running.manifest.components.iter().position(|c| c.name == *n) else { return Vec::new() };
+        if running.ids[k] != pe_logic::pose::ID {
+            bound.push(running.ids[k]);
+        }
+    }
+    (view.objects().into_iter())
+        .filter(|&o| {
+            let on = view.components_on(o);
+            on.contains(&tag) && bound.iter().all(|c| on.contains(c))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use pe_logic::manifest::{Access, Component, Grain, Stage, System};
+    use pe_logic::preview::Change;
+
+    use super::*;
+
+    const OWN_V1: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
+    const OWN_V2: ComponentId = ComponentId(ComponentId::FIRST_USER + 2);
+    const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 3);
+    const T: ComponentId = ComponentId::TRANSFORM;
+
+    /// Objects and their components; the running script [1; 32]'s tag is `TAG`.
+    struct Fake(BTreeMap<ObjectId, Vec<ComponentId>>);
+
+    impl View for Fake {
+        fn objects(&self) -> Vec<ObjectId> {
+            self.0.keys().copied().collect()
+        }
+        fn components_on(&self, o: ObjectId) -> Vec<ComponentId> {
+            self.0.get(&o).cloned().unwrap_or_default()
+        }
+        fn tag_of(&self, asset: [u8; 32]) -> Option<ComponentId> {
+            (asset == [1; 32]).then_some(TAG)
+        }
+        fn component_name(&self, _: ComponentId) -> Option<String> {
+            None
+        }
+        fn field_name(&self, _: ComponentId, _: u32) -> Option<String> {
+            None
+        }
+    }
+
+    /// Script [1; 32] with system `spin`, binding its own `Spin` (under `own`) and writing `pe.Transform`'s pos.
+    fn spin(own: ComponentId) -> Decl {
+        let comp = |n: &str| Component { name: n.into(), size: 4, align: 4, fields: Vec::new() };
+        let system = System {
+            name: "spin".into(),
+            stage: Stage::PrePhysics,
+            creates: false,
+            physics: false,
+            bound: vec![("Spin".into(), Access::Read), ("pe.Transform".into(), Access::Write)],
+            grain: vec![
+                Grain::whole(Access::Read),
+                Grain {
+                    reads: pe_logic::manifest::Fields::none(),
+                    writes: pe_logic::manifest::Fields::List(vec![1]),
+                    prev: pe_logic::manifest::Fields::none(),
+                },
+            ],
+            reads_other: vec![],
+            prev_other: vec![],
+            emits: vec![],
+        };
+        let manifest = Manifest {
+            abi: 1,
+            sdk: 3,
+            batch_addr: 0,
+            batch_cap: 0,
+            components: vec![comp("Spin"), comp("pe.Transform")],
+            systems: vec![system],
+            modes: vec![],
+            bytes: Arc::from([]),
+        };
+        Decl { key: Hash([1; 32]), born: 1, manifest: Arc::new(manifest), ids: vec![own, T] }
+    }
+
+    fn physics_hide() -> Hide {
+        Hide { mine: "spin".into(), other: None, fields: vec![(T, 1)], mine_stands: false }
+    }
+
+    fn preview_of(hides: Vec<Hide>, changes: Vec<Change>) -> Preview {
+        Preview { hides, changes, ..Default::default() }
+    }
+
+    /// A new version of a running script counts the objects it runs on with the running version's tag and component
+    /// ids, which a commit re-keys (fable's M1): an object with a body makes the PHYSICS line a warning.
+    #[test]
+    fn a_new_version_counts_with_the_running_versions_ids() {
+        let o = ObjectId::from_u128(7);
+        let view = Fake(BTreeMap::from([(o, vec![TAG, OWN_V1, T, pe_world::components::ids::BODY])]));
+        let (running, candidate) = (spin(OWN_V1), spin(OWN_V2));
+        let p = preview_of(vec![physics_hide()], vec![]);
+        let lines = render(&p, std::slice::from_ref(&running), &candidate, true, 0, &view);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].severity, Severity::Warning, "{lines:?}");
+        assert!(lines[0].message.contains("on 1 object(s) with a body now"), "{lines:?}");
+        // No body there: a note.
+        let view = Fake(BTreeMap::from([(o, vec![TAG, OWN_V1, T])]));
+        let lines = render(&p, std::slice::from_ref(&running), &candidate, true, 0, &view);
+        assert_eq!(lines[0].severity, Severity::Note, "{lines:?}");
+        assert!(lines[0].message.contains("on any object with a body"), "{lines:?}");
+    }
+
+    /// At most CAP lines, warnings first, the notes that change how the rest reads ahead of the other notes, then
+    /// "and N more".
+    #[test]
+    fn the_lines_are_capped_warnings_and_key_notes_first() {
+        let view = Fake(BTreeMap::new());
+        let candidate = spin(OWN_V2);
+        let other = |k: u8| Hide {
+            mine: "spin".into(),
+            other: Some((Hash([k; 32]), "x".into())),
+            fields: vec![(T, 1)],
+            mine_stands: true,
+        };
+        let change = |k: u8| Change {
+            from: Some((Hash([k; 32]), "w".into())),
+            to: Some((Hash([k; 32]), "r".into())),
+            kind: Kind::Read,
+            component: Some(T),
+            now: true,
+        };
+        let p = preview_of((10..13).map(other).collect(), (20..45).map(change).collect());
+        let lines = render(&p, &[], &candidate, false, 2, &view);
+        assert_eq!(lines.len(), CAP + 1, "{lines:?}");
+        assert!(lines[..3].iter().all(|l| l.severity == Severity::Warning), "{lines:?}");
+        assert!(lines[3].message.contains("aren't running on this machine"), "{lines:?}");
+        assert!(lines[CAP].message.contains("and 9 more"), "3 + 1 + 25 = 29 lines: {lines:?}");
+    }
+}

@@ -364,7 +364,7 @@ impl WorldServer {
 
     #[tool(
         name = "world_apply",
-        description = "Change the world: operations applied all or nothing. Each edit carries the version you read; if the object changed since, the change is refused, saying who changed it. Use \"mode\": \"dry_run\" to check without changing anything."
+        description = "Change the world: operations applied all or nothing. Each edit carries the version you read; if the object changed since, it's refused, naming who changed it. \"mode\": \"dry_run\" checks without changing anything."
     )]
     async fn world_apply(
         &self,
@@ -378,7 +378,7 @@ impl WorldServer {
 
     #[tool(
         name = "world_watch",
-        description = "What changed since your cursor, by whom, and what became of your own changes (final, refused, dropped; corrected when a late change altered a final one). Filter by object; waits up to wait_ms."
+        description = "What changed since your cursor, by whom, and what became of your own changes (final, refused, dropped; corrected if a late change altered a final one). Filter by object; waits up to wait_ms."
     )]
     async fn world_watch(
         &self,
@@ -436,7 +436,7 @@ impl WorldServer {
 
     #[tool(
         name = "view_capture",
-        description = "An image of the world from a player's view or a camera you place, optionally highlighting objects and listing those visible and where. Use it to check your work."
+        description = "An image of the world from a player's view or your camera, optionally highlighting objects and listing what's visible and where."
     )]
     async fn view_capture(
         &self,
@@ -462,7 +462,7 @@ impl WorldServer {
 
     #[tool(
         name = "code_check",
-        description = "Compile and check a script's source without changing anything: the compiler's diagnostics, or the systems and components it declares."
+        description = "Compile and check a script's source, changing nothing: the compiler's diagnostics, or its systems and components."
     )]
     async fn code_check(
         &self,

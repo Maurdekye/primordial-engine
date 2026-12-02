@@ -73,6 +73,12 @@ pub trait WorldSource: Send + Sync {
     /// What only pe-app knows about the session (api.md 5.1). Members, roles and scale are world state, read
     /// from the snapshot.
     fn session(&self) -> SessionFacts;
+    /// What this machine's runner computed the world's order from (logic.md 3.5), for a commit's `order` lines.
+    /// The simulation thread's last publication: it may be a publication newer than the snapshot an answer uses, which
+    /// only the notes' wording can show. Empty by default.
+    fn order_inputs(&self) -> Arc<pe_seams::replica::OrderInputs> {
+        Arc::default()
+    }
 }
 
 /// The session as pe-app alone knows it (api.md 5.1; agreed with @engine-architect).
@@ -139,6 +145,7 @@ fn refusal_of(code: RefusalCode, message: &str, next: Option<&str>) -> Refusal {
 /// A live change refused before it is checked or queued.
 fn refused_outcome(snap: &WorldSnapshot, f: Refusal) -> Outcome {
     Outcome {
+        diagnostics: Vec::new(),
         dry_run: false,
         status: Status::Refused,
         repaired_at: None,
@@ -460,6 +467,7 @@ impl<S: WorldSource + 'static> Api<S> {
         let table = table.lock().unwrap_or_else(|e| e.into_inner());
         let lookup = |id: ObjectId| table.get(&id).cloned();
         let outcome_refused = |f: Box<pe_seams::world_api::Refusal>| Outcome {
+            diagnostics: Vec::new(),
             dry_run: opts.mode == Mode::DryRun,
             status: pe_seams::world_api::Status::Refused,
             repaired_at: None,
@@ -491,16 +499,28 @@ impl<S: WorldSource + 'static> Api<S> {
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
         }
+        let mut order = Vec::new();
         let built = match r.ops.iter().position(|o| matches!(o, crate::resolve::ROp::Code { .. })) {
             None => None,
             Some(i) => {
                 if opts.mode == Mode::Live {
                     self.no_join_in_flight()?;
                 }
-                let crate::resolve::ROp::Code { source, .. } = &r.ops[i] else { unreachable!() };
+                let crate::resolve::ROp::Code { source, script, .. } = &r.ops[i] else { unreachable!() };
                 let op = r.op_of.get(i).copied().unwrap_or(i as u32);
                 match self.build_for_commit(source, op)? {
-                    Ok(b) => Some(b),
+                    Ok(b) => {
+                        // The commit warns when one write can hide another's (logic.md 3.5), live or dry.
+                        let replaces = match script {
+                            crate::resolve::Script::Existing(a) => Some(*a),
+                            crate::resolve::Script::New(_) => None,
+                        };
+                        let inputs = self.src.order_inputs();
+                        order = (self.builds.as_ref())
+                            .map(|p| p.order_notes(&b, replaces, &inputs, &snap))
+                            .unwrap_or_default();
+                        Some(b)
+                    }
                     Err(f) => return Ok(outcome_refused(f)),
                 }
             }
@@ -510,7 +530,12 @@ impl<S: WorldSource + 'static> Api<S> {
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
         };
-        self.submit(c, &snap, &r, e, opts)
+        let mut o = self.submit(c, &snap, &r, e, opts)?;
+        // A change that won't happen has no effect on the order to report.
+        if o.status != Status::Refused {
+            o.diagnostics = order;
+        }
+        Ok(o)
     }
 
     /// The rest of `apply` (and `revert`) once the change is pe-world's payload: the dry run, then for a live change
@@ -1432,9 +1457,20 @@ impl<S: WorldSource + 'static> Api<S> {
         };
         let archive =
             archive_of(&r.source).map_err(|e| ApiError::arg("source", format!("The source can't be packed: {e}.")))?;
+        let replaces = match &r.target {
+            None => None,
+            Some(t) => Some(
+                crate::resolve::script_id(0, t)
+                    .map_err(|_| ApiError::arg("target", format!("{t} isn't a script id (`a:` and 64 hex digits).")))?,
+            ),
+        };
         self.take_rate(c)?;
         match b.build(&archive, deadline) {
-            Ok(built) => Ok(diagnostics_of(&built)),
+            Ok(built) => {
+                let mut d = diagnostics_of(&built);
+                d.diagnostics.extend(b.order_notes(&built, replaces, &self.src.order_inputs(), &self.src.latest()));
+                Ok(d)
+            }
             Err(BuildRefused::Failed(d)) => Ok(refusal_diagnostics(d)),
             Err(BuildRefused::Margin { which, measured }) => {
                 Ok(refusal_diagnostics(vec![margin_diagnostic(which, measured)]))
@@ -2008,7 +2044,7 @@ mod tests {
     fn code_check_goes_through_the_build_port() {
         use crate::builds::{Built, Margin};
         use pe_seams::world_api::DiagnosticKind;
-        let check = CodeCheck { source: "pub fn f() {}".into() };
+        let check = CodeCheck { source: "pub fn f() {}".into(), target: None };
         let c = caller(&[Scope::Read, Scope::Edit]);
         // No build service: unavailable; read-only callers: forbidden.
         assert_eq!(api().code_check(&c, &check, Instant::now()).unwrap_err().code, ErrorCode::Unavailable);
@@ -2489,6 +2525,65 @@ mod tests {
         assert_eq!(f.details.unwrap()["diagnostics"][0]["line"], 1);
     }
 
+    /// A build port whose builds pass and whose `order_notes` gives one line, recording the `replaces` it got.
+    struct Notes(Passes, Mutex<Vec<Option<[u8; 32]>>>);
+    impl Builds for Notes {
+        fn build(&self, archive: &[u8], deadline: Instant) -> Result<crate::builds::Built, BuildRefused> {
+            self.0.build(archive, deadline)
+        }
+        fn order_notes(
+            &self,
+            _built: &crate::builds::Built,
+            replaces: Option<[u8; 32]>,
+            _inputs: &pe_seams::replica::OrderInputs,
+            _snap: &WorldSnapshot,
+        ) -> Vec<pe_seams::world_api::Diagnostic> {
+            self.1.lock().unwrap().push(replaces);
+            vec![order_line()]
+        }
+    }
+
+    fn order_line() -> pe_seams::world_api::Diagnostic {
+        pe_seams::world_api::Diagnostic {
+            kind: pe_seams::world_api::DiagnosticKind::Order,
+            severity: pe_seams::world_api::Severity::Warning,
+            message: "Light.intensity: this script's pulse runs later, so its write can hide a:09090909.set's.".into(),
+            file: None,
+            line: None,
+            column: None,
+            code: None,
+        }
+    }
+
+    /// S6 v1.17 (api.md 7): a `code` change's `order` lines, from the build port, are on apply's answer, dry run and
+    /// live, with the replaced script's id (none for a new script). code_check passes its `target`, and a bad one is
+    /// an argument error before any build.
+    #[test]
+    fn a_code_change_and_code_check_carry_the_order_lines() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let mut asset = [0; 32];
+        let n = Arc::new(Notes(Passes(Default::default()), Default::default()));
+        let a = api_with(|w| asset = with_script(w, true)).with_builds(n.clone());
+        let id = crate::resolve::asset_text(&asset);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let live = ApplyOpts { wait: Wait::None, ..Default::default() };
+        let o = a.apply(&c, tx(json!([{"op": "code", "id": "$s", "source": "pub fn s() {}"}])), &dry).unwrap();
+        assert_eq!((o.status, o.diagnostics), (Status::Accepted, vec![order_line()]), "{:?}", o.refusal);
+        let o = a.apply(&c, tx(json!([{"op": "code", "id": id, "source": "// v2"}])), &live).unwrap();
+        assert_eq!((o.status, o.diagnostics), (Status::Queued, vec![order_line()]), "{:?}", o.refusal);
+        assert_eq!(*n.1.lock().unwrap(), [None, Some(asset)], "a new script, then the existing one");
+        let soon = || Instant::now() + Duration::from_secs(5);
+        let check = CodeCheck { source: "pub fn f() {}".into(), target: Some(id.clone()) };
+        let d = a.code_check(&c, &check, soon()).unwrap();
+        assert!(d.ok && d.diagnostics.contains(&order_line()), "{d:?}");
+        assert_eq!(n.1.lock().unwrap().last(), Some(&Some(asset)));
+        let builds = n.0.0.load(std::sync::atomic::Ordering::SeqCst);
+        let bad = CodeCheck { source: "pub fn f() {}".into(), target: Some("a:zz".into()) };
+        let e = a.code_check(&c, &bad, soon()).unwrap_err();
+        assert_eq!((e.code, e.field.as_deref()), (ErrorCode::InvalidArgument, Some("target")), "{e:?}");
+        assert_eq!(n.0.0.load(std::sync::atomic::Ordering::SeqCst), builds, "no build for a bad target");
+    }
+
     /// app.md 4: while a join this machine admitted is in flight, a live script commit is `unavailable` before any
     /// build; a dry run and code_check still answer, other changes go ahead, and once the join ends the commit does.
     #[test]
@@ -2506,7 +2601,7 @@ mod tests {
         assert_eq!(b.0.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing built");
         assert!(a.queue.is_empty(), "nothing submitted");
         assert_eq!(a.apply(&c, code(), &dry).unwrap().status, Status::Accepted);
-        let check = CodeCheck { source: "pub fn f() {}".into() };
+        let check = CodeCheck { source: "pub fn f() {}".into(), target: None };
         assert!(a.code_check(&c, &check, Instant::now() + Duration::from_secs(5)).is_ok());
         let cup = tx(json!([{"op": "create", "parent": "/Table", "name": "Cup"}]));
         assert_eq!(a.apply(&c, cup, &live).unwrap().status, Status::Queued, "only scripts wait");

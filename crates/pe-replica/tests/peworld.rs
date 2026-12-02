@@ -2114,9 +2114,10 @@ fn a_throw_leaves_at_the_hand_s_speed_with_no_cap() {
     }
 }
 
-/// A grab, a hold and a throw change only the physics table's writes (logic.md 3.5) and the `Hand` rows the hand's
-/// input writes at the input stage: grabbing, holding and throwing write no other component (@vdw-physics). The
-/// ball is a world body, so its `BodyState` changes at cut frames.
+/// A grab, a hold and a throw change only the physics table's writes (logic.md 3.5; `Transform`'s chunk, pos and rot,
+/// field by field, and `BodyState`) and the `Hand` rows the hand's input writes at the input stage: grabbing, holding
+/// and throwing write no other component or field, a pose's scale included (@vdw-physics). The ball is a world body,
+/// so its `BodyState` changes at cut frames.
 #[cfg(feature = "logic")]
 #[test]
 fn a_grab_hold_and_throw_write_only_the_physics_table_s_fields() {
@@ -2126,27 +2127,61 @@ fn a_grab_hold_and_throw_write_only_the_physics_table_s_fields() {
     entries.into_iter().for_each(|e| s.add(e));
     let mut r = replica_of(world);
     let hand = pe_world::components::ids::HAND;
-    let allowed: Vec<pe_sim::ComponentId> =
-        pe_replica::logic::physics_fields().writes.iter().map(|f| f.0).chain([hand]).collect();
     let (mut moved, mut cut) = (false, false);
     r.advance(Frame(1), &mut s);
     for f in 1..60u64 {
         let before = r.world().world().store().clone();
         r.advance(Frame(f + 1), &mut s);
         let after = r.world().world().store();
-        for d in after.registry().iter() {
-            let c = d.id();
-            if before.column_raw(c) != after.column_raw(c) {
-                assert!(allowed.contains(&c), "frame {f}: {} changed, and the physics table doesn't list it", d.name());
-                moved |= c == pe_sim::ComponentId::TRANSFORM;
-                cut |= c == pe_world::components::ids::BODY_STATE;
-            }
-        }
+        moved |= only_physics_writes(&before, after, &[hand]).unwrap_or_else(|e| panic!("frame {f}: {e}"));
+        let state = pe_world::components::ids::BODY_STATE;
+        cut |= before.column_raw(state) != after.column_raw(state);
     }
     assert!(moved, "the ball was lifted and thrown");
     assert!(cut, "the moving ball's BodyState changes at cut frames");
     assert_eq!(r.physics().joint_count(), 0, "released");
     assert_eq!(r.faults(), 0);
+}
+
+/// Whether `before` and `after` differ only in what `writes` (the physics table's) lists: a whole component, or the
+/// named fields of one, compared field by field over the rows both stores hold.
+#[cfg(feature = "logic")]
+fn only_physics_writes(
+    before: &pe_sim::SimStore,
+    after: &pe_sim::SimStore,
+    also: &[pe_sim::ComponentId],
+) -> Result<bool, String> {
+    let table = pe_replica::logic::physics_fields();
+    let mut moved = false;
+    for d in after.registry().iter() {
+        let c = d.id();
+        let (old, new) = (before.column_raw(c), after.column_raw(c));
+        if old == new || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
+            continue;
+        }
+        let written: Vec<u32> = table.writes.iter().filter(|f| f.0 == c).map(|f| f.1).collect();
+        if written.is_empty() || old.0 != new.0 {
+            return Err(format!("{} changed, and the physics table doesn't list it", d.name()));
+        }
+        let size = d.size();
+        for (k, o) in new.0.iter().enumerate() {
+            for (i, f) in d.fields().iter().enumerate() {
+                let at = k * size + f.offset as usize;
+                let len = (f.kind.size() * f.count) as usize;
+                if old.1[at..at + len] != new.1[at..at + len] {
+                    if !written.contains(&(i as u32)) {
+                        return Err(format!(
+                            "{}.{} of {o:?} changed, and the physics table doesn't list it",
+                            d.name(),
+                            f.name
+                        ));
+                    }
+                    moved |= c == pe_sim::ComponentId::TRANSFORM;
+                }
+            }
+        }
+    }
+    Ok(moved)
 }
 
 /// The weak-throw fix's scene (world-model.md 8.1; @item:primordial-engine/throws-leave-at-the-hand-s-speed-letting-go-

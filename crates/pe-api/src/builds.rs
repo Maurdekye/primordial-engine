@@ -20,6 +20,20 @@ pub trait Builds: Send + Sync {
     /// Build and validate a source archive (logic.md 4.1a) as its author's machine. Blocking, on an API worker
     /// thread, never the simulation thread; `deadline` bounds the wait in the queue.
     fn build(&self, archive: &[u8], deadline: Instant) -> Result<Built, BuildRefused>;
+
+    /// The `order` lines (logic.md 3.5) for committing `built`, replacing the script `replaces` if it's a new version
+    /// of one: the writes another script's can hide and the changes to the world's order, from what this machine's
+    /// runner computed its order from (`inputs`), counting objects in `snap` (the dry run's). None by default (a port
+    /// with no runner).
+    fn order_notes(
+        &self,
+        _built: &Built,
+        _replaces: Option<[u8; 32]>,
+        _inputs: &pe_seams::replica::OrderInputs,
+        _snap: &pe_world::WorldSnapshot,
+    ) -> Vec<Diagnostic> {
+        Vec::new()
+    }
 }
 
 /// A build that passed.

@@ -22,6 +22,7 @@ pub mod manifest;
 pub mod meter;
 pub mod order;
 pub mod pose;
+pub mod preview;
 pub mod run;
 pub mod runtime;
 

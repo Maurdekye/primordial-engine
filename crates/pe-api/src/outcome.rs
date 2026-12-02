@@ -391,6 +391,7 @@ fn undo_refusal(e: &WorldEdit, inverse: Option<&[u8]>) -> Option<Refusal> {
 
 pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft) -> Outcome {
     let base = Outcome {
+        diagnostics: Vec::new(),
         dry_run: true,
         status: Status::Accepted,
         repaired_at: None,

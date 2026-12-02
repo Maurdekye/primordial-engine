@@ -937,6 +937,32 @@ pub struct ScriptNotes {
     pub faults: std::collections::BTreeMap<[u8; 32], String>,
     /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
     pub cycles: Vec<CycleNote>,
+    /// What its last live step's order was computed from, for the commit's order preview (logic.md 3.5).
+    pub order: OrderInputs,
+}
+
+/// What a runner's order (logic.md 3.5) is computed from, as plain data: pe-app decodes the manifests again with
+/// pe-logic to preview a commit's changes to the order (design-order-preview r2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderInputs {
+    /// The bound scripts, in key order.
+    pub scripts: Vec<OrderScript>,
+    /// The world's pins that cut, in key order: (asset, system name, component).
+    pub pins: Vec<([u8; 32], String, u128)>,
+    /// Active scripts it isn't running (no module, or no bind): left out of the order, so a preview can't check them.
+    pub not_running: Vec<[u8; 32]>,
+}
+
+/// One bound script in [`OrderInputs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderScript {
+    pub asset: [u8; 32],
+    /// The frame its asset first activated: its age in the order.
+    pub born: u64,
+    /// Its manifest's bytes, as the module gave them.
+    pub manifest: std::sync::Arc<[u8]>,
+    /// Its components' ids, one per manifest component, as bound.
+    pub ids: Vec<u128>,
 }
 
 /// One read in the order's cycles, or one pin ([`ScriptNotes::cycles`]). A system is a script's asset and the

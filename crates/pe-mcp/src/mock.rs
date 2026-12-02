@@ -92,6 +92,7 @@ impl MockWorld {
 
     fn refusal(&self, code: RefusalCode, message: &str, op: u32, o: Option<&ObjectView>) -> Outcome {
         Outcome {
+            diagnostics: Vec::new(),
             dry_run: false,
             status: Status::Refused,
             repaired_at: None,
@@ -273,6 +274,7 @@ impl WorldApi for MockWorld {
             *self.frame.lock().unwrap() += 1;
         }
         Ok(Outcome {
+            diagnostics: Vec::new(),
             dry_run: dry,
             status: Status::Accepted,
             repaired_at: None,

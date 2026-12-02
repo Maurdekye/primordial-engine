@@ -137,6 +137,10 @@ pub trait ScriptRunner: Send {
     fn faults(&self) -> std::collections::BTreeMap<AssetId, String> {
         std::collections::BTreeMap::new()
     }
+    /// What its order was computed from, for the commit's preview (logic.md 3.5). Empty by default.
+    fn order_inputs(&self) -> pe_seams::replica::OrderInputs {
+        pe_seams::replica::OrderInputs::default()
+    }
     /// The reads on cycles in its last order, and the world's pins (logic.md 3.5): this machine's, for pe-app's
     /// `cycles`. The default has none.
     fn cycle_notes(&self) -> Vec<pe_seams::replica::CycleNote> {

@@ -888,6 +888,10 @@ pub struct Outcome {
     pub refusal: Option<Refusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<Diff>,
+    // S6 v1.17 (api.md 7, logic.md 3.5): a `code` change's `order` lines: a write another script's can hide, and
+    // the change's effect on the world's order. Never a refusal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Diagnostic>,
     // S6 v1.6 (pe-seams v1.9), api.md 9.4. Kept short: these docs land in the MCP tool list.
     /// Re-sent as this entry, after arriving too late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1235,6 +1239,11 @@ pub struct Capture {
 pub struct CodeCheck {
     /// Rust source of one script.
     pub source: String,
+    /// The a: id it replaces.
+    // S6 v1.17: so its `order` lines treat it as a new version, not a new script (api.md 7). Kept short: the doc lands
+    // in the MCP tool list, which is at its budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1256,6 +1265,9 @@ pub enum DiagnosticKind {
     ReservedName,
     /// The build passed but went past one of the author's margins, 15 s or 512 MiB (api.md 7.1; S6 v1.7).
     Margin,
+    /// S6 v1.17 (api.md 7, logic.md 3.5): the world's order within a frame. A write another script's can hide, or a
+    /// change the commit makes to the order. Never a refusal.
+    Order,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1435,6 +1447,7 @@ mod tests {
     #[test]
     fn a_refused_outcome_serializes_flat_enough_to_read() {
         let o = Outcome {
+            diagnostics: Vec::new(),
             dry_run: false,
             status: Status::Refused,
             repaired_at: None,

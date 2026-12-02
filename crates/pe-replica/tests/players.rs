@@ -178,9 +178,9 @@ fn a_body_walks_where_its_stick_points_and_its_hands_go_with_it() {
 }
 
 /// The physics step writes only what the order's table says it writes (pe-replica `physics_fields`, logic.md 3.5): over
-/// frames with no entries and no scripts, while a body walks and its hand follows, the only components whose rows
-/// change are `Transform` and `BodyState` (the table's writes) and `Player`, whose `moved` and `prev_feet` the world's
-/// `end_frame` writes.
+/// frames with no entries and no scripts, while a body walks and its hand follows, the only rows that change are the
+/// table's writes (`Transform`'s chunk, pos and rot, field by field, and `BodyState`) and `Player`, whose `moved` and
+/// `prev_feet` the world's `end_frame` writes.
 #[cfg(feature = "logic")]
 #[test]
 fn the_physics_step_writes_only_the_order_s_physics_fields() {
@@ -194,9 +194,6 @@ fn the_physics_step_writes_only_the_order_s_physics_fields() {
     s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
     s.add(input(&mut b, 1, &walk(body, [0, 127], 0, 59)));
     let mut r = replica_of(world, Some(member(0)));
-    let table = pe_replica::logic::physics_fields();
-    let allowed: Vec<ComponentId> =
-        table.writes.iter().map(|f| f.0).chain([pe_world::components::ids::PLAYER]).collect();
     // The plane's only world body is the static ground (players and hands are the replica's own bodies), so its
     // `BodyState` never changes here; peworld.rs's grab-and-throw test checks that write.
     let mut moved = false;
@@ -205,16 +202,52 @@ fn the_physics_step_writes_only_the_order_s_physics_fields() {
         let before = r.world().world().store().clone();
         r.advance(Frame(f + 1), &mut s);
         let after = r.world().world().store();
-        for d in after.registry().iter() {
-            let c = d.id();
-            if before.column_raw(c) != after.column_raw(c) {
-                assert!(allowed.contains(&c), "frame {f}: {} changed, and the physics table doesn't list it", d.name());
-                moved |= c == ComponentId::TRANSFORM;
-            }
-        }
+        let player: [ComponentId; 1] = [pe_world::components::ids::PLAYER];
+        moved |= only_physics_writes(&before, after, &player).unwrap_or_else(|e| panic!("frame {f}: {e}"));
     }
     assert!(moved, "the body walked, so poses changed");
     assert_eq!(r.faults(), 0);
+}
+
+/// Whether `before` and `after` differ only in what `writes` (the physics table's) lists: a whole component, or the
+/// named fields of one, compared field by field over the rows both stores hold.
+#[cfg(feature = "logic")]
+fn only_physics_writes(
+    before: &pe_sim::SimStore,
+    after: &pe_sim::SimStore,
+    also: &[pe_sim::ComponentId],
+) -> Result<bool, String> {
+    let table = pe_replica::logic::physics_fields();
+    let mut moved = false;
+    for d in after.registry().iter() {
+        let c = d.id();
+        let (old, new) = (before.column_raw(c), after.column_raw(c));
+        if old == new || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
+            continue;
+        }
+        let written: Vec<u32> = table.writes.iter().filter(|f| f.0 == c).map(|f| f.1).collect();
+        if written.is_empty() || old.0 != new.0 {
+            return Err(format!("{} changed, and the physics table doesn't list it", d.name()));
+        }
+        let size = d.size();
+        for (k, o) in new.0.iter().enumerate() {
+            for (i, f) in d.fields().iter().enumerate() {
+                let at = k * size + f.offset as usize;
+                let len = (f.kind.size() * f.count) as usize;
+                if old.1[at..at + len] != new.1[at..at + len] {
+                    if !written.contains(&(i as u32)) {
+                        return Err(format!(
+                            "{}.{} of {o:?} changed, and the physics table doesn't list it",
+                            d.name(),
+                            f.name
+                        ));
+                    }
+                    moved |= c == pe_sim::ComponentId::TRANSFORM;
+                }
+            }
+        }
+    }
+    Ok(moved)
 }
 
 /// A press (the press count rising) jumps once, about 0.9 m, and the body lands where it stood; the first sample a

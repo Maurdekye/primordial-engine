@@ -5108,7 +5108,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         let faults = self.runner.as_ref().map(|r| r.faults()).unwrap_or_default();
         let cycles = self.runner.as_ref().map(|r| r.cycle_notes()).unwrap_or_default();
-        pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults, cycles }
+        let mut order = self.runner.as_ref().map(|r| r.order_inputs()).unwrap_or_default();
+        order.not_running = self.not_run.keys().copied().collect();
+        pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults, cycles, order }
     }
 
     fn physics_groups(&self) -> Option<pe_seams::PhysicsGroups> {

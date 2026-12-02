@@ -38,8 +38,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 /// The order's version, in the runner's identity (pe-logic `identity`): bumped whenever the same world could order
 /// differently, such as a change to this sort, to where a script's age comes from, to the physics step's field table, or
 /// to what counts as a read or a write. Two runners whose orders differ never share an identity. Version 2: field grain
-/// (manifest v3), and a system with any `reads:` entry reads Transform.
-pub const ORDER_VERSION: u32 = 2;
+/// (manifest v3), and a system with any `reads:` entry reads Transform. Version 3: the physics step's table names the
+/// Transform fields it writes (chunk, pos, rot), not the whole component.
+pub const ORDER_VERSION: u32 = 3;
 
 /// Which side of the physics step a system runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

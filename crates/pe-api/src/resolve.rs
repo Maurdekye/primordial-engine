@@ -193,7 +193,7 @@ fn whole(code: RefusalCode, message: impl Into<String>) -> Box<Refusal> {
 }
 
 /// An existing script's id, `"a:<64 hex>"`.
-fn script_id(op: usize, r: &str) -> Result<[u8; 32], Box<Refusal>> {
+pub(crate) fn script_id(op: usize, r: &str) -> Result<[u8; 32], Box<Refusal>> {
     parse_asset(r).ok_or_else(|| {
         refusal(
             RefusalCode::Invalid,

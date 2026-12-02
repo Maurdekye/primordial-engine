@@ -1,8 +1,9 @@
 //! The manifest, decoded and checked (docs/spec/logic.md 3.2). The encoding is pe-sdk's [`pe_sdk::manifest`].
 
+/// A binding's access and a system's stage, as a manifest gives them.
+pub use pe_sdk::layout::{Access, Stage};
 use pe_sdk::layout::{
-    Access, BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, MAX_BOUND, Stage,
-    split_field_byte,
+    BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, MAX_BOUND, split_field_byte,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +105,9 @@ pub struct Manifest {
     pub systems: Vec<System>,
     /// The per-player modes its components declare (logic.md 7.4), ascending by (component, field).
     pub modes: Vec<DeclaredMode>,
+    /// The bytes it was decoded from, so it can cross a seam as plain data and be decoded again (the commit's order
+    /// preview, logic.md 3.5).
+    pub bytes: std::sync::Arc<[u8]>,
 }
 
 /// A per-player mode a script's own component declares on one of its fields (logic.md 7.4): `#[decoupled]` or
@@ -333,7 +337,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     if r.at != b.len() {
         return Err(ManifestError("trailing bytes".into()));
     }
-    Ok(Manifest { abi, sdk, batch_addr, batch_cap, components, systems, modes })
+    Ok(Manifest { abi, sdk, batch_addr, batch_cap, components, systems, modes, bytes: b.into() })
 }
 
 /// The store's layout rules, checked here so a bad declaration is refused at submission: fields inside the row,

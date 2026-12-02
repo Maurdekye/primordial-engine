@@ -273,6 +273,7 @@ pub fn mine(
     snap: &WorldSnapshot,
 ) -> Outcome {
     let mut o = Outcome {
+        diagnostics: Vec::new(),
         dry_run: false,
         status,
         repaired_at: step.and_then(|s| match &s.outcome {

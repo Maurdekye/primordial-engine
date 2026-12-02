@@ -152,6 +152,8 @@ struct Inner {
     /// The scripts this machine's runner doesn't run, or that faulted, as the simulation thread last found them
     /// (`crate::scripts::ScriptWatch::not_running`).
     runner_not_running: Vec<(AssetId, Frame, String)>,
+    /// What the runner computed the world's order from, as the simulation thread last found it (logic.md 3.5).
+    order: Arc<pe_seams::replica::OrderInputs>,
 }
 
 impl ApiShared {
@@ -175,6 +177,7 @@ impl ApiShared {
             scripts_not_running: Vec::new(),
             not_responding: Vec::new(),
             runner_not_running: Vec::new(),
+            order: Arc::default(),
         };
         ApiShared { facts, keep_frames, inner: Mutex::new(inner), fresh: Condvar::new() }
     }
@@ -269,6 +272,15 @@ impl ApiShared {
         self.lock().runner_not_running = list;
     }
 
+    /// What the runner computed the world's order from, for a commit's `order` lines (crate::order_notes): the
+    /// simulation thread sets it after each publication, kept as is while it doesn't change.
+    pub fn order_inputs(&self, inputs: pe_seams::replica::OrderInputs) {
+        let mut g = self.lock();
+        if *g.order != inputs {
+            g.order = Arc::new(inputs);
+        }
+    }
+
     /// The members whose links are up (pe-api's `here`, without this machine): pe-net's `LinkUp` and `LinkDown`, from
     /// the members already linked when the session started ([`crate::sim::Sim::with_linked`]).
     pub fn here(&self) -> BTreeSet<MemberKey> {
@@ -331,6 +343,10 @@ pub struct ApiWorld(pub Arc<ApiShared>);
 impl WorldSource for ApiWorld {
     fn latest(&self) -> Arc<WorldSnapshot> {
         self.0.lock().latest.clone()
+    }
+
+    fn order_inputs(&self) -> Arc<pe_seams::replica::OrderInputs> {
+        self.0.lock().order.clone()
     }
 
     fn final_(&self) -> Arc<WorldSnapshot> {

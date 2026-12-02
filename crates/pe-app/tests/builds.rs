@@ -486,11 +486,55 @@ fn code_check_builds_through_the_ports_build_service() {
             confirm: false,
         };
         let source = std::fs::read_to_string(lamp_dir().join("src/lib.rs")).expect("the lamp's source");
-        let d = ports.api().code_check(&caller, &CodeCheck { source: source.clone() }).expect("an answer");
+        let d =
+            ports.api().code_check(&caller, &CodeCheck { source: source.clone(), target: None }).expect("an answer");
         assert!(d.ok, "{d:?}");
         let archive = pe_api::builds::archive_of(&source).expect("an archive");
         let module = builder.build(&archive).expect("cached").described.module;
         assert_eq!((d.module.clone(), d.systems.is_empty()), (Some(module.to_string()), false), "{d:?}");
+    });
+}
+
+/// code_check's `order` lines (logic.md 3.5) through pe-app's ports: with the lamp itself running (in the order's
+/// inputs the simulation thread publishes), checking its source as a new script warns that the two writes of the
+/// light can hide each other, and says to pass `target` to check it as a new version.
+#[test]
+fn code_check_warns_of_a_write_another_running_script_can_hide() {
+    big_stack(|| {
+        let (builder, _) = builder("order");
+        let me = keys().key(1);
+        let facts = Facts { world_name: "test".into(), line: LineId::origin(), rate: SimRate::DEFAULT, me: Some(me) };
+        let w = World::new(1, BlobStore::default());
+        let builder = Arc::new(builder);
+        let ports = Ports::new(w.snapshot(Frame(0)), facts, || {}).with_builds(builder.clone());
+        let caller = Caller {
+            connection: ConnectionId(1),
+            principal: "test".into(),
+            member: MemberId::from(me),
+            scopes: [Scope::Read, Scope::Edit].into(),
+            producer: Producer { kind: ProducerKind::Agent, harness: None, principal: None, requested_by: None },
+            confirm: false,
+        };
+        let source = std::fs::read_to_string(lamp_dir().join("src/lib.rs")).expect("the lamp's source");
+        let described =
+            builder.build(&pe_api::builds::archive_of(&source).expect("an archive")).expect("builds").described;
+        let ids = (described.manifest.components.iter())
+            .map(|c| {
+                let engine = pe_world::script::ENGINE_COMPONENTS.iter().find(|e| e.name == c.name).map(|e| e.id);
+                let own = described.components.iter().find(|d| d.name() == c.name).map(|d| d.id());
+                engine.or(own).expect("a component's id").0
+            })
+            .collect();
+        let running =
+            pe_seams::replica::OrderScript { asset: [9; 32], born: 1, manifest: described.manifest.bytes.clone(), ids };
+        ports.shared.order_inputs(pe_seams::replica::OrderInputs { scripts: vec![running], ..Default::default() });
+        let d =
+            ports.api().code_check(&caller, &CodeCheck { source: source.clone(), target: None }).expect("an answer");
+        assert!(d.ok, "order lines never refuse: {d:?}");
+        let order: Vec<_> = d.diagnostics.iter().filter(|x| x.kind == DiagnosticKind::Order).collect();
+        let warns = |s: &str| order.iter().any(|x| x.severity == Severity::Warning && x.message.contains(s));
+        assert!(warns("a:09090909"), "a warning naming the running lamp: {order:#?}");
+        assert!(order.iter().any(|x| x.message.contains("pass target")), "{order:#?}");
     });
 }
 
