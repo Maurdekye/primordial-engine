@@ -87,11 +87,11 @@ use pe_physics::{
     BodyDigest, GROUPED_MIN_RESTING, Keyframe, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, Transfer, WorldImage,
 };
 use pe_seams::{
-    Activation, ActivationKey, Advance, ChainId, Class, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
-    EffectKey, EffectKind, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash,
-    Hasher, Health, Hit, HostTime, ImportError, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica,
-    RigTransform, RootError, RunnerIdentity, SignedEntry, SimRate, Stage, StepRecord, Tree, ViewCounters, ViewFlags,
-    VoidReason, frames_ceil,
+    Activation, ActivationKey, Advance, ChainHead, ChainId, Class, Cut, CutImport, CutRef, DomainId, Effect,
+    EffectCause, EffectKey, EffectKind, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock, FrameView,
+    GroupSel, Hash, Hasher, Health, Hit, HostTime, ImportError, MemberKey, ObjectId, Offset, Outcome, PhysicsImage,
+    Pos, Replica, RigTransform, RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree,
+    ViewCounters, ViewFlags, VoidReason, frames_ceil, set_digest,
 };
 
 use crate::bodies;
@@ -376,6 +376,48 @@ type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Bytes, Hash);
 const LIVE_KEPT: usize = 16;
 /// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
 const SIG_HEADS_KEPT: usize = 300;
+
+/// (M2 F1) A signature frame's state: its absolute heads, and its root where a re-run's copy took it.
+#[derive(Clone, Debug)]
+struct SigState {
+    heads: Vec<ChainHead>,
+    root: Option<Hash>,
+}
+
+/// (M2 F1) The set digest of `heads` ([`pe_seams::set_digest`]).
+fn digest_of(heads: &[ChainHead]) -> Hash {
+    set_digest(heads.iter().map(|h| (h.chain, h.seq, h.entry)))
+}
+
+/// (M2 F1) A source whose entries for a cut are its entries at the frame that the cut's heads include, the trait's
+/// default [`EntrySource::entries_for_cut`], whatever the inner source's own rule for cuts: [`ReplicaImpl::root_of_set`]
+/// asks for a set, not for a cut of the vote's.
+struct SetSource<'a>(&'a dyn EntrySource);
+
+impl EntrySource for SetSource<'_> {
+    fn final_cut(&self) -> Option<&FinalCut> {
+        self.0.final_cut()
+    }
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        self.0.entries_at(frame)
+    }
+    fn kept_from(&self) -> Frame {
+        self.0.kept_from()
+    }
+    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        None
+    }
+    fn horizon(&self) -> Option<Frame> {
+        self.0.horizon()
+    }
+    fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.0.entries_spilled(frame)
+    }
+    fn held_from(&self) -> Option<Frame> {
+        self.0.held_from()
+    }
+}
 
 /// A re-run (P3): frames fed to the job per advance (about 2 s at 60 Hz; engine-architect's lazy feed), frames it
 /// steps per advance while it runs on this thread, frames the base search folds per advance, and the job's own kept
@@ -692,8 +734,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 F1) Each chain's author, from the entries stepped.
     chain_authors: BTreeMap<ChainId, MemberKey>,
     /// (M2 F1) Per signature frame the live history stepped into, its state's absolute heads there, the newest
-    /// [`SIG_HEADS_KEPT`] kept. A re-step through the frame records it again.
-    sig_heads: BTreeMap<Frame, Vec<ChainHead>>,
+    /// [`SIG_HEADS_KEPT`] kept, with the root where a re-run's copy took it. A re-step through the frame, or a re-run
+    /// that passed it, records it again.
+    sig_heads: BTreeMap<Frame, SigState>,
+    /// (M2 F1) The set digest this member last signed at each signature frame.
+    sig_signed: BTreeMap<Frame, Hash>,
     lacked: BTreeSet<(ChainId, u64, Frame)>,
     refresh_cut: Option<Cut>,
     /// The roots pe-diverge is serving to a resync or a join (`Replica::set_served`, S2 v1.9): each one's snapshot
@@ -1074,6 +1119,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             import_chain_heads: Vec::new(),
             chain_authors: BTreeMap::new(),
             sig_heads: BTreeMap::new(),
+            sig_signed: BTreeMap::new(),
             lacked: BTreeSet::new(),
             refresh_cut: None,
             served: Vec::new(),
@@ -1717,6 +1763,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.live.retain(|f, _| *f < s);
             self.live_transfers.retain(|f, _| *f < s);
             self.ring.drop_if(s, t, |k| k.set);
+        }
+        // (M2 F1) The copy's state at each signature frame it passed: its heads, and its root there (rules 2 and 3).
+        for (f, v, root) in &swap.passed {
+            if f.0.is_multiple_of(self.config.sig_every.max(1))
+                && let Some(heads) = self.absolute_heads(v)
+            {
+                self.sig_heads.insert(*f, SigState { heads, root: Some(*root) });
+            }
         }
         self.vector = swap.vector.clone();
         self.ring.truncate_after(t);
@@ -2774,18 +2828,115 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (M2 F1) Record the live state's absolute heads at signature frame `at`, the frame it just stepped into.
     fn record_sig_heads(&mut self, at: Frame) {
         let Some(heads) = self.absolute_heads(&self.vector) else { return };
-        self.sig_heads.insert(at, heads);
+        self.sig_heads.insert(at, SigState { heads, root: None });
         while self.sig_heads.len() > SIG_HEADS_KEPT {
             self.sig_heads.pop_first();
         }
+        let low = self.sig_heads.keys().next().copied().unwrap_or(at);
+        self.sig_signed = self.sig_signed.split_off(&low);
     }
 
-    /// (M2 F1) The signature frames the live history stepped into, at or below `through`, with the absolute heads of
-    /// its state there (chain order), oldest first: what the frame signature's set digest is taken from
-    /// ([`pe_seams::set_digest`]). The state at a frame has stepped the frames below it, so it holds the entries stamped
-    /// below it and none stamped at it (design note 2.2, M1b).
+    /// (M2 F1) The signature frames recorded at or below `through`, with the absolute heads of the state there (chain
+    /// order), oldest first: what a frame signature's set digest is taken from ([`pe_seams::set_digest`]). The state at
+    /// a frame has stepped the frames below it, so it holds the entries stamped below it and none stamped at it (design
+    /// note 2.2, M1b).
     pub fn sig_heads(&self, through: Frame) -> impl Iterator<Item = (Frame, &[ChainHead])> {
-        self.sig_heads.range(..=through).map(|(f, h)| (*f, h.as_slice()))
+        self.sig_heads.range(..=through).map(|(f, s)| (*f, s.heads.as_slice()))
+    }
+
+    /// (M2 F1) The heads and set digest of the state recorded at signature frame `at` (@api-eng's second call for F5).
+    pub fn heads_at(&self, at: Frame) -> Option<(&[ChainHead], Hash)> {
+        self.sig_heads.get(&at).map(|s| (s.heads.as_slice(), digest_of(&s.heads)))
+    }
+
+    /// (M2 F1) The frame signatures due, at most `max` of them, oldest first (design note 2.3). `window_low`: the
+    /// lowest frame of the on-loop rollback window, below which a rollback no longer changes a state; `horizon`: the
+    /// source's h, below which a frame is settled. A recorded frame below the window is due:
+    /// 1. if this member never signed it;
+    /// 2. if its digest changed since (a re-run passed it), at a multiple of 10 x N;
+    /// 3. if its digest changed since and it is settled, at every multiple of N, or only at multiples of 10 x N when
+    ///    more than 10 such frames are due at once (a silent member's return).
+    ///
+    /// Its root comes from the re-run's copy where one passed it, otherwise from [`Self::root_of_set`]: at most one of
+    /// those per call, so the re-steps stay off the frame's critical path (@fable-reviewer's condition 3). A frame whose
+    /// root can't be had is left for a later call. What is returned counts as signed.
+    pub fn sig_points(
+        &mut self,
+        window_low: Frame,
+        horizon: Option<Frame>,
+        max: usize,
+        source: &dyn EntrySource,
+    ) -> Vec<SigPoint> {
+        let n = self.config.sig_every.max(1);
+        let settled = |f: Frame| horizon.is_some_and(|h| f < h);
+        let changed: BTreeSet<Frame> = (self.sig_heads.range(..window_low))
+            .filter(|(f, s)| self.sig_signed.get(f).is_some_and(|d| *d != digest_of(&s.heads)))
+            .map(|(f, _)| *f)
+            .collect();
+        let settled_changed = changed.iter().filter(|f| settled(**f)).count();
+        let due: Vec<Frame> = (self.sig_heads.range(..window_low))
+            .map(|(f, _)| *f)
+            .filter(|f| {
+                let tenth = f.0.is_multiple_of(10 * n);
+                match self.sig_signed.get(f) {
+                    None => true,
+                    Some(_) if !changed.contains(f) => false,
+                    Some(_) => tenth || (settled(*f) && settled_changed <= 10),
+                }
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut restepped = false;
+        for f in due {
+            if out.len() >= max {
+                break;
+            }
+            let Some(state) = self.sig_heads.get(&f) else { continue };
+            let (heads, known) = (state.heads.clone(), state.root);
+            let root = match known {
+                Some(root) => root,
+                None if restepped => continue,
+                None => {
+                    restepped = true;
+                    match self.root_of_set(f, &heads, source) {
+                        Ok(root) => root,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            let digest = digest_of(&heads);
+            self.sig_signed.insert(f, digest);
+            out.push(SigPoint { frame: f, digest, root });
+        }
+        out
+    }
+
+    /// (M2 F1; @fable-reviewer's A1 and the answer to F1b's question) My root of the state at `at` with exactly `heads`
+    /// applied: the cut-root path a vote takes (the live root where the live history stepped exactly that set and took
+    /// one there; else an owed keyframe or a re-step from an unflagged base, never a previewed live state), with each
+    /// frame's entries selected by the heads ([`EntrySource::entries_at`] filtered by [`Cut::includes`]) rather than by
+    /// a cut's ancestry. Scratch only: nothing is held, voted or kept as a live root.
+    pub fn root_of_set(&mut self, at: Frame, heads: &[ChainHead], source: &dyn EntrySource) -> Result<Hash, RootError> {
+        if at > self.frame {
+            return Err(RootError::NotYetSimulated);
+        }
+        if at < self.base_frame() || self.imported.is_some_and(|i| at < i.0.frame) {
+            return Err(RootError::NotKept);
+        }
+        let at_ref = CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: at };
+        let cut = Cut { at: at_ref, heads: heads.to_vec() };
+        let set = SetSource(source);
+        let from = self.first_difference(&cut, &set).unwrap_or(at);
+        if from == at
+            && self.config.reuse_live
+            && !self.preview_at_or_below(at)
+            && let Some(&root) = self.live.get(&at)
+        {
+            return Ok(root);
+        }
+        let start = self.start_for(from, at, None).ok_or(RootError::Damaged)?;
+        let (root, _) = self.state_at_cut(&cut, start, &set)?;
+        Ok(root)
     }
 
     /// The frame below which nothing changes again (rung 1 aside).
@@ -5435,6 +5586,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.import_chain_heads = cut.heads.clone();
         // The heads recorded at signature frames below the cut were the replaced history's.
         self.sig_heads = self.sig_heads.split_off(&cut.at.frame);
+        self.sig_signed = self.sig_signed.split_off(&cut.at.frame);
         // (@engine-architect's L2) What it doesn't hold but is stamped at or past its frame, I step live after it.
         let (heads, j) = (&self.import_heads, cut.at.frame);
         self.lacked.retain(|(c, seq, stamp)| *stamp < j && heads.get(c).is_none_or(|h| *seq > *h));
