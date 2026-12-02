@@ -1466,7 +1466,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn rerun_fold(&mut self, f: Frame, source: &dyn EntrySource) -> Option<bool> {
         let tail = self.tail();
         if self.fold.as_ref().is_none_or(|(at, _)| *at < tail) {
-            let Some(v) = self.state_vector(tail) else { return Some(false) };
+            // The fold's own mark at the tail, where it has one: the set there, with every entry the source holds
+            // below it. The tail's state is the live line's, which can lack some: a kept final cut that left out my
+            // held-over entries, which a later cut includes and a swap brought in. Starting from it, every set the fold
+            // marked from there lacked them, and no cut at or above T ever matched T's held state (C1): `Pending` for
+            // good (v0.1.3's cliff, the 40 s dark row's member 2, once a swap had wound the fold back below a tail
+            // that then rose). A change below a mark drops it, so a mark at the tail still holds.
+            let Some(v) = self.fold_marks.get(&tail).cloned().or_else(|| self.state_vector(tail)) else {
+                return Some(false);
+            };
             self.fold = Some((tail, v));
         }
         let mut candidates: BTreeSet<Frame> = self.candidate_frames(f).into_iter().collect();
