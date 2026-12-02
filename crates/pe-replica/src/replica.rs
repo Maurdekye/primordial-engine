@@ -3815,6 +3815,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Ok(root)
     }
 
+    /// No re-run in flight: no job running or waiting to start or follow up, and no swap whose cut at or above it has
+    /// yet to go final (`rerun_floor`, cleared in [`Self::finalize_rerun`]). A late pose's preview waits for it.
+    fn rerun_quiet(&self) -> bool {
+        self.rerun.is_none()
+            && self.rerun_pending.is_none()
+            && self.rerun_followup.is_none()
+            && self.rerun_floor.is_none()
+    }
+
     /// The late poses pe-app's coalescer holds back from `held` (coalesce.rs, [`EntrySource::held_from`]), previewed on
     /// the live state: each `Hand` or `BodyHand` entry at a frame from `held` below the next one that the live history
     /// did not step is written as stepping it at its stamp would have left its hand ([`WorldModel::preview_pose`]), in
@@ -3827,6 +3836,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The live state is then no step's of its entries: from the frame it was written at, no live root, live keyframe
     /// or live transfer is a cut's ([`Self::preview_at_or_below`], as for my own predicted code, C4), until the
     /// rollback that steps the entries replaces it from a key below that frame, or from the floor's ([`Self::advance`]).
+    ///
+    /// Not while a re-run could take a cut final through [`Self::finalize_rerun`] ([`Self::rerun_quiet`]), which
+    /// re-derives no records: from a job's start until the cut at or above its swap goes final, a held hand steps in
+    /// 100 ms jumps, as on main (@fable-reviewer's option, @engine-architect's span).
     fn preview_late_poses(&mut self, held: Frame, source: &dyn EntrySource) {
         let next = self.frame;
         let from = held.max(self.floor_frame());
@@ -4724,6 +4737,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.body_targets.clear();
         if let Some(held) = source.held_from()
             && self.replay.is_none()
+            && self.rerun_quiet()
         {
             self.preview_late_poses(held, &*source);
         }
