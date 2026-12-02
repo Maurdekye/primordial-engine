@@ -322,8 +322,9 @@ struct Kept<S> {
     root: Hash,
     world: S,
     /// What the state stepped ([`Vector`]): the base rule compares it, and it alone. `valid` is a hint beside it:
-    /// whether the state still holds every entry held now below its frame, cleared for good by any change reported
-    /// below its frame since it was kept (even one refused as a protocol fault below the floor). A certified state
+    /// whether the state still holds every entry held now below its frame. Set when it is kept only if it held every
+    /// one then ([`ReplicaImpl::move_floor`]), and cleared for good by any change reported below its frame since (even
+    /// one refused as a protocol fault below the floor). The tail rests only on a valid state. A certified state
     /// that no longer holds everything is still the base for a set without the late entry: rung 1 at an older cut, an
     /// unmatched cut's re-step, a join served there (@fable-reviewer).
     vector: Vector,
@@ -1178,7 +1179,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The floor moved onto the final cut at `at` with root `root`: keep it if [`KeptPolicy`] says so, from its held
     /// state (the certified one, never the live history's keyframe, which may carry a preview), and trim.
-    fn keep_final(&mut self, at: Frame, root: Hash) {
+    fn keep_final(&mut self, at: Frame, root: Hash, valid: bool) {
         let policy = self.config.kept;
         let due = self.kept.last_key_value().is_none_or(|(f, _)| at.0 >= f.0.saturating_add(policy.every.max(1)));
         if due && let Some(h) = self.held_here(&root) {
@@ -1186,7 +1187,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 root,
                 world: h.world.clone(),
                 vector: h.vector.clone(),
-                valid: true,
+                valid,
                 transfer: h.transfer.clone(),
                 global: h.global,
             };
@@ -1241,11 +1242,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let held_over = (self.held_over.values()).filter(|(_, _, started)| !started).map(|(f, ..)| *f).min();
         let waiting = [self.rerun_pending, self.rerun_followup, feeding, held_over].into_iter().flatten().min();
         let h = waiting.map_or(h, |w| h.min(w)).min(floor);
-        let kept = self.kept.range(..=h).next_back().map(|(f, _)| *f);
-        let derived = self.derived.range(..=h).next_back().map(|(f, _)| *f);
+        // The tail's state is always a valid base for what the source holds (v0.1.3's cliff, the 40 s row's member 1;
+        // @engine-architect and @fable-reviewer): the fold's mark at its frame is the authority where it has one, the
+        // state's own flag otherwise ([`Self::tail_valid`]). A kept final cut that left out an entry held below it is
+        // no base for that entry's later re-runs, so the tail doesn't rest on one: before this, a member's tail rose to
+        // such a cut while another member's backlog was still arriving in chunks, and the next chunk found no base at
+        // or above it (lost, then rung 2). The tail never goes back below the one the source was told: if the state
+        // under it stops being valid (a change below it), it stays, and that change takes the lost path as before.
+        let kept =
+            (self.kept.range(..=h).rev()).find(|(f, k)| self.tail_valid(**f, &k.vector, k.valid)).map(|(f, _)| *f);
+        let derived =
+            (self.derived.range(..=h).rev()).find(|(f, k)| self.tail_valid(**f, &k.vector, true)).map(|(f, _)| *f);
         let first = self.first.as_ref().map(|(f, _)| *f);
         let at_or_below = first.filter(|f| *f <= h);
-        [kept, derived, at_or_below].into_iter().flatten().max().or(first).unwrap_or(floor).min(floor)
+        let valid = [kept, derived, at_or_below].into_iter().flatten().max().or(first).unwrap_or(floor);
+        valid.max(self.reported_tail.unwrap_or(Frame(0))).min(floor)
+    }
+
+    /// Whether a kept state at `k` with `vector` can be the tail: equal to the fold's mark there (the held set's
+    /// vector), where the fold has one; otherwise `flag`, its validity since it was made (a derived state's always,
+    /// as a change below one drops it; a kept final cut's from its birth, [`Self::move_floor`], until a change below
+    /// it).
+    fn tail_valid(&self, k: Frame, vector: &Vector, flag: bool) -> bool {
+        self.fold_marks.get(&k).map_or(flag, |m| m == vector)
     }
 
     /// Keyframes the ring's trim let go (P2): while the horizon is `Some`, one per [`KeptPolicy`] slot from the tail
@@ -4262,7 +4281,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.ring.insert(at, key);
         }
         self.floor = Some(Floor { cut: cut.clone(), root });
-        self.keep_final(at, root);
+        // A kept final cut is born valid only if it holds every entry held here below its frame: the live line
+        // stepped exactly the cut's entries from the old floor (`live_exact`), and the cut leaves out no held-over
+        // entry of mine below it (the live line stepped those, but a frame below the old floor isn't compared).
+        // Entries a change brought in below the old floor are the fold's to judge: its mark is the authority there.
+        let left_out = (self.held_over.values()).any(|(f, seen, _)| *f < at && !cut.includes(&seen.chain, seen.seq));
+        self.keep_final(at, root, live_exact && !left_out);
         let cv = self.cv.as_ref().map(|c| c.0.at.frame);
         self.ring.pin([Some(at), cv].into_iter().flatten());
         let tail = self.tail();
