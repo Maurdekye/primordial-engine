@@ -223,6 +223,22 @@ impl<K> Ring<K> {
         let keys = &self.keys;
         self.deps.retain(|f, _| keys.contains_key(f));
     }
+
+    /// Drop the keyframes in `[from, to)` that `drop` names and are not pinned: those a late pose's preview wrote,
+    /// when a swap ends the preview below it.
+    pub fn drop_if(&mut self, from: Frame, to: Frame, drop: impl Fn(&K) -> bool) {
+        if from >= to {
+            return;
+        }
+        let gone: Vec<Frame> =
+            self.keys.range(from..to).filter(|(f, k)| !self.pinned.contains(f) && drop(k)).map(|(f, _)| *f).collect();
+        for f in &gone {
+            self.keys.remove(f);
+            self.owed.remove(f);
+        }
+        let keys = &self.keys;
+        self.deps.retain(|f, _| keys.contains_key(f));
+    }
 }
 
 #[cfg(test)]

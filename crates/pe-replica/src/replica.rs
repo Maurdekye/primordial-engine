@@ -1615,12 +1615,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.frame = t;
         self.stale_rows = None;
-        self.set_from = None;
         self.body_targets.clear();
         let root = self.take_root();
         if root != swap.root {
             put_back(self, backup);
             return Installed::Refused;
+        }
+        // The swap ends a late pose's preview, and what the previewed stretch left below T goes with it: its live
+        // roots and transfers, which `reuse_live_root` would otherwise hand a cut there once unmarked, and its flagged
+        // keys (@fable-reviewer's G3). A cut there re-steps from a key below the mark. Cleared only once the swap
+        // holds: a refusal puts the old state back, mark and all.
+        if let Some(s) = self.set_from.take() {
+            self.live.retain(|f, _| *f < s);
+            self.live_transfers.retain(|f, _| *f < s);
+            self.ring.drop_if(s, t, |k| k.set);
         }
         self.vector = swap.vector.clone();
         self.ring.truncate_after(t);
