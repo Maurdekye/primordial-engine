@@ -334,6 +334,23 @@ mod tests {
         assert_eq!(&frames[frames.len() - 3..], [12, 16, 20]);
     }
 
+    /// A swap's drop of a preview's keys (`drop_if`): only the named, unpinned keys in the range go, with their owed
+    /// entries; a pinned one and one outside the range stay (@fable-reviewer).
+    #[test]
+    fn drop_if_takes_only_the_named_unpinned_keys_in_range() {
+        let mut r: Ring<(u64, bool)> = Ring::new();
+        for (f, set) in [(4, false), (8, true), (12, true), (16, true)] {
+            r.insert(Frame(f), (f, set));
+        }
+        r.owe(Frame(8), 10, 8, 1 << 20);
+        r.owe(Frame(4), 10, 8, 1 << 20);
+        r.pin([Frame(12)]);
+        r.drop_if(Frame(4), Frame(16), |k| k.1);
+        let frames: Vec<u64> = r.frames().map(|f| f.0).collect();
+        assert_eq!(frames, [4, 12, 16], "8 goes; 4 isn't named, 12 is pinned, 16 is past the range");
+        assert!(!r.is_owed(Frame(8)) && r.is_owed(Frame(4)), "8's owed entry went with it, 4's stayed");
+    }
+
     /// Rung 1 rewinds below the floor: the pinned floor's keyframe belongs to the replaced history and goes too.
     #[test]
     fn a_rewind_drops_and_unpins_what_it_replaces() {
