@@ -101,6 +101,9 @@ pub struct Reading {
     pub grip: Option<f32>,
     /// A tracked hand's grip from its joints' curl ([`grip_from_joints`]), if one could be judged.
     pub curl: Option<f32>,
+    /// The pose is a tracked hand's palm joint turned to the grip's axes (no grip space this frame, spec 5.6), not
+    /// the grip space's: the two differ by centimetres and a pitch, so a switch between them is a discontinuity.
+    pub palm: bool,
 }
 
 /// The grip signal that closed a hand ([`Grasp`]).
@@ -213,6 +216,8 @@ pub struct HandState {
     config: GraspConfig,
     last_pose: Option<RigPose>,
     last_source: Option<HandSource>,
+    /// Whether the last reading's pose was the palm joint's ([`Reading::palm`]).
+    last_palm: bool,
     grip: f32,
     grasp: Grasp,
     /// The last close or open, until [`Self::take_edge`] reads it.
@@ -237,6 +242,7 @@ impl HandState {
             config,
             last_pose: None,
             last_source: None,
+            last_palm: false,
             grip: 0.0,
             grasp: Grasp::default(),
             edge: None,
@@ -300,10 +306,12 @@ impl HandState {
     /// When the shown reading has no pose, or comes from another source than `r`, the pose is `r`'s.
     /// Samples stay in time order: a time at or before the last sample's is moved to just after it.
     pub fn update_shown(&mut self, r: Reading, shown: Option<Reading>) -> Option<HandInput> {
-        if self.last_source.is_some_and(|s| s != r.source) {
+        // A change of source, or of pose path within a tracked hand (grip space vs palm joint), is not motion.
+        if self.last_source.is_some_and(|s| s != r.source || r.palm != self.last_palm) {
             self.discontinuity = self.discontinuity.wrapping_add(1);
         }
         self.last_source = Some(r.source);
+        self.last_palm = r.palm;
 
         let (mut linear_velocity, mut angular_velocity) = (None, None);
         match r.pose {
@@ -388,6 +396,7 @@ mod tests {
             angular_velocity: None,
             grip,
             curl: None,
+            palm: false,
         }
     }
 
@@ -490,6 +499,14 @@ mod tests {
         let mut r = reading(40, Some(0.1), true);
         r.source = HandSource::Tracked;
         assert_eq!(h.update(r).unwrap().discontinuity, d2 + 1, "source changed");
+        // A tracked hand's pose path changing (the grip space, then the palm joint for a frame, then back: spec 5.6)
+        // is a discontinuity each way, never a throw; staying on one path is plain motion.
+        let palm =
+            |ms: i64, on: bool| Reading { source: HandSource::Tracked, palm: on, ..reading(ms, Some(0.1), true) };
+        let d3 = h.update(palm(48, false)).unwrap().discontinuity;
+        assert_eq!(h.update(palm(56, true)).unwrap().discontinuity, d3 + 1, "to the palm joint");
+        assert_eq!(h.update(palm(64, true)).unwrap().discontinuity, d3 + 1, "still the palm joint");
+        assert_eq!(h.update(palm(72, false)).unwrap().discontinuity, d3 + 2, "back to the grip space");
     }
 
     #[test]

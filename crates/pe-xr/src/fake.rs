@@ -138,6 +138,7 @@ impl FakeRuntime {
                 angular_velocity: Some([0.0; 3]),
                 grip: Some(0.0),
                 curl: None,
+                palm: false,
             }),
             joint_script: Box::new(|_, _| None),
             pointer_script: Box::new(|_, _| PointerReading::default()),

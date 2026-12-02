@@ -370,12 +370,20 @@ Every display frame, while input is focused, pe-xr samples both hands and publis
 - `pose`: the grip pose in the rig frame: position in metres and a unit quaternion in OpenXR's order (x, y, z, w),
   `f32`. For a controller it is the grip action space's pose. For a tracked hand it is the grip action space's pose
   too when `XR_EXT_hand_interaction` binds the grip pose to the tracked hand (the joints then give only the curl);
-  without that extension it is the PALM joint's pose, the joint nearest the grip point. The palm and the grip pose
-  differ a little in origin and axes [I: by centimetres]; a change of source bumps `discontinuity`, so the switch
-  itself never reads as motion, but an object held by a tracked hand on a runtime without the extension sits a
-  little differently than one held by a controller. That offset is accepted for M1 [R coordinator,
+  without that extension it is the PALM joint's pose, the joint nearest the grip point, turned to the grip pose's
+  axes (`grip_from_palm`), and the same whenever the grip space isn't valid for a frame. The palm joint's axes
+  differ from the grip's by a quarter turn, not a little: -Z runs along the fingers in both, but the palm joint's
+  palm faces -Y, where the grip's faces +X on the left hand and -X on the right. Unturned, a tracked hand on this
+  path was sent rolled a quarter turn, its entries, held objects and fox's wrist with it [found in the paw's review,
+  @engine-architect]. That roll is corrected; a pitch of up to tens of degrees (the grip's -Z follows the pointing
+  index, the palm joint's the open hand's fingers) and centimetres of origin remain [I] until 10.4 measures them. A
+  change of source, or of path within a tracked hand (`Reading::palm`), bumps `discontinuity`, so the switch itself
+  never reads as motion, but an object held by a tracked hand on a runtime without the extension
+  sits a little differently than one held by a controller. That offset is accepted for M1 [R coordinator,
   after @fable-reviewer]: it is a known difference, recorded, and its exit is the headset test (section 10.4), which
-  measures the gap. pe-xr reports which pose path is in use (`PosePath`), and the application logs it at start-up.
+  measures the gap. pe-xr logs which pose path is in use (`PosePath`) at start-up, with its diagnostics on
+  (`PE_XR_LOG=1`). The user's and the friend tester's runtimes (Virtual Desktop, WiVRn 26.9) both enable the
+  extension [V, their run logs].
 - `linear_velocity`, `angular_velocity`: in the rig frame, when the runtime gives them (the grip action space gives
   them; the joints, as pe-xr reads them, do not).
 - `grip`: 0 to 1, how closed the hand is (section 5.3).

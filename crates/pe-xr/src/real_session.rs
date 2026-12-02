@@ -57,6 +57,20 @@ fn rig_pose(p: &xr::Posef) -> RigPose {
     }
 }
 
+/// The palm joint's pose turned to the grip pose's axes (spec 5.6). The palm joint (XR_EXT_hand_tracking) has -Z
+/// along the fingers and +Y out of the back of the hand; the grip pose has -Z along the fingers too, but +X out of
+/// the left palm and into the right. So the grip's frame is the palm joint's turned a quarter about its Z: by -90
+/// degrees on the left (its +X to the palm's -Y) and +90 on the right (its -X to the palm's -Y). Without it a
+/// tracked hand on this path is sent rolled a quarter turn: its entries, a held object and its fox's wrist.
+pub fn grip_from_palm(hand: Hand, palm: RigPose) -> RigPose {
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let turn = match hand {
+        Hand::Left => [0.0, 0.0, -h, h],
+        Hand::Right => [0.0, 0.0, h, h],
+    };
+    RigPose { position: palm.position, orientation: crate::math::qnormalize(crate::math::qmul(palm.orientation, turn)) }
+}
+
 fn pose_valid(flags: xr::SpaceLocationFlags) -> bool {
     flags.contains(xr::SpaceLocationFlags::POSITION_VALID) && flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
 }
@@ -80,8 +94,8 @@ fn state(s: xr::SessionState) -> Option<SessionState> {
 pub enum PosePath {
     /// XR_EXT_hand_interaction binds the grip pose to the tracked hand: tracked hands and controllers agree.
     GripSpace,
-    /// No XR_EXT_hand_interaction: the palm joint. A known gap of centimetres from the grip pose, accepted for M1;
-    /// its exit is the headset test (spec 5.1, 10.4).
+    /// No XR_EXT_hand_interaction: the palm joint, turned to the grip pose's axes ([`grip_from_palm`]). A known gap
+    /// of centimetres in origin from the grip pose, accepted for M1; its exit is the headset test (spec 5.1, 10.4).
     PalmJoint,
 }
 
@@ -91,7 +105,7 @@ impl std::fmt::Display for PosePath {
             PosePath::GripSpace => write!(f, "tracked-hand pose: the grip action space (XR_EXT_hand_interaction)"),
             PosePath::PalmJoint => write!(
                 f,
-                "tracked-hand pose: the palm joint (no XR_EXT_hand_interaction; a known gap from the grip pose, accepted for M1 until the headset test)"
+                "tracked-hand pose: the palm joint, turned to the grip's axes (no XR_EXT_hand_interaction; a gap of centimetres from the grip point, accepted for M1 until the headset test)"
             ),
         }
     }
@@ -400,6 +414,11 @@ impl<G: xr::Graphics> RealBackend<G> {
             _ => None,
         };
 
+        // Which pose a tracked hand gives (spec 5.6), logged once so each run says which path its runtime took.
+        let pose_path = if hand_interaction { PosePath::GripSpace } else { PosePath::PalmJoint };
+        if crate::diag::enabled() {
+            crate::diag::emit(&pose_path.to_string());
+        }
         Ok(RealBackend {
             live: Some(Live {
                 trackers,
@@ -437,7 +456,7 @@ impl<G: xr::Graphics> RealBackend<G> {
             image_wait: std::time::Duration::ZERO,
             grasp,
             binding_warnings,
-            pose_path: if hand_interaction { PosePath::GripSpace } else { PosePath::PalmJoint },
+            pose_path,
             reference_space,
             xr,
         })
@@ -549,10 +568,12 @@ impl<G: xr::Graphics> RealBackend<G> {
         // The pose is the grip pose (spec 5.1): from the grip action space when XR_EXT_hand_interaction binds it to
         // the tracked hand, with its velocities; otherwise the palm joint, which is the nearest joint to the grip
         // point (spec 5.1 says so).
-        let (pose, linear_velocity, angular_velocity) = match live.hand_interaction.then(|| self.grip_space(hand, t)) {
-            Some(Some(g)) => g,
-            _ => (rig_pose(&palm.pose), None, None),
-        };
+        let ((pose, linear_velocity, angular_velocity), from_palm) =
+            match live.hand_interaction.then(|| self.grip_space(hand, t)) {
+                Some(Some(g)) => (g, false),
+                // The palm joint, turned to the grip's axes (also when the grip space isn't valid for a frame).
+                _ => ((grip_from_palm(hand, rig_pose(&palm.pose)), None, None), true),
+            };
         // Both grip signals (spec 5.3): the squeeze action while it is active, on whichever profile is current (a
         // held controller's squeeze, or the runtime's grasp value through XR_EXT_hand_interaction), and the curl.
         let grip = self.squeeze_value(hand);
@@ -566,6 +587,7 @@ impl<G: xr::Graphics> RealBackend<G> {
                 angular_velocity,
                 grip,
                 curl,
+                palm: from_palm,
             },
             drawn,
         ))
@@ -683,6 +705,7 @@ impl<G: xr::Graphics> Backend for RealBackend<G> {
             angular_velocity: None,
             grip: None,
             curl: None,
+            palm: false,
         };
         self.joints[hand.index()] = None;
         if hand == Hand::Left {
@@ -717,6 +740,7 @@ impl<G: xr::Graphics> Backend for RealBackend<G> {
             angular_velocity: ang,
             grip: self.squeeze_value(hand),
             curl: None,
+            palm: false,
         }
     }
 
@@ -889,6 +913,36 @@ impl<G: xr::Graphics> Backend for RealBackend<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `v` turned by unit quaternion `q` (x, y, z, w).
+    fn turn(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+        let u = [q[0], q[1], q[2]];
+        let t = crate::math::scale(crate::math::cross(u, v), 2.0);
+        crate::math::add(crate::math::add(v, crate::math::scale(t, q[3])), crate::math::cross(u, t))
+    }
+
+    fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    /// The palm joint turned to the grip's axes: out of the palm (the palm joint's -Y) is the grip's +X on the left
+    /// and -X on the right, the fingers (-Z) stay, and the position is kept; for any palm orientation.
+    #[test]
+    fn the_palm_joint_is_turned_to_the_grips_axes() {
+        let s = 0.3f32.sin();
+        let c = 0.3f32.cos();
+        for q in [[0.0, 0.0, 0.0, 1.0], [s * 0.6, s * 0.0, s * 0.8, c]] {
+            let palm = RigPose { position: [0.1, 1.2, -0.3], orientation: q };
+            let out = turn(q, [0.0, -1.0, 0.0]);
+            let fingers = turn(q, [0.0, 0.0, -1.0]);
+            for (hand, x) in [(Hand::Left, 1.0), (Hand::Right, -1.0)] {
+                let g = grip_from_palm(hand, palm);
+                assert_eq!(g.position, palm.position);
+                assert!(near(turn(g.orientation, [x, 0.0, 0.0]), out), "{hand:?}: out of the palm");
+                assert!(near(turn(g.orientation, [0.0, 0.0, -1.0]), fingers), "{hand:?}: the fingers");
+            }
+        }
+    }
 
     #[test]
     fn only_srgb_formats_are_taken_and_rgba_first() {

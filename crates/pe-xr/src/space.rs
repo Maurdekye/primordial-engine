@@ -602,6 +602,7 @@ mod tests {
             angular_velocity: None,
             grip: None,
             curl: None,
+            palm: false,
         };
         // Read at `now` (before the change time): still in the old space, so it passes as it was.
         assert_eq!(c.reading(read(450, hand)).pose, Some(hand));

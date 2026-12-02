@@ -251,6 +251,7 @@ fn a_recentre_keeps_the_hands_continuous_and_turns_the_heading_in_the_same_frame
                 angular_velocity: None,
                 grip: Some(0.0),
                 curl: None,
+                palm: false,
             })
             .heads(move |at| Some(located(&c2, at, head)))
             .moves(move |at| MoveReading { head: Some(located(&c3, at, head)), ..Default::default() });
@@ -343,6 +344,7 @@ fn a_held_controller_releases_after_the_grace_period_when_tracking_is_lost() {
             angular_velocity: None,
             grip: Some(if hand == Hand::Right { 0.9 } else { 0.0 }),
             curl: None,
+            palm: false,
         }
     });
     let (mut s, ring) = session(rt);
@@ -391,6 +393,7 @@ fn a_new_world_opens_a_held_hand_until_its_grip_opens_and_closes_again() {
             angular_velocity: None,
             grip: Some(if held { 0.9 } else { 0.0 }),
             curl: None,
+            palm: false,
         }
     });
     let (mut s, ring) = session(rt);
@@ -517,6 +520,7 @@ fn the_renderer_gets_the_hands_at_the_display_time() {
         angular_velocity: None,
         grip: Some(0.0),
         curl: None,
+        palm: false,
     });
     let (mut s, _) = session(rt);
     let mut k = HandSink(Vec::new());
@@ -730,6 +734,7 @@ fn a_tracked_hands_joints_reach_the_renderer_and_a_controller_has_none() {
             angular_velocity: None,
             grip: Some(0.0),
             curl: None,
+            palm: false,
         })
         .joints(move |hand, at| (hand == Hand::Left).then(|| joints_at(at)));
     let (mut s, _) = session(rt);
@@ -802,6 +807,7 @@ fn the_ring_holds_the_poses_at_the_display_time_interpolated_between_frames() {
         angular_velocity: None,
         grip: Some(0.0),
         curl: None,
+        palm: false,
     });
     let (mut s, ring) = session(rt);
     let mut k = sink();
@@ -833,6 +839,7 @@ fn a_grip_edge_follows_the_reading_now_not_the_display_time() {
         angular_velocity: None,
         grip: Some(if hand == Hand::Right && at >= rise { 1.0 } else { 0.0 }),
         curl: None,
+        palm: false,
     });
     let (mut s, ring) = session(rt);
     let mut k = sink();
@@ -859,6 +866,7 @@ fn a_display_time_that_steps_back_keeps_the_samples_in_order_and_loses_no_edge()
         angular_velocity: None,
         grip: Some(if at >= rise { 1.0 } else { 0.0 }),
         curl: None,
+        palm: false,
     });
     let (mut s, ring) = session(rt);
     let mut k = sink();
