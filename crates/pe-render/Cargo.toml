@@ -13,6 +13,7 @@ audio-trial = []
 # native boundaries).
 [dependencies]
 pe-seams = { path = "../pe-seams" }
+pe-anim = { path = "../pe-anim" }
 glam = "0.33"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.3"

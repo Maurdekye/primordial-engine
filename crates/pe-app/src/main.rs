@@ -348,7 +348,8 @@ fn meshes() -> &'static pe_app::look::MeshStore {
 }
 
 /// A presenter drawing by `drawn_time`, showing the simulation's status line (a join's catch-up), in the home's
-/// misty light, entering each world from the white void, and drawing mesh shapes from the world's blobs.
+/// misty light, entering each world from the white void, drawing mesh shapes from the world's blobs and players as
+/// the fox.
 fn presenter(
     rate: SimRate,
     drawn_time: DrawnTime,
@@ -361,6 +362,8 @@ fn presenter(
     let mut p = Presenter::new(display, EffectSettings::default(), pe_app::look::home_environment(), rate.hz());
     p.set_reveal(Some(pe_app::look::REVEAL_SECS));
     p.set_mesh_source(Arc::new(meshes().clone()));
+    // Every player as the fox (render.md 8.5); in a headset you see your own, headless.
+    p.set_avatars(true);
     p.set_status(status.clone());
     // The group-tint debug view's groups, from each session's simulation (pe_render::groups).
     p.set_groups(pe_render::groups::slot());

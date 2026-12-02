@@ -2522,6 +2522,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pe-anim"
+version = "0.1.0"
+dependencies = [
+ "pe-core",
+]
+
+[[package]]
 name = "pe-api"
 version = "0.1.0"
 dependencies = [
@@ -2728,6 +2735,7 @@ dependencies = [
  "arc-swap",
  "bytemuck",
  "glam",
+ "pe-anim",
  "pe-harness",
  "pe-seams",
  "pe-world",

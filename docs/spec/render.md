@@ -774,6 +774,61 @@ couplings, so the tint is not the replay set. Display only, off by default; the 
   frame rule (present.rs), the colour rules and the slot (groups.rs), and the grouping itself (pe-physics
   tests/live_groups.rs).
 
+### 8.5 The fox: the player avatar (v0.2.0)
+
+The user asked (2026-12-01) for "the current version of the character model we have as the player character, with
+basic ik and some walking / jumping animations". Each player is drawn as the default avatar, the fox, in one of its
+seven palettes. Display only: nothing here changes what the simulation computes.
+
+- **The asset:** scripts/avatar_pea.py converts the seven palette GLBs into one PEA1 blob
+  (`crates/pe-render/data/avatar/fox.pea`, compiled in; `--check` reconverts and compares). The conversion only
+  copies bytes, so the blob is the same on every machine. It holds:
+  - one skinned mesh: 4,094 triangles, 120 joints, at most 4 weights per vertex;
+  - the clips: idle, walk (1.1 m/s), run (5.0 m/s), jump_start, jump_air and jump_land, all in place, with the walk's
+    and run's footfalls as events;
+  - a colour per slot per palette. A slot is a set of faces with one material in each palette: Chalk puts the
+    inside of its collar in the lining, where the other six use the mantle.
+- **pe-anim** samples and blends the clips and holds the IK: analytic two-bone and aim. It is pure Rust on pe-core's
+  deterministic maths, with no ozz code or port as a dependency (ozz-animation was read as a reference only). Every
+  solver is total: degenerate inputs have stated tie rules and never give NaN.
+- **The body model** (`pe_render::fox`) poses one player from what the view says about them:
+  - root: at the body's feet as drawn, turned to a yaw that follows the head's facing past a 35° dead zone. The dead zone
+    closes while walking;
+  - legs and body: idle on the clip clock (this machine's display clock, the frame's drawn time), and walk and run
+    on one shared phase, advanced by the feet's speed over the ground (so a room-scale step walks too). A move faster
+    than 10 m/s is a correction or a snap and is skipped. The jump runs from the body's vertical velocity: takeoff
+    past 2.5 m/s up (running up a ramp stays below it), the air loop, then the landing at the impact (falling faster
+    than 1 m/s, then still), or after 0.25 s still in the air (onto a ledge at the top);
+  - head: the spine leans so the head joint lands under the head, and the neck and head turn to the drawn head's
+    orientation. A remote head is placed at the view's own head-over-feet offset from the drawn feet: the display
+    layer extrapolates the head sphere and the capsule each its own way, and in a jump they part by tens of
+    centimetres, which the IK would fold the spine to reach;
+  - arms: two-bone IK to each drawn hand, the elbow toward a fixed pole (down, back and out), the fingers along the
+    hand's forward.
+  - limit (v0.2.0): the body faces where the head faces and the gait clips only go forward, so walking backwards or
+    sideways moonwalks.
+- **Where the feet come from:** the body's drawn capsule (world-model.md 8.2), whose lower end is on the feet; the
+  view has no row for the body's root, which has no shape. Its velocity is the body's. A body with no capsule drawn
+  keeps its own parts and gets no fox.
+- **Drawing** (skin.rs, skin.wgsl): the mesh and palettes are uploaded once. Each frame, each fox's joint matrices go
+  into a storage buffer, its origin minus the frame's anchor taken in f64 before the cast (5). All foxes are one
+  instanced draw in the scene pass, before anything blended, and one in the shadow pass. skin.wgsl follows lit.wgsl,
+  so light, shadow and fog match the scene's. The fox replaces its player's capsule and head sphere; their hand
+  objects stay drawn, being what the simulation grabs with. The group tint (8.4) colours objects only, so a fox
+  keeps its palette while the view is on.
+- **Who sees what:** other players see your fox. In VR you see your own fox without its head, since the camera is in
+  it. On the desktop your own body stays hidden (first person, 8.3). A player's palette is a hash of their member key
+  over the seven palettes.
+- **Why display-only fits the IK ruling** (deterministic IK, @coordinator-opus's brief): nothing in the game depends
+  on a limb yet. No limb is solid or hittable, no script reads a bone, and the capsule stays the only collider. The
+  fox is posed from the display layer's drawn poses (extrapolated and corrected) on this machine's display clock, so
+  two machines draw a player's fox a little differently, as they draw everything else. Nothing about it is agreed
+  or owned, so no machine has authority over it. The solvers are pure and total, so the IK is deterministic, and the
+  same code is ready for the agreed path when a limb starts to matter. It would then be fed the view's simulated
+  poses, with the simulated frame as the clip clock, and the driver's memory would become controller state: the
+  gait phase, the yaw and its dead zone, the smoothed speed, the air state and its timers, the last time and the
+  last feet.
+
 ## 9. The desktop hand
 
 B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the same").

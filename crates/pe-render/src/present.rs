@@ -212,6 +212,8 @@ pub struct Presenter {
     reveal_from: Option<HostTime>,
     /// Where the renderer reads mesh blobs from, handed to each renderer made for this presenter.
     mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
+    /// The players' foxes (render.md 8.5), when the app draws them ([`Presenter::set_avatars`]).
+    avatars: Option<crate::avatars::Avatars>,
     #[cfg(feature = "audio-trial")]
     audio_observer: Option<AudioObserver>,
 }
@@ -248,6 +250,7 @@ impl Presenter {
             groups: None,
             own_hands: None,
             own_hands_ended: None,
+            avatars: None,
             rig: RigTrack::default(),
             drawn: None,
             world: 0,
@@ -279,6 +282,14 @@ impl Presenter {
     /// hands it on ([`Presenter::mesh_source`]).
     pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
         self.mesh_source = Some(source);
+    }
+
+    /// Draw every player as the fox (render.md 8.5) in place of their capsule and head sphere, or stop. With two
+    /// cameras (a headset) the local player sees their own fox, its head hidden; with one (the desktop) they don't.
+    pub fn set_avatars(&mut self, on: bool) {
+        if on != self.avatars.is_some() {
+            self.avatars = on.then(crate::avatars::Avatars::default);
+        }
     }
 
     pub fn mesh_source(&self) -> Option<Arc<dyn crate::mesh::MeshSource>> {
@@ -538,6 +549,22 @@ impl Presenter {
             .and_then(|(slot, _)| slot.at(newest.frame))
         {
             scene.tint_groups(&g);
+        }
+        if let Some(a) = &mut self.avatars {
+            let own = match cameras {
+                [l, r] => crate::avatars::OwnFox::HeadHidden(crate::pose::WorldPose {
+                    pos: l
+                        .pose
+                        .pos
+                        .checked_add(pe_seams::Offset(
+                            (crate::pose::offset_vec(r.pose.pos - l.pose.pos) * 0.5).to_array(),
+                        ))
+                        .unwrap_or(l.pose.pos),
+                    rot: l.pose.rot,
+                }),
+                _ => crate::avatars::OwnFox::Hidden,
+            };
+            a.apply(&mut scene, newest, &display, own);
         }
         scene.environment = self.environment;
         if let Some(secs) = self.reveal {

@@ -20,6 +20,8 @@
 //!
 //! pe-render re-exports `wgpu` and `wgpu-hal`; pe-xr uses only those (xr.md 8.2).
 
+pub mod avatar;
+pub mod avatars;
 pub mod camera;
 pub mod capture;
 pub mod capture_service;
@@ -29,6 +31,7 @@ pub mod desktop_move;
 pub mod display;
 pub mod drawn_time;
 pub mod effects;
+pub mod fox;
 pub mod gnomon;
 pub mod gpu;
 pub mod groups;
@@ -44,6 +47,7 @@ pub mod pose;
 pub mod present;
 pub mod rig;
 pub mod scene;
+pub mod skin;
 #[doc(hidden)]
 pub mod testing;
 pub mod window;

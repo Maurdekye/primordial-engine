@@ -122,6 +122,8 @@ pub struct Scene {
     /// Flat textured quads drawn after `items` and before `front`, without the depth test, in order (a later one over
     /// an earlier one): the notices strip (render.md 8.1), the menus' panels and pointers (render.md 8.2).
     pub overlays: Vec<Overlay>,
+    /// The players' foxes (render.md 8.5): skinned, lit, shadowed and depth-tested like `items`.
+    pub avatars: Vec<crate::skin::AvatarItem>,
 }
 
 /// The overlay's pixels: RGBA8, sRGB-encoded colour with straight (not premultiplied) alpha, rows top first.
@@ -280,6 +282,8 @@ impl Default for RenderSettings {
 pub struct FrameStats {
     pub views: u32,
     pub instances: u32,
+    /// Skinned avatars drawn (render.md 8.5): one instanced draw for all of them.
+    pub avatars: u32,
     pub draws: u32,
     pub lights: u32,
     pub cpu_record_ms: f64,
@@ -485,6 +489,8 @@ struct Mesh {
 }
 
 struct Pipelines {
+    /// Its key in `Renderer::pipelines`: the skinned pipeline for the same target has it too.
+    key: (u32, u32, bool),
     main: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
@@ -564,6 +570,8 @@ pub struct Renderer {
     targets: Vec<Targets>,
     timer: Option<GpuTimer>,
     overlay: OverlayGpu,
+    /// The skinned avatars (skin.rs).
+    skin: crate::skin::SkinGpu,
 }
 
 /// The lighting core every lit pipeline starts with (lit.wgsl): the globals and shadow bindings, the BRDF, the tone
@@ -657,6 +665,13 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let skin = crate::skin::SkinGpu::new(
+            device,
+            &globals_bgl,
+            &shadow_bgl,
+            crate::avatar::AvatarAsset::fox(),
+            SHADOW_FORMAT,
+        );
         drop(compiling);
         let overlay = OverlayGpu::new(device, &globals_bgl, &shadow_bgl);
         let globals_slots = 4;
@@ -699,6 +714,7 @@ impl Renderer {
             targets: Vec::new(),
             timer: None,
             overlay,
+            skin,
         }
         .with_timer()
     }
@@ -868,6 +884,7 @@ impl Renderer {
                 cache: None,
             });
             let p = Pipelines {
+                key,
                 overlay,
                 main: make("scene", "vs_main", "fs_main", Some(wgpu::Face::Back), true, None),
                 ghost: make(
@@ -888,6 +905,7 @@ impl Renderer {
                 ),
             };
             self.pipelines.insert(key, p);
+            self.skin.ensure_pipeline(&self.ctx.device, key, format, DEPTH_FORMAT);
         }
         &self.pipelines[&key]
     }
@@ -1232,6 +1250,7 @@ impl Renderer {
         let mut front: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
         self.frames += 1;
         self.forget_unused_meshes();
+        stats.avatars = self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor);
         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
             let (key, s) = self.mesh_for(&it.shape, it.radius, it.scale);
             let a = &it.appearance;
@@ -1412,7 +1431,7 @@ impl Renderer {
                 draws += 1;
             }
         }
-        draws
+        draws + self.skin.draw_shadow(&mut rp)
     }
 
     fn scene_pass(
@@ -1459,6 +1478,8 @@ impl Renderer {
         rp.set_scissor_rect(0, 0, t.extent[0], t.extent[1]);
         rp.set_bind_group(0, &self.globals_bg, &[(slot * SLOT) as u32]);
         rp.set_bind_group(1, &self.shadow_bg, &[]);
+        // The avatars first: opaque, so before anything blended.
+        draws += self.skin.draw(&mut rp, pl.key);
         rp.set_vertex_buffer(1, self.instances.slice(..));
         let mut overlay_drawn = false;
         for (pass, k, r) in &p.ranges {
