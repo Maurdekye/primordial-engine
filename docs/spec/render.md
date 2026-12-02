@@ -809,14 +809,16 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     the right -X; the desktop hand and other players' hands are read the same way). The own tracked hand's palm
     comes from its joints instead (`fox::palm_in_hand`), since its pose may be the palm joint's (xr.md 5.6), whose
     axes differ.
-  - fingers, the own paw only [the user: "make the paw follow the fingers"]: each finger joint bends toward the palm,
+  - fingers [the user: "make the paw follow the fingers"]: each finger joint bends toward the palm,
     about an axis across the digit's first bone and the palm, by the angle the local hand gives. A tracked hand's
     joints give each joint's bend from the bone before it (`fox::fingers_from_joints`); a controller's grip (its
     squeeze value, `DisplayHand::grip`) goes from an open hand to a fist (`fox::fingers_from_grip`, all fingers
     alike; the trigger isn't read). Only the bend is followed, not the spread; the thumb's metacarpal is not driven,
     and the thumb bends toward the palm, not across it, so a fist's thumb doesn't wrap over the fingers. A fingertip
-    joint starts from its bind pose. A digit with a joint the runtime didn't locate stays as posed. Other players' paws keep the clips'
-    fingers: finger data isn't sent (a design question, before any build). Display only, like the rest of the fox.
+    joint starts from its bind pose. A digit with a joint the runtime didn't locate stays as posed. Another player's
+    paw closes by the grip their hand entries already carry (S5's `ViewObject::grip`, filled by pe-replica from the
+    hand's row), from open to fist, every finger alike [the user: "Grip-only now, recorded fingers after"]; their
+    finger joints aren't sent. A hand with no grip keeps the clips' fingers. Display only, like the rest of the fox.
   - limit (v0.2.0): the body faces where the head faces and the gait clips only go forward, so walking backwards or
     sideways moonwalks.
 - **Where the feet come from:** the body's drawn capsule (world-model.md 8.2), whose lower end is on the feet; the

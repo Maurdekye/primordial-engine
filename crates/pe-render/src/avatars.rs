@@ -167,12 +167,14 @@ impl Avatars {
                 }
             };
             let mut hands = [None, None];
+            let mut grips = [None, None];
             for o in &view.objects {
                 if let Some((m, hand)) = o.hand_of
                     && m == h.member
                     && let Some(p) = drawn(o.id)
                 {
                     hands[matches!(hand, Hand::Right) as usize] = Some(placed(feet.pos, &p));
+                    grips[matches!(hand, Hand::Right) as usize] = o.grip;
                 }
             }
             let (driver, last) = self.drivers.entry(h.member).or_insert_with(|| (FoxDriver::default(), feet.pos));
@@ -186,7 +188,9 @@ impl Avatars {
                 head: Some(placed(feet.pos, &posed_head)),
                 hands,
                 hide_head: h.own,
-                fingers: if h.own { self.own_fingers } else { [None, None] },
+                // The own paw from the local hands; another player's by the grip their hand entries carry (S5's
+                // `ViewObject::grip`): a curl from open to fist, the same for every finger.
+                fingers: if h.own { self.own_fingers } else { grips.map(|g| g.map(crate::fox::fingers_from_grip)) },
                 palms: if h.own { self.own_palms } else { [None, None] },
             };
             let mut pose = FoxPose::default();
@@ -261,6 +265,7 @@ mod tests {
             hand_of: None,
             body_of: None,
             held_by: None,
+            grip: None,
             flags: ViewFlags::default(),
             version: None,
         }
@@ -306,6 +311,7 @@ mod tests {
             },
             ViewObject {
                 held_by: Some(pe_seams::Holder { member: other, hand: ObjectId::from_u128(4) }),
+                grip: None,
                 ..object(5, at([1.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 }))
             },
         ];
@@ -425,9 +431,29 @@ mod tests {
         let (open_own, open_other) = poses(None);
         let (fist_own, fist_other) = poses(Some(1.0));
         assert_ne!(open_own.model[tip], fist_own.model[tip], "the own left paw closes");
-        assert_eq!(open_other.model, fist_other.model, "the other player's paw doesn't");
+        assert_eq!(open_other.model, fist_other.model, "the other player's paw doesn't: it has its own grip");
         let (zero_own, _) = poses(Some(0.0));
         assert_ne!(zero_own.model[tip], fist_own.model[tip]);
+    }
+
+    /// Another player's paw closes by the grip their hand entries carry (S5's `ViewObject::grip`); with none it keeps
+    /// the clips' fingers.
+    #[test]
+    fn another_players_paw_closes_by_their_grip() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (mut view, frame) = world(own, other);
+        let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
+        // The other player's right hand (object 4).
+        let tip = rig.digits[1][2][2];
+        let mut paw = |grip: Option<f32>| {
+            view.objects.iter_mut().find(|o| o.id == ObjectId::from_u128(4)).unwrap().grip = grip;
+            let mut scene = Scene::displayed(&view, &frame);
+            Avatars::default().apply(&mut scene, &view, &frame, OwnFox::Hidden);
+            scene.avatars.pop().expect("the other player's fox").pose.model[tip]
+        };
+        let (none, open, fist) = (paw(None), paw(Some(0.0)), paw(Some(1.0)));
+        assert_ne!(open, fist, "the grip closes it");
+        assert_ne!(none, fist);
     }
 
     /// A tracked hand's joints take the place of its hand sphere (hands.rs), run after the foxes (present.rs): on

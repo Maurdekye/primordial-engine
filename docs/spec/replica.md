@@ -1456,6 +1456,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   height, turned by the heading) and `own` on the local member's. `body_of` (pe-world's view objects) is on a body
   and its non-hand children, and the replica marks the local member's `OWN_BODY` and gives every body part its
   body's velocities, from its player, so a drawn capsule extrapolates with the body.
+- **Hand grip** (S5 v1.14): each hand object's `grip` is its row's newest grip (0 open to 1 closed); `None` on
+  everything else. It is for drawing other players' paws (render.md 8.5), display only. It moves with the row as
+  entries are stepped, so a late hand pose's grip shows when its pose does.
 - **Counters,** cumulative over the replica's life: `corrections` (advances that re-simulated), the deepest rollback,
   the frames re-simulated, and the floating-point guard's resets from both callers (3, step 1).
 - **`sim_time`** is the shared clock's host time of the view's frame (`ReplicaConfig::clock`), so every reader shares

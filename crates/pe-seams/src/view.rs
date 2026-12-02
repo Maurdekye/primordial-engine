@@ -268,6 +268,10 @@ pub struct ViewObject {
     /// extrapolates with the body. `None` on everything else, and in a world without bodies.
     pub body_of: Option<MemberKey>,
     pub held_by: Option<Holder>,
+    /// For a hand (S5 v1.14): its grip from its newest input, 0 open to 1 closed, as every hand entry carries it
+    /// (world-model.md `HandPose::grip`). pe-render curls that player's paw by it (render.md 8.5). `None` on
+    /// everything else.
+    pub grip: Option<f32>,
     pub flags: ViewFlags,
     /// The object's edit version, so a UI can show "changed by the agent"; `None` for an object no edit has written
     /// (genesis, or trusted engine code).

@@ -634,6 +634,7 @@ mod tests {
             hand_of: None,
             body_of: None,
             held_by: None,
+            grip: None,
             flags: ViewFlags::default(),
             version: None,
         }

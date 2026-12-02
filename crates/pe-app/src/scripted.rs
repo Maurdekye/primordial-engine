@@ -887,6 +887,7 @@ right swing 0 0 -4 1
             hand_of: None,
             body_of: None,
             held_by: None,
+            grip: None,
             flags: pe_seams::ViewFlags::default(),
             version: None,
         }

@@ -317,10 +317,10 @@ fn the_view_draws_shapes_and_appearances_and_marks_the_local_members_hands() {
     w.insert(oid(2), Transform::at(pos(0.0, 1.0, 0.0))).expect("ball transform");
     w.insert(oid(2), sphere(0.1)).expect("ball shape");
     w.insert(oid(2), Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() }).expect("ball colour");
-    for (id, owner, side) in [(oid(3), me, 1), (oid(4), other, 0)] {
+    for (id, owner, side, grip) in [(oid(3), me, 1, 0.0), (oid(4), other, 0, 0.7)] {
         w.create(id, None, owner, GENESIS).expect("hand");
         w.insert(id, Transform::at(pos(0.3, 1.2, 0.0))).expect("hand transform");
-        w.insert(id, Hand { owner, side, ..Hand::default() }).expect("hand row");
+        w.insert(id, Hand { owner, side, grip, ..Hand::default() }).expect("hand row");
     }
     w.set_claim(oid(2), pe_world::Claim { hand: oid(3), member: me, since: Frame(0), until: Frame(1_000) })
         .expect("held");
@@ -351,6 +351,8 @@ fn the_view_draws_shapes_and_appearances_and_marks_the_local_members_hands() {
     let theirs = drawn(oid(4));
     assert_eq!(theirs.hand_of, Some((other, pe_seams::Hand::Left)));
     assert_eq!(theirs.flags, pe_seams::ViewFlags::default());
+    // Each hand's grip from its row (S5 v1.14), for drawing its paw; nothing else has one.
+    assert_eq!((mine.grip, theirs.grip, ball.grip), (Some(0.0), Some(0.7), None));
     let boxed = drawn(oid(5));
     assert_eq!(boxed.held_by, Some(pe_seams::Holder { member: me, hand: ObjectId::NONE }));
     assert!(!boxed.flags.contains(pe_seams::ViewFlags::HELD_LOCAL), "a hand-less hold is not drawn from tracking");

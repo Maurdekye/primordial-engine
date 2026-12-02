@@ -39,6 +39,7 @@ fn ball(id: u128, p: Pos, v: [f32; 3]) -> ViewObject {
         hand_of: None,
         body_of: None,
         held_by: None,
+        grip: None,
         flags: ViewFlags::default(),
         version: None,
     }
