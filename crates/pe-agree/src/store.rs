@@ -144,7 +144,8 @@ impl Default for Options {
 }
 
 /// The file operations the log needs. [`StdFs`] is the real one; `SimFs` (tests, `test-util`) models a page cache
-/// and crashes.
+/// and crashes. A file has one writer handle: appends land at that handle's position, not wherever another writer
+/// left the file's end.
 pub trait Fs {
     type File;
     /// A file held open for reads at offsets ([`Fs::open_read`]), so a reader of many records opens it once.
