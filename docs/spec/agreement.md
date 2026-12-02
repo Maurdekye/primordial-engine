@@ -1040,6 +1040,23 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     the rest (speed only, and rare). Tests (node_tests/stamps.rs): an idle author's announcements let the horizon pass its last stamp
     (red: the horizon stays at its last stamp, frame 60 against a present of 240); a lost tail in a stall fills
     within a second (a guard: the stalled view's timeouts carry heads too).
+  - *Frame signatures* (`Wire::FrameSig`, S3 v1.26, M2 F1; @fable-reviewer's design note "frame signatures replace
+    the vote", draft 4c, sections 2 and 4; consensus v21). Beside the vote, changing nothing it decides. Every
+    `sig_every` frames (a must-match world setting, 120) a member's driver passes `sign_frame` its own state at that
+    frame: the set digest (pe-seams `set_digest`: per chain with an applied entry, the chain, its last applied seq and
+    that entry's id) and the root. The member signs (domain `pe.agree.framesig.v1`, with the line; the frame, digest,
+    root and a revision) and sends it to every other member; the same frame, digest and root again sends nothing. A
+    revision is `boot << 32 | n`, `boot` a start counter the driver keeps durable, so a restart never signs two roots
+    under one revision. A signature is taken only from its signer, a member of this epoch (F4 makes it "a member at
+    the frame"), on the grid, from 300 signature frames behind the receiver's present to 10 ahead, within its sender's
+    budget (32, one more each 250 ms), at most 8 digests per signer and frame (the lowest revision goes first); a bad
+    signature is a fault. Per digest the highest revision's root is kept, and two roots under one revision are
+    `SigEvent::Misbehaviour`, the first kept. Each member compares every pair, a third party's too: at a frame both
+    signed, a shared digest with equal roots puts the pair in step there, a differing root desyncs it; a pair's state
+    follows the newest frame it compared, a match below that is `SigEvent::Late` and changes nothing, and a desync
+    clears only when a later frame is in step. No shared digest for 3 signature periods makes a pair that isn't
+    desynced "catching up": one of them lacks entries, which is no fault. `pair_states()` gives every pair, and
+    `sig_events()` the changes. Tests: pe-agree sigs_tests.rs and node_tests/frame_sigs.rs.
   - *Awaited members* (`awaited(frame)`, S3 v1.23; v0.1.3 P2-6', the user's U3 (b), 11-30): the present members,
     this one aside, whose part of the horizon (the lowest over their chains, as above) is below `frame`: this member
     can't yet count everything they stamped before it as held. A silent member stays awaited at a frame past its last
