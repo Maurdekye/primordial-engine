@@ -9,7 +9,9 @@ use glam::DQuat;
 use pe_render::avatar::AvatarAsset;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
-use pe_render::fox::{FoxDriver, FoxInput, FoxPose, FoxRig};
+use pe_render::fox::{FoxDriver, FoxInput, FoxPose, FoxRig, fingers_from_grip};
+
+const ID: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 use pe_render::gpu::AdapterChoice;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene};
@@ -54,6 +56,8 @@ fn posed(hide_head: bool) -> FoxPose {
         head: None,
         hands: [None, None],
         hide_head,
+        fingers: [None, None],
+        palms: [None, None],
     };
     FoxDriver::default().pose(fox, &rig, &input, &mut p);
     p
@@ -78,6 +82,47 @@ fn covered(img: &Image, sky: &Image, by: u8) -> usize {
 
 fn largest_difference(a: &Image, b: &Image) -> u8 {
     a.rgba.iter().zip(&b.rgba).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+}
+
+/// The paw closes: the same fox, hands forward, drawn with an open hand and a fist, seen up close from in front.
+#[test]
+fn a_fist_draws_closed() {
+    let Some(mut r) = renderer() else { return };
+    let fox = AvatarAsset::fox();
+    let rig = FoxRig::of(fox).expect("the rig");
+    let hands = [Some(([-0.25, 1.1, -0.35], ID)), Some(([0.25, 1.1, -0.35], ID))];
+    let posed_with = |grip: f32| {
+        let f = Some(fingers_from_grip(grip));
+        let input = FoxInput {
+            time: 1.0,
+            feet: [0.0; 3],
+            moved: [0.0; 3],
+            velocity: [0.0; 3],
+            head: Some(([0.0, 1.6, 0.0], ID)),
+            hands,
+            hide_head: false,
+            fingers: [f, f],
+            palms: [None, None],
+        };
+        let mut p = FoxPose::default();
+        FoxDriver::default().pose(fox, &rig, &input, &mut p);
+        p
+    };
+    // 0.6 m in front of the hands, looking back at them (+Z).
+    let cam = Camera::placed(
+        WorldPose { pos: at([0.0, 1.1, -0.95]), rot: DQuat::from_rotation_y(std::f64::consts::PI) },
+        Fov::symmetric(1.0, SIZE[0] as f32 / SIZE[1] as f32),
+        DepthRange::DESKTOP,
+    );
+    let shot = |r: &mut Renderer, grip: f32| {
+        let mut s = Scene::default();
+        s.environment.ambient = [0.5; 3];
+        s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: posed_with(grip), palette: 0 });
+        r.capture(&s, cam, SIZE).expect("capture").wait(&r.context().device, Duration::from_secs(60)).expect("readback")
+    };
+    let (open, fist) = (shot(&mut r, 0.0), shot(&mut r, 1.0));
+    let changed = covered(&fist, &open, 8);
+    assert!(changed > 200, "the fist changes only {changed} px");
 }
 
 #[test]

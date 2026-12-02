@@ -395,7 +395,9 @@ fn ui_input(
 /// a tracked hand's joints for drawing it (xr.md 6, render.md 5), and as its display time `now` under Present (the
 /// engine's present, render.md 7), else that predicted time.
 fn local_presentation(frame: &FrameRequest<'_>, now: Option<HostTime>) -> LocalPresentation {
-    let hand = |i: usize| frame.hands[i].map(|pose| DisplayHand { pose, joints: frame.hand_joints[i] });
+    let hand = |i: usize| {
+        frame.hands[i].map(|pose| DisplayHand { pose, joints: frame.hand_joints[i], grip: frame.hand_grip[i] })
+    };
     LocalPresentation { display_time: now.unwrap_or(frame.timing.predicted_display_time), hands: [hand(0), hand(1)] }
 }
 
@@ -1117,6 +1119,7 @@ mod tests {
             depth_image: None,
             hands: [None, Some(right)],
             hand_joints: [None, Some(joints)],
+            hand_grip: [None, Some(0.5)],
             pointers: [None, None],
             menu_toggled: false,
         };

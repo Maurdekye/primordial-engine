@@ -569,6 +569,7 @@ impl Presenter {
                 }),
                 _ => crate::avatars::OwnFox::Hidden,
             };
+            a.set_own_fingers(&local.hands);
             a.apply(&mut scene, newest, &display, own);
         }
         // After the foxes: a tracked hand's joints stand in for its hand sphere, so a hand drawn as the fox's (its sphere

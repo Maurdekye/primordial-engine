@@ -553,6 +553,7 @@ fn own_hands_and_held_objects_are_never_corrected() {
                     Some(DisplayHand {
                         pose: RigPose { position: [0.25, 0.1, -0.5], orientation: [0.0, 0.0, 0.0, 1.0] },
                         joints: None,
+                        grip: None,
                     }),
                 ],
             };
@@ -652,6 +653,7 @@ fn measure_the_hand_off_at_a_release() {
                         Some(DisplayHand {
                             pose: RigPose { position: [0.0, 0.1, hz], orientation: [0.0, 0.0, 0.0, 1.0] },
                             joints: None,
+                            grip: None,
                         }),
                     ],
                 };
@@ -767,8 +769,11 @@ fn release_run(lead_ms: f64, v: f64, released_local: bool, corrected: bool) -> R
         let v_now = published.as_ref().unwrap().1.clone();
         let held = v_now.object(ObjectId::from_u128(1)).is_some_and(|o| o.held_by.is_some());
         let hz = hand_z(secs(now) + lead_ms / 1000.0) as f32;
-        let hand =
-            DisplayHand { pose: RigPose { position: [0.0, 0.1, hz], orientation: [0.0, 0.0, 0.0, 1.0] }, joints: None };
+        let hand = DisplayHand {
+            pose: RigPose { position: [0.0, 0.1, hz], orientation: [0.0, 0.0, 0.0, 1.0] },
+            joints: None,
+            grip: None,
+        };
         let local = LocalPresentation { display_time: now, hands: [None, Some(hand)] };
         let out = layer.frame(FrameInput { view: &v_now, display_time: now, volumes: &vols, local: &local });
         let bo = out.objects.iter().find(|o| o.id == ObjectId::from_u128(1)).expect("the ball is drawn");
@@ -849,8 +854,11 @@ fn a_held_object_kept_from_its_place_is_drawn_where_it_is() {
         b.flags = flags;
         view(f, frame_time(f, 60), vec![hand, b])
     };
-    let drawn =
-        DisplayHand { pose: RigPose { position: [0.0, 0.1, -0.7], orientation: [0.0, 0.0, 0.0, 1.0] }, joints: None };
+    let drawn = DisplayHand {
+        pose: RigPose { position: [0.0, 0.1, -0.7], orientation: [0.0, 0.0, 0.0, 1.0] },
+        joints: None,
+        grip: None,
+    };
     let (held, away) = (ViewFlags::HELD_LOCAL, ViewFlags::HELD_LOCAL.with(ViewFlags::HELD_AWAY));
     let blocked = away.with(ViewFlags::HELD_BLOCKED);
     for (f, flags) in [(1, held), (2, held), (3, blocked), (4, blocked), (5, away), (6, held)] {
@@ -1242,8 +1250,8 @@ fn a_tracked_own_hand_is_drawn_as_its_joints_and_a_controller_as_its_sphere() {
     let local = LocalPresentation {
         display_time: frame_time(1, 60),
         hands: [
-            Some(DisplayHand { pose: pose(-0.2), joints: Some(HandJoints(joints)) }),
-            Some(DisplayHand { pose: pose(0.2), joints: None }),
+            Some(DisplayHand { pose: pose(-0.2), joints: Some(HandJoints(joints)), grip: None }),
+            Some(DisplayHand { pose: pose(0.2), joints: None, grip: None }),
         ],
     };
     for own_hands in [OwnHands::LateLatched, OwnHands::Simulated] {
@@ -1284,6 +1292,7 @@ fn a_first_contact_with_an_own_hand_measures_the_drawn_gap_once() {
             Some(DisplayHand {
                 pose: RigPose { position: [0.12, 0.0, -0.5], orientation: [0.0, 0.0, 0.0, 1.0] },
                 joints: None,
+                grip: None,
             }),
         ],
     };

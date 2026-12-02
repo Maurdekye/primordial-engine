@@ -609,8 +609,10 @@ impl DesktopView {
         };
         let (_, hand) = self.hand.update(&input, &self.targets, &rig);
         self.feed.push(hand);
-        let local =
-            LocalPresentation { display_time, hands: [None, Some(DisplayHand { pose: hand.pose, joints: None })] };
+        let local = LocalPresentation {
+            display_time,
+            hands: [None, Some(DisplayHand { pose: hand.pose, joints: None, grip: None })],
+        };
 
         let Some(mut frame) = self.cfg.presenter.frame_batch(&batch, &local, &[camera]) else { return };
         if frame.status.is_none() {

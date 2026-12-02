@@ -46,6 +46,9 @@ pub struct FrameRequest<'a> {
     pub hands: [Option<RigPose>; 2],
     /// A tracked hand's joints at the same display time, for drawing the hand (spec 6); `None` for a controller.
     pub hand_joints: [Option<HandJoints>; 2],
+    /// Each hand's grip (the squeeze action's value) at the same display time, for drawing the hand's fingers: `None`
+    /// while the action isn't active.
+    pub hand_grip: [Option<f32>; 2],
     /// Each hand's pointer at the display time, for the menus (spec 5.7): `None` while the hand can't point. Its
     /// `clicks` count the presses since the last drawn frame.
     pub pointers: [Option<Pointer>; 2],
@@ -635,11 +638,16 @@ impl<B: Backend> XrSession<B> {
             if located.valid {
                 // The own hands at the display time, for drawing only (spec 5.6).
                 let at = timing.predicted_display_time;
-                let hands = if focused {
-                    Hand::BOTH.map(|h| self.space.reading(self.backend.read_hand(h, at)).pose)
+                let readings = if focused {
+                    Hand::BOTH.map(|h| {
+                        let r = self.space.reading(self.backend.read_hand(h, at));
+                        (r.pose, r.pose.and(r.grip))
+                    })
                 } else {
-                    [None, None]
+                    [(None, None), (None, None)]
                 };
+                let hands = readings.map(|r| r.0);
+                let hand_grip = readings.map(|r| r.1);
                 let hand_joints = Hand::BOTH
                     .map(|h| hands[h.index()].and_then(|_| self.space.joints(self.backend.hand_joints(h, at))));
                 if let Some(line) = self.diag.first_eyes(&located.eyes, timing.predicted_display_period_ns) {
@@ -659,6 +667,7 @@ impl<B: Backend> XrSession<B> {
                     depth_image,
                     hands,
                     hand_joints,
+                    hand_grip,
                     pointers,
                     menu_toggled,
                 });

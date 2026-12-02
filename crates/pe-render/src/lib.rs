@@ -67,6 +67,9 @@ pub struct DisplayHand {
     /// A tracked hand's joints at the same display time (xr.md 6, render.md 5); `None` for a controller or the
     /// desktop hand, which draw as before.
     pub joints: Option<HandJoints>,
+    /// A controller's grip (its squeeze action's value, 0 open to 1 closed) at the same time, for the own fox's
+    /// fingers (render.md 8.5); `None` where there is none (the desktop hand). A tracked hand's joints take over.
+    pub grip: Option<f32>,
 }
 
 /// XR_EXT_hand_tracking's 26 joints in OpenXR's order (`XrHandJointEXT`): palm 0, wrist 1, thumb 2-5 (metacarpal,

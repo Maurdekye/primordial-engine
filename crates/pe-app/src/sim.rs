@@ -5282,6 +5282,7 @@ pub(crate) mod tests {
             let drawn_hand = pe_render::DisplayHand {
                 pose: pe_seams::RigPose { position: path(shown.0 as f64 / 1e9), orientation: [0.0, 0.0, 0.0, 1.0] },
                 joints: None,
+                grip: None,
             };
             let local = pe_render::LocalPresentation { display_time: shown, hands: [None, Some(drawn_hand)] };
             layer.frame(pe_render::display::FrameInput {

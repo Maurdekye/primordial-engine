@@ -15,7 +15,7 @@ use pe_seams::{FrameView, Hand, HostTime, MemberKey, ObjectId, Pos};
 
 use crate::avatar::AvatarAsset;
 use crate::display::DisplayFrame;
-use crate::fox::{FoxDriver, FoxInput, FoxPose, FoxRig, Placed};
+use crate::fox::{Fingers, FoxDriver, FoxInput, FoxPose, FoxRig, Placed};
 use crate::pose::{WorldPose, offset_vec, quat};
 use crate::scene::Scene;
 use crate::skin::AvatarItem;
@@ -45,11 +45,22 @@ pub struct Avatars {
     seen: Vec<MemberKey>,
     /// Keep the hand spheres of players drawn as the fox (a debug view).
     hand_spheres: bool,
+    /// The own fox's fingers this frame (from the local hands: render.md 8.5); others' are left as posed.
+    own_fingers: [Option<Fingers>; 2],
+    /// The own palms' facing in their hands' frames, from tracked joints (`fox::palm_in_hand`).
+    own_palms: [Option<[f32; 3]>; 2],
 }
 
 impl Default for Avatars {
     fn default() -> Self {
-        Avatars { rig: FoxRig::of(AvatarAsset::fox()), drivers: BTreeMap::new(), seen: Vec::new(), hand_spheres: false }
+        Avatars {
+            rig: FoxRig::of(AvatarAsset::fox()),
+            drivers: BTreeMap::new(),
+            seen: Vec::new(),
+            hand_spheres: false,
+            own_fingers: [None, None],
+            own_palms: [None, None],
+        }
     }
 }
 
@@ -95,6 +106,23 @@ impl Avatars {
 
     pub fn hand_spheres(&self) -> bool {
         self.hand_spheres
+    }
+
+    /// The own fox's fingers for the next [`Avatars::apply`], from the local hands: a tracked hand's joints, else a
+    /// controller's grip, else as posed. Only this machine has them: other players' foxes keep the clips' fingers.
+    /// Call it before each `apply`: they are kept until the next call.
+    pub fn set_own_fingers(&mut self, hands: &[Option<crate::DisplayHand>; 2]) {
+        self.own_palms = std::array::from_fn(|side| {
+            let h = hands[side]?;
+            crate::fox::palm_in_hand(side, &h.joints?, h.pose.orientation)
+        });
+        self.own_fingers = std::array::from_fn(|side| {
+            let h = hands[side]?;
+            match h.joints {
+                Some(j) => crate::fox::fingers_from_joints(side, &j),
+                None => h.grip.map(crate::fox::fingers_from_grip),
+            }
+        });
     }
 
     /// Pose every player's fox for this display frame and put it in `scene` (built by [`Scene::displayed`] from
@@ -158,6 +186,8 @@ impl Avatars {
                 head: Some(placed(feet.pos, &posed_head)),
                 hands,
                 hide_head: h.own,
+                fingers: if h.own { self.own_fingers } else { [None, None] },
+                palms: if h.own { self.own_palms } else { [None, None] },
             };
             let mut pose = FoxPose::default();
             driver.pose(fox, rig, &input, &mut pose);
@@ -374,6 +404,32 @@ mod tests {
         }
     }
 
+    /// The own fox's fingers come from the local hands (a controller's grip here); the other player's stay as the
+    /// clips pose them, and so does the own paw with no grip.
+    #[test]
+    fn the_own_paw_closes_with_the_grip_and_no_one_elses_does() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (view, frame) = world(own, other);
+        let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
+        let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
+        let tip = rig.digits[0][2][2];
+        let poses = |grip: Option<f32>| {
+            let mut scene = Scene::displayed(&view, &frame);
+            let mut a = Avatars::default();
+            let hand = crate::DisplayHand { pose: pe_seams::RigPose::IDENTITY, joints: None, grip };
+            a.set_own_fingers(&[Some(hand), None]);
+            a.apply(&mut scene, &view, &frame, OwnFox::HeadHidden(eyes));
+            let fox = |o: Pos| scene.avatars.iter().find(|f| near(f.origin, o)).unwrap().pose.clone();
+            (fox(Pos::ORIGIN), fox(at([0.0, 0.0, -3.0])))
+        };
+        let (open_own, open_other) = poses(None);
+        let (fist_own, fist_other) = poses(Some(1.0));
+        assert_ne!(open_own.model[tip], fist_own.model[tip], "the own left paw closes");
+        assert_eq!(open_other.model, fist_other.model, "the other player's paw doesn't");
+        let (zero_own, _) = poses(Some(0.0));
+        assert_ne!(zero_own.model[tip], fist_own.model[tip]);
+    }
+
     /// A tracked hand's joints take the place of its hand sphere (hands.rs), run after the foxes (present.rs): on
     /// the own fox's hand in a headset they are not drawn either; kept, or with no fox, they are.
     #[test]
@@ -388,6 +444,7 @@ mod tests {
         let hand = crate::DisplayHand {
             pose: pe_seams::RigPose { position: [-0.2, 1.45, -0.5], orientation: ID },
             joints: Some(crate::HandJoints(joints)),
+            grip: None,
         };
         let local = crate::LocalPresentation { display_time: HostTime::from_millis(1000), hands: [Some(hand), None] };
         let joints_drawn = |own_fox: Option<OwnFox>, keep: bool| {

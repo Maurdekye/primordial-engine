@@ -9,7 +9,12 @@
 //!   plays takeoff, air and landing from the body's vertical velocity.
 //! - **Head, spine, arms:** pe-anim's aim and two-bone IK. The spine leans so the head joint lands under the drawn head;
 //!   the neck and head turn to its orientation; each arm reaches the drawn hand, the elbow toward a fixed pole (down,
-//!   back and out), and the hand turns its fingers along the hand's forward.
+//!   back and out), and the hand turns its fingers along the hand's forward and its palm to the drawn hand's palm
+//!   (OpenXR's grip pose: the palm faces +X on the left hand, -X on the right).
+//! - **Fingers** (the own paw only, [`FoxInput::fingers`]): each finger joint bends toward the palm by the angle a
+//!   tracked hand's joints give ([`fingers_from_joints`]), or by a controller's grip ([`fingers_from_grip`]). Only the
+//!   bend is followed, not the spread; the thumb's metacarpal is not driven, and the thumb bends straight toward the
+//!   palm rather than across it toward the little finger, so a fist's thumb doesn't wrap over the fingers.
 //!
 //! The memory kept between frames (the yaw, the walk phase, the smoothed speed, the air state and its timers, the last
 //! time) is display memory, and so is the last feet the caller keeps: if a limb ever matters to the game it becomes
@@ -18,7 +23,7 @@
 use crate::avatar::AvatarAsset;
 use pe_anim::ik::{aim, rotate_joint, set_model_rotation, two_bone_apply};
 use pe_anim::math::{
-    Quat, Transform, Vec3, add, from_axis_angle, len, nlerp, normalize_or, qconj, qmul, rotate, scale, sub,
+    Quat, Transform, Vec3, add, cross, dot, from_axis_angle, len, nlerp, normalize_or, qconj, qmul, rotate, scale, sub,
 };
 use pe_anim::{Layer, Pose, blend};
 
@@ -50,6 +55,26 @@ pub const WRIST_BACK: f32 = 0.08;
 /// [V, the rig: eyes at (±0.034, 1.599, 0.04), head joint at (0, 1.53, -0.005)].
 pub const EYES_FROM_HEAD: Vec3 = [0.0, 0.069, -0.045];
 
+/// One hand's finger bends: per digit (thumb, index, middle, ring, little), the bend at each of the fox's three
+/// joints of that digit (thumb: metacarpal, proximal, distal; fingers: proximal, intermediate, distal), radians,
+/// positive toward the palm, 0 straight. A digit that is `None` stays as posed; the thumb's first value is not used
+/// (its metacarpal is not driven).
+pub type Fingers = [Option<[f32; 3]>; 5];
+
+/// A controller's open hand and fist, radians [I, tuning]: [`fingers_from_grip`] goes from one to the other.
+pub const OPEN: [[f32; 3]; 5] =
+    [[0.0, 0.1, 0.1], [0.15, 0.2, 0.1], [0.15, 0.2, 0.1], [0.15, 0.2, 0.1], [0.15, 0.2, 0.1]];
+pub const FIST: [[f32; 3]; 5] = [[0.0, 0.6, 0.7], [1.4, 1.6, 0.9], [1.45, 1.6, 0.9], [1.5, 1.6, 0.9], [1.5, 1.6, 0.9]];
+
+/// The joints of each digit, by name: thumb, then the fingers.
+const DIGITS: [(&str, [&str; 3]); 5] = [
+    ("Thumb", ["Metacarpal", "Proximal", "Distal"]),
+    ("Index", ["Proximal", "Intermediate", "Distal"]),
+    ("Middle", ["Proximal", "Intermediate", "Distal"]),
+    ("Ring", ["Proximal", "Intermediate", "Distal"]),
+    ("Little", ["Proximal", "Intermediate", "Distal"]),
+];
+
 /// The joints the body model drives, by the rig's VRM names.
 #[derive(Clone, Debug)]
 pub struct FoxRig {
@@ -60,6 +85,10 @@ pub struct FoxRig {
     pub arms: [[usize; 4]; 2],
     /// The clips: idle, walk, jump_start, jump_air, jump_land, run.
     pub clips: [usize; 6],
+    /// Left then right: each digit's three joints, in [`Fingers`]' order.
+    pub digits: [[[usize; 3]; 5]; 2],
+    /// Left then right: the index and little fingers' proximal joints, for the palm ([`palm_normal`]).
+    pub palm: [[usize; 2]; 2],
 }
 
 impl FoxRig {
@@ -74,12 +103,24 @@ impl FoxRig {
             ])
         };
         let c = |n: &str| fox.clips.iter().position(|(c, _)| c.name == n);
+        let digits = |s: &str| -> Option<[[usize; 3]; 5]> {
+            let mut out = [[0; 3]; 5];
+            for (d, (digit, joints)) in DIGITS.iter().enumerate() {
+                for (k, joint) in joints.iter().enumerate() {
+                    out[d][k] = j(&format!("{s}{digit}{joint}"))?;
+                }
+            }
+            Some(out)
+        };
+        let palm = |s: &str| Some([j(&format!("{s}IndexProximal"))?, j(&format!("{s}LittleProximal"))?]);
         Some(FoxRig {
             spine: [j("spine")?, j("chest")?, j("upperChest")?],
             neck: j("neck")?,
             head: j("head")?,
             arms: [arm("left")?, arm("right")?],
             clips: [c("idle")?, c("walk")?, c("jump_start")?, c("jump_air")?, c("jump_land")?, c("run")?],
+            digits: [digits("left")?, digits("right")?],
+            palm: [palm("left")?, palm("right")?],
         })
     }
 }
@@ -103,6 +144,129 @@ pub struct FoxInput {
     pub hands: [Option<Placed>; 2],
     /// Draw no head (the local player's own fox in VR: the camera is in it).
     pub hide_head: bool,
+    /// Left, right: the fingers' bends, or `None` to leave the fingers as the clips pose them.
+    pub fingers: [Option<Fingers>; 2],
+    /// Left, right: which way the palm faces in the drawn hand's own frame, when known better than by OpenXR's grip
+    /// convention (+X out of the left palm, -X out of the right): a tracked hand's, from its joints
+    /// ([`palm_in_hand`]).
+    pub palms: [Option<Vec3>; 2],
+}
+
+/// Which way a hand's palm faces, from four of its points: the index and little fingers' roots, the middle finger's
+/// root and the wrist. The same rule for the fox's joints and a tracked hand's, in any right-handed frame. `side` 0 is
+/// the left hand.
+pub fn palm_normal(side: usize, index: Vec3, little: Vec3, middle: Vec3, wrist: Vec3) -> Option<Vec3> {
+    let n = cross(sub(index, little), sub(middle, wrist));
+    let l = len(n);
+    let sign = if side == 0 { -1.0 } else { 1.0 };
+    (l > 1e-9 && l.is_finite()).then(|| scale(n, sign / l))
+}
+
+/// A digit's bend axis: across its first bone (`first`, from the joint before the digit) and the palm, so a turn by
+/// a positive angle about it bends the digit toward the palm. Every joint of the digit bends about it, so a bend
+/// past a right angle (a fist) keeps its sign. `None` for a bone along the palm's normal.
+pub fn bend_axis(first: Vec3, palm: Vec3) -> Option<Vec3> {
+    let a = cross(first, palm);
+    let l = len(a);
+    (l > 1e-9 && l.is_finite()).then(|| scale(a, 1.0 / l))
+}
+
+/// The bend from direction `a` to direction `b` about `axis` (both taken across it), radians; `None` for a direction
+/// along the axis.
+pub fn bend(a: Vec3, b: Vec3, axis: Vec3) -> Option<f32> {
+    bend_about(a, b, axis)
+}
+
+/// A tracked hand's finger bends (OpenXR's 26 joints, `crate::HandJoints`), `side` 0 the left: each joint's bend from
+/// the bone before it, toward the palm. A digit with a joint the runtime didn't locate is `None`; `None` without the
+/// palm's joints.
+pub fn fingers_from_joints(side: usize, joints: &crate::HandJoints) -> Option<Fingers> {
+    let p = |i: usize| joints.0[i].valid.then_some(joints.0[i].position);
+    // OpenXR: wrist 1, thumb 2-5, index 6-10, middle 11-15, ring 16-20, little 21-25.
+    let palm = palm_normal(side, p(7)?, p(22)?, p(12)?, p(1)?)?;
+    let chain = |c: [usize; 5]| -> Option<[f32; 3]> {
+        let q = c.map(p);
+        let axis = bend_axis(sub(q[1]?, q[0]?), palm)?;
+        let mut out = [0.0; 3];
+        for k in 0..3 {
+            let (a, b, c) = (q[k]?, q[k + 1]?, q[k + 2]?);
+            out[k] = bend(sub(b, a), sub(c, b), axis)?;
+        }
+        Some(out)
+    };
+    let mut f: Fingers = [None; 5];
+    // The thumb's chain starts at the wrist: its first bend (from the wrist's line) is given but not driven.
+    f[0] = chain([1, 2, 3, 4, 5]);
+    for (d, digit) in f.iter_mut().enumerate().skip(1) {
+        let m = 1 + 5 * d;
+        *digit = chain([m, m + 1, m + 2, m + 3, m + 4]);
+    }
+    Some(f)
+}
+
+/// Which way a tracked hand's palm faces in the frame of `hand` (its pose, in the joints' frame, as a rotation): a
+/// tracked hand's pose is the grip's or the palm joint's (xr.md 5.6), whose axes differ, so the joints say. `None`
+/// without the palm's joints.
+pub fn palm_in_hand(side: usize, joints: &crate::HandJoints, hand: Quat) -> Option<Vec3> {
+    let p = |i: usize| joints.0[i].valid.then_some(joints.0[i].position);
+    let palm = palm_normal(side, p(7)?, p(22)?, p(12)?, p(1)?)?;
+    Some(rotate(qconj(pe_anim::math::qnormalize(hand)), palm))
+}
+
+/// A controller's fingers: from [`OPEN`] at grip 0 to [`FIST`] at grip 1.
+pub fn fingers_from_grip(grip: f32) -> Fingers {
+    let g = if grip.is_finite() { grip.clamp(0.0, 1.0) } else { 0.0 };
+    std::array::from_fn(|d| Some(std::array::from_fn(|k| OPEN[d][k] + (FIST[d][k] - OPEN[d][k]) * g)))
+}
+
+/// The fox's digit `d` of hand `side`: its bend axis ([`bend_axis`], from the bone into the digit's first joint) and
+/// its current bends, the last 0 (that joint has no child to measure by: its bone is taken to carry on from the one
+/// before).
+fn fox_digit(
+    skel: &pe_anim::Skeleton,
+    model: &[Transform],
+    rig: &FoxRig,
+    side: usize,
+    d: usize,
+) -> Option<(Vec3, [f32; 3])> {
+    let [index, little] = rig.palm[side];
+    let [_, _, wrist, middle] = rig.arms[side];
+    let palm = palm_normal(side, model[index].t, model[little].t, model[middle].t, model[wrist].t)?;
+    let js = rig.digits[side][d];
+    let into = sub(model[js[0]].t, model[skel.parent(js[0])?].t);
+    let axis = bend_axis(into, palm)?;
+    let b0 = bend(into, sub(model[js[1]].t, model[js[0]].t), axis)?;
+    let b1 = bend(sub(model[js[1]].t, model[js[0]].t), sub(model[js[2]].t, model[js[1]].t), axis)?;
+    Some((axis, [b0, b1, 0.0]))
+}
+
+/// Bend each finger joint of hand `side` to `fingers`, in model space, about its digit's bend axis.
+fn pose_fingers(
+    skel: &pe_anim::Skeleton,
+    pose: &mut Pose,
+    model: &mut Vec<Transform>,
+    rig: &FoxRig,
+    side: usize,
+    fingers: &Fingers,
+) {
+    for (d, want) in fingers.iter().enumerate() {
+        let Some(want) = want else { continue };
+        let js = rig.digits[side][d];
+        for k in usize::from(d == 0)..3 {
+            // Measured afresh after the joint before it turned (the axis stays: the digit's root and the palm don't move).
+            let Some((axis, now)) = fox_digit(skel, model, rig, side, d) else { break };
+            if !want[k].is_finite() {
+                continue;
+            }
+            // The last joint has no child to measure its bend by: it starts from its bind pose (taken as straight on),
+            // so a curl the clips gave it isn't added on top (@engine-architect's L1).
+            if k == 2 {
+                pose.0[js[k]].r = skel.rest()[js[k]].r;
+                skel.model(pose, model);
+            }
+            rotate_joint(skel, pose, model, js[k], from_axis_angle(axis, want[k] - now[k]));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -304,8 +468,37 @@ impl FoxDriver {
             two_bone_apply(skel, &mut pose, model, [upper, lower, wrist], target, pole);
             let q = aim(model[wrist].t, sub(model[finger].t, model[wrist].t), add(model[wrist].t, fwd), 1.0);
             rotate_joint(skel, &mut pose, model, wrist, q);
+            // The palm turned about the forward to face as the drawn hand's (OpenXR's grip: +X out of the left palm,
+            // -X out of the right).
+            let [index, little] = rig.palm[side];
+            let along = sub(model[finger].t, model[wrist].t);
+            if let Some(palm) = palm_normal(side, model[index].t, model[little].t, model[finger].t, model[wrist].t)
+                && let Some(turn) =
+                    bend_about(palm, rotate(hand.1, input.palms[side].unwrap_or([out_x, 0.0, 0.0])), along)
+            {
+                let axis = normalize_or(along, fwd);
+                rotate_joint(skel, &mut pose, model, wrist, from_axis_angle(axis, turn));
+            }
+            if let Some(f) = &input.fingers[side] {
+                pose_fingers(skel, &mut pose, model, rig, side, f);
+            }
         }
     }
+}
+
+/// The angle about `axis` that turns `from` to `to` (both taken across `axis`), radians; `None` if either is along it.
+fn bend_about(from: Vec3, to: Vec3, axis: Vec3) -> Option<f32> {
+    let la = len(axis);
+    if !(la > 1e-9 && la.is_finite()) {
+        return None;
+    }
+    let a = scale(axis, 1.0 / la);
+    let f = sub(from, scale(a, dot(from, a)));
+    let t = sub(to, scale(a, dot(to, a)));
+    if !(len(f) > 1e-6 && len(t) > 1e-6) {
+        return None;
+    }
+    Some(pe_anim::dmath::atan2(dot(cross(f, t), a), dot(f, t)))
 }
 
 fn qnormalize4(q: Quat) -> Quat {
@@ -337,6 +530,8 @@ mod tests {
             head: None,
             hands: [None, None],
             hide_head: false,
+            fingers: [None, None],
+            palms: [None, None],
         }
     }
 
@@ -371,6 +566,209 @@ mod tests {
         let target = sub(head.0, EYES_FROM_HEAD);
         assert!(len(sub(head_j, target)) < 0.05, "head joint {head_j:?} against {target:?}");
         assert!(p.model.iter().all(|t| t.t.iter().chain(&t.r).all(|x| x.is_finite())));
+    }
+
+    /// A tracked hand, palm down (-Y), fingers along -Z, in OpenXR's joint order: each digit's bones bent toward the
+    /// palm by `bends` (the thumb's first value too), from straight.
+    fn tracked(side: usize, bends: [[f32; 3]; 5]) -> crate::HandJoints {
+        // Palm down, the thumb side is -X on the right hand and +X on the left.
+        let s = if side == 0 { 1.0 } else { -1.0 };
+        let mut j = [crate::HandJoint::default(); crate::HandJoints::COUNT];
+        let mut put = |i: usize, p: Vec3| j[i] = crate::HandJoint { position: p, radius: 0.01, valid: true };
+        put(0, [0.0, 0.0, -0.04]);
+        put(1, [0.0, 0.0, 0.0]);
+        // A chain of four bones from `start` along `u` (in the XZ plane), each turned further toward -Y.
+        let chain = |start: Vec3, u: Vec3, lens: [f32; 4], b: [f32; 3]| -> [Vec3; 4] {
+            let u = normalize_or(u, [0.0, 0.0, -1.0]);
+            let mut at = start;
+            let mut turn = 0.0;
+            std::array::from_fn(|k| {
+                if k > 0 {
+                    turn += b[k - 1];
+                }
+                let d = add(scale(u, turn.cos()), scale([0.0, -1.0, 0.0], turn.sin()));
+                at = add(at, scale(d, lens[k]));
+                at
+            })
+        };
+        // Thumb: the wrist to its metacarpal (2), then three bones.
+        for (k, at) in
+            chain([0.0; 3], [s * 0.6, 0.0, -0.8], [0.035, 0.035, 0.03, 0.025], bends[0]).into_iter().enumerate()
+        {
+            put(2 + k, at);
+        }
+        for (d, bend) in bends.iter().enumerate().skip(1) {
+            let x = s * (0.03 - 0.02 * (d - 1) as f32);
+            let m = 1 + 5 * d;
+            put(m, [x, 0.0, -0.02]);
+            for (k, at) in
+                chain([x, 0.0, -0.02], [0.0, 0.0, -1.0], [0.06, 0.04, 0.03, 0.02], *bend).into_iter().enumerate()
+            {
+                put(m + 1 + k, at);
+            }
+        }
+        crate::HandJoints(j)
+    }
+
+    fn near3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+        a.iter().zip(&b).all(|(x, y)| (x - y).abs() < tol)
+    }
+
+    #[test]
+    fn a_tracked_hand_gives_each_joint_its_bend_toward_the_palm() {
+        let bends = [[0.0, 0.4, 0.3], [0.3, 0.5, 0.2], [0.6, 0.9, 0.5], [1.2, 1.4, 0.8], [-0.1, 0.1, 0.0]];
+        for side in [0, 1] {
+            let j = tracked(side, bends);
+            let p = |i: usize| j.0[i].position;
+            let palm = palm_normal(side, p(7), p(22), p(12), p(1)).expect("the palm");
+            assert!(near3(palm, [0.0, -1.0, 0.0], 1e-4), "the palm faces down: {palm:?}");
+            let f = fingers_from_joints(side, &j).expect("the fingers");
+            for d in 0..5 {
+                let got = f[d].expect("located");
+                // The thumb's first bend is from the wrist's line, which runs along its metacarpal here.
+                assert!(near3(got, bends[d], 1e-3), "side {side}, digit {d}: {got:?} against {:?}", bends[d]);
+            }
+            // Straight fingers bend 0.
+            let flat = fingers_from_joints(side, &tracked(side, [[0.0; 3]; 5])).unwrap();
+            assert!(flat.iter().all(|d| near3(d.unwrap(), [0.0; 3], 1e-4)));
+            // A joint not located leaves its digit alone; no palm, no fingers.
+            let mut lost = j;
+            lost.0[18].valid = false;
+            let f = fingers_from_joints(side, &lost).unwrap();
+            assert!(f[3].is_none() && f[2].is_some() && f[4].is_some());
+            lost.0[1].valid = false;
+            assert!(fingers_from_joints(side, &lost).is_none());
+        }
+    }
+
+    /// A curl already on a fingertip joint (as a clip might give it) isn't added to: the last joint starts from its
+    /// bind pose.
+    #[test]
+    fn a_fingertip_curled_beforehand_ends_where_an_unposed_one_does() {
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let skel = &fox.skeleton;
+        let fist = fingers_from_grip(1.0);
+        let run = |pre: bool| {
+            let mut pose = skel.rest_pose();
+            if pre {
+                for side in [0, 1] {
+                    for d in 0..5 {
+                        let j = rig.digits[side][d][2];
+                        pose.0[j].r = qmul(from_axis_angle([1.0, 0.0, 0.0], 0.5), pose.0[j].r);
+                    }
+                }
+            }
+            let mut model = Vec::new();
+            skel.model(&pose, &mut model);
+            for side in [0, 1] {
+                pose_fingers(skel, &mut pose, &mut model, &rig, side, &fist);
+            }
+            model
+        };
+        let (plain, curled) = (run(false), run(true));
+        for side in [0, 1] {
+            for d in 0..5 {
+                let j = rig.digits[side][d][2];
+                let gap = (0..4).map(|i| (plain[j].r[i] - curled[j].r[i]).abs()).fold(0f32, f32::max);
+                assert!(gap < 1e-5, "side {side}, digit {d}: {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_grip_goes_from_the_open_hand_to_the_fist() {
+        let all = |f: Fingers, want: [[f32; 3]; 5]| f.iter().zip(&want).all(|(a, b)| near3(a.unwrap(), *b, 1e-6));
+        assert!(all(fingers_from_grip(0.0), OPEN));
+        assert!(all(fingers_from_grip(1.0), FIST));
+        assert!(all(fingers_from_grip(7.0), FIST));
+        assert!(all(fingers_from_grip(f32::NAN), OPEN));
+    }
+
+    /// The fox's bends, read back from its posed joints: each finger's first two joints (the last has no child to
+    /// measure by), and the thumb's proximal.
+    fn bends_of(p: &FoxPose, rig: &FoxRig, side: usize) -> [[f32; 2]; 5] {
+        let skel = &AvatarAsset::fox().skeleton;
+        std::array::from_fn(|d| {
+            let (_, b) = fox_digit(skel, &p.model, rig, side, d).unwrap();
+            [b[0], b[1]]
+        })
+    }
+
+    #[test]
+    fn the_paw_bends_as_told_and_its_palm_faces_as_the_drawn_hand() {
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let head = ([0.0, 1.6, 0.0], pe_anim::math::QUAT_ID);
+        let pose = |hands: [Option<Placed>; 2], fingers: [Option<Fingers>; 2]| {
+            let mut p = FoxPose::default();
+            FoxDriver::default().pose(fox, &rig, &FoxInput { head: Some(head), hands, fingers, ..input(1.0) }, &mut p);
+            p
+        };
+        let id = pe_anim::math::QUAT_ID;
+        let level = [Some(([-0.25, 1.1, -0.35], id)), Some(([0.25, 1.1, -0.35], id))];
+        for grip in [0.0, 0.5, 1.0] {
+            let f = fingers_from_grip(grip);
+            let p = pose(level, [Some(f), Some(f)]);
+            for side in [0, 1] {
+                let got = bends_of(&p, &rig, side);
+                for d in 0..5 {
+                    let want = f[d].unwrap();
+                    for k in usize::from(d == 0)..2 {
+                        let g = got[d][k];
+                        assert!((g - want[k]).abs() < 0.02, "grip {grip}, side {side}, digit {d}, joint {k}: {g}");
+                    }
+                }
+            }
+            assert!(p.model.iter().all(|t| t.t.iter().chain(&t.r).all(|x| x.is_finite())));
+        }
+        // A fist's fingertips are further toward the palm than an open hand's.
+        let tips = |p: &FoxPose, side: usize| {
+            let m = &p.model;
+            let [index, little] = rig.palm[side];
+            let [_, _, wrist, middle] = rig.arms[side];
+            let palm = palm_normal(side, m[index].t, m[little].t, m[middle].t, m[wrist].t).unwrap();
+            (1..5).map(|d| dot(sub(m[rig.digits[side][d][2]].t, m[wrist].t), palm)).sum::<f32>()
+        };
+        let (open, fist) = (pose(level, [Some(OPEN.map(Some)); 2]), pose(level, [Some(FIST.map(Some)); 2]));
+        for side in [0, 1] {
+            assert!(tips(&fist, side) > tips(&open, side) + 0.05, "side {side}");
+        }
+        // The palm faces as the drawn hand's (OpenXR's grip: +X out of the left palm, -X out of the right), turned
+        // about the hand's forward or not.
+        for roll in [0.0f32, 1.2, -2.0] {
+            let r = from_axis_angle([0.0, 0.0, -1.0], roll);
+            let p = pose([Some(([-0.25, 1.1, -0.35], r)), Some(([0.25, 1.1, -0.35], r))], [None, None]);
+            for side in [0, 1] {
+                let w = |j: usize| world(&p, j);
+                let [index, little] = rig.palm[side];
+                let [_, _, wrist, middle] = rig.arms[side];
+                let palm = palm_normal(side, w(index), w(little), w(middle), w(wrist)).unwrap();
+                let want = rotate(r, [if side == 0 { 1.0 } else { -1.0 }, 0.0, 0.0]);
+                assert!(dot(palm, want) > 0.9, "roll {roll}, side {side}: palm {palm:?} against {want:?}");
+            }
+        }
+        // A tracked hand's palm, from its joints, in its pose's frame: palm down in the joints' frame is -Y for a
+        // pose turned by nothing, and is turned with any other pose.
+        for side in [0, 1] {
+            let j = tracked(side, [[0.0; 3]; 5]);
+            assert!(near3(palm_in_hand(side, &j, id).unwrap(), [0.0, -1.0, 0.0], 1e-4));
+            let q = from_axis_angle([0.0, 0.0, -1.0], 0.7);
+            let back = rotate(q, palm_in_hand(side, &j, q).unwrap());
+            assert!(near3(back, [0.0, -1.0, 0.0], 1e-4), "{back:?}");
+        }
+        // Told so, the fox's palms face down (-Y) with the hands' poses unturned.
+        let mut p = FoxPose::default();
+        let down = Some([0.0, -1.0, 0.0]);
+        let i = FoxInput { head: Some(head), hands: level, palms: [down, down], ..input(1.0) };
+        FoxDriver::default().pose(fox, &rig, &i, &mut p);
+        for side in [0, 1] {
+            let w = |j: usize| world(&p, j);
+            let [index, little] = rig.palm[side];
+            let [_, _, wrist, middle] = rig.arms[side];
+            let palm = palm_normal(side, w(index), w(little), w(middle), w(wrist)).unwrap();
+            assert!(dot(palm, [0.0, -1.0, 0.0]) > 0.9, "side {side}: palm {palm:?}");
+        }
     }
 
     #[test]
