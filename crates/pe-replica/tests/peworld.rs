@@ -4698,7 +4698,7 @@ mod frame_sigs {
         let (mut r, mut s) = run(genesis(), &on_time, 3 * N + 4, true);
         // The drop stamped N + 2 arrives late: the live history rolls back to it and re-steps 2N and 3N.
         s.add(late);
-        r.advance(Frame(3 * N + 6), &mut s);
+        r.advance(Frame(3 * N + 10), &mut s);
         let (mut oracle, mut os) = run(genesis(), &entries, 4 * N, true);
         let fin = cut_at(&entries, 1, 3 * N + 8);
         let root = r.root_at_cut(&fin, &mut s).expect("my root");
