@@ -4567,9 +4567,9 @@ mod frame_sigs {
         assert_eq!(restep.scratch().reused, 0);
     }
 
-    // A1, the old-frame control: a signature frame older than the live roots kept (16 grid frames, 128 frames here)
-    // is still signed, with the root the live history took when it passed it. And signing is once per frame, oldest
-    // first, at most one re-step per call.
+    // A1, the old-frame control: a signature frame below the floor, whose live root the replica no longer keeps once
+    // a final cut passes it, is still signed, with the root the live history took when it passed it. And signing is
+    // once per frame, oldest first, at most one re-step per call.
     #[test]
     fn a_frame_older_than_the_live_roots_kept_is_signed_with_its_root() {
         let entries = drops_at(&[3, N + 2, 5 * N]);
@@ -4585,7 +4585,12 @@ mod frame_sigs {
                 want.insert(f - 1, reference.grid_root(Frame(f - 1)).expect("the root just taken"));
             }
         }
-        let (mut r, s) = run(genesis(), &entries, to, true);
+        let (mut r, mut s) = run(genesis(), &entries, to, true);
+        // A final cut near the present: the live roots below it go.
+        let fin = cut_at(&entries, 1, to - K);
+        let root = r.root_at_cut(&fin, &mut s).expect("my root");
+        assert_eq!(r.finalize(&FinalCut { cut: fin, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        assert_eq!(r.live_root(Frame(N)), None, "the live root below the floor is gone");
         let window_low = Frame(to - 2);
         let first = r.sig_points(window_low, None, 1, &s);
         assert_eq!(first.len(), 1, "one per call");
