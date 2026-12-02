@@ -929,8 +929,12 @@ impl Endpoint {
     }
 
     /// B: the welcome from `opener`, awaited until `deadline`, and whether the clock was ready by then. A final
-    /// refusal, by either side, ends the wait and names its reason ([`welcome_refusal`]); a close for want of a
-    /// decision (`T_welcome`) is not final, since A dials again when it takes the reply.
+    /// refusal on the link to `opener`, by either side, ends the wait and names its reason ([`welcome_refusal`]); a
+    /// close for want of a decision (`T_welcome`) is not final, since A dials again when it takes the reply. Another
+    /// member's refusal never ends it: pe-net dials the welcome's other members as the welcome arrives, and a member
+    /// that hasn't been told of B yet holds that dial for [`HOLD`] and then refuses it, "not admitted", which B's mesh
+    /// dials past. A join thread that reads the welcome later than that (a loaded machine) finds that refusal behind
+    /// it, and must still take the welcome.
     /// While it waits, B dials `invite` again when [`redial_due`] says so (R). `cancel` ends it too, within one 2 ms
     /// slice.
     fn await_welcome(
@@ -945,6 +949,10 @@ impl Endpoint {
         let mut dialled = Instant::now();
         let mut redialled: Option<Instant> = None;
         let mut closed = false;
+        #[cfg(test)]
+        if let Some(late) = late_welcome(self.me()) {
+            std::thread::sleep(late);
+        }
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(NetError::Cancelled);
@@ -959,7 +967,7 @@ impl Endpoint {
                     Lifecycle::Welcomed { peer, welcome } if peer == opener => got = Some(welcome),
                     // Convergence on the welcome's members only: the clock begins joining at the welcome.
                     Lifecycle::ClockReady if got.is_some() => clock_ready = true,
-                    Lifecycle::Refused { peer, ref refusal, by_me } if !by_me || peer == opener => {
+                    Lifecycle::Refused { peer, ref refusal, by_me } if peer == opener => {
                         match welcome_refusal(refusal, by_me) {
                             Some(e) => return Err(e),
                             None => {
@@ -1713,6 +1721,16 @@ struct Mesh {
 /// joined and has no verified cut yet when a later joiner's introduction arrives (J's n = 4 fault under load).
 #[cfg(test)]
 pub(crate) static BLIND: std::sync::Mutex<Vec<(MemberKey, Option<Duration>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests only: a joiner whose key is here starts reading its welcome this long after its first dial, as a join thread
+/// starved under load does, so whatever pe-net hears meanwhile is read together with the welcome.
+#[cfg(test)]
+pub(crate) static LATE_WELCOME: std::sync::Mutex<Vec<(MemberKey, Duration)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn late_welcome(me: MemberKey) -> Option<Duration> {
+    LATE_WELCOME.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.0 == me).map(|l| l.1)
+}
 
 impl MemberHook {
     /// The hook of a member at `addrs` that sends `welcome`, whose members' addresses seed the book.

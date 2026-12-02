@@ -1619,7 +1619,9 @@ mod tests {
     /// (6.7), then admits it. Every joiner ends in A's session, A's card counts four players, every member's link to
     /// every later one is up, and every world holds every player's hands. Red with the members ignoring introductions:
     /// a joiner's held dial still answers clock pings, so its join completes through A, but the other members' links
-    /// to it never come up. Red without the members' taking (main before it): C's clock never converges.
+    /// to it never come up. Red without the members' taking (main before it): C's clock never converges. Red with any
+    /// member's refusal ending a joiner's wait for its welcome (main before it): D, reading its welcome late, fails on
+    /// B's refusal of its early dial.
     #[test]
     fn a_third_and_fourth_player_join_and_every_member_takes_their_links() {
         use pe_world::components::Visibility;
@@ -1696,6 +1698,19 @@ mod tests {
             access.status()
         );
         let (md, kept_d) = player(74);
+        // D reads its welcome late, as a join thread starved under load does: by then B, which can't tell A is an
+        // admin, has held D's early dial for HOLD and refused it, and that refusal sits behind the welcome. Only a
+        // refusal from A ends D's wait for its welcome; B's is dialled past (its failure on a loaded machine, with the
+        // inviter's message "this session takes no join from this key now" for D's dial again).
+        let late = (key(&kept_d), crate::net::HOLD + Duration::from_secs(4));
+        crate::net::LATE_WELCOME.lock().unwrap_or_else(|e| e.into_inner()).push(late);
+        struct OnTime(MemberKey);
+        impl Drop for OnTime {
+            fn drop(&mut self) {
+                crate::net::LATE_WELCOME.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.0 != self.0);
+            }
+        }
+        let _on_time = OnTime(late.0);
         assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         joined(&md.asker(), "D");
         assert!(
