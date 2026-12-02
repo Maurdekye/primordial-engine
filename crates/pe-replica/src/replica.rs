@@ -373,6 +373,15 @@ const RERUN_FEED_FRAMES: u64 = 120;
 const RERUN_STEP_FRAMES: u64 = 8;
 const RERUN_FOLD_FRAMES: u64 = 600;
 const RERUN_STATES: usize = 8;
+/// P4's backstop ([`ReplicaImpl::stranded_cut`]): a run of stranded covered cuts goes to rung 2 once it holds
+/// [`STRANDED_RUN`] distinct cuts and its oldest was first seen at least this many cut intervals ago (about 1 s).
+pub const STRANDED_INTERVALS: u64 = 10;
+/// P4's backstop: how many distinct covered cuts a run of stranded ones must hold before it goes to rung 2. pe-agree
+/// asks for one candidate at a time, replaced only when the others commit it or its view times out (0.4 s at best,
+/// seconds on slow links), so one cut this member can't root may be asked alone for its whole view: that is normal (a
+/// cut built before its proposer held an entry this member holds below T names a smaller set, and a later one roots).
+/// A hang strands every view's candidate, each with a new frame, so it reaches three (@fable-reviewer).
+pub const STRANDED_RUN: usize = 3;
 
 /// P5's check (the design note's 3.3; coordinator's ruling (B) with @fable-reviewer's fix): the running job's copy is
 /// sampled every [`CATCHUP_SAMPLE_FRAMES`] live frames (a second at 60 Hz). A copy that, over the last
@@ -781,6 +790,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     cut_vectors: BTreeMap<CutRef, Vector>,
     /// The covered cuts' set vectors at the swap frame (C1).
     cut_vectors_t: BTreeMap<CutRef, Vector>,
+    /// The covered cuts stranded at C1 or C2 ([`Self::stranded_cut`]): the live frame each was first seen so, and
+    /// whether its run went to rung 2. The uncounted ones are the current run: a covered cut that roots, or anything
+    /// running that could change a cut's set, ends it. A counted cut stays `Damaged` until the history resets.
+    stranded_cuts: BTreeMap<CutRef, (Frame, bool)>,
     rerun_wanted: BTreeSet<CutRef>,
     /// P4: how a replica installs a job's swap (set by [`Self::with_swaps`]), and the swap window in frames.
     rerun_install: Option<InstallSwap<W>>,
@@ -1108,6 +1121,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_roots: BTreeMap::new(),
             cut_vectors: BTreeMap::new(),
             cut_vectors_t: BTreeMap::new(),
+            stranded_cuts: BTreeMap::new(),
             rerun_wanted: BTreeSet::new(),
             rerun_install: None,
             swap_within: None,
@@ -1472,7 +1486,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // marked from there lacked them, and no cut at or above T ever matched T's held state (C1): `Pending` for
             // good (v0.1.3's cliff, the 40 s dark row's member 2, once a swap had wound the fold back below a tail
             // that then rose). A change below a mark drops it, so a mark at the tail still holds.
-            let Some(v) = self.fold_marks.get(&tail).cloned().or_else(|| self.state_vector(tail)) else {
+            let mark = self.fold_marks.get(&tail).cloned();
+            if mark.is_none() && self.rerun_floor.is_some() {
+                self.reruns.fold_fallback_after_swap += 1;
+            }
+            let Some(v) = mark.or_else(|| self.state_vector(tail)) else {
                 return Some(false);
             };
             self.fold = Some((tail, v));
@@ -1685,6 +1703,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_floor = Some((t, root));
         self.cut_vectors.clear();
         self.cut_vectors_t.clear();
+        self.stranded_cuts.clear();
         self.rerun_passed.retain(|f, _| *f < t);
         self.rerun_passed.extend(swap.passed.into_iter().filter(|(f, ..)| *f < t).map(|(f, v, h)| (f, (v, h))));
         while self.rerun_passed.len() > crate::rerun::PASSED_KEPT {
@@ -1783,6 +1802,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_passed.clear();
             self.cut_vectors.clear();
             self.cut_vectors_t.clear();
+            self.stranded_cuts.clear();
             self.rerun_roots.retain(|c, _| c.height > at.height);
         } else {
             self.rerun_passed.retain(|f, _| *f > at.frame);
@@ -1805,6 +1825,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_floor = None;
         self.rerun_passed.clear();
         self.cut_vectors_t.clear();
+        self.stranded_cuts.clear();
         self.rerun_held_floor = None;
         self.cv_lacks_late = None;
         self.rerun_low = Frame(u64::MAX);
@@ -1823,6 +1844,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// today's S3 a cut can void a Late entry below its head, and the rule would call it held while it lacks that
     /// entry; part (2)'s review confirms this and the fold's `entries_at` rule together (@engine-architect).
     fn rerun_root(&mut self, cut: &Cut, source: &dyn EntrySource) -> Option<Result<Hash, RootError>> {
+        let root = self.rerun_root_at(cut, source);
+        // P4's backstop: a covered cut rooted, so the covered line is moving, and the run of stranded cuts ends. A cut
+        // already counted stays `Damaged` until rung 2 resets the history (@engine-architect's N1): starting it over
+        // would answer it `Pending` again and count it twice.
+        if matches!(root, Some(Ok(_))) {
+            self.stranded_cuts.retain(|_, (_, counted)| *counted);
+        }
+        root
+    }
+
+    /// [`Self::rerun_root`]'s answer, before the backstop's clock is told of a root.
+    fn rerun_root_at(&mut self, cut: &Cut, source: &dyn EntrySource) -> Option<Result<Hash, RootError>> {
         // An entry I stepped that a final cut left out (held over, the author's case): no source change says a later
         // cut includes it, as it never left my source; the first cut that does starts its re-run.
         let rerun = self.rerun_start.is_some() && self.horizon.is_some();
@@ -1945,13 +1978,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if at < t {
             // C2: below the swap, the copy's root at the cut's frame, if its vector there was the cut's.
             let passed = self.rerun_passed.get(&at).filter(|(v, _)| *v == set).map(|(_, root)| *root);
-            return Some(passed.ok_or(RootError::Pending));
+            return Some(match passed {
+                Some(root) => Ok(root),
+                // The copy is gone, so what it passed won't change: stranded unless something runs.
+                None => self.stranded_cut(cut.at, floor),
+            });
         }
         // C1: at or above T, the held state at T is a base only if the cut's set has its vector there.
         let base = self.held_here(&root_t).map(|h| h.vector.clone());
         if base.is_none() || self.cut_vectors_t.get(&cut.at) != base.as_ref() {
-            return Some(Err(RootError::Pending));
+            return Some(self.stranded_cut(cut.at, floor));
         }
+        self.stranded_cuts.remove(&cut.at);
         if let Some(&root) = self.voted.get(&cut.at) {
             return Some(Ok(root));
         }
@@ -1960,6 +1998,40 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.voted.insert(cut.at, root);
             root
         }))
+    }
+
+    /// A covered cut that can't root from the swap's line: at or above T, its set there isn't T's held state's vector
+    /// (C1), or T's held state is gone; below T, the copy didn't pass its frame with its set's vector (C2). While
+    /// something that runs could still change that (a job, a pending re-run, a follow-up, or the fold not yet at the
+    /// floor), `Pending`, and the run of stranded cuts ends. Otherwise nothing will: before this backstop such cuts
+    /// stayed `Pending` for good, and the replica's final frame stopped with no fault and no repair (the cliff's 40 s
+    /// row, @fable-reviewer). The cut joins the current run; once the run holds [`STRANDED_RUN`] distinct cuts with no
+    /// covered cut rooting between them ([`Self::rerun_root`]) and its oldest is [`STRANDED_INTERVALS`] cut intervals
+    /// old, the run is counted once and each of its cuts answers `Damaged`, so rung 2 repairs it. A single cut asked
+    /// alone for a long view never fires. Each count is a bug to report.
+    fn stranded_cut(&mut self, cut: CutRef, floor: Frame) -> Result<Hash, RootError> {
+        let can_change = self.rerun.is_some()
+            || self.rerun_pending.is_some()
+            || self.rerun_followup.is_some()
+            || !self.fold_marks.contains_key(&floor);
+        if can_change {
+            self.stranded_cuts.retain(|_, (_, counted)| *counted);
+            return Err(RootError::Pending);
+        }
+        let now = self.frame;
+        if self.stranded_cuts.entry(cut).or_insert((now, false)).1 {
+            return Err(RootError::Damaged);
+        }
+        let run = (self.stranded_cuts.values()).filter(|(_, counted)| !counted).map(|(f, _)| *f);
+        let (len, oldest) = run.fold((0, now), |(n, o), f| (n + 1, o.min(f)));
+        if len < STRANDED_RUN || now.0 < oldest.0 + STRANDED_INTERVALS * self.config.cut_every {
+            return Err(RootError::Pending);
+        }
+        for (_, counted) in self.stranded_cuts.values_mut() {
+            *counted = true;
+        }
+        self.reruns.stranded += 1;
+        Err(RootError::Damaged)
     }
 
     /// History below the floor that is stale from `f` up (P2): a change reported at `f`, or my own prediction ending
@@ -5284,7 +5356,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             gap: self.rerun_gap,
             stalled: self.catchup_stalled,
         });
-        pe_seams::RerunStatus { job, stalls: self.reruns.catchup_stalls }
+        pe_seams::RerunStatus {
+            job,
+            stalls: self.reruns.catchup_stalls,
+            stranded: self.reruns.stranded,
+            fold_fallbacks: self.reruns.fold_fallback_after_swap,
+        }
     }
 
     fn vote_holds(&self) -> Vec<Frame> {

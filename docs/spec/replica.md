@@ -650,6 +650,20 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Votes after the swap:** a cut at or above T that holds the late entries re-steps from T's held state when its
     set's vector at T is the held state's (C1); one below T is the copy's root at its frame when the copy's vector there
     is the cut's (C2); one at or above T without them is `Pending`, as no such line runs any more.
+  - **Stranded cuts (the backstop):** a cut that holds the late entries and can't root from the swap's line (at or
+    above T, its set at T isn't the held state's vector, or T's held state is gone (C1); below T, the copy didn't pass
+    its frame with its set's vector (C2)) is stranded while nothing runs that could change that (no job, no pending
+    re-run, no follow-up, the fold's mark at the floor). One such cut is normal: agreement asks for one candidate at a
+    time for a whole view (0.4 s at best, seconds on slow links), and a cut built before its proposer held an entry
+    this member holds below T names a smaller set; a later one roots. A hang strands every view's candidate, each at
+    a new frame. So the stranded cuts form a run, which a covered cut rooting (or anything starting to run) ends; once
+    a run holds 3 distinct cuts and its oldest is 10 cut intervals (about 1 s) old, the run is counted once and each
+    of its cuts answers `Damaged`, so rung 2 repairs it (a counted cut stays `Damaged` until then). Before this such
+    cuts stayed `Pending` for good, and the final frame stopped with no fault and no repair (the cliff's 40 s row).
+    The runs are counted (`stranded`), and so is each restart of the held set's fold at the tail from the tail's own
+    state with no mark there while T stands (`fold_fallback_after_swap`, the case the fold's mark rule leaves open).
+    Both reach S2 v1.19's `RerunStatus` (`stranded`, `fold_fallbacks`) and pe-app's stats line, and each nonzero one
+    is a bug to report.
   - **Finalize:** at or above T the floor moves as usual, the first difference looked for over [T, at) only (below T
     both lines stepped the same entries; the swap replaced the state). Below T it moves without a state, and `Cv` stays
     at the last agreed cut whose state is held. The keys of the line without the late entries in [old floor, T) go.

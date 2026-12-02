@@ -363,6 +363,13 @@ pub struct RerunCounts {
     /// (v0.1.3's base rule, the design note's 4): rung 2 imports instead. Counted apart from rung 2's other causes, so
     /// trials show how often a kept cut below `Cv` would have served (@engine-architect).
     pub rung1_no_base: u64,
+    /// Runs of covered cuts stranded at C1 or C2 sent to rung 2 (P4's backstop, [`crate::replica::STRANDED_RUN`]):
+    /// cuts whose set can't match the swap's line, with nothing running that could change that, and no covered cut
+    /// rooting between them. Nonzero is a bug.
+    pub stranded: u64,
+    /// The fold's restarts at the tail from the tail's own state (no mark there) while a swap's T stands: the case
+    /// the mark rule leaves open (@engine-architect). Nonzero is a bug.
+    pub fold_fallback_after_swap: u64,
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).

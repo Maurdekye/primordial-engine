@@ -1208,6 +1208,8 @@ fn after_the_tail_passes_a_held_over_push_the_cuts_at_or_above_t_still_root() {
     }
     assert_eq!(s.tails.last(), Some(&Frame(88)), "the tail rose above the push");
     assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+    let counts = live.reruns();
+    assert_eq!((counts.stranded, counts.fold_fallback_after_swap), (0, 0), "{counts:?}");
     assert_eq!(live.faults(), 0);
 }
 
@@ -1296,6 +1298,11 @@ fn a_run_of_three_cuts_stranded_at_c1_goes_to_rung_2() {
     for cut in &cuts[..2] {
         assert_eq!(live.root_at_cut(cut, &mut s), Err(RootError::Damaged), "the whole run");
     }
+    assert_eq!(live.reruns().stranded, 1, "the run counts once");
+    assert_eq!(
+        (STRANDED_ASKS, 3),
+        (pe_replica::replica::STRANDED_INTERVALS * K / 2, pe_replica::replica::STRANDED_RUN)
+    );
 }
 
 /// The C1/C2 backstop (forced): one stranded cut asked alone, as for one long view, never fires. A cut built before
@@ -1308,6 +1315,7 @@ fn one_stranded_cut_asked_alone_for_a_long_view_stays_pending() {
     let mut p = present.max(above);
     let answers = ask(&mut live, &mut s, &mut p, &cuts[0], 4 * STRANDED_ASKS);
     assert_eq!(answers, vec![Err(RootError::Pending); 4 * STRANDED_ASKS as usize]);
+    assert_eq!(live.reruns().stranded, 0);
 }
 
 /// The C1/C2 backstop (forced): a covered cut that roots ends the run (@fable-reviewer's M1, @engine-architect's N2).
@@ -1339,6 +1347,7 @@ fn a_root_ends_the_run_of_stranded_cuts_and_a_counted_cut_stays_damaged() {
     assert!(live.root_at_cut(&other, &mut s).is_ok(), "a later root");
     assert_eq!(ask(&mut live, &mut s, &mut p, &cuts[4], 2), vec![Err(RootError::Damaged)], "stays Damaged");
     assert_eq!(live.root_at_cut(&cuts[0], &mut s), Err(RootError::Pending), "the ended run's cuts start over");
+    assert_eq!(live.reruns().stranded, 1, "counted once");
 }
 
 /// The C1/C2 backstop (forced) below T: the source hides the push stamped at 84 from the cuts at or above 112, which
@@ -1356,6 +1365,7 @@ fn a_run_of_three_cuts_stranded_below_t_goes_to_rung_2() {
     }
     let answers = ask(&mut live, &mut s, &mut p, &cuts[2], 4 * STRANDED_ASKS);
     assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
+    assert_eq!(live.reruns().stranded, 1);
 }
 
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut

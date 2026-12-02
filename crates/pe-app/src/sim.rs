@@ -344,6 +344,10 @@ pub struct SimStats {
     /// status line says so while it runs), and the longest a job has run so far, in ms of live frames.
     pub rerun_stalls: u64,
     pub rerun_age_max_ms: u64,
+    /// The re-runs' backstop counts (replica.md, P4): cuts stranded at the swap's check and sent to rung 2, and the
+    /// fold's restarts from a tail state with no mark after a swap. Each nonzero one is a bug to report.
+    pub rerun_stranded: u64,
+    pub rerun_fold_fallbacks: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes
     /// no rollback line, so these and the log's `voids:` line are its only trace (@diverge-eng, K4's
@@ -1988,6 +1992,7 @@ impl Sim {
         }
         let reruns = self.replica.rerun_status();
         self.stats.rerun_stalls = reruns.stalls;
+        (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
         let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
         self.stats.rerun_age_max_ms = self.stats.rerun_age_max_ms.max(age_ms);
         match verdict {
@@ -6510,7 +6515,7 @@ pub(crate) mod tests {
             let Some((during, gap)) = &self.stalled else { return self.inner.rerun_status() };
             let f = self.inner.frame().0;
             let job = during.contains(&f).then_some(pe_seams::RerunJob { age: 600, gap: *gap, stalled: true });
-            pe_seams::RerunStatus { job, stalls: u64::from(f >= during.start) }
+            pe_seams::RerunStatus { job, stalls: u64::from(f >= during.start), ..self.inner.rerun_status() }
         }
         fn runner_identity(&self) -> Option<pe_seams::RunnerIdentity> {
             self.inner.runner_identity()
@@ -7783,7 +7788,9 @@ pub(crate) mod tests {
     /// B's lead at the end, B's entries voided as late over the whole run (@design-reviewer counted none there
     /// either), the share of ticks past 6 s at which A's view was at the present, both final frames, and the edits B
     /// made.
-    fn a_slow_member_run(lo_ms: i64, hi_ms: i64, stamp_ahead: bool) -> (u64, usize, f64, [u64; 2], u64) {
+    /// The run's lead, late voids, current share, final frames and edits, and the most any member's re-run backstop
+    /// counted (`SimStats::rerun_stranded` and `rerun_fold_fallbacks` together; 0 unless a bug).
+    fn a_slow_member_run(lo_ms: i64, hi_ms: i64, stamp_ahead: bool) -> (u64, usize, f64, [u64; 2], u64, u64) {
         use crate::api::{Facts, Ports};
         use pe_agree::{Node, NodeConfig};
         use pe_api::queue::Submission;
@@ -7889,7 +7896,10 @@ pub(crate) mod tests {
         }
         let fin = |i: usize| sims[i].1.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0);
         let lead = sims[1].0.stats().lead;
-        (lead, late, current as f64 / counted as f64, [fin(0), fin(1)], sims[1].0.stats().edits)
+        let backstop =
+            (sims.iter()).map(|(sim, _, _)| sim.stats().rerun_stranded + sim.stats().rerun_fold_fallbacks).max();
+        let edits = sims[1].0.stats().edits;
+        (lead, late, current as f64 / counted as f64, [fin(0), fin(1)], edits, backstop.unwrap_or(0))
     }
 
     /// The acceptance on a fixed 1.2 s link: B's lead settles at the excess (72 - 6 + 3 = 69 frames, give or take the
@@ -7898,7 +7908,8 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "12 s of two members in the ball pit: release (--include-ignored)")]
     fn a_slow_member_stamps_ahead_and_none_of_its_entries_is_void_on_a_fixed_link() {
-        let (lead, late, current, fin, edits) = a_slow_member_run(1200, 1200, true);
+        let (lead, late, current, fin, edits, backstop) = a_slow_member_run(1200, 1200, true);
+        assert_eq!(backstop, 0, "a re-run backstop fired");
         println!(
             "fixed 1.2 s: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}"
         );
@@ -7915,7 +7926,8 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "12 s of two members in the ball pit: release (--include-ignored)")]
     fn a_slow_member_stamps_ahead_and_none_of_its_entries_is_void_on_a_jittered_link() {
-        let (lead, late, current, fin, edits) = a_slow_member_run(900, 1500, true);
+        let (lead, late, current, fin, edits, backstop) = a_slow_member_run(900, 1500, true);
+        assert_eq!(backstop, 0, "a re-run backstop fired");
         println!("0.9-1.5 s: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}");
         assert!((70..=93).contains(&lead), "B's lead {lead}");
         assert_eq!(late, 0, "B's entries voided as late");
@@ -7928,7 +7940,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "a control, in release: without stamp-ahead the slow member's entries void or finality stalls"]
     fn without_stamp_ahead_a_slow_member_s_entries_void_or_finality_stalls() {
-        let (lead, late, current, fin, edits) = a_slow_member_run(1200, 1200, false);
+        let (lead, late, current, fin, edits, _) = a_slow_member_run(1200, 1200, false);
         println!("no lead: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}");
         assert!(late > 0 || fin.iter().any(|&f| f < 540), "late voids {late}, finals {fin:?}");
     }
@@ -8077,6 +8089,9 @@ pub(crate) mod tests {
         damaged: u64,
         rung_failures: u64,
         voids: usize,
+        /// The replica's backstop counts ([`SimStats::rerun_stranded`]): 0 unless a bug.
+        stranded: u64,
+        fold_fallbacks: u64,
     }
 
     /// P2-6' (v0.1.3's join guard, @fable-reviewer's M1/M2 on 7a8443a6c): member 0's inviter, driven as
@@ -8304,12 +8319,15 @@ pub(crate) mod tests {
                 let d = sim.diverge_counters().expect("pe-diverge");
                 let voids =
                     log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
+                let reruns = sim.replica.rerun_status();
                 DarkSeen {
                     final_frame: slot.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0),
                     diverged: d.diverged,
                     damaged: d.damaged,
                     rung_failures: d.rung_failures,
                     voids,
+                    stranded: reruns.stranded,
+                    fold_fallbacks: reruns.fold_fallbacks,
                 }
             })
             .collect()
@@ -8335,6 +8353,9 @@ pub(crate) mod tests {
             if (m.diverged, m.rung_failures, m.voids) != (0, 0, 0) || m.damaged > u64::from(i == 2) {
                 out.push(format!("{at}: diverged, failed a rung, voided or damaged"));
             }
+            if (m.stranded, m.fold_fallbacks) != (0, 0) {
+                out.push(format!("{at}: a re-run backstop fired (a stranded cut or a fold fallback)"));
+            }
         }
         out
     }
@@ -8359,6 +8380,8 @@ pub(crate) mod tests {
         diverged: u64,
         damaged: u64,
         rung_failures: u64,
+        /// The replica's re-run backstop counts (`SimStats::rerun_stranded`, `rerun_fold_fallbacks`): 0 unless a bug.
+        backstop: [u64; 2],
     }
 
     /// Two members of the ball pit on scripted time, sweeping their hands to the end (`secs`), on links that lose 10 %
@@ -8548,6 +8571,7 @@ pub(crate) mod tests {
                     diverged: d.diverged,
                     damaged: d.damaged,
                     rung_failures: d.rung_failures,
+                    backstop: [sim.stats().rerun_stranded, sim.stats().rerun_fold_fallbacks],
                 }
             })
             .collect();
@@ -8625,6 +8649,7 @@ pub(crate) mod tests {
             assert!(m.final_seqs.len() >= 2 && m.final_seqs.iter().all(|c| c.2), "member {i}: a gap: {m:?}");
             assert_eq!((m.voids, m.off_stamp), (0, 0), "member {i}: void, or final off its stamp: {m:?}");
             assert_eq!((m.root_splits, m.diverged, m.damaged, m.rung_failures), (0, 0, 0, 0), "member {i}: {m:?}");
+            assert_eq!(m.backstop, [0, 0], "member {i}: a re-run backstop fired: {m:?}");
         }
         assert!(same_logs, "the members' final logs differ");
         assert_eq!(oracle.map(|o| o.1), Some(true), "the final root isn't the oracle's: {oracle:?}");

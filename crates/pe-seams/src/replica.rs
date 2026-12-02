@@ -1050,6 +1050,14 @@ pub struct RerunStatus {
     /// Jobs whose copy ran at most 1.25x real time (replica.md, P5): each kept chasing, as no faster member's result
     /// is taken in v0.1.3.
     pub stalls: u64,
+    /// (S2 v1.19) Runs of cuts stranded at the swap's checks (C1, C2): no root could ever come for them and none
+    /// rooted between them, so each run went to rung 2 (replica.md, P4, "Stranded cuts"). Nonzero is a bug to report,
+    /// never a normal outcome.
+    pub stranded: u64,
+    /// (S2 v1.19) Times the fold of the held set restarted at the tail from the tail's own state, with no mark there,
+    /// after a swap: the case the fold's mark rule leaves open (replica.md, P4, "Stranded cuts"). Nonzero is a bug to
+    /// report.
+    pub fold_fallbacks: u64,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present
