@@ -1629,14 +1629,20 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     the host's; and one test that sets every simulation setting to a non-default value, imports into a bare joiner,
     steps both sides and compares roots.
 - **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules, 3
-  governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle
-  pins. 6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
+  governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins.
+  6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
   per-player fields): both are empty in a world with no per-player field, but they are always in the tables node, so
   adding them moved every world's root once (@logic-eng, U3). The cycle pins (logic.md 3.5) moved it once more: key
-  `asset (32) ‖ component u128 BE ‖ system name (1-64 bytes)`, value one byte (1 `Cut`, 0 `Kept`), at most 256 rows,
-  set by `SetCycleBreak { script, system, component, pin }` (pe-world `edit.rs`, tag 13) under the edit right on a
-  script the world has. A pin row isn't noted for the put-back, whose table reads can't key a row by name (put-backs
-  are outside M2). The lines table is empty unless the world branched (2.4), as in all of M1's sessions.
+  `asset (32) ‖ component u128 BE ‖ system name (1-64 bytes)`, and for a row naming one field `‖ 0xFF ‖ field name (1-64
+  bytes of UTF-8)` (0xFF never occurs in UTF-8, so the mark ends the system name; a field-less row keeps its bytes, so
+  worlds without field rows keep their roots), entries in their bytes' order; value one byte (1 `Cut`, 0 `Kept`), at
+  most 256 rows, field rows included. Set by `SetCycleBreak { script, system, component, field, pin }` (pe-world
+  `edit.rs`: tag 13 without a field, as before, tag 16 with one) under the edit right on a script the world has. A
+  version's activation moves a row on one of the script's old components to the new component of the same name and drops
+  (listing it in the activation's report) one whose component the version no longer has; a row already on the new
+  component (set while the version was pending) wins over a moved one, which is dropped and listed. A pin row isn't
+  noted for the put-back, whose table reads can't key a row by name (put-backs are outside M2). The lines table is empty
+  unless the world branched (2.4), as in all of M1's sessions.
 - **A table's hash** (the "sorted-map hash") = `H("pe.table" ‖ index u8 ‖ count u64 ‖ for each entry in key order:
   lp(key bytes) ‖ lp(value bytes))`. An empty table hashes the same way with count 0; it is never omitted, because
   the tables root names each table by position. A table's export record is its whole entry list (`count ‖ entries`,

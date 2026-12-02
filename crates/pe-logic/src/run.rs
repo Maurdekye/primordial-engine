@@ -96,13 +96,74 @@ pub const WHOLE: u32 = u32::MAX;
 pub type SystemKey = (u64, ScriptKey, u32);
 
 /// A pinned cycle break as the world gives it (pe-world `cycle_pins`; 3.5): script `script`'s system named `system`
-/// reads `component` one step late wherever that read closes a cycle. Only the rows that cut, in the world's key order,
-/// which is the order they apply in.
+/// reads `component` (or one field of it) one step late wherever that read closes a cycle, or, `kept`, this step
+/// against the script's own `prev`. In the order they apply in ([`cycle_pins_of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CyclePin {
     pub script: ScriptKey,
     pub system: String,
     pub component: ComponentId,
+    pub field: PinField,
+    pub kept: bool,
+}
+
+impl CyclePin {
+    /// A cut of every field of `component` the system reads.
+    pub fn cut(script: ScriptKey, system: &str, component: ComponentId) -> CyclePin {
+        CyclePin { script, system: system.into(), component, field: PinField::All, kept: false }
+    }
+}
+
+/// Which of a component's fields a [`CyclePin`] names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinField {
+    /// Every field the reader reads.
+    All,
+    /// One field, by its index in the component's description.
+    Field(u32),
+    /// A field name the component's description doesn't have (reported, never matched).
+    NoSuch(String),
+}
+
+/// The world's pin rows as the order takes them (3.5): in the order they apply in, and each field name resolved
+/// through its component's registered description (so a field pin works on a reader that reads the whole component).
+/// Within one (script, component, system), field rows come first, by their names' bytes, then the component row,
+/// which covers the rest; otherwise the table's key order.
+pub fn cycle_pins_of(pins: &pe_world::cycle_pins::Pins, registry: &Registry) -> Vec<CyclePin> {
+    let mut rows: Vec<_> = pins.iter().collect();
+    rows.sort_by(|(a, _), (b, _)| {
+        let key = |k: &pe_world::cycle_pins::PinKey| {
+            (
+                k.script,
+                k.component,
+                k.system.clone(),
+                k.field.is_none(),
+                k.field.clone().unwrap_or_default().into_bytes(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    (rows.into_iter())
+        .map(|(k, r)| {
+            let field = match &k.field {
+                None => PinField::All,
+                Some(name) => {
+                    let desc = registry.get(if k.component == pose::ID { ComponentId::TRANSFORM } else { k.component });
+                    match desc.and_then(|d| d.fields().iter().position(|f| f.name == *name)) {
+                        Some(i) => PinField::Field(i as u32),
+                        None => PinField::NoSuch(name.clone()),
+                    }
+                }
+            };
+            CyclePin {
+                script: Hash(k.script),
+                system: k.system.clone(),
+                component: k.component,
+                field,
+                kept: *r == pe_world::cycle_pins::PinRow::Kept,
+            }
+        })
+        .collect()
 }
 
 /// One frame's order of the bound scripts' systems (3.5), and what it was computed from.
@@ -113,6 +174,12 @@ pub struct FrameOrder {
     of_pins: Vec<CyclePin>,
     /// What became of each pin, in the world's order: a pin naming no running system is unused.
     pub pins: Vec<(CyclePin, crate::order::PinUse)>,
+    /// The writers each pin decided, one list per pin ([`crate::order::Order::decided`]).
+    pub decided: Vec<Vec<OrderAt>>,
+    /// Each system's reads of last step's value by the script's own mark (or an all-`prev` `reads:` list), after
+    /// kept pins: (reader, field). A `prev` read can still lie on a cycle, and if the default rule breaks it there the
+    /// reader sees this step's write (a `Prev` break); `keep` turns one current.
+    pub marked: Vec<(OrderAt, Field)>,
     /// Every read on a cycle with no pins, as (writer, reader, field): what a pin can cut (pe-app's `cycles`).
     pub cycle_reads: Vec<(OrderAt, OrderAt, Field)>,
     /// The systems of each stage, in order, by script key and plan index.
@@ -121,6 +188,120 @@ pub struct FrameOrder {
     /// Every dependency a cycle dropped, by system ([`crate::order::Break`]): a node is (script key, plan index), or
     /// None for the physics step.
     pub breaks: Vec<OrderBreak>,
+}
+
+impl FrameOrder {
+    /// The order of `nodes` (system `i` is script `at[i].0`'s plan `at[i].1`, named `names[i]`) under `pins`, as
+    /// [`Logic`] computes it each time its scripts or the pins change.
+    pub fn compute(
+        nodes: Vec<crate::order::Node<SystemKey, Field>>,
+        at: &[(ScriptKey, usize)],
+        names: &[(ScriptKey, &str)],
+        physics: &crate::order::Physics<Field>,
+        pins: &[CyclePin],
+    ) -> FrameOrder {
+        let (nodes, physics, o) = world_order(nodes, names, physics, pins);
+        let place = |a: crate::order::At| match a {
+            crate::order::At::System(i) => Some(at[i]),
+            crate::order::At::Physics => None,
+        };
+        let cycle_reads = (crate::order::cycle_reads(&nodes, &physics).into_iter())
+            .map(|(w, r, f)| (place(w), place(r), f))
+            .collect();
+        FrameOrder {
+            of: Vec::new(),
+            cycle_reads,
+            of_pins: pins.to_vec(),
+            pins: pins.iter().cloned().zip(o.pins.iter().copied()).collect(),
+            decided: o.decided.iter().map(|d| d.iter().map(|&a| place(a)).collect()).collect(),
+            marked: (nodes.iter().enumerate())
+                .flat_map(|(i, n)| {
+                    let a = at[i];
+                    n.prev.iter().map(move |f| (Some(a), *f))
+                })
+                .collect(),
+            pre: o.pre.iter().map(|&i| at[i]).collect(),
+            post: o.post.iter().map(|&i| at[i]).collect(),
+            breaks: o.breaks.into_iter().map(|b| (place(b.from), place(b.to), b.why)).collect(),
+        }
+    }
+}
+
+/// The console's lines for `order` (pe-app `cycles`; logic.md 3.5), each system named by `name` (its script's asset
+/// and its system's name; `None` for the physics step), in this order:
+/// - every read on a cycle, one per field: this step's value ([`CycleHow::OnTime`], or [`CycleHow::Kept`] when a kept
+///   row decided its writer), or one step late, by the default rule ([`CycleHow::Late`]) or by the row that decided
+///   its writer ([`CycleHow::Pinned`] when the row names the field, [`CycleHow::WithWriter`] when it names another
+///   field of the same writer), the row named;
+/// - every read the script marks `prev` ([`CycleHow::Marked`]), or that a cycle through the mark broke, so it reads
+///   this step's value from at least one writer ([`CycleHow::MarkedOnTime`]);
+/// - every row that does nothing, does only part of what it says, is decided by an earlier row or names no field.
+pub fn cycle_notes(
+    order: &FrameOrder,
+    name: impl Fn(OrderAt) -> Option<([u8; 32], String)>,
+) -> Vec<pe_seams::replica::CycleNote> {
+    use crate::order::{PinUse, Why};
+    use pe_seams::replica::{CycleHow, CycleNote, NoteField};
+    let field = |f: u32| if f == WHOLE { NoteField::All } else { NoteField::Field(f) };
+    let row = |p: &CyclePin| match &p.field {
+        PinField::All => NoteField::All,
+        PinField::Field(i) => NoteField::Field(*i),
+        PinField::NoSuch(s) => NoteField::NoSuch(s.clone()),
+    };
+    // The row that decided writer `w` for reader `r`: the first to select it (logic.md 3.5).
+    let decider = |w: OrderAt, r: OrderAt| {
+        let reader = name(r)?;
+        (order.pins.iter().zip(&order.decided))
+            .find(|((p, _), d)| reader.0 == p.script.0 && reader.1 == p.system && d.contains(&w))
+            .map(|((p, _), _)| p)
+    };
+    let mut notes: Vec<CycleNote> = (order.cycle_reads.iter())
+        .map(|&(w, r, (c, f))| {
+            let late = (order.breaks.iter()).any(|(a, b, why)| *a == w && *b == r && *why == Why::Read((c, f)));
+            let (how, by) = match (late, decider(w, r)) {
+                (true, Some(p)) if !p.kept => {
+                    let names = matches!(p.field, PinField::All)
+                        || matches!(p.field, PinField::Field(i) if i == f || f == WHOLE);
+                    (if names { CycleHow::Pinned } else { CycleHow::WithWriter }, Some(row(p)))
+                }
+                (true, _) => (CycleHow::Late, None),
+                (false, Some(p)) if p.kept => (CycleHow::Kept, Some(row(p))),
+                (false, _) => (CycleHow::OnTime, None),
+            };
+            CycleNote { reader: name(r), writer: name(w), component: c.0, field: field(f), how, row: by }
+        })
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    notes.retain(|n| seen.insert((n.reader.clone(), n.writer.clone(), n.component, n.field.clone(), n.how as u8)));
+    for &(r, (c, f)) in &order.marked {
+        let Some(reader) = name(r) else { continue };
+        // A `prev` read on a cycle the default rule broke at it: the reader sees this step's write after all.
+        let broken = (order.breaks.iter()).any(|(a, _, why)| *a == r && *why == Why::Prev((c, f)));
+        let how = if broken { CycleHow::MarkedOnTime } else { CycleHow::Marked };
+        let n = CycleNote { reader: Some(reader), writer: None, component: c.0, field: field(f), how, row: None };
+        if seen.insert((n.reader.clone(), None, n.component, n.field.clone(), n.how as u8)) {
+            notes.push(n);
+        }
+    }
+    for (p, u) in &order.pins {
+        let how = match u {
+            PinUse::Cut | PinUse::Kept => continue,
+            PinUse::Unused => CycleHow::PinUnused,
+            PinUse::NotHonoured if p.kept => CycleHow::PinKeptLate,
+            PinUse::NotHonoured => CycleHow::PinNotHonoured,
+            PinUse::Shadowed(_) => CycleHow::PinShadowed,
+            PinUse::NoSuchField => CycleHow::PinNoSuchField,
+        };
+        notes.push(CycleNote {
+            reader: Some((p.script.0, p.system.clone())),
+            writer: None,
+            component: p.component.0,
+            field: row(p),
+            how,
+            row: None,
+        });
+    }
+    notes
 }
 
 /// A system in a [`FrameOrder`]: its script's key and its plan index. None for the physics step.
@@ -302,6 +483,9 @@ pub fn nodes_of(
     (manifest.systems.iter().enumerate())
         .map(|(index, p)| {
             let mut n = Node::new((born, key, index as u32));
+            // A `physics: true` system gives the physics step input by host call (velocities, placing players), so it
+            // runs before PHYSICS; one declared `post_physics` can't, and its input reaches the next step (reported).
+            n.feeds_physics = p.physics;
             n.stage = Some(match p.stage {
                 Stage::PrePhysics => Side::Pre,
                 Stage::PostPhysics => Side::Post,
@@ -348,17 +532,64 @@ pub fn world_order(
     physics: &crate::order::Physics<Field>,
     pins: &[CyclePin],
 ) -> (Vec<crate::order::Node<SystemKey, Field>>, crate::order::Physics<Field>, crate::order::Order<Field>) {
+    use crate::order::{At, PinUse, Why};
     let physics = at_field_grain(&mut nodes, physics);
+    let reader_of =
+        |p: &CyclePin| names.iter().position(|&(k, n)| k == p.script && n == p.system.as_str()).unwrap_or(usize::MAX);
+    let component_of = |p: &CyclePin| if p.component == pose::ID { ComponentId::TRANSFORM } else { p.component };
+    // Whether a pin names field `f`. A field pin matches the whole component's key too: a writer of the whole
+    // component writes the field.
+    let names_field = |p: &CyclePin, f: &Field| {
+        f.0 == component_of(p)
+            && match &p.field {
+                PinField::All => true,
+                PinField::Field(i) => f.1 == *i || f.1 == WHOLE,
+                PinField::NoSuch(_) => false,
+            }
+    };
+    // A kept pin turns its reader's `prev` reads of its fields current, however the `prev` arose (the author's mark,
+    // or an all-`prev` `reads:` list's Transform): the world's choice outranks the script's. A field with its own row
+    // is that row's: a kept component row leaves it alone (@fable-reviewer's F1).
+    let own_row = |p: &CyclePin, f: &Field| {
+        matches!(p.field, PinField::All)
+            && pins.iter().any(|q| {
+                (q.script, &q.system, component_of(q)) == (p.script, &p.system, component_of(p))
+                    && matches!(q.field, PinField::Field(i) if i == f.1)
+            })
+    };
+    let mut turned = vec![false; pins.len()];
+    for (k, p) in pins.iter().enumerate().filter(|(_, p)| p.kept) {
+        let Some(n) = nodes.get_mut(reader_of(p)) else { continue };
+        let hit: Vec<Field> = n.prev.iter().filter(|f| names_field(p, f) && !own_row(p, f)).copied().collect();
+        for f in &hit {
+            n.prev.remove(f);
+            n.reads.insert(*f);
+        }
+        turned[k] = !hit.is_empty();
+    }
     let graph_pins: Vec<crate::order::Pin<Field>> = (pins.iter())
         .map(|p| {
-            let reader = names.iter().position(|&(k, n)| k == p.script && n == p.system.as_str()).unwrap_or(usize::MAX);
-            let c = if p.component == pose::ID { ComponentId::TRANSFORM } else { p.component };
-            let fields = (nodes.get(reader).map(|n| n.reads.iter().filter(|f| f.0 == c).copied().collect()))
-                .unwrap_or_else(|| BTreeSet::from([(c, WHOLE)]));
-            crate::order::Pin { reader, fields }
+            let reader = reader_of(p);
+            let fields = (nodes.get(reader).map(|n| n.reads.iter().filter(|f| names_field(p, f)).copied().collect()))
+                .unwrap_or_default();
+            crate::order::Pin { reader, fields, kept: p.kept }
         })
         .collect();
-    let o = crate::order::order_pinned(&nodes, &physics, &graph_pins);
+    let mut o = crate::order::order_pinned(&nodes, &physics, &graph_pins);
+    for (k, p) in pins.iter().enumerate() {
+        if matches!(p.field, PinField::NoSuch(_)) {
+            o.pins[k] = PinUse::NoSuchField;
+        } else if p.kept {
+            let r = reader_of(p);
+            let late =
+                (o.breaks.iter()).any(|b| b.to == At::System(r) && matches!(&b.why, Why::Read(f) if names_field(p, f)));
+            if late {
+                o.pins[k] = PinUse::NotHonoured;
+            } else if turned[k] && o.pins[k] == PinUse::Unused {
+                o.pins[k] = PinUse::Kept;
+            }
+        }
+    }
     (nodes, physics, o)
 }
 
@@ -1084,6 +1315,8 @@ pub struct Logic {
     faulted_now: BTreeSet<ScriptKey>,
     /// The order in force ([`Rule::FieldGraph`]): computed at a frame's `pre_physics`, when the bound scripts changed.
     order: Option<FrameOrder>,
+    /// How many times the order was computed: what's derived from it is computed again only when this moves.
+    generation: u64,
 }
 
 impl Logic {
@@ -1096,6 +1329,7 @@ impl Logic {
             spawns: BTreeMap::new(),
             faulted_now: BTreeSet::new(),
             order: None,
+            generation: 0,
         }
     }
 
@@ -1121,12 +1355,19 @@ impl Logic {
         self.order.as_ref()
     }
 
+    /// How many times the order has been computed: a caller caching something derived from the order computes it
+    /// again only when this changes.
+    pub fn order_generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Computes the order from the scripts bound now, unless it was computed from the same ones.
     fn plan_order(&mut self, physics: &crate::order::Physics<Field>, pins: &[CyclePin]) {
         let of: Vec<_> = self.scripts.iter().map(|l| (l.key, l.born, l.script.module_hash(), l.tag)).collect();
         if self.order.as_ref().is_some_and(|o| o.of == of && o.of_pins == pins) {
             return;
         }
+        self.generation += 1;
         let mut nodes = Vec::new();
         let mut at = Vec::new();
         let mut names = Vec::new();
@@ -1137,23 +1378,9 @@ impl Logic {
                 names.push((l.key, l.plans[pi].name.as_str()));
             }
         }
-        let (nodes, physics, o) = world_order(nodes, &names, physics, pins);
-        let physics = &physics;
-        let place = |a: crate::order::At| match a {
-            crate::order::At::System(i) => Some(at[i]),
-            crate::order::At::Physics => None,
-        };
-        let cycle_reads =
-            (crate::order::cycle_reads(&nodes, physics).into_iter()).map(|(w, r, f)| (place(w), place(r), f)).collect();
-        self.order = Some(FrameOrder {
-            of,
-            cycle_reads,
-            of_pins: pins.to_vec(),
-            pins: pins.iter().cloned().zip(o.pins.iter().copied()).collect(),
-            pre: o.pre.iter().map(|&i| at[i]).collect(),
-            post: o.post.iter().map(|&i| at[i]).collect(),
-            breaks: o.breaks.into_iter().map(|b| (place(b.from), place(b.to), b.why)).collect(),
-        });
+        let mut o = FrameOrder::compute(nodes, &at, &names, physics, pins);
+        o.of = of;
+        self.order = Some(o);
     }
 
     /// The calls of this stage, in order: (script index, plan index).

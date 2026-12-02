@@ -188,10 +188,7 @@ fn a_pin_off_any_cycle_cuts_nothing_and_is_reported_unused() {
     big_stack(|| {
         let a = Copy::new(1);
         let (mut store, mut logic, o) = world(&[&a], Rule::FieldGraph, &[0]);
-        let pins = [
-            run::CyclePin { script: a.key, system: "look".into(), component: a.ids[0] },
-            run::CyclePin { script: a.key, system: "nope".into(), component: a.ids[0] },
-        ];
+        let pins = [run::CyclePin::cut(a.key, "look", a.ids[0]), run::CyclePin::cut(a.key, "nope", a.ids[0])];
         let none = BTreeSet::new();
         let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
         for f in 1..=2 {
@@ -291,7 +288,7 @@ fn a_pin_moves_the_break_in_running_scripts() {
         let order = logic.order().unwrap();
         assert_eq!(order.pre, vec![(key, 0), (key, 1)], "a, then b");
         let (mut store, mut logic, o, key, ids) = cycle_world();
-        let pin = [run::CyclePin { script: key, system: "b".into(), component: ids[0] }];
+        let pin = [run::CyclePin::cut(key, "b", ids[0])];
         let mut prev = (0, 0);
         for f in 1..=3 {
             let (x, y) = cycle_frame(&mut store, &mut logic, f, &pin, (o, ids));
@@ -312,7 +309,7 @@ fn a_pin_moves_the_break_in_running_scripts() {
 fn a_replay_across_a_pin_change_gives_the_same_values() {
     big_stack(|| {
         let (mut store, mut logic, o, key, ids) = cycle_world();
-        let pin = [run::CyclePin { script: key, system: "b".into(), component: ids[0] }];
+        let pin = [run::CyclePin::cut(key, "b", ids[0])];
         let pins_at = |f: u64| if f >= 3 { &pin[..] } else { &[] };
         let mut first = Vec::new();
         let mut saved = None;

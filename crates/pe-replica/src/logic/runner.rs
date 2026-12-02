@@ -445,6 +445,8 @@ pub struct LogicRunner {
     /// The world's pin table as last given, and the pins that cut from it, in its key order: rebuilt only when the
     /// stage's table is another `Arc` (@fable-reviewer's L4).
     pins: Option<(Arc<pe_world::cycle_pins::Pins>, Vec<run::CyclePin>)>,
+    /// The order's inputs for the commit's preview, with the order generation they were built at.
+    order_inputs: Mutex<Option<(u64, Arc<pe_seams::replica::OrderInputs>)>>,
 }
 
 impl LogicRunner {
@@ -469,6 +471,7 @@ impl LogicRunner {
             why: BTreeMap::new(),
             faults: BTreeMap::new(),
             pins: None,
+            order_inputs: Mutex::new(None),
         }
     }
 
@@ -642,9 +645,16 @@ impl ScriptRunner for LogicRunner {
         self.faults.clone()
     }
 
-    /// What the order was computed from, for the commit's preview (logic.md 3.5): the bound scripts and the pins that
-    /// cut.
-    fn order_inputs(&self) -> pe_seams::replica::OrderInputs {
+    /// What the order was computed from, for the commit's preview (logic.md 3.5): the bound scripts and the pins the
+    /// order was given. Built again only when the order was computed again (`Logic::order_generation`).
+    fn order_inputs(&self) -> Arc<pe_seams::replica::OrderInputs> {
+        let generation = self.logic.order_generation();
+        let mut cache = self.order_inputs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((g, inputs)) = &*cache
+            && *g == generation
+        {
+            return inputs.clone();
+        }
         let scripts = (self.logic.scripts())
             .map(|l| pe_seams::replica::OrderScript {
                 asset: l.key().0,
@@ -653,58 +663,28 @@ impl ScriptRunner for LogicRunner {
                 ids: l.component_ids().iter().map(|c| c.0).collect(),
             })
             .collect();
-        let pins =
-            (self.pins.iter().flat_map(|(_, p)| p)).map(|p| (p.script.0, p.system.clone(), p.component.0)).collect();
-        pe_seams::replica::OrderInputs { scripts, pins, not_running: Vec::new() }
+        let pins = (self.pins.iter().flat_map(|(t, _)| t.iter()))
+            .map(|(k, r)| pe_seams::replica::OrderPin {
+                asset: k.script,
+                system: k.system.clone(),
+                component: k.component.0,
+                field: k.field.clone(),
+                kept: *r == pe_world::cycle_pins::PinRow::Kept,
+            })
+            .collect();
+        let inputs = Arc::new(pe_seams::replica::OrderInputs { scripts, pins, not_running: Vec::new() });
+        *cache = Some((generation, inputs.clone()));
+        inputs
     }
 
     fn cycle_notes(&self) -> Vec<pe_seams::replica::CycleNote> {
-        use pe_logic::order::{PinUse, Why};
-        use pe_seams::replica::{CycleHow, CycleNote};
         let Some(order) = self.logic.order() else { return Vec::new() };
         let name = |at: run::OrderAt| -> Option<([u8; 32], String)> {
             let (key, pi) = at?;
             let l = self.logic.scripts().find(|l| l.key() == key)?;
             Some((key.0, l.system_name(pi)?.to_string()))
         };
-        let pinned = |at: run::OrderAt, c: ComponentId| {
-            (order.pins.iter()).any(|(p, u)| {
-                *u != PinUse::Unused
-                    && name(at).is_some_and(|(a, s)| a == p.script.0 && s == p.system)
-                    && (p.component == c || (p.component == pe_logic::pose::ID && c == ComponentId::TRANSFORM))
-            })
-        };
-        let mut notes: Vec<CycleNote> = (order.cycle_reads.iter())
-            .map(|&(w, r, (c, _))| {
-                let late = order
-                    .breaks
-                    .iter()
-                    .any(|(f, t, why)| *f == w && *t == r && matches!(why, Why::Read((x, _)) if *x == c));
-                let how = match (late, pinned(r, c)) {
-                    (false, _) => CycleHow::OnTime,
-                    (true, true) => CycleHow::Pinned,
-                    (true, false) => CycleHow::Late,
-                };
-                CycleNote { reader: name(r), writer: name(w), component: c.0, how }
-            })
-            .collect();
-        // At field grain one read can be on a cycle through several fields of a component: one note each.
-        let mut seen = std::collections::BTreeSet::new();
-        notes.retain(|n| seen.insert((n.reader.clone(), n.writer.clone(), n.component, n.how as u8)));
-        for (p, u) in &order.pins {
-            let how = match u {
-                PinUse::Cut => continue,
-                PinUse::Unused => CycleHow::PinUnused,
-                PinUse::NotHonoured => CycleHow::PinNotHonoured,
-            };
-            notes.push(CycleNote {
-                reader: Some((p.script.0, p.system.clone())),
-                writer: None,
-                component: p.component.0,
-                how,
-            });
-        }
-        notes
+        run::cycle_notes(order, name)
     }
 
     /// Waits until the module set holds `module` and takes it, the build service reports it failed, or `cancel` is set
@@ -772,17 +752,9 @@ impl ScriptRunner for LogicRunner {
         ctx.acts = world.acts;
         ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
         ctx.physics = Some(physics_fields());
-        // The rows that cut, in the world's key order (a `Kept` row waits for a script's own `prev`, manifest v3).
+        // The world's rows, in the order they apply in, field names resolved (pe-logic `cycle_pins_of`).
         if !self.pins.as_ref().is_some_and(|(t, _)| Arc::ptr_eq(t, world.pins)) {
-            let cut = (world.pins.iter())
-                .filter(|(_, r)| **r == pe_world::cycle_pins::PinRow::Cut)
-                .map(|(k, _)| run::CyclePin {
-                    script: Hash(k.script),
-                    system: k.system.clone(),
-                    component: k.component,
-                })
-                .collect();
-            self.pins = Some((Arc::clone(world.pins), cut));
+            self.pins = Some((Arc::clone(world.pins), run::cycle_pins_of(world.pins, &registry)));
         }
         let pins = self.pins.take().expect("set just above");
         ctx.pins = &pins.1;

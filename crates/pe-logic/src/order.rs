@@ -39,8 +39,10 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 /// differently, such as a change to this sort, to where a script's age comes from, to the physics step's field table, or
 /// to what counts as a read or a write. Two runners whose orders differ never share an identity. Version 2: field grain
 /// (manifest v3), and a system with any `reads:` entry reads Transform. Version 3: the physics step's table names the
-/// Transform fields it writes (chunk, pos, rot), not the whole component.
-pub const ORDER_VERSION: u32 = 3;
+/// Transform fields it writes (chunk, pos, rot), not the whole component. Version 4: a system declared `physics: true`
+/// feeds the physics step, so it runs before PHYSICS. Version 5: pins per field, a pin cuts every read of the writers
+/// it selects, the first pin to select a writer decides it, and kept pins (logic.md 3.5).
+pub const ORDER_VERSION: u32 = 5;
 
 /// Which side of the physics step a system runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,6 +139,9 @@ pub struct Order<F> {
     pub breaks: Vec<Break<F>>,
     /// What became of each pin, in the order they were given.
     pub pins: Vec<PinUse>,
+    /// The writers each pin decided, one list per pin: those it selected first (a kept pin's stay on time, a cut
+    /// pin's go late). What the console names as the row that holds a read.
+    pub decided: Vec<Vec<At>>,
 }
 
 /// A pinned break: system `reader` (its index in the input) reads `fields` one step late wherever such a read closes
@@ -145,12 +150,15 @@ pub struct Order<F> {
 pub struct Pin<F> {
     pub reader: usize,
     pub fields: BTreeSet<F>,
+    /// A kept pin (pe-world `PinRow::Kept`): it cuts nothing, but the writers it selects are decided, so a later pin
+    /// doesn't cut them.
+    pub kept: bool,
 }
 
 impl<F: Ord> Pin<F> {
     /// A pin on one field.
     pub fn one(reader: usize, field: F) -> Pin<F> {
-        Pin { reader, fields: BTreeSet::from([field]) }
+        Pin { reader, fields: BTreeSet::from([field]), kept: false }
     }
 }
 
@@ -162,8 +170,17 @@ pub enum PinUse {
     /// Its read is on no cycle (or its reader isn't running), so nothing is cut: kept for when one forms.
     Unused,
     /// Its read is on a cycle, but not all of it could be cut there: a declared stage keeps the reader after one of
-    /// the writers, or a cycle left only pinned members to break and one of its pinned edges was dropped.
+    /// the writers, or a cycle left only pinned members to break and one of its pinned edges was dropped. For a kept
+    /// pin: its read is still one step late, as the default rule broke the cycle there.
     NotHonoured,
+    /// A kept pin that holds: it turned a `prev` read current, or kept a writer from a later pin's cut.
+    Kept,
+    /// An earlier pin (its index) already decided one of the writers this pin selects, so that writer goes the earlier
+    /// pin's way (logic.md 3.5: the first row to select a writer decides). It wins over [`PinUse::NotHonoured`]: a
+    /// pin both shadowed and partly held by a stage reports only this.
+    Shadowed(usize),
+    /// It names a field its component doesn't have (said, so a typo doesn't look like a pin waiting for a cycle).
+    NoSuchField,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +240,7 @@ struct Graph<'a, K, F> {
     breaks: Vec<Break<F>>,
     /// Each pin's use, and the read edges its cuts dropped: (pin, writer, the break).
     pins: Vec<PinUse>,
+    decided: Vec<Vec<At>>,
     cuts: Vec<(usize, usize, Break<F>)>,
     /// Pinned edges a cycle dropped (reader, writer, field): reported once the order says which side the reader fell.
     unpinned: Vec<(usize, usize, F)>,
@@ -246,6 +264,7 @@ impl<'a, K: Ord + Clone, F: Ord + Clone> Graph<'a, K, F> {
             out: vec![Vec::new(); n + 1],
             breaks: Vec::new(),
             pins: Vec::new(),
+            decided: Vec::new(),
             cuts: Vec::new(),
             unpinned: Vec::new(),
         };
@@ -336,31 +355,69 @@ impl<'a, K: Ord + Clone, F: Ord + Clone> Graph<'a, K, F> {
         self.into[to].retain(|&x| x != e);
     }
 
-    /// Applies the pins one at a time, in order (module doc).
+    /// Applies the pins one at a time, in order (module doc). A pin selects the *writers*: those on its reader's cycle
+    /// that write a field it names. Each selected writer's reads into the reader all go late, since the reader now runs
+    /// before it; cutting only the named field's edge would leave the writer's other edges closing the same cycle, for
+    /// the default rule to break elsewhere (@fable-reviewer's F1). The first pin to select a writer decides it: a later
+    /// one skips it and is [`PinUse::Shadowed`]. A kept pin cuts nothing, but decides the writers it selects.
     fn pin(&mut self, pins: &[Pin<F>]) {
         let n = self.nodes.len();
         let all: BTreeSet<usize> = (0..=n).collect();
+        let mut decided: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for (k, pin) in pins.iter().enumerate() {
             let r = pin.reader;
             let comp = if r < n { self.components(&all).into_iter().find(|c| c.contains(&r)) } else { None };
-            let on_cycle: Vec<usize> = match &comp {
-                Some(comp) if comp.len() > 1 => (self.into[r].iter().copied())
+            let selected: BTreeSet<usize> = match &comp {
+                Some(comp) if comp.len() > 1 => (self.into[r].iter())
+                    .map(|&e| &self.edges[e])
+                    .filter(|e| {
+                        comp.contains(&e.from) && matches!(&e.why, Some(Why::Read(f)) if pin.fields.contains(f))
+                    })
+                    .map(|e| e.from)
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            let mut shadowed = None;
+            let mut writers = Vec::new();
+            for w in selected {
+                match decided.get(&(r, w)) {
+                    Some(&by) => shadowed = shadowed.or(Some(by)),
+                    None => {
+                        decided.insert((r, w), k);
+                        writers.push(w);
+                    }
+                }
+            }
+            self.decided.push(writers.iter().map(|&w| self.at(w)).collect());
+            if pin.kept {
+                self.pins.push(match (shadowed, writers.is_empty()) {
+                    (Some(by), _) => PinUse::Shadowed(by),
+                    (None, false) => PinUse::Kept,
+                    (None, true) => PinUse::Unused,
+                });
+                continue;
+            }
+            let on_cycle: Vec<usize> = match writers.is_empty() {
+                true => Vec::new(),
+                false => (self.into[r].iter().copied())
                     .filter(|&e| {
-                        let edge = &self.edges[e];
-                        comp.contains(&edge.from) && matches!(&edge.why, Some(Why::Read(f)) if pin.fields.contains(f))
+                        writers.contains(&self.edges[e].from) && matches!(&self.edges[e].why, Some(Why::Read(_)))
                     })
                     .collect(),
-                _ => Vec::new(),
             };
             if on_cycle.is_empty() {
-                self.pins.push(PinUse::Unused);
+                self.pins.push(shadowed.map_or(PinUse::Unused, PinUse::Shadowed));
                 continue;
             }
             // A declared stage outranks a pin: the reader can't run before a writer on an earlier side (a
             // `post_physics` reader of a field PHYSICS writes). Those reads stay, and the pin is not honoured.
             let (cut, kept): (Vec<usize>, Vec<usize>) =
                 on_cycle.into_iter().partition(|&e| self.meets(r, self.edges[e].from));
-            self.pins.push(if kept.is_empty() { PinUse::Cut } else { PinUse::NotHonoured });
+            self.pins.push(match (shadowed, kept.is_empty()) {
+                (Some(by), _) => PinUse::Shadowed(by),
+                (None, true) => PinUse::Cut,
+                (None, false) => PinUse::NotHonoured,
+            });
             for e in cut {
                 let w = self.edges[e].from;
                 let Some(Why::Read(f)) = self.edges[e].why.clone() else { unreachable!("a read edge, matched above") };
@@ -417,7 +474,13 @@ impl<'a, K: Ord + Clone, F: Ord + Clone> Graph<'a, K, F> {
                 Break { from, to, why: Why::Prev(f) }
             });
         }
-        Order { pre: sorted[..split].to_vec(), post: sorted[split + 1..].to_vec(), breaks, pins: self.pins }
+        Order {
+            pre: sorted[..split].to_vec(),
+            post: sorted[split + 1..].to_vec(),
+            breaks,
+            pins: self.pins,
+            decided: self.decided,
+        }
     }
 
     /// Appends `members` to `out` in order, breaking the cycles among them.
@@ -903,7 +966,7 @@ mod tests {
                 }
             }
             // A cut pin's reader runs before every writer whose read it cut, so it reads the field one step late.
-            for (pin, used) in pins.iter().zip(&o.pins) {
+            for (k, (pin, used)) in pins.iter().zip(&o.pins).enumerate() {
                 let cuts = o.breaks.iter().filter(|b| {
                     b.to == At::System(pin.reader) && matches!(&b.why, Why::Read(f) if pin.fields.contains(f))
                 });
@@ -916,7 +979,9 @@ mod tests {
                         }
                         assert!(any, "a cut pin cut nothing: {pin:?} in {o:?}");
                     }
+                    PinUse::Shadowed(by) => assert!(*by < k, "shadowed by a later pin: {o:?}"),
                     PinUse::Unused | PinUse::NotHonoured => {}
+                    PinUse::Kept | PinUse::NoSuchField => panic!("no kept or unnamed pins here: {o:?}"),
                 }
             }
         }

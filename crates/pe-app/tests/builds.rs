@@ -527,7 +527,9 @@ fn code_check_warns_of_a_write_another_running_script_can_hide() {
             .collect();
         let running =
             pe_seams::replica::OrderScript { asset: [9; 32], born: 1, manifest: described.manifest.bytes.clone(), ids };
-        ports.shared.order_inputs(pe_seams::replica::OrderInputs { scripts: vec![running], ..Default::default() });
+        ports
+            .shared
+            .order_inputs(Arc::new(pe_seams::replica::OrderInputs { scripts: vec![running], ..Default::default() }));
         let d =
             ports.api().code_check(&caller, &CodeCheck { source: source.clone(), target: None }).expect("an answer");
         assert!(d.ok, "order lines never refuse: {d:?}");

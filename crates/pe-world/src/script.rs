@@ -609,6 +609,19 @@ pub struct RekeyReport {
     pub blocked: Vec<ObjectId>,
     /// The per-player rows it drops (logic.md 7.4), in order: not losses, but listed.
     pub per_player: Vec<PerPlayerDrop>,
+    /// The cycle pins it drops (logic.md 3.5), in the table's order: a row on an old component the new version has no
+    /// component of the same name for. Not losses, but listed.
+    pub pins: Vec<PinDrop>,
+}
+
+/// A cycle pin a re-key drops (logic.md 3.5): its component, an old one of the activating version, has no component of
+/// the same name on the new version.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PinDrop {
+    pub script: AssetId,
+    pub system: String,
+    pub component: String,
+    pub field: Option<String>,
 }
 
 /// A per-player row a re-key drops (logic.md 7.4): its field has no field of the same name, kind, count and unit on
@@ -804,7 +817,49 @@ impl World {
         report.blocked = blocked.into_iter().collect();
         report.losses = losses.into_iter().collect();
         report.per_player = self.rekey_per_player(old, new, declared).1;
+        report.pins = self.rekey_pins(old, new).1;
         (report, moves)
+    }
+
+    /// The cycle pins after re-keying `old` onto `new` (logic.md 3.5; @coordinator-opus's ruling, after @world-model):
+    /// a row on an old component moves to the new component of the same name, whichever asset's system it names, so a
+    /// player's pin outlives the author's commit; a row whose component the new version lacks is dropped and listed. A
+    /// field row keeps its field's name (a name the new component lacks is the order's "no such field"). Two old
+    /// components never land on one new one, since names are unique in a version. But a row may already sit on the
+    /// new component, set while the version was pending (its components are registered at commit): that row wins, as
+    /// it was set for this version, and the moved one is dropped and listed (@world-model's review).
+    pub(crate) fn rekey_pins(
+        &self,
+        old: &[ComponentId],
+        new: &[ComponentDesc],
+    ) -> (crate::cycle_pins::Pins, Vec<PinDrop>) {
+        let reg = self.store.registry();
+        let mut pins = crate::cycle_pins::Pins::new();
+        let mut drops = Vec::new();
+        let old_of = |k: &crate::cycle_pins::PinKey| old.contains(&k.component).then(|| reg.get(k.component)).flatten();
+        // The rows that stay first, so a moved row never displaces one.
+        for (k, r) in self.cycle_pins.iter().filter(|(k, _)| old_of(k).is_none()) {
+            pins.insert(k.clone(), *r);
+        }
+        for (k, r) in self.cycle_pins.iter() {
+            let Some(od) = old_of(k) else { continue };
+            let to = new
+                .iter()
+                .find(|d| d.name() == od.name())
+                .map(|nd| crate::cycle_pins::PinKey { component: nd.id(), ..k.clone() });
+            match to {
+                Some(to) if !pins.contains_key(&to) => {
+                    pins.insert(to, *r);
+                }
+                _ => drops.push(PinDrop {
+                    script: k.script,
+                    system: k.system.clone(),
+                    component: od.name().to_string(),
+                    field: k.field.clone(),
+                }),
+            }
+        }
+        (pins, drops)
     }
 
     /// The per-player half of re-keying `old` onto `new` (logic.md 7.4), and what it drops:

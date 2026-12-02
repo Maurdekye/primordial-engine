@@ -1105,6 +1105,101 @@ fn a_colour_field_is_kept_by_the_op_the_registry_and_import() {
     assert_eq!(tint(&got), Some(Some(ColorSpace::LinearSrgb)));
 }
 
+/// A pin naming one field (logic.md 3.5) is op tag 16, while a field-less one stays tag 13, so edits recorded before
+/// field rows decode as they did; a field name past the cap or empty is refused.
+#[test]
+fn a_field_pin_is_op_16_and_a_whole_one_stays_13() {
+    use pe_world::cycle_pins::{MAX_FIELD_NAME, PinKey, PinRow};
+    let mut f = fx();
+    with_v1(&mut f);
+    let pin = |field: Option<String>| Op::SetCycleBreak {
+        script: asset(),
+        system: "blink".into(),
+        component: blink(1).id(),
+        field,
+        pin: Some(PinRow::Cut),
+    };
+    let tag_of = |t: &Transaction| {
+        let b = t.encode();
+        let whole = tx(vec![pin(None)]).encode();
+        // The two encodings differ first at the op's tag byte.
+        let at = b.iter().zip(&whole).position(|(x, y)| x != y);
+        at.map(|i| b[i])
+    };
+    let field = tx(vec![pin(Some("period".into()))]);
+    assert_eq!(Transaction::decode(&field.encode()), Some(field.clone()));
+    assert_eq!(tag_of(&field), Some(16));
+    ok(&run(&mut f.w, &mut f.a, &field));
+    let key =
+        PinKey { script: asset(), component: blink(1).id(), system: "blink".into(), field: Some("period".into()) };
+    assert_eq!(f.w.cycle_pins().get(&key), Some(&PinRow::Cut));
+    // Refused, whether at decode (the entry's text past the cap) or at apply.
+    for bad in [String::new(), "x".repeat(MAX_FIELD_NAME + 1)] {
+        let _ = refused(&run(&mut f.w, &mut f.a, &tx(vec![pin(Some(bad))])));
+    }
+}
+
+/// A version's activation moves a cycle pin on one of its old components to the new component of the same name, so a
+/// player's pin outlives the commit (logic.md 3.5; @coordinator-opus's ruling); a field row keeps its field's name,
+/// and a pin on another component stays. A version without a component of that name drops the pin and lists it.
+#[test]
+fn an_activation_moves_cycle_pins_to_the_new_components_and_lists_the_dropped() {
+    use pe_world::cycle_pins::{PinKey, PinRow};
+    let mut f = fx();
+    with_v1(&mut f);
+    let pin = |component: ComponentId, field: Option<&str>| Op::SetCycleBreak {
+        script: asset(),
+        system: "blink".into(),
+        component,
+        field: field.map(Into::into),
+        pin: Some(PinRow::Cut),
+    };
+    let rows = vec![pin(blink(1).id(), Some("period")), pin(blink(1).id(), None), pin(ids::LIGHT, None)];
+    ok(&run(&mut f.w, &mut f.a, &tx(rows)));
+    let base = f.w.modules()[&asset()].version;
+    let (r, end) = land(&mut f, false, &commit(asset(), Some(base), 3, 1));
+    ok(&r);
+    assert_eq!(rekeyed(&end).pins, vec![]);
+    let key = |component, field: Option<&str>| PinKey {
+        script: asset(),
+        component,
+        system: "blink".into(),
+        field: field.map(Into::into),
+    };
+    let mut want = vec![key(blink(3).id(), Some("period")), key(blink(3).id(), None), key(ids::LIGHT, None)];
+    want.sort();
+    assert_eq!(f.w.cycle_pins().keys().cloned().collect::<Vec<_>>(), want);
+    // Version 5 calls its component `Blinker`: the two pins on Blink have nowhere to go.
+    let fields = blink_fields(5);
+    let id = script_component_id(&v_of(5), "Blinker", fields.clone()).unwrap();
+    let blinker = ComponentDesc::new(id, "Blinker", fields).unwrap();
+    let base = f.w.modules()[&asset()].version;
+    let renamed = tx(vec![
+        Op::Register { components: vec![tag_desc(&v_of(5)), blinker], modes: vec![] },
+        Op::commit_script(
+            AssetTarget::Existing(asset()),
+            Some(base),
+            archive(5),
+            Hash([1; 32]),
+            Hash([2; 32]),
+            Hash([3; 32]),
+            1,
+        ),
+    ]);
+    let (r, end) = land(&mut f, false, &renamed);
+    ok(&r);
+    let drop = |field: Option<&str>| pe_world::PinDrop {
+        script: asset(),
+        system: "blink".into(),
+        component: "Blink".into(),
+        field: field.map(Into::into),
+    };
+    let mut dropped = rekeyed(&end).pins;
+    dropped.sort();
+    assert_eq!(dropped, vec![drop(None), drop(Some("period"))]);
+    assert_eq!(f.w.cycle_pins().keys().cloned().collect::<Vec<_>>(), vec![key(ids::LIGHT, None)]);
+}
+
 #[test]
 fn a_rekey_moves_per_player_rows_by_field_and_drops_and_lists_the_rest() {
     use pe_world::Input;
@@ -1224,13 +1319,14 @@ fn a_cycle_pin_is_a_world_row_set_through_an_edit() {
         script: asset(),
         system: "blink".into(),
         component: ComponentId(component),
+        field: None,
         pin: row,
     };
     let before = f.w.root();
     let cut = tx(vec![pin(8, Some(PinRow::Cut))]);
     assert_eq!(Transaction::decode(&cut.encode()), Some(cut.clone()));
     ok(&run(&mut f.w, &mut f.a, &cut));
-    let key = PinKey { script: asset(), component: ComponentId(8), system: "blink".into() };
+    let key = PinKey { script: asset(), component: ComponentId(8), system: "blink".into(), field: None };
     assert_eq!(f.w.cycle_pins().get(&key), Some(&PinRow::Cut));
     assert_ne!(f.w.root(), before, "the pins are in the root");
     // The same row again changes nothing; removing it gives the old root back.
@@ -1241,8 +1337,13 @@ fn a_cycle_pin_is_a_world_row_set_through_an_edit() {
     assert!(f.w.cycle_pins().is_empty());
     assert_eq!(f.w.root(), before);
     // A script the world doesn't have.
-    let stranger =
-        Op::SetCycleBreak { script: [7; 32], system: "blink".into(), component: ids::LIGHT, pin: Some(PinRow::Cut) };
+    let stranger = Op::SetCycleBreak {
+        script: [7; 32],
+        system: "blink".into(),
+        component: ids::LIGHT,
+        field: None,
+        pin: Some(PinRow::Cut),
+    };
     assert!(matches!(refused(&run(&mut f.w, &mut f.a, &tx(vec![stranger]))), Reason::Invalid { .. }));
     // The cap: MAX_PINS rows, then a new one is refused; changing an existing row still works.
     for c in 0..MAX_PINS as u128 {
@@ -1254,4 +1355,38 @@ fn a_cycle_pin_is_a_world_row_set_through_an_edit() {
     );
     ok(&run(&mut f.w, &mut f.a, &tx(vec![pin(1000, Some(PinRow::Kept))])));
     assert_eq!(f.w.cycle_pins().len(), MAX_PINS);
+}
+
+/// A row set on the new component while the version was pending (its components are registered at commit) wins over
+/// the row the activation would move onto the same key: the moved one is dropped and listed (@world-model's review).
+#[test]
+fn a_pin_set_while_pending_wins_over_the_moved_one() {
+    use pe_world::cycle_pins::{PinKey, PinRow};
+    let mut f = fx();
+    with_v1(&mut f);
+    let pin = |component: ComponentId, row: PinRow| Op::SetCycleBreak {
+        script: asset(),
+        system: "blink".into(),
+        component,
+        field: Some("period".into()),
+        pin: Some(row),
+    };
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![pin(blink(1).id(), PinRow::Cut)])));
+    let base = f.w.modules()[&asset()].version;
+    let c = commit(asset(), Some(base), 3, 1);
+    ok(&run(&mut f.w, &mut f.a, &c));
+    // Pending: a row on version 3's own component, kept where the old row says cut.
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![pin(blink(3).id(), PinRow::Kept)])));
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&c)));
+    let end = f.w.end_frame(Frame(1));
+    let key =
+        PinKey { script: asset(), component: blink(3).id(), system: "blink".into(), field: Some("period".into()) };
+    assert_eq!(f.w.cycle_pins().iter().collect::<Vec<_>>(), vec![(&key, &PinRow::Kept)]);
+    let dropped = pe_world::PinDrop {
+        script: asset(),
+        system: "blink".into(),
+        component: "Blink".into(),
+        field: Some("period".into()),
+    };
+    assert_eq!(rekeyed(&end).pins, vec![dropped]);
 }

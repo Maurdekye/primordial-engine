@@ -273,11 +273,11 @@ impl ApiShared {
     }
 
     /// What the runner computed the world's order from, for a commit's `order` lines (crate::order_notes): the
-    /// simulation thread sets it after each publication, kept as is while it doesn't change.
-    pub fn order_inputs(&self, inputs: pe_seams::replica::OrderInputs) {
+    /// simulation thread sets it after each publication; the replica gives out the same `Arc` while it doesn't change.
+    pub fn order_inputs(&self, inputs: Arc<pe_seams::replica::OrderInputs>) {
         let mut g = self.lock();
-        if *g.order != inputs {
-            g.order = Arc::new(inputs);
+        if !Arc::ptr_eq(&g.order, &inputs) {
+            g.order = inputs;
         }
     }
 

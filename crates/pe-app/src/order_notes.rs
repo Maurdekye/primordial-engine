@@ -35,6 +35,8 @@ pub trait View {
     fn tag_of(&self, asset: [u8; 32]) -> Option<ComponentId>;
     fn component_name(&self, c: ComponentId) -> Option<String>;
     fn field_name(&self, c: ComponentId, i: u32) -> Option<String>;
+    /// The world's component descriptions, which resolve a pin's field name.
+    fn registry(&self) -> &pe_sim::Registry;
 }
 
 impl View for WorldSnapshot {
@@ -57,6 +59,10 @@ impl View for WorldSnapshot {
 
     fn field_name(&self, c: ComponentId, i: u32) -> Option<String> {
         self.component_desc(c)?.fields().get(i as usize).map(|f| f.name.clone())
+    }
+
+    fn registry(&self) -> &pe_sim::Registry {
+        WorldSnapshot::registry(self)
     }
 }
 
@@ -84,9 +90,19 @@ pub fn notes(
     let born = replaces.and_then(|a| world.iter().find(|d| d.key.0 == a)).map_or(u64::MAX, |d| d.born);
     let key = replaces.map_or(fresh, Hash);
     let candidate = Decl { key, born, manifest: manifest.clone(), ids };
-    let pins: Vec<CyclePin> = (inputs.pins.iter())
-        .map(|(a, s, c)| CyclePin { script: Hash(*a), system: s.clone(), component: ComponentId(*c) })
+    let rows: pe_world::cycle_pins::Pins = (inputs.pins.iter())
+        .map(|p| {
+            let key = pe_world::cycle_pins::PinKey {
+                script: p.asset,
+                component: ComponentId(p.component),
+                system: p.system.clone(),
+                field: p.field.clone(),
+            };
+            let row = if p.kept { pe_world::cycle_pins::PinRow::Kept } else { pe_world::cycle_pins::PinRow::Cut };
+            (key, row)
+        })
         .collect();
+    let pins: Vec<CyclePin> = pe_logic::run::cycle_pins_of(&rows, view.registry());
     let p = preview(&world, &candidate, replaces.map(Hash), pe_replica::logic::physics_fields(), &pins);
     render(&p, &world, &candidate, replaces.is_some(), inputs.not_running.len(), view)
 }
@@ -186,9 +202,35 @@ pub fn render(
             PinUse::Cut => "cuts its cycle".to_string(),
             PinUse::Unused => "cuts nothing (its read is on no cycle, or its system isn't running)".to_string(),
             PinUse::NotHonoured => "cuts its cycle only in part".to_string(),
+            PinUse::Kept => "keeps its read this step".to_string(),
+            PinUse::Shadowed(_) => "is decided by an earlier pin on the same writer".to_string(),
+            PinUse::NoSuchField => "names a field its component doesn't have".to_string(),
         };
-        let pin = format!("{}.{} reading {}", script(pc.pin.script), pc.pin.system, component(pc.pin.component));
-        lines.push((2, Severity::Note, format!("Order: the world's pin on {pin} now {now}.")));
+        let read = match &pc.pin.field {
+            pe_logic::run::PinField::All => component(pc.pin.component),
+            pe_logic::run::PinField::Field(i) => field_label(&(pc.pin.component, *i), candidate, world, view),
+            pe_logic::run::PinField::NoSuch(n) => format!("{}.{n}", component(pc.pin.component)),
+        };
+        let pin = format!("{}.{} reading {read}", script(pc.pin.script), pc.pin.system);
+        if pc.dropped {
+            lines.push((
+                2,
+                Severity::Note,
+                format!("Order: the world's pin on {pin} goes: this version has no component of that name."),
+            ));
+        } else {
+            lines.push((2, Severity::Note, format!("Order: the world's pin on {pin} now {now}.")));
+        }
+    }
+    for (system, f) in &p.kept {
+        let what = field_label(f, candidate, world, view);
+        lines.push((
+            2,
+            Severity::Note,
+            format!(
+                "Order: this world keeps {what} on time for this script's {system}; its prev mark has no effect here."
+            ),
+        ));
     }
     // Stable: within a rank, the order they were made in, which follows the preview's sorted lists.
     lines.sort_by_key(|(rank, _, _)| *rank);
@@ -227,18 +269,20 @@ fn name_of(c: ComponentId, candidate: &Decl, world: &[Decl], view: &dyn View) ->
 
 /// The shared fields as "Light.intensity, Light.range", or "all of Light" when both write the whole component.
 fn fields_of(h: &Hide, candidate: &Decl, world: &[Decl], view: &dyn View) -> String {
-    let field = |&(c, i): &Field| {
-        let comp = name_of(c, candidate, world, view);
-        if i == WHOLE {
-            return format!("all of {comp}");
-        }
-        let f = view.field_name(c, i).or_else(|| {
-            let k = candidate.ids.iter().position(|&x| x == c)?;
-            candidate.manifest.components[k].fields.get(i as usize).map(|f| f.name.clone())
-        });
-        format!("{comp}.{}", f.unwrap_or_else(|| i.to_string()))
-    };
-    h.fields.iter().map(field).collect::<Vec<_>>().join(", ")
+    h.fields.iter().map(|f| field_label(f, candidate, world, view)).collect::<Vec<_>>().join(", ")
+}
+
+/// A field as the lines name it: `Health.hp`, or `all of Health`.
+fn field_label(&(c, i): &Field, candidate: &Decl, world: &[Decl], view: &dyn View) -> String {
+    let comp = name_of(c, candidate, world, view);
+    if i == WHOLE {
+        return format!("all of {comp}");
+    }
+    let f = view.field_name(c, i).or_else(|| {
+        let k = candidate.ids.iter().position(|&x| x == c)?;
+        candidate.manifest.components[k].fields.get(i as usize).map(|f| f.name.clone())
+    });
+    format!("{comp}.{}", f.unwrap_or_else(|| i.to_string()))
 }
 
 /// The objects system `system` of script `d` would run on now: those carrying the running version `running`'s tag
@@ -276,7 +320,7 @@ mod tests {
     const T: ComponentId = ComponentId::TRANSFORM;
 
     /// Objects and their components; the running script [1; 32]'s tag is `TAG`.
-    struct Fake(BTreeMap<ObjectId, Vec<ComponentId>>);
+    struct Fake(BTreeMap<ObjectId, Vec<ComponentId>>, pe_sim::Registry);
 
     impl View for Fake {
         fn objects(&self) -> Vec<ObjectId> {
@@ -293,6 +337,9 @@ mod tests {
         }
         fn field_name(&self, _: ComponentId, _: u32) -> Option<String> {
             None
+        }
+        fn registry(&self) -> &pe_sim::Registry {
+            &self.1
         }
     }
 
@@ -343,7 +390,8 @@ mod tests {
     #[test]
     fn a_new_version_counts_with_the_running_versions_ids() {
         let o = ObjectId::from_u128(7);
-        let view = Fake(BTreeMap::from([(o, vec![TAG, OWN_V1, T, pe_world::components::ids::BODY])]));
+        let view =
+            Fake(BTreeMap::from([(o, vec![TAG, OWN_V1, T, pe_world::components::ids::BODY])]), pe_sim::Registry::new());
         let (running, candidate) = (spin(OWN_V1), spin(OWN_V2));
         let p = preview_of(vec![physics_hide()], vec![]);
         let lines = render(&p, std::slice::from_ref(&running), &candidate, true, 0, &view);
@@ -351,7 +399,7 @@ mod tests {
         assert_eq!(lines[0].severity, Severity::Warning, "{lines:?}");
         assert!(lines[0].message.contains("on 1 object(s) with a body now"), "{lines:?}");
         // No body there: a note.
-        let view = Fake(BTreeMap::from([(o, vec![TAG, OWN_V1, T])]));
+        let view = Fake(BTreeMap::from([(o, vec![TAG, OWN_V1, T])]), pe_sim::Registry::new());
         let lines = render(&p, std::slice::from_ref(&running), &candidate, true, 0, &view);
         assert_eq!(lines[0].severity, Severity::Note, "{lines:?}");
         assert!(lines[0].message.contains("on any object with a body"), "{lines:?}");
@@ -361,7 +409,7 @@ mod tests {
     /// "and N more".
     #[test]
     fn the_lines_are_capped_warnings_and_key_notes_first() {
-        let view = Fake(BTreeMap::new());
+        let view = Fake(BTreeMap::new(), pe_sim::Registry::new());
         let candidate = spin(OWN_V2);
         let other = |k: u8| Hide {
             mine: "spin".into(),

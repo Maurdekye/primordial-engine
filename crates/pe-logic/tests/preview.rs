@@ -8,7 +8,7 @@ use pe_core::Hash;
 use pe_logic::manifest::{Component, Fields, Grain, Manifest, System};
 use pe_logic::order::{Physics, PinUse};
 use pe_logic::preview::{Change, Decl, Hide, Kind, preview};
-use pe_logic::run::{CyclePin, WHOLE};
+use pe_logic::run::{CyclePin, PinField, WHOLE};
 use pe_sdk::layout::{Access, Stage};
 use pe_sim::ComponentId;
 
@@ -130,6 +130,22 @@ fn two_whole_writers_share_all_of_the_component() {
     assert_eq!(p.hides, [hide], "{p:?}");
 }
 
+/// A system that gives the physics step input (`physics: true`) runs before PHYSICS. Declared `post_physics`, it
+/// can't, so its input reaches the next step, which the preview reports as a new dependency on PHYSICS.
+#[test]
+fn a_post_physics_system_that_feeds_physics_reaches_the_next_step() {
+    let feeder = |stage| {
+        let mut s = sys("push", stage, &[("E", Access::Write, whole(Access::Write))]);
+        s.physics = true;
+        decl(1, u64::MAX, vec![s])
+    };
+    let feeds = |p: &pe_logic::preview::Preview| {
+        p.changes.iter().any(|c| c.kind == Kind::FeedsPhysics && c.now && c.from == Some((key(1), "push".into())))
+    };
+    assert!(feeds(&preview(&[], &feeder(Stage::PostPhysics), None, &physics(), &[])), "post: reaches the next step");
+    assert!(!feeds(&preview(&[], &feeder(Stage::PrePhysics), None, &physics(), &[])), "pre: this step");
+}
+
 /// Reordering two systems of one script that write one field flips whose write stands, though no cycle drops an
 /// edge: systems match by name, not index.
 #[test]
@@ -155,7 +171,7 @@ fn reordering_two_writers_of_one_script_flips_whose_write_stands() {
 #[test]
 fn a_rename_that_unhooks_a_pin_is_reported() {
     let world = cycle();
-    let pin = CyclePin { script: key(2), system: "r".into(), component: C };
+    let pin = CyclePin::cut(key(2), "r", C);
     let renamed = decl(
         2,
         2,
@@ -202,4 +218,74 @@ fn a_scale_writer_isnt_hidden_by_physics_and_a_pos_writer_is() {
     );
     let hide = Hide { mine: "p".into(), other: None, fields: vec![(T, 1)], mine_stands: false };
     assert_eq!(preview(&[], &p, None, &physics(), &[]).hides, [hide]);
+}
+
+/// A kept pin on a field the candidate marks `prev` reads it this step, so the preview says the mark has no effect
+/// here (design-pins-fields r2, point 5).
+#[test]
+fn a_prev_mark_under_a_kept_pin_is_said() {
+    let prev = |l: &[u32]| Grain { reads: Fields::none(), writes: Fields::none(), prev: Fields::List(l.to_vec()) };
+    let w = sys("w", Stage::PrePhysics, &[("C", Access::Write, fields(Access::Write, &[0]))]);
+    let r = || sys("r", Stage::PrePhysics, &[("C", Access::Read, prev(&[0]))]);
+    let world = vec![decl(1, 1, vec![w]), decl(2, 2, vec![r()])];
+    let kept = CyclePin { field: PinField::Field(0), kept: true, ..CyclePin::cut(key(2), "r", C) };
+    let p = preview(&world, &decl(2, 2, vec![r()]), Some(key(2)), &physics(), std::slice::from_ref(&kept));
+    assert_eq!(p.kept, [("r".to_string(), (C, 0))], "{p:?}");
+    assert!(p.pins.is_empty(), "{p:?}");
+    let p = preview(&world, &decl(2, 2, vec![r()]), Some(key(2)), &physics(), &[]);
+    assert!(p.kept.is_empty(), "no pin, no note: {p:?}");
+}
+
+/// A script's own component gets a new id each version: a pin on it moves to the new version's component of the
+/// same name, its field by name, so the preview reports no change; a version without the component drops the pin.
+#[test]
+fn a_pin_on_an_own_component_moves_with_the_version_and_a_rename_drops_it() {
+    let field = |n: &str, offset| pe_logic::manifest::Field {
+        name: n.into(),
+        kind: pe_sdk::layout::FieldKind::F32,
+        count: 1,
+        offset,
+        color: None,
+    };
+    // Script 2's w writes its own component, r reads one field of it: a cycle through D.
+    let version = |name: &str, id: ComponentId, names: [&str; 2], max: u32| {
+        let mut d = decl(
+            2,
+            2,
+            vec![
+                sys(
+                    "w",
+                    Stage::PrePhysics,
+                    &[("D", Access::Read, whole(Access::Read)), (name, Access::Write, whole(Access::Write))],
+                ),
+                sys(
+                    "r",
+                    Stage::PrePhysics,
+                    &[(name, Access::Read, fields(Access::Read, &[max])), ("D", Access::Write, whole(Access::Write))],
+                ),
+            ],
+        );
+        let m = Arc::make_mut(&mut d.manifest);
+        let own =
+            Component { name: name.into(), size: 8, align: 4, fields: vec![field(names[0], 0), field(names[1], 4)] };
+        m.components.push(own);
+        d.ids.push(id);
+        d
+    };
+    let (x1, x2, x3) = (
+        ComponentId(ComponentId::FIRST_USER + 11),
+        ComponentId(ComponentId::FIRST_USER + 12),
+        ComponentId(ComponentId::FIRST_USER + 13),
+    );
+    let world = vec![version("Own", x1, ["hp", "max"], 1)];
+    let pin = CyclePin { field: PinField::Field(1), ..CyclePin::cut(key(2), "r", x1) };
+    // Version 2 swaps the fields' order: max is now field 0.
+    let p =
+        preview(&world, &version("Own", x2, ["max", "hp"], 0), Some(key(2)), &physics(), std::slice::from_ref(&pin));
+    assert!(p.pins.is_empty(), "the pin moved and still cuts: {p:?}");
+    assert!(p.changes.is_empty(), "{p:?}");
+    let p =
+        preview(&world, &version("Mine", x3, ["hp", "max"], 1), Some(key(2)), &physics(), std::slice::from_ref(&pin));
+    assert_eq!(p.pins.len(), 1, "{p:?}");
+    assert!(p.pins[0].dropped && p.pins[0].was == PinUse::Cut && p.pins[0].now == PinUse::Unused, "{p:?}");
 }

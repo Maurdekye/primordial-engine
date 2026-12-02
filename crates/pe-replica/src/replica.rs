@@ -867,6 +867,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     script_counts: ScriptCounts,
     /// The scripts its last live logic step didn't run, with the runner's reason ([`Replica::script_notes`]).
     not_run: BTreeMap<[u8; 32], String>,
+    /// The runner's order inputs last given out, and the copy with `not_run` merged in ([`Replica::script_notes`]):
+    /// merged again only when either changes.
+    order_inputs: std::sync::Mutex<Option<(Arc<pe_seams::replica::OrderInputs>, Arc<pe_seams::replica::OrderInputs>)>>,
     /// Per module, the first live frame stepped with its row active and the module missing: the frames from there
     /// are wrong here until stepped again with it ([`Replica::vote_holds`]). Dropped by a rollback to at or below the
     /// frame (the re-step records again if it's still missing) and by an import.
@@ -1083,6 +1086,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             scratch_hits: BTreeMap::new(),
             script_counts: ScriptCounts::default(),
             not_run: BTreeMap::new(),
+            order_inputs: std::sync::Mutex::new(None),
             missing_from: BTreeMap::new(),
             rerun_start: None,
             rerun_thread: None,
@@ -5303,8 +5307,20 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         let faults = self.runner.as_ref().map(|r| r.faults()).unwrap_or_default();
         let cycles = self.runner.as_ref().map(|r| r.cycle_notes()).unwrap_or_default();
-        let mut order = self.runner.as_ref().map(|r| r.order_inputs()).unwrap_or_default();
-        order.not_running = self.not_run.keys().copied().collect();
+        let from = self.runner.as_ref().map(|r| r.order_inputs()).unwrap_or_default();
+        let mut cache = self.order_inputs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let order = match &*cache {
+            Some((was, merged)) if Arc::ptr_eq(was, &from) && merged.not_running.iter().eq(self.not_run.keys()) => {
+                merged.clone()
+            }
+            _ => {
+                let mut merged = (*from).clone();
+                merged.not_running = self.not_run.keys().copied().collect();
+                let merged = Arc::new(merged);
+                *cache = Some((from, merged.clone()));
+                merged
+            }
+        };
         pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults, cycles, order }
     }
 

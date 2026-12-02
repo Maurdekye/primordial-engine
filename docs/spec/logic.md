@@ -352,37 +352,66 @@ into the module, so they are the same bytes on every machine [I; to check with t
     one step late", a chain edge as "X's write stands over Y's", a `prev` read as "sees this step's write".
   - **Pinned breaks** (the user, 2026-11-29: where a cycle breaks must be "determinsitic and controllable by the
     player"; @coordinator-opus's ruling of 2026-12-01 after @fable-reviewer). The world keeps a table of pins
-    (world-model.md 6.6, table 11). A pin names one read: a script asset's system, by name, reading a component. It is
-    set by a `SetCycleBreak` edit through the log, under the world's edit right (the right to edit the script), so no
-    machine and no player holds authority over it. The table holds at most 256 rows; a new row past that is refused
-    (`TooLarge`), the same on every machine. Rows key on the asset, so a new version of the script keeps them; a
-    renamed system no longer matches its row. A row is three-way: `Cut`, `Kept` (no effect yet [I]: it is to keep a
-    read that the script's own `prev` would cut), or no row. A pin names a component, so at field grain it covers
-    each field of that component the reader reads.
-    - Pins apply one at a time, in the table's key order. A pin applies only where its read lies on a cycle: some
-      writer of the component and the reader are in one strongly connected component of the graph as the earlier
-      pins left it. Then each such writer's read edge is dropped (reported as "read one step late") and replaced by
-      a pinned `prev` edge: the reader runs before that writer. A pin whose read is on no cycle cuts nothing and is
-      kept for when one forms (the user: cuts exist only where a cycle has to be broken).
+    (world-model.md 6.6, table 11). A pin names one read: a script asset's system, by name, reading a component, or
+    one field of it by name (design-pins-fields r2, @fable-reviewer). It is set by a `SetCycleBreak` edit through the
+    log, under the world's edit right (the right to edit the script), so no machine and no player holds authority over
+    it. The table holds at most 256 rows, field rows included; a new row past that is refused (`TooLarge`), as is a
+    field name that is empty or past 64 bytes, the same on every machine. Rows key on the asset, so a new version of the script
+    keeps them; a renamed system no longer matches its row. A version's activation moves a row on one of the script's
+    own components (whose ids change each version, 6.1) to the new version's component of the same name, and drops a
+    row whose component it no longer has, listing it in the activation's report (@coordinator-opus's ruling); the
+    commit's preview says so. A row is three-way: `Cut` (read one step late), `Kept` (read this step), or no row (the
+    author's `prev` mark, else the default rule) [V pe-logic `tests/pins.rs`, pe-world `tests/script.rs`].
+    - A field name resolves through the component's registered description, never the reader's manifest, so a field
+      pin also works on a reader of the whole component (manifest v2, or no field list). A name the component doesn't
+      have is reported "no such field", so a typo doesn't look like a pin waiting for a cycle.
+    - Rows apply one at a time. Within one (asset, component, system), field rows come first, by their names' bytes,
+      then the component row, which covers the rest; otherwise in the table's key order.
+    - A row applies only where its read lies on a cycle. It selects the *writers*: those in the reader's strongly
+      connected component of the graph as the earlier rows left it that write a field it names (a writer of the whole
+      component writes every field). For a `Cut` row, each selected writer's read edges into the reader are all
+      dropped (reported as "read one step late", the other fields' as "late with it: the same writer") and replaced by
+      pinned `prev` edges: the reader runs before that writer. Cutting only the named field's edge would leave the
+      writer's other edges closing the same cycle, for the default rule to break elsewhere, a delay the cycle doesn't
+      need (the user, 2026-11-28). So "cut `Health.hp`, keep `Health.max` on time" holds exactly when different
+      systems write the two fields; with one writer of both, both go late.
+    - The first row to select a writer decides it: a later row that selects it skips it and is reported, naming the
+      earlier row. So a `Kept` field row under a `Cut` component row keeps its field's writers out of the cut ("all of
+      `Health` but `hp`"); the default rule may still break the cycle there.
+    - A `Kept` row turns the reader's `prev` reads of its fields back into current reads, however the `prev` arose (the
+      author's mark, or the implied `Transform` read of an all-`prev` `reads:` list): the world's choice outranks the
+      script's, as a `Cut` row outranks the default rule. A `Kept` component row leaves alone a field that has its own
+      row: that row decides it (@fable-reviewer's F1). If that closes a cycle, it is broken like any other. A `Kept`
+      row whose read is still late, as the default rule (or a declared stage) broke the cycle there, is reported "not
+      honoured"; it has no shield from the default rule (@fable-reviewer's Q1).
+    - A row whose read is on no cycle (and, for `Kept`, with no `prev` to turn) does nothing and is kept for when one
+      forms (the user: cuts exist only where a cycle has to be broken).
     - The default rule still breaks any cycle left, but never picks a member with a pinned edge into it from inside
       the cycle. If every member has one, a pinned edge goes instead: of the edges whose drop frees their member, the
       one of the last pin in key order, else the last pin's. A declared stage outranks a pin: a `post_physics` reader
       can't run before a writer on an earlier side. Either way the pin is reported "not fully cut".
     - The order is a pure function of the script rows and the pins, and is recomputed when either changes; replay
       uses the pins in force at each frame.
-    - **A player reaches it** through pe-app's console: `cycles` lists every read on a cycle in this machine's last
-      order (reading this step's value, late by default, or late by a pin) and each pin that cuts nothing or not
-      fully; `cut <n>` pins line `n`, and `cut <n> default` clears it. A dash button can come later on the same data.
-      M2 limit: a pin lives in the world, not the script, so a script placed in another world gets the default break
-      there until a pin is set, unless the author marked the read `prev` (manifest v3), which travels with the script.
+    - **A player reaches it** through pe-app's console: `cycles` lists, one line per field, every read on a cycle in
+      this machine's last order (reading this step's value, or one step late, and what holds it there: the default rule,
+      or the row, named), each read a script marked `prev` (or, where the default rule broke a cycle through the mark,
+      that it reads this step after all), and each row that does nothing, does only part of what it says, is decided by
+      an earlier row, or names no field. `cut <n>` pins line `n`'s field, `cut <n> all` its component, `keep <n>` keeps
+      it this step, and `cut <n> default` clears the row that holds it. A kept row that isn't honoured says "cut another
+      read on this cycle to keep this one". A dash button can come later on the same data. M2 limit: a pin lives in the
+      world, not the script, so a script placed in another world gets the default break there until a pin is set, unless
+      the author marked the read `prev` (manifest v3), which travels with the script.
   - **When.** The order is computed at each frame's `pre_physics`, from the scripts bound then, and used for both of
     the frame's stages. It is recomputed only when that set (asset, age, module, tag) changes, so replay uses the
     order in force at each frame. A script that binds only at `post_physics` runs from the next frame. A machine
     that lacks a module reports the frame missing and runs it again with the full order once the module arrives [I:
     pe-replica's test of it comes with the next increment].
-  - **What counts.** A bound component read or written, and a component in `reads` (other objects), count. Not yet
-    [I]: a create of an object carrying a component (a write of it, for its readers), physics queries by host call
-    (reads of the physics step's output), and host calls that give the physics step input. PHYSICS's own reads and
+  - **What counts.** A bound component read or written, and a component in `reads` (other objects), count. A
+    system declared `physics: true` gives the physics step input by host call (velocities, placing players), so it
+    runs before PHYSICS. A `pre_physics` system already does, so this changes no order; it adds the edge a
+    `post_physics` feeder breaks: its input reaches the next step, reported as a dropped edge
+    [V pe-logic `tests/preview.rs`]. Not yet [I]: a create of an object carrying a component (a write of it, for its
+    readers), and physics queries by host call (reads of the physics step's output). PHYSICS's own reads and
     writes are one table, pe-replica's `physics_fields` [V: two tests check the writes, field by field for
     `Transform`]: it reads `Body`, `Shape`, all of `Transform` (its scale sizes the shapes), `Node`, `Name`, `Folder`
     (a body under a folder is never built), `Hand` and `Player`, and writes `Transform`'s `chunk`, `pos` and `rot`
@@ -412,7 +441,8 @@ into the module, so they are the same bytes on every machine [I; to check with t
       depends on data, so a rare branch can fault mid-game; `code_check`'s run of the author's tests reports it too
       [I]. A read of an undeclared field can't be detected; it sees whatever the order gives.
     - The `reads:` rule changes the order of some existing worlds, and field grain that of rebuilt scripts, so
-      `ORDER_VERSION` is 2.
+      `ORDER_VERSION` was 2. It is 5 since pins per field and `Kept` rows (4: a `physics: true` system runs before
+      PHYSICS).
   - **The commit's order preview** (rule 5; design-order-preview r2, @coordinator-opus's rulings) [V pe-logic
     `tests/preview.rs`, pe-app `tests/builds.rs`]. `pe_logic::preview` computes the world's order with and without a
     script version, through the runner's own `nodes_of` and `world_order`, from what this machine's runner computed
@@ -429,7 +459,10 @@ into the module, so they are the same bytes on every machine [I; to check with t
       and component, so a field named for the first time changes nothing), and two writers of one field whose
       order flips, such as two systems of one script reordered in the source. Systems match by script and name.
     - The replaced script's systems the version no longer has ("gone"), a world pin whose use changes (a renamed
-      system unhooks its pin), and the active scripts this machine isn't running, whose writes it can't check.
+      system unhooks its pin) or that the activation drops, a `prev` mark of the version's that a `Kept` row overrides
+      ("this world keeps `Health.hp` on time; its prev mark has no effect here"), and the active scripts this machine
+      isn't running, whose writes it can't check. The preview moves rows on the script's own components as the
+      activation would.
     - At most 20 lines, warnings first, then "and N more". Checked as a new script, a version's own running copy
       shows as another writer: code_check's `target` names the script it replaces.
     - Not covered: systems sharing no field can still differ by event order, commands, or two `set_velocity` calls

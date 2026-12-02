@@ -8,7 +8,15 @@
 //!   sets), and pairs of writers of one field whose order flips. Systems match by (script, system name), and a
 //!   break by its kind and component, so a field named for the first time widens nothing into a change.
 //! - Gone systems: one of the replaced script's systems the candidate no longer has (removed or renamed).
-//! - Pin changes: a world pin whose use changes, such as a pin that a renamed system leaves unhooked.
+//! - Pin changes: a world pin whose use changes, such as a pin that a renamed system leaves unhooked, or one the
+//!   activation drops (a pin on one of the script's own components moves to the new version's component of the same
+//!   name, as pe-world's activation moves it, and is dropped when there is none).
+//! - Kept marks: a field the candidate marks `prev` that a kept pin of the world reads this step, so the mark has no
+//!   effect here.
+//!
+//! A script's own components get new ids each version (logic.md 6.1), so the two orders compare them by name. Only the
+//! script itself binds them: another script's component of the same name has its own id, derived from its own
+//! version. So no other script's dependency runs through a component whose id the commit changes.
 //!
 //! Not covered (3.5): systems sharing no field can still differ by event order, commands, or two `set_velocity` calls
 //! on one body.
@@ -20,7 +28,7 @@ use pe_sim::ComponentId;
 
 use crate::manifest::Manifest;
 use crate::order::{At, Order, Physics, PinUse, Why};
-use crate::run::{self, CyclePin, Field, ScriptKey, WHOLE};
+use crate::run::{self, CyclePin, Field, PinField, ScriptKey, WHOLE};
 
 /// One script as the order sees it: its key, its age (`born`), its manifest and its components' ids (one per
 /// manifest component, as bound).
@@ -76,6 +84,9 @@ pub struct PinChange {
     pub pin: CyclePin,
     pub was: PinUse,
     pub now: PinUse,
+    /// The activation drops it: it names a component of the script's that the candidate doesn't have (`now` is then
+    /// Unused).
+    pub dropped: bool,
 }
 
 /// What the candidate would change.
@@ -86,6 +97,8 @@ pub struct Preview {
     /// The replaced script's systems the candidate doesn't have, by name.
     pub gone: Vec<String>,
     pub pins: Vec<PinChange>,
+    /// The candidate's systems' `prev` reads that a kept pin of the world reads this step: (system, field).
+    pub kept: Vec<(String, Field)>,
 }
 
 /// A system's reads, writes and `prev` reads (none for PHYSICS).
@@ -211,23 +224,47 @@ pub fn preview(
     let old: Vec<&Decl> = world.iter().collect();
     let mut new: Vec<&Decl> = world.iter().filter(|d| Some(d.key) != replaces && d.key != candidate.key).collect();
     new.push(candidate);
-    let (old, new) = (World::of(&old, physics, pins), World::of(&new, physics, pins));
+    let running = world.iter().find(|d| replaces == Some(d.key));
+    let (moved, at) = rekeyed(pins, running, candidate);
+    let kept_on_candidate = moved.iter().any(|p| p.kept && p.script == candidate.key);
+    let unkept = kept_on_candidate.then(|| World::of(&new, physics, &[]));
+    let (old, new) = (World::of(&old, physics, pins), World::of(&new, physics, &moved));
     let present: BTreeSet<&(ScriptKey, String)> = new.names.iter().collect();
     let gone: Vec<String> =
         (old.names.iter()).filter(|s| Some(s.0) == replaces && !present.contains(s)).map(|s| s.1.clone()).collect();
     let here = |s: &Sys| s.as_ref().is_none_or(|s| present.contains(s));
 
+    // The script's own components get new ids each version (6.1) but keep their names: the two orders compare with
+    // each of the candidate's own ids taken as the running version's id of the same name.
+    let own = |d: &Decl| {
+        (d.manifest.components.iter().zip(&d.ids))
+            .filter(|(c, _)| !c.name.starts_with(crate::manifest::ENGINE_PREFIX))
+            .map(|(c, &id)| (c.name.clone(), id))
+            .collect::<BTreeMap<String, ComponentId>>()
+    };
+    let renamed: BTreeMap<ComponentId, ComponentId> = match running {
+        Some(r) => {
+            let was = own(r);
+            (own(candidate).into_iter()).filter_map(|(n, id)| Some((id, *was.get(&n)?))).collect()
+        }
+        None => BTreeMap::new(),
+    };
+    let canon = |c: ComponentId| renamed.get(&c).copied().unwrap_or(c);
+    let uncanon = |c: ComponentId| renamed.iter().find(|(_, o)| **o == c).map_or(c, |(n, _)| *n);
+
     let mut changes = BTreeSet::new();
-    let (b0, b1) = (old.breaks(), new.breaks());
+    let b0 = old.breaks();
+    let b1: BTreeSet<_> = (new.breaks().into_iter()).map(|(f, t, k, c)| (f, t, k, c.map(canon))).collect();
     for (set, other, now) in [(&b1, &b0, true), (&b0, &b1, false)] {
         for (from, to, kind, component) in set.difference(other) {
-            if here(from) && here(to) && (now || new.relates(from, to, *kind, *component)) {
+            if here(from) && here(to) && (now || new.relates(from, to, *kind, component.map(uncanon))) {
                 changes.insert(Change { from: from.clone(), to: to.clone(), kind: *kind, component: *component, now });
             }
         }
     }
     // Two writers of one field whose order flips, with no break either way: the later one's write stands.
-    let (w0, w1) = (old.writers(), new.writers());
+    let w0 = old.writers();
+    let w1: BTreeSet<_> = (new.writers().into_iter()).map(|(a, b, c)| (a, b, canon(c))).collect();
     for (a, b, c) in &w1 {
         let flipped = w0.contains(&(b.clone(), a.clone(), *c));
         // A dropped chain edge (from, to) leaves `to` first and `from`'s write standing: already a break change.
@@ -270,9 +307,61 @@ pub fn preview(
     }
     hides.sort();
 
-    let pins = (pins.iter().zip(old.order.pins.iter().zip(&new.order.pins)))
-        .filter(|(_, (was, now))| was != now)
-        .map(|(pin, (&was, &now))| PinChange { pin: pin.clone(), was, now })
+    let pins = (pins.iter().zip(&old.order.pins).zip(&at))
+        .map(|((pin, &was), at)| {
+            let now = at.map_or(PinUse::Unused, |j| new.order.pins[j]);
+            PinChange { pin: pin.clone(), was, now, dropped: at.is_none() }
+        })
+        .filter(|c| c.dropped || c.was != c.now)
         .collect();
-    Preview { hides, changes: changes.into_iter().collect(), gone, pins }
+    // The candidate's prev reads with no pins, against those the kept pins left.
+    let mut kept = Vec::new();
+    if let Some(unkept) = unkept {
+        for (i, n) in new.nodes.iter().enumerate().filter(|(i, _)| new.names[*i].0 == candidate.key) {
+            kept.extend(unkept.nodes[i].prev.difference(&n.prev).map(|f| (new.names[i].1.clone(), *f)));
+        }
+    }
+    Preview { hides, changes: changes.into_iter().collect(), gone, pins, kept }
+}
+
+/// The world's pins as the candidate's activation leaves them (pe-world's `rekey_pins`; logic.md 3.5): a pin on one of
+/// the running version's own components moves to the candidate's component of the same name, a field pin keeping its
+/// field's name, and is dropped when the candidate has no such component. In the order they would apply in, with each
+/// given pin's index among them (`None`: dropped).
+fn rekeyed(pins: &[CyclePin], running: Option<&Decl>, candidate: &Decl) -> (Vec<CyclePin>, Vec<Option<usize>>) {
+    let Some(running) = running else { return (pins.to_vec(), (0..pins.len()).map(Some).collect()) };
+    // The script's own components: engine ones (`pe.`) keep their ids across versions.
+    let own = |c: ComponentId| {
+        let i = running.ids.iter().position(|&x| x == c)?;
+        (!running.manifest.components[i].name.starts_with(crate::manifest::ENGINE_PREFIX)).then_some(i)
+    };
+    let mut moved: Vec<(usize, CyclePin)> = Vec::new();
+    for (k, p) in pins.iter().enumerate() {
+        let Some(i) = own(p.component) else {
+            moved.push((k, p.clone()));
+            continue;
+        };
+        let was = &running.manifest.components[i];
+        let Some(j) = candidate.manifest.components.iter().position(|c| c.name == was.name) else { continue };
+        let now = &candidate.manifest.components[j];
+        let name = match &p.field {
+            PinField::All => None,
+            PinField::Field(f) => was.fields.get(*f as usize).map(|f| f.name.clone()),
+            PinField::NoSuch(n) => Some(n.clone()),
+        };
+        let field = match name {
+            None => PinField::All,
+            Some(n) => {
+                now.fields.iter().position(|f| f.name == n).map_or(PinField::NoSuch(n), |f| PinField::Field(f as u32))
+            }
+        };
+        moved.push((k, CyclePin { component: candidate.ids[j], field, ..p.clone() }));
+    }
+    // Stable: within one (script, component, system), the rows keep their field-first order.
+    moved.sort_by(|(_, a), (_, b)| (a.script, a.component, &a.system).cmp(&(b.script, b.component, &b.system)));
+    let mut at = vec![None; pins.len()];
+    for (j, (k, _)) in moved.iter().enumerate() {
+        at[*k] = Some(j);
+    }
+    (moved.into_iter().map(|(_, p)| p).collect(), at)
 }

@@ -197,13 +197,15 @@ pub enum Op {
         row: Option<crate::per_player::FeedValue>,
     },
     /// Pins where a cycle of script reads breaks (logic.md 3.5; pe-world `cycle_pins`): `script`'s system `system`
-    /// reading `component`. `Some(Cut)` cuts a cycle through that read there, `Some(Kept)` keeps it (against a
-    /// script's own `prev`, later), and `None` removes the row. Under the world's edit right, the right to edit the
-    /// script; the script must be one the world has, current or pending.
+    /// reading `component`, or only its field `field` (by name). `Some(Cut)` cuts a cycle through that read there,
+    /// `Some(Kept)` keeps it this step against the script's own `prev`, and `None` removes the row. Under the world's
+    /// edit right, the right to edit the script; the script must be one the world has, current or pending. Op tag 13
+    /// without a field, 16 with one, so edits recorded before field rows decode as they did.
     SetCycleBreak {
         script: crate::script::AssetId,
         system: String,
         component: ComponentId,
+        field: Option<String>,
         pin: Option<crate::cycle_pins::PinRow>,
     },
 }
@@ -545,11 +547,14 @@ impl Transaction {
                     crate::per_player::encode_mode(&mut b, mode);
                     w.raw(&b);
                 }
-                Op::SetCycleBreak { script, system, component, pin } => {
-                    w.u8(13);
+                Op::SetCycleBreak { script, system, component, field, pin } => {
+                    w.u8(if field.is_some() { 16 } else { 13 });
                     w.raw(script);
                     w.text(system);
                     w.u128(component.0);
+                    if let Some(f) = field {
+                        w.text(f);
+                    }
                     w.u8(match pin {
                         None => 0,
                         Some(crate::cycle_pins::PinRow::Cut) => 1,
@@ -863,20 +868,28 @@ impl<'a> R<'a> {
                     let mode = crate::per_player::decode_mode(first, || self.arr())?;
                     Op::SetFieldMode { id, component, field, mode }
                 }
-                13 => {
+                tag @ (13 | 16) => {
                     let script = self.arr()?;
                     let system = self.text(crate::cycle_pins::MAX_SYSTEM_NAME)?;
                     if !crate::cycle_pins::valid_system(&system) {
                         return None;
                     }
                     let component = self.component()?;
+                    let field = match tag {
+                        16 => Some(self.text(crate::cycle_pins::MAX_FIELD_NAME)?)
+                            .filter(|f| crate::cycle_pins::valid_field(f)),
+                        _ => None,
+                    };
+                    if tag == 16 && field.is_none() {
+                        return None;
+                    }
                     let pin = match self.u8()? {
                         0 => None,
                         1 => Some(crate::cycle_pins::PinRow::Cut),
                         2 => Some(crate::cycle_pins::PinRow::Kept),
                         _ => return None,
                     };
-                    Op::SetCycleBreak { script, system, component, pin }
+                    Op::SetCycleBreak { script, system, component, field, pin }
                 }
                 14 => Op::SetFieldIn {
                     id: self.target()?,

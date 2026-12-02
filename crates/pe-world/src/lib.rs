@@ -47,8 +47,8 @@ pub use putback::{PutBack, Read};
 pub use read::{ObjectInfo, Value, WorldSnapshot};
 pub use replica::{GRAVITY, Settings};
 pub use script::{
-    BuildFailure, EngineComponent, LogicReport, ModuleRow, PendingCommit, PerPlayerDrop, RekeyReport, VoidKind,
-    script_component_id,
+    BuildFailure, EngineComponent, LogicReport, ModuleRow, PendingCommit, PerPlayerDrop, PinDrop, RekeyReport,
+    VoidKind, script_component_id,
 };
 pub use tree::{StateDiff, WorldTree};
 pub use world::{

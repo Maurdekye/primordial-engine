@@ -512,13 +512,19 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 }
                 continue;
             }
-            // Where cycles of script reads break (logic.md 3.5): `cycles` lists them, `cut <n> [default]` pins one.
+            // Where cycles of script reads break (logic.md 3.5): `cycles` lists them, `cut <n> [all | default]` pins
+            // or clears one, `keep <n>` keeps one this step.
             if line == "cycles" {
                 pe_app::out!("{}", pe_app::cycles::on_cycles());
                 continue;
             }
-            if let Some(args) = line.strip_prefix("cut").filter(|a| a.is_empty() || a.starts_with(' ')) {
-                match pe_app::cycles::on_cut(args) {
+            let pin_word =
+                |w: &str| line.strip_prefix(w).filter(|a| a.is_empty() || a.starts_with(' ')).map(str::to_owned);
+            if let Some((args, keep)) =
+                pin_word("cut").map(|a| (a, false)).or_else(|| pin_word("keep").map(|a| (a, true)))
+            {
+                let said = if keep { pe_app::cycles::on_keep(&args) } else { pe_app::cycles::on_cut(&args) };
+                match said {
                     Ok(said) => pe_app::out!("{said}"),
                     Err(e) => pe_app::err!("pe-app: {e}"),
                 }

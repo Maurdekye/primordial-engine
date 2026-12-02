@@ -177,7 +177,7 @@ pub fn five_kinds() -> World {
         FeedKey { object: lamp, component: id, field: 1, member: b },
         FeedValue { value: 0.75f32.to_le_bytes().to_vec(), frame: Frame(4), index: 0 },
     );
-    let pin = crate::cycle_pins::PinKey { script: ASSET, component: id, system: "blink".into() };
+    let pin = crate::cycle_pins::PinKey { script: ASSET, component: id, system: "blink".into(), field: None };
     Arc::make_mut(&mut w.cycle_pins).insert(pin, crate::cycle_pins::PinRow::Cut);
     w
 }

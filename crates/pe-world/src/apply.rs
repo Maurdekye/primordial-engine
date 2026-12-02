@@ -749,8 +749,8 @@ impl World {
                 let id = self.live(cx, *id)?;
                 self.op_set_field_mode(cx, id, *component, *field, *mode)
             }
-            Op::SetCycleBreak { script, system, component, pin } => {
-                self.op_set_cycle_break(cx, *script, system, *component, *pin)
+            Op::SetCycleBreak { script, system, component, field, pin } => {
+                self.op_set_cycle_break(cx, *script, system, *component, field.as_deref(), *pin)
             }
             Op::Register { components, modes } => {
                 let (asset, v) = cx.script.ok_or_else(invalid)?;
@@ -944,6 +944,11 @@ impl World {
             // declared modes become its components' component-wide rows.
             let (pp, _) = self.rekey_per_player(&m.components, &new, &p.modes);
             w.apply_per_player_rekey(pp);
+            // The cycle pins move with the components too, so a player's pin outlives the commit (logic.md 3.5).
+            let (pins, _) = self.rekey_pins(&m.components, &new);
+            if *w.cycle_pins != pins {
+                w.cycle_pins = Arc::new(pins);
+            }
             *self = w;
             report = Some(r);
         } else {
@@ -1705,23 +1710,29 @@ impl World {
     }
 
     /// `SetCycleBreak` (logic.md 3.5): one row of the pinned cycle breaks. `Invalid` for a script the world doesn't
-    /// have or a bad system name; `TooLarge` for a new row past [`crate::cycle_pins::MAX_PINS`], the same on every
-    /// machine. The world's edit right is the transaction's. The row isn't noted for the put-back, whose table reads
-    /// can't key a row by name; put-backs are outside M2.
+    /// have, or a bad system or field name; `TooLarge` for a new row past [`crate::cycle_pins::MAX_PINS`], the same on
+    /// every machine. A field the component lacks is kept and reported by the order ("no such field"), not refused.
+    /// The world's edit right is the transaction's. The row isn't noted for the put-back, whose table reads can't key
+    /// a row by name; put-backs are outside M2.
     fn op_set_cycle_break(
         &mut self,
         cx: &mut Cx,
         script: crate::script::AssetId,
         system: &str,
         component: ComponentId,
+        field: Option<&str>,
         pin: Option<crate::cycle_pins::PinRow>,
     ) -> Result<(), Reason> {
-        use crate::cycle_pins::{MAX_PINS, PinKey, valid_system};
+        use crate::cycle_pins::{MAX_PINS, PinKey, valid_field, valid_system};
         // Through `module_of` and `pending_of`, so the put-back sees the module row read (the pin row itself it can't).
-        if !valid_system(system) || (self.module_of(&script).is_none() && self.pending_of(&script).is_none()) {
+        let field_ok = field.is_none_or(valid_field);
+        if !valid_system(system)
+            || !field_ok
+            || (self.module_of(&script).is_none() && self.pending_of(&script).is_none())
+        {
             return Err(invalid());
         }
-        let key = PinKey { script, component, system: system.to_string() };
+        let key = PinKey { script, component, system: system.to_string(), field: field.map(str::to_string) };
         let prior = self.cycle_pins.get(&key).copied();
         if prior == pin {
             return Ok(());
@@ -1734,7 +1745,8 @@ impl World {
             Some(r) => t.insert(key, r),
             None => t.remove(&key),
         };
-        cx.undo.push(Op::SetCycleBreak { script, system: system.to_string(), component, pin: prior });
+        let field = field.map(str::to_string);
+        cx.undo.push(Op::SetCycleBreak { script, system: system.to_string(), component, field, pin: prior });
         Ok(())
     }
 

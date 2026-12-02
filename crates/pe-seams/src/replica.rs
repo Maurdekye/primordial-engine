@@ -944,7 +944,7 @@ pub struct ScriptNotes {
     /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
     pub cycles: Vec<CycleNote>,
     /// What its last live step's order was computed from, for the commit's order preview (logic.md 3.5).
-    pub order: OrderInputs,
+    pub order: std::sync::Arc<OrderInputs>,
 }
 
 /// What a runner's order (logic.md 3.5) is computed from, as plain data: pe-app decodes the manifests again with
@@ -953,10 +953,22 @@ pub struct ScriptNotes {
 pub struct OrderInputs {
     /// The bound scripts, in key order.
     pub scripts: Vec<OrderScript>,
-    /// The world's pins that cut, in key order: (asset, system name, component).
-    pub pins: Vec<([u8; 32], String, u128)>,
+    /// The world's pin rows, in the table's order.
+    pub pins: Vec<OrderPin>,
     /// Active scripts it isn't running (no module, or no bind): left out of the order, so a preview can't check them.
     pub not_running: Vec<[u8; 32]>,
+}
+
+/// One of the world's cycle pin rows in [`OrderInputs`] (pe-world `cycle_pins`, logic.md 3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderPin {
+    pub asset: [u8; 32],
+    pub system: String,
+    pub component: u128,
+    /// One field of the component, by name; `None`: every field the reader reads.
+    pub field: Option<String>,
+    /// `Kept` (this step against the script's own `prev`); otherwise `Cut`.
+    pub kept: bool,
 }
 
 /// One bound script in [`OrderInputs`].
@@ -971,15 +983,31 @@ pub struct OrderScript {
     pub ids: Vec<u128>,
 }
 
-/// One read in the order's cycles, or one pin ([`ScriptNotes::cycles`]). A system is a script's asset and the
-/// system's name; `None` is the physics step.
+/// One read in the order's cycles, one read the script marked `prev`, or one pin ([`ScriptNotes::cycles`]). A system
+/// is a script's asset and the system's name; `None` is the physics step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CycleNote {
     pub reader: Option<([u8; 32], String)>,
-    /// The system that writes what `reader` reads; `None` for the physics step, and for a pin's note.
+    /// The system that writes what `reader` reads; `None` for the physics step, and for a mark's or a pin's note.
     pub writer: Option<([u8; 32], String)>,
     pub component: u128,
+    /// The field read; for a pin's note, the field its row names.
+    pub field: NoteField,
     pub how: CycleHow,
+    /// The pin row that holds the read, by the field it names: for [`CycleHow::Pinned`], [`CycleHow::WithWriter`] and
+    /// [`CycleHow::Kept`].
+    pub row: Option<NoteField>,
+}
+
+/// Which of a component's fields a [`CycleNote`] is about.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NoteField {
+    /// All of it: a read of the whole component, or a pin row naming no field.
+    All,
+    /// One field, by its index in the component's description.
+    Field(u32),
+    /// A pin row's field name that its component's description doesn't have.
+    NoSuch(String),
 }
 
 /// How a [`CycleNote`]'s read stands this step.
@@ -989,13 +1017,29 @@ pub enum CycleHow {
     OnTime,
     /// Read one step late: the default rule (oldest first) cut the cycle here.
     Late,
-    /// Read one step late: the world's pin cut the cycle here.
+    /// Read one step late: the world's pin on this field (or the component) cut the cycle here.
     Pinned,
+    /// Read one step late with a pinned read of another field: the same writer writes both, and the pin took every
+    /// read of that writer (logic.md 3.5).
+    WithWriter,
+    /// Read this step: a kept pin decided this writer.
+    Kept,
+    /// Read one step late by the script's own `prev` mark (or an all-`prev` `reads:` list): a kept pin reads it this
+    /// step.
+    Marked,
+    /// Marked `prev`, but read this step from at least one writer: a cycle through the mark was broken there.
+    MarkedOnTime,
     /// A pin that cuts nothing: its read is on no cycle, or its script or system isn't running.
     PinUnused,
     /// A pin cut only part of its read: a declared stage or another pin kept the reader after at least one writer.
     /// The read's own notes say, writer by writer, whether it is read late or this step.
     PinNotHonoured,
+    /// A kept pin whose read is still one step late: the default rule broke the cycle there.
+    PinKeptLate,
+    /// An earlier pin already decided a writer this one selects (the first row to select a writer decides).
+    PinShadowed,
+    /// The pin names a field its component doesn't have.
+    PinNoSuchField,
 }
 
 /// This machine's late-entry re-runs ([`Replica::rerun_status`], S2 v1.16).

@@ -1753,6 +1753,12 @@ mod lamp {
             assert_eq!(r.script_counts().missing, 0);
             let identity = pe_logic::identity(&Settings::default(), &RunSettings::default());
             assert_eq!(r.runner_identity(), Some(pe_seams::RunnerIdentity(Bytes::from(identity))));
+            // The order's inputs (for the commit's preview) name the lamp, and stay the same shared copy while the
+            // order isn't computed again.
+            let first = r.script_notes().order;
+            assert_eq!(first.scripts.iter().map(|s| s.asset).collect::<Vec<_>>(), [asset()]);
+            r.advance(Frame(31), &mut s);
+            assert!(std::sync::Arc::ptr_eq(&first, &r.script_notes().order), "rebuilt with nothing changed");
         });
     }
 
