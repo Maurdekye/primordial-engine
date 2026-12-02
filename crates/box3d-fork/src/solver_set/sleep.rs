@@ -12,6 +12,17 @@ use crate::world::World;
 /// Move a sleeping island (bodies, contacts, joints) from the awake set into a
 /// new sleeping solver set. (b3TrySleepIsland)
 pub fn try_sleep_island(world: &mut World, island_id: i32) {
+    move_island_out(world, island_id, false);
+}
+
+/// The step mask (re-solve step 4): move an awake island out of the step as sleep does, but unconditionally (a pending split
+/// stays pending) and without marking its bodies' move events asleep. Returns the new set's index. The caller keeps
+/// what sleep discards (`crate::park`).
+pub(crate) fn park_island(world: &mut World, island_id: i32) -> i32 {
+    move_island_out(world, island_id, true)
+}
+
+fn move_island_out(world: &mut World, island_id: i32, park: bool) -> i32 {
     use crate::constants::GRAPH_COLOR_COUNT;
     use crate::constraint_graph::OVERFLOW_INDEX;
     use crate::contact::contact_flags;
@@ -19,10 +30,11 @@ pub fn try_sleep_island(world: &mut World, island_id: i32) {
     debug_assert!(world.islands[island_id as usize].set_index == AWAKE_SET);
 
     // Cannot put an island to sleep while it has a pending split and more than one body.
-    if world.islands[island_id as usize].constraint_remove_count > 0
+    if !park
+        && world.islands[island_id as usize].constraint_remove_count > 0
         && world.islands[island_id as usize].bodies.len() > 1
     {
-        return;
+        return NULL_INDEX;
     }
 
     // island is sleeping
@@ -70,7 +82,7 @@ pub fn try_sleep_island(world: &mut World, island_id: i32) {
             // Update the body move event to indicate this body fell asleep
             // It could happen the body is forced asleep before it ever moves.
             let body_move_index = world.bodies[body_id as usize].body_move_index;
-            if body_move_index != NULL_INDEX {
+            if body_move_index != NULL_INDEX && !park {
                 let move_event = &mut world.body_move_events[body_move_index as usize];
                 debug_assert!(move_event.body_id.index1 - 1 == body_id);
                 debug_assert!(
@@ -339,4 +351,5 @@ pub fn try_sleep_island(world: &mut World, island_id: i32) {
     }
 
     world.validate_solver_sets();
+    sleep_set_id
 }

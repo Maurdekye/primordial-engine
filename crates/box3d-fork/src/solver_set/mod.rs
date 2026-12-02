@@ -9,8 +9,10 @@ mod transfer;
 mod wake;
 
 pub use sleep::try_sleep_island;
+pub(crate) use sleep::park_island;
 pub use transfer::{merge_solver_sets, transfer_body, transfer_joint};
 pub use wake::wake_solver_set;
+pub(crate) use wake::unpark_solver_set;
 
 use crate::body::{BodySim, BodyState};
 use crate::core::NULL_INDEX;

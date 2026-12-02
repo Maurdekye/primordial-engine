@@ -125,6 +125,7 @@ impl PhysicsWorld {
 
     /// Every group's id-free digest at this frame, in key order. O(world).
     pub fn group_digests(&self) -> Result<Vec<GroupDigest>, PhysicsError> {
+        self.not_parked()?;
         Ok(Self::digests_of(&self.id_free_encoding(&[])?).0)
     }
 
@@ -137,6 +138,7 @@ impl PhysicsWorld {
     /// The domain's id-free physics hash: [`compose_physics_hash`] of [`Self::shared_digest`] and
     /// [`Self::group_digests`].
     pub fn physics_hash(&self) -> Result<Digest, PhysicsError> {
+        self.not_parked()?;
         self.physics_hash_without(&[])
     }
 

@@ -548,7 +548,7 @@ pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (
 
 /// Sets a contact's bodies' bits in `color` as `add_contact_to_graph` does when it picks that colour: both bodies for
 /// a contact between two dynamic bodies, the dynamic one otherwise, none in the overflow colour.
-fn set_contact_bits(world: &mut World, contact_id: i32, color: i32) {
+pub(crate) fn set_contact_bits(world: &mut World, contact_id: i32, color: i32) {
     if color == crate::constraint_graph::OVERFLOW_INDEX {
         return;
     }

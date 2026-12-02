@@ -133,6 +133,18 @@ fn gather_moved_siblings(tree: &DynamicTree, pair_indices: &mut Vec<i32>) -> usi
 /// The shape pair gauntlet. Everything here is a property of the pair, not of a compound
 /// child, so a compound runs it once for the whole pair. (static b3ShouldCreatePair)
 fn should_create_pair(world: &World, shape_id_a: i32, shape_id_b: i32) -> bool {
+    if !passes_pair_gauntlet(world, shape_id_a, shape_id_b) {
+        return false;
+    }
+    // The step mask (re-solve step 4): a parked body pairs with nothing until it is put back. Checked last, so the
+    // ghost check (`crate::park`) reports exactly the pairs the unmasked world would make.
+    let (body_id_a, body_id_b) = (world.shapes[shape_id_a as usize].body_id, world.shapes[shape_id_b as usize].body_id);
+    !(world.park.is_some() && (crate::park::is_parked(world, body_id_a) || crate::park::is_parked(world, body_id_b)))
+}
+
+/// The gauntlet without the step mask's parked check: same body, sensors, the shape filter, a joint's override, the
+/// custom filter.
+pub(crate) fn passes_pair_gauntlet(world: &World, shape_id_a: i32, shape_id_b: i32) -> bool {
     let shape_a = &world.shapes[shape_id_a as usize];
     let shape_b = &world.shapes[shape_id_b as usize];
 
@@ -604,6 +616,8 @@ fn enqueue_tree_update(world: &mut World) {
 /// Find new proxy pairs and create contacts in sorted pair-key order.
 /// (b3UpdateBroadPhasePairs — serial)
 pub fn update_broad_phase_pairs(world: &mut World) {
+    // The step mask: the pairs the unmasked world would make with parked bodies, reported, never made.
+    crate::park::check_ghosts(world);
     {
         let bp = &world.broad_phase;
         let mut need_update = bp.trees[BodyType::Static as usize].has_tree_moved();

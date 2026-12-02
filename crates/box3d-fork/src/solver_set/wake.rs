@@ -16,7 +16,34 @@ use crate::world::World;
 ///
 /// This handles contact types 1 and 3. Type 2 doesn't need any action.
 pub fn wake_solver_set(world: &mut World, set_index: i32) {
+    // The step mask: a parked set is woken only by unpark (`unpark_solver_set`). A closed keep set and the pair
+    // gauntlet leave no other path (link_contact, enable_sleep), so this is a belt.
+    debug_assert!(
+        world.park.as_deref().is_none_or(|p| !p.is_parked_set(set_index)),
+        "set {set_index} is parked: only unpark wakes it"
+    );
+    wake_set(world, set_index, None);
+}
+
+/// The step mask (re-solve step 4): wake a parked set with each touching contact and joint put back in the colour it had when
+/// parked (`colors`: contact ids, then joint ids, with their colours), not given a new one. Under the canonical rules
+/// a constraint's colour is content, and the parked bodies' colour bits were all cleared, so each one is free.
+pub(crate) fn unpark_solver_set(world: &mut World, set_index: i32, colors: &(Vec<(i32, i32)>, Vec<(i32, i32)>)) {
+    wake_set(world, set_index, Some(colors));
+}
+
+fn wake_set(world: &mut World, set_index: i32, colors: Option<&(Vec<(i32, i32)>, Vec<(i32, i32)>)>) {
     use crate::body::IDENTITY_BODY_STATE;
+    // The saved colours by contact id and by joint id (NULL_INDEX: none saved).
+    let table = |pairs: &[(i32, i32)], len: usize| {
+        let mut t = vec![NULL_INDEX; len];
+        for &(id, color) in pairs {
+            t[id as usize] = color;
+        }
+        t
+    };
+    let contact_colors = colors.map(|c| table(&c.0, world.contacts.len()));
+    let joint_colors = colors.map(|c| table(&c.1, world.joints.len()));
     use crate::constraint_graph::{add_contact_to_graph, add_joint_to_graph};
     use crate::contact::contact_flags;
 
@@ -136,6 +163,7 @@ pub fn wake_solver_set(world: &mut World, set_index: i32) {
             // Re-solve spike: a woken island's contacts enter the graph by shape pair, not in its link order.
             order.sort_by_key(|&id| crate::contact::collide::canonical_contact_order_key(world, id));
         }
+        let saved = |id: i32| contact_colors.as_ref().map(|t| t[id as usize]).filter(|&c| c != NULL_INDEX);
         for contact_id in order {
             debug_assert!(
                 (world.contacts[contact_id as usize].flags & contact_flags::TOUCHING) != 0
@@ -144,7 +172,13 @@ pub fn wake_solver_set(world: &mut World, set_index: i32) {
                 (world.contacts[contact_id as usize].flags & contact_flags::SIM_TOUCHING) != 0
             );
             debug_assert!(world.contacts[contact_id as usize].set_index == set_index);
-            add_contact_to_graph(world, contact_id);
+            match saved(contact_id) {
+                Some(color) => {
+                    crate::group::set_contact_bits(world, contact_id, color);
+                    crate::constraint_graph::place_contact_in_color(world, contact_id, color);
+                }
+                None => add_contact_to_graph(world, contact_id),
+            }
             world.contacts[contact_id as usize].set_index = AWAKE_SET;
         }
     }
@@ -163,7 +197,10 @@ pub fn wake_solver_set(world: &mut World, set_index: i32) {
         for joint_sim in sims {
             let joint_id = joint_sim.joint_id;
             debug_assert!(world.joints[joint_id as usize].set_index == set_index);
-            add_joint_to_graph(world, joint_sim, joint_id);
+            match joint_colors.as_ref().map(|t| t[joint_id as usize]).filter(|&c| c != NULL_INDEX) {
+                Some(color) => crate::constraint_graph::place_joint_in_color(world, joint_sim, joint_id, color),
+                None => add_joint_to_graph(world, joint_sim, joint_id),
+            }
             world.joints[joint_id as usize].set_index = AWAKE_SET;
         }
     }

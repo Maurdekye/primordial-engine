@@ -473,6 +473,9 @@ pub(super) struct SweptPass {
     /// The step's impacts that were hard enough to report, in the order they were answered ([`finish`]).
     hits: Vec<ContactHitEvent>,
     bridge_reads: Vec<(i32, i32)>,
+    /// The step mask: (kept mover's body, parked body) for each parked shape a search's box met in the ghost tree and
+    /// that passes the candidate's filters (`crate::park`'s would-links, [`crate::park::WouldKind::Swept`]).
+    ghost_reads: Vec<(i32, i32)>,
     counters: SweptCounters,
 }
 
@@ -498,6 +501,7 @@ impl SweptPass {
             hit_threshold: world.hit_event_threshold,
             hits: Vec::new(),
             bridge_reads: Vec::new(),
+            ghost_reads: Vec::new(),
             counters: SweptCounters::default(),
             left: 0,
         }
@@ -713,6 +717,30 @@ impl SweptPass {
         }
 
         let body_id = self.movers[m].body_id;
+        // The step mask: the parked shapes the unmasked search would have found, as would-links, never as candidates.
+        if world.park.is_some() {
+            for other in crate::park::ghost_shapes(world, wide, DEFAULT_MASK_BITS) {
+                let other_body = world.shapes[other as usize].body_id;
+                let shape = &world.shapes[other as usize];
+                let mesh = matches!(shape.geometry, ShapeGeometry::Mesh { .. });
+                let dynamic = world.bodies[body_id as usize].type_ == BodyType::Dynamic
+                    || world.bodies[other_body as usize].type_ == BodyType::Dynamic;
+                let mut own = world.bodies[body_id as usize].head_shape_id;
+                while own != NULL_INDEX {
+                    let s = &world.shapes[own as usize];
+                    if s.sensor_index == NULL_INDEX
+                        && convex(s)
+                        && (convex(shape) || mesh)
+                        && dynamic
+                        && crate::broad_phase::passes_pair_gauntlet(world, own, other)
+                    {
+                        self.ghost_reads.push((body_id, other_body));
+                        break;
+                    }
+                    own = s.next_shape_id;
+                }
+            }
+        }
         let mut shape_id = world.bodies[body_id as usize].head_shape_id;
         while shape_id != NULL_INDEX {
             let own = &world.shapes[shape_id as usize];
@@ -1860,6 +1888,7 @@ impl SweptPass {
 /// pending velocity once, before the step publishes.
 pub(super) fn finish(world: &mut World, pass: &SweptPass) {
     crate::coupling::note_sweep_reads(world, &pass.bridge_reads);
+    crate::park::note_swept_ghosts(world, &pass.ghost_reads);
     for p in &pass.pending {
         let body_id = p.body_id;
         if world.bodies[body_id as usize].id == NULL_INDEX {

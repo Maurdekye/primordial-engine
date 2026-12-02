@@ -284,6 +284,8 @@ pub struct World {
     /// Re-solve spike (not in the image): contacts enter the constraint graph in an order that depends only on their
     /// shapes, never on contact ids, so a contact's colour doesn't depend on unrelated contacts' history.
     pub canonical_contact_order: bool,
+    /// The step mask (re-solve step 4): the parked bodies' keep (`crate::park`), while some are parked. Not in the image.
+    pub park: Option<Box<crate::park::Park>>,
 
     /// Re-solve step 4 (not in the image): the coupling log, when on ([`crate::coupling`]).
     pub couplings: Option<Box<crate::coupling::CouplingLog>>,
@@ -511,6 +513,7 @@ impl World {
             step_index: 0,
             split_island_id: NULL_INDEX,
             canonical_contact_order: false,
+            park: None,
             couplings: None,
             gravity: def.gravity,
             hit_event_threshold: def.hit_event_threshold,

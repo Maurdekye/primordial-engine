@@ -38,6 +38,7 @@ mod grouped;
 mod groups_digest;
 mod idfree;
 mod image;
+mod mask;
 mod mesh;
 mod player;
 mod selftest;
@@ -59,6 +60,7 @@ pub use grouped::{GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, Re
 pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
 pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};
+pub use mask::{InPlace, WouldKind, WouldLink};
 pub use mesh::{Mesh, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};

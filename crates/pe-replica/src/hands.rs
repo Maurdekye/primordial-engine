@@ -371,6 +371,9 @@ fn sync_with(
                 bodies.binary_search(id).is_err()
                     && !physical_hands.iter().any(|h| h.hand == *id)
                     && !physics.is_player(*id)
+                    // L4's in-place replay: a parked body (another member's hand outside the reach) is the live
+                    // world's at p, never stale.
+                    && !physics.is_parked(*id)
             })
             .collect()
     };

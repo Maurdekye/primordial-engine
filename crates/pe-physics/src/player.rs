@@ -55,6 +55,7 @@ use box3d_rust::math_functions::{
     rotate_vector, sub, sub_pos,
 };
 use box3d_rust::mover::{clip_vector, solve_planes};
+use box3d_rust::park::WouldKind;
 use box3d_rust::shape::{CanonicalKey, create_capsule_shape, shape_get_body, shape_get_hull, shape_get_type};
 use box3d_rust::types::{BodyType, QueryFilter, default_body_def, default_query_filter, default_shape_def};
 use box3d_rust::world::{World, world_cast_mover, world_cast_shape, world_collide_mover, world_overlap_shape};
@@ -523,6 +524,8 @@ impl PhysicsWorld {
         params: &PlayerParams,
         dt: f32,
     ) -> Result<Pose, PhysicsError> {
+        // The step mask: a parked player isn't moved, and keeps its ground.
+        self.writable(id)?;
         // A refused move stands on nothing: no earlier move's ground outlives it (@design-reviewer's L1, so a live run
         // and its replay after a restore report the same).
         self.grounds.remove(&id);
@@ -559,7 +562,16 @@ impl PhysicsWorld {
         let level_steep = want.grounded || v.y > 0.0;
         let (mut end, mut planes) = self.slide(start, delta, params, &solid, level_steep);
         let (apart, near) = self.apart(id, start, end, params);
-        let reads = self.couplings_on().then(|| move_area(start, delta, end, apart, params, params.snap + fall));
+        let area = (self.couplings_on() || self.world.park.is_some())
+            .then(|| move_area(start, delta, end, apart, params, params.snap + fall));
+        // The step mask: the parked bodies this move's queries would have seen, as would-links (box3d-fork park.rs).
+        if let Some(area) = area
+            && self.world.park.is_some()
+        {
+            let mask = player_query_filter().mask_bits;
+            box3d_rust::park::note_ghost_reads(&mut self.world, body.index1 - 1, area, mask, WouldKind::Mover);
+        }
+        let reads = area.filter(|_| self.couplings_on());
         if apart != VEC3_ZERO {
             (end, planes) = self.slide(end, apart, params, &solid, level_steep);
         }

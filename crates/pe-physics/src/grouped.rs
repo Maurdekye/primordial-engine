@@ -143,6 +143,7 @@ impl PhysicsWorld {
     /// through, unstepped, since `prev` was saved (and were asleep then). Every other group is saved afresh.
     pub fn save_grouped(&mut self, prev: Option<&GroupedImage>) -> Result<(GroupedImage, GroupedCounts), PhysicsError> {
         self.usable()?;
+        self.not_parked()?;
         let written = self.take_written();
         let mut moving: Vec<ObjectId> = self
             .bodies
@@ -168,6 +169,8 @@ impl PhysicsWorld {
         let mut moving: Vec<ObjectId> = if bound.is_empty() { Vec::new() } else { self.group_of(&bound, false)?.0 };
         moving.retain(|m| self.world.bodies[(self.bodies[m].index1 - 1) as usize].set_index != STATIC_SET);
         moving.sort();
+        // During a masked replay the reach is unparked and saved; a parked body is out of its place.
+        self.none_parked(&moving)?;
         let written = self.take_written();
         let saved = self.save_groups_of(&moving, &written, prev);
         // The marks of the bodies not saved stay (the reach's own were taken).
@@ -263,6 +266,9 @@ then {}",
         let mut all: BTreeSet<ObjectId> = groups.iter().flat_map(|g| g.objects.iter().copied()).collect();
         all.extend(gone.iter().copied());
         let live: Vec<ObjectId> = all.iter().copied().filter(|m| self.bodies.contains_key(m)).collect();
+        // A parked body (the step mask) is out of its place and can't be removed: unpark it first (L4's joiner,
+        // `unpark_bodies`). The rest may stay parked: an L4 rewind restores the grown reach at a common step g.
+        self.none_parked(&live)?;
         if !live.is_empty() {
             let (closure, _) = self.group_of(&live, false)?;
             if closure.iter().any(|m| !all.contains(m)) {
@@ -310,6 +316,7 @@ then {}",
     /// to ids: by the id-free hash ([`PhysicsWorld::physics_hash`]).
     pub fn reassemble(&mut self, image: &GroupedImage) -> Result<(), PhysicsError> {
         self.usable()?;
+        self.not_parked()?;
         if image.statics_gen != self.statics_gen {
             return Err(PhysicsError::InvalidValue("the static bodies changed since the grouped image"));
         }

@@ -435,6 +435,7 @@ impl PhysicsWorld {
     /// Refused while poisoned: a half-restored world must not enter the ring (review P22R-4).
     pub fn save_image(&mut self) -> Result<WorldImage, PhysicsError> {
         self.usable()?;
+        self.not_parked()?;
         let mut buf = RecBuffer::new();
         serialize_world(&self.world, &mut buf, &mut self.images.registry);
         Ok(self.image_with(buf.data, Some(self.images.id)))
@@ -467,6 +468,7 @@ impl PhysicsWorld {
         if self.world.locked {
             return Err(PhysicsError::Locked);
         }
+        self.not_parked()?;
         if image.registry.is_some_and(|r| r != self.images.id) {
             return Err(PhysicsError::BadImage(
                 "image saved against another geometry registry (another world's, or before compact_images)",
@@ -579,6 +581,7 @@ impl PhysicsWorld {
     /// The physics state for a joining peer (see [`Transfer`]). Refused while poisoned.
     pub fn save_transfer(&self) -> Result<Transfer, PhysicsError> {
         self.usable()?;
+        self.not_parked()?;
         Ok(self.transfer())
     }
 

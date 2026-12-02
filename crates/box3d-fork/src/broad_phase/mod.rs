@@ -8,6 +8,7 @@
 mod pairs;
 
 pub use pairs::update_broad_phase_pairs;
+pub(crate) use pairs::passes_pair_gauntlet;
 
 use crate::dynamic_tree::DynamicTree;
 use crate::math_functions::{aabb_overlaps, max_int, Aabb};

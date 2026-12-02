@@ -663,6 +663,7 @@ impl PhysicsWorld {
     /// Destroy `id`'s body and the joints attached to it.
     pub fn remove_body(&mut self, id: ObjectId) -> Result<(), PhysicsError> {
         self.usable()?;
+        self.writable(id)?;
         let body = self.bodies.remove(&id).ok_or(PhysicsError::NotBound(id))?;
         self.bodies_gen = fresh_gen();
         self.wrote(id);
@@ -844,6 +845,7 @@ impl PhysicsWorld {
     /// Apply a push to `id`, waking it. Forces and torques last for the next step only.
     pub fn push(&mut self, id: ObjectId, push: Push) -> Result<(), PhysicsError> {
         self.usable()?;
+        self.writable(id)?;
         let body = self.body(id)?;
         self.wrote(id);
         let w = &mut self.world;
@@ -907,6 +909,7 @@ impl PhysicsWorld {
     /// A bound kinematic or dynamic body, for a setter.
     fn moving_body(&self, id: ObjectId) -> Result<BodyId, PhysicsError> {
         self.usable()?;
+        self.writable(id)?;
         let body = self.body(id)?;
         if body_get_type(&self.world, body) == BodyType::Static {
             return Err(PhysicsError::InvalidValue("a static body cannot be moved"));
@@ -1020,6 +1023,9 @@ impl PhysicsWorld {
     fn joint_ends(&mut self, a: Option<ObjectId>, b: Option<ObjectId>) -> Result<(BodyId, BodyId), PhysicsError> {
         if a.is_some() && a == b {
             return Err(PhysicsError::SameBody);
+        }
+        for &o in a.iter().chain(b.iter()) {
+            self.writable(o)?;
         }
         let bound_a = a.map(|a| self.body(a)).transpose()?;
         let bound_b = b.map(|b| self.body(b)).transpose()?;
@@ -1507,6 +1513,7 @@ impl PhysicsWorld {
     /// sim store's hash. It does not cover sleep timers, contact caches, warm starts, islands or
     /// the settings; [`Self::check_hash`] covers the whole state. Refused while poisoned.
     pub fn state_hash(&self) -> Result<u64, PhysicsError> {
+        self.not_parked()?;
         let mut h = pe_core::hash::Hasher::new(0);
         h.write_u64(self.box3d_hash()?);
         h.write_u64(self.bodies.len() as u64);
