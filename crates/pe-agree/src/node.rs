@@ -325,7 +325,10 @@ impl NodeConfig {
         // v18: no new setting, but no entry is late (S3 v1.20, v0.1.3 P2-1): a pending entry is final at its stamp
         // where builds before it voided it as `Late`, and a merge's expiry is judged at the cut's frame.
         // v19: no new setting, but members announce their chains' heads (Wire::Heads, v0.1.3 P2-3), a wire change.
-        let mut h = Hasher::new("pe.agree.consensus.v19");
+        // v20: no new setting (pending_s and min_pending renamed backlog_s and min_backlog, same values), but
+        // admission never refuses or drops a signed entry (v0.1.3 P2-2): a flood waits within the author's allowance
+        // and is shed as holes past it, never refused as a fault.
+        let mut h = Hasher::new("pe.agree.consensus.v20");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(backlog_s.to_bits());

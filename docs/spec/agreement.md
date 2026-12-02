@@ -133,6 +133,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     - **Known limits.** (i) In a shed hole, an entry held only by its author is lost if that author leaves first
       (only past the honest bound). (ii) v0.1.3 has no kick: a flooder stuck past its allowance leaves a hole in its
       chain, and P2-6's join guard holds joins on it until the session restarts without it.
+    - **The consensus hash is v20:** no new setting (`pending_s` and `min_pending` are renamed `backlog_s` and
+      `min_backlog`, with the same values), but what counts as a fault between members changes: a flood is never
+      refused as `RateExceeded`, and nothing past a sender's check limit is dropped unchecked, so builds before and
+      after it would judge each other's floods differently.
   - **The budget delays a valid entry but never loses it** (before v0.1.3 P2-2; superseded by the bullet above) (coordinator, on @fable-reviewer's; @design-reviewer's Low 1). Before, a refused entry left a hole in its author's chain
     that nothing fetched back: at 120 Hz a 3 s stall's flush (720 entries into a burst of 240) cut the member off for
     good. Now:
