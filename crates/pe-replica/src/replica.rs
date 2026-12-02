@@ -2825,10 +2825,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Some(heads.into_values().collect())
     }
 
-    /// (M2 F1) Record the live state's absolute heads at signature frame `at`, the frame it just stepped into.
-    fn record_sig_heads(&mut self, at: Frame) {
+    /// (M2 F1) Record the live state's absolute heads at signature frame `at`, the frame it just stepped into, with its
+    /// root there where one was taken of a canonical state.
+    fn record_sig_heads(&mut self, at: Frame, root: Option<Hash>) {
         let Some(heads) = self.absolute_heads(&self.vector) else { return };
-        self.sig_heads.insert(at, SigState { heads, root: None });
+        self.sig_heads.insert(at, SigState { heads, root });
         while self.sig_heads.len() > SIG_HEADS_KEPT {
             self.sig_heads.pop_first();
         }
@@ -2857,9 +2858,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// 3. if its digest changed since and it is settled, at every multiple of N, or only at multiples of 10 x N when
     ///    more than 10 such frames are due at once (a silent member's return).
     ///
-    /// Its root comes from the re-run's copy where one passed it, otherwise from [`Self::root_of_set`]: at most one of
-    /// those per call, so the re-steps stay off the frame's critical path (@fable-reviewer's condition 3). A frame whose
-    /// root can't be had is left for a later call. What is returned counts as signed.
+    /// Its root is the one recorded with its heads: taken by the live step that recorded them, or by the re-run's copy
+    /// that passed the frame. Where none was (a root owed under E3, or a previewed state), it is the owed keyframe's
+    /// ([`Self::grid_root`]) when no preview reaches the frame, else [`Self::root_of_set`]'s re-step from an unflagged
+    /// base: at most one of those per call, so the re-steps stay off the frame's critical path (@fable-reviewer's
+    /// condition 3). A frame whose root can't be had is left for a later call: a later re-step through it records it
+    /// again. What is returned counts as signed.
     pub fn sig_points(
         &mut self,
         window_low: Frame,
@@ -2873,7 +2877,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .filter(|(f, s)| self.sig_signed.get(f).is_some_and(|d| *d != digest_of(&s.heads)))
             .map(|(f, _)| *f)
             .collect();
-        let settled_changed = changed.iter().filter(|f| settled(**f)).count();
+        let settled_changed: Vec<Frame> = changed.iter().copied().filter(|f| settled(*f)).collect();
+        if settled_changed.len() > 10 {
+            // More than 10 became due at once (a silent member's return): only the multiples of 10 x N are signed, and
+            // the others count as covered, so they don't come due one by one after.
+            for f in settled_changed.iter().filter(|f| !f.0.is_multiple_of(10 * n)) {
+                if let Some(state) = self.sig_heads.get(f) {
+                    self.sig_signed.insert(*f, digest_of(&state.heads));
+                }
+            }
+        }
+        let changed: BTreeSet<Frame> = changed
+            .into_iter()
+            .filter(|f| self.sig_signed.get(f) != self.sig_heads.get(f).map(|s| digest_of(&s.heads)).as_ref())
+            .collect();
         let due: Vec<Frame> = (self.sig_heads.range(..window_low))
             .map(|(f, _)| *f)
             .filter(|f| {
@@ -2881,7 +2898,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 match self.sig_signed.get(f) {
                     None => true,
                     Some(_) if !changed.contains(f) => false,
-                    Some(_) => tenth || (settled(*f) && settled_changed <= 10),
+                    Some(_) => tenth || settled(*f),
                 }
             })
             .collect();
@@ -2898,7 +2915,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 None if restepped => continue,
                 None => {
                     restepped = true;
-                    match self.root_of_set(f, &heads, source) {
+                    let owed = (!self.preview_at_or_below(f)).then(|| self.grid_root(f)).flatten();
+                    match owed.map_or_else(|| self.root_of_set(f, &heads, source), Ok) {
                         Ok(root) => root,
                         Err(_) => continue,
                     }
@@ -3380,9 +3398,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let next = Frame(f.0 + 1);
         self.vector.fold_frame(f, heads);
         self.frame = next;
-        if live && next.0.is_multiple_of(self.config.sig_every.max(1)) {
-            self.record_sig_heads(next);
-        }
         // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step of an unscripted world takes no root on the
         // grid. A later rewind would likely replace it, and only a vote or finalize asks for it (`my_root`), which then
         // roots the cut from the keyframe saved here, kept until then (`Ring::owe`). A root's row write is a function
@@ -3405,6 +3420,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             [stage.root_rows, stage.root_write, stage.root_hash] = self.root_split;
             root
         });
+        // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state, unless it is
+        // owed (E3) or the state is a preview's (C4, a late pose's), which no cut's root may come from.
+        if live && next.0.is_multiple_of(self.config.sig_every.max(1)) {
+            let root = root.filter(|_| !self.preview_at_or_below(next));
+            self.record_sig_heads(next, root);
+        }
         if !live {
             self.scratch_events.insert(f, events);
             self.scratch_acts.insert(f, acts);

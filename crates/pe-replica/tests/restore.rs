@@ -410,6 +410,18 @@ fn small_pit(
     horizon: Option<u64>,
     held: Option<u64>,
 ) -> (ReplicaImpl<PeWorld>, Source, Option<SignedEntry>) {
+    small_pit_signing(to, every, window, horizon, held, 120)
+}
+
+/// [`small_pit`], with frame signatures every `sig_every` frames (M2 F1).
+fn small_pit_signing(
+    to: u64,
+    every: u64,
+    window: u64,
+    horizon: Option<u64>,
+    held: Option<u64>,
+    sig_every: u64,
+) -> (ReplicaImpl<PeWorld>, Source, Option<SignedEntry>) {
     let keys = keys();
     let session = Session {
         seed: 11,
@@ -427,6 +439,7 @@ fn small_pit(
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
     config.cut_every = K;
     config.kept = KeptPolicy { every, window, max_bytes: usize::MAX };
+    config.sig_every = sig_every;
     let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
     (live, s, late)
 }
@@ -2007,4 +2020,70 @@ fn a_root_s_physics_global_is_the_id_free_physics_hash() {
     let global = live.world().world().physics_global();
     assert_eq!(global, Hash(live.physics().physics_hash().expect("hashed")), "the id-free hash");
     assert_ne!(global, Hash(live.physics().check_hash().expect("hashed").0), "not the whole image's");
+}
+
+/// M2 F1, design note 2.3's signing rules 2 and 3 over a real re-run (signatures every 8 frames, so 10 x N = 80): the
+/// frames signed below `sign_below` before a late push stamped 60 arrives; after the swap, which of them are signed
+/// again (their digest changed), with `settled` saying whether they lie below the horizon. Each re-signed root is the
+/// oracle's at that frame.
+fn re_signed_after_a_re_run(sign_below: u64, settled: bool) -> Vec<u64> {
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), K);
+    // As pe-agree holds them (rule 1: an entry applies only with every earlier one of its chain), the late push's
+    // author's later pushes wait above the hole, and arrive with it.
+    let late = late.expect("held back");
+    let above = |e: &SignedEntry| e.entry.chain == late.entry.chain && e.entry.seq > late.entry.seq;
+    let mut held: Vec<SignedEntry> = s.entries.values().flatten().filter(|e| above(e)).cloned().collect();
+    s.entries.values_mut().for_each(|es| es.retain(|e| !above(e)));
+    held.push(late);
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let mut signed = BTreeMap::new();
+    loop {
+        let points = live.sig_points(Frame(sign_below), None, 100, &s);
+        if points.is_empty() {
+            break;
+        }
+        signed.extend(points.iter().map(|p| (p.frame.0, p.digest)));
+    }
+    let expected: Vec<u64> = (1..sign_below.div_ceil(K)).map(|i| i * K).collect();
+    assert_eq!(signed.keys().copied().collect::<Vec<_>>(), expected, "every frame below {sign_below}, once");
+    held.into_iter().for_each(|e| s.add(e));
+    let mut present = 160;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().swaps, 1);
+    let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, K);
+    oracle.advance(Frame(present), &mut all);
+    let horizon = settled.then_some(Frame(present));
+    let mut again = Vec::new();
+    loop {
+        let points = live.sig_points(Frame(present - 2), horizon, 100, &s);
+        if points.is_empty() {
+            break;
+        }
+        for p in points {
+            if let Some(before) = signed.get(&p.frame.0) {
+                assert_ne!(*before, p.digest, "{:?} is signed again only with a new digest", p.frame);
+                assert_eq!(Some(p.root), oracle.grid_root(p.frame), "the copy's root at {:?} is the oracle's", p.frame);
+                again.push(p.frame.0);
+            }
+        }
+    }
+    again
+}
+
+// Rule 2: after a re-run, a changed frame that isn't settled is signed again only at multiples of 10 x N.
+#[test]
+fn after_a_re_run_only_every_tenth_signature_frame_is_signed_again() {
+    assert_eq!(re_signed_after_a_re_run(100, false), vec![80]);
+}
+
+// Rule 3: once settled, every changed frame is signed again; but when more than 10 are due at once, only the
+// multiples of 10 x N.
+#[test]
+fn settled_frames_are_signed_again_unless_more_than_ten_are_due() {
+    assert_eq!(re_signed_after_a_re_run(100, true), vec![64, 72, 80, 88, 96]);
+    assert_eq!(re_signed_after_a_re_run(150, true), vec![80]);
 }
