@@ -6782,6 +6782,9 @@ pub(crate) mod tests {
         /// Member 0's left hand closes on the highest ball at frame 93 and lifts it 5 mm a frame from frame 104 to
         /// 160, through the split (the fault fires at 121), its step-1 replay and the repair; it holds it to the end.
         hold: bool,
+        /// Member 1's frame at this fixed cost ([`Budget::with_fixed_cost`]), so its catch-up after the repair spans
+        /// ticks whatever the machine and the build profile; `None` measures.
+        slow_ns: Option<u64>,
     }
 
     /// The fault's ball's radius in `view`, if it is drawn as a sphere.
@@ -6855,7 +6858,11 @@ pub(crate) mod tests {
             let events = Arc::new(std::sync::Mutex::new(Vec::new()));
             let cut_log = crate::cutlog::test_util::Shared::default();
             let log = crate::cutlog::CutLog::to_writer(Box::new(cut_log.clone()), HostTime(0)).expect("a cut log");
-            let mut sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot.clone(), Budget::new(RATE))
+            let budget = match case.slow_ns.filter(|_| i == 1) {
+                Some(ns) => Budget::new(RATE).with_fixed_cost(Duration::from_nanos(ns)),
+                None => Budget::new(RATE),
+            };
+            let mut sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot.clone(), budget)
                 .with_local(me, keys.nonce(i, 0), hands)
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_event_log(events.clone())
@@ -7061,11 +7068,13 @@ pub(crate) mod tests {
 
     /// S3 v1.22 (@fable-reviewer's M2 on P2-3): no entry of a member is stamped below the highest frame it passed to
     /// agreement's `stepped`, the next-stamp frame its announcements promise, through member 1's rung-2 repair, which
-    /// puts its replica's frame back.
+    /// puts its replica's frame back. Member 1 runs at a fixed 2 ms a frame, so its catch-up after the repair spans
+    /// ticks: on the re-run stack a release build caught up within one tick, and the replica was never seen below its
+    /// floor (@integrator-1's batch B run, Linux and Windows).
     #[test]
     fn no_own_entry_is_stamped_below_the_stepped_floor_through_a_rung_2_repair() {
         let fault = crate::fault::Fault::new(Frame(121));
-        let (sides, _) = fault_run(&fault, None);
+        let (sides, _) = fault_run_with(&fault, None, FaultCase { slow_ns: Some(2_000_000), ..FaultCase::default() });
         for (i, s) in sides.iter().enumerate() {
             let (checked, below, back) = &s.floor;
             println!(
