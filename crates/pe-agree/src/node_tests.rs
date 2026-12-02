@@ -71,6 +71,8 @@ type Rooted = (Cut, Vec<(Frame, Vec<EntryRef>)>);
 struct Sim {
     /// scale-eval: per sender, (kind -> (messages, bytes)) of everything put on the network.
     tally: Vec<BTreeMap<&'static str, (u64, u64)>>,
+    /// The largest `Wire::Entries` message each member put on the network, in bytes (P2-2).
+    largest_entries: Vec<usize>,
     /// scale-eval: per member, ns spent in receive and act.
     cpu: Vec<u64>,
     /// Per sender, the number of lateness reports its latest vote carried (scale fix 5.3).
@@ -259,6 +261,7 @@ impl Sim {
         let builders = (0..n as usize).map(|i| EntryBuilder::new(&keys, i)).collect();
         Sim {
             tally: vec![BTreeMap::new(); n as usize],
+            largest_entries: vec![0; n as usize],
             cpu: vec![0; n as usize],
             vote_reports: vec![0; n as usize],
             nodes,
@@ -477,11 +480,8 @@ impl Sim {
                 crate::core::Msg::Report(_) => "report",
             },
             Ok(Wire::Entries(es)) => {
-                if es.iter().all(|e| e.entry.author == me) {
-                    "entries-own"
-                } else {
-                    "entries-relay/fetched"
-                }
+                self.largest_entries[i] = self.largest_entries[i].max(bytes.len());
+                if es.iter().all(|e| e.entry.author == me) { "entries-own" } else { "entries-relay/fetched" }
             }
             Ok(Wire::FetchEntries(_)) | Ok(Wire::FetchRange { .. }) => "fetch-entries",
             Ok(Wire::Progress { .. }) => "progress",
@@ -4582,3 +4582,5 @@ mod silence;
 mod voters;
 // v0.1.3 part 2, P2-1: no entry is late.
 mod stamps;
+// v0.1.3 part 2, P2-2: admission never drops.
+mod admission;

@@ -3887,10 +3887,11 @@ pub(crate) mod tests {
         assert_eq!((out.frame, out.objects.len(), out.final_frame), (v.frame, v.objects.len(), v.final_frame));
     }
 
-    /// While agreement reports this member backlogged (S3 v1.5), step 2 never holds its hands (F3 S1; the user's): their pose-only entries are thinned to [`HAND_FLOOR_HZ`], one frame's in `rate / 30`, and every
-    /// frame's go again once the backlog clears. Red on main 74314c81: no hand inputs while backlogged, `hands_paced` 3.
+    /// While agreement reports this member backlogged (S3 v1.5), step 2 neither holds nor thins its hands (F3 S1; v0.1.3
+    /// P2-2, the coordinator's ruling after @fable-reviewer): both hands' entries go every frame. Red before P2-2: thinned
+    /// to [`HAND_FLOOR_HZ`], one frame's in `rate / 30`.
     #[test]
-    fn hand_inputs_are_thinned_to_the_floor_never_held_while_agreement_reports_a_backlog() {
+    fn hand_inputs_go_every_frame_while_agreement_reports_a_backlog() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let me = crate::world::DEV_MEMBER;
         let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
@@ -3905,26 +3906,14 @@ pub(crate) mod tests {
         s.tick(clock.host_time_of(Frame(1))).expect("ticked");
         let before = s.stats().inputs;
         backlog.store(true, Ordering::Relaxed);
-        let gap = (u64::from(RATE.hz()) / HAND_FLOOR_HZ).max(1);
-        let frames = 4 * gap;
+        let frames = 4 * (u64::from(RATE.hz()) / HAND_FLOOR_HZ).max(1);
         for f in 2..2 + frames {
             s.tick(clock.host_time_of(Frame(f))).expect("ticked");
         }
-        let (inputs, thinned) = (s.stats().inputs - before, s.stats().hands_floor_thinned);
+        let inputs = s.stats().inputs - before;
         assert_eq!(s.stats().hands_paced, 0, "never held");
-        // Both hands, on one frame in `gap`: the floor, and no fewer.
-        assert!(
-            inputs >= 2 * (frames / gap) && inputs <= 2 * (frames / gap + 1),
-            "{inputs} inputs over {frames} frames"
-        );
-        assert!(thinned >= frames - frames / gap - 1, "{thinned} frames thinned");
-        backlog.store(false, Ordering::Relaxed);
-        let (inputs, thinned) = (s.stats().inputs, s.stats().hands_floor_thinned);
-        for f in 2 + frames..2 + frames + 3 {
-            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
-        }
-        assert_eq!(s.stats().inputs - inputs, 6, "both hands every frame once it clears");
-        assert_eq!(s.stats().hands_floor_thinned, thinned);
+        assert_eq!(s.stats().hands_floor_thinned, 0, "never thinned");
+        assert_eq!(inputs, 2 * frames, "both hands every frame while backlogged: {inputs} over {frames} frames");
     }
 
     /// Locomotion L4b: with a move feed, step 2 reads the player's locomotion once a frame at the very host time it
