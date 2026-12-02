@@ -40,11 +40,8 @@ fn hold_run(h: &Hold) -> ((usize, usize), i64, u64) {
     s.per_frame = vec![Some((2, 0)); n];
     s.edit_every = vec![10; n];
     s.payload_bytes = 72;
-    if h.unpaced {
-        s.unpaced = Some(0);
-    } else {
-        s.floored = Some(0);
-    }
+    // `unpaced` is moot since v0.1.3 P2-2: every member signs every frame's hands whatever its backlog.
+    let _ = h.unpaced;
     s.run(3_000);
     let who: Vec<usize> = (n - h.holders..n).collect();
     let from = s.clock.frame_at(HostTime(s.now)).unwrap();

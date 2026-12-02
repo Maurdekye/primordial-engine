@@ -273,7 +273,9 @@ pub enum SubmitError {
     AfterLeave,
     /// (S3 v1.18; agreement.md 3, "Implausible chains".) This member has signed its rate's worth of entries for the
     /// stamps so far (the burst, refilled at the rate per frame of stamp): signing more would make its chain
-    /// implausible to the others. Retryable at a later stamp, a frame or so on.
+    /// implausible to the others. Retryable at a later stamp, a frame or so on. Since S3 v1.24 (v0.1.3 P2-2) never for
+    /// a `Class::Input` entry: a player's input is signed even past the own budget (and the chain may then be found
+    /// implausible, which removes nobody); API and script callers, every other class, still get it.
     OverRate,
 }
 
@@ -482,6 +484,10 @@ pub struct AgreeStats {
     /// Other reads below `kept_from` (`entries_for_cut`) don't count. 0 from a source on the seam's default
     /// `entries_spilled`.
     pub spill_misses: u64,
+    /// (S3 v1.24; v0.1.3 P2-2.) Whether the store for entries waiting on disk failed a write or a read: from then on
+    /// every waiting entry past memory is shed (its place kept as a hole). The app reports it. False from a source
+    /// with no such store.
+    pub defer_store_broken: bool,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].
@@ -624,12 +630,10 @@ pub trait Agreement: EntrySource + Send {
     fn events(&mut self) -> Vec<AgreeEvent>;
 
     /// Whether this member's own entries are backlogged: in pe-agree, more of them unacknowledged by its peers than a
-    /// burst's worth (when it is true is S3's to decide; @world-chunks's nit on v1.7). After a stall, the entries it
-    /// made while cut off would flush at once, and new hand entries would only be void as late (agreement.md 2, "the
-    /// budget delays a valid entry but never loses it"). While it is true the app makes no new hand entries; edits
-    /// and every other input are never held back. Peers see none of this member's hand entries meanwhile, so what it
-    /// holds may be released if the backlog outlasts a claim's lapse, and a grab made and let go within it is lost
-    /// (@design-reviewer's Low on v1.7). A source with no budget keeps this default (S3 v1.5).
+    /// burst's worth (when it is true is S3's to decide; @world-chunks's nit on v1.7). A diagnostic since v0.1.3 P2-2
+    /// (S3 v1.24): a driver holds nothing back and thins nothing for it, since no entry is refused or late any more and
+    /// a thinned pose can drop a hit the player saw (the coordinator's ruling after @fable-reviewer). A source with no
+    /// budget keeps this default (S3 v1.5).
     fn backlogged(&self) -> bool {
         false
     }

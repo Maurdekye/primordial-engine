@@ -364,7 +364,9 @@ pub fn end_spills() {
 }
 
 /// `node` with a spill in a new folder of its own under the spill root, if the app named one; a spill that can't
-/// start is reported and left out (the session runs on without it).
+/// start is reported and left out (the session runs on without it). Entries waiting for their author's budget go to
+/// disk in the same folder past memory (v0.1.3 P2-2, `pe_agree::defer_store`); the node drops that store before the
+/// spill, whose drop removes the folder.
 fn with_spill(node: Node) -> Node {
     let Some(root) = SPILL_ROOT.get() else { return node };
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -374,7 +376,11 @@ fn with_spill(node: Node) -> Node {
         Ok(spill.with_guard(Box::new(lock)))
     });
     match spill {
-        Ok(spill) => node.with_spill(Box::new(spill)),
+        Ok(spill) => {
+            use pe_agree::defer_store::{DEFER_DISK_CAP, FsDeferStore};
+            let waiting = FsDeferStore::create(pe_agree::store::StdFs, &dir, DEFER_DISK_CAP);
+            node.with_spill(Box::new(spill)).with_defer_store(Box::new(waiting))
+        }
         Err(e) => {
             let _ = std::fs::remove_dir(&dir);
             crate::out!("no entry log on disk this session ({}): {e}", dir.display());

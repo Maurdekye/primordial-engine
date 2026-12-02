@@ -327,8 +327,8 @@ pub struct SimStats {
     /// Frames whose hand inputs step 2 held back. Always 0 since F3's S1 (hands are never held); kept so logs from
     /// before it compare.
     pub hands_paced: u64,
-    /// Frames whose pose-only hand entries step 2 left out while agreement reported this member backlogged (S3 v1.5,
-    /// [`Agreement::backlogged`]): thinned to [`HAND_FLOOR_HZ`], never below; a grip's change always goes (F3 S1).
+    /// Frames whose pose-only hand entries step 2 left out while agreement reported this member backlogged. Always 0
+    /// since v0.1.3 P2-2 (every frame's poses are signed); kept so logs from before it compare.
     pub hands_floor_thinned: u64,
     /// A member that can't keep real time (divergence.md 4.6, [`crate::slow`]): resyncs started, the time spent
     /// slow, and the largest lag behind the clock, in ms. The lag is the shown world's age.
@@ -706,8 +706,6 @@ pub struct Sim {
     input_frame: Option<Frame>,
     /// The stamp of the last frame's inputs: a frame whose stamp equals it thins its poses (app.md 3.2).
     input_stamp: Option<Frame>,
-    /// The last frame whose pose-only hand entries went out unthinned: the floor's clock while backlogged (F3 S1).
-    pose_frame: Option<Frame>,
     /// Stamp-ahead (app.md 3.2, [`crate::stamp`]): the lead this member's own entries are stamped ahead by, fed each
     /// tick from the other members' lateness reports (S3 v1.8). `None` stamps them at the present.
     lead: Option<crate::stamp::StampLead>,
@@ -851,6 +849,8 @@ pub struct Sim {
     cant_resync: bool,
     /// Agreement's `spill_misses` last seen, and when the player was last told of one (P2-8).
     spill_told: (u64, Option<HostTime>),
+    /// Whether the log has said that agreement's store for waiting entries failed (P2-2).
+    defer_broken_told: bool,
     /// The highest frame passed to agreement's `stepped`: no entry is stamped below it (S3 v1.22, the next-stamp frame
     /// pe-agree announces, v0.1.3 P2-3), even after a resync puts the replica back.
     stamp_floor: Frame,
@@ -1084,20 +1084,19 @@ fn status_kind(text: &str) -> String {
     out
 }
 
-/// The floor of a hand's canonical pose rate while agreement reports this member backlogged (F3 S1, S5 Part 1;
-/// @coordinator-opus): thinned to this and no further, so the other players never see this player's
-/// hands degrade however long finality trails. A target to benchmark (T-S5 judges grabs and throws at it), not a
-/// measured value.
+/// The hand pose rate F3 S1 thinned to while agreement reported this member backlogged. Since v0.1.3 P2-2 nothing is
+/// thinned for a backlog (every frame's poses are signed); tests still use it as a lower bound on hand inputs.
 pub const HAND_FLOOR_HZ: u64 = 30;
 
 /// How long a `Move`'s sample is held past its frame, s (locomotion L3): a thinned or late frame then doesn't stop the
 /// body, and a lost link stops it within this [I, to tune in L6].
 pub const MOVE_HOLD_S: f64 = 0.1;
 
-/// A `Move`'s `hold` at `rate_hz`: [`MOVE_HOLD_S`] of frames, and at least the backlog's thinning gap.
-fn move_hold(rate_hz: u32, floor_gap: u64) -> u8 {
+/// A `Move`'s `hold` at `rate_hz`: [`MOVE_HOLD_S`] of frames, at least one. (It also covered the backlog's thinning
+/// gap until v0.1.3 P2-2 removed that thinning.)
+fn move_hold(rate_hz: u32) -> u8 {
     let frames = (MOVE_HOLD_S * f64::from(rate_hz)).ceil() as u64;
-    frames.max(floor_gap).min(u64::from(u8::MAX)) as u8
+    frames.clamp(1, u64::from(u8::MAX)) as u8
 }
 
 /// The host time of `t`, a present in fractional frames (stamp-ahead's pose clock): between its frame's start and the
@@ -1228,7 +1227,6 @@ impl Sim {
             local: None,
             input_frame: None,
             input_stamp: None,
-            pose_frame: None,
             lead,
             motion,
             shown: None,
@@ -1291,6 +1289,7 @@ impl Sim {
             resyncing: false,
             cant_resync: false,
             spill_told: (0, None),
+            defer_broken_told: false,
             stamp_floor: Frame(0),
             #[cfg(test)]
             stamp_trace: Vec::new(),
@@ -2027,7 +2026,14 @@ impl Sim {
     /// disk cap, a failed disk, or no spill), so the replica repairs from the other players. The player is told, at
     /// most once a minute, not only the log ([`SPILL_NOTICE`]).
     fn check_spill(&mut self, now: HostTime) {
-        let misses = self.agree.stats().spill_misses;
+        let stats = self.agree.stats();
+        // v0.1.3 P2-2 (@fable-reviewer): a store for waiting entries that failed sheds everything past memory from then
+        // on; said once in the log, not silently.
+        if stats.defer_store_broken && !self.defer_broken_told {
+            self.defer_broken_told = true;
+            crate::out!("the disk store for waiting entries failed: entries past memory now wait for a re-fetch");
+        }
+        let misses = stats.spill_misses;
         if misses <= self.spill_told.0 {
             return;
         }
@@ -2395,10 +2401,9 @@ impl Sim {
         // Before the first view the hands' objects are not known yet, so nothing goes in. Once per frame: a wake (step
         // 7) ticks again within a frame, and that tick takes in messages and re-simulates but adds no second set of
         // inputs for the frame, which would count against the rate budget.
-        // Hands are never held (F3 S1; the user's: a hand freeze of any length is unacceptable). While
-        // agreement reports this member backlogged (S3 v1.5), its pose-only hand entries are thinned to
-        // [`HAND_FLOOR_HZ`] and no further, and a grip's change always goes, with its pose. Local hands keep applying
-        // every frame. Edits never come through here, so nothing thins them.
+        // Hands are never held or thinned for a backlog (F3 S1; v0.1.3 P2-2, the coordinator's ruling after
+        // @fable-reviewer: a thinned pose can drop a hit the player saw, against the user's "no dropping inputs"). Every
+        // frame's poses are signed however far behind finality is. Edits never come through here.
         // The frame's edit goes first, before its hand entries, so that a dry run made while pe-api's queue was empty
         // names the seq the edit gets (app.md 3.1). One a frame, never paced: an edit is never void as late for
         // being held back, and the queue's wake (step 7) brings its frame's tick.
@@ -2544,23 +2549,15 @@ impl Sim {
                 api.ports.queue.settle(ticket, receipt);
             }
         }
-        let floor_gap = (u64::from(self.clock.rate_hz()) / HAND_FLOOR_HZ).max(1);
-        let floor_thin =
-            fresh && self.agree.backlogged() && self.pose_frame.is_some_and(|f| ps.0 < f.0.saturating_add(floor_gap));
         if let (true, Some(l), Some(view)) = (fresh, &mut self.local, &self.published) {
             {
                 // At the end of the stamped frame, as the speed test above reads them.
                 let at = pose_time
                     .map_or_else(|| self.clock.host_time_of(Frame(ps.0 + 1)), |t| host_time_at(&*self.clock, t + 1.0));
                 let domain = self.replica.domain();
-                // While the lead sheds, a frame's stamp can stand still: its poses would only replace the last frame's.
-                // While backlogged, only every `floor_gap`-th frame's poses go (F3 S1).
-                let thin = self.input_stamp == Some(stamp) || floor_thin;
-                if floor_thin {
-                    self.stats.hands_floor_thinned += 1;
-                } else if self.input_stamp != Some(stamp) {
-                    self.pose_frame = Some(ps);
-                }
+                // While the lead sheds, a frame's stamp can stand still: its poses would only replace the last frame's at
+                // the same stamp, so they don't go (lossless; a grip's change still goes).
+                let thin = self.input_stamp == Some(stamp);
                 // The player's locomotion at the same moment as the hands (L4b), kept for the frame's Move entry, and
                 // read first: a hand's body-frame pose uses this frame's heading and head (locomotion L3).
                 if let Some(moves) = &self.moves {
@@ -2583,7 +2580,7 @@ impl Sim {
                     if thin && l.moved.is_some_and(|last| last.jumps == sample.jumps) {
                         self.stats.moves_thinned += 1;
                     } else {
-                        let hold = move_hold(self.clock.rate_hz(), floor_gap);
+                        let hold = move_hold(self.clock.rate_hz());
                         match local::submit_move(&mut l.chain, &mut *self.agree, domain, stamp, body, sample, hold) {
                             Some(_) => {
                                 self.stats.moves_sent += 1;
@@ -9195,7 +9192,7 @@ pub(crate) mod tests {
     fn a_member_stalled_past_the_pending_cap_comes_back_and_finality_resumes() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let hub = Hub::default();
-        let mut pair = agreeing_pair_with(&clock, &hub, |c| c.pending_s = 4.0);
+        let mut pair = agreeing_pair_with(&clock, &hub, |c| c.backlog_s = 4.0);
         let status = Arc::new(pe_render::notices::StatusLine::default());
         for i in 0..2 {
             let (s, slot, me, events) = pair.remove(i);
@@ -9265,7 +9262,7 @@ pub(crate) mod tests {
     /// and its link drops before A confirms E. B stays in A's epoch, so A finalizes nothing more, and pe-agree's backlog
     /// pacing counts B as a member that never acknowledges A's entries. A was told it can keep playing, so its hands
     /// keep going in. Since F3's S1 no member's hands are ever held, whether B left unconfirmed or only dropped (it may
-    /// come back): while backlogged they are thinned to [`HAND_FLOOR_HZ`], never below.
+    /// come back), and since v0.1.3 P2-2 none are thinned either: both hands go every frame.
     #[test]
     fn a_member_left_alone_by_an_unconfirmed_leave_keeps_its_hands() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));

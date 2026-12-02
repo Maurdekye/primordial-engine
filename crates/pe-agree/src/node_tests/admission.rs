@@ -69,6 +69,93 @@ fn a_players_inputs_are_never_refused_by_the_own_budget() {
     assert_eq!(edit.err(), Some(SubmitError::OverRate), "an edit past the own budget is still OverRate");
 }
 
+/// Every member keeps waiting entries on disk past `defer_bytes` of memory ([`crate::defer_store`] on a `SimFs`).
+fn defer_all(s: &mut Sim) {
+    let nodes = std::mem::take(&mut s.nodes);
+    s.nodes = nodes
+        .into_iter()
+        .map(|n| {
+            let mut fs = crate::store::SimFs::new();
+            crate::store::Fs::create_dir_all(&mut fs, std::path::Path::new("d")).unwrap();
+            let st = crate::defer_store::FsDeferStore::create(
+                fs,
+                std::path::Path::new("d"),
+                crate::defer_store::DEFER_DISK_CAP,
+            );
+            n.with_defer_store(Box::new(st))
+        })
+        .collect();
+}
+
+/// P2-2 (the coordinator's ruling (c), condition 4): everything member 2 of 3 sends is held for 9 s while it keeps
+/// signing two hands a frame (unpaced), then flushed at once, as a transport does after a stall. Under the outage
+/// mark's longest setting (10 s, so no outage allowance: the flush waits for the token rate) and with 32 KiB of memory
+/// per queue, the others keep most of it on
+/// disk, shed none of it (an honest author never reaches its allowance), and everyone catches up. Red before: past
+/// the pending cap and the queue the flush was dropped.
+#[test]
+fn an_honest_backlog_waits_on_disk_and_is_never_shed() {
+    let mut s = Sim::with(3, 2205, |c| {
+        c.defer_bytes = 32 << 10;
+        c.outage_silence_s = 1_000.0;
+    });
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((2, 0)); 3];
+    defer_all(&mut s);
+    s.run(1_000);
+    s.holding = Some(2);
+    s.run(10_000);
+    s.release();
+    let mut disk = [0u64; 3];
+    for t in (10_100..=30_000).step_by(100) {
+        s.run(t);
+        for (i, d) in disk.iter_mut().enumerate() {
+            *d = (*d).max(s.nodes[i].defer_disk_bytes().unwrap_or(0));
+        }
+    }
+    let fin: Vec<Frame> = (0..3).map(|i| s.final_frame(i)).collect();
+    let shed: Vec<u64> = (0..3).map(|i| s.nodes[i].shed_entries()).collect();
+    eprintln!("9 s held, unpaced: peak bytes on disk {disk:?}; shed {shed:?}; final frames at 30 s {fin:?}");
+    assert!(disk[0] > 0 && disk[1] > 0, "the backlog never reached the disk: {disk:?}");
+    assert_eq!(shed, vec![0; 3], "an honest backlog was shed");
+    assert!(fin.iter().all(|f| f.0 >= 60 * 28), "a member didn't catch up: {fin:?}");
+    for i in 0..3 {
+        assert!(s.events[i].iter().all(|e| !matches!(e, AgreeEvent::Refused { .. })), "member {i} refused");
+    }
+    s.assert_same_final_log();
+}
+
+/// P2-2 (condition 1): member 2 sends member 0 many entries that claim member 1 as their author but are signed with
+/// member 2's key. Past member 2's check budget they wait in member 2's own unverified queue: member 1's allowance and
+/// queue are untouched, and member 1's real entries are taken in at once. Red before: past the budget they were
+/// dropped unchecked (`dropped_unchecked`), and nothing waited.
+#[test]
+fn forged_entries_wait_in_their_senders_queue_and_never_touch_the_claimed_author() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node(2207);
+    let clock = Clock(60);
+    let _ = node.tick(HostTime(0), &clock);
+    // Member 1's entries with a broken signature: what a forger without member 1's key can send.
+    let mut claims = EntryBuilder::new(&keys, 1);
+    for i in 0..23_000u64 {
+        let mut e = claims.next(Class::Input, Frame(i / 2), Bytes::from_static(b"x"));
+        e.sig.0[0] ^= 1;
+        let _ = node.receive(keys.key(2), Lane::Action, &encode(&Wire::Entries(vec![e])), HostTime(0));
+    }
+    let (waiting, shed) = node.unchecked_state();
+    eprintln!("forged: {waiting} waiting unverified in the forger's queue, {shed} shed");
+    assert!(waiting > 0, "nothing waited past the forger's check budget: the test doesn't bite");
+    assert_eq!(node.deferred_entries(), 0, "a forgery reached an author's queue");
+    let held = node.held_entries();
+    let mut real = EntryBuilder::new(&keys, 1);
+    for i in 0..50u64 {
+        let e = real.next(Class::Input, Frame(i), Bytes::from_static(b"y"));
+        assert!(node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), HostTime(0)).is_ok());
+    }
+    assert_eq!(node.held_entries(), held + 50, "member 1's real entries waited behind the forgeries");
+    assert_eq!(node.shed_entries(), 0);
+}
+
 /// P2-2 (hard condition 1a): 2,000 entries packed eight a frame arrive at once from one author, past the old four-second
 /// cap and its queue (`sized`). None is refused:
 /// `receive` accepts every one and no `Refused` event comes (they wait, or are shed past the author's honest allowance
@@ -88,4 +175,135 @@ fn a_flood_is_never_refused() {
     let refused = node.events().iter().filter(|e| matches!(e, AgreeEvent::Refused { .. })).count();
     eprintln!("2,000 at once: {errors} receive errors, {refused} refused");
     assert_eq!((errors, refused), (0, 0), "a flood was refused");
+}
+
+/// P2-2 (@engine-architect's M1 and @fable-reviewer's F1 on a0cd073f7; condition 3): member 1 floods member 0 until
+/// its waiting entries fill the deferred store's cap; then member 2 brings an honest backlog that also goes past
+/// memory. At the cap the author furthest over its allowance sheds, member 1, until member 2's entries fit: none of
+/// member 2's is shed. Red before: the cap counted released bytes and one shed freed none, so member 2's were shed.
+#[test]
+fn at_the_disk_cap_the_flooder_sheds_and_an_honest_backlog_is_kept() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node_with(2211, |c| {
+        sized(c);
+        c.defer_bytes = 2 << 10;
+    });
+    let one = EntryBuilder::new(&keys, 1).next(Class::Input, Frame(0), Bytes::from_static(b"x")).encode().len() as u64;
+    let mut fs = crate::store::SimFs::new();
+    crate::store::Fs::create_dir_all(&mut fs, std::path::Path::new("d")).unwrap();
+    node = node.with_defer_store(Box::new(crate::defer_store::FsDeferStore::create_with(
+        fs,
+        std::path::Path::new("d"),
+        400 * one,
+        16 * one,
+    )));
+    let clock = Clock(60);
+    let _ = node.tick(HostTime(3 * SEC), &clock);
+    let at = HostTime(3 * SEC);
+    // Member 1: entries packed 20 a frame, far past what the store holds.
+    let mut flood = EntryBuilder::new(&keys, 1);
+    for i in 0..3_000u64 {
+        let e = flood.next(Class::Input, Frame(i / 20), Bytes::from_static(b"x"));
+        let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), at);
+    }
+    let full = node.defer_disk_bytes().unwrap_or(0);
+    // Member 2: an honest backlog, two a frame over the last 2.5 s before the present.
+    let mut honest = EntryBuilder::new(&keys, 2);
+    for i in 0..300u64 {
+        let e = honest.next(Class::Input, Frame(30 + i / 2), Bytes::from_static(b"x"));
+        let _ = node.receive(keys.key(2), Lane::Action, &encode(&Wire::Entries(vec![e])), at);
+    }
+    let shed = node.shed_authors();
+    eprintln!("store full at {full} B (cap {} B); shed authors {:?}", 400 * one, shed.len());
+    assert!(full + 20 * one >= 400 * one, "the flood never filled the store: the test doesn't bite");
+    assert!(shed.contains(&keys.key(1)), "the flooder didn't shed");
+    assert!(!shed.contains(&keys.key(2)), "an honest backlog was shed at the disk cap");
+}
+
+/// P2-2 (the coordinator's condition 2, @engine-architect's Q4): after a flood is shed, its hole is asked for again only
+/// once the author's queue has drained below half of what it held, at most what there is room for, and never on the
+/// timer alone. Red before: the range refetch asked for the dropped part on its timer while the queue was still full.
+#[test]
+fn a_shed_hole_is_asked_for_only_once_the_queue_has_room() {
+    use crate::codec::{Wire, decode, encode};
+    let (keys, mut node, _) = lone_node_with(2213, sized);
+    let clock = Clock(60);
+    let budget = super::sized_budget(60);
+    let mut t = 3 * SEC;
+    let _ = node.tick(HostTime(t), &clock);
+    let mut flood = EntryBuilder::new(&keys, 1);
+    let mut chain = None;
+    for i in 0..3_000u64 {
+        let e = flood.next(Class::Input, Frame(i / 20), Bytes::from_static(b"x"));
+        chain.get_or_insert(e.entry.chain);
+        let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), HostTime(t));
+    }
+    let chain = chain.expect("a chain");
+    let full = node.deferred_entries();
+    let mut asks: Vec<(usize, u32)> = Vec::new();
+    for _ in 0..200 {
+        t += 100 * MS;
+        for o in node.tick(HostTime(t), &clock) {
+            if let Ok(Wire::FetchRange { author, chain: c, count, .. }) = decode(&o.bytes)
+                && author == keys.key(1)
+                && c == chain
+            {
+                asks.push((node.deferred_entries(), count));
+            }
+        }
+    }
+    eprintln!("queue held {full} after the flood; asks (waiting, count): {:?}", &asks[..asks.len().min(8)]);
+    assert!(!asks.is_empty(), "the hole was never asked for again");
+    for (waiting, count) in &asks {
+        assert!(2 * waiting < full + budget.burst as usize, "asked with {waiting} of {full} still waiting");
+        assert!((*count as usize) <= full + budget.burst as usize, "asked for {count}, past the room");
+    }
+}
+
+/// P2-2 (@engine-architect's M2 and @fable-reviewer's F2 on a0cd073f7): member 1's own vote claims a head far past what
+/// it sent; its flood is still shed past its allowance, since an author's claim on its own chain makes nothing needed.
+/// Red before: any one verified claim, the author's own included, made everything up to it needed and never shed.
+#[test]
+fn a_flooders_claim_on_its_own_chain_does_not_lift_its_allowance() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node_with(2215, sized);
+    let clock = Clock(60);
+    let _ = node.tick(HostTime(3 * SEC), &clock);
+    let mut flood = EntryBuilder::new(&keys, 1);
+    let first = flood.next(Class::Input, Frame(0), Bytes::from_static(b"x"));
+    let key = pe_log::ChainKey { author: keys.key(1), chain: first.entry.chain };
+    let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![first])), HostTime(3 * SEC));
+    node.claim_for_test(keys.key(1), key, 100_000);
+    for i in 1..3_000u64 {
+        let e = flood.next(Class::Input, Frame(i / 20), Bytes::from_static(b"x"));
+        let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), HostTime(3 * SEC));
+    }
+    eprintln!("self-claimed flood: {} waiting, {} shed", node.deferred_entries(), node.shed_entries());
+    assert!(node.shed_entries() > 0, "a flooder's claim on its own chain lifted its allowance");
+}
+
+/// P2-2 (P2-4 found it: an honest flush of about 35,000 entries stalled for good at one seq): the range index dropped each
+/// chain's rows for entries stamped below `kept_from`, final or not, on the old rule that nobody asks that far back
+/// (an entry there was late everywhere before P2-1). Since P2-1 an honest member back from a long dark spell is asked
+/// for exactly those, and an index without them answers from a higher seq, so the hole never fills. With `keep_s` at
+/// 2 s, everything member 2 sends from 1 s to 6 s is lost: the others fetch that stretch by range once it's back, and
+/// every entry it signed is final everywhere. Red before: member 2's chain stayed final at its last entry before 1 s.
+#[test]
+fn an_entry_not_final_yet_is_served_by_range_however_old_its_stamp() {
+    let mut s = Sim::with(3, 2451, |c| c.keep_s = 2.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.mute = Some((2, 1_000, 6_000));
+    s.run(20_000);
+    s.per_frame = vec![None; 3];
+    s.every_ms = vec![0; 3];
+    s.run(40_000);
+    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let last = s.submitted[2].len() as u64;
+    let heads: Vec<Option<u64>> = (0..3)
+        .map(|i| s.nodes[i].final_cut().and_then(|c| c.cut.heads.iter().find(|h| h.chain == key.chain).map(|h| h.seq)))
+        .collect();
+    let linked: Vec<u64> = (0..2).map(|i| s.nodes[i].linked_seq(&key)).collect();
+    eprintln!("member 2 signed {last}; its chain's final head at each member {heads:?}; linked at 0 and 1 {linked:?}");
+    assert!(heads.iter().all(|h| *h == Some(last)), "member 2's entries aren't all final: {heads:?} of {last}");
 }

@@ -382,10 +382,13 @@ fn after_a_dark_window_on_a_lossy_link_the_holes_fill_fast_enough_to_catch_up() 
     // per round trip: 35-60 entries a second against the 250 a second each author makes, and member 2 never caught
     // up [V: final frame 24-48 at 10 s against the others' 1,056-1,068]. Asking every hole in a round, it catches up.
     for seed in [71u64, 72] {
-        let s = dark_run(3, seed, &[(2_000, 5_000)], Some(200), 10_000);
+        // At 16 s: since v0.1.3 P2-2 member 2 signs every frame's hands while dark (no backlog gate), so it brings
+        // about twice the backlog back; seed 71 caught up by 12 s and seed 72 was still 1.4 s behind then [V], against
+        // 10 s for both before.
+        let s = dark_run(3, seed, &[(2_000, 5_000)], Some(200), 16_000);
         let fin: Vec<Frame> = (0..3).map(|i| s.final_frame(i)).collect();
-        eprintln!("seed {seed}: final frames at 10 s {fin:?}");
-        assert!(fin.iter().all(|f| f.0 >= 120 * 8), "seed {seed}: a member's finality didn't catch up: {fin:?}");
+        eprintln!("seed {seed}: final frames at 16 s {fin:?}");
+        assert!(fin.iter().all(|f| f.0 >= 120 * 14), "seed {seed}: a member's finality didn't catch up: {fin:?}");
         assert_eq!((0..3).map(|i| s.voids(i).len()).sum::<usize>(), 0, "seed {seed}: voids");
     }
 }

@@ -33,7 +33,7 @@ use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected, Verdict};
 use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, FinalCut, Outgoing, SubmitError};
 use pe_seams::{
-    ChainId, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
+    ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
     MemberKey, PeerId, SelfTest, SignedEntry, Signer, Verifier, VoteResult,
 };
 
@@ -108,13 +108,13 @@ pub struct NodeConfig {
     pub extra_per_s: u32,
     /// Headroom on the per-frame entries, for jitter and bursts.
     pub budget_slack: f64,
-    /// The burst, and the most entries of one author held beyond the final cut, as seconds of the rate.
+    /// The burst, and the leader's backlog cap ([`RateBudget::backlog`]), as seconds of the rate.
     pub burst_s: f64,
-    pub pending_s: f64,
-    /// Floors on the rate (per second), the burst and the pending cap, whatever the frame rate.
+    pub backlog_s: f64,
+    /// Floors on the rate (per second), the burst and the backlog cap, whatever the frame rate.
     pub min_rate_per_s: u32,
     pub min_burst: u32,
-    pub min_pending: usize,
+    pub min_backlog: usize,
     /// The cut interval (world settings), seconds: every cut's frame is a multiple of it in frames at the world's rate
     /// ([`NodeConfig::cut_every`]), so a replica's live root and keyframes, kept on the same grid, serve every vote
     /// without re-stepping (@engine-architect). Voters refuse a cut off the grid.
@@ -209,10 +209,10 @@ impl NodeConfig {
             // Forty seconds, not four: the friend test's stopgap (@coordinator-opus, agreed with
             // @world-chunks). Two tracked hands' 120 entries a second then fill an author's cap only
             // past keep_s's 70 s, so a member that falls behind keeps applying the other's actions (K4's R3').
-            pending_s: 40.0,
+            backlog_s: 40.0,
             min_rate_per_s: 150,
             min_burst: 60,
-            min_pending: 600,
+            min_backlog: 600,
             defer_bytes: 2 << 20,
             cut_interval_s: 0.1,
             silence_s: 30.0,
@@ -237,8 +237,10 @@ pub struct RateBudget {
     pub per_s: f64,
     /// Entries an author may send at once.
     pub burst: u32,
-    /// The most entries of one author held beyond the final cut.
-    pub pending: usize,
+    /// The backlog an author's claims may hold a leader's cut for (agreement.md 3, the leader's backlog cap), in
+    /// entries; also the size of a few per-author buckets (the check budget, an outage's allowance, fetch hints). Not a
+    /// cap on what is admitted: since v0.1.3 P2-2 no entry is refused or dropped for its author's backlog.
+    pub backlog: usize,
 }
 
 impl NodeConfig {
@@ -265,10 +267,10 @@ impl NodeConfig {
             extra_per_s,
             budget_slack,
             burst_s,
-            pending_s,
+            backlog_s,
             min_rate_per_s,
             min_burst,
-            min_pending,
+            min_backlog,
             // Two members with different queue sizes disagree on whether an honest author's flush is a fault.
             defer_bytes,
             // Members with different grids refuse each other's cuts.
@@ -326,8 +328,8 @@ impl NodeConfig {
         let mut h = Hasher::new("pe.agree.consensus.v19");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
-        h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(pending_s.to_bits());
-        h.write_u64(*min_rate_per_s as u64).write_u64(*min_burst as u64).write_u64(*min_pending as u64);
+        h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(backlog_s.to_bits());
+        h.write_u64(*min_rate_per_s as u64).write_u64(*min_burst as u64).write_u64(*min_backlog as u64);
         h.write_u64(*defer_bytes as u64).write_u64(cut_interval_s.to_bits());
         h.write_u64(silence_s.to_bits());
         h.write_u64(*voter_rule as u64);
@@ -366,9 +368,9 @@ impl NodeConfig {
     }
 
     /// The budget at the world's frame rate: `entries_per_frame × rate_hz × budget_slack + extra_per_s` entries per
-    /// second, a burst of `burst_s` of that and a pending cap of `pending_s`, each at least its floor. With the
+    /// second, a burst of `burst_s` of that and a backlog cap of `backlog_s`, each at least its floor. With the
     /// defaults: 255/s, 127 and 10,200 at 60 Hz; 480/s, 240 and 19,200 at 120 Hz; at 30 Hz the rate's floor applies:
-    /// 150/s, a burst of 75 and 6,000 pending.
+    /// 150/s, a burst of 75 and a backlog of 6,000.
     /// Every member must use the same settings, or some would refuse an honest member's entries.
     pub fn rate_budget(&self, rate_hz: u32) -> RateBudget {
         let per_frame = self.entries_per_frame as f64 * rate_hz as f64 * self.budget_slack;
@@ -376,21 +378,72 @@ impl NodeConfig {
         RateBudget {
             per_s,
             burst: ((per_s * self.burst_s) as u32).max(self.min_burst),
-            pending: ((per_s * self.pending_s) as usize).max(self.min_pending),
+            backlog: ((per_s * self.backlog_s) as usize).max(self.min_backlog),
         }
     }
 }
 
 /// One author's checked entries waiting for its budget, in chain order, with who sent each and when it arrived (the
-/// host time pe-net handed to `receive`: the lateness sample is taken there, not at admission).
+/// host time pe-net handed to `receive`: the lateness sample is taken there, not at admission). Since v0.1.3 P2-2 an
+/// entry waits in memory up to `NodeConfig::defer_bytes`, then on disk ([`crate::defer_store`]).
 #[derive(Default)]
 struct Deferred {
-    entries: BTreeMap<(ChainId, u64, EntryRef), (SignedEntry, PeerId, HostTime)>,
+    entries: BTreeMap<(ChainId, u64, EntryRef), (Waiting, PeerId, HostTime)>,
+    /// Bytes of the entries waiting in memory.
     bytes: usize,
+}
+
+/// Where a waiting entry is.
+#[derive(Clone)]
+enum Waiting {
+    Mem(Box<SignedEntry>),
+    /// On disk at a slot of the deferred store, with its stamp.
+    Disk {
+        slot: u64,
+        stamp: Frame,
+    },
+}
+
+impl Waiting {
+    fn stamp(&self) -> Frame {
+        match self {
+            Waiting::Mem(e) => e.entry.stamp,
+            Waiting::Disk { stamp, .. } => *stamp,
+        }
+    }
 }
 
 fn entry_bytes(e: &SignedEntry) -> usize {
     e.entry.payload.len() + 200
+}
+
+/// The most entry bytes one `Wire::Entries` message carries (v0.1.3 P2-2; @shader-lang's pe-net audit L5): well below
+/// pe-net's `L_msg` (2 MiB), which refuses a larger Action message as too large, so an answer past it would be refused
+/// and asked for again for good. One entry always goes, since a single entry fits `L_msg` (`MAX_PAYLOAD` is 1 MiB + 4 KiB).
+const ENTRIES_MSG_BYTES: usize = 1 << 20;
+
+/// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
+/// cap's span, so the bucket is unchanged at the defaults.
+const CHECK_BURST_S: f64 = 40.0;
+
+/// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
+/// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
+const UNCHECKED_BYTES: usize = 4 << 20;
+
+/// The longest prefix of `es` within [`ENTRIES_MSG_BYTES`], and at least its first entry. What is cut off is asked for
+/// again: the range refetch asks from the first seq it lacks, and a fetch by name keeps the rest wanted.
+fn within_msg_bytes(mut es: Vec<SignedEntry>) -> Vec<SignedEntry> {
+    let mut total = 0;
+    let keep = es
+        .iter()
+        .position(|e| {
+            total += entry_bytes(e);
+            total > ENTRIES_MSG_BYTES
+        })
+        .unwrap_or(es.len())
+        .max(1);
+    es.truncate(keep);
+    es
 }
 
 /// [`EntrySource::entries_for_cut`]'s verdicts for one cut, valid while the final block and the entries held are
@@ -428,15 +481,26 @@ pub struct Node {
     candidate_checks: std::cell::Cell<u64>,
     /// Per author: checked entries over its budget, admitted as it refills.
     deferred: BTreeMap<MemberKey, Deferred>,
-    /// Entries dropped from a full queue with no fault, their author within its rate by their stamps (a stall; see
-    /// [`Node::defer`]). A diagnostic.
-    stall_drops: u64,
+    /// Waiting entries on disk past memory (v0.1.3 P2-2; `None`: memory only, then shed).
+    defer_store: Option<Box<dyn crate::defer_store::DeferStore>>,
+    /// Per chain: the lowest seq whose bytes were shed past its author's honest allowance or the disk cap (v0.1.3 P2-2,
+    /// the coordinator's ruling (c)). Arrivals at or above it are dropped while it is set; the range refetch asks for it
+    /// again only once the author's queue has room ([`Node::ask_ranges`]).
+    shed_from: BTreeMap<ChainKey, u64>,
+    /// Per author: the highest stamp of its linked heads (the start of its honest allowance).
+    held_high: BTreeMap<MemberKey, Frame>,
+    /// Entries shed (their bytes, not their place: the chain keeps a hole that is asked for again). A diagnostic.
+    shed_entries: u64,
     /// Entries admitted on an outage allowance rather than a token (F3 K8). A diagnostic.
     outage_admitted: u64,
     /// Per (sender, author): how many more entries this member will check (tokens in thousandths), and when.
     verify_budget: BTreeMap<(PeerId, MemberKey), (u64, HostTime)>,
-    /// Entries dropped unchecked over a sender's verify budget.
-    dropped_unchecked: u64,
+    /// Per sender: entries past its check budget, waiting unverified to be checked as the budget refills (v0.1.3 P2-2,
+    /// condition 1: they count against the sender, never the author they claim), with when each arrived, and their bytes.
+    unchecked: BTreeMap<PeerId, (std::collections::VecDeque<(SignedEntry, HostTime)>, usize)>,
+    /// Entries shed past a sender's unchecked bound (unverified, so no hole is recorded: a real author's chain still
+    /// shows its hole through its head announcements and the range refetch). A diagnostic.
+    unchecked_shed: u64,
     /// Per chain: the entries held, by seq (the first at a seq), to serve a range refetch.
     by_seq: BTreeMap<ChainKey, BTreeMap<u64, EntryRef>>,
     /// Per chain: the highest seq this member has seen checked (held, waiting or refused). Only the author can raise
@@ -1319,10 +1383,14 @@ impl Node {
             candidate_checks: std::cell::Cell::new(0),
             inserted: 0,
             deferred: BTreeMap::new(),
-            stall_drops: 0,
+            defer_store: None,
+            shed_from: BTreeMap::new(),
+            held_high: BTreeMap::new(),
+            shed_entries: 0,
             outage_admitted: 0,
             verify_budget: BTreeMap::new(),
-            dropped_unchecked: 0,
+            unchecked: BTreeMap::new(),
+            unchecked_shed: 0,
             by_seq: BTreeMap::new(),
             seen_high: BTreeMap::new(),
             vote_high: BTreeMap::new(),
@@ -1537,6 +1605,12 @@ impl Node {
 
     /// Hold an entry. Returns whether it is new.
     fn hold(&mut self, e: SignedEntry, from: PeerId, at: HostTime) -> Result<bool, Fault> {
+        self.hold_with(e, from, at, false)
+    }
+
+    /// [`Node::hold`], with `paid`: the sender's check budget was already taken for it (an entry from its unchecked
+    /// queue).
+    fn hold_with(&mut self, e: SignedEntry, from: PeerId, at: HostTime, paid: bool) -> Result<bool, Fault> {
         let id = e.id();
         let author = e.entry.author;
         if self.former.contains(&author) {
@@ -1549,10 +1623,17 @@ impl Node {
         }
         let key = ChainKey::of(&e);
         let solicited = self.wanted.contains_key(&id);
-        if author != self.me && !solicited && !self.by_ref.contains_key(&id) && !self.may_verify(from, author, at) {
-            // More than this sender can make this member check for one author: dropped unchecked, no fault. If it was
-            // valid, the range refetch brings it back (coordinator).
-            self.dropped_unchecked += 1;
+        // Behind the sender's waiting unverified entries, first in first out (@fable-reviewer's F4), or past its check
+        // budget: it waits unverified in the sender's queue, checked as that budget refills (v0.1.3 P2-2; never dropped
+        // unchecked any more).
+        let behind = self.unchecked.get(&from).is_some_and(|q| !q.0.is_empty());
+        if author != self.me
+            && !solicited
+            && !paid
+            && !self.by_ref.contains_key(&id)
+            && (behind || !self.may_verify(from, author, at))
+        {
+            self.wait_unchecked(e, from, at);
             return Ok(false);
         }
         let unchecked = AcceptAll;
@@ -1581,13 +1662,12 @@ impl Node {
             *seen = e.entry.seq;
             self.seen_stamp.insert(key, e.entry.stamp.min(horizon));
         }
-        let links = self.fills_hole(&key, e.entry.seq);
         // While the author has entries waiting, a new one waits behind them, in chain order, rather than taking the
         // budget first.
         let queued = !solicited && self.deferred.get(&author).is_some_and(|q| !q.entries.is_empty());
         if author != self.me
             && !self.by_ref.contains_key(&id)
-            && (queued || !self.within_budget(author, solicited, links, e.entry.stamp, at))
+            && (queued || !self.within_budget(author, solicited, e.entry.stamp, at))
         {
             // Over the budget: delay it, never lose it (coordinator). It waits, checked, in the author's
             // queue, and is admitted (and relayed) in chain order as the budget refills; only an overflow is refused.
@@ -1596,57 +1676,175 @@ impl Node {
         self.insert_checked(e, from, at)
     }
 
-    /// Queue a checked entry over its author's budget, with its arrival time `at`; refuse it only if the author's queue
-    /// is full and its stamps say it made its entries faster than its rate.
+    /// Queue an entry past `from`'s check budget, unverified, in `from`'s own queue (condition 1). Past the sender's bound
+    /// ([`UNCHECKED_BYTES`]) the newest end is shed: the arrival itself, so what waits stays a run per chain.
+    fn wait_unchecked(&mut self, e: SignedEntry, from: PeerId, at: HostTime) {
+        let size = entry_bytes(&e);
+        let q = self.unchecked.entry(from).or_default();
+        if q.1 + size > UNCHECKED_BYTES {
+            self.unchecked_shed += 1;
+            return;
+        }
+        q.1 += size;
+        q.0.push_back((e, at));
+    }
+
+    /// Check waiting unverified entries, each sender's in arrival order, while its check budget allows.
+    fn check_unchecked(&mut self, at: HostTime) {
+        let senders: Vec<PeerId> = self.unchecked.iter().filter(|(_, q)| !q.0.is_empty()).map(|(s, _)| *s).collect();
+        for from in senders {
+            while let Some(author) = self.unchecked.get(&from).and_then(|q| q.0.front()).map(|(e, _)| e.entry.author) {
+                if !self.may_verify(from, author, at) {
+                    break;
+                }
+                let Some((e, arrived)) = self.unchecked.get_mut(&from).and_then(|q| {
+                    let x = q.0.pop_front();
+                    if let Some((e, _)) = &x {
+                        q.1 = q.1.saturating_sub(entry_bytes(e));
+                    }
+                    x
+                }) else {
+                    break;
+                };
+                let relay = e.clone();
+                if let Ok(true) = self.hold_with(e, from, arrived, true)
+                    && from == author
+                {
+                    self.relay_entry(relay, from);
+                }
+            }
+        }
+        self.unchecked.retain(|_, q| !q.0.is_empty());
+    }
+
+    /// Whether `peer`'s unverified queue has room for an answer: below half its bound (a range ask goes to a target only
+    /// then, so the answer isn't shed again; @fable-reviewer's condition on item 3).
+    fn unchecked_room(&self, peer: &PeerId) -> bool {
+        self.unchecked.get(peer).is_none_or(|q| q.1 * 2 < UNCHECKED_BYTES)
+    }
+
+    /// Queue a checked entry over its author's budget, with its arrival time `at`. Never refused or dropped as an action
+    /// (v0.1.3 P2-2, hard condition 1a): it waits in memory, then on disk, up to its author's honest allowance
+    /// ([`Node::defer_allowance`]); past that, or past the session's disk cap, the newest end of the queue is shed, and
+    /// its chain keeps the lowest shed seq as a hole that the range refetch asks for again once there is room (the
+    /// coordinator's ruling (c), with @fable-reviewer's conditions).
     fn defer(&mut self, e: SignedEntry, from: PeerId, at: HostTime) -> Result<bool, Fault> {
         let id = e.id();
         let author = e.entry.author;
-        let budget = self.cfg.rate_budget(self.rate_hz);
-        let cap = budget.pending;
-        let size = entry_bytes(&e);
-        let (present, rate_hz, final_frame) = (self.present, self.rate_hz.max(1), self.final_frame());
-        let q = self.deferred.entry(author).or_default();
+        let key = ChainKey::of(&e);
         let k = (e.entry.chain, e.entry.seq, id);
-        if q.entries.contains_key(&k) {
+        if self.shed_from.get(&key).is_some_and(|s| e.entry.seq >= *s) {
+            // Its place is kept as a hole, asked for again once the queue has room.
+            self.shed_entries += 1;
             return Ok(false);
         }
-        // Full: the earliest entries in chain order matter most (they link the chain), so a later one makes room by
-        // leaving, with no fault; the range refetch brings it back. Only an entry later than all of them is refused.
-        while (q.entries.len() >= cap || q.bytes + size > self.cfg.defer_bytes)
-            && q.entries.last_key_value().is_some_and(|(last, _)| *last > k)
-        {
-            if let Some((_, (old, _, _))) = q.entries.pop_last() {
-                q.bytes = q.bytes.saturating_sub(entry_bytes(&old));
-            }
+        if self.deferred.get(&author).is_some_and(|q| q.entries.contains_key(&k)) {
+            return Ok(false);
         }
-        if q.entries.len() >= cap || q.bytes + size > self.cfg.defer_bytes {
-            // A stall, not a flood (F3 K2, @coordinator-opus): while finality stands still, an honest
-            // author's entries pile up beyond the final cut until the pending cap and then this queue are full, however
-            // slowly it made them. If the stamps from the queue's first entry up to this one (capped at this member's
-            // present, so stamps ahead of it add nothing) hold no more entries than the author's rate and burst allow,
-            // it made them within its rate: drop this one with no fault, and the range refetch brings it back once
-            // finality moves. An author that packs more entries into its stamps than the rate allows is still refused,
-            // RateExceeded. Without a present (no tick yet) nothing is excused.
-            // No earlier than the final cut: an honest stall's waiting entries are stamped after it, and a flooder that
-            // back-dates one entry must not stretch the span (@design-reviewer's Low).
-            let first =
-                q.entries.values().map(|(q, _, _)| q.entry.stamp).min().unwrap_or(e.entry.stamp).max(final_frame);
-            let n = q.entries.len() + 1;
-            let within_rate = present.is_some_and(|p| {
-                let span_s = e.entry.stamp.min(p).0.saturating_sub(first.0) as f64 / rate_hz as f64;
-                n as f64 <= budget.per_s * span_s + budget.burst as f64
-            });
-            if within_rate {
-                self.stall_drops += 1;
+        let allowance = self.defer_allowance(author, e.entry.stamp);
+        let len = self.deferred.get(&author).map_or(0, |q| q.entries.len());
+        if len >= allowance {
+            let later =
+                self.deferred.get(&author).and_then(|q| q.entries.last_key_value()).is_some_and(|(l, _)| *l > k);
+            if !later || !self.shed_last(author) {
+                self.shed(key, e.entry.seq);
                 return Ok(false);
             }
-            self.events.push(AgreeEvent::Refused { entry: id, author, kind: FaultKind::RateExceeded });
-            let detail = "over the author's budget and its queue".into();
-            return Err(self.fault(from, Some(author), FaultKind::RateExceeded, detail));
         }
-        q.bytes += size;
-        q.entries.insert(k, (e, from, at));
+        let size = entry_bytes(&e);
+        let in_mem = self.deferred.get(&author).map_or(0, |q| q.bytes) + size <= self.cfg.defer_bytes;
+        let waiting = if in_mem {
+            Waiting::Mem(Box::new(e))
+        } else {
+            let mut slot = self.defer_store.as_mut().and_then(|st| st.put(&e));
+            // The session's disk cap: the author furthest over its allowance sheds first (condition 3), its newest
+            // entries, until the write fits (a segment's file goes with its last record) or it has nothing left.
+            while slot.is_none() && self.defer_store.as_ref().is_some_and(|st| !st.broken()) {
+                let Some(worst) = self.furthest_over(e.entry.stamp).filter(|w| *w != author) else { break };
+                if !self.shed_last(worst) {
+                    break;
+                }
+                slot = self.defer_store.as_mut().and_then(|st| st.put(&e));
+            }
+            match slot {
+                Some(slot) => Waiting::Disk { slot, stamp: e.entry.stamp },
+                None => {
+                    self.shed(key, e.entry.seq);
+                    return Ok(false);
+                }
+            }
+        };
+        let q = self.deferred.entry(author).or_default();
+        if let Waiting::Mem(_) = waiting {
+            q.bytes += size;
+        }
+        q.entries.insert(k, (waiting, from, at));
         Ok(false)
+    }
+
+    /// An author's honest allowance of waiting entries (condition 4, in stamps): what it can have made since its newest
+    /// entry admitted here (or its admission), at the per-frame rate, plus a burst, up to the later of this member's
+    /// present and `stamp`. Not capped by the history kept: an honest member back from minutes dark brings minutes of
+    /// entries.
+    fn defer_allowance(&self, author: MemberKey, stamp: Frame) -> usize {
+        let b = self.cfg.rate_budget(self.rate_hz);
+        let from = self.held_high.get(&author).copied().or_else(|| self.admitted_at.get(&author).copied());
+        let to = self.present.map_or(stamp, |p| p.max(stamp));
+        let frames = from.map_or(to.0, |f| to.0.saturating_sub(f.0));
+        let per_frame = b.per_s / f64::from(self.rate_hz.max(1));
+        (b.burst as f64 + per_frame * frames as f64).min((usize::MAX / 2) as f64) as usize
+    }
+
+    /// The author furthest over its allowance: one that has already gone past it (it holds a shed hole) before one that
+    /// hasn't, then by waiting entries over allowance. By the ratio alone an honest author's growing backlog could rank
+    /// above a flooder whose queue the cap already trimmed, and shed first [V: the disk-cap row, at entry 281 of 300].
+    fn furthest_over(&self, stamp: Frame) -> Option<MemberKey> {
+        self.deferred
+            .iter()
+            .filter(|(_, q)| !q.entries.is_empty())
+            .map(|(a, q)| {
+                let over = self.shed_from.keys().any(|k| k.author == *a);
+                (*a, over, q.entries.len() as f64 / self.defer_allowance(*a, stamp).max(1) as f64)
+            })
+            .max_by(|x, y| x.1.cmp(&y.1).then(x.2.total_cmp(&y.2)))
+            .map(|(a, _, _)| a)
+    }
+
+    /// Shed the newest waiting entry of `author` (its chain-order last), keeping its place as a hole; false if none
+    /// waits.
+    fn shed_last(&mut self, author: MemberKey) -> bool {
+        let Some((chain, seq)) =
+            self.deferred.get(&author).and_then(|q| q.entries.last_key_value()).map(|(k, _)| (k.0, k.1))
+        else {
+            return false;
+        };
+        self.shed(ChainKey { author, chain }, seq);
+        true
+    }
+
+    /// Shed `seq` on chain `key` and everything of that chain waiting above it, keeping the lowest shed seq as the
+    /// chain's hole, so one seq per chain is enough.
+    fn shed(&mut self, key: ChainKey, seq: u64) {
+        let s = self.shed_from.entry(key).or_insert(seq);
+        *s = (*s).min(seq);
+        self.shed_entries += 1;
+        let Some(q) = self.deferred.get_mut(&key.author) else { return };
+        let lo = (key.chain, seq, EntryRef(Hash([0; 32])));
+        let above: Vec<_> = q.entries.range(lo..).take_while(|(k, _)| k.0 == key.chain).map(|(k, _)| *k).collect();
+        for k in above {
+            let Some((w, _, _)) = q.entries.remove(&k) else { continue };
+            match w {
+                Waiting::Mem(e) => q.bytes = q.bytes.saturating_sub(entry_bytes(&e)),
+                Waiting::Disk { slot, .. } => {
+                    if let Some(st) = self.defer_store.as_mut() {
+                        st.forget(slot);
+                    }
+                }
+            }
+            if k.1 != seq {
+                self.shed_entries += 1;
+            }
+        }
     }
 
     /// Admit waiting entries, each author's in chain order, while its budget allows; relay each one admitted that its
@@ -1656,23 +1854,39 @@ impl Node {
             self.deferred.iter().filter(|(_, q)| !q.entries.is_empty()).map(|(a, _)| *a).collect();
         for a in authors {
             loop {
-                let Some((k, (e, from, arrived))) =
+                let Some((k, (w, from, arrived))) =
                     self.deferred.get(&a).and_then(|q| q.entries.iter().next().map(|(k, v)| (*k, v.clone())))
                 else {
                     break;
                 };
                 let held = self.by_ref.contains_key(&k.2);
-                let links = self.fills_hole(&ChainKey { author: a, chain: k.0 }, k.1);
-                if !held && !self.within_budget(a, false, links, e.entry.stamp, at) {
+                if !held && !self.within_budget(a, false, w.stamp(), at) {
                     break;
                 }
                 if let Some(q) = self.deferred.get_mut(&a) {
                     q.entries.remove(&k);
-                    q.bytes = q.bytes.saturating_sub(entry_bytes(&e));
+                    if let Waiting::Mem(e) = &w {
+                        q.bytes = q.bytes.saturating_sub(entry_bytes(e));
+                    }
                 }
+                let e = match w {
+                    Waiting::Mem(e) => Some(*e),
+                    Waiting::Disk { slot, .. } if held => {
+                        if let Some(st) = self.defer_store.as_mut() {
+                            st.forget(slot);
+                        }
+                        None
+                    }
+                    Waiting::Disk { slot, .. } => self.defer_store.as_mut().and_then(|st| st.take(slot)),
+                };
                 if held {
                     continue;
                 }
+                let Some(e) = e else {
+                    // A read failed: its place becomes a hole, asked for again.
+                    self.shed(ChainKey { author: a, chain: k.0 }, k.1);
+                    continue;
+                };
                 // Inserted as of its arrival, not now: this member's own deferral is no lateness of the author's
                 // (coordinator; a slow member pays its own excess).
                 if let Ok(true) = self.insert_checked(e.clone(), from, arrived)
@@ -1766,11 +1980,6 @@ impl Node {
         }
         self.wait_halvings.retain(|_, c| !c.is_empty());
         self.implausible_at.retain(|_, at| now.saturating_sub(*at) <= keep);
-    }
-
-    fn fills_hole(&self, key: &ChainKey, seq: u64) -> bool {
-        seq == self.linked_seq(key).saturating_add(1)
-            && self.by_seq.get(key).is_some_and(|m| m.range(seq.saturating_add(1)..).next().is_some())
     }
 
     /// The seq this member's chain `key` links through, from the final cut's head on.
@@ -2038,11 +2247,28 @@ impl Node {
             let first_waiting =
                 waiting.and_then(|q| q.entries.range(lo..).next().filter(|(k, _)| k.0 == key.chain).map(|(k, _)| k.1));
             let first_held = held.and_then(|m| m.range(next..).next().map(|(s, _)| *s));
-            let end = [first_waiting, first_held].into_iter().flatten().min().unwrap_or(high.saturating_add(1));
+            let mut end = [first_waiting, first_held].into_iter().flatten().min().unwrap_or(high.saturating_add(1));
+            // A shed hole (v0.1.3 P2-2) is the chain's head for this ask: the holes below it are asked as ever, and the
+            // shed part only once its author's queue has room, at most that much (never on the timer alone, which
+            // would fetch bytes there is no room for and shed them again; @fable-reviewer's conditions).
+            let mut room = MAX_FETCH as u64;
+            if let Some(&shed) = self.shed_from.get(key) {
+                if next < shed {
+                    end = end.min(shed);
+                } else {
+                    let waiting_n = waiting.map_or(0, |q| q.entries.len());
+                    let allowance = self.defer_allowance(key.author, Frame(0));
+                    if waiting_n * 2 >= allowance {
+                        continue;
+                    }
+                    room = (allowance - waiting_n) as u64;
+                    self.shed_from.remove(key);
+                }
+            }
             if end == next {
                 continue;
             }
-            let count = (end - next).min(MAX_FETCH as u64) as u32;
+            let count = (end - next).min(MAX_FETCH as u64).min(room.max(1)) as u32;
             let tries = match self.range_asked.get(key) {
                 Some(&(f, at, t)) if f == next => {
                     if now.saturating_sub(at) < self.cfg.fetch_retry_ns << t.min(4) {
@@ -2094,7 +2320,8 @@ impl Node {
             // (A'), scale fix 5.1: the author alone first, unless its link to this member is silent or lossy; then
             // the author and the best-linked peers whose votes hold the gap, a few more on each retry. Never everyone:
             // a congested downlink would get n - 1 answers.
-            let targets = self.ask_targets(key, next, tries, vote_only);
+            let mut targets = self.ask_targets(key, next, tries, vote_only);
+            targets.retain(|t| self.unchecked_room(t));
             for (from_seq, count) in ranges {
                 let w = Wire::FetchRange { author: key.author, chain: key.chain, from_seq, count };
                 let b = Bytes::from(codec::encode(&w));
@@ -2281,7 +2508,9 @@ impl Node {
             return true;
         }
         let b = self.cfg.rate_budget(self.rate_hz);
-        let cap = 2 * (b.pending as u64 + b.burst as u64) * 1000;
+        // Its own size since v0.1.3 P2-2 (@fable-reviewer), not the old pending cap's: twice CHECK_BURST_S of the rate
+        // plus twice the burst, the same as before at the defaults.
+        let cap = 2 * ((b.per_s * CHECK_BURST_S) as u64 + b.burst as u64) * 1000;
         let rate = (2.0 * b.per_s * 1000.0).round() as u128;
         let (tokens, last) = self.verify_budget.get(&(from, author)).copied().unwrap_or((cap, at));
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
@@ -2395,6 +2624,15 @@ impl Node {
                     self.events.push(AgreeEvent::Equivocation { author, chain: key.chain, seq });
                 }
                 self.repredict(key);
+                // The allowance starts from the author's linked head, not the newest entry held: a flush arrives out of
+                // order, and a high seq taken in first would otherwise shrink the allowance to a burst and shed an
+                // honest backlog [V: 507 and 613 of a 9 s flush before this].
+                if let Some(st) =
+                    self.pred_head.get(&key).and_then(|(_, h)| self.log.get(&key, h)).map(|e| e.entry.stamp)
+                {
+                    let h = self.held_high.entry(author).or_insert(st);
+                    *h = (*h).max(st);
+                }
                 Ok(true)
             }
             Err(r) => {
@@ -2416,11 +2654,9 @@ impl Node {
     }
 
     /// Whether the author's budget admits one more entry; takes it if so.
-    /// `links`: the entry fills a hole (see [`Node::fills_hole`]). It is exempt from the pending cap, since it is what
-    /// lets the author's pending entries become final, but not from the tokens.
     /// `stamp`: the entry's. One stamped below the author's outage mark takes its outage allowance when the tokens are
-    /// out (F3 K8), never past the pending cap.
-    fn within_budget(&mut self, author: MemberKey, solicited: bool, links: bool, stamp: Frame, at: HostTime) -> bool {
+    /// out (F3 K8).
+    fn within_budget(&mut self, author: MemberKey, solicited: bool, stamp: Frame, at: HostTime) -> bool {
         if self.core.mutated(Mutation::RateLimitRemoved) {
             return true;
         }
@@ -2431,15 +2667,12 @@ impl Node {
         let (tokens, last) = self.budget.get(&author).copied().unwrap_or((cap, at));
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
         let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
-        let pending = self.pending_by_author.get(&author).copied().unwrap_or(0);
-        let capped = pending >= budget.pending && !links;
-        if !solicited && (tokens < 1000 || capped) {
+        // No pending cap (v0.1.3 P2-2): an author's entries beyond the final cut are never held back for their number,
+        // so a stall never stops its inputs. Only the tokens pace admission.
+        if !solicited && tokens < 1000 {
             self.budget.insert(author, (tokens, at.max(last)));
             let backlog = self.outage_mark.get(&author).is_some_and(|m| stamp < *m);
-            if !capped
-                && backlog
-                && let Some(n) = self.outage_allow.get_mut(&author).filter(|n| **n > 0)
-            {
+            if backlog && let Some(n) = self.outage_allow.get_mut(&author).filter(|n| **n > 0) {
                 *n -= 1;
                 self.outage_admitted += 1;
                 return true;
@@ -2469,7 +2702,7 @@ impl Node {
         }
         let pending = self.pending_by_author.get(&author).copied().unwrap_or(0);
         let hinted = self.hinted.values().filter(|(a, _, _, _)| *a == author).count();
-        if pending + hinted >= self.cfg.rate_budget(self.rate_hz).pending {
+        if pending + hinted >= self.cfg.rate_budget(self.rate_hz).backlog {
             return;
         }
         self.hinted.insert(id, (author, voter, self.now.0, i64::MIN));
@@ -3870,14 +4103,20 @@ impl Node {
         }
     }
 
-    /// Drop the range index's rows for entries stamped below the kept frames (@design-reviewer's Low 2): no honest
-    /// member asks that far back by range (it would be late everywhere). Each chain's prefix only, so the index stays
-    /// a contiguous run of a chain's tail; the log itself is not pruned yet (spec 5).
+    /// Drop the range index's rows for final entries stamped below the kept frames (@design-reviewer's Low 2). Each
+    /// chain's prefix only, so the index stays a contiguous run of a chain's tail; the log itself is not pruned yet
+    /// (spec 5). Only final ones, at or below the chain's head in this member's final cut: since P2-1 nothing is late,
+    /// so an entry not final yet is asked for by range however old its stamp (an honest member back from a long dark
+    /// spell), and an index without it would answer from a higher seq, so the hole would never fill (P2-4's honest
+    /// flush stalled for good that way).
     fn prune_by_seq(&mut self) {
         let to = self.kept_from;
         for (key, m) in self.by_seq.iter_mut() {
+            let i = self.final_heads.heads.binary_search_by(|h| h.chain.cmp(&key.chain)).ok();
+            let final_seq =
+                i.map(|i| self.final_heads.heads[i]).filter(|h| h.author == key.author).map_or(0, |h| h.seq);
             while let Some((&seq, id)) = m.iter().next() {
-                if self.log.get(key, id).is_some_and(|e| e.entry.stamp >= to) {
+                if seq > final_seq || self.log.get(key, id).is_some_and(|e| e.entry.stamp >= to) {
                     break;
                 }
                 m.remove(&seq);
@@ -4029,7 +4268,7 @@ impl Node {
         }
         let push = parent.map(|parent| self.omitted_own(&parent, &cut)).unwrap_or_default();
         if !push.is_empty() {
-            self.send_all(Lane::Action, &Wire::Entries(push), &[]);
+            self.send_all(Lane::Action, &Wire::Entries(within_msg_bytes(push)), &[]);
         }
     }
 
@@ -4394,7 +4633,7 @@ impl Node {
             }
             // The wait is sized once, from the backlog claimed when it begins, at most the author's pending cap: a
             // growing or inflated claim can't stretch it.
-            let backlog = ((claim - held) as usize).min(budget.pending);
+            let backlog = ((claim - held) as usize).min(budget.backlog);
             let full = (backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
             let w = self.cap_wait.entry(key).or_insert(CapWait {
                 since: now,
@@ -4409,7 +4648,7 @@ impl Node {
                 w.advanced = now;
             }
             let w = *w;
-            let bound = (budget.pending as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
+            let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
             let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
             if !w.holds(now, bound, unbounded) {
                 if !w.lapsed {
@@ -4541,6 +4780,33 @@ impl Node {
     pub fn with_spill(mut self, spill: Box<dyn crate::spill::SpillLog>) -> Node {
         self.spill = Some(std::cell::RefCell::new(spill));
         self
+    }
+
+    /// Keep waiting entries on disk past memory in `store` (v0.1.3 P2-2). A local setting: members may differ.
+    pub fn with_defer_store(mut self, store: Box<dyn crate::defer_store::DeferStore>) -> Node {
+        self.defer_store = Some(store);
+        self
+    }
+
+    /// The deferred store's bytes on disk (a diagnostic; `None` without one).
+    pub fn defer_disk_bytes(&self) -> Option<u64> {
+        self.defer_store.as_ref().map(|st| st.bytes())
+    }
+
+    /// Entries waiting unverified for their senders' check budgets, and entries shed past a sender's bound (diagnostics).
+    pub fn unchecked_state(&self) -> (usize, u64) {
+        (self.unchecked.values().map(|q| q.0.len()).sum(), self.unchecked_shed)
+    }
+
+    /// The authors with a shed hole on some chain (a test of who shed).
+    #[cfg(test)]
+    pub(crate) fn shed_authors(&self) -> std::collections::BTreeSet<MemberKey> {
+        self.shed_from.keys().map(|k| k.author).collect()
+    }
+
+    /// Entries shed past an author's honest allowance or the disk cap (their places kept as holes; a diagnostic).
+    pub fn shed_entries(&self) -> u64 {
+        self.shed_entries
     }
 
     /// The spill's bytes on disk, and whether it broke (diagnostics; `None` without one).
@@ -4724,19 +4990,12 @@ impl Node {
         }
     }
 
-    /// Whether the driver should make no new hand entries now: the unacknowledged backlog is over the burst, so more
-    /// would only be refused or void as late (coordinator, point 3). Edits are never held back.
+    /// Whether the unacknowledged backlog is over the burst (a diagnostic since v0.1.3 P2-2: the driver holds and thins
+    /// nothing for it, see the seam's `backlogged`).
     pub fn backlogged(&self) -> bool {
-        self.backlog() > self.burst() || self.near_pending_cap()
-    }
-
-    /// Whether this member's own entries beyond the final cut are within a burst of the pending cap every receiver
-    /// holds per author (agreement.md 2). Past it, receivers defer its new entries, so they can't hold the cuts that
-    /// name them and can't vote: a finality stand-still would feed itself. Only a long stand-still gets here (at the lag
-    /// cap the entries beyond the final cut stay well under it).
-    pub fn near_pending_cap(&self) -> bool {
-        let b = self.cfg.rate_budget(self.rate_hz);
-        self.unfinal_own() + b.burst as usize > b.pending
+        // No pending cap since v0.1.3 P2-2, so no receiver defers an author's entries for their number beyond the
+        // final cut: the half of this gate that watched it went with it.
+        self.backlog() > self.burst()
     }
 
     /// Entries held in the log, and entries waiting for their author's budget (diagnostics).
@@ -4777,15 +5036,10 @@ impl Node {
         let _ = self.backlog_cap();
         let budget = self.cfg.rate_budget(self.rate_hz);
         let per_s = budget.per_s.max(1.0);
-        let bound = (budget.pending as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
+        let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
         let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
         self.range_high(&key) > self.linked_seq(&key)
             && self.cap_wait.get(&key).is_some_and(|w| w.holds(self.now.0, bound, unbounded))
-    }
-
-    /// Entries dropped from a full queue with no fault, as a stall's (see [`Node::defer`]; a diagnostic).
-    pub fn stall_drops(&self) -> u64 {
-        self.stall_drops
     }
 
     /// Entries admitted on an outage allowance rather than a token (F3 K8; a diagnostic).
@@ -5026,10 +5280,14 @@ impl Agreement for Node {
             let per_frame = (b.per_s.max(1.0) * 1000.0 / self.rate_hz.max(1) as f64) as u64;
             let (t, last) = self.own_tokens.unwrap_or((cap, entry.stamp));
             let t = t.saturating_add(per_frame.saturating_mul(entry.stamp.0.saturating_sub(last.0))).min(cap);
-            if t < 1000 {
+            // A player's input is never refused or delayed by the own budget (v0.1.3 P2-2, coordinator 11-30 after
+            // @fable-reviewer): a machine at a third of full speed stamps several inputs a frame. It is signed and counts,
+            // the tokens bottoming out at zero. API and script callers (every other class) keep OverRate, "not signed
+            // yet, try again".
+            if t < 1000 && entry.class != Class::Input {
                 return Err(SubmitError::OverRate);
             }
-            Some((t - 1000, entry.stamp.max(last)))
+            Some((t.saturating_sub(1000), entry.stamp.max(last)))
         };
         let e = entry.sign(self.signer.as_ref());
         let id = e.id();
@@ -5090,7 +5348,7 @@ impl Agreement for Node {
             let ns = self.budget.get(&from).map_or(0, |(_, last)| ns.min(at.0.saturating_sub(last.0)));
             // Less the burst: the tokens refill by up to that much over the silence, so the two together admit no
             // more than the silence at the author's rate, however often it goes quiet.
-            let allow = (ns as f64 / 1e9 * b.per_s - b.burst as f64).max(0.0).ceil().min(b.pending as f64) as u64;
+            let allow = (ns as f64 / 1e9 * b.per_s - b.burst as f64).max(0.0).ceil() as u64;
             self.outage_allow.insert(from, allow);
         }
         // (B), scale fix 5.1: a core message another member forwarded from its origin, processed as the origin's (its
@@ -5250,7 +5508,7 @@ impl Agreement for Node {
                     .filter_map(|id| self.by_ref.get(id).and_then(|k| self.log.get(k, id)).cloned())
                     .collect();
                 if !es.is_empty() {
-                    let b = Bytes::from(codec::encode(&Wire::Entries(es)));
+                    let b = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
                     self.out.push(Outgoing { to: from, lane: Lane::Action, bytes: b });
                 }
                 Ok(())
@@ -5266,7 +5524,7 @@ impl Agreement for Node {
                     })
                     .unwrap_or_default();
                 if !es.is_empty() {
-                    let b = Bytes::from(codec::encode(&Wire::Entries(es)));
+                    let b = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
                     self.out.push(Outgoing { to: from, lane: Lane::Action, bytes: b });
                 }
                 Ok(())
@@ -5285,6 +5543,7 @@ impl Agreement for Node {
                         }
                     }
                 }
+                self.check_unchecked(at);
                 self.admit_deferred(at);
                 first_err.map_or(Ok(()), Err)
             }
@@ -5314,6 +5573,7 @@ impl Agreement for Node {
             }
         }
         self.end_import();
+        self.check_unchecked(now);
         self.admit_deferred(now);
         self.ask_ranges();
         self.manage_relays();
@@ -5599,6 +5859,7 @@ impl Agreement for Node {
             recasts: self.recasts,
             implausible: self.implausible.values().sum(),
             spill_misses: self.spill_misses.get(),
+            defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
         }
     }
 

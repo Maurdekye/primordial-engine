@@ -771,6 +771,7 @@ impl Agreement for LockstepAgreement {
             recasts: 0,
             implausible: 0,
             spill_misses: 0,
+            defer_store_broken: false,
         }
     }
 

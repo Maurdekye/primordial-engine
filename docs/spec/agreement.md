@@ -79,7 +79,61 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     pe-app builds its `Node` from the world config, every peer runs the same compiled defaults, and the connection
     guard refuses a different build. The wiring must land before members can run different builds or worlds can
     change the settings (@design-reviewer's Low 2; @engine-architect).
-  - **The budget delays a valid entry but never loses it** (coordinator, on @fable-reviewer's; @design-reviewer's Low 1). Before, a refused entry left a hole in its author's chain
+  - **Nothing is refused or dropped as an action** (v0.1.3 P2-2; S3 v1.24; the user's hard condition 1a; the
+    coordinator's queue-bound ruling (c), after @fable-reviewer). This replaces the pending cap, the drops and the
+    refusals described in the bullets after this one, which record what came before.
+    - **No pending cap.** An author's entries beyond the final cut are never held back for their number, so a stall
+      never stops its inputs. `RateBudget::backlog` (`backlog_s`, forty seconds, with its floor) is now only the
+      leader's backlog cap (section 3) and the size of a few buckets; it caps nothing that is admitted.
+    - **Waiting entries.** Over its author's tokens, a checked entry waits in the author's queue, in chain order:
+      in memory up to `defer_bytes`, then on disk (`defer_store`: fixed-size segment files, `DEFER_SEGMENT_BYTES`,
+      each removed with its last waiting record, the one being written too, never truncated in place: on Windows
+      `set_len` on an append-mode handle is refused, which marked the store broken (@fable-reviewer's N1). The disk
+      holds what still waits, never what passed through; a store that fails a write or read sheds everything past
+      memory from then on, shown in `AgreeStats::defer_store_broken` and pe-app's log), up
+      to the author's **honest allowance**: what it can have made since its linked head here (or its admission), at
+      the per-frame rate, plus a burst, up to the present (from the linked head, not the newest entry held: a flush
+      arrives out of order, and a high seq taken in first would shrink the allowance and shed an honest backlog). The allowance is in stamps, never in
+      arrival rate, and is not capped by the history kept: an honest member back from minutes dark brings minutes of
+      entries. Ten minutes of two hands a frame at 60 Hz is about 72,000 entries, about 19 MB per author [I] (that
+      is not `per_s × keep_s`, which is about 2.2 MB, roughly `defer_bytes`). All authors' waiting entries share one
+      disk cap per session (`DEFER_DISK_CAP`, 256 MiB, a placeholder until P2-4 measures), beside the entry log's,
+      counted on the live segments' bytes. That bounds disk by live segments, not live bytes: a segment stays while
+      any one of its records waits, so sparse long-waiting records pin whole 4 MiB segments. An honest backlog
+      interleaved with a flooder at twice the budget pins about three times its own bytes [I] (a ten-minute 19 MB
+      backlog about 57 MB, inside the cap); the worst case, one waiting record per segment, fills the cap with 64
+      records, after which the cap's shed order applies (@engine-architect's Low). P2-4's ten-minute measurement
+      reports pinned against live bytes; compaction or smaller segments wait for that figure.
+    - **Shed past it, keeping the place.** Past the allowance, or past the disk cap, the newest end of a queue is
+      shed. At the cap the author furthest over its allowance sheds first (one that has already gone past it, holding
+      a shed hole, before one that hasn't; then by waiting entries over allowance), its newest entries, until the
+      write fits; if it has nothing left, the arrival itself is shed. A shed entry's bytes go,
+      and its chain keeps the lowest shed seq as a hole. Arrivals at or above it are shed too while it is set, so one seq per chain is enough. The hole is
+      never asked on a timer: the range refetch treats it as the chain's head (holes below it are asked as ever), and
+      asks the shed part only once the author's queue is below half its allowance, at most what there is room for,
+      from the members it would ask anyway. Those answers wait and pay the budget like any entry.
+    - **No exception for what votes name.** A cut a quorum's votes include can name a flooder's entries above a
+      member's shed hole; the member links up to it through the room-based re-ask above, with no exception to the
+      allowance. A single-chain flood at twice the budget reaches final frame 1164 (of 1200 at 10 s) at n = 3 and 4
+      and 1032 at n = 2, with nothing refused [V]. An earlier stall at frame 744 for good was measured before the
+      allowance counted from the linked head; a "needed" exception for entries other members' votes claim never fired
+      once the author's own claim was excluded (a claim is recorded only above what this member has seen, shed
+      entries included), and finality was the same with it forced off, so it was taken out (the coordinator's ruling
+      after @fable-reviewer's N2 and @engine-architect).
+    - **A player's input is never refused by its own budget.** `submit` signs a `Class::Input` entry even with the own
+      tokens spent; other classes keep `OverRate` ("not signed yet, try again"). A chain past its rate can then be
+      found implausible by the others, which removes nobody (the leader stops waiting for its claims).
+    - **No backlog gate on the driver.** `backlogged()` is a diagnostic: pe-app signs every frame's poses however far
+      behind finality is (the coordinator's ruling after @fable-reviewer: a thinned pose can drop a hit the player
+      saw). A member cut off for a while brings about twice the backlog back that thinning left; catching up took
+      19 s after 37 s cut off at 120 Hz, against 15 s thinned, and a member dark 3 s on a 20 % lossy link is level
+      again by 12-16 s, against 10 s [V, pe-agree sims]: the ruled price of never thinning.
+    - **`Wire::Entries` within 1 MiB.** Every answer and push carries at most 1 MiB of entry bytes (at least one
+      entry), below pe-net's `L_msg` (2 MiB), which refuses a larger message for good (@shader-lang's audit L5).
+    - **Known limits.** (i) In a shed hole, an entry held only by its author is lost if that author leaves first
+      (only past the honest bound). (ii) v0.1.3 has no kick: a flooder stuck past its allowance leaves a hole in its
+      chain, and P2-6's join guard holds joins on it until the session restarts without it.
+  - **The budget delays a valid entry but never loses it** (before v0.1.3 P2-2; superseded by the bullet above) (coordinator, on @fable-reviewer's; @design-reviewer's Low 1). Before, a refused entry left a hole in its author's chain
     that nothing fetched back: at 120 Hz a 3 s stall's flush (720 entries into a burst of 240) cut the member off for
     good. Now:
     - **Defer, don't refuse.** An entry that passes every check but is over its author's budget waits in the author's
@@ -145,8 +199,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       member has checked is never given up, so an author that sends one entry far ahead and withholds the gap below it
       can hold the leader's cuts back for the whole wait, about 41 s, once per chain until the gap is filled [I, by
       code]: liveness only, never safety. Fine between friends.
-    - **Checks are capped too:** per sender and author, twice the rate, with a burst of twice (pending cap + burst).
-      Past it an entry is dropped unchecked, with no fault, so a flood can't burn a peer's CPU on signatures. An entry
+    - **Checks are capped too:** per sender and author, twice the rate, with a burst of twice (`CHECK_BURST_S`, forty
+      seconds of the rate, + burst; the old pending cap's span, its own constant since v0.1.3 P2-2). Since P2-2 an entry
+      past it is not dropped: it waits unverified in its SENDER's queue (never counted against the author it claims,
+      which could be a forgery) and is checked as that budget refills, so a flooder delays only its own sends. Past
+      the sender's bound (`UNCHECKED_BYTES`, 4 MiB [I]) the newest is shed with no hole recorded, since its author is
+      unproven; a real author's chain still shows the hole through its head announcements (P2-3) and the range
+      refetch, which asks a target only while its unverified queue is below half the bound. Before P2-2: past it an
+      entry was dropped unchecked, with no fault, so a flood couldn't burn a peer's CPU on signatures. An entry
       dropped unchecked raises nothing, so its gap shows only once a later checked entry or a vote's heads name a seq
       past it; that works while the author votes (@engine-architect's nit). With the forty-second cap
       the burst is about 21,000 signatures at 60 Hz, about 1 s of CPU [I]: fine between friends, not for an open
@@ -871,8 +931,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     @design-reviewer, @harness-eng).
   - The log and its indexes (`ChainLog`, `by_ref`, `arrived`) grow for the whole session; pruning them is open work.
     The root cache is versioned by an insert counter, so a prune can't bring back a stale answer. The range index
-    (`by_seq`) is pruned with the kept frames: each chain's rows for entries stamped below `kept_from` go, since no
-    honest member asks that far back by range (@design-reviewer's Low 2, @engine-architect's Low 1).
+    (`by_seq`) is pruned with the kept frames: each chain's rows for final entries stamped below `kept_from` go
+    (@design-reviewer's Low 2, @engine-architect's Low 1), only those at or below the chain's head in this member's
+    final cut. Since P2-1 nothing is late, so an entry not final yet is asked for by range however old its stamp: an
+    honest member back from a long dark spell, or one whose flush was shed from a peer's unverified queue. An index
+    pruned past it answered from a higher seq, and the hole never filled: a flush of about 35,000 entries (292 s of
+    hands held) stalled for good at one seq (v0.1.3 P2-4's measurement) [V].
   - Open (@design-reviewer, not blocking): a Byzantine voter can fill an author's four vote-only
     claim slots with fabricated chain ids until checked entries reach them; a genuinely new chain of that author is
     then not claimable from votes until one of its entries arrives directly, which is fine while entries are

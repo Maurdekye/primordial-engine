@@ -1,0 +1,306 @@
+//! v0.1.3 P2-2: checked entries waiting for their author's budget, on disk past the memory a queue may hold
+//! (agreement.md 2, "Waiting entries"; the coordinator's queue-bound ruling (c)). Records go into fixed-size segment
+//! files, found by slot. A segment's file goes once its last record is taken or forgotten, so the disk holds what still
+//! waits and at most one partly released segment per writer, never what has passed through (@engine-architect's M1 on
+//! a0cd073f7). The session's whole deferred disk use is capped ([`DEFER_DISK_CAP`]) on the live segments' bytes; past
+//! it the node sheds (keeps only a hole), the author furthest over its allowance first, which really frees room.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use pe_seams::SignedEntry;
+
+use crate::store::Fs;
+
+/// The most bytes all waiting entries may take on disk in one session, beside the entry log's own cap
+/// ([`crate::spill::DEFAULT_CAP_BYTES`]). A placeholder [I] until P2-4's measurements size it: an honest member back
+/// from ten dark minutes brings about 19 MB per author (two hand entries a frame at 60 Hz, unthinned).
+pub const DEFER_DISK_CAP: u64 = 256 << 20;
+
+/// The largest segment before a new one starts.
+pub const DEFER_SEGMENT_BYTES: u64 = 4 << 20;
+
+/// What the node needs of a deferred store (object-safe, so one node type serves `StdFs` and tests' `SimFs`).
+pub trait DeferStore: Send {
+    /// Write `e`; its slot, or `None` if the cap leaves no room or the store is broken (the caller sheds it).
+    fn put(&mut self, e: &SignedEntry) -> Option<u64>;
+    /// Read back and release the entry at `slot`; `None` if it was never written, already taken, or a read failed.
+    fn take(&mut self, slot: u64) -> Option<SignedEntry>;
+    /// Release `slot` without reading it (its entry was admitted another way, or shed).
+    fn forget(&mut self, slot: u64);
+    /// Bytes on disk now: the segments that still hold a waiting record, and the one being written.
+    fn bytes(&self) -> u64;
+    /// Whether a write or read failed.
+    fn broken(&self) -> bool;
+}
+
+/// One segment file: its bytes and how many of its records still wait.
+struct Segment {
+    bytes: u64,
+    live: usize,
+}
+
+/// The deferred store over a file system `F` ([`crate::store::StdFs`], or `SimFs` in tests).
+pub struct FsDeferStore<F: Fs> {
+    fs: F,
+    dir: PathBuf,
+    cap: u64,
+    seg: u64,
+    /// Each segment on disk, by number; the last is the one being written.
+    segments: BTreeMap<u32, Segment>,
+    file: Option<(u32, F::File)>,
+    readers: HashMap<u32, F::Reader>,
+    /// Each waiting record: its segment, offset and length.
+    slots: HashMap<u64, (u32, u64, u32)>,
+    next_slot: u64,
+    next_seg: u32,
+    total: u64,
+    broken: bool,
+}
+
+impl<F: Fs> FsDeferStore<F> {
+    /// A store in `dir` (which must exist; pe-app gives it the entry log's folder), at most `cap` bytes on disk.
+    pub fn create(fs: F, dir: &Path, cap: u64) -> FsDeferStore<F> {
+        FsDeferStore::create_with(fs, dir, cap, DEFER_SEGMENT_BYTES)
+    }
+
+    /// [`FsDeferStore::create`] with segments of at most `seg` bytes (tests use small ones).
+    pub fn create_with(fs: F, dir: &Path, cap: u64, seg: u64) -> FsDeferStore<F> {
+        FsDeferStore {
+            fs,
+            dir: dir.to_path_buf(),
+            cap,
+            seg: seg.max(1),
+            segments: BTreeMap::new(),
+            file: None,
+            readers: HashMap::new(),
+            slots: HashMap::new(),
+            next_slot: 0,
+            next_seg: 0,
+            total: 0,
+            broken: false,
+        }
+    }
+
+    fn path(&self, n: u32) -> PathBuf {
+        self.dir.join(format!("deferred-{n:08}.log"))
+    }
+
+    /// The segment to write `len` more bytes into: the current one, or a new one past the segment size.
+    fn writing(&mut self, len: u64) -> std::io::Result<u32> {
+        let full = self
+            .file
+            .as_ref()
+            .is_none_or(|(n, _)| self.segments.get(n).is_none_or(|s| s.bytes > 0 && s.bytes + len > self.seg));
+        if full {
+            let old = self.file.take().map(|(n, _)| n);
+            let n = self.next_seg;
+            self.next_seg += 1;
+            let path = self.path(n);
+            let f = self.fs.create_new(&path)?;
+            self.file = Some((n, f));
+            self.segments.insert(n, Segment { bytes: 0, live: 0 });
+            // The segment written before may already hold nothing that waits.
+            if let Some(o) = old {
+                self.drop_if_empty(o);
+            }
+        }
+        Ok(self.file.as_ref().map(|(n, _)| *n).expect("opened above"))
+    }
+
+    /// Remove segment `n` if no record of it waits, the one being written too: it is closed first, and the next `put`
+    /// opens a new one. Never truncated in place: on Windows `set_len` on an append-mode handle is refused (Access is
+    /// denied), which marked the store broken for the session (@fable-reviewer's N1 on 15566ebed).
+    fn drop_if_empty(&mut self, n: u32) {
+        let Some(s) = self.segments.get(&n) else { return };
+        if s.live > 0 {
+            return;
+        }
+        let bytes = s.bytes;
+        self.readers.remove(&n);
+        if self.file.as_ref().is_some_and(|(w, _)| *w == n) {
+            if bytes == 0 {
+                return;
+            }
+            self.file = None;
+        }
+        self.segments.remove(&n);
+        self.total -= bytes;
+        if self.fs.remove(&self.path(n)).is_err() {
+            self.broken = true;
+        }
+    }
+
+    fn release(&mut self, slot: u64) -> Option<(u32, u64, u32)> {
+        let at = self.slots.remove(&slot)?;
+        if let Some(s) = self.segments.get_mut(&at.0) {
+            s.live = s.live.saturating_sub(1);
+        }
+        Some(at)
+    }
+}
+
+impl<F: Fs + Send> DeferStore for FsDeferStore<F>
+where
+    F::File: Send,
+    F::Reader: Send,
+{
+    fn put(&mut self, e: &SignedEntry) -> Option<u64> {
+        if self.broken {
+            return None;
+        }
+        let bytes = e.encode();
+        let len = bytes.len() as u64;
+        if self.total + len > self.cap {
+            return None;
+        }
+        let n = match self.writing(len) {
+            Ok(n) => n,
+            Err(_) => {
+                self.broken = true;
+                return None;
+            }
+        };
+        let file = &mut self.file.as_mut().expect("the writer").1;
+        if self.fs.append(file, &bytes).is_err() {
+            self.broken = true;
+            return None;
+        }
+        let s = self.segments.get_mut(&n).expect("the writer's segment");
+        let at = s.bytes;
+        s.bytes += len;
+        s.live += 1;
+        self.total += len;
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.slots.insert(slot, (n, at, len as u32));
+        Some(slot)
+    }
+
+    fn take(&mut self, slot: u64) -> Option<SignedEntry> {
+        let (n, at, len) = self.release(slot)?;
+        let read = (|| {
+            if !self.readers.contains_key(&n) {
+                let r = self.fs.open_read(&self.path(n)).ok()?;
+                self.readers.insert(n, r);
+            }
+            let reader = self.readers.get_mut(&n)?;
+            let bytes = self.fs.read_from(reader, at, len as usize).ok()?;
+            SignedEntry::decode(&bytes).ok()
+        })();
+        if read.is_none() {
+            self.broken = true;
+        }
+        self.drop_if_empty(n);
+        read
+    }
+
+    fn forget(&mut self, slot: u64) {
+        if let Some((n, _, _)) = self.release(slot) {
+            self.drop_if_empty(n);
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.total
+    }
+
+    fn broken(&self) -> bool {
+        self.broken
+    }
+}
+
+impl<F: Fs> Drop for FsDeferStore<F> {
+    fn drop(&mut self) {
+        self.readers.clear();
+        self.file = None;
+        let segs: Vec<u32> = self.segments.keys().copied().collect();
+        for n in segs {
+            let _ = self.fs.remove(&self.path(n));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SimFs;
+    use bytes::Bytes;
+    use pe_seams::test_util::{EntryBuilder, TestKeys};
+    use pe_seams::{Class, Frame};
+
+    fn entries(n: usize, payload: usize) -> Vec<SignedEntry> {
+        let keys = TestKeys::new(3, 1);
+        let mut b = EntryBuilder::new(&keys, 0);
+        (0..n).map(|i| b.next(Class::Input, Frame(i as u64), Bytes::from(vec![7; payload]))).collect()
+    }
+
+    fn store(cap: u64, seg: u64) -> FsDeferStore<SimFs> {
+        let mut fs = SimFs::new();
+        fs.create_dir_all(Path::new("d")).unwrap();
+        FsDeferStore::create_with(fs, Path::new("d"), cap, seg)
+    }
+
+    #[test]
+    fn a_waiting_entry_reads_back_as_written_and_the_disk_empties_when_none_waits() {
+        let mut s = store(1 << 20, 1 << 20);
+        let es = entries(5, 100);
+        let slots: Vec<u64> = es.iter().map(|e| s.put(e).expect("room")).collect();
+        assert!(s.bytes() > 0);
+        assert_eq!(s.take(slots[2]).map(|e| e.id()), Some(es[2].id()));
+        assert_eq!(s.take(slots[2]), None, "taken once");
+        s.forget(slots[0]);
+        for &i in &[1, 3, 4] {
+            assert_eq!(s.take(slots[i]).map(|e| e.id()), Some(es[i].id()));
+        }
+        assert_eq!(s.bytes(), 0, "emptied once nothing waits");
+        assert!(!s.broken());
+        let slot = s.put(&es[0]).expect("room again");
+        assert_eq!(s.take(slot).map(|e| e.id()), Some(es[0].id()), "writes again after emptying");
+    }
+
+    #[test]
+    fn past_the_cap_nothing_is_written() {
+        let es = entries(10, 1000);
+        let one = es[0].encode().len() as u64;
+        let mut s = store(3 * one, 1 << 20);
+        let put: Vec<Option<u64>> = es.iter().take(4).map(|e| s.put(e)).collect();
+        assert!(put[..3].iter().all(Option::is_some) && put[3].is_none(), "{put:?}");
+        assert!(!s.broken(), "a full store isn't broken");
+    }
+
+    /// @engine-architect's M1 on a0cd073f7: one record that never drains while many pass through holds its segment,
+    /// not everything written since. With 4-record segments, a record kept from the first segment and 200 put and
+    /// taken after it leave at most that segment and the one being written on disk, and the cap still has room.
+    #[test]
+    fn a_record_that_never_drains_holds_its_segment_not_what_passed_through() {
+        let es = entries(201, 100);
+        let one = es[0].encode().len() as u64;
+        let mut s = store(20 * one, 4 * one);
+        let kept = s.put(&es[0]).expect("room");
+        for e in &es[1..] {
+            let slot = s.put(e).expect("room: released segments go");
+            assert_eq!(s.take(slot).map(|x| x.id()), Some(e.id()));
+        }
+        assert!(s.bytes() <= 8 * one, "{} bytes on disk for one waiting record", s.bytes());
+        assert_eq!(s.take(kept).map(|x| x.id()), Some(es[0].id()));
+        assert!(!s.broken());
+    }
+
+    /// @fable-reviewer's F1 on a0cd073f7: with room for three records, put a, put b, take a, put c, take b, put d must
+    /// fit, since one record waits. Before segments the file only emptied when nothing waited, so d was refused.
+    #[test]
+    fn churn_with_one_record_waiting_never_fills_the_cap() {
+        let es = entries(4, 100);
+        let one = es[0].encode().len() as u64;
+        let mut s = store(3 * one, 2 * one);
+        let a = s.put(&es[0]).expect("a");
+        let b = s.put(&es[1]).expect("b");
+        assert!(s.take(a).is_some());
+        let c = s.put(&es[2]).expect("c");
+        assert!(s.take(b).is_some());
+        let d = s.put(&es[3]).expect("d must fit: one record waits");
+        assert_eq!(s.take(c).map(|e| e.id()), Some(es[2].id()));
+        assert_eq!(s.take(d).map(|e| e.id()), Some(es[3].id()));
+    }
+}

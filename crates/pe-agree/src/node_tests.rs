@@ -155,13 +155,8 @@ struct Sim {
     flooder: Option<usize>,
     /// Errors `receive` returned (only with a flooder).
     refused: usize,
-    /// A member that keeps making hand entries whatever its backlog (its transport flushes everything after a stall).
-    unpaced: Option<usize>,
     /// The payload size of the per-frame hand entries and edits, bytes (24 by default; real hand poses are 55-75 B).
     payload_bytes: usize,
-    /// A member paced as pe-app's F3 S1 does: while backlogged, its hands go on one frame in `rate / 30`
-    /// (`HAND_FLOOR_HZ`), never stop.
-    floored: Option<usize>,
     /// Per member: each cut handed out for roots, with what `entries_for_cut` answered for every frame from the
     /// member's final frame up to the cut's (the pipelined-void property, coordinator).
     rooted: Vec<Vec<Rooted>>,
@@ -176,8 +171,6 @@ struct Sim {
     /// cut over the burst) would have paced.
     paced_frames: Vec<usize>,
     old_rule_frames: Vec<usize>,
-    /// Per member: of the paced frames, those near the receivers' pending cap (`Node::near_pending_cap`).
-    near_cap_frames: Vec<usize>,
     /// Count range refetches each member sends for this chain (decodes protocol messages; off by default).
     count_ranges: Option<pe_seams::ChainId>,
     /// (members, from frame, until ms): those members vote a wrong root for every cut at or past the frame until the
@@ -291,9 +284,7 @@ impl Sim {
             stall_all: None,
             stall_every: None,
             flooder: None,
-            floored: None,
             refused: 0,
-            unpaced: None,
             payload_bytes: 24,
             rooted: vec![Vec::new(); n as usize],
             max_depth: 0,
@@ -302,7 +293,6 @@ impl Sim {
             blackout_until: 0,
             paced_frames: vec![0; n as usize],
             old_rule_frames: vec![0; n as usize],
-            near_cap_frames: vec![0; n as usize],
             count_ranges: None,
             lose_fetch: None,
             wrong_root: None,
@@ -518,24 +508,16 @@ impl Sim {
             let present = clock.frame_at(now).unwrap();
             if self.now > 0 && self.last_frame[i] != Some(present) {
                 self.last_frame[i] = Some(present);
-                // As pe-app does: no new hand entries while the unconfirmed backlog is over the burst (they would be
-                // void as late); edits always go (coordinator, point 3).
-                // A flooder ignores it.
-                // Through the seam, as pe-app reads it: a missing override would show here as never pacing.
+                // Counted only: since v0.1.3 P2-2 pe-app signs every frame's hands whatever its backlog (the
+                // coordinator's ruling after @fable-reviewer), so nothing here holds them back.
+                // Through the seam, as pe-app reads it.
                 let over = Agreement::backlogged(&self.nodes[i]);
                 if over {
                     self.paced_frames[i] += 1;
-                    if self.nodes[i].near_pending_cap() {
-                        self.near_cap_frames[i] += 1;
-                    }
                 }
                 if self.nodes[i].unfinal_own() > self.nodes[i].burst() {
                     self.old_rule_frames[i] += 1;
                 }
-                let floor_gap = (clock.0 as u64 / 30).max(1);
-                let on_floor = self.floored == Some(i) && present.0.is_multiple_of(floor_gap);
-                let hands =
-                    if over && self.flooder != Some(i) && self.unpaced != Some(i) && !on_floor { 0 } else { hands };
                 let stamp = Frame(present.0 + self.stamp_lead[i]);
                 for k in 0..hands + edits {
                     let class = if k < hands { Class::Input } else { Class::Edit };
@@ -1155,7 +1137,12 @@ fn the_cut_lag_holds_a_spike_s_lateness_for_its_window() {
 }
 
 #[test]
-fn a_flooding_author_is_held_to_its_budget() {
+fn a_flooding_author_is_delayed_and_shed_past_its_allowance_never_refused() {
+    // v0.1.3 P2-2 (hard condition 1a; the coordinator's ruling (c)): 2,000 entries packed eight a frame arrive in one
+    // instant. The burst is held, the rest waits up to the author's honest allowance (its stamps at the rate) and the
+    // rest is shed, its place kept as a hole: none is refused. Then, as time passes, the rate admits what waits, with no
+    // cap on what is held beyond the final cut. Red before: past the pending cap and the queue, entries were refused
+    // RateExceeded, and what was held stopped at the pending cap.
     use crate::codec::{Wire, encode};
     let keys = TestKeys::new(8, 3);
     let line = LineId::origin();
@@ -1163,34 +1150,29 @@ fn a_flooding_author_is_held_to_its_budget() {
     let mut cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
     sized(&mut cfg);
     let budget = cfg.rate_budget(60);
-    let (burst, cap) = (budget.burst as usize, budget.pending);
+    let burst = budget.burst as usize;
     let mut node = Node::new(cfg, Box::new(keys.signer(0)), Box::new(keys.clone()), HostTime(0));
     let mut b = EntryBuilder::new(&keys, 1);
-    // 2000 entries in one instant: the burst is held, as many as the pending cap wait for the budget, and only the
-    // rest are refused, as over the budget and its queue (coordinator: delay, never lose, up to a cap).
     let mut ok = 0;
     for i in 0..2000u64 {
-        let e = b.next(Class::Input, Frame(i / 4), Bytes::from_static(b"x"));
+        let e = b.next(Class::Input, Frame(i / 8), Bytes::from_static(b"x"));
         if node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), HostTime(0)).is_ok() {
             ok += 1;
         }
     }
-    assert_eq!(node.held_entries(), burst);
-    assert_eq!(node.deferred_entries(), cap);
-    assert_eq!(ok, burst + cap);
-    let refused = node
-        .events()
-        .iter()
-        .filter(|e| matches!(e, AgreeEvent::Refused { kind: pe_seams::FaultKind::RateExceeded, .. }))
-        .count();
-    assert_eq!(refused, 2000 - burst - cap);
-    // Over time the rate admits the waiting entries, but never past the cap on entries held beyond the final cut
-    // (none is final here).
+    let (held, waiting, shed) = (node.held_entries(), node.deferred_entries(), node.shed_entries() as usize);
+    eprintln!("2,000 at once: {held} held, {waiting} waiting, {shed} shed");
+    assert_eq!(ok, 2000, "none refused");
+    assert!(node.events().iter().all(|e| !matches!(e, AgreeEvent::Refused { .. })), "refused");
+    assert_eq!(held, burst);
+    assert_eq!(held + waiting + shed, 2000, "every entry held, waiting or shed");
+    assert!(shed > 0, "a flood packed past the rate was never shed: the test doesn't bite");
+    // Over time the rate admits what waits, with no cap on entries held beyond the final cut (none is final here).
     for i in 1..=200i64 {
         let e = b.next(Class::Input, Frame(600 + i as u64), Bytes::from_static(b"x"));
         let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), HostTime(i * 100 * MS));
     }
-    assert_eq!(node.held_entries(), cap);
+    assert!(node.held_entries() > held + waiting / 2, "what waited wasn't admitted: {}", node.held_entries());
 }
 
 #[test]
@@ -1242,14 +1224,14 @@ fn a_revote_in_the_same_view_is_already_voted_and_an_unknown_cut_is_not_votable(
 /// The pending cap these scenarios are sized for: four seconds of the author's rate (1,020 at 60 Hz, 1,920 at
 /// 120 Hz), the default until the friend test's stopgap raised it to forty (@coordinator-opus). Tests of
 /// what happens at and past the cap pin it, so they reach the cap within seconds.
-const SIZED_PENDING_S: f64 = 4.0;
+const SIZED_BACKLOG_S: f64 = 4.0;
 
-/// Pins the pending cap to [`SIZED_PENDING_S`].
+/// Pins the pending cap to [`SIZED_BACKLOG_S`].
 fn sized(c: &mut NodeConfig) {
-    c.pending_s = SIZED_PENDING_S;
+    c.backlog_s = SIZED_BACKLOG_S;
 }
 
-/// The rate budget at `rate_hz` with the pending cap pinned to [`SIZED_PENDING_S`].
+/// The rate budget at `rate_hz` with the pending cap pinned to [`SIZED_BACKLOG_S`].
 fn sized_budget(rate_hz: u32) -> crate::RateBudget {
     let mut c = NodeConfig::new(LineId::origin(), Vec::new(), genesis_cut());
     sized(&mut c);
@@ -1611,7 +1593,7 @@ fn genesis_cut() -> Cut {
 fn the_budget_follows_the_worlds_rate() {
     use crate::RateBudget;
     let cfg = NodeConfig::new(LineId::origin(), Vec::new(), genesis_cut());
-    let b = |per_s, burst, pending| RateBudget { per_s, burst, pending };
+    let b = |per_s, burst, backlog| RateBudget { per_s, burst, backlog };
     // The pending cap is forty seconds of the rate, the friend test's stopgap (@coordinator-opus).
     assert_eq!(cfg.rate_budget(30), b(150.0, 75, 6_000), "30 Hz: the rate's and the burst's floors");
     assert_eq!(cfg.rate_budget(60), b(255.0, 127, 10_200));
@@ -1655,10 +1637,10 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("extra_per_s", Box::new(|c| c.extra_per_s = 31)),
         ("budget_slack", Box::new(|c| c.budget_slack = 1.5)),
         ("burst_s", Box::new(|c| c.burst_s = 0.6)),
-        ("pending_s", Box::new(|c| c.pending_s = 5.0)),
+        ("backlog_s", Box::new(|c| c.backlog_s = 5.0)),
         ("min_rate_per_s", Box::new(|c| c.min_rate_per_s = 151)),
         ("min_burst", Box::new(|c| c.min_burst = 61)),
-        ("min_pending", Box::new(|c| c.min_pending = 601)),
+        ("min_backlog", Box::new(|c| c.min_backlog = 601)),
         ("defer_bytes", Box::new(|c| c.defer_bytes += 1)),
         ("cut_interval_s", Box::new(|c| c.cut_interval_s = 0.2)),
         ("silence_s", Box::new(|c| c.silence_s = 20.0)),
@@ -1759,18 +1741,33 @@ fn a_flooder_at_twice_the_budget_is_held_to_it() {
             first_s = node.held_entries() as i64;
         }
     }
-    // Held: the burst and then the rate; the rest waits (and would be refused once its queue is full).
+    // Held: the burst and then the rate, never more; the rest waits up to the author's honest allowance and is shed
+    // past it (v0.1.3 P2-2), none refused. With no peer here, nothing asks the shed hole again.
     let total = node.held_entries() as i64;
-    assert_eq!(node.deferred_entries() as i64, 3 * sent_per_s - total);
+    let (waiting, shed) = (node.deferred_entries() as i64, node.shed_entries() as i64);
+    assert_eq!(total + waiting + shed, 3 * sent_per_s, "every entry held, waiting or shed");
+    assert!(node.events().iter().all(|e| !matches!(e, AgreeEvent::Refused { .. })), "refused");
     let (burst, rate) = (budget.burst as i64, budget.per_s as i64);
     assert!((first_s - (burst + rate)).abs() <= 2, "first second: {first_s} passed, want {}", burst + rate);
-    assert!((total - (burst + 3 * rate)).abs() <= 2, "three seconds: {total} passed, want {}", burst + 3 * rate);
-    assert!((total as usize) < budget.pending, "the pending cap is not what held it");
+    assert!(total <= burst + 3 * rate + 2, "three seconds: {total} passed, more than {}", burst + 3 * rate);
+    assert!(shed > 0, "a flood at twice the budget was never shed");
 }
 
 #[test]
 fn a_flooding_member_cannot_starve_two_hands_per_frame() {
     flood_run(false);
+}
+
+/// P2-2's needed-entry rule at n = 2 and 3 (@fable-reviewer and the coordinator on F2): with the author's own claim
+/// excluded, at n = 2 no other voter can claim the flooder's chain.
+#[test]
+fn a_flooding_member_cannot_starve_two_hands_per_frame_at_n_2() {
+    flood_run_n(2, false);
+}
+
+#[test]
+fn a_flooding_member_cannot_starve_two_hands_per_frame_at_n_3() {
+    flood_run_n(3, false);
 }
 
 #[test]
@@ -1781,31 +1778,39 @@ fn a_flood_split_over_two_chains_cannot_starve_two_hands_per_frame() {
 }
 
 fn flood_run(two_chains: bool) {
-    // Member 3 submits twice its budget every frame at 120 Hz (8 entries a frame); the others send two hands each.
-    // Peers refuse the flood beyond the budget, never an honest entry, and the honest entries all become final. The
-    // pending cap is pinned (`SIZED_PENDING_S`), so the flood fills it and its queue within the run.
+    flood_run_n(4, two_chains);
+}
+
+/// [`flood_run`] with `n` members, the last of them the flooder.
+fn flood_run_n(n: usize, two_chains: bool) {
+    // The last member submits twice its budget every frame at 120 Hz (8 entries a frame); the others send two hands each.
+    // Peers hold the flood to its budget and shed it past its honest allowance (v0.1.3 P2-2: never refused), never an
+    // honest entry, and the honest entries all become final.
     let rate = 120;
     let budget = sized_budget(rate);
     let flood = (2.0 * budget.per_s / rate as f64).ceil() as u32;
-    let mut s = Sim::with(4, 77, sized);
+    let mut s = Sim::with(n as u32, 77, sized);
     s.clock = Clock(rate);
-    s.per_frame = vec![Some((2, 0)), Some((2, 0)), Some((2, 0)), Some((flood, 0))];
-    s.flooder = Some(3);
+    let fl = n - 1;
+    s.per_frame = vec![Some((2, 0)); n];
+    s.per_frame[fl] = Some((flood, 0));
+    s.flooder = Some(fl);
     if two_chains {
-        let chain = pe_seams::ChainId::new(LineId::origin(), s.keys.key(3), s.keys.nonce(3, 1));
-        s.second_chain = Some((3, chain, 0, None));
+        let chain = pe_seams::ChainId::new(LineId::origin(), s.keys.key(fl), s.keys.nonce(fl, 1));
+        s.second_chain = Some((fl, chain, 0, None));
     }
     s.run(10_000);
-    let k3 = s.keys.key(3);
+    let k3 = s.keys.key(fl);
     eprintln!(
-        "two chains {two_chains}: final frames {:?}; refused at 0..3 {:?}; deferred {:?}",
-        (0..4).map(|i| s.final_frame(i).0).collect::<Vec<_>>(),
-        (0..3)
+        "n {n}, two chains {two_chains}: final frames {:?}; refused {:?}; deferred {:?}; shed {:?}",
+        (0..n).map(|i| s.final_frame(i).0).collect::<Vec<_>>(),
+        (0..fl)
             .map(|i| s.events[i].iter().filter(|e| matches!(e, AgreeEvent::Refused { .. })).count())
             .collect::<Vec<_>>(),
-        (0..3).map(|i| s.nodes[i].deferred_entries()).collect::<Vec<_>>()
+        (0..fl).map(|i| s.nodes[i].deferred_entries()).collect::<Vec<_>>(),
+        (0..fl).map(|i| s.nodes[i].shed_entries()).collect::<Vec<_>>()
     );
-    for i in 0..3 {
+    for i in 0..fl {
         let mut refused = 0;
         for e in &s.events[i] {
             match e {
@@ -1817,7 +1822,9 @@ fn flood_run(two_chains: bool) {
                 _ => {}
             }
         }
-        assert!(refused > 0, "member {i} never refused the flood");
+        // Since v0.1.3 P2-2 nothing is refused: the flood waits past its budget and is shed past its allowance.
+        assert_eq!(refused, 0, "member {i} refused the flood (P2-2: shed, never refused)");
+        assert!(s.nodes[i].shed_entries() > 0, "member {i} never shed the flood");
         // A flood at twice the budget on one chain is implausible over a long enough span, holes or not, so it holds
         // no cuts. Split over two chains, each within the budget alone, no pair of one chain shows it.
         if !two_chains {
@@ -1826,13 +1833,13 @@ fn flood_run(two_chains: bool) {
     }
     s.assert_same_final_log();
     // Every honest entry submitted in the first 8 s is final at member 0, none void.
-    let low = (0..4).map(|i| s.final_frame(i)).min().unwrap();
+    let low = (0..n).map(|i| s.final_frame(i)).min().unwrap();
     assert!(low.0 >= 8 * rate as u64, "final frame only {low:?}");
     let mut final_ids = std::collections::HashSet::new();
     for f in 0..low.0 {
         final_ids.extend(s.nodes[0].entries_at(Frame(f)).unwrap().iter().map(|e| e.id()));
     }
-    for i in 0..3 {
+    for i in 0..fl {
         let first_8s = |(_, f): &(&EntryRef, &Frame)| f.0 < 8 * rate as u64;
         let honest: Vec<EntryRef> =
             s.submitted[i].iter().zip(&s.submitted_at[i]).filter(first_8s).map(|(id, _)| *id).collect();
@@ -1841,10 +1848,10 @@ fn flood_run(two_chains: bool) {
         assert!(s.voids(0).iter().all(|v| !honest.contains(&v.0)));
     }
     eprintln!(
-        "flood at 120 Hz: {} receive errors, member 3 final entries: {} of {}",
+        "flood at 120 Hz, n {n}: {} receive errors, the flooder's final entries: {} of {}",
         s.refused,
-        s.submitted[3].iter().filter(|id| final_ids.contains(id)).count(),
-        s.submitted[3].len()
+        s.submitted[fl].iter().filter(|id| final_ids.contains(id)).count(),
+        s.submitted[fl].len()
     );
 }
 
@@ -1865,7 +1872,6 @@ fn stall_run_with(stall_ms: i64, run_ms: i64, seed: u64, paced: bool) -> (Sim, [
     let mut s = Sim::with(4, seed, sized);
     if !paced {
         // Overflow refusals are expected from an unpaced author's long stall: counted, not failed on.
-        s.unpaced = Some(0);
         s.flooder = Some(0);
     }
     s.clock = Clock(rate);
@@ -2144,47 +2150,45 @@ fn an_unpaced_author_flushing_a_stall_is_delayed_never_lost() {
 }
 
 #[test]
-fn a_full_queue_excuses_an_author_within_its_rate_by_its_stamps_and_refuses_one_over_it() {
-    // F3 K2 (@coordinator-opus): an overflow while the author is within its rate is a stall, dropped with
-    // no fault (the range refetch brings it back). The rate is read from the entries' stamps, not their arrival: a
-    // flush after an outage arrives at once whatever the rate it was made at. Member 1's entries are stamped two a frame
-    // at 60 Hz (120/s against 255/s) and member 2 packs as many into about 1 s of stamps; both arrive in one instant,
-    // 60 s in.
+fn a_queue_past_the_cap_refuses_nothing_and_sheds_only_past_the_honest_allowance() {
+    // v0.1.3 P2-2 (hard condition 1a; the coordinator's ruling (c)): nothing over the budget is refused or dropped as
+    // an action. Member 1's entries are stamped two a frame at 60 Hz (120/s against 255/s), member 2 packs as many into
+    // about 1 s of stamps; both arrive in one instant, 60 s in. Member 1, within what it can honestly have made, waits
+    // whole; member 2 waits up to its allowance (its stamps since its newest held entry, at the rate) and the rest is
+    // shed, its place kept as a hole that the range refetch asks for again. Red before: past the pending cap and the
+    // queue, member 1's overflow was dropped and member 2's refused RateExceeded.
     use crate::codec::{Wire, encode};
     let (keys, mut node, _) = lone_node(8);
     let clock = Clock(60);
     let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
-    let (burst, cap) = (budget.burst as usize, budget.pending);
-    let total = burst + cap + 100;
+    let (burst, total) = (budget.burst as usize, budget.burst as usize + budget.backlog + 100);
     let at = HostTime(60 * SEC);
     let _ = node.tick(at, &clock);
-    let refused = |node: &mut Node| {
-        node.events()
-            .iter()
-            .filter(|e| matches!(e, AgreeEvent::Refused { kind: pe_seams::FaultKind::RateExceeded, .. }))
-            .count()
-    };
+    let refused = |node: &mut Node| node.events().iter().filter(|e| matches!(e, AgreeEvent::Refused { .. })).count();
     let mut within = EntryBuilder::new(&keys, 1);
     for i in 0..total as u64 {
         let e = within.next(Class::Input, Frame(i / 2), Bytes::from_static(b"x"));
         assert!(node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), at).is_ok());
     }
     assert_eq!(node.held_entries(), burst);
-    assert_eq!(node.deferred_entries(), cap);
-    assert_eq!(node.stall_drops(), 100);
+    assert_eq!(node.deferred_entries(), total - burst, "every entry of an author within its rate waits");
+    assert_eq!(node.shed_entries(), 0);
     assert_eq!(refused(&mut node), 0, "an author within its rate was refused");
     let mut packed = EntryBuilder::new(&keys, 2);
     for i in 0..total as u64 {
         let e = packed.next(Class::Input, Frame(3_000 + i / 20), Bytes::from_static(b"x"));
         let _ = node.receive(keys.key(2), Lane::Action, &encode(&Wire::Entries(vec![e])), at);
     }
-    assert_eq!(node.stall_drops(), 100, "an author over its rate was excused");
-    assert_eq!(refused(&mut node), 100);
+    let waiting2 = node.deferred_entries() - (total - burst);
+    eprintln!("packed author: {} held, {waiting2} waiting, {} shed", burst, node.shed_entries());
+    assert_eq!(refused(&mut node), 0, "an author over its rate is never refused (P2-2)");
+    assert!(node.shed_entries() > 0, "the packed author never passed its allowance: the test doesn't bite");
+    assert_eq!(burst + waiting2 + node.shed_entries() as usize, total, "every entry held, waiting or shed");
 }
 
 #[test]
 #[ignore = "about 2 min in release (10 in debug): run with --release --include-ignored"]
-fn a_stall_of_25_s_drops_an_honest_authors_overflow_without_blame() {
+fn a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame() {
     // F3 K2 (@coordinator-opus). The 10 s blackout failed on a loaded machine (@integrator-2's
     // f5-929efbc0 log): its finality trailed about 24 s, and it refused 224 of the other's entries as RateExceeded.
     // pe-app keeps making hand entries past the pending cap (F3 S1: hands are never held), so a receiver whose
@@ -2198,11 +2202,12 @@ fn a_stall_of_25_s_drops_an_honest_authors_overflow_without_blame() {
     // fix's; it is the same with or without it (a known prototype limit, @coordinator-opus).
     let mut s = Sim::with(2, 61, sized);
     s.per_frame = vec![Some((2, 0)); 2];
-    s.unpaced = Some(0);
     s.run(3_000);
     s.holding = Some(1);
     s.run(28_000);
-    let drops = s.nodes[1].stall_drops();
+    // v0.1.3 P2-2: the backlog past the old cap waits (memory here, no disk store); nothing of an honest author is
+    // shed or refused.
+    let waiting = s.nodes[1].deferred_entries();
     s.release();
     s.run(48_000);
     for i in 0..2 {
@@ -2213,8 +2218,9 @@ fn a_stall_of_25_s_drops_an_honest_authors_overflow_without_blame() {
     s.assert_same_final_log();
     let low = (0..2).map(|i| s.final_frame(i)).min().unwrap();
     let late = s.passed(1).len();
-    eprintln!("member 1: {drops} stall drops in the stall; final {low:?}; {late} entries void as late");
-    assert!(drops > 0, "member 1's queue never overflowed: the test doesn't bite");
+    eprintln!("member 1: {waiting} waiting in the stall; final {low:?}; {late} entries passed late");
+    assert!(waiting > 0, "member 1's queue never filled: the test doesn't bite");
+    assert_eq!(s.nodes[1].shed_entries(), 0, "an honest author's backlog was shed");
     assert!(low.0 > 45 * 60, "finality didn't resume: {low:?}");
 }
 
@@ -2229,7 +2235,7 @@ fn an_outage_allowance_is_the_silence_at_the_authors_rate_and_no_more() {
     let (keys, mut node, _) = lone_node_with(8, sized);
     let clock = Clock(60);
     let budget = sized_budget(60);
-    let (burst, cap) = (budget.burst as usize, budget.pending);
+    let (burst, cap) = (budget.burst as usize, budget.backlog);
     let allowance = (2.0 * budget.per_s - budget.burst as f64).ceil() as usize;
     let _ = node.tick(HostTime(0), &clock);
     let mut b = EntryBuilder::new(&keys, 1);
@@ -2243,8 +2249,15 @@ fn an_outage_allowance_is_the_silence_at_the_authors_rate_and_no_more() {
     }
     assert_eq!(node.outage_admitted() as usize, allowance);
     assert_eq!(node.held_entries(), 1 + burst + allowance);
-    assert_eq!(node.deferred_entries(), cap);
-    assert_eq!(node.stall_drops(), 0, "a flood packed into few stamps was excused");
+    // v0.1.3 P2-2: the rest waits up to the author's honest allowance and is shed past it, never refused.
+    let _ = cap;
+    assert_eq!(
+        node.held_entries() + node.deferred_entries() + node.shed_entries() as usize,
+        2_001,
+        "every entry held, waiting or shed"
+    );
+    assert!(node.shed_entries() > 0, "a flood packed into few stamps waited whole");
+    assert!(node.events().iter().all(|e| !matches!(e, AgreeEvent::Refused { .. })), "refused");
     // The allowance is spent; and stamps after the mark never had one.
     let later = HostTime(2 * SEC + 100 * MS);
     let _ = node.tick(later, &clock);
@@ -2281,7 +2294,7 @@ fn going_quiet_again_and_again_buys_no_more_than_the_rate() {
     let elapsed_s = cycles as f64 * 0.5;
     let bound = (budget.per_s * elapsed_s) as usize + budget.burst as usize + cycles as usize;
     eprintln!("held {} of member 1's, bound {bound}; {} on the allowance", node.held_entries(), node.outage_admitted());
-    assert!(node.held_entries() < budget.pending, "the pending cap is what held it");
+    assert!(node.held_entries() < budget.backlog, "the pending cap is what held it");
     assert!(node.held_entries() <= bound, "held {} past the rate's {bound}", node.held_entries());
 }
 
@@ -2326,7 +2339,6 @@ fn outage_flush_run(dark_ms: i64, seed: u64) -> (Sim, i64) {
     // Sized for the four-second pending cap: the outage allowance is at most the cap (1,020).
     let mut s = Sim::with(2, seed, sized);
     s.per_frame = vec![Some((2, 0)); 2];
-    s.floored = Some(0);
     s.run(3_000);
     let end = 3_000 + dark_ms;
     s.stall_all = Some((3_000, end));
@@ -2375,10 +2387,11 @@ fn a_25_second_outage_at_the_hand_floor_voids_nothing_and_blames_no_one() {
     let (s, waited) = outage_flush_run(25_000, 72);
     let late = s.passed(1).iter().filter(|v| s.submitted[0].contains(&v.0)).count();
     eprintln!(
-        "25 s outage: member 1 admitted {} on the allowance, {} stall drops; waited {waited} ms; {late} of member 0's entries void as late",
+        "25 s outage: member 1 admitted {} on the allowance, {} shed; waited {waited} ms; {late} of member 0's entries void as late",
         s.nodes[1].outage_admitted(),
-        s.nodes[1].stall_drops()
+        s.nodes[1].shed_entries()
     );
+    assert_eq!(s.nodes[1].shed_entries(), 0, "an honest outage's backlog was shed (P2-2)");
     for i in 0..2 {
         for e in &s.events[i] {
             assert!(!matches!(e, AgreeEvent::Refused { .. } | AgreeEvent::Fault(_)), "member {i}: {e:?}");
@@ -2392,15 +2405,10 @@ fn a_25_second_outage_at_the_hand_floor_voids_nothing_and_blames_no_one() {
 /// time (`behind`) votes each cut late, so finality stalls and the other's entries pile up at it past the pending cap.
 /// It defers them and takes them in as finality frees slots, seconds after they arrived. Returns the sim, the largest
 /// lateness member 1 reported on member 0's chain while it was behind, in frames, and the most entries it deferred.
-fn deferral_run(behind_ms: i64, seed: u64) -> (Sim, i64, usize) {
-    deferral_run_with(behind_ms, seed, sized)
-}
-
 fn deferral_run_with(behind_ms: i64, seed: u64, f: impl Fn(&mut NodeConfig)) -> (Sim, i64, usize) {
     let mut s = Sim::with(2, seed, f);
     s.per_frame = vec![Some((2, 0)); 2];
-    // pe-app's pacing: while backlogged, hands go on at the 30 Hz floor, never stop (F3 S1).
-    s.floored = Some(0);
+    // Every frame's hands, backlogged or not (v0.1.3 P2-2: no backlog gate).
     s.run(3_000);
     s.behind[1] = (behind_ms * s.clock.0 as i64 / 1_000) as u64;
     let (mut lead, mut deferred) = (0, 0);
@@ -2422,7 +2430,13 @@ fn a_receivers_own_deferral_is_no_lateness_of_the_author() {
     // the pending cap (A's stamp-ahead lead reached its 3 s clamp in R3').
     // [V, seed 81, 12 s behind] Member 1 deferred up to 336 of member 0's entries. Sampled at admission, it reported
     // them up to 164 frames (2.7 s) late; sampled at arrival, at most 1 frame, the network's 5-30 ms.
-    let (s, lead, deferred) = deferral_run(12_000, 81);
+    // Since v0.1.3 P2-2 nothing defers at a pending cap: the run defers through the token budget instead, set below
+    // member 0's two entries a frame (3 x 60 x 0.4 + 30 = 102/s against 120/s; the rate's floor lowered to match).
+    let (s, lead, deferred) = deferral_run_with(12_000, 81, |c| {
+        sized(c);
+        c.budget_slack = 0.4;
+        c.min_rate_per_s = 60;
+    });
     let counts = s.nodes[1].lateness_counts();
     eprintln!(
         "member 1 deferred up to {deferred} of member 0's entries; largest lateness report {lead} frames; counts {:?}; final {:?} {:?}",
@@ -2430,7 +2444,7 @@ fn a_receivers_own_deferral_is_no_lateness_of_the_author() {
         s.final_frame(0),
         s.final_frame(1)
     );
-    assert!(deferred > 0, "member 1 never deferred member 0's entries: the run doesn't reach the pending cap");
+    assert!(deferred > 0, "member 1 never deferred member 0's entries: the run doesn't bite");
     assert!(lead <= 3, "member 1 reported member 0's entries {lead} frames late: its own deferral counted");
     for i in 0..2 {
         for e in &s.events[i] {
@@ -2473,17 +2487,11 @@ fn finality_recovers_when_a_slow_member_returns_and_both_sides_defer() {
     // about 8 s after the return (cuts void the deferred entries as late: agreement.md's known limit).
     let mut s = Sim::with(2, 81, sized);
     s.per_frame = vec![Some((2, 0)); 2];
-    s.floored = Some(0);
-    s.unpaced = Some(1);
     s.run(3_000);
     s.behind[1] = 20 * s.clock.0 as u64;
     s.run(33_000);
-    assert!(
-        s.nodes[0].deferred_entries() > 0 && s.nodes[1].deferred_entries() > 0,
-        "both sides should defer: {} {}",
-        s.nodes[0].deferred_entries(),
-        s.nodes[1].deferred_entries()
-    );
+    // Since v0.1.3 P2-2 there is no pending cap, so neither side defers the other's entries for their number any more;
+    // the run still checks that finality comes back once member 1 does.
     s.behind[1] = 0;
     s.run(48_000);
     let p = s.clock.frame_at(HostTime(s.now)).unwrap().0;
@@ -2912,7 +2920,7 @@ fn a_chain_that_keeps_advancing_is_held_past_its_sized_wait_up_to_the_bound() {
     // 1.5 s and lets go at the bound, though the chain still advances; with no advance, it would at 1.5 s
     // (`a_claimed_backlog_never_sent_holds_cuts_back_once_and_only_for_the_wait`).
     let b = sized_budget(120);
-    let bound_ms = (b.pending as f64 / b.per_s * 1000.0) as i64 + 1_000;
+    let bound_ms = (b.backlog as f64 / b.per_s * 1000.0) as i64 + 1_000;
     let backlog = (b.per_s / 2.0) as u64;
     let at = [1_000, 2_500, bound_ms - 500, bound_ms + 500, bound_ms + 1_500];
     let held = drip_hold(backlog, &at, |_| {});
@@ -2925,7 +2933,7 @@ fn a_chain_that_keeps_advancing_is_held_past_its_sized_wait_up_to_the_bound() {
 fn without_its_bound_the_draining_hold_never_lets_a_dripping_chain_go() {
     // The control for the test above: with `CapWaitUnbounded` the cap still holds past the bound.
     let b = sized_budget(120);
-    let bound_ms = (b.pending as f64 / b.per_s * 1000.0) as i64 + 1_000;
+    let bound_ms = (b.backlog as f64 / b.per_s * 1000.0) as i64 + 1_000;
     let backlog = (b.per_s / 2.0) as u64;
     let at = [bound_ms + 500, bound_ms + 1_500];
     let held = drip_hold(backlog, &at, |c| c.mutation = Some(crate::core::Mutation::CapWaitUnbounded));
@@ -3725,8 +3733,8 @@ fn a_stalled_uplink_still_paces_on_a_slow_link() {
 
 /// The no-lead stand-still run (B -> A +1.2 s, no lead) for `seed`, with `f` applied to each node's configuration: the
 /// longest the final frame stood still after 5 s, and A's paced and near-cap frames.
-fn no_lead_stand_still(seed: u64, f: impl Fn(&mut NodeConfig)) -> (i64, usize, usize) {
-    // Sized for the four-second pending cap, which A came near about 8.5 s in before S2.
+fn no_lead_stand_still(seed: u64, f: impl Fn(&mut NodeConfig)) -> (i64, usize) {
+    // Sized as when a four-second pending cap existed, which A came near about 8.5 s in before S2.
     let mut s = Sim::with(2, seed, |c| {
         sized(c);
         f(c)
@@ -3746,46 +3754,37 @@ fn no_lead_stand_still(seed: u64, f: impl Fn(&mut NodeConfig)) -> (i64, usize, u
         }
         last = f;
     }
-    (worst, s.paced_frames[0], s.near_cap_frames[0])
+    (worst, s.paced_frames[0])
 }
 
 #[test]
-fn a_no_lead_stand_still_never_feeds_itself_through_the_pending_cap() {
+fn a_no_lead_stand_still_stays_bounded_and_never_paces_a_flowing_link() {
     // @coordinator-opus. Past the lead's clamp (B -> A +1.2 s, no lead) finality stands still for seconds
     // (agreement.md 3). With A paced only by its unacknowledged backlog, A's entries beyond the final cut reached B's
     // per-author pending cap (1,020 at 60 Hz) about 8.5 s in; B deferred them, couldn't hold A's cuts and couldn't vote,
     // so the stand-still fed itself: 21.5 s on 4 of these 12 seeds [V], against at most 8.4 s while the old rule
     // happened to pace A. A now also paces near the cap: the stand-still stays within the paced bound, and A is paced
-    // there only (never by its backlog on this flowing link). F3 S2's progress cap keeps A's cuts behind B's stepped
-    // frame as A last heard it, so A no longer comes near the cap here; the guard's bite is checked with the cap off.
+    // there only (never by its backlog on this flowing link). Since v0.1.3 P2-2 there is no pending cap, so nothing
+    // can feed a stand-still that way: it stays within the bound, and A is never paced on this flowing link.
     for seed in 301..=312u64 {
-        let (worst, paced, near) = no_lead_stand_still(seed, |_| {});
-        eprintln!(
-            "seed {seed}: final stood still at most {worst} ms; A paced on {paced} frames, {near} of them near the cap"
-        );
+        let (worst, paced) = no_lead_stand_still(seed, |_| {});
+        eprintln!("seed {seed}: final stood still at most {worst} ms; A paced on {paced} frames");
         assert!(worst <= 8_500, "seed {seed}: the final frame stood still {worst} ms");
-        assert_eq!(paced, near, "seed {seed}: A paced by its backlog on a flowing link");
+        assert_eq!(paced, 0, "seed {seed}: A paced by its backlog on a flowing link");
     }
 }
 
 #[cfg(feature = "mutants")]
 #[test]
-fn without_the_progress_cap_a_no_lead_stand_still_reaches_the_pending_cap_and_stays_bounded() {
-    // The run above with F3 S2's progress cap off, as before S2: A comes near B's pending cap, and the near-cap pacing
-    // keeps the stand-still within its bound. Since v0.1.3's leader rule the stand-still itself is gone (at most 1.2 s
-    // on all 12 seeds, with or without the progress cap [V]), so the control also runs the leader rule from before it.
-    let mut near = 0;
+fn without_the_progress_cap_a_no_lead_stand_still_stays_bounded() {
+    // The run above with F3 S2's progress cap off and the leader rule from before v0.1.3: with no pending cap since
+    // P2-2, A's entries beyond the final cut are never deferred for their number, so the stand-still can't feed itself.
     for seed in 301..=312u64 {
-        let (worst, paced, n) =
+        let (worst, paced) =
             no_lead_stand_still(seed, |c| c.mutation = Some(crate::core::Mutation::NoProgressCapOldLeaders));
-        eprintln!(
-            "NoProgressCap seed {seed}: final stood still at most {worst} ms; A paced on {paced} frames, {n} near the cap"
-        );
+        eprintln!("NoProgressCap seed {seed}: final stood still at most {worst} ms; A paced on {paced} frames");
         assert!(worst <= 8_500, "seed {seed}: the final frame stood still {worst} ms");
-        assert_eq!(paced, n, "seed {seed}: A paced by its backlog on a flowing link");
-        near += n;
     }
-    assert!(near > 0, "A never came near the pending cap: the test doesn't bite");
 }
 
 // Membership change by epochs, Admit (agreement.md 8; pe-seams gov; coordinator).
@@ -4162,16 +4161,19 @@ fn a_member_that_missed_its_epochs_end_past_the_old_cores_fetches_the_certificat
         assert_eq!(s.nodes[1].members(), s.sorted(&[0, 1]), "seed {seed}: member 1's epoch 1");
         let again = run_until_final(&mut s, 0, stood, 10_000);
         let resumed = s.now / MS - 40_000;
-        s.run(55_000);
-        let n = s.assert_same_final_log_among(&[0, 1], Frame(0));
+        // Since v0.1.3 P2-2 every member signs every frame's hands while cut off (no backlog gate), so member 1
+        // brings about twice the backlog back: catching up took 19 s for seed 501 [V], not the 15 s it had before.
+        s.run(70_000);
+        let kept = s.nodes[0].kept_from().max(s.nodes[1].kept_from());
+        let n = s.assert_same_final_log_among(&[0, 1], kept);
         let fin = s.final_frame(0).0 as f64 / 120.0;
         eprintln!(
             "seed {seed}: 0 switched at {switched} ms; final stood at {:.2} s; 1 in epoch 1 {reached} ms after the \
-             partition, 0 final again after {resumed} ms; final at {fin:.2} s of 55; {n} entries agreed",
+             partition, 0 final again after {resumed} ms; final at {fin:.2} s of 70; {n} entries agreed",
             stood.0 as f64 / 120.0
         );
         assert!(again, "seed {seed}: nothing became final again");
-        assert!(fin >= 54.0, "seed {seed}: the two didn't go on: final at {fin:.2} s");
+        assert!(fin >= 69.0, "seed {seed}: the two didn't go on: final at {fin:.2} s");
         for i in 0..2 {
             assert_eq!(s.faults(i), 0, "seed {seed}: faults at {i}");
         }
@@ -4206,12 +4208,15 @@ fn a_member_that_missed_two_epochs_fetches_one_certificate_for_each() {
         let reached = s.now / MS - 45_000;
         assert_eq!(s.nodes[1].members(), s.sorted(&[0, 1]), "seed {seed}: member 1's epoch 2");
         let again = run_until_final(&mut s, 0, stood, 10_000);
-        s.run(60_000);
-        let n = s.assert_same_final_log_among(&[0, 1], Frame(0));
+        // Unpaced since v0.1.3 P2-2: a 42 s cut-off brings about twice the backlog back (see the test above).
+        s.run(75_000);
+        // From what both still keep in memory: past 70 s the oldest frames are trimmed.
+        let kept = s.nodes[0].kept_from().max(s.nodes[1].kept_from());
+        let n = s.assert_same_final_log_among(&[0, 1], kept);
         let fin = s.final_frame(0).0 as f64 / 120.0;
-        eprintln!("seed {seed}: 1 in epoch 2 {reached} ms after the partition; final at {fin:.2} s of 60; {n} entries");
+        eprintln!("seed {seed}: 1 in epoch 2 {reached} ms after the partition; final at {fin:.2} s of 75; {n} entries");
         assert!(again, "seed {seed}: nothing became final again");
-        assert!(fin >= 59.0, "seed {seed}: the two didn't go on: final at {fin:.2} s");
+        assert!(fin >= 74.0, "seed {seed}: the two didn't go on: final at {fin:.2} s");
         for i in 0..2 {
             assert_eq!(s.faults(i), 0, "seed {seed}: faults at {i}");
         }
