@@ -292,8 +292,8 @@ pub(crate) struct MemberReport {
     pub ticks_over_16_7_ms: u64,
     /// The final cuts' roots it saw, by height.
     pub roots: BTreeMap<u64, pe_seams::Hash>,
-    /// The frame of the highest cut it saw final, `None` for none: above it its history is still a prediction.
-    pub final_frame: Option<Frame>,
+    /// The frames of the cuts it saw final: above the highest its history is still a prediction.
+    pub final_frames: std::collections::BTreeSet<Frame>,
     /// A hash of every effect in every view it published, in order: red 1's event stream.
     pub effects: u64,
     /// Its rollbacks by cause (from its cut log): for each other member, the rollbacks whose changed frame held that
@@ -698,11 +698,11 @@ pub(crate) fn run(s: &Scenario) -> Report {
                     uncaused.1 += line.depth;
                 }
             }
-            let (mut roots, mut final_frame) = (BTreeMap::new(), None);
+            let (mut roots, mut final_frames) = (BTreeMap::new(), std::collections::BTreeSet::new());
             for e in m.events.lock().expect("the events").iter() {
                 if let AgreeEvent::CutFinal { cut, root, .. } = e {
                     roots.insert(cut.height, *root);
-                    final_frame = final_frame.max(Some(cut.frame));
+                    final_frames.insert(cut.frame);
                 }
             }
             let over = |ms: f64| m.ticks.iter().filter(|t| **t > ms).count() as u64;
@@ -712,7 +712,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
                 ticks_over_16_7_ms: over(1000.0 / 60.0),
                 tick_ms: Dist::of(m.ticks.clone()),
                 roots,
-                final_frame,
+                final_frames,
                 effects: m.effects.finish(),
                 by_cause,
                 uncaused,
@@ -835,7 +835,10 @@ fn grid_runs() {
 /// spawn flood), `PE_RESOLVE_FRAMES` frames each (default 600). One JSON line per scene to
 /// `PE_RESOLVE_OUT/l1-shadow.jsonl`; fails if any scene has a finding (physics_shadow's three-case rule, and a
 /// masked-only frame no fingerprinted kind explains). Members are compared through the highest cut every member saw
-/// final: above it, where the run stops, each still holds a prediction made without the others' latest entries.
+/// final: above it, where the run stops, each still holds a prediction made without the others' latest entries. So
+/// that a scene can't pass by comparing nothing, each fails unless every member saw a cut final within a second of the
+/// run's end and the members are compared at every frame below that all of them saw final (each roots a final cut).
+/// `owed_open` counts the cut frames a re-step passed owing its root and nothing rooted again: those aren't compared.
 #[test]
 #[ignore = "L1's shadow over the harness scenes: run on purpose, in release"]
 fn l1_shadow_runs() {
@@ -867,8 +870,15 @@ fn l1_shadow_runs() {
             ..s
         };
         let r = run(&s);
-        let through = r.members.iter().map(|m| m.final_frame.unwrap_or(Frame(0))).min().unwrap_or(Frame(0));
+        let mix = r.scenario.mix();
+        let last = |m: &MemberReport| m.final_frames.last().copied();
+        assert!(r.members.iter().all(|m| last(m).is_some()), "{mix}: a member saw no cut final");
+        let through = r.members.iter().filter_map(last).min().expect("members");
+        assert!(through.0 + u64::from(RATE.hz()) >= frames, "{mix}: finality stops at {through:?} of {frames}");
+        // The cuts every member saw final, through `through`: each member rooted each, so each is compared.
+        let finals = (r.members.iter().map(|m| m.final_frames.range(..=through).count())).min().unwrap_or(0);
         let v = shadow.verdicts_through(through);
+        assert!(v.compared >= finals && finals > 0, "{mix}: {} frames compared, {finals} final cuts", v.compared);
         let kinds = |f: fn(&pe_replica::physics_shadow::MaskedKinds) -> bool| {
             v.masked_only.iter().filter(|m| m.3.as_ref().is_some_and(f)).count()
         };
@@ -880,6 +890,8 @@ fn l1_shadow_runs() {
             "flood": s.flood,
             "frames": frames,
             "through": through.0,
+            "finals": finals,
+            "owed_open": v.owed_open,
             "records": v.records,
             "compared": v.compared,
             "both_equal": v.both_equal,

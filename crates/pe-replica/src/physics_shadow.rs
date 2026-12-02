@@ -101,6 +101,9 @@ pub struct Verdicts {
     pub later_split: Vec<(Frame, Frame, usize, usize)>,
     /// Findings: records whose world could not be encoded.
     pub unencoded: usize,
+    /// Coverage, not a finding: owed marks (in the compared range) with no later record of that member at that frame,
+    /// so the frame is not compared for it.
+    pub owed_open: usize,
 }
 
 impl Verdicts {
@@ -189,6 +192,18 @@ fn verdicts_in(records: &[ShadowRecord], owed: &[Owed], through: Option<Frame>) 
     for o in marks {
         last.entry(o.frame).or_default().remove(&o.member);
     }
+    // The owed marks no later record of their member at their frame answered.
+    let mut open: std::collections::BTreeSet<(usize, Frame)> = std::collections::BTreeSet::new();
+    let mut marks = owed.iter().peekable();
+    for (i, r) in records.iter().enumerate() {
+        while let Some(o) = marks.next_if(|o| o.after <= i) {
+            open.insert((o.member, o.frame));
+        }
+        open.remove(&(r.member, r.frame));
+    }
+    open.extend(marks.map(|o| (o.member, o.frame)));
+    let bound = through.unwrap_or(Frame(u64::MAX));
+    v.owed_open = open.iter().filter(|(_, f)| *f <= bound).count();
     // For rule 2: the first masked-only frame of each member pair.
     let mut masked: BTreeMap<(usize, usize), Frame> = BTreeMap::new();
     for (&frame, members) in last.range(..=through.unwrap_or(Frame(u64::MAX))) {
@@ -276,12 +291,12 @@ mod tests {
         let records = [r(0, 6, 1, 1), r(1, 6, 2, 2), r(0, 12, 3, 3), r(1, 12, 3, 3)];
         let v = verdicts_owed(&records, &[owe(2, 1, 6)]);
         assert!(v.clean());
-        assert_eq!((v.compared, v.both_equal, v.both_unequal), (1, 1, 0));
+        assert_eq!((v.compared, v.both_equal, v.both_unequal, v.owed_open), (1, 1, 0, 1));
         assert_eq!(verdicts(&records).both_unequal, 1);
         // A later record at the owed frame (the catch-up's root) is compared again.
         let caught = [records[0], records[1], records[2], records[3], r(1, 6, 1, 1)];
         let v = verdicts_owed(&caught, &[owe(2, 1, 6)]);
-        assert_eq!((v.compared, v.both_equal, v.both_unequal), (2, 2, 0));
+        assert_eq!((v.compared, v.both_equal, v.both_unequal, v.owed_open), (2, 2, 0, 0));
         // The mark withdraws only records taken before it, and only the marked member's.
         let v = verdicts_owed(&records, &[owe(0, 1, 6)]);
         assert_eq!(v.both_unequal, 1);
