@@ -4486,3 +4486,144 @@ fn a_fast_throw_into_a_stack_beside_another_player_rolls_back_alike() {
     );
     assert!((speed - 20.0).abs() < 0.2, "leaves at the hand's speed: {speed}");
 }
+
+/// M2 F1 (S3 v1.26; @fable-reviewer's design note "frame signatures replace the vote", 2.2 and 2.3; A1): the heads a
+/// state holds at each signature frame, its set digest, and its root through the cut-root path for that set.
+mod frame_sigs {
+    use super::*;
+    use pe_seams::set_digest;
+
+    /// Signature frames every 16 frames, on the cut grid (K = 8).
+    const N: u64 = 16;
+
+    fn sig_config(reuse_live: bool) -> ReplicaConfig {
+        let mut config = config();
+        config.sig_every = N;
+        config.reuse_live = reuse_live;
+        config
+    }
+
+    fn sig_replica(world: World, reuse_live: bool) -> ReplicaImpl<PeWorld> {
+        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), sig_config(reuse_live)).expect("a replica")
+    }
+
+    fn run(world: World, entries: &[SignedEntry], to: u64, reuse_live: bool) -> (ReplicaImpl<PeWorld>, Source) {
+        let mut r = sig_replica(world, reuse_live);
+        let mut s = Source::default();
+        entries.iter().cloned().for_each(|e| s.add(e));
+        r.advance(Frame(to), &mut s);
+        (r, s)
+    }
+
+    fn head(e: &SignedEntry) -> ChainHead {
+        ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() }
+    }
+
+    fn digest(heads: &[ChainHead]) -> Hash {
+        set_digest(heads.iter().map(|h| (h.chain, h.seq, h.entry)))
+    }
+
+    /// Drops stamped at `stamps`, one editor, one chain.
+    fn drops_at(stamps: &[u64]) -> Vec<SignedEntry> {
+        let keys = keys();
+        let mut b = EntryBuilder::new(&keys, 0);
+        stamps
+            .iter()
+            .enumerate()
+            .map(|(i, &f)| {
+                let rows = vec![row(Transform::at(pos(0.3 * i as f64, 1.0, 0.0))), row(dynamic()), row(sphere(0.25))];
+                let edit = tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
+                b.next(Class::Edit, Frame(f), Bytes::from(edit.encode()))
+            })
+            .collect()
+    }
+
+    // R1 (design note 2.2, M1b): the state at a signature frame k holds the entries stamped below k and none stamped
+    // at k, so an entry stamped k - 1 is in D(k) and one stamped k is not.
+    #[test]
+    fn an_entry_stamped_at_k_is_not_in_the_digest_at_k() {
+        let entries = drops_at(&[N - 1, N]);
+        let (r, _) = run(genesis(), &entries, 3 * N, true);
+        let (heads, d) = r.heads_at(Frame(N)).expect("recorded at N");
+        assert_eq!(heads, &[head(&entries[0])][..], "the entry stamped N - 1, not the one stamped N");
+        assert_eq!(d, digest(&[head(&entries[0])]));
+        let (heads, _) = r.heads_at(Frame(2 * N)).expect("recorded at 2N");
+        assert_eq!(heads, &[head(&entries[1])][..]);
+    }
+
+    // A1, condition 1 (@fable-reviewer): in a plain run, the root of the recorded set through the cut-root path is the
+    // live root at k. One replica takes live roots; the other, with `reuse_live` off, re-steps.
+    #[test]
+    fn the_root_of_the_set_is_the_live_root_in_a_plain_run() {
+        let entries = drops_at(&[3, N - 1, N + 5]);
+        let (mut live, _) = run(genesis(), &entries, 4 * N, true);
+        let (mut restep, s) = run(genesis(), &entries, 4 * N, false);
+        for k in [N, 2 * N, 3 * N] {
+            let want = live.grid_root(Frame(k)).expect("the live history's root");
+            let heads = restep.heads_at(Frame(k)).expect("recorded").0.to_vec();
+            assert_eq!(restep.root_of_set(Frame(k), &heads, &s), Ok(want), "at {k}");
+        }
+        // With `reuse_live` off no live root is taken over: each came from the keyframe at k (an owed one) or a re-step.
+        assert_eq!(restep.scratch().reused, 0);
+    }
+
+    // A1, the old-frame control: a signature frame older than the live roots kept (16 grid frames, 128 frames here)
+    // is still signed, with the root the live history took when it passed it. And signing is once per frame, oldest
+    // first, at most one re-step per call.
+    #[test]
+    fn a_frame_older_than_the_live_roots_kept_is_signed_with_its_root() {
+        let entries = drops_at(&[3, N + 2, 5 * N]);
+        let to = 20 * N;
+        // The roots as the live history took them, frame by frame.
+        let mut reference = sig_replica(genesis(), true);
+        let mut rs = Source::default();
+        entries.iter().cloned().for_each(|e| rs.add(e));
+        let mut want = BTreeMap::new();
+        for f in 1..=to {
+            reference.advance(Frame(f), &mut rs);
+            if f % N == 1 && f > N {
+                want.insert(f - 1, reference.grid_root(Frame(f - 1)).expect("the root just taken"));
+            }
+        }
+        let (mut r, s) = run(genesis(), &entries, to, true);
+        let window_low = Frame(to - 2);
+        let first = r.sig_points(window_low, None, 1, &s);
+        assert_eq!(first.len(), 1, "one per call");
+        let mut points = first;
+        for _ in 0..40 {
+            points.extend(r.sig_points(window_low, None, 4, &s));
+        }
+        let frames: Vec<u64> = points.iter().map(|p| p.frame.0).collect();
+        let expected: Vec<u64> = (1..to / N).map(|i| i * N).filter(|f| *f < window_low.0).collect();
+        assert_eq!(frames, expected, "every recorded frame below the window, once, oldest first");
+        for p in &points {
+            assert_eq!(Some(&p.root), want.get(&p.frame.0), "the root at {:?}", p.frame);
+            assert_eq!(p.digest, r.heads_at(p.frame).expect("recorded").1);
+        }
+        assert!(r.sig_points(window_low, None, 10, &s).is_empty(), "nothing is signed twice");
+    }
+
+    // R3 (design note 2.2, "it must be absolute"): a joiner that imported the world at a cut has the same digest at
+    // a later signature frame as a member that stepped every entry from genesis.
+    #[test]
+    fn an_imported_member_has_the_from_genesis_digest() {
+        let entries = scene();
+        let (mut host, mut hs) = run(genesis(), &entries, 2 * N, true);
+        let c32 = cut_at(&entries, 4, 2 * N);
+        let import = full_import(&mut host, &mut hs, &c32);
+        let mut s = Source::default();
+        entries.iter().cloned().for_each(|e| s.add(e));
+        s.take_changed_from();
+        let bare = World::new(0, host.world().world().blobs().clone());
+        let mut joiner = sig_replica(bare, true);
+        assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+        host.advance(Frame(5 * N), &mut hs);
+        joiner.advance(Frame(5 * N), &mut s);
+        for k in [3 * N, 4 * N] {
+            let (hh, hd) = host.heads_at(Frame(k)).expect("the host's");
+            let (jh, jd) = joiner.heads_at(Frame(k)).expect("the joiner's");
+            assert_eq!((jh, jd), (hh, hd), "at {k}: the joiner's heads are absolute");
+            assert!(!hh.is_empty(), "the scene's chain is in the digest");
+        }
+    }
+}
