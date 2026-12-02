@@ -2136,10 +2136,28 @@ fn a_set_root_between_a_vote_and_its_finalize_changes_nothing() {
             live.advance(Frame(present), &mut s);
         }
         let t = live.rerun_floor().expect("a swap frame");
-        let at = t.0.div_ceil(K) * K + K;
+        // Entries the cut includes are stamped above the left-out one, so the vote's re-step has records to keep.
+        let at = t.0.div_ceil(K) * K + 4 * K;
         present = present.max(at + 2);
         live.advance(Frame(present), &mut s);
-        let c = cut_at(&s, at / K + 1000, at);
+        // The cut leaves out an entry the live line stepped at or above T (one the vote voids), so the finalize
+        // re-bases on the floor from the vote's records.
+        let mut c = cut_at(&s, at / K + 1000, at);
+        let left_out = (s.entries.values().flatten())
+            .filter(|e| e.entry.stamp >= t && e.entry.stamp.0 < at && e.entry.seq > 1)
+            .min_by_key(|e| (e.entry.stamp, e.entry.chain))
+            .expect("an entry stepped at or above T")
+            .clone();
+        let before = (s.entries.values().flatten())
+            .find(|e| e.entry.chain == left_out.entry.chain && e.entry.seq + 1 == left_out.entry.seq)
+            .expect("its chain's entry before it");
+        let i = c.heads.iter().position(|h| h.chain == left_out.entry.chain).expect("its head");
+        c.heads[i] = ChainHead {
+            chain: before.entry.chain,
+            author: before.entry.author,
+            seq: before.entry.seq,
+            entry: before.id(),
+        };
         let root = live.root_at_cut(&c, &mut s).expect("the vote's root");
         if between {
             let k = Frame(live.floor_frame().0.div_ceil(K) * K + K);
