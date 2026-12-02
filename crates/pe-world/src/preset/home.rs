@@ -2,12 +2,18 @@
 //!
 //! - **A home is an ordinary world** built at frame 0 from two parts: its **scenery** (a static floor, a lamp and the
 //!   `World settings` root holding its limits), which genesis always makes and the save never keeps, and its
-//!   **content** ([`crate::content::Content`]), the player's own objects, which the save keeps.
+//!   **content** ([`crate::content::Content`]), the player's own objects, which the save keeps. A new home's content
+//!   is the courtyard ([`super::courtyard`], v0.2.0), whose pieces are the ground: the floor then lies just under it
+//!   ([`FLOOR_UNDER`]), hidden by the court and inside the terraces' shells and the platform, and catches whatever a
+//!   removed piece no longer holds up, so nothing falls into the void; content without ground (the built-ins) has the
+//!   floor at the origin.
+//! - **Meshes are built:** a home world has the blob-shapes setting on (world-model.md 6.6 item 8), so the courtyard's
+//!   mesh pieces collide; the other presets keep it off.
 //! - **The built-ins** ([`starter`]): the objects shipped with the game, each a ready physical object (physics on by
 //!   default), laid out in a row ahead of where players stand. They are the content of the built-ins domain, a local
-//!   read-only domain the game ships with (pe-app's sandbox); a new home starts empty, and an object added to it from
-//!   the built-ins is a plain copy that never follows the built-in's later versions (the user's ruling, 11-28). Later
-//!   built-ins (artifacts, the pool table) are added here.
+//!   read-only domain the game ships with (pe-app's sandbox); a new home starts with none of them (in the courtyard,
+//!   v0.2.0), and an object added to it from the built-ins is a plain copy that never follows the built-in's later
+//!   versions (the user's ruling, 11-28). Later built-ins (artifacts, the pool table) are added here.
 //! - **Built through the edit path:** the scenery is one transaction by world logic, as for the plane; the content
 //!   follows as further transactions ([`crate::content::Content::transactions`]) on the same chain, so every row is
 //!   checked as an edit's would be, and the objects' ids derive from the session's line (2.1).
@@ -17,7 +23,7 @@
 
 use pe_core::{Frame, LineId, MemberKey, ObjectId, Pos};
 use pe_seams::Outcome;
-use pe_sim::Transform;
+use pe_sim::{Component, Transform};
 
 use super::{BOX_HALF, CAPSULE_HALF, CAPSULE_R, HEAVY, HEAVY_FRICTION, SPHERE_R, STACK_GAP, STACK_HALF, plane_names};
 use super::{colour, draft_in, dynamic_body, dynamic_body_with, name, row, static_box, template_shape};
@@ -33,7 +39,7 @@ pub mod names {
     pub const SETTINGS: &str = "World settings";
 }
 
-/// The side of the home's square floor, in metres. Its top is at the world's origin.
+/// The side of the home's square floor, in metres (its top at the world's origin), and of My Domain's map.
 pub const HOME_SIDE: f64 = 32.0;
 /// The z of the starter row, relative to the origin (forward is -z; players stand at z +1.5).
 pub const STARTER_ROW_Z: f64 = -1.0;
@@ -80,17 +86,22 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     // Who may join by address (M2), beside the limits: LAN and VPN until an admin changes it (the user's 2a).
     crate::components::register_access(&mut w.store);
     crate::components::register_folder(&mut w.store);
+    w.set_blob_shapes(true);
     let draft = draft_in(CHAIN, line, seed);
-    let tx = scenery(&blobs, origin);
+    let tx = scenery(&blobs, origin, has_ground(content));
     let scenery = scenery_ids(line, seed).to_vec();
     debug_assert_eq!(tx.ops.len(), scenery.len());
     w.set_member(MemberKey::LOGIC, perm::EDIT);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft, &tx);
     assert!(matches!(outcome, Outcome::Applied { .. }), "the home's scenery was refused: {outcome:?}");
     let txs = content.transactions(w.store.registry(), &blobs, Target::Root, origin, Actor::Person, "My Domain")?;
-    for (k, tx) in txs.iter().enumerate() {
+    for (k, mut tx) in txs.into_iter().enumerate() {
+        // Built here from this machine's own store and never sent, like genesis: the bytes are in the store already,
+        // and an entry's inline cap (3.4, 2 KiB) bounds what travels. The courtyard's names and small meshes are one
+        // subtree, so one transaction, and carry more than that.
+        tx.inline.clear();
         let d = crate::apply::Draft { seq: k as u64 + 1, ..draft };
-        let (outcome, next) = w.dry_run_draft_state(Frame(0), &d, tx);
+        let (outcome, next) = w.dry_run_draft_state(Frame(0), &d, &tx);
         if !matches!(outcome, Outcome::Applied { .. }) {
             w.set_member(MemberKey::LOGIC, 0);
             return Err(HomeError::Refused(format!("{outcome:?}")));
@@ -108,11 +119,30 @@ pub fn scenery_ids(line: LineId, seed: u64) -> [ObjectId; 3] {
     [0, 1, 2].map(|k| ObjectId::created(line, d.author, d.chain, 0, k))
 }
 
-/// The scenery's one transaction: `Floor`, `Lamp` and `World settings`, each a root, in that order.
-fn scenery(blobs: &BlobStore, origin: Pos) -> Transaction {
+/// How far under the origin the floor's top lies when the content brings its own ground ([`has_ground`]), in metres:
+/// below the pond's basin floor (0.27 m down), so it never shows through the court.
+pub const FLOOR_UNDER: f64 = 0.3;
+
+/// Whether `content` brings its own ground: an object with a static `Body` (the courtyard's pieces). Then the home's
+/// floor lies [`FLOOR_UNDER`] the origin, under it. A function of the content alone, so every member building the home
+/// agrees.
+pub fn has_ground(content: &Content) -> bool {
+    content.items.iter().any(|it| {
+        it.rows.iter().any(|(c, bytes)| {
+            *c == crate::components::Body::ID
+                && bytemuck::try_from_bytes::<crate::components::Body>(bytes)
+                    .is_ok_and(|b| b.kind == crate::components::body_kind::STATIC)
+        })
+    })
+}
+
+/// The scenery's one transaction: `Floor`, `Lamp` and `World settings`, each a root, in that order; the floor's top at
+/// the origin, or [`FLOOR_UNDER`] it `under` ground the content brings.
+fn scenery(blobs: &BlobStore, origin: Pos, under: bool) -> Transaction {
     let mut used = Vec::new();
     let half = (HOME_SIDE / 2.0) as f32;
-    let floor_at = origin.checked_add(pe_core::Offset([0.0, -0.5, 0.0])).expect("the home's floor fits");
+    let top = if under { -FLOOR_UNDER } else { 0.0 };
+    let floor_at = origin.checked_add(pe_core::Offset([0.0, top - 0.5, 0.0])).expect("the home's floor fits");
     let mut floor = vec![row(Transform::at(floor_at)), name(blobs, &mut used, names::FLOOR)];
     floor.push(colour([0.42, 0.46, 0.44]));
     floor.extend(static_box([half, 0.5, half]));

@@ -24,6 +24,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pe_world::content::Content;
+use pe_world::preset::courtyard::courtyard;
+use pe_world::preset::home::has_ground;
+
+/// The settings key saying the home has been given the courtyard (v0.2.0), once.
+const COURTYARD_KEY: &str = "courtyard";
 
 /// The home's folder, relative to the per-user data folder.
 pub const DIR: [&str; 2] = ["domains", "home"];
@@ -182,11 +187,12 @@ impl Store {
         self.dir.join(format!("{CONTENT}.{k}"))
     }
 
-    /// The home's content and settings. With no content file (the first run) it is an empty home, which is written at
-    /// once so the home exists from now on.
+    /// The home's content and settings. With no content file (the first run) it is the courtyard
+    /// (`pe_world::preset::courtyard`), written at once so the home exists from now on; a home saved before the
+    /// courtyard gets it added once (`COURTYARD_KEY`).
     pub fn load(&self) -> io::Result<Loaded> {
         fs::create_dir_all(&self.dir)?;
-        let settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
+        let mut settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
             Ok(t) => Settings::decode(&t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let s = Settings::default();
@@ -201,11 +207,11 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let (content, note) = match first {
+        let (mut content, mut note) = match first {
             None => {
-                let c = Content::default();
+                let c = courtyard();
                 self.save(&c)?;
-                (c, "new home: empty".to_string())
+                (c, "new home: the courtyard".to_string())
             }
             Some(Ok(c)) => (c, "opened".to_string()),
             Some(Err(why)) => {
@@ -223,12 +229,12 @@ impl Store {
                         )
                     }
                     None => {
-                        let c = Content::default();
+                        let c = courtyard();
                         self.write_current(&c)?;
                         (
                             c,
                             format!(
-                                "{CONTENT} didn't open ({why}) and no older save did; started over, empty; kept the damaged file as {}",
+                                "{CONTENT} didn't open ({why}) and no older save did; started over in the courtyard; kept the damaged file as {}",
                                 kept.display()
                             ),
                         )
@@ -236,6 +242,22 @@ impl Store {
                 }
             }
         };
+        // The courtyard (v0.2.0) comes to a home once: a new home starts in it, and one saved before it gets it added,
+        // its own objects kept. A home whose owner later removes it keeps it removed (and gets the plain floor back).
+        if settings.get(COURTYARD_KEY).is_none() {
+            if !has_ground(&content) {
+                // Its objects stood anywhere on the old 32 m floor: those off the court go onto the kept rows first.
+                let moved = crate::mydomain::onto_the_court(&mut content);
+                content.append(&courtyard());
+                self.save(&content)?;
+                note.push_str("; the courtyard added");
+                if moved > 0 {
+                    note.push_str(&format!(", {moved} of its objects moved onto the court"));
+                }
+            }
+            settings.set(COURTYARD_KEY, "1");
+            self.save_settings(&settings)?;
+        }
         Ok(Loaded { content, settings, note })
     }
 
@@ -439,12 +461,14 @@ mod tests {
     }
 
     #[test]
-    fn the_first_run_writes_an_empty_home_and_default_settings() {
+    fn the_first_run_writes_the_courtyard_and_default_settings() {
         let dir = temp("first");
         let store = Store::at(dir.clone());
         let l = store.load().unwrap();
-        assert_eq!(l.content, Content::default(), "a new home starts empty (the user's ruling, 11-28)");
-        assert_eq!(l.settings, Settings::default());
+        assert_eq!(l.content, courtyard(), "a new home starts in the courtyard (v0.2.0), with no built-ins in it");
+        let mut want = Settings::default();
+        want.set(COURTYARD_KEY, "1");
+        assert_eq!(l.settings, want);
         assert!(l.note.starts_with("new home"), "{}", l.note);
         assert!(dir.join(CONTENT).exists() && dir.join(SETTINGS).exists());
         let again = store.load().unwrap();
@@ -452,10 +476,69 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A home already given the courtyard (its settings say so), so a load leaves its content as saved.
+    fn given(dir: PathBuf) -> Store {
+        let store = Store::at(dir);
+        let mut s = Settings::default();
+        s.set(COURTYARD_KEY, "1");
+        fs::create_dir_all(store.dir()).unwrap();
+        store.save_settings(&s).unwrap();
+        store
+    }
+
+    /// A home saved before v0.2.0 gets the courtyard once: appended after its own objects, which keep their places;
+    /// a home whose owner then removes it keeps it removed.
+    #[test]
+    fn an_older_home_gets_the_courtyard_once() {
+        let dir = temp("older");
+        let store = Store::at(dir.clone());
+        let starter = pe_world::preset::home::starter();
+        store.save(&starter).unwrap();
+        let l = store.load().unwrap();
+        // The row's last object, the slab at x 6.15 m, would start in the east bench: it goes onto the kept row.
+        let mut want = starter.clone();
+        assert_eq!(crate::mydomain::onto_the_court(&mut want), 1);
+        want.append(&courtyard());
+        assert_eq!(l.content, want);
+        assert!(l.note.ends_with("the courtyard added, 1 of its objects moved onto the court"), "{}", l.note);
+        assert_eq!(l.settings.get(COURTYARD_KEY), Some("1"));
+        assert_eq!(store.load().unwrap().content, want, "saved, and not added twice");
+        store.save(&starter).unwrap();
+        assert_eq!(store.load().unwrap().content, starter, "removed by its owner, it stays removed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An older home's objects off the court (on the old floor, now a terrace's hollow shell or the platform's
+    /// underside) go onto the kept rows when it is given the courtyard, keeping their height; the rest stay put
+    /// (@vdw-physics's M1).
+    #[test]
+    fn an_older_home_s_objects_off_the_court_move_onto_it() {
+        use pe_world::preset::courtyard::on_the_court;
+        let dir = temp("off-court");
+        let store = Store::at(dir.clone());
+        let mut old = pe_world::preset::home::starter();
+        let tops: Vec<u32> = old.tops().collect();
+        assert!(old.move_top(tops[0], -12.0, -2.5) && old.move_top(tops[1], 9.0, 9.0));
+        let at = |c: &Content, t: u32| c.top_view(t).unwrap().pos;
+        let (heights, stay) = ([at(&old, tops[0])[1], at(&old, tops[1])[1]], at(&old, tops[2]));
+        store.save(&old).unwrap();
+        let l = store.load().unwrap();
+        // The two, and the starter row's slab (6.15 m out, in the east bench).
+        assert!(l.note.ends_with("the courtyard added, 3 of its objects moved onto the court"), "{}", l.note);
+        for t in old.tops() {
+            let p = at(&l.content, t);
+            assert!(on_the_court(p[0], p[2]), "top {t} at {p:?}");
+        }
+        assert_eq!([at(&l.content, tops[0])[1], at(&l.content, tops[1])[1]], heights, "heights kept");
+        assert_eq!(at(&l.content, tops[2]), stay, "an object on the court stays put");
+        assert_ne!(at(&l.content, tops[0]), at(&l.content, tops[1]), "each to its own spot");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_save_keeps_the_last_five_older_saves() {
         let dir = temp("keep");
-        let store = Store::at(dir.clone());
+        let store = given(dir.clone());
         let starter = pe_world::preset::home::starter();
         store.save(&starter).unwrap();
         for k in 0..8 {
@@ -478,7 +561,7 @@ mod tests {
     #[test]
     fn the_opened_save_outlives_six_changed_saves() {
         let dir = temp("opened");
-        let store = Store::at(dir.clone());
+        let store = given(dir.clone());
         store.save(&pe_world::preset::home::starter()).unwrap();
         let opened = store.load().unwrap().content;
         store.keep_opened(&opened).unwrap();
@@ -507,7 +590,7 @@ mod tests {
     #[test]
     fn a_damaged_file_opens_the_save_before_it_and_is_kept() {
         let dir = temp("damaged");
-        let store = Store::at(dir.clone());
+        let store = given(dir.clone());
         let starter = pe_world::preset::home::starter();
         store.save(&starter).unwrap();
         let mut smaller = starter.clone();
@@ -523,8 +606,8 @@ mod tests {
         }
         fs::write(dir.join(CONTENT), b"not content").unwrap();
         let empty = store.load().unwrap();
-        assert_eq!(empty.content, Content::default());
-        assert!(empty.note.contains("started over, empty"), "{}", empty.note);
+        assert_eq!(empty.content, courtyard());
+        assert!(empty.note.contains("started over in the courtyard"), "{}", empty.note);
         assert!(l.note.contains("content.bin.1"), "{}", l.note);
         let damaged = fs::read_dir(&dir)
             .unwrap()

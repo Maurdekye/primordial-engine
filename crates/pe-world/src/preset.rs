@@ -22,6 +22,7 @@ use crate::edit::{Actor, Op, Row, Target, Transaction};
 use crate::world::{BlobStore, World, perm};
 
 pub mod course;
+pub mod courtyard;
 pub mod home;
 pub mod pool;
 pub mod tower;
@@ -197,7 +198,8 @@ pub fn m1_session_with(
         return Err(SessionError::World(crate::WorldError::Duplicate(ObjectId::hand(s.line, w2[1].0, 0, Frame(0)))));
     }
     for (i, &(m, perms)) in members.iter().enumerate() {
-        w.admit(s.line, m, perms, Frame(0), slot_feet(s.origin, i)).map_err(SessionError::World)?;
+        let feet = arrival_feet(&w, i);
+        w.admit(s.line, m, perms, Frame(0), feet).map_err(SessionError::World)?;
     }
     Ok(w)
 }
@@ -622,6 +624,27 @@ fn slot_feet(origin: Pos, i: usize) -> Pos {
     origin.checked_add(Offset([SLOT_SPACING * i as f64, 0.0, 1.5])).unwrap_or(origin)
 }
 
+/// The name of the object members arrive at (world-model.md 2.4): a top-level object so named puts the arrival row at
+/// its own place, `(0.6 i, 0, 0)` from it, instead of 1.5 m ahead of the origin. A physical marker the domain's owner
+/// can move like any object (the home courtyard has one on the court floor); where several exist, the lowest id's.
+pub const ARRIVAL: &str = "Arrival";
+
+/// Slot `i`'s feet in `w`: along the row at the arrival object, if the world has one ([`ARRIVAL`]), else
+/// [`slot_feet`] at the origin.
+fn arrival_feet(w: &World, i: usize) -> Pos {
+    let name = BlobRef::of(ARRIVAL.as_bytes());
+    let marker = w
+        .store
+        .iter::<crate::components::Name>()
+        .filter(|(id, n)| n.text == name && w.store.parent(*id).is_none())
+        .map(|(id, _)| id)
+        .min();
+    match marker.and_then(|id| w.store.world_transform(id)) {
+        Some(t) => t.pos.checked_add(Offset([SLOT_SPACING * i as f64, 0.0, 0.0])).unwrap_or(t.pos),
+        None => slot_feet(w.origin, i),
+    }
+}
+
 /// Whether a hand at `hand` takes the slot whose feet are `feet`: it is horizontally (x, z) closer than half the
 /// spacing to the midpoint of where that slot's two hands start. A hand takes at most one slot that way.
 fn takes(hand: Pos, feet: Pos) -> bool {
@@ -634,7 +657,7 @@ fn takes(hand: Pos, feet: Pos) -> bool {
 
 impl World {
     /// Where a member admitted now stands (world-model.md 2.4, @engine-architect): the feet of the
-    /// lowest slot along the genesis row that no current member's hand takes ([`takes`]). A function of the world
+    /// lowest slot along the genesis row (at the [`ARRIVAL`] object, if the world has one) that no current member's hand takes ([`takes`]). A function of the world
     /// alone, since the hands' poses are hashed state, so every replica applying an `Admit` at the same frame admits
     /// at the same spot; it keeps no counter, so it changes no root. A leaver's slot comes free when its hands go,
     /// and a slot someone's tracked hands still crowd is skipped. `n` hands take at most `n` slots, so one of the
@@ -643,9 +666,9 @@ impl World {
         let hands: Vec<Pos> =
             self.store.iter::<Hand>().filter_map(|(id, _)| self.store.world_transform(id).map(|t| t.pos)).collect();
         (0..=hands.len())
-            .map(|i| slot_feet(self.origin, i))
+            .map(|i| arrival_feet(self, i))
             .find(|&feet| !hands.iter().any(|&h| takes(h, feet)))
-            .unwrap_or_else(|| slot_feet(self.origin, hands.len()))
+            .unwrap_or_else(|| arrival_feet(self, hands.len()))
     }
 
     /// The M1 marker (`Some(m1_line())`) if this world was made by M1's disposable genesis code ([`ball_pit`]).

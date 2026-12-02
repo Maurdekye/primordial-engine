@@ -20,6 +20,7 @@ use pe_seams::{ObjectId, Pos};
 use pe_world::WorldSnapshot;
 use pe_world::components::{ids, shape_kind};
 use pe_world::content::Content;
+use pe_world::preset::courtyard::on_the_court;
 use serde_json::json;
 
 mod placement;
@@ -699,6 +700,9 @@ impl Service {
 pub const KEPT_ROW_Z: f64 = -2.5;
 /// The spacing of that row.
 pub const KEPT_STEP: f64 = 0.6;
+/// How far either side of the origin kept rows run, and how far back they go: on the courtyard's clear ground
+/// (`courtyard::on_the_court`, v0.2.0), so a kept object lands on the court, never in a bench, a flight or a wall.
+pub const KEPT_HALF_WIDTH: f64 = 4.5;
 
 pub(crate) const TAKEN_OUT_REF: &str = "$t";
 
@@ -727,19 +731,23 @@ pub fn take_out_tx(
     serde_json::from_value(json!({"label": format!("Take out {name}"), "ops": [op]})).ok()
 }
 
-/// Where the next kept object goes in `content`: along [`KEPT_ROW_Z`], one step past the kept objects already there,
-/// wrapping onto a further row each time the map's width is used up.
+/// Where the next kept object goes in `content`: along [`KEPT_ROW_Z`], one step past the kept objects already there
+/// (those on the court; one off it, waiting for [`onto_the_court`], holds no place),
+/// wrapping onto a further row each time [`KEPT_HALF_WIDTH`]'s width is used up.
 pub fn next_kept_spot(content: &Content) -> [f64; 2] {
-    let on_row = |z: f64| offline_items(content).iter().filter(|i| (i.at[1] - z).abs() < KEPT_STEP / 2.0).count();
-    let per_row = ((MAP_SIDE - 2.0) / KEPT_STEP) as usize;
+    let on_row = |z: f64| {
+        let row = |i: &&MapItem| (i.at[1] - z).abs() < KEPT_STEP / 2.0 && on_the_court(i.at[0], i.at[1]);
+        offline_items(content).iter().filter(row).count()
+    };
+    let per_row = (2.0 * KEPT_HALF_WIDTH / KEPT_STEP) as usize;
     let mut z = KEPT_ROW_Z;
     loop {
         let n = on_row(z);
         if n < per_row {
-            return [-(MAP_SIDE / 2.0 - 1.0) + n as f64 * KEPT_STEP, z];
+            return [-KEPT_HALF_WIDTH + n as f64 * KEPT_STEP, z];
         }
         z -= KEPT_STEP;
-        if z < -MAP_SIDE / 2.0 {
+        if z < -KEPT_HALF_WIDTH {
             return [0.0, KEPT_ROW_Z];
         }
     }
@@ -749,6 +757,21 @@ pub fn next_kept_spot(content: &Content) -> [f64; 2] {
 /// @shader-reviewer's L1).
 fn scripts_note(piece: &Content) -> &'static str {
     if piece.skipped_rows > 0 { " (its scripts aren't kept yet)" } else { "" }
+}
+
+/// Moves every top-level object of `content` that isn't over the court's clear ground (`courtyard::on_the_court`)
+/// onto the kept rows ([`next_kept_spot`]), keeping its height, rotation and scale; returns how many moved. For a home
+/// saved before the courtyard (v0.2.0), as it is given it: its objects stood anywhere on the old 32 m floor, and
+/// outside the court that is now inside a terrace's hollow shell or under the platform (@vdw-physics's M1).
+pub fn onto_the_court(content: &mut Content) -> usize {
+    let off: Vec<u32> =
+        content.tops().filter(|&t| content.top_view(t).is_some_and(|v| !on_the_court(v.pos[0], v.pos[2]))).collect();
+    let mut moved = 0;
+    for t in off {
+        let at = next_kept_spot(content);
+        moved += usize::from(move_offline(content, t, at));
+    }
+    moved
 }
 
 /// "Keep in My Domain" (C9, from any domain): `piece` (one object and its subtree, from the domain this machine is
@@ -912,6 +935,16 @@ mod tests {
         let b = keep(&store, &sphere).unwrap();
         assert_eq!(a[1], KEPT_ROW_Z);
         assert!((b[0] - a[0] - KEPT_STEP).abs() < 1e-9, "{a:?} {b:?}");
+        // Every kept spot is on the court's clear ground, however many are taken (v0.2.0).
+        let mut full = Content::default();
+        full.append(&sphere);
+        for _ in 0..80 {
+            let at = next_kept_spot(&full);
+            assert!(on_the_court(at[0], at[1]), "{at:?}");
+            let top = u32::try_from(full.items.len()).unwrap();
+            full.append(&sphere);
+            assert!(move_offline(&mut full, top, at));
+        }
         let after = offline_items(&store.load().unwrap().content);
         assert_eq!(after.len(), home.tops().count() + 2);
         let tx = take_out_tx(&home, 1, &snap, Some("/Spawned"), None).unwrap();
@@ -960,16 +993,18 @@ mod tests {
         assert!(s.act(Act::AddBuiltin(b), None).starts_with("Adding "));
         s.finish();
         let added = store.load().unwrap().content;
-        assert_eq!(added.tops().count(), 1);
+        let ground = pe_world::preset::courtyard::courtyard().tops().count();
+        assert_eq!(added.tops().count(), ground + 1, "the new home's courtyard and the copy");
         // While another instance holds the home, a write is refused and says why (@shader-reviewer's L4).
         let held = store.try_lock().unwrap().expect("the lock");
         s.act(Act::AddBuiltin(b), None);
         s.finish();
         assert!(s.page().status.unwrap().contains(crate::home::LOCKED));
-        assert_eq!(store.load().unwrap().content.tops().count(), 1, "nothing written");
+        assert_eq!(store.load().unwrap().content.tops().count(), ground + 1, "nothing written");
         drop(held);
-        assert_eq!(offline_items(&added)[0].name, page.builtins[1].name);
-        assert_eq!(offline_items(&added)[0].at[1], KEPT_ROW_Z);
+        let copy = offline_items(&added).pop().unwrap();
+        assert_eq!(copy.name, page.builtins[1].name);
+        assert_eq!(copy.at[1], KEPT_ROW_Z);
         store.save(&starter()).unwrap();
         s.forget(); // the page above cached the one-object home for REFRESH
         let Key::Saved(t) = s.page().items[1].key else { panic!("a saved object") };

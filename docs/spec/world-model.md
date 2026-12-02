@@ -407,7 +407,7 @@ which fixes the origin's role deliberately.
     mover steps 0.3 m), `Ledges` (0.5 to 1.5 m), `Halfpipe` (radius 2.5 m), `Basin` (a round bowl 16 m across),
     `Walls` (a corner, one at 45°, a doorway, a corridor half under a 2 m ceiling), `Beams and gaps` (beams 1, 0.5 and
     0.25 m wide, gaps of 1-3 m, a winding path) and `Rough ground` (half-buried spheres and tilted slabs). Every piece
-    is a static box or sphere: meshes and hulls stay off in every preset (config item 8), so curves are arcs of
+    is a static box or sphere: meshes and hulls are off in this preset (config item 8), so curves are arcs of
     overlapping box segments. The layout is a constant built from `+ - * /` and `sqrt` only, never from `sin` or
     `cos`, so every machine builds the same root. It keeps clear the ground at the spawn row (x ±7 m, z -10..4 m;
     `course::SPAWN_CLEAR`) and ahead of it for the spawn grid (x -4.5..7 m, z -30..-3 m; `course::GRID_CLEAR`)
@@ -442,14 +442,33 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   every row passes the edit path's checks. Its bytes are versioned (`pe.content`, v1) and decode checked, never
   panicking. In v1 only engine components are carried: script rows are left out and counted (`skipped_rows`) until
   modules travel with content. `Pos` fields inside rows and object references are copied unchanged, as `Copy` does.
-- **The home domain** (`preset::home`, the genesis record's preset `home` v1; the user's rulings, 11-27): the player's local "My Domain", an ordinary world built at frame 0 from its
-  scenery (a static floor 32 m square, a lamp and the `World settings` root with its limits: one transaction by world
-  logic, as the plane's) and then its content (further transactions on the same chain). The save keeps the content
+- **The home domain** (`preset::home`, the genesis record's preset `home` v1; the user's rulings, 11-27): the player's
+  local "My Domain", an ordinary world built at frame 0 from its scenery (a static floor 32 m square, a lamp and the
+  `World settings` root with its limits: one transaction by world logic, as the plane's; when the content brings its
+  own ground, a static body, the floor's top lies 0.3 m under the origin, below the courtyard's lowest surface, where
+  it catches whatever a removed piece no longer holds up) and then its content (further transactions on the same
+  chain, built from this machine's own store and never sent, so they carry no inline bytes and the courtyard's one
+  subtree is not held to an entry's 2 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
   only: every root except the scenery (`home::scenery_ids`, a function of the line and seed) and members' hands and
   bodies (`World::content_roots`). Ids re-derive in each session; a save and reopen keeps every object and row, and
   its placement to within rounding [V `crates/pe-world/tests/content.rs`].
+- **The courtyard** (`preset::courtyard`, v0.2.0; the user's accepted model, m6): a new home's content. One top-level
+  `Courtyard` object holds 64 pieces, one object per piece named as in the model, at its place and turn, with one
+  child per material (a mesh `Shape` naming a `PEM1` blob and a flat-colour `Appearance`); a piece whose parts all
+  collide carries a static `Body`. The pond's water surface is drawn and never collides; its basin's wall and floor
+  (0.27 m below the court, under the mover's 0.3 m step-up) carry their own bodies. Beside it an `Arrival` marker on
+  the court floor, where members arrive. The court floor is at y 0, the terraces at 1.3 and 2.6 m, and the outer
+  ground is a 1 km octagon level with the top terrace. `scripts/home_glb.py` converts the model offline (copying bytes
+  only, so every machine has identical blobs; `--check` confirms they reproduce) into the blobs and a generated piece
+  table [V `crates/pe-world/tests/courtyard.rs`; walked on the mover from the arrival through the pond onto both
+  terraces and the platform, `crates/pe-replica/tests/courtyard.rs`]. pe-app's home appends it once to a save from
+  before it, first moving that save's objects off the court's clear ground (`on_the_court`; outside it the old floor's
+  level is now inside a terrace's hollow shell) onto My Domain's kept rows, which lie on it. Taking the whole
+  `Courtyard` out of My Domain as one member edit exceeds the inline caps and is refused; single pieces are not [I,
+  from the caps].
 - **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable
-  (physics on by default). They are the content of the built-ins domain (app.md 4.1a), and a new home starts empty.
+  (physics on by default). They are the content of the built-ins domain (app.md 4.1a), and a new home starts with
+  none of them, in the courtyard alone.
   Each carries a `Starter { key }` row (id 15). It is only a label: a copy keeps it, and nothing follows a built-in's
   later versions through it.
 - **Swappable.** The home's files (pe-app's `home`) hold encoded content; @fable-reviewer's git layout (M3+) replaces
@@ -506,8 +525,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     @fable-reviewer, built in the bullet work's part 2 after M1, with hulls, which can't be built today either
     (replica.md 2.1)]; @coordinator-opus's decisions, after @fable-reviewer):
     - **only in a world that builds them:** meshes and hulls are built only where the world's blob-shapes setting
-      (6.6, config item 8) is on. It is set when the world is founded and is off in every preset; off, a mesh or
-      hull shape is `Unbuildable::Shape`, as before blobs (@coordinator-opus, after @vdw-physics and
+      (6.6, config item 8) is on. It is set when the world is founded and is off in every preset but the home;
+      off, a mesh or hull shape is `Unbuildable::Shape`, as before blobs (@coordinator-opus, after @vdw-physics and
       @fable-reviewer);
     - **it sits at its body's origin, unturned (v1):** Box3D's mesh shape has no local transform, only a per-axis
       scale in the body's frame, and baking a child's offset or turn into the vertices would change their bits
@@ -1556,7 +1575,12 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
      gravity's), never by an edit in v1, and off in every preset until the ruled criteria hold: a two-machine run
      with a mesh body, a join and a repair included; an absent blob handled as its own local reason; and the join
      transfer within the join limits (@coordinator-opus point 4, after @vdw-physics and
-     @fable-reviewer). Import decodes it
+     @fable-reviewer). **On in the home preset since v0.2.0** (@coordinator-opus, 2026-12-01; evidence reviewed by
+     @vdw-physics), its courtyard's meshes meeting them: (1) two pe-app instances in the courtyard home, the second
+     joining at frame 894 and repairing (rung 2, 40 ms) after a fault injected at 4200, every cut after it matched,
+     no blob or build fault [V, a release run's logs, 2026-12-01]; (2) a piece naming a blob the machine lacks is
+     counted apart as absent (`absent_blobs`), not as a fault, while the rest build; (3) a joiner's physics
+     transfer is 90 KB, far under the 64 MiB bulk cap [V `crates/pe-replica/tests/courtyard.rs`]. Import decodes it
      exactly, like every item: config bytes without it are refused, with no default. When world saves exist,
      "absent means off" is the intended default for a save from before it. **Open point:** before saves exist,
      decide whether the byte stays as a world's real choice or goes once meshes are always on; an item, once
@@ -1578,7 +1602,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   setting (item 8) and 8.1's input settings (the push and speed limits among them); physics settings that a world
   may choose (CCD switches, solver settings) join the config the same way, appended, while those fixed by the
   engine build are not world state. **In M1 a world chooses none beyond the rate, gravity, the origin and the
-  blob-shapes setting, which stays off** (@vdw-physics). The Box3D
+  blob-shapes setting, off except in homes (item 8)** (@vdw-physics). The Box3D
   solver constants, CCD, sleep and contact recycling are fixed by the build (`PhysicsConfig::engine()`); sub-steps
   follow from the rate (ceil(240 / hz)); worker count, capacity and event thresholds don't change results (worker
   count [V]: pe-physics tests/api.rs runs `with_workers(2)`, `(3)` and a worker sweep against one result, and

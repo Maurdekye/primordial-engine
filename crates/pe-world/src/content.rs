@@ -80,6 +80,17 @@ pub enum ContentError {
 }
 
 impl Content {
+    /// Appends `other`'s objects after this content's, each top-level object still followed by its subtree, and takes
+    /// in its blobs (a home given the courtyard, v0.2.0).
+    pub fn append(&mut self, other: &Content) {
+        let base = self.items.len() as u32;
+        self.items
+            .extend(other.items.iter().map(|it| Item { parent: it.parent.map(|p| p + base), rows: it.rows.clone() }));
+        for (h, b) in &other.blobs {
+            self.blobs.entry(*h).or_insert_with(|| b.clone());
+        }
+    }
+
     /// The top-level objects, as item indices.
     pub fn tops(&self) -> impl Iterator<Item = u32> + '_ {
         self.items.iter().enumerate().filter(|(_, it)| it.parent.is_none()).map(|(i, _)| i as u32)
@@ -369,6 +380,13 @@ impl Builder {
 
     pub fn finish(self) -> Content {
         self.0
+    }
+
+    /// Adds a blob's bytes for the content's rows to reference, and returns its reference (a mesh's, a material's).
+    pub fn blob(&mut self, bytes: &[u8]) -> BlobRef {
+        let r = BlobRef::of(bytes);
+        self.0.blobs.entry(r.hash).or_insert_with(|| bytes.to_vec());
+        r
     }
 
     fn push(&mut self, parent: Option<u32>, rows: &[Row], name: &str) -> u32 {

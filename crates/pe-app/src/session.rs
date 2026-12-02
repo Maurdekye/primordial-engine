@@ -1400,7 +1400,7 @@ mod tests {
     /// fallback), makes a new invite, publishes its world into the same slot as world n + 1, and the last session's
     /// threads are joined (nothing left behind). The quit ends the manager.
     #[test]
-    fn my_domain_opens_empty_saves_at_the_end_and_opens_again() {
+    fn my_domain_opens_in_the_courtyard_saves_at_the_end_and_opens_again() {
         let _slot = crate::spawn::test_slot::opens_sessions();
         let mut spec = spec(71, free_port());
         spec.preset = pe_world::preset::Preset::Home;
@@ -1414,7 +1414,11 @@ mod tests {
         assert!(report.left_behind.is_empty(), "{:?}", report.left_behind);
         let saved = pe_world::content::Content::decode(&std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap())
             .expect("the save decodes");
-        assert_eq!(saved.tops().count(), 0, "a new home starts empty (the user's ruling, 11-28)");
+        // A new home starts in the courtyard and its arrival marker, with none of the built-ins in it (the user's
+        // rulings, 11-28 and v0.2.0).
+        let mut tops: Vec<String> = saved.tops().filter_map(|t| saved.top_view(t)).map(|v| v.name).collect();
+        tops.sort();
+        assert_eq!(tops, [pe_world::preset::ARRIVAL, pe_world::preset::courtyard::ROOT]);
         let second = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("My Domain again");
         assert_eq!(second.label, crate::home::DEFAULT_LABEL);
         second.stop(&AtomicBool::new(false));
