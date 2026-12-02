@@ -8,9 +8,12 @@
 //!   get one is [`PhysicsWorld::save_image`], and they are never read from bytes (outside the
 //!   `raw` test feature).
 //! * A [`Transfer`] is an image saved against a fresh registry, with exactly the geometry it
-//!   uses, in shape order. Its bytes depend only on the physics state, not on the world's save
-//!   history or the build profile, so [`Transfer::check_hash`] is the same on every honest
-//!   peer with that state ([`PhysicsWorld::check_hash`]). A joiner restores a transfer only
+//!   uses, in shape order. Its bytes depend only on the physics state as Box3D holds it, slots
+//!   included, not on the world's save history or the build profile, so [`Transfer::check_hash`]
+//!   is the same on every peer holding that state in the same slots ([`PhysicsWorld::check_hash`]).
+//!   Equal states can sit in other slots (a grouped keyframe reassembled, L3), so peers name a
+//!   state by the id-free [`PhysicsWorld::physics_hash`] (L1) and a joiner checks a transfer
+//!   against that ([`PhysicsWorld::from_transfer_hashed`]). A joiner restores a transfer only
 //!   when its hash matches the confirmed one (design 9.1): the bytes come from an untrusted
 //!   donor, and Box3D cannot check that every index in them is consistent. The check hash is
 //!   BLAKE3 over all of the bytes, so a donor cannot find other bytes with the confirmed hash;
@@ -96,8 +99,9 @@ impl RegistrySnapshot {
     }
 }
 
-/// The physics state of one world at one instant.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The physics state of one world at one instant. Two images are equal when their state is ([`PartialEq`] leaves out
+/// `statics_gen`, a tag of the saving world's, not state).
+#[derive(Clone, Debug)]
 pub struct WorldImage {
     world: Vec<u8>,
     bodies: Vec<(ObjectId, BodyId)>,
@@ -109,7 +113,20 @@ pub struct WorldImage {
     /// The registry its geometry indices refer to (`None`: read from bytes under feature `raw`,
     /// or part of a transfer, which carries its own geometry). Not part of the bytes.
     registry: Option<u64>,
+    /// The saving world's statics generation then (`PhysicsWorld::statics_gen`), which a world restoring the image
+    /// takes as its own, so a grouped image saved under it still reassembles after a restore (L3's ring); 0 for an
+    /// image decoded from bytes, which nothing tags (the world takes a fresh one). Not part of the bytes.
+    statics_gen: u64,
 }
+
+impl PartialEq for WorldImage {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.world, &self.bodies, &self.joints, self.anchor, &self.players, self.registry)
+            == (&other.world, &other.bodies, &other.joints, other.anchor, &other.players, other.registry)
+    }
+}
+
+impl Eq for WorldImage {}
 
 /// The full-state check hash (design 9.1) of a world: BLAKE3 (pure Rust, D16) of its
 /// [`Transfer`] bytes, keyed for this use. Cryptographic, so a matching hash means matching
@@ -224,6 +241,12 @@ impl WorldImage {
         &self.world
     }
 
+    /// The statics generation it was saved under (0 if decoded from bytes): a tag of the saving process's, never in
+    /// its bytes or any hash ([`crate::grouped`]'s bases).
+    pub(crate) fn statics_gen(&self) -> u64 {
+        self.statics_gen
+    }
+
     /// Canonical little-endian bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.world.len() + 16 * self.bodies.len() + 17 * self.joints.len() + 32);
@@ -304,7 +327,7 @@ impl WorldImage {
             PlayerState::take(bytes).ok_or(PhysicsError::BadImage("a player's state no move can leave"))?;
             players.push((id, bytes.try_into().unwrap()));
         }
-        let image = WorldImage { world, bodies, joints, anchor, players, registry: None };
+        let image = WorldImage { world, bodies, joints, anchor, players, registry: None, statics_gen: 0 };
         image.check_tables()?;
         Ok(image)
     }
@@ -425,6 +448,9 @@ impl PhysicsWorld {
             anchor: self.anchor,
             players: self.players.iter().map(|(&id, state)| (id, state.bytes())).collect(),
             registry,
+            // A transfer's image (no registry) is another world's to restore, here or on another machine: untagged,
+            // as its bytes decoded would be (@engine-architect's rule (b) on L3).
+            statics_gen: if registry.is_some() { self.statics_gen } else { 0 },
         }
     }
 
@@ -700,12 +726,14 @@ impl PhysicsWorld {
         }
         self.bodies = image.bodies.iter().copied().collect();
         self.bodies_gen = crate::world::fresh_gen();
-        // Every body's state was replaced: no group image from before is this world's (E10), nor its statics.
+        // Every body's state was replaced: no group image from before is this world's (E10). Its statics are the
+        // image's, so it takes the image's statics generation (L3: a grouped image saved under it still reassembles),
+        // or a fresh one for an untagged image.
         self.written.all = true;
-        self.statics_gen = crate::world::fresh_gen();
+        self.statics_gen = if image.statics_gen == 0 { crate::world::fresh_gen() } else { image.statics_gen };
         self.objects = self.bodies.iter().map(|(&id, &body)| (body.index1, id)).collect();
-        // The latest step's hits were of the replaced state.
-        self.world.contact_hit_events.clear();
+        // The latest step's events (hits included) were of the replaced state.
+        self.clear_events();
         self.joints = image.joints.iter().map(|&(k, id, kind)| (k, JointEntry { id, kind })).collect();
         self.anchor = image.anchor;
         self.players = players;

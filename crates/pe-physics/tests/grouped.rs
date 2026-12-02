@@ -2,13 +2,22 @@
 //! Off the live ring until L1 part 2's switch (@engine-architect's rulings): these tests check the pieces against
 //! today's whole-world transfer, by the id-free hash and the group digests.
 
+use std::collections::BTreeSet;
+
 use pe_physics::{
     BodyDesc, BodyKind, GROUPED_MIN_RESTING, Geometry, GroupedImage, JointDesc, JointKey, Keyframe, ObjectId,
-    PhysicsConfig, PhysicsWorld, Push, ShapeDesc,
+    PhysicsConfig, PhysicsError, PhysicsWorld, Push, ReachRestore, ShapeDesc,
 };
 
 const DT: f32 = 1.0 / 60.0;
 const PILE: u32 = 24;
+
+/// A grouped keyframe of `pw` as it is, sharing nothing: its base first (a whole keyframe, L3's ring), then the
+/// grouped one on it.
+fn grouped_keyframe(pw: &mut PhysicsWorld) -> Result<(Keyframe, pe_physics::GroupedCounts), pe_physics::PhysicsError> {
+    let (base, _) = pw.save_keyframe(None, 0.0)?;
+    pw.save_keyframe(Some(&base), 0.0)
+}
 
 fn oid(pile: u32, n: u32) -> ObjectId {
     ObjectId::from_u128(u128::from(1000 * (pile + 1) + n))
@@ -154,6 +163,25 @@ fn a_write_to_a_sleeping_body_unshares_its_group() {
     }
 }
 
+/// L3: a reach's save (save_grouped_of, during a masked replay) takes only the reach's write marks. B written, then
+/// A's reach saved: the next whole save still sees B written and saves its group afresh.
+#[test]
+fn a_reach_save_keeps_the_other_bodies_write_marks() {
+    let mut pw = scene();
+    let (images, _, _) = keyframes(&mut pw, 400);
+    let (prev, _) = pw.save_grouped(Some(&images.last().unwrap().1)).unwrap();
+    let b = oid(1, 0);
+    assert!(prev.group_of(b).unwrap().asleep, "B is asleep");
+    let mut pose = pw.pose(b).unwrap();
+    pose.position[1] += 0.001;
+    pw.set_pose(b, pose).unwrap();
+    let (reach, _) = pw.save_grouped_of(&[oid(0, 0)], Some(&prev)).unwrap();
+    assert!(reach.group_of(b).is_none() && reach.group_of(oid(0, 0)).is_some(), "A's reach only");
+    let (next, _) = pw.save_grouped(Some(&prev)).unwrap();
+    let (was, now) = (prev.group_of(b).unwrap(), next.group_of(b).unwrap());
+    assert!(now.asleep && !std::sync::Arc::ptr_eq(was, now), "B's mark stayed: its group is saved afresh");
+}
+
 /// The whole world reassembled from the keyframe's groups at P (a body added after K included, which K never had),
 /// then stepped on: the same future as the world rebuilt from K's transfer, by the id-free hash, every frame. And a
 /// static body added since refuses the reassembly.
@@ -221,16 +249,9 @@ fn keyframes_go_whole_while_most_bodies_move_and_grouped_once_enough_rest() {
     assert!(!after_whole.is_empty() && after_whole.iter().all(|&s| s == 0), "after a whole one, nothing shared");
 }
 
-/// Per-group restore from a whole keyframe: A's groups at K taken out of K's whole image and put back in place at P
-/// (B resting, untouched since K): the same future as the world rebuilt from K's transfer.
+/// L3: a whole keyframe at K leaves the reach to a whole replay. restore_reach says so and changes nothing.
 #[test]
-fn a_pile_s_groups_restored_from_a_whole_keyframe_step_as_a_whole_restore() {
-    for span in [61, 60] {
-        restored_from_whole_after(span);
-    }
-}
-
-fn restored_from_whole_after(span: u64) {
+fn a_whole_keyframe_leaves_the_reach_to_a_whole_replay() {
     const K: u64 = 400;
     let mut live = scene();
     for f in 0..K {
@@ -238,36 +259,28 @@ fn restored_from_whole_after(span: u64) {
     }
     let (kf, _) = live.save_keyframe(None, 2.0).unwrap();
     assert!(matches!(kf, Keyframe::Whole { .. }), "forced whole");
-    let (whole, check) = (live.save_transfer().unwrap(), live.check_hash().unwrap());
-    for f in K..K + span {
+    for f in K..K + 61 {
         frame(&mut live, f);
     }
+    let before = live.physics_hash().unwrap();
     let seeds: Vec<ObjectId> = (0..PILE).map(|n| oid(0, n)).collect();
-    let (members, gone) = live.restore_at(&kf, &seeds).unwrap();
-    assert!(gone.is_empty());
-    assert!(members.iter().all(|m| *m < oid(1, 0)) && !members.is_empty(), "A's bodies only");
-    let mut full = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap();
-    assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "span {span}: at K, after the restores");
-    for f in K..K + 180 {
-        frame(&mut live, f);
-        frame(&mut full, f);
-        assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "span {span}, frame {f}: diverged");
-    }
+    assert_eq!(live.restore_reach(&kf, &seeds, 1.0).unwrap(), ReachRestore::WholeKeyframe);
+    assert_eq!(live.physics_hash().unwrap(), before, "nothing changed");
 }
 
 /// A seed added between K and P, alone in the reach (a ball dropped far from both piles): restoring the reach at K
-/// from either kind of keyframe removes it, as K's world lacks it, and the world then steps as the one rebuilt from
-/// K's transfer (@engine-architect's M1).
+/// removes it, as K's world lacks it, and the world then steps as the one rebuilt from K's transfer, over an odd and
+/// an even span (@engine-architect's M1 on E10).
 #[test]
 fn a_seed_added_since_the_keyframe_is_removed_by_the_restore() {
     const K: u64 = 400;
-    for (min_resting, span) in [(0.0, 61), (2.0, 61), (0.0, 60), (2.0, 60)] {
+    for span in [61, 60] {
         let mut live = scene();
         for f in 0..K {
             frame(&mut live, f);
         }
-        let (kf, _) = live.save_keyframe(None, min_resting).unwrap();
-        assert_eq!(matches!(kf, Keyframe::Whole { .. }), min_resting > 1.0);
+        let (kf, _) = grouped_keyframe(&mut live).unwrap();
+        assert!(matches!(kf, Keyframe::Grouped(_)));
         let (whole, check) = (live.save_transfer().unwrap(), live.check_hash().unwrap());
         let ball = ObjectId::from_u128(9100);
         for f in K..K + span {
@@ -279,16 +292,328 @@ fn a_seed_added_since_the_keyframe_is_removed_by_the_restore() {
         }
         let mut seeds: Vec<ObjectId> = (0..PILE).map(|n| oid(0, n)).collect();
         seeds.push(ball);
-        let (members, gone) = live.restore_at(&kf, &seeds).unwrap();
-        assert_eq!(gone, vec![ball], "the ball added since is removed");
+        let ReachRestore::Restored { members, gone, .. } = live.restore_reach(&kf, &seeds, 1.0).unwrap() else {
+            panic!("span {span}: not restored");
+        };
+        assert_eq!(gone, vec![ball], "span {span}: the ball added since is removed");
         assert!(!members.is_empty() && live.pose(ball).is_err());
         let mut full = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap();
-        assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "at K ({min_resting}, {span})");
+        assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "span {span}: at K");
         for f in K..K + 120 {
             frame(&mut live, f);
             frame(&mut full, f);
-            assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f} ({min_resting}, {span})");
+            assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "span {span}, frame {f}");
         }
+    }
+}
+
+/// L3: the reach closes over the live couplings as well as K's groups (@physics-2's closure). A ball added after K
+/// lands on pile A; seeded with one of A's bodies, the reach takes all of A's groups at K and the ball (coupled to A
+/// now, absent at K, so removed); nothing of B. The world then steps as the one rebuilt from K's transfer.
+#[test]
+fn a_reach_closes_over_the_keyframe_s_groups_and_the_live_couplings() {
+    const K: u64 = 400;
+    let mut live = scene();
+    for f in 0..K {
+        frame(&mut live, f);
+    }
+    let (kf, _) = grouped_keyframe(&mut live).unwrap();
+    let (whole, check) = (live.save_transfer().unwrap(), live.check_hash().unwrap());
+    let ball = ObjectId::from_u128(9200);
+    for f in K..K + 61 {
+        if f == K + 10 {
+            let shape = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.3 }).with_density(1.0);
+            live.add_body(ball, &BodyDesc::new(BodyKind::Dynamic, [-15.0, 4.0, 0.0]).with_shape(shape)).unwrap();
+        }
+        frame(&mut live, f);
+    }
+    assert!(live.group_of(&[oid(0, 0)], false).unwrap().0.contains(&ball), "the ball is on pile A now");
+    let ReachRestore::Restored { members, gone, awake, awake_reached } =
+        live.restore_reach(&kf, &[oid(0, 0)], 1.0).unwrap()
+    else {
+        panic!("not restored");
+    };
+    assert_eq!(gone, vec![ball], "the ball, coupled to A now and absent at K, is removed");
+    assert!(members.iter().all(|m| *m < oid(1, 0)), "nothing of B");
+    assert_eq!(members.len(), PILE as usize, "all of A");
+    assert!(awake_reached > 0 && awake_reached <= awake, "{awake_reached} of {awake}");
+    let mut full = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap();
+    assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "at K");
+    for f in K..K + 120 {
+        frame(&mut live, f);
+        frame(&mut full, f);
+        assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f}");
+    }
+}
+
+/// L3: the fallback at K. A reach holding more than the allowed share of K's awake bodies is TooLarge, with nothing
+/// changed; a reach of B alone, asleep at K, holds none of them and is restored even at a share of 0.
+#[test]
+fn a_reach_too_large_at_the_keyframe_changes_nothing() {
+    const K: u64 = 400;
+    let mut live = scene();
+    for f in 0..K {
+        frame(&mut live, f);
+    }
+    let (kf, _) = grouped_keyframe(&mut live).unwrap();
+    for f in K..K + 30 {
+        frame(&mut live, f);
+    }
+    let before = live.physics_hash().unwrap();
+    let got = live.restore_reach(&kf, &[oid(0, 3)], 0.5).unwrap();
+    let ReachRestore::TooLarge { awake, awake_reached, reach } = got else { panic!("A at 0.5: {got:?}") };
+    assert!(awake > 0 && awake_reached == awake && reach >= PILE as usize, "{awake_reached} of {awake}, {reach}");
+    assert_eq!(live.physics_hash().unwrap(), before, "nothing changed");
+    let got = live.restore_reach(&kf, &[oid(1, 3)], 0.0).unwrap();
+    let ReachRestore::Restored { members, awake_reached: 0, .. } = got else { panic!("B at 0: {got:?}") };
+    assert!(members.iter().all(|m| *m >= oid(1, 0)) && !members.is_empty(), "B only");
+}
+
+/// Every shape of the piles reports contact begin and end events (off by default), so a test can see them.
+fn with_contact_events(pw: &mut PhysicsWorld) {
+    use box3d_rust::body::body_get_shapes;
+    use box3d_rust::shape::shape_enable_contact_events;
+    let objects: Vec<ObjectId> = pw.objects().filter(|&o| o >= oid(0, 0)).collect();
+    for object in objects {
+        let body = pw.body_id(object).unwrap();
+        for shape in body_get_shapes(pw.raw(), body, 8) {
+            shape_enable_contact_events(pw.raw_mut(), shape, true);
+        }
+    }
+}
+
+/// How many events of each list the raw world holds: begin, the two end buffers (current slot first), hits.
+fn events(pw: &PhysicsWorld) -> [usize; 4] {
+    let w = pw.raw();
+    let slot = w.end_event_array_index as usize;
+    [w.contact_begin_events.len(), w.contact_end_events[slot].len(), w.contact_end_events[1 - slot].len(), {
+        w.contact_hit_events.len()
+    }]
+}
+
+/// L3 (@engine-architect's Low on E10): a restore leaves no event of the replaced state, as a world rebuilt from K's
+/// transfer has none: the reach restore, a reassembly and a whole image restore all clear every event list.
+#[test]
+fn a_restore_leaves_no_event_of_the_replaced_state() {
+    const K: u64 = 400;
+    let mut live = scene();
+    with_contact_events(&mut live);
+    for f in 0..K {
+        frame(&mut live, f);
+    }
+    let (kf, _) = grouped_keyframe(&mut live).unwrap();
+    let Keyframe::Grouped(grouped) = &kf else { panic!("grouped") };
+    let image = live.save_image().unwrap();
+    // On from K to the first frame after K + 60 that ends with events (the stirred pile makes and breaks contacts).
+    let at_p = |live: &mut PhysicsWorld| {
+        let mut f = K;
+        while f < K + 61 || events(live).iter().sum::<usize>() == 0 {
+            assert!(f < K + 400, "no events by frame {f}");
+            frame(live, f);
+            f += 1;
+        }
+    };
+    at_p(&mut live);
+    assert!(matches!(live.restore_reach(&kf, &[oid(0, 0)], 1.0).unwrap(), ReachRestore::Restored { .. }));
+    assert_eq!(events(&live), [0; 4], "after the reach restore");
+    at_p(&mut live);
+    live.reassemble(grouped).unwrap();
+    assert_eq!(events(&live), [0; 4], "after the reassembly");
+    at_p(&mut live);
+    live.restore_image(&image).unwrap();
+    assert_eq!(events(&live), [0; 4], "after the whole restore");
+}
+
+/// L3 item 2 (and item 4 through it): the whole state at frame F of a masked replay is the reach's groups, saved in
+/// the replaying copy, composed with the replaced history's keyframe at F for everything else. The copy is built at
+/// P0, A's reach is restored at K and replayed to F with a late kick (B, unreached and asleep, is left as it is). The
+/// composed state, restored into a world rebuilt at K, is the full replay's at F, hash and future (an odd span K..F).
+/// A joiner's rewind (L4 design 3) restores reach and joiner from such a composed image at a common step.
+#[test]
+fn a_masked_replay_s_state_composed_with_the_replaced_history_is_the_full_replay_s() {
+    const K: u64 = 400;
+    const F: u64 = 433;
+    const P0: u64 = 460;
+    let late = |pw: &mut PhysicsWorld, f: u64| {
+        if f == K + 5 {
+            pw.push(oid(0, 3), Push::Impulse([1.0, 6.0, 0.0])).unwrap();
+        }
+    };
+    let engine = PhysicsConfig::engine();
+    let mut live = scene();
+    for f in 0..K {
+        frame(&mut live, f);
+    }
+    let (at_k, _) = grouped_keyframe(&mut live).unwrap();
+    let (whole, check) = (live.save_transfer().unwrap(), live.check_hash().unwrap());
+    for f in K..F {
+        frame(&mut live, f);
+    }
+    let (at_f, _) = grouped_keyframe(&mut live).unwrap();
+    let Keyframe::Grouped(rest) = &at_f else { panic!("grouped at F") };
+    for f in F..P0 {
+        frame(&mut live, f);
+    }
+    let mut copy =
+        PhysicsWorld::from_transfer(engine, &live.save_transfer().unwrap(), &live.check_hash().unwrap()).unwrap();
+    let seeds: Vec<ObjectId> = (0..PILE).map(|n| oid(0, n)).collect();
+    assert!(matches!(copy.restore_reach(&at_k, &seeds, 1.0).unwrap(), ReachRestore::Restored { .. }));
+    for f in K..F {
+        late(&mut copy, f);
+        frame(&mut copy, f);
+    }
+    let (reach, _) = copy.save_grouped_of(&seeds, None).unwrap();
+    assert!(reach.groups.values().all(|g| g.members.iter().all(|m| *m < oid(1, 0))), "A's groups only");
+    let reached: BTreeSet<ObjectId> = seeds.iter().copied().collect();
+    let composed = GroupedImage::compose(&reach, &reached, rest).unwrap();
+    let Keyframe::Grouped(k_image) = &at_k else { panic!("grouped at K") };
+    assert!(GroupedImage::compose(&reach, &reached, k_image).is_err(), "another step refuses it");
+    let other = rest.groups.values().find(|g| g.members.len() > 1 && !reached.contains(&g.members[0]));
+    let other = other.expect("an unreached group of two or more at F");
+    let straddling: BTreeSet<ObjectId> = reached.iter().copied().chain([other.members[1]]).collect();
+    assert_eq!(
+        GroupedImage::compose(&reach, &straddling, rest).unwrap_err(),
+        PhysicsError::ReachNotClosed(other.members[0]),
+        "a rest group half in the reach: the reach wasn't closed"
+    );
+
+    let mut full = PhysicsWorld::from_transfer(engine, &whole, &check).unwrap();
+    for f in K..F {
+        late(&mut full, f);
+        frame(&mut full, f);
+    }
+    let mut back = PhysicsWorld::from_transfer(engine, &whole, &check).unwrap();
+    let all: Vec<ObjectId> = (0..2).flat_map(|p| (0..PILE).map(move |n| oid(p, n))).collect();
+    let got = back.restore_reach(&Keyframe::Grouped(composed), &all, 1.0).unwrap();
+    assert!(matches!(got, ReachRestore::Restored { .. }), "{got:?}");
+    assert_eq!(back.group_digests().unwrap(), full.group_digests().unwrap(), "the groups at F");
+    assert_eq!(back.physics_hash().unwrap(), full.physics_hash().unwrap(), "at F");
+    for f in F..F + 120 {
+        frame(&mut back, f);
+        frame(&mut full, f);
+        assert_eq!(back.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f}");
+    }
+}
+
+/// L3, @engine-architect's M1: a body the replay removed stays out of the composed state, though the replaced
+/// history still holds it at F, alone in its group (so no body the replay saved shares a group with it). A lone ball
+/// C rests far from both piles; the late entry removes it at K + 5, and the reach is A and C. Composed with the reach
+/// set, C is left out; restored at K, C (bound there) is removed as gone, and the world is the full replay's at F.
+#[test]
+fn a_body_the_replay_removed_stays_out_of_the_composed_state() {
+    const K: u64 = 400;
+    const F: u64 = 433;
+    let c = ObjectId::from_u128(9300);
+    let late = |pw: &mut PhysicsWorld, f: u64| {
+        if f == K + 5 {
+            pw.remove_body(c).unwrap();
+        }
+    };
+    let engine = PhysicsConfig::engine();
+    let mut live = scene();
+    let ball = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.3 }).with_density(1.0);
+    live.add_body(c, &BodyDesc::new(BodyKind::Dynamic, [0.0, 0.3, 12.0]).with_shape(ball)).unwrap();
+    for f in 0..K {
+        frame(&mut live, f);
+    }
+    let (at_k, _) = grouped_keyframe(&mut live).unwrap();
+    let (whole, check) = (live.save_transfer().unwrap(), live.check_hash().unwrap());
+    for f in K..F {
+        frame(&mut live, f);
+    }
+    let (at_f, _) = grouped_keyframe(&mut live).unwrap();
+    let Keyframe::Grouped(rest) = &at_f else { panic!("grouped at F") };
+    assert_eq!(rest.group_of(c).map(|g| g.members.clone()), Some(vec![c]), "C alone in its group at F");
+    let mut copy =
+        PhysicsWorld::from_transfer(engine, &live.save_transfer().unwrap(), &live.check_hash().unwrap()).unwrap();
+    let mut seeds: Vec<ObjectId> = (0..PILE).map(|n| oid(0, n)).collect();
+    seeds.push(c);
+    assert!(matches!(copy.restore_reach(&at_k, &seeds, 1.0).unwrap(), ReachRestore::Restored { .. }));
+    for f in K..F {
+        late(&mut copy, f);
+        frame(&mut copy, f);
+    }
+    let (reach, _) = copy.save_grouped_of(&seeds, None).unwrap();
+    let reached: BTreeSet<ObjectId> = seeds.iter().copied().collect();
+    let composed = GroupedImage::compose(&reach, &reached, rest).unwrap();
+    assert!(composed.group_of(c).is_none(), "C, removed by the replay, stays out");
+
+    let mut full = PhysicsWorld::from_transfer(engine, &whole, &check).unwrap();
+    for f in K..F {
+        late(&mut full, f);
+        frame(&mut full, f);
+    }
+    let mut back = PhysicsWorld::from_transfer(engine, &whole, &check).unwrap();
+    let mut all: Vec<ObjectId> = (0..2).flat_map(|p| (0..PILE).map(move |n| oid(p, n))).collect();
+    all.push(c);
+    let got = back.restore_reach(&Keyframe::Grouped(composed), &all, 1.0).unwrap();
+    let ReachRestore::Restored { gone, .. } = got else { panic!("{got:?}") };
+    assert_eq!(gone, vec![c], "C, bound at K, is removed");
+    assert_eq!(back.physics_hash().unwrap(), full.physics_hash().unwrap(), "at F");
+    for f in F..F + 60 {
+        frame(&mut back, f);
+        frame(&mut full, f);
+        assert_eq!(back.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f}");
+    }
+}
+
+/// L3, @design-reviewer's question: a write-back after a step (the group removed and put back, reusing its shapes'
+/// slots under new generations) leaves no hit of the step read as the new shapes'. hits() drops events whose shape id
+/// is no longer valid.
+#[test]
+fn a_written_back_group_s_old_hits_are_dropped() {
+    let mut pw = scene();
+    let touches_a = |pw: &PhysicsWorld| {
+        let a = pw.group_of(&[oid(0, 0)], false).unwrap().0;
+        pw.hits().iter().any(|h| a.contains(&h.a) || a.contains(&h.b))
+    };
+    let mut f = 0;
+    while f < 30 || !touches_a(&pw) {
+        assert!(f < 600, "no hit on A's group by frame {f}");
+        frame(&mut pw, f);
+        f += 1;
+    }
+    let (a, _) = pw.group_of(&[oid(0, 0)], false).unwrap();
+    let group = pw.save_group(&a).unwrap();
+    pw.remove_group(&a).unwrap();
+    pw.insert_group(&group).unwrap();
+    assert!(
+        pw.hits().is_empty() || pw.hits().iter().all(|h| !a.contains(&h.a) && !a.contains(&h.b)),
+        "{:?}",
+        pw.hits()
+    );
+}
+
+/// L3 (@design-reviewer's note on step 2): a group put into a fresh world takes the step it was saved at and the
+/// end-event index with it (saved at an odd step), and then steps as in the saved world, digest for digest. A second
+/// group is refused, the world now holding moving bodies.
+#[test]
+fn a_group_put_into_a_fresh_world_takes_its_step_and_steps_as_saved() {
+    const K: u64 = 401;
+    let mut live = scene();
+    for f in 0..K {
+        frame(&mut live, f);
+    }
+    let a = live.group_of(&[oid(0, 0)], false).unwrap().0;
+    let b = live.group_of(&[oid(1, 0)], false).unwrap().0;
+    let (group_a, group_b) = (live.save_group(&a).unwrap(), live.save_group(&b).unwrap());
+    let mut fresh = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+    let ground = ShapeDesc::new(Geometry::Box { half_extents: [40.0, 1.0, 40.0] });
+    fresh
+        .add_body(ObjectId::from_u128(1), &BodyDesc::new(BodyKind::Static, [0.0, -1.0, 0.0]).with_shape(ground))
+        .unwrap();
+    fresh.insert_group_into_fresh(&group_a).unwrap();
+    assert_eq!(fresh.raw().step_index, K);
+    assert_eq!(fresh.raw().end_event_array_index, live.raw().end_event_array_index, "the index by its parity");
+    assert!(fresh.insert_group_into_fresh(&group_b).is_err(), "moving bodies now");
+    let of_a = |pw: &PhysicsWorld| -> Vec<_> {
+        pw.group_digests().unwrap().into_iter().filter(|d| d.key < oid(1, 0)).map(|d| d.hash).collect()
+    };
+    assert_eq!(of_a(&fresh), of_a(&live), "A as saved");
+    for f in K..K + 60 {
+        frame(&mut live, f);
+        frame(&mut fresh, f);
+        assert_eq!(of_a(&fresh), of_a(&live), "frame {f}: A's futures diverge");
     }
 }
 
@@ -341,4 +666,137 @@ fn a_group_hinged_to_a_shared_static_stays_shared_when_the_other_s_joints_change
         full.step(DT).unwrap();
         assert_eq!(pw.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f}: the futures diverge");
     }
+}
+
+/// L3's ring: `live` stepped to frame 200 with a whole keyframe there (the base), then to `K` with a grouped keyframe
+/// on it, and the canonical transfer and check hash at `K`.
+fn based_keyframe_at(
+    live: &mut PhysicsWorld,
+    k: u64,
+) -> (Keyframe, Keyframe, pe_physics::Transfer, pe_physics::CheckHash) {
+    for f in 0..200 {
+        frame(live, f);
+    }
+    let (base, _) = live.save_keyframe(None, 0.0).unwrap();
+    assert!(matches!(base, Keyframe::Whole { .. }), "no prev: whole");
+    for f in 200..k {
+        frame(live, f);
+    }
+    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
+    assert!(matches!(kf, Keyframe::Grouped(_)), "on a base: grouped");
+    (base, kf, live.save_transfer().unwrap(), live.check_hash().unwrap())
+}
+
+/// `got` equals the world rebuilt from `whole` at `from` and steps as it for 60 frames, by the id-free hash.
+fn steps_as(got: &mut PhysicsWorld, whole: &pe_physics::Transfer, check: &pe_physics::CheckHash, from: u64) {
+    let mut full = PhysicsWorld::from_transfer(PhysicsConfig::engine(), whole, check).unwrap();
+    assert_eq!(got.physics_hash().unwrap(), full.physics_hash().unwrap(), "at {from}");
+    for f in from..from + 60 {
+        frame(got, f);
+        frame(&mut full, f);
+        assert_eq!(got.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f}");
+    }
+}
+
+/// L3's ring: a restore takes the image's statics generation, so after a restore and back (grid_root's pattern) a
+/// grouped keyframe from before still reassembles directly, and the world steps as the one rebuilt from K.
+#[test]
+fn a_grouped_keyframe_still_reassembles_after_a_restore_and_back() {
+    const K: u64 = 300;
+    let mut live = scene();
+    let (_, kf, whole, check) = based_keyframe_at(&mut live, K);
+    for f in K..K + 30 {
+        frame(&mut live, f);
+    }
+    let now = live.save_image().unwrap();
+    live.restore_image(&now).unwrap();
+    let Keyframe::Grouped(g) = &kf else { unreachable!() };
+    live.reassemble(g).expect("the statics generation came back with the image");
+    steps_as(&mut live, &whole, &check, K);
+}
+
+/// L3's ring: a rollback to a grouped keyframe from before a static was added restores its base first, then its
+/// groups: the static is gone and the world steps as the one rebuilt from K.
+#[test]
+fn a_rollback_past_a_static_edit_restores_the_grouped_keyframe_s_base() {
+    const K: u64 = 300;
+    let mut live = scene();
+    let (_, kf, whole, check) = based_keyframe_at(&mut live, K);
+    let wall = ObjectId::from_u128(9300);
+    for f in K..K + 40 {
+        if f == K + 10 {
+            let shape = ShapeDesc::new(Geometry::Box { half_extents: [1.0, 1.0, 0.2] });
+            live.add_body(wall, &BodyDesc::new(BodyKind::Static, [0.0, 1.0, 12.0]).with_shape(shape)).unwrap();
+        }
+        frame(&mut live, f);
+    }
+    let Keyframe::Grouped(g) = &kf else { unreachable!() };
+    assert!(live.reassemble(g).is_err(), "the statics changed: no direct reassembly");
+    live.restore_keyframe(&kf).expect("through its base");
+    assert!(live.body_id(wall).is_none(), "the static added after K is gone");
+    steps_as(&mut live, &whole, &check, K);
+}
+
+/// L3's ring: a re-run's copy seeded from a grouped keyframe (its base's world, its groups reassembled) equals one
+/// seeded from the whole image at the same frame.
+#[test]
+fn a_copy_seeded_from_a_grouped_keyframe_equals_one_from_the_whole_image() {
+    const K: u64 = 300;
+    let mut live = scene();
+    let (_, kf, whole, check) = based_keyframe_at(&mut live, K);
+    let (image, snapshot) = (live.save_image().unwrap(), live.registry_snapshot());
+    let mut from_whole = PhysicsWorld::from_image_with(PhysicsConfig::engine(), &image, &snapshot).unwrap();
+    let mut from_grouped = PhysicsWorld::from_keyframe_with(PhysicsConfig::engine(), &kf, &snapshot).unwrap();
+    assert_eq!(from_grouped.physics_hash().unwrap(), from_whole.physics_hash().unwrap(), "at K");
+    steps_as(&mut from_grouped, &whole, &check, K);
+    steps_as(&mut from_whole, &whole, &check, K);
+}
+
+/// L3's ring, @engine-architect's gen rules: (b) a world built from bytes (a transfer: a join, a repair) never takes a
+/// local statics generation, so a grouped image doesn't reassemble into it; (a) generations are process-wide, so a
+/// copy and the live world that each add a static from the same generation end on different ones, and neither's
+/// grouped image reassembles into the other.
+#[test]
+fn statics_generations_never_travel_in_bytes_nor_collide_between_worlds() {
+    const K: u64 = 300;
+    let mut live = scene();
+    let (_, kf, whole, check) = based_keyframe_at(&mut live, K);
+    let Keyframe::Grouped(g) = &kf else { unreachable!() };
+    let mut joined = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap();
+    assert!(joined.reassemble(g).is_err(), "(b): a transfer's world has a fresh generation");
+    let (image, snapshot) = (live.save_image().unwrap(), live.registry_snapshot());
+    let mut copy = PhysicsWorld::from_image_with(PhysicsConfig::engine(), &image, &snapshot).unwrap();
+    let wall = |at: f64| {
+        BodyDesc::new(BodyKind::Static, [at, 1.0, 12.0])
+            .with_shape(ShapeDesc::new(Geometry::Box { half_extents: [1.0, 1.0, 0.2] }))
+    };
+    live.add_body(ObjectId::from_u128(9300), &wall(0.0)).unwrap();
+    copy.add_body(ObjectId::from_u128(9300), &wall(5.0)).unwrap();
+    let (on_live, _) = live.save_grouped(None).unwrap();
+    let (on_copy, _) = copy.save_grouped(None).unwrap();
+    assert!(copy.reassemble(&on_live).is_err(), "(a): the copy's statics are not the live world's");
+    assert!(live.reassemble(&on_copy).is_err(), "(a): nor the other way");
+}
+
+/// L3's ring (@design-reviewer's L1): a joint to the world anchor can't be saved by group (the anchor has no object), so
+/// the ring's keyframe falls back to the whole image instead of failing; and the anchor, a static body, takes a fresh
+/// statics generation, so a grouped image from before it doesn't reassemble directly.
+#[test]
+fn a_joint_to_the_world_anchor_gives_a_whole_keyframe_and_a_new_statics_generation() {
+    let mut pw = scene();
+    for f in 0..200 {
+        frame(&mut pw, f);
+    }
+    let (base, _) = pw.save_keyframe(None, 0.0).unwrap();
+    let (before, _) = pw.save_keyframe(Some(&base), 0.0).unwrap();
+    let Keyframe::Grouped(g) = &before else { panic!("grouped before the anchor") };
+    let tether = JointDesc::Spherical { a: oid(1, 0), b: None, anchor_a: [0.0; 3], anchor_b: [15.0, 2.0, 0.0] };
+    pw.add_joint(JointKey(7), &tether).unwrap();
+    assert!(pw.reassemble(g).is_err(), "the anchor is a new static: a fresh statics generation");
+    for f in 200..210 {
+        frame(&mut pw, f);
+    }
+    let (base, _) = pw.save_keyframe(None, 0.0).unwrap();
+    let (kf, _) = pw.save_keyframe(Some(&base), 0.0).expect("a keyframe, not a refusal");
+    assert!(matches!(kf, Keyframe::Whole { .. }), "a group can't name the anchor: whole");
 }

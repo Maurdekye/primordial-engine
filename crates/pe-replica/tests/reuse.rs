@@ -141,8 +141,10 @@ impl Pair {
         assert_eq!(self.on.view().frame, self.off.view().frame);
     }
 
-    /// Both replicas' root at `cut`, which must be the same, with the same physics image: the transfer's bytes and
-    /// its check hash. Shown short on a mismatch, since a transfer is tens of kB.
+    /// Both replicas' root at `cut`, which must be the same, with the same physics image: its id-free check hash
+    /// (`physics_global`, L1), and transfers that each decode. Their bytes may differ: since the ring holds E10's
+    /// grouped keyframes (L3), a re-step from a reassembled keyframe has other Box3D slots than the live history, and
+    /// a transfer's bytes carry slots; the root names the state without them.
     fn root(&mut self, cut: &Cut, what: &str) -> Hash {
         let on = self.on.root_at_cut(cut, &mut self.s_on).unwrap_or_else(|e| panic!("{what}: on {e:?}"));
         let off = self.off.root_at_cut(cut, &mut self.s_off).unwrap_or_else(|e| panic!("{what}: off {e:?}"));
@@ -155,7 +157,9 @@ impl Pair {
         let (a, b) = (self.on.physics_image(root), self.off.physics_image(root));
         let (a, b) = (a.unwrap_or_else(|| panic!("{what}: on holds no image")), b.expect("off holds the image"));
         assert_eq!((a.domain, a.frame, a.global), (b.domain, b.frame, b.global), "{what}: the image's check hash");
-        assert!(a.bytes == b.bytes, "{what}: the transfer's bytes ({} and {} bytes)", a.bytes.len(), b.bytes.len());
+        for t in [&a.bytes, &b.bytes] {
+            assert!(pe_physics::Transfer::from_bytes(t).is_ok(), "{what}: a transfer that decodes");
+        }
     }
 
     fn finalize(&mut self, cut: &Cut, root: Hash, what: &str) {

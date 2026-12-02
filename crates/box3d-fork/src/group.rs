@@ -312,8 +312,9 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
 }
 
 /// [`insert_group`] into a fresh scratch world, which also takes the image's `step_index`, so the group steps there as
-/// it would have in the saved world. The world must hold no non-static body (panics otherwise): the index is the
-/// whole world's, and moving it under other bodies would change their steps.
+/// it would have in the saved world, and the end-event buffer index with it (Box3D flips that once a step, so it goes
+/// by the parity of the move). The world must hold no non-static body (panics otherwise): the index is the whole
+/// world's, and moving it under other bodies would change their steps.
 pub fn insert_group_into_fresh(world: &mut World, image: &GroupImage, statics: &[i32]) -> (Vec<i32>, Vec<i32>) {
     let moving: usize = world
         .solver_sets
@@ -323,6 +324,9 @@ pub fn insert_group_into_fresh(world: &mut World, image: &GroupImage, statics: &
         .map(|(_, s)| s.body_sims.len())
         .sum();
     assert_eq!(moving, 0, "insert_group_into_fresh: the world holds moving bodies");
+    if world.step_index.wrapping_sub(image.step_index) & 1 == 1 {
+        world.end_event_array_index = 1 - world.end_event_array_index;
+    }
     world.step_index = image.step_index;
     insert_group(world, image, statics)
 }
@@ -384,8 +388,12 @@ pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (
             }
             world.fat_aabbs[shape_id as usize] = gs.fat;
             let head = world.bodies[body_id as usize].head_shape_id;
+            // A new generation, as Box3D's create gives one (bodies, contacts and joints here do too): an id of the
+            // slot's previous shape, held by an event of the last step, must not name this one.
+            let generation = world.shapes[shape_id as usize].generation.wrapping_add(1);
             let mut shape = gs.shape.clone();
             shape.id = shape_id;
+            shape.generation = generation;
             shape.name_id = world.names.add_name(&gs.name);
             shape.body_id = body_id;
             shape.prev_shape_id = NULL_INDEX;

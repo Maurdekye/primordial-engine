@@ -7,9 +7,9 @@
 //! item).
 
 use box3d_rust::body::make_body_id;
-use box3d_rust::group::{GroupImage, group_closure, insert_group, save_group};
+use box3d_rust::group::{GroupImage, group_closure, insert_group, insert_group_into_fresh, save_group};
 use box3d_rust::id::JointId;
-use box3d_rust::solver_set::FIRST_SLEEPING_SET;
+use box3d_rust::solver_set::{FIRST_SLEEPING_SET, STATIC_SET};
 use box3d_rust::types::BodyType;
 use pe_core::ids::ObjectId;
 
@@ -70,6 +70,13 @@ impl BodyGroup {
         let mut g = self.clone();
         g.image.step_index = 0;
         for c in &mut g.image.contacts {
+            // A non-touching contact of a sleeping group sits in Box3D's one disabled set, shared by every sleeping
+            // island, so its place there moves when another island's contacts leave it (swap-remove), the group
+            // untouched. insert_group never reads it (it gives the contact a new place) [V, fork group.rs], so it is
+            // not content (L3: the replica's suite found it).
+            if c.contact.flags & box3d_rust::contact::contact_flags::TOUCHING == 0 {
+                c.contact.local_index = -1;
+            }
             for (edge, side) in c.contact.edges.iter_mut().zip([c.a.0, c.b.0]) {
                 if matches!(side, GroupRef::Static(_)) {
                     (edge.prev_key, edge.next_key) = (-1, -1);
@@ -188,12 +195,35 @@ impl PhysicsWorld {
     /// contact cap ([`PhysicsWorld::set_contact_cap`]) is unset, so a caller sets the caps again before stepping a
     /// written-back hand group (pe-replica's hand sync sets every hand's cap each frame, before the step).
     pub fn insert_group(&mut self, group: &BodyGroup) -> Result<(), PhysicsError> {
+        self.insert_group_at(group, false)
+    }
+
+    /// [`Self::insert_group`] into a fresh scratch world, holding no moving body (refused otherwise, with nothing
+    /// changed): the world also takes the step the group was saved at, with the end-event index by its parity, so the
+    /// group steps there as it would have in the saved world. A world with other moving bodies keeps its own step: the
+    /// counter is the whole world's.
+    pub fn insert_group_into_fresh(&mut self, group: &BodyGroup) -> Result<(), PhysicsError> {
+        self.insert_group_at(group, true)
+    }
+
+    fn insert_group_at(&mut self, group: &BodyGroup, fresh: bool) -> Result<(), PhysicsError> {
         self.usable()?;
+        if fresh
+            && self.world.solver_sets.iter().enumerate().any(|(i, s)| i as i32 != STATIC_SET && !s.body_sims.is_empty())
+        {
+            return Err(PhysicsError::InvalidValue("the world holds moving bodies"));
+        }
         if let Some(&m) = group.objects.iter().find(|m| self.bodies.contains_key(m)) {
             return Err(PhysicsError::AlreadyBound(m));
         }
         let statics: Vec<i32> = group.statics.iter().map(|&s| self.index(s)).collect::<Result<_, _>>()?;
-        let (bodies, joints) = insert_group(&mut self.world, &group.image, &statics);
+        // Fresh: the fork's insert_group_into_fresh takes the image's step and the end-event index by its parity
+        // (the one place that rule lives; checked above, so its moving-body assert holds).
+        let (bodies, joints) = if fresh {
+            insert_group_into_fresh(&mut self.world, &group.image, &statics)
+        } else {
+            insert_group(&mut self.world, &group.image, &statics)
+        };
         for (&id, &b) in group.objects.iter().zip(&bodies) {
             let body = make_body_id(&self.world, b);
             self.bodies.insert(id, body);

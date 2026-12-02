@@ -83,7 +83,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
-use pe_physics::{BodyDigest, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, Transfer, WorldImage};
+use pe_physics::{
+    BodyDigest, GROUPED_MIN_RESTING, Keyframe, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, Transfer, WorldImage,
+};
 use pe_seams::{
     Activation, ActivationKey, Advance, ChainId, Class, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
     EffectKey, EffectKind, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash,
@@ -145,6 +147,10 @@ pub struct ReplicaConfig {
     pub check_active_passes: bool,
     /// The final cuts kept for a merge's restore at an old final cut (S7 row 4b, piece 2; [`KeptPolicy`]).
     pub kept: KeptPolicy,
+    /// The resting share at or above which a ring keyframe is grouped (E10, L3; [`PhysicsWorld::save_keyframe`]),
+    /// [`GROUPED_MIN_RESTING`] by default. The same roots either way; tests set it past 1 for an all-whole ring to
+    /// compare.
+    pub keyframe_min_resting: f64,
 }
 
 /// Which final cuts the replica keeps for a merge's restore at an old final cut `Cb` (divergence.md 9.2, "M2's
@@ -190,18 +196,69 @@ impl ReplicaConfig {
             active_passes: true,
             check_active_passes: cfg!(debug_assertions),
             kept: KeptPolicy::at(rate),
+            keyframe_min_resting: GROUPED_MIN_RESTING,
         }
     }
 }
 
+/// `image`, of `physics` as it is now, as a whole keyframe (L3: held roots, an import's and a fork's first key).
+fn whole_key(image: WorldImage, physics: &PhysicsWorld) -> Arc<Keyframe> {
+    Arc::new(Keyframe::Whole { image: Arc::new(image), step: physics.raw().step_index })
+}
+
+/// The bytes of `keys` for the kept policy's cap (L3): each key's own ([`Keyframe::bytes`]: shared groups counted in
+/// every key that holds them, an upper bound), plus each grouped key's base once, unless one of the keys is that base
+/// itself (@engine-architect's Q1 on the ring: a base held only by grouped keys is charged once while they hold it).
+fn capped_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
+    let (mut sum, mut wholes, mut bases) = (0, BTreeSet::new(), BTreeMap::new());
+    for k in keys {
+        sum += k.bytes();
+        match k {
+            Keyframe::Whole { image, .. } => {
+                wholes.insert(Arc::as_ptr(image) as usize);
+            }
+            Keyframe::Grouped(g) => {
+                if let Some(b) = &g.base {
+                    bases.insert(Arc::as_ptr(b) as usize, b.world_bytes().len());
+                }
+            }
+        }
+    }
+    sum + bases.iter().filter(|(p, _)| !wholes.contains(*p)).map(|(_, b)| b).sum::<usize>()
+}
+
+/// The bytes `keys` hold, each whole image, base and group image counted once however many keys share it (the cost
+/// probe's ring bytes, L3).
+fn unique_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
+    let (mut images, mut groups) = (BTreeMap::new(), BTreeMap::new());
+    for k in keys {
+        match k {
+            Keyframe::Whole { image, .. } => {
+                images.insert(Arc::as_ptr(image) as usize, image.world_bytes().len());
+            }
+            Keyframe::Grouped(g) => {
+                if let Some(b) = &g.base {
+                    images.insert(Arc::as_ptr(b) as usize, b.world_bytes().len());
+                }
+                for s in g.groups.values() {
+                    groups.insert(Arc::as_ptr(s) as usize, s.group().bytes());
+                }
+            }
+        }
+    }
+    images.values().sum::<usize>() + groups.values().sum::<usize>()
+}
+
 /// A keyframe: the world model's snapshot and the physics image of the same instant. The image is shared, not copied,
-/// by the ring, a grid frame's [`Taken`] and the snapshots held for roots.
+/// by the ring, a grid frame's [`Taken`] and the snapshots held for roots. The ring's are E10's keyframes (L3): by
+/// group, sharing each untouched group with the keyframe before, or whole ([`PhysicsWorld::save_keyframe`]); the
+/// others are whole.
 #[derive(Clone)]
 struct Key<S> {
     world: S,
     /// What the state stepped ([`Vector`]): its entries stamped below its frame.
     vector: Vector,
-    image: Arc<WorldImage>,
+    image: Arc<Keyframe>,
     /// The newest grid frame whose `BodyState` rows this world model lacks: a re-step left that frame's root to the
     /// cut's vote (E3), so its rows were never written. `None` once a root wrote them. A step from here that finds
     /// the world scripted writes them first (`catch_up_rows`).
@@ -244,7 +301,7 @@ struct Held<S> {
     world: S,
     /// What the state stepped ([`Vector`]).
     vector: Vector,
-    image: Arc<WorldImage>,
+    image: Arc<Keyframe>,
     /// The canonical physics transfer, and the world's id-free `physics_hash` then (`physics_global`, L1).
     transfer: Bytes,
     global: Hash,
@@ -394,6 +451,8 @@ where
 enum SeedPhysics {
     Transfer(Bytes, Hash),
     Image(Arc<WorldImage>, Arc<pe_physics::RegistrySnapshot>),
+    /// A ring key's, grouped or whole (L3): a grouped one seeds its base's world with its groups reassembled.
+    Key(Arc<Keyframe>, Arc<pe_physics::RegistrySnapshot>),
 }
 
 /// A test hook's job wrapper ([`ReplicaImpl::with_job_wrapper`]).
@@ -438,6 +497,7 @@ impl<W: WorldModel> CopyFrom<W> {
                 PhysicsWorld::from_transfer_hashed(config, &transfer, &global.0).ok()?
             }
             SeedPhysics::Image(image, snapshot) => PhysicsWorld::from_image_with(config, image, snapshot).ok()?,
+            SeedPhysics::Key(key, snapshot) => PhysicsWorld::from_keyframe_with(config, key, snapshot).ok()?,
         };
         r.world.set_scratch(true);
         r.frame = self.frame;
@@ -1169,8 +1229,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if self.derived.range(slot.clone()).next().is_some() || self.kept.range(slot).next().is_some() {
                 continue;
             }
-            self.derived_bytes += key.image.world_bytes().len();
             self.derived.insert(k, key);
+            self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
         }
         self.trim_derived();
     }
@@ -1192,8 +1252,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     fn drop_derived(&mut self, k: Frame) {
-        if let Some(key) = self.derived.remove(&k) {
-            self.derived_bytes -= key.image.world_bytes().len();
+        if self.derived.remove(&k).is_some() {
+            self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
         }
     }
 
@@ -2106,7 +2166,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let key = (self.derived.get(&k).filter(|s| fits(&s.vector)))
             .or_else(|| self.first.as_ref().filter(|(f, s)| *f == k && fits(&s.vector)).map(|(_, s)| s))
             .or_else(|| self.ring.get(k).filter(|s| fits(&s.vector)))?;
-        let physics = SeedPhysics::Image(key.image.clone(), Arc::new(self.physics.registry_snapshot()));
+        let physics = SeedPhysics::Key(key.image.clone(), Arc::new(self.physics.registry_snapshot()));
         let (saved, stale, vector) = (key.world.clone(), key.stale, key.vector.clone());
         Some(CopyFrom { world, config, saved, physics, frame: k, stale, vector, runner })
     }
@@ -2423,6 +2483,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
+    /// The ring's keyframes now, as (grouped, whole) (E10, L3): a diagnostic, for tests and the cost probe.
+    pub fn keyframe_kinds(&self) -> (usize, usize) {
+        let grouped = self.ring.keys().filter(|k| matches!(*k.image, Keyframe::Grouped(_))).count();
+        (grouped, self.ring.len() - grouped)
+    }
+
     /// How many snapshots the replica holds (4.1): the floor's, `Cv`'s, the finals', the served roots', and those of my
     /// roots at cuts not final yet that it keeps.
     pub fn held_count(&self) -> usize {
@@ -2466,7 +2532,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let key = self.ring.get(frame)?.clone();
         let live = (self.world.save(), self.physics.save_image().ok()?, self.frame, self.taken.take(), self.stale_rows);
         self.world.restore(&key.world);
-        let restored = self.physics.restore_image(&key.image).is_ok();
+        let restored = self.physics.restore_keyframe(&key.image).is_ok();
         self.frame = frame;
         let root = restored.then(|| self.take_root());
         self.world.restore(&live.0);
@@ -2907,7 +2973,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 keyframe_ns += t.map_or(0, costs::since);
             }
             if owed {
-                let bytes = self.ring.get(next).map_or(0, |k| k.image.world_bytes().len());
+                // A grouped key's base isn't in its bytes: at most one whole image per statics generation, which
+                // the key that was it counts while kept (@engine-architect's Low on L3).
+                let bytes = self.ring.get(next).map_or(0, |k| k.image.bytes());
                 self.ring.owe(next, bytes, OWED_KEPT, OWED_BYTES);
             }
             if let Some(root) = root {
@@ -2923,7 +2991,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.costs.as_deref().is_some_and(costs::Probe::tracks_bodies) && live {
             let t = std::time::Instant::now();
             bodies = self.physics.body_digests().ok();
-            let image = self.ring.keys().map(|k| k.image.world_bytes().len()).sum::<usize>();
+            let image = unique_bytes(self.ring.keys().map(|k| &*k.image));
             ring = Some((image, self.ring.owed_bytes()));
             digest_ns += costs::since(t);
         }
@@ -3273,7 +3341,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         let world = self.world.save();
         self.world.restore(&key.world);
-        let restored = self.physics.restore_image(&key.image).is_ok();
+        let restored = self.physics.restore_keyframe(&key.image).is_ok();
         let rows = if restored { self.physics_rows().ok() } else { None };
         if rows.is_some() {
             self.shadow_note(c);
@@ -3326,9 +3394,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         body.and_then(|i| self.physics.raw().bodies.get(i)).map_or(0.0, |b| b.sleep_time)
     }
 
+    /// The ring's keyframe at `at` (E10, L3): grouped on the newest key before it, sharing what it can, or whole.
     fn keyframe(&mut self, at: Frame) {
-        match self.physics.save_image() {
-            Ok(image) => {
+        let prev =
+            at.0.checked_sub(1).and_then(|b| self.ring.at_or_before(Frame(b))).map(|(_, k)| Arc::clone(&k.image));
+        match self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting) {
+            Ok((image, _)) => {
                 let stale = self.stale_rows;
                 let key = Key { world: self.world.save(), vector: self.vector.clone(), image: Arc::new(image), stale };
                 self.ring.insert(at, key);
@@ -3386,7 +3457,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let (k, key) = ring.at_or_before(to)?;
         // Physics first: it refuses a bad image before writing anything, so a refusal leaves the world and the
         // physics at the same frame (@chunks-reviewer's L2 on 40f9cca4).
-        if physics.restore_image(&key.image).is_err() {
+        if physics.restore_keyframe(&key.image).is_err() {
             self.faults += 1;
             return None;
         }
@@ -3806,7 +3877,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let vector = vector.clone();
         world.restore(saved);
         // A refused physics call is a fault, counted (@chunks-reviewer's nit on 7a360722); here it is the scratch's.
-        if physics.restore_image(image).is_err() {
+        if physics.restore_keyframe(image).is_err() {
             *faults += 1;
             return Err(RootError::Damaged);
         }
@@ -3861,7 +3932,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.faults += 1;
             return Err(RootError::Damaged);
         };
-        let image = Arc::new(image);
+        let image = whole_key(image, &self.physics);
         let held = Held {
             frame: at,
             world: self.world.save(),
@@ -4713,7 +4784,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let (held_world, held_image, held_vector) = (held.world.clone(), held.image.clone(), held.vector.clone());
         let sound = self.world.tree(&held.world).verify().is_ok() && {
             self.world.restore(&held.world);
-            self.physics.restore_image(&held.image).is_ok()
+            self.physics.restore_keyframe(&held.image).is_ok()
                 && self.physics.physics_hash().is_ok_and(|c| Hash(c) == held.global)
                 && self.world.root() == cv_root
         };
@@ -4876,7 +4947,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             o.imported(c, active);
         }
         self.ring = Ring::new();
-        let image = Arc::new(image);
+        let image = whole_key(image, &self.physics);
         let key = Key { world: self.world.save(), vector: self.vector.clone(), image: image.clone(), stale: None };
         self.first = Some((c, key.clone()));
         self.cancel_rerun();
@@ -5072,7 +5143,7 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
         r.reached = c;
         r.epoch += 1;
         r.lineage += 1;
-        let image = Arc::new(r.physics.save_image().ok()?);
+        let image = whole_key(r.physics.save_image().ok()?, &r.physics);
         // Its vector is based on Cv's root, as an import's is: it never stepped the entries below Cv.
         r.vector = Vector::based_on(*root);
         r.ring = Ring::new();

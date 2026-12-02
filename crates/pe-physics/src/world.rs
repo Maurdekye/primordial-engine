@@ -28,7 +28,7 @@ use box3d_rust::math_functions::{
 use box3d_rust::recording::hash_world_state;
 use box3d_rust::shape::{
     create_capsule_shape, create_hull_shape, create_mesh_shape, create_sphere_shape, shape_get_body, shape_get_capsule,
-    shape_get_hull, shape_get_mesh, shape_get_name, shape_get_sphere, shape_get_type,
+    shape_get_hull, shape_get_mesh, shape_get_name, shape_get_sphere, shape_get_type, shape_is_valid,
 };
 use box3d_rust::solver::make_soft;
 use box3d_rust::types::{
@@ -1009,6 +1009,8 @@ impl PhysicsWorld {
         def.type_ = BodyType::Static;
         let anchor = create_body(&mut self.world, &def);
         self.anchor = Some(anchor);
+        // A static body added: a grouped image saved before it is not this world's statics (L3).
+        self.statics_gen = fresh_gen();
         anchor
     }
 
@@ -1447,7 +1449,7 @@ impl PhysicsWorld {
     /// The hard contacts of the latest step ([`Hit`]), in content order: by the pair of sides (object, shape place),
     /// the lesser first, then point, normal and speed by their bits. Box3D's own order is by contact id, which depends
     /// on history (L0's sorted events), so this is the same for equal content however it was reached. Empty before
-    /// the first step and after an image is restored, until the next step. Reading them changes nothing. Read them
+    /// the first step and after any restore (an image, a transfer, groups), until the next step. Reading them changes nothing. Read them
     /// right after the step: the events name shapes, so a body removed since then drops its hits (@design-reviewer's
     /// nit on ef7f9b7c).
     pub fn hits(&self) -> Vec<Hit> {
@@ -1476,6 +1478,11 @@ impl PhysicsWorld {
 
     /// A shape's body's object and the shape's place in its body's [`BodyDesc::shapes`].
     fn side(&self, shape: ShapeId) -> Option<(ObjectId, u32)> {
+        // A shape removed since the step (a write-back of its group reuses the slot under a new generation) is no
+        // longer the one the event named: its event is dropped, never read as the new shape's (@design-reviewer).
+        if !shape_is_valid(&self.world, shape) {
+            return None;
+        }
         let body = shape_get_body(&self.world, shape);
         let object = *self.objects.get(&body.index1)?;
         // Box3D lists a body's shapes newest first. A mesh shape's back (both sides) comes right after its front and

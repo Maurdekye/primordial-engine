@@ -41,6 +41,11 @@ pub enum PhysicsError {
     Poisoned,
     /// Box3D's process-wide length units are not metres (a recording player is running).
     LengthUnits,
+    /// [`crate::GroupedImage::compose`]: a group of the replaced history's keyframe, named by its least member, holds
+    /// bodies both inside and outside the reach. The reach wasn't closed there: after K an unreached body met a
+    /// reached one in the replaced history, so its state at that frame came from the reached body's old version. Not a
+    /// bug: the reach grew, so the replay rewinds to an earlier keyframe or goes whole.
+    ReachNotClosed(ObjectId),
 }
 
 impl std::fmt::Display for PhysicsError {
@@ -72,6 +77,9 @@ impl std::fmt::Display for PhysicsError {
             PhysicsError::BadImage(why) => write!(f, "bad world image: {why}"),
             PhysicsError::Poisoned => write!(f, "a failed restore left the world unusable; restore a good image"),
             PhysicsError::LengthUnits => write!(f, "Box3D length units are not metres"),
+            PhysicsError::ReachNotClosed(id) => {
+                write!(f, "the group of {id:?} holds bodies inside and outside the reach: the reach wasn't closed")
+            }
         }
     }
 }

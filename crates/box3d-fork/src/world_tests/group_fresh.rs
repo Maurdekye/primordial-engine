@@ -77,6 +77,7 @@ fn a_group_inserted_into_a_fresh_world_keeps_its_names_its_shape_order_and_the_s
     assert_eq!(fresh.step_index, 0);
     let (ids, _) = insert_group_into_fresh(&mut fresh, &image, &[ground]);
     assert_eq!(fresh.step_index, saved.step_index, "a fresh world takes the saved step_index");
+    assert_eq!(fresh.end_event_array_index, saved.end_event_array_index, "and the end-event index, by its parity");
     let names = |w: &World, b: i32| w.names.find_name_with_default(w.bodies[b as usize].name_id, "").to_string();
     assert_eq!(names(&fresh, ids[0]), "dumbbell", "the body's name came along");
     assert_eq!(shape_names(&fresh, ids[0]), shape_names(&saved, member), "the shapes, named, in the same order");
