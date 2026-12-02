@@ -151,6 +151,9 @@ pub struct ReplicaConfig {
     /// [`GROUPED_MIN_RESTING`] by default. The same roots either way; tests set it past 1 for an all-whole ring to
     /// compare.
     pub keyframe_min_resting: f64,
+    /// (M2 F1) `N`: the live history records its state's heads at every frame that is a multiple of this, for the
+    /// frame signatures ([`ReplicaImpl::sig_heads`]). pe-agree's `sig_every`, a world setting.
+    pub sig_every: u64,
 }
 
 /// Which final cuts the replica keeps for a merge's restore at an old final cut `Cb` (divergence.md 9.2, "M2's
@@ -197,6 +200,7 @@ impl ReplicaConfig {
             check_active_passes: cfg!(debug_assertions),
             kept: KeptPolicy::at(rate),
             keyframe_min_resting: GROUPED_MIN_RESTING,
+            sig_every: 120,
         }
     }
 }
@@ -370,6 +374,8 @@ type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Bytes, Hash);
 /// more. That covers a vote or `finalize` 16 cut intervals late: 1.6 s on pe-app's grid (a cut every 6 frames at
 /// 60 Hz).
 const LIVE_KEPT: usize = 16;
+/// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
+const SIG_HEADS_KEPT: usize = 300;
 
 /// A re-run (P3): frames fed to the job per advance (about 2 s at 60 Hz; engine-architect's lazy feed), frames it
 /// steps per advance while it runs on this thread, frames the base search folds per advance, and the job's own kept
@@ -680,6 +686,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// import at or past it brings them (never a wrong root, never a fault).
     import_at: Option<Frame>,
     import_heads: BTreeMap<ChainId, u64>,
+    /// (M2 F1) The last import's heads with their entry ids: the base a state's absolute heads build on (design note
+    /// 2.2, "it must be absolute").
+    import_chain_heads: Vec<ChainHead>,
+    /// (M2 F1) Each chain's author, from the entries stepped.
+    chain_authors: BTreeMap<ChainId, MemberKey>,
+    /// (M2 F1) Per signature frame the live history stepped into, its state's absolute heads there, the newest
+    /// [`SIG_HEADS_KEPT`] kept. A re-step through the frame records it again.
+    sig_heads: BTreeMap<Frame, Vec<ChainHead>>,
     lacked: BTreeSet<(ChainId, u64, Frame)>,
     refresh_cut: Option<Cut>,
     /// The roots pe-diverge is serving to a resync or a join (`Replica::set_served`, S2 v1.9): each one's snapshot
@@ -1057,6 +1071,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             imported: None,
             import_at: None,
             import_heads: BTreeMap::new(),
+            import_chain_heads: Vec::new(),
+            chain_authors: BTreeMap::new(),
+            sig_heads: BTreeMap::new(),
             lacked: BTreeSet::new(),
             refresh_cut: None,
             served: Vec::new(),
@@ -2736,6 +2753,41 @@ impl<W: WorldModel> ReplicaImpl<W> {
         root
     }
 
+    /// (M2 F1) The absolute heads of a state with vector `v` (design note 2.2): the import's heads under it, then each
+    /// chain's last stepped entry. `None` for a vector based on a state other than my last import, whose heads I don't
+    /// hold.
+    fn absolute_heads(&self, v: &Vector) -> Option<Vec<ChainHead>> {
+        let mut heads: BTreeMap<ChainId, ChainHead> = match v.base() {
+            None => BTreeMap::new(),
+            Some(r) if self.imported.is_some_and(|(_, root)| root == r) => {
+                self.import_chain_heads.iter().map(|h| (h.chain, *h)).collect()
+            }
+            Some(_) => return None,
+        };
+        for (chain, m) in v.chains() {
+            let author = self.chain_authors.get(chain).copied().or_else(|| heads.get(chain).map(|h| h.author))?;
+            heads.insert(*chain, ChainHead { chain: *chain, author, seq: m.seq, entry: m.entry });
+        }
+        Some(heads.into_values().collect())
+    }
+
+    /// (M2 F1) Record the live state's absolute heads at signature frame `at`, the frame it just stepped into.
+    fn record_sig_heads(&mut self, at: Frame) {
+        let Some(heads) = self.absolute_heads(&self.vector) else { return };
+        self.sig_heads.insert(at, heads);
+        while self.sig_heads.len() > SIG_HEADS_KEPT {
+            self.sig_heads.pop_first();
+        }
+    }
+
+    /// (M2 F1) The signature frames the live history stepped into, at or below `through`, with the absolute heads of
+    /// its state there (chain order), oldest first: what the frame signature's set digest is taken from
+    /// ([`pe_seams::set_digest`]). The state at a frame has stepped the frames below it, so it holds the entries stamped
+    /// below it and none stamped at it (design note 2.2, M1b).
+    pub fn sig_heads(&self, through: Frame) -> impl Iterator<Item = (Frame, &[ChainHead])> {
+        self.sig_heads.range(..=through).map(|(f, h)| (*f, h.as_slice()))
+    }
+
     /// The frame below which nothing changes again (rung 1 aside).
     pub fn floor_frame(&self) -> Frame {
         self.floor.as_ref().map_or(Frame(0), |f| f.cut.at.frame)
@@ -2937,6 +2989,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             acc.ids.push(id);
             acc.heads.push((e.entry.chain, e.entry.seq, id));
+            self.chain_authors.entry(e.entry.chain).or_insert(e.entry.author);
             if let Some(r) = acc.reads.as_mut().filter(|_| !fx.is_empty()) {
                 let t = std::time::Instant::now();
                 r.add(0, &fx);
@@ -3148,6 +3201,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let next = Frame(f.0 + 1);
         self.vector.fold_frame(f, heads);
         self.frame = next;
+        if live && next.0.is_multiple_of(self.config.sig_every.max(1)) {
+            self.record_sig_heads(next);
+        }
         // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step of an unscripted world takes no root on the
         // grid. A later rewind would likely replace it, and only a vote or finalize asks for it (`my_root`), which then
         // roots the cut from the keyframe saved here, kept until then (`Ring::owe`). A root's row write is a function
@@ -5376,6 +5432,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // Row B: what this import holds, by chain; the entries it lacked before are held now if the cut includes them.
         self.import_at = Some(cut.at.frame);
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
+        self.import_chain_heads = cut.heads.clone();
+        // The heads recorded at signature frames below the cut were the replaced history's.
+        self.sig_heads = self.sig_heads.split_off(&cut.at.frame);
         // (@engine-architect's L2) What it doesn't hold but is stamped at or past its frame, I step live after it.
         let (heads, j) = (&self.import_heads, cut.at.frame);
         self.lacked.retain(|(c, seq, stamp)| *stamp < j && heads.get(c).is_none_or(|h| *seq > *h));
