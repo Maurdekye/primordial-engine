@@ -9604,13 +9604,14 @@ pub(crate) mod tests {
 
     /// A hand that stops dead beside a ball while its late poses are held doesn't knock it (@fable-reviewer's row for
     /// the coalescer's hand set). B's hands sweep through the pit; they stop at the first present after the drain at
-    /// which A, with every late pose rolled back at once, sees a hand within 3 cm of a ball and closing. A body that
+    /// which A, with every late pose rolled back at once, sees a hand within 3 cm of a ball and closing, or at one of the
+    /// five presents before it (every phase of the coalescer's window, the longest hold included). A body that
     /// coasted on for the whole window (100 ms, about 6 cm at the sweep's speed) would reach it; held, the newest pose
     /// is written at each tick, so the body coasts past the last pose only for the lateness, as rolled back at once.
     #[test]
     #[cfg_attr(
         debug_assertions,
-        ignore = "three 36 s runs of two members in the ball pit: release (--include-ignored)"
+        ignore = "thirteen 36 s runs of two members in the ball pit: release (--include-ignored)"
     )]
     fn a_hand_that_stops_dead_beside_a_ball_while_its_late_poses_are_held_does_not_knock_it() {
         let clock = LocalClock::new(HostTime(0), RATE);
@@ -9629,29 +9630,36 @@ pub(crate) mod tests {
             .windows(2)
             .find(|w| w[0].frame > gone + 2 && w[0].frame + 60 < frames && w[0].near < 0.03 && w[1].near < w[0].near);
         let Some(at) = closing.map(|w| &w[0]) else { panic!("no hand closed on a ball after the drain") };
-        // A plays B's present p at its view frame p + 1.
-        let stop = at.frame - 1;
-        let sweep = || SweepHands::until(clock.host_time_of(Frame(stop)));
-        let held = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, None);
-        let each = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, Some(Duration::ZERO));
-        let after = held.played(stop, (stop + 60).min(frames - 1));
-        let nearest = |r: &DrainRun| {
-            r.view.iter().filter(|v| after.contains(&v.frame)).map(|v| v.near).fold(f64::INFINITY, f64::min)
-        };
-        println!(
-            "B's hands stop at {stop}, {:.3} m from a ball; over view frames {after:?}: fastest ball {:.3} held, {:.3} rolled back at once; nearest gap {:.3} held, {:.3} rolled back at once",
-            at.near,
-            held.ball(&after),
-            each.ball(&after),
-            nearest(&held),
-            nearest(&each)
-        );
-        assert!(
-            held.ball(&after) <= each.ball(&after) + 0.05,
-            "a knock: {:.3} m/s held, {:.3} rolled back at once",
-            held.ball(&after),
-            each.ball(&after)
-        );
+        // A plays B's present p at its view frame p + 1. The stop at each of six presents before it, one per phase of the
+        // coalescer's window (6 frames at 60 Hz): one of them comes just after a release, where the hold is longest.
+        for k in 0..6 {
+            let stop = at.frame - 1 - k;
+            let sweep = || SweepHands::until(clock.host_time_of(Frame(stop)));
+            let held = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, None);
+            let each = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, Some(Duration::ZERO));
+            let after = held.played(stop, (stop + 60).min(frames - 1));
+            let nearest = |r: &DrainRun| {
+                r.view.iter().filter(|v| after.contains(&v.frame)).map(|v| v.near).fold(f64::INFINITY, f64::min)
+            };
+            let (ball, gap) = ((held.ball(&after), each.ball(&after)), (nearest(&held), nearest(&each)));
+            println!(
+                "B's hands stop at {stop}; over view frames {after:?}: fastest ball {:.3} held, {:.3} rolled back at once; 
+                 nearest gap {:.4} held, {:.4} rolled back at once",
+                ball.0, ball.1, gap.0, gap.1
+            );
+            assert!(
+                ball.0 <= ball.1 + 1e-3,
+                "stop at {stop}, a knock: {:.3} m/s held, {:.3} rolled back at once",
+                ball.0,
+                ball.1
+            );
+            assert!(
+                (gap.0 - gap.1).abs() <= 1e-3,
+                "stop at {stop}: nearest gap {:.4} held, {:.4} rolled back at once",
+                gap.0,
+                gap.1
+            );
+        }
     }
 
     /// A strike through a drain (@coordinator-opus, test 1). B's closed hands sweep at 0.63 m/s, above
