@@ -1282,7 +1282,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// re-run starts there (@fable-reviewer). Derived states are made above the floor too, from keys the age policy
     /// thins in a stall. None above a late entry while its re-run is under way, before the swap: the live line's
     /// keyframe there lacks it, so it is no base for anything that follows, and a derived state is valid by its birth
-    /// (the valid tail's feed gap, as for a kept cut in [`Self::move_floor`]).
+    /// (the valid tail's feed gap, as for a kept cut in [`Self::move_floor`]). Nor below the swap's T while it stands:
+    /// the old line's keys in [floor, T) stay in the ring until the next final cut drops them, and the age trim can
+    /// hand them over first; they lack the late entries too (@fable-reviewer's Low).
     fn derive(&mut self, dropped: Vec<(Frame, Key<W::Saved>)>) {
         if self.horizon.is_none() {
             return;
@@ -1293,7 +1295,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if k < tail || self.preview_at_or_below(k) || key.stale.is_some() || key.set {
                 continue;
             }
-            if self.rerun_late && k > self.rerun_low {
+            if (self.rerun_late && k > self.rerun_low) || self.rerun_floor.is_some_and(|(t, _)| k < t) {
                 continue;
             }
             let slot = Frame(k.0 / every * every)..Frame(k.0 / every * every + every);
