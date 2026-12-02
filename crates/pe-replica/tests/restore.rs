@@ -1368,6 +1368,73 @@ fn a_run_of_three_cuts_stranded_below_t_goes_to_rung_2() {
     assert_eq!(live.reruns().stranded, 1);
 }
 
+/// The tail rests only on a valid base (v0.1.3's cliff, the 40 s dark row's member 1, which was never dark). One
+/// member's chain goes dark from 54 while the others' cuts go final without it, then its backlog arrives in two
+/// chunks: 54 to 100, then 102 on, the horizon rising to the chain's contiguous prefix with each, as pe-agree's does.
+/// The first chunk re-runs from below 54 and swaps in. The kept final cuts above 54 left the first chunk out, so they
+/// are no base for the second. Before this the tail rose onto them: the second chunk's change at 102 found no valid
+/// base at or above the tail (the state below 54 was under it), its re-run was lost, and the cuts holding it went to
+/// rung 2. Now the tail stays on a state that holds everything below it, and the second chunk re-runs from there.
+#[test]
+fn a_backlog_s_second_chunk_after_a_swap_finds_a_base() {
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(30), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
+    let mut held: Vec<SignedEntry> = Vec::new();
+    for es in s.entries.range_mut(Frame(54)..).map(|(_, es)| es) {
+        held.extend(es.iter().filter(|e| e.entry.chain == dark).cloned());
+        es.retain(|e| e.entry.chain != dark);
+    }
+    let second = held.iter().position(|e| e.entry.stamp >= Frame(102)).expect("a second chunk");
+    let chunk2 = held.split_off(second);
+    // The others' cuts go final to 192 without the dark chain past 30.
+    drive(&mut live, &mut s, 200, Some(1), None);
+    assert_eq!(live.floor_frame(), Frame(192));
+    let mut present = 200;
+    let mut height = 1000;
+    // One chunk arrives: the horizon reaches the chain's newest stamp in it, and the present runs on, the cuts holding
+    // it rooting and going final, until its re-run has swapped in.
+    let mut chunk = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, entries: Vec<SignedEntry>, swaps: u64| {
+        let newest = entries.iter().map(|e| e.entry.stamp).max().expect("entries");
+        for e in entries {
+            s.add(e);
+        }
+        s.horizon = Some(newest);
+        while live.reruns().swaps < swaps && present < 1200 {
+            present += 2;
+            live.advance(Frame(present), s);
+            if present % 8 == 0 {
+                height += 1;
+                let cut = cut_at(s, height, present - 8);
+                if let Ok(root) = live.root_at_cut(&cut, s) {
+                    let _ = live.finalize(&FinalCut { cut, root, voters: vec![] }, s);
+                }
+            }
+        }
+    };
+    chunk(&mut live, &mut s, held, 1);
+    let first = live.reruns();
+    assert_eq!((first.swaps, first.no_base, first.failed), (1, 0, 0), "the first chunk: {first:?}");
+    chunk(&mut live, &mut s, chunk2, 2);
+    let counts = live.reruns();
+    assert_eq!(counts.no_base, 0, "the second chunk found a base: {counts:?}, tails {:?}", s.tails);
+    assert_eq!((counts.swaps, counts.failed, counts.stranded), (2, 0, 0), "{counts:?}");
+    // A cut holding both chunks roots as the oracle's, with every entry on time.
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    let above = (present / 8 + 1) * 8;
+    oracle.advance(Frame(above + 2), &mut all);
+    let cut = cut_at(&s, height + 1, above);
+    let mut root = Err(RootError::Pending);
+    for p in (present + 2..=present + 80).step_by(2) {
+        live.advance(Frame(p.max(above + 2)), &mut s);
+        root = live.root_at_cut(&cut, &mut s);
+        if root != Err(RootError::Pending) {
+            break;
+        }
+    }
+    assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+}
+
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
 /// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
 #[test]
