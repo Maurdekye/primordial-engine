@@ -1146,10 +1146,10 @@ fn a_held_over_push_holds_the_tail_at_or_below_its_frame() {
 /// The fold's restart at a risen tail (v0.1.3's cliff, the 40 s dark row's member 2): the author's push at 60 is held
 /// over through the final cuts at 64 to 88, which leave it out, so the kept state at 88 lacks it. The cut at 136 holds
 /// it; its re-run swaps in at T while the horizon is still 0, and the swap winds the fold back below the states it
-/// hands over. A cut below T then moves the floor to 96, which the fold hasn't marked, and the horizon to 96, so the
-/// tail rises to 88, above the fold. The fold started again from 88's state, so every set it marked from there lacked
-/// the push: no cut at or above T matched T's held state (C1), and each stayed `Pending` for good. The fold's own mark
-/// at 88 holds it.
+/// hands over. A cut below T then moves the floor to 96, which the fold hasn't marked, and the horizon to 96. The tail
+/// rose to 88, above the fold, the fold started again from 88's state, and every set it marked from there lacked the
+/// push: no cut at or above T matched T's held state (C1), and each stayed `Pending` for good. The fold's own mark at
+/// 88 holds it; and since the tail rests only on a valid base, it no longer rises onto 88's state at all.
 #[test]
 fn after_the_tail_passes_a_held_over_push_the_cuts_at_or_above_t_still_root() {
     let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
@@ -1206,7 +1206,8 @@ fn after_the_tail_passes_a_held_over_push_the_cuts_at_or_above_t_still_root() {
             break;
         }
     }
-    assert_eq!(s.tails.last(), Some(&Frame(88)), "the tail rose above the push");
+    // 88's state left the push out: no base for it, so the tail stays at or below the push.
+    assert!(s.tails.last().is_some_and(|t| t.0 <= 60), "the tails: {:?}", s.tails);
     assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
     let counts = live.reruns();
     assert_eq!((counts.stranded, counts.fold_fallback_after_swap), (0, 0), "{counts:?}");
@@ -1375,8 +1376,11 @@ fn a_run_of_three_cuts_stranded_below_t_goes_to_rung_2() {
 /// are no base for the second. Before this the tail rose onto them: the second chunk's change at 102 found no valid
 /// base at or above the tail (the state below 54 was under it), its re-run was lost, and the cuts holding it went to
 /// rung 2. Now the tail stays on a state that holds everything below it, and the second chunk re-runs from there.
-#[test]
-fn a_backlog_s_second_chunk_after_a_swap_finds_a_base() {
+/// [`a_backlog_s_second_chunk_after_a_swap_finds_a_base`]'s run: a chain dark from 54 while the others' cuts go
+/// final to 192, then its backlog's first chunk (54 to 100) until its re-run has swapped in. With `gone`, the source
+/// then drops every frame below it, as pe-agree's time cap does past `keep_s`. Then the second chunk (102 on), until a
+/// second swap or the present reaches 1200. Returns the replica, the source, the present and the last cut's height.
+fn backlog_in_chunks(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
     let (live, mut s, _) = small_pit(400, 16, 10_000, Some(30), None);
     let mut live = live.with_reruns().with_swaps(15);
     let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
@@ -1415,7 +1419,16 @@ fn a_backlog_s_second_chunk_after_a_swap_finds_a_base() {
     chunk(&mut live, &mut s, held, 1);
     let first = live.reruns();
     assert_eq!((first.swaps, first.no_base, first.failed), (1, 0, 0), "the first chunk: {first:?}");
+    if let Some(g) = gone {
+        s.gone = Frame(g);
+    }
     chunk(&mut live, &mut s, chunk2, 2);
+    (live, s, present, height)
+}
+
+#[test]
+fn a_backlog_s_second_chunk_after_a_swap_finds_a_base() {
+    let (mut live, mut s, present, height) = backlog_in_chunks(None);
     let counts = live.reruns();
     assert_eq!(counts.no_base, 0, "the second chunk found a base: {counts:?}, tails {:?}", s.tails);
     assert_eq!((counts.swaps, counts.failed, counts.stranded), (2, 0, 0), "{counts:?}");
@@ -1433,6 +1446,44 @@ fn a_backlog_s_second_chunk_after_a_swap_finds_a_base() {
         }
     }
     assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+}
+
+/// The valid tail costs a quiet session nothing (@fable-reviewer): with no late entry, every kept final cut is born
+/// valid (the live line stepped exactly its entries), so the tail follows the horizon onto the newest kept state at or
+/// below it, as before. The pit's cuts go final to 192 with a kept state every 16 frames from 8; with the horizon at
+/// 150 the tail is the kept state at 136, having followed every kept state on the way.
+#[test]
+fn in_a_quiet_session_the_tail_follows_the_horizon() {
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(150), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 200, Some(1), None);
+    assert_eq!(live.floor_frame(), Frame(192));
+    let mut tails = s.tails.clone();
+    tails.dedup();
+    let kept: Vec<Frame> = [0].into_iter().chain((8..=136).step_by(16)).map(Frame).collect();
+    assert_eq!(tails, kept, "the tails: {:?}", s.tails);
+    assert_eq!((live.reruns().started, live.faults()), (0, 0));
+}
+
+/// The valid tail can stand still for long (@engine-architect): while a backlog arrives, the source keeps entries
+/// from it, but only down to its time cap (`keep_s`). Past that, the second chunk's re-run can't be fed from the
+/// tail's base: it ends as the lost path did before, and the cut holding the chunk answers `Damaged` (rung 2), never
+/// `Pending` for good. Here the source drops every frame below 150 before the second chunk arrives.
+#[test]
+fn a_tail_held_past_the_time_cap_ends_in_rung_2_not_a_hang() {
+    let (mut live, mut s, present, height) = backlog_in_chunks(Some(150));
+    let above = (present / 8 + 1) * 8;
+    let cut = cut_at(&s, height + 1, above);
+    let mut answers = Vec::new();
+    for p in (present + 2..=present + 240).step_by(2) {
+        live.advance(Frame(p.max(above + 2)), &mut s);
+        let root = live.root_at_cut(&cut, &mut s);
+        answers.push(root);
+        if root != Err(RootError::Pending) {
+            break;
+        }
+    }
+    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
 }
 
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
