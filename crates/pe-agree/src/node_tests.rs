@@ -4652,6 +4652,8 @@ mod scale;
 /// silent authors' lateness reports (scale fix 5.3).
 mod scale_eval;
 
+/// Frame signatures through the node (M2 F1, S3 v1.26).
+mod frame_sigs;
 /// A vote hold and lateness (the short-merge ruling, item 5).
 mod hold;
 /// A hostile member (M2 S1 hardening).

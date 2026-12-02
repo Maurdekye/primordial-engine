@@ -1,0 +1,93 @@
+//! Frame signatures through the node (M2 F1, S3 v1.26): members sign through `Agreement::sign_frame`, the signatures
+//! travel as `Wire::FrameSig`, and every member holds every pair's state, a third party's too (R6). Only a member's
+//! own, correctly signed signature counts (R8).
+
+use super::*;
+use crate::codec::{Wire, encode, frame_sig_signing_bytes};
+use crate::sigs::FrameSig;
+use pe_seams::{FaultKind, PairState, SigEvent, SigPoint, Signer};
+
+const N: u64 = 120;
+
+fn point(root: &str) -> SigPoint {
+    SigPoint { frame: Frame(N), digest: Hash::of("d", b"set"), root: Hash::of("r", root.as_bytes()) }
+}
+
+fn pair(s: &Sim, at: usize, x: usize, y: usize) -> PairState {
+    let (a, b) = (s.keys.key(x).min(s.keys.key(y)), s.keys.key(x).max(s.keys.key(y)));
+    Agreement::pair_states(&s.nodes[at])
+        .into_iter()
+        .find(|p| p.a == a && p.b == b)
+        .map_or(PairState::Unknown, |p| p.state)
+}
+
+// R6 through the node: three members sign frame N; member 2's root differs. Every member sees 0-1 in step and both of
+// 2's pairs desynced, its own pairs and the third party's alike.
+#[test]
+fn every_member_sees_every_pair() {
+    let mut s = Sim::new(3, 11);
+    s.run(1_000);
+    for i in 0..3 {
+        Agreement::sign_frame(&mut s.nodes[i], point(if i == 2 { "other" } else { "same" }));
+    }
+    s.run(1_200);
+    for at in 0..3 {
+        assert_eq!(pair(&s, at, 0, 1), PairState::InStep { at: Frame(N) }, "member {at}: 0-1");
+        for x in [0, 1] {
+            assert!(matches!(pair(&s, at, x, 2), PairState::Desynced { since: Frame(N), .. }), "member {at}: {x}-2");
+        }
+        let events = Agreement::sig_events(&mut s.nodes[at]);
+        assert!(events.iter().any(|e| matches!(e, SigEvent::Pair(_))), "member {at} reported no pair change");
+    }
+    // Signing the same point again sends nothing new and changes nothing.
+    Agreement::sign_frame(&mut s.nodes[0], point("same"));
+    s.run(1_400);
+    assert_eq!(pair(&s, 1, 0, 1), PairState::InStep { at: Frame(N) });
+}
+
+fn frame_sig(s: &Sim, signer: usize, root: &str) -> FrameSig {
+    let p = point(root);
+    let mut f = FrameSig {
+        signer: s.keys.key(signer),
+        frame: p.frame,
+        digest: p.digest,
+        root: p.root,
+        revision: 1,
+        sig: pe_seams::Signature([0; 64]),
+    };
+    let line = Agreement::line(&s.nodes[0]);
+    f.sig = s.keys.signer(signer).sign(&frame_sig_signing_bytes(line, &f));
+    f
+}
+
+// R8: a frame signature counts only from its own signer, a member, correctly signed.
+#[test]
+fn only_a_members_own_signed_signature_counts() {
+    let mut s = Sim::new(3, 12);
+    s.run(1_000);
+    let at = HostTime(s.now);
+    let k1 = s.keys.key(1);
+    // Forged: member 1 sends member 2's signature with a broken signature.
+    let mut forged = frame_sig(&s, 1, "x");
+    forged.sig.0[0] ^= 1;
+    let r = s.nodes[0].receive(k1, Lane::Protocol, &encode(&Wire::FrameSig(forged)), at);
+    assert!(matches!(r, Err(ref f) if f.kind == FaultKind::BadSignature), "{r:?}");
+    // Not from its signer: member 1 passes on member 2's, correctly signed.
+    let bytes = encode(&Wire::FrameSig(frame_sig(&s, 2, "x")));
+    let r = s.nodes[0].receive(k1, Lane::Protocol, &bytes, at);
+    assert!(matches!(r, Err(ref f) if f.kind == FaultKind::Protocol), "{r:?}");
+    // A stranger's, correctly signed by itself: refused before it is read, as anything from a non-member is.
+    let outsider = TestKeys::new(99, 1);
+    let mut stray = frame_sig(&s, 1, "x");
+    stray.signer = outsider.key(0);
+    stray.sig = outsider.signer(0).sign(&frame_sig_signing_bytes(Agreement::line(&s.nodes[0]), &stray));
+    let r = s.nodes[0].receive(outsider.key(0), Lane::Protocol, &encode(&Wire::FrameSig(stray)), at);
+    assert!(matches!(r, Err(ref f) if f.kind == FaultKind::NotMember), "{r:?}");
+    assert!(Agreement::pair_states(&s.nodes[0]).is_empty(), "a refused or stray signature was compared");
+    // The member's own, correctly signed: kept, and compared once member 0 signs too.
+    let bytes = encode(&Wire::FrameSig(frame_sig(&s, 1, "x")));
+    let r = s.nodes[0].receive(k1, Lane::Protocol, &bytes, at);
+    assert!(r.is_ok(), "{r:?}");
+    Agreement::sign_frame(&mut s.nodes[0], point("x"));
+    assert_eq!(pair(&s, 0, 0, 1), PairState::InStep { at: Frame(N) });
+}
