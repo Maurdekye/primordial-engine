@@ -5907,6 +5907,8 @@ impl Agreement for Node {
             implausible: self.implausible.values().sum(),
             spill_misses: self.spill_misses.get(),
             defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
+            defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
+            range_answers_above: self.range_above,
         }
     }
 

@@ -851,6 +851,10 @@ pub struct Sim {
     spill_told: (u64, Option<HostTime>),
     /// Whether the log has said that agreement's store for waiting entries failed (P2-2).
     defer_broken_told: bool,
+    /// Leaked files of the waiting-entry store already noted (the first is logged).
+    defer_leaked_told: u64,
+    /// Range answers from a higher seq already logged, and when (logged on change, at most once a minute).
+    range_above_told: (u64, Option<HostTime>),
     /// The highest frame passed to agreement's `stepped`: no entry is stamped below it (S3 v1.22, the next-stamp frame
     /// pe-agree announces, v0.1.3 P2-3), even after a resync puts the replica back.
     stamp_floor: Frame,
@@ -1292,6 +1296,8 @@ impl Sim {
             cant_resync: false,
             spill_told: (0, None),
             defer_broken_told: false,
+            defer_leaked_told: 0,
+            range_above_told: (0, None),
             stamp_floor: Frame(0),
             #[cfg(test)]
             stamp_trace: Vec::new(),
@@ -2041,6 +2047,23 @@ impl Sim {
         if stats.defer_store_broken && !self.defer_broken_told {
             self.defer_broken_told = true;
             crate::out!("the disk store for waiting entries failed: entries past memory now wait for a re-fetch");
+        }
+        if stats.defer_files_leaked > self.defer_leaked_told {
+            if self.defer_leaked_told == 0 {
+                crate::out!(
+                    "a file of waiting entries couldn't be removed; it stays until the session's folder is swept"
+                );
+            }
+            self.defer_leaked_told = stats.defer_files_leaked;
+        }
+        if stats.range_answers_above > self.range_above_told.0
+            && self.range_above_told.1.is_none_or(|t| now.0.saturating_sub(t.0) >= 60_000_000_000)
+        {
+            crate::out!(
+                "agreement answered {} range asks from a higher seq (a hole no range fills shows as a count that keeps rising)",
+                stats.range_answers_above - self.range_above_told.0
+            );
+            self.range_above_told = (stats.range_answers_above, Some(now));
         }
         let misses = stats.spill_misses;
         if misses <= self.spill_told.0 {

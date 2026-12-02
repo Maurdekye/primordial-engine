@@ -33,6 +33,8 @@ pub trait DeferStore: Send {
     fn bytes(&self) -> u64;
     /// Whether a write or read failed.
     fn broken(&self) -> bool;
+    /// Segment files it couldn't remove (left for the session folder's sweep; the store goes on).
+    fn leaked(&self) -> u64;
 }
 
 /// One segment file: its bytes and how many of its records still wait.
@@ -57,6 +59,9 @@ pub struct FsDeferStore<F: Fs> {
     next_seg: u32,
     total: u64,
     broken: bool,
+    /// Segments whose remove failed, and their bytes: tried once more at drop, and counted against the cap.
+    leaked: Vec<u32>,
+    leaked_bytes: u64,
 }
 
 impl<F: Fs> FsDeferStore<F> {
@@ -80,6 +85,8 @@ impl<F: Fs> FsDeferStore<F> {
             next_seg: 0,
             total: 0,
             broken: false,
+            leaked: Vec::new(),
+            leaked_bytes: 0,
         }
     }
 
@@ -111,7 +118,13 @@ impl<F: Fs> FsDeferStore<F> {
 
     /// Remove segment `n` if no record of it waits, the one being written too: it is closed first, and the next `put`
     /// opens a new one. Never truncated in place: on Windows `set_len` on an append-mode handle is refused (Access is
-    /// denied), which marked the store broken for the session (@fable-reviewer's N1 on 15566ebed).
+    /// denied), which marked the store broken for the session (@fable-reviewer's N1 on 15566ebed). A remove that fails
+    /// (on Windows another process can hold a just-closed file for a moment) doesn't break the store: the segment's
+    /// bytes have left the live count, its number is never used again, and the file is counted as leaked: tried once
+    /// more at drop, else left for the session folder's sweep (@engine-architect's Low on P2-2). Leaked bytes still
+    /// count against the cap, and once live and leaked bytes reach it the store is broken (it sheds past memory, as
+    /// on a failed write), so a file system that keeps refusing can't let a flood write past the cap unseen
+    /// (@fable-reviewer's Lows on the follow-up).
     fn drop_if_empty(&mut self, n: u32) {
         let Some(s) = self.segments.get(&n) else { return };
         if s.live > 0 {
@@ -128,7 +141,11 @@ impl<F: Fs> FsDeferStore<F> {
         self.segments.remove(&n);
         self.total -= bytes;
         if self.fs.remove(&self.path(n)).is_err() {
-            self.broken = true;
+            self.leaked.push(n);
+            self.leaked_bytes += bytes;
+            if self.total + self.leaked_bytes >= self.cap {
+                self.broken = true;
+            }
         }
     }
 
@@ -152,7 +169,7 @@ where
         }
         let bytes = e.encode();
         let len = bytes.len() as u64;
-        if self.total + len > self.cap {
+        if self.total + self.leaked_bytes + len > self.cap {
             return None;
         }
         let n = match self.writing(len) {
@@ -209,13 +226,17 @@ where
     fn broken(&self) -> bool {
         self.broken
     }
+
+    fn leaked(&self) -> u64 {
+        self.leaked.len() as u64
+    }
 }
 
 impl<F: Fs> Drop for FsDeferStore<F> {
     fn drop(&mut self) {
         self.readers.clear();
         self.file = None;
-        let segs: Vec<u32> = self.segments.keys().copied().collect();
+        let segs: Vec<u32> = self.segments.keys().chain(&self.leaked).copied().collect();
         for n in segs {
             let _ = self.fs.remove(&self.path(n));
         }
@@ -261,7 +282,7 @@ mod tests {
     }
 
     /// @engine-architect's Low on P2-2: a remove the file system refuses (Windows, a file another process holds) leaves
-    /// the store working: puts and takes go on. Red before: the store broke for the session.
+    /// the store working: the file is counted as leaked, its bytes leave the count, and puts and takes go on.
     #[test]
     fn a_refused_remove_leaks_the_file_and_the_store_goes_on() {
         let es = entries(6, 100);
@@ -273,10 +294,34 @@ mod tests {
             assert_eq!(s.take(slot).map(|x| x.id()), Some(e.id()));
         }
         assert!(!s.broken(), "a refused remove broke the store");
+        assert!(s.leaked() >= 2, "leaked {}", s.leaked());
+        assert!(s.bytes() <= one, "a leaked file still counts as live: {} bytes", s.bytes());
         s.fs.refuse_remove = false;
         let slot = s.put(&es[3]).expect("room after leaks");
         assert_eq!(s.take(slot).map(|x| x.id()), Some(es[3].id()));
         assert!(!s.broken());
+    }
+
+    /// @fable-reviewer's Low 2 on the follow-up: leaked bytes still count against the cap, so a file system that keeps
+    /// refusing removes breaks the store once live and leaked bytes reach the cap, rather than letting writes past it.
+    #[test]
+    fn leaked_bytes_count_against_the_cap() {
+        let es = entries(6, 100);
+        let one = es[0].encode().len() as u64;
+        let mut s = store(4 * one, one);
+        s.fs.refuse_remove = true;
+        let mut leaked = 0;
+        for e in &es {
+            match s.put(e) {
+                Some(slot) => {
+                    let _ = s.take(slot);
+                    leaked += 1;
+                }
+                None => break,
+            }
+        }
+        assert!(leaked <= 4, "{leaked} records written past a 4-record cap");
+        assert!(s.broken(), "the cap filled with leaked files and the store went on");
     }
 
     #[test]

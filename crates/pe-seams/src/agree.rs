@@ -488,6 +488,15 @@ pub struct AgreeStats {
     /// every waiting entry past memory is shed (its place kept as a hole). The app reports it. False from a source
     /// with no such store.
     pub defer_store_broken: bool,
+    /// (S3 v1.25.) Files of that store it couldn't remove once nothing in them waited (on Windows another process, an
+    /// antivirus scan or the search indexer, can hold a just-closed file for a moment). The store goes on: the file
+    /// leaves its count and stays for the session folder's sweep. 0 from a source with no such store.
+    pub defer_files_leaked: u64,
+    /// (S3 v1.25.) Range answers this member gave that started above the seq asked for: it lacked that seq, or no
+    /// longer indexed it (final here and below `kept_from`). Such an answer still goes, since under loss the asker lacks
+    /// the later entries too; a count that keeps rising shows a hole no range fills. 0 from a source with no range
+    /// refetch.
+    pub range_answers_above: u64,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].

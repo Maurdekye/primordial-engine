@@ -90,7 +90,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       each removed with its last waiting record, the one being written too, never truncated in place: on Windows
       `set_len` on an append-mode handle is refused, which marked the store broken (@fable-reviewer's N1). The disk
       holds what still waits, never what passed through; a store that fails a write or read sheds everything past
-      memory from then on, shown in `AgreeStats::defer_store_broken` and pe-app's log), up
+      memory from then on, shown in `AgreeStats::defer_store_broken` and pe-app's log; a remove that fails, as on Windows
+      while another process holds a just-closed file, leaves the file: it is tried again when the session ends, else
+      left for the session folder's sweep, counted in `AgreeStats::defer_files_leaked` and logged once (S3 v1.25). Its
+      bytes still count against the cap, and once live and leaked bytes reach it the store is broken as on a failed
+      write), up
       to the author's **honest allowance**: what it can have made since its linked head here (or its admission), at
       the per-frame rate, plus a burst, up to the present (from the linked head, not the newest entry held: a flush
       arrives out of order, and a high seq taken in first would shrink the allowance and shed an honest backlog). The allowance is in stamps, never in
@@ -967,7 +971,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     one of four members deaf for 5 s took 1,347 of its ~1,800 missing entries by id and was level 4 s after [V]. A range
     answer still starts above the asked seq when the server lacks it: under loss its later entries are what the asker
     lacks too (answering only from the asked seq left a member dark on a 20 % lossy link final at frame 24 for good
-    [V]); such answers are counted (`Node::range_answers_above`).
+    [V]); such answers are counted (`AgreeStats::range_answers_above`, S3 v1.25, logged by pe-app at most once a
+    minute).
   - Open (@design-reviewer, not blocking): a Byzantine voter can fill an author's four vote-only
     claim slots with fabricated chain ids until checked entries reach them; a genuinely new chain of that author is
     then not claimable from votes until one of its entries arrives directly, which is fine while entries are
