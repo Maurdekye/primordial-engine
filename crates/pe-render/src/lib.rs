@@ -35,6 +35,7 @@ pub mod groups;
 pub mod hands;
 pub mod labels;
 pub mod menu;
+pub mod mesh;
 pub mod notices;
 pub mod pacing;
 pub mod page_list;

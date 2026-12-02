@@ -387,7 +387,10 @@ impl DesktopView {
             config.view_formats = vec![format];
         }
         surface.configure(&ctx.device, &config);
-        let renderer = Renderer::new(ctx, cfg.render);
+        let mut renderer = Renderer::new(ctx, cfg.render);
+        if let Some(source) = cfg.presenter.mesh_source() {
+            renderer.set_mesh_source(source);
+        }
         let f = quat(cfg.eye.orientation) * DVec3::NEG_Z;
         // The inverse of eye_rot: forward is (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch).
         let (yaw, pitch) = ((-f.x).atan2(-f.z), f.y.clamp(-1.0, 1.0).asin());

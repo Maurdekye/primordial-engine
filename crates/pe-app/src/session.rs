@@ -118,6 +118,9 @@ pub struct Kept {
     /// The running opener's current invite, if one runs: its inviter replaces each one used with a fresh one (joins at
     /// n >= 3), and the menu reads the role's invite through it ([`Asker::view`]).
     pub invite: CurrentInvite,
+    /// The blobs of the world being drawn, for the renderer's meshes: each session's simulation points it at its
+    /// world's store.
+    pub meshes: crate::look::MeshStore,
     /// The running session's pe-api state, for a test to read whose links are up ([`crate::api::ApiShared::here`]).
     #[cfg(test)]
     pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
@@ -637,7 +640,8 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_hand_feel(crate::handfeel::console())
         .with_moves(kept.moves.clone())
         .with_link_notes(kept.link_notes.clone(), opener)
-        .with_slow_frame(crate::slowframe::armed());
+        .with_slow_frame(crate::slowframe::armed())
+        .with_mesh_store(kept.meshes.clone());
     // `PE_COALESCE_MS=<ms>`: the coalesced pose rollbacks' window (crate::coalesce), 0 for none; default 100 ms.
     // `PE_COALESCE_TICKS=1`, the friend kit's off switch from when the window was in ticks, still turns it off.
     let var = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -1356,6 +1360,7 @@ mod tests {
             link_notes: Default::default(),
             voice: None,
             invite: Default::default(),
+            meshes: Default::default(),
             api: Default::default(),
         }
     }

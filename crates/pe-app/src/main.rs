@@ -59,7 +59,7 @@ use pe_render::effects::{EffectCommand, EffectSettings};
 use pe_render::gpu::ContextError;
 use pe_render::notices::StatusLine;
 use pe_render::present::{FrameSlot, Presenter};
-use pe_render::scene::{Environment, RenderSettings};
+use pe_render::scene::RenderSettings;
 use pe_render::window::{DesktopConfig, DesktopReport, EffectSink, run_desktop};
 use pe_seams::world_api::{MemberId, Producer, ProducerKind};
 use pe_seams::{Frame, MemberKey, RigPose, SimRate};
@@ -340,7 +340,15 @@ fn drawn_time(arg: &str) -> Option<DrawnTime> {
     }
 }
 
-/// A presenter drawing by `drawn_time`, showing the simulation's status line (a join's catch-up).
+/// The blobs of the world being drawn, for the renderer's meshes: one per process, as its renderer is, followed by
+/// each session's simulation ([`session::Kept::meshes`]).
+fn meshes() -> &'static pe_app::look::MeshStore {
+    static MESHES: OnceLock<pe_app::look::MeshStore> = OnceLock::new();
+    MESHES.get_or_init(Default::default)
+}
+
+/// A presenter drawing by `drawn_time`, showing the simulation's status line (a join's catch-up), in the home's
+/// misty light, entering each world from the white void, and drawing mesh shapes from the world's blobs.
 fn presenter(
     rate: SimRate,
     drawn_time: DrawnTime,
@@ -350,7 +358,9 @@ fn presenter(
     >,
 ) -> Presenter {
     let display = DisplaySettings { drawn_time, ..DisplaySettings::default() };
-    let mut p = Presenter::new(display, EffectSettings::default(), Environment::default(), rate.hz());
+    let mut p = Presenter::new(display, EffectSettings::default(), pe_app::look::home_environment(), rate.hz());
+    p.set_reveal(Some(pe_app::look::REVEAL_SECS));
+    p.set_mesh_source(Arc::new(meshes().clone()));
     p.set_status(status.clone());
     // The group-tint debug view's groups, from each session's simulation (pe_render::groups).
     p.set_groups(pe_render::groups::slot());
@@ -792,6 +802,7 @@ fn main() {
         link_notes: link_notes.clone(),
         voice: voice_attach,
         invite: Default::default(),
+        meshes: meshes().clone(),
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());

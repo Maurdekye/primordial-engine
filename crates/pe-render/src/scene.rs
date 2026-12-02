@@ -43,10 +43,35 @@ pub struct Environment {
     /// Linear RGB × intensity.
     pub key_color: [f32; 3],
     pub ambient: [f32; 3],
-    /// The clear colour, linear RGB.
+    /// The clear colour, linear RGB: a display colour (it skips the tone map), and the colour of the fog.
     pub sky: [f32; 3],
     /// Half the side of the square the key light's shadow covers, around the anchor, in metres.
     pub shadow_extent: f32,
+    /// The fog's density per metre, exponential squared in the distance from the eye (0: no fog). At density `d` a
+    /// surface `1/d` metres away is 63 % hidden.
+    pub fog_density: f32,
+    /// How much of the world the white void still hides, 0 to 1 (render.md 6, the entry): at 1 even the nearest
+    /// surface is the sky's colour, at 0 the fog is `fog_density`'s. A display effect only, set by the app.
+    pub veil: f32,
+}
+
+/// The fog density at a veil of 1: a surface 0.5 m from the eye is 63 % hidden, 1.5 m away all of it. So the void
+/// is white but for the player's own hands, faint in it, and as the veil lifts the fog's reach (`1 / density`)
+/// grows at an even pace in its logarithm, from the hands out to the courtyard and on to the world's fog
+/// (captures: at 2 cm the first half of a 4 s reveal showed nothing at all).
+pub const VOID_DENSITY: f32 = 2.0;
+
+impl Environment {
+    /// The density the frame draws with: `fog_density` at no veil, [`VOID_DENSITY`] at a full one, and between them
+    /// evenly in its logarithm, so the fog recedes at an even pace to the eye.
+    pub fn drawn_fog_density(&self) -> f32 {
+        let v = self.veil.clamp(0.0, 1.0);
+        if v == 0.0 {
+            return self.fog_density.max(0.0);
+        }
+        let base = self.fog_density.max(1e-4);
+        (base.ln() * (1.0 - v) + VOID_DENSITY.ln() * v).exp()
+    }
 }
 
 impl Default for Environment {
@@ -57,6 +82,8 @@ impl Default for Environment {
             ambient: [0.16, 0.17, 0.2],
             sky: [0.05, 0.06, 0.08],
             shadow_extent: 12.0,
+            fog_density: 0.0,
+            veil: 0.0,
         }
     }
 }
@@ -431,6 +458,8 @@ struct Globals {
     ambient: [f32; 4],
     counts: [u32; 4],
     lights: [GpuLight; MAX_LIGHTS],
+    /// The sky's colour and the fog's drawn density (lit.wgsl, `fog_amount`).
+    fog: [f32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<Globals>() as u64 <= SLOT);
@@ -441,7 +470,13 @@ enum MeshKey {
     Box,
     /// A unit-radius capsule whose half-height is this many 64ths of its radius.
     Capsule(u32),
+    /// A mesh blob's own triangles (mesh.rs), mirrored (winding reversed) for an instance whose scale mirrors it.
+    Blob(pe_seams::BlobRef, bool),
 }
+
+/// How long a mesh blob's upload is kept after it was last drawn, counted in the renderer's prepares (every drawn
+/// frame, eye pass and capture): about 10 s of frames at 90 Hz, less while captures are drawn too.
+const MESH_KEEP_FRAMES: u64 = 900;
 
 struct Mesh {
     vb: wgpu::Buffer,
@@ -512,6 +547,13 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     pipelines: BTreeMap<(u32, u32, bool), Pipelines>,
     meshes: BTreeMap<MeshKey, Mesh>,
+    /// Where mesh blobs are read from (mesh.rs); none until the app sets one, and then meshes draw as stand-ins.
+    mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
+    /// Mesh blobs that can't be read, and why: drawn as stand-ins, never read again.
+    bad_meshes: BTreeMap<pe_seams::BlobRef, crate::mesh::MeshError>,
+    /// The frame each mesh blob's upload was last drawn in, by frame count.
+    mesh_used: BTreeMap<MeshKey, u64>,
+    frames: u64,
     globals: wgpu::Buffer,
     globals_slots: u64,
     globals_bg: wgpu::BindGroup,
@@ -524,10 +566,14 @@ pub struct Renderer {
     overlay: OverlayGpu,
 }
 
-/// The scene shader, single-view or multiview (scene.wgsl's header).
+/// The lighting core every lit pipeline starts with (lit.wgsl): the globals and shadow bindings, the BRDF, the tone
+/// map, the encode and the fog. A pipeline's source is this followed by its own, so lighting and fog match.
+pub const LIT_WGSL: &str = include_str!("lit.wgsl");
+
+/// The scene shader, single-view or multiview (scene.wgsl's header), after the lighting core.
 fn shader_source(multiview: bool) -> String {
     let (param, index) = if multiview { (", @builtin(view_index) view: u32", "view") } else { ("", "0u") };
-    include_str!("scene.wgsl").replace("/*VIEW*/", param).replace("VIEW_INDEX", index)
+    format!("{LIT_WGSL}\n{}", include_str!("scene.wgsl")).replace("/*VIEW*/", param).replace("VIEW_INDEX", index)
 }
 
 fn format_key(f: wgpu::TextureFormat) -> u32 {
@@ -639,6 +685,10 @@ impl Renderer {
             shadow_pipeline,
             pipelines: BTreeMap::new(),
             meshes,
+            mesh_source: None,
+            bad_meshes: BTreeMap::new(),
+            mesh_used: BTreeMap::new(),
+            frames: 0,
             globals,
             globals_slots,
             globals_bg,
@@ -842,10 +892,27 @@ impl Renderer {
         &self.pipelines[&key]
     }
 
-    fn mesh_for(&mut self, shape: &Shape, radius: f32) -> (MeshKey, [f32; 3]) {
+    /// The mesh blobs that couldn't be read, and why: each is drawn as its bounding stand-in. For the app to report.
+    pub fn unreadable_meshes(&self) -> impl Iterator<Item = (&pe_seams::BlobRef, &crate::mesh::MeshError)> {
+        self.bad_meshes.iter()
+    }
+
+    /// Read mesh blobs from `source` (mesh.rs): the app's blob store. Without one, meshes draw as their stand-ins.
+    pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
+        self.mesh_source = Some(source);
+    }
+
+    /// The mesh an item draws with, and the model scale to draw it at, given the item's world scale.
+    ///
+    /// The built-in shapes are symmetric, so they draw at the scale's size alone: a mirroring scale (an odd number of
+    /// negative axes) would otherwise turn their faces inward. A mesh blob draws at the signed scale, as physics
+    /// collides with it, from a copy with its winding reversed when the scale mirrors it.
+    fn mesh_for(&mut self, shape: &Shape, radius: f32, scale: [f32; 3]) -> (MeshKey, [f32; 3]) {
+        let size = scale.map(f32::abs);
+        let times = |a: [f32; 3], b: [f32; 3]| [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
         match *shape {
-            Shape::Sphere { radius } => (MeshKey::Sphere, [radius; 3]),
-            Shape::Box { half_extents } => (MeshKey::Box, half_extents),
+            Shape::Sphere { radius } => (MeshKey::Sphere, times(size, [radius; 3])),
+            Shape::Box { half_extents } => (MeshKey::Box, times(size, half_extents)),
             Shape::Capsule { radius, half_height } => {
                 let r = radius.max(1e-6);
                 let q = ((half_height / r) * 64.0).round().clamp(0.0, 64.0 * 64.0) as u32;
@@ -854,10 +921,52 @@ impl Renderer {
                     let m = upload(&self.ctx.device, capsule_mesh(q as f32 / 64.0, 32, 8));
                     self.meshes.insert(key, m);
                 }
-                (key, [r; 3])
+                (key, times(size, [r; 3]))
             }
-            // The blob's bounding stand-in: a box inscribed in its bounding sphere (world scale already applied).
-            Shape::Mesh(_) => (MeshKey::Box, [radius / 3f32.sqrt(); 3]),
+            Shape::Mesh(blob) => {
+                let key = MeshKey::Blob(blob, crate::mesh::mirrors(scale));
+                if self.blob_mesh(key) {
+                    self.mesh_used.insert(key, self.frames);
+                    return (key, scale);
+                }
+                // The blob's bounding stand-in: a box inscribed in its bounding sphere. `radius` has the world scale
+                // in it already (its largest axis), so it is taken back out before the scale is applied once.
+                let largest = size.into_iter().fold(0f32, f32::max).max(1e-12);
+                (MeshKey::Box, times(size, [radius / largest / 3f32.sqrt(); 3]))
+            }
+        }
+    }
+
+    /// Whether this mesh blob is uploaded, uploading it if the source has it and it reads.
+    fn blob_mesh(&mut self, key: MeshKey) -> bool {
+        let MeshKey::Blob(blob, mirrored) = key else { return false };
+        if self.meshes.contains_key(&key) {
+            return true;
+        }
+        if self.bad_meshes.contains_key(&blob) {
+            return false;
+        }
+        let Some(bytes) = self.mesh_source.as_ref().and_then(|s| s.mesh(&blob)) else { return false };
+        match crate::mesh::read_mesh(&bytes) {
+            Ok(m) => {
+                self.meshes.insert(key, upload(&self.ctx.device, flat_vertices(&m, mirrored)));
+                true
+            }
+            Err(e) => {
+                self.bad_meshes.insert(blob, e);
+                false
+            }
+        }
+    }
+
+    /// Free mesh blob uploads not drawn for [`MESH_KEEP_FRAMES`] frames.
+    fn forget_unused_meshes(&mut self) {
+        let now = self.frames;
+        let stale: Vec<MeshKey> =
+            self.mesh_used.iter().filter(|(_, at)| now - **at > MESH_KEEP_FRAMES).map(|(k, _)| *k).collect();
+        for k in stale {
+            self.mesh_used.remove(&k);
+            self.meshes.remove(&k);
         }
     }
 
@@ -988,6 +1097,7 @@ impl Renderer {
                 store_depth: false,
                 extent: v.size,
                 multiview: false,
+                encode: !v.format.is_srgb(),
             };
             let pl = &self.pipelines[&(format_key(v.format), samples, false)];
             stats.draws += self.scene_pass(&mut enc, &p, pl, i as u64, &pass, ts(p.shadows as usize + i));
@@ -1080,6 +1190,7 @@ impl Renderer {
                 store_depth: direct_depth || copy_depth,
                 extent,
                 multiview,
+                encode,
             };
             stats.draws += self.scene_pass(&mut enc, &p, pl, i as u64, &pass, ts(k));
             k += 1;
@@ -1119,9 +1230,10 @@ impl Renderer {
         let mut ghosts: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
         let mut outlines: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
         let mut front: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
+        self.frames += 1;
+        self.forget_unused_meshes();
         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
-            let (key, shape_scale) = self.mesh_for(&it.shape, it.radius);
-            let s = [it.scale[0] * shape_scale[0], it.scale[1] * shape_scale[1], it.scale[2] * shape_scale[2]];
+            let (key, s) = self.mesh_for(&it.shape, it.radius, it.scale);
             let a = &it.appearance;
             let inst = |pose: &WorldPose, alpha: f32| Instance {
                 model: anchored_model(anchor, pose, s).to_cols_array_2d(),
@@ -1227,6 +1339,7 @@ impl Renderer {
             key_color,
             ambient: Vec3::from(env.ambient),
             sky: env.sky,
+            fog_density: env.drawn_fog_density(),
             lights,
             light_count: rest.len() as u32,
             shadows: self.settings.shadow_size > 0,
@@ -1251,6 +1364,7 @@ impl Renderer {
             // A target without an sRGB format gets the transfer applied in the shader (review L1).
             counts: [p.light_count, encode_srgb as u32, 0, 0],
             lights: p.lights,
+            fog: [p.sky[0], p.sky[1], p.sky[2], p.fog_density],
         }
     }
 
@@ -1311,7 +1425,8 @@ impl Renderer {
         ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> u32 {
         let mut draws = 0;
-        let sky = p.sky;
+        // The sky is the fog's colour too: on a target the shader encodes for, encode it the same way.
+        let sky = if t.encode { p.sky.map(srgb_encode) } else { p.sky };
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1593,6 +1708,8 @@ struct PassTarget<'a> {
     store_depth: bool,
     extent: [u32; 2],
     multiview: bool,
+    /// The target's format isn't sRGB, so the shader encodes; the clear colour is encoded the same way.
+    encode: bool,
 }
 
 /// One frame's shared inputs: instance ranges, lights and the shadow box.
@@ -1607,6 +1724,7 @@ struct Prepared {
     key_color: Vec3,
     ambient: Vec3,
     sky: [f32; 3],
+    fog_density: f32,
     lights: [GpuLight; MAX_LIGHTS],
     light_count: u32,
     shadows: bool,
@@ -1793,6 +1911,21 @@ fn vertex_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
             attributes: &I,
         }),
     ]
+}
+
+/// A flat mesh's vertices for upload, with a plain index list; mirrored, each triangle's winding is reversed, so
+/// its front still faces out once a mirroring scale has turned it over.
+fn flat_vertices(m: &crate::mesh::FlatMesh, mirrored: bool) -> (Vec<Vertex>, Vec<u32>) {
+    let v: Vec<Vertex> = m.positions.iter().zip(&m.normals).map(|(p, n)| Vertex { pos: *p, normal: *n }).collect();
+    let i: Vec<u32> = (0..v.len() as u32 / 3)
+        .flat_map(|t| if mirrored { [3 * t, 3 * t + 2, 3 * t + 1] } else { [3 * t, 3 * t + 1, 3 * t + 2] })
+        .collect();
+    (v, i)
+}
+
+/// Linear to sRGB, as lit.wgsl's `encode`.
+fn srgb_encode(c: f32) -> f32 {
+    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
 fn upload(device: &wgpu::Device, (v, i): (Vec<Vertex>, Vec<u32>)) -> Mesh {

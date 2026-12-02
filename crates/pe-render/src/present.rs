@@ -206,8 +206,24 @@ pub struct Presenter {
     world: u64,
     world_stops: Vec<EffectCommand>,
     world_changed: bool,
+    /// The white-void entry (render.md 6): how long the veil takes to lift, if the app asked for one, and when this
+    /// world's lifting began (its first frame drawn), by this machine's display clock.
+    reveal: Option<f64>,
+    reveal_from: Option<HostTime>,
+    /// Where the renderer reads mesh blobs from, handed to each renderer made for this presenter.
+    mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
     #[cfg(feature = "audio-trial")]
     audio_observer: Option<AudioObserver>,
+}
+
+/// How much of the world the veil hides `t` seconds into a reveal lasting `secs`: 1 at the start, 0 at the end, and
+/// eased at both (smoothstep), so the fog begins and ends its recession gently.
+pub fn veil_at(t: f64, secs: f64) -> f32 {
+    if secs <= 0.0 {
+        return 0.0;
+    }
+    let x = (t / secs).clamp(0.0, 1.0);
+    (1.0 - x * x * (3.0 - 2.0 * x)) as f32
 }
 
 impl Presenter {
@@ -237,9 +253,36 @@ impl Presenter {
             world: 0,
             world_stops: Vec::new(),
             world_changed: false,
+            reveal: None,
+            reveal_from: None,
+            mesh_source: None,
             #[cfg(feature = "audio-trial")]
             audio_observer: None,
         }
+    }
+
+    /// The sky, light and fog the scene is drawn with. The veil is the reveal's while one is set
+    /// ([`Presenter::set_reveal`]).
+    pub fn set_environment(&mut self, environment: Environment) {
+        self.environment = environment;
+    }
+
+    /// Enter each world from the white void (render.md 6): its first frame is all sky, and the fog recedes to the
+    /// environment's over `secs` seconds of this machine's display time. A display effect only: it reads no simulated
+    /// time and changes nothing simulated. `None` (the default) leaves the environment's veil as it is set.
+    pub fn set_reveal(&mut self, secs: Option<f64>) {
+        self.reveal = secs;
+        self.reveal_from = None;
+    }
+
+    /// Where mesh blobs are read from (mesh.rs): the app's blob store. The code that makes this presenter's renderer
+    /// hands it on ([`Presenter::mesh_source`]).
+    pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
+        self.mesh_source = Some(source);
+    }
+
+    pub fn mesh_source(&self) -> Option<Arc<dyn crate::mesh::MeshSource>> {
+        self.mesh_source.clone()
     }
 
     /// The world drawn now ([`Batch::world`]).
@@ -270,6 +313,7 @@ impl Presenter {
         self.drawn = None;
         self.world = batch.world;
         self.world_changed = true;
+        self.reveal_from = None;
         true
     }
 
@@ -496,6 +540,10 @@ impl Presenter {
             scene.tint_groups(&g);
         }
         scene.environment = self.environment;
+        if let Some(secs) = self.reveal {
+            let from = *self.reveal_from.get_or_insert(now);
+            scene.environment.veil = veil_at(now.secs_since(from), secs);
+        }
         let status = self.status.as_ref().and_then(|s| s.get());
         PresentedFrame { scene, display, effects, notices, status }
     }
@@ -534,6 +582,25 @@ mod tests {
         s.publish(view(1));
         s.publish(view(2));
         assert_eq!(s.newest().unwrap().frame, Frame(2));
+    }
+
+    /// The white-void entry: the first frame drawn is all veil, which lifts over the reveal's length by the display
+    /// clock, starting at that first frame, however late it comes; with no reveal set the environment's veil stays.
+    #[test]
+    fn the_veil_lifts_over_the_reveal_from_the_first_frame_drawn() {
+        let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+        let v = view(3);
+        let at = |ms: i64| LocalPresentation { display_time: HostTime::from_millis(ms), hands: [None, None] };
+        assert_eq!(p.frame(&v, &at(1_000), &[]).scene.environment.veil, 0.0, "no reveal: the environment's veil");
+        p.set_reveal(Some(4.0));
+        let veil = |p: &mut Presenter, ms| p.frame(&v, &at(ms), &[]).scene.environment.veil;
+        assert_eq!(veil(&mut p, 7_000), 1.0, "the first frame is the white void");
+        assert!(veil(&mut p, 8_000) > 0.5, "it eases down");
+        assert_eq!(veil(&mut p, 9_000), 0.5, "halfway through, half");
+        assert!(veil(&mut p, 10_000) < 0.5);
+        assert_eq!(veil(&mut p, 11_000), 0.0);
+        assert_eq!(veil(&mut p, 60_000), 0.0, "and stays lifted");
+        assert_eq!(veil_at(0.0, 0.0), 0.0, "a zero-length reveal shows the world at once");
     }
 
     #[test]

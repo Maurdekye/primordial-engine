@@ -44,6 +44,7 @@ pub mod lag;
 pub mod leave;
 pub mod local;
 pub mod log;
+pub mod look;
 pub mod menu;
 pub mod mydomain;
 pub mod net;

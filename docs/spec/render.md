@@ -258,7 +258,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 | From | Drawn as |
 |---|---|
 | `Shape`: box, sphere, capsule (a plane is a thin box) | Built-in unit meshes, scaled and instanced. Capsules are a cylinder and two half-spheres, generated per radius-to-length ratio and cached |
-| `Shape`: mesh `SimBlobRef` (static bodies) | The mesh, uploaded once per blob hash. S5 gives pe-render no blob access in M1, so until it does, a box inscribed in the bounding sphere stands in |
+| `Shape`: mesh `SimBlobRef` (static bodies) | The blob's own triangles (mesh v1, `PEM1`, the same bytes as the collider), flat-shaded: each triangle gets its face normal, so a low-poly model draws faceted as modelled. `PEM1` carries no colour: a multi-material model is one child object per material (world-model's converter), each drawn in its own `Appearance` colour. pe-render reads the bytes through a `MeshSource` the app gives it (pe-app: the published world's blob store), uploads each blob once and frees it ~10 s after it was last drawn. Until the bytes are here, or if they can't be read, a box inscribed in the bounding sphere stands in |
 | A display mesh `BlobRef` | The mesh when its bytes are here; its bounding box until then (world-model 3.4) |
 | `Appearance` | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
 | `Light` | Forward-lit: up to 16 point and spot lights per frame, picked by distance and intensity, plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
@@ -272,6 +272,21 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   by the render scale controller (section 10).
 - **Colour:** linear lighting into an sRGB target, with a filmic tone map (Narkowicz's ACES fit). A target whose format
   isn't sRGB gets the transfer in the shader (review L1). No HDR display output in M1.
+- **Scale and mirroring:** a mesh draws at its object's signed scale, as physics collides with it; a scale with an odd
+  number of negative axes mirrors it, so it draws from a copy with its triangles' winding reversed, keeping its
+  outside out. The built-in shapes are symmetric and draw at the scale's size alone. A stand-in takes the scale once
+  (the view's `radius` already holds it).
+- **Sky and fog:** the environment's `sky` is the clear colour and the fog's. Fog is exponential squared in each
+  fragment's distance from the eye (`fog_density` per metre), toward the sky, so distant ground ends in the sky
+  rather than at an edge; overlays are never fogged. One lighting core (`lit.wgsl`: the globals, the key shadow,
+  the BRDF, the tone map, the encode and the fog) starts every lit pipeline's source, so built-in shapes, meshes and
+  skinned bodies are lit and fogged alike. The home (pe-app `look`) is a misty off-white (linear 0.80, 0.83, 0.86)
+  with 0.0139/m: half a surface's colour is left at ~60 m, none past ~150 m, inside VR's 2 km far plane [I, tuned
+  on captures; the user judges].
+- **The white void (entry):** the environment's `veil`, 0 to 1, thickens the fog toward a density whose reach is
+  0.5 m (at 1 the world is white but for the player's own hands), evenly in the density's logarithm. The presenter
+  lifts it from 1 to 0 by a smoothstep over the reveal (pe-app: 4 s), from the first frame drawn of each world, by
+  this machine's display clock. It is display only: nothing simulated reads it, and no machine sets it for another.
 - **Markers for the user:** an outline pass (for `view_capture`'s highlight, and for the correction cue, D3): the back
   faces of a shell pushed out along the normals by a width that grows with distance, alpha-blended, no stencil.
   Box faces have flat normals, so a box's outline can crack at its edges and corners [I]; smoothed shell normals fix
@@ -989,14 +1004,14 @@ For @coordinator-opus unless marked; my proposal first.
 | # | Point | Proposal |
 |---|---|---|
 | R1 (with @xr-eng) | X8, the drawn time | **Superseded 2026-11-19 by Shown (7; app.md 3.3), the user's "B".** Before: **Ruled** [R user 2026-11-17 13:50Z, to @fable-reviewer; coordinator]: in VR, Present (`t_draw` = the engine's `now`, extrapolated by the view's age only, capped at 2 simulation frames plus one display period); never extrapolated to the headset's display time. The desktop keeps (a). (a) and (b) stay as overrides for tests. Misses blend, cue and count under every rule (ruled, review M2). Section 7 has why not `L_max` = 0 |
-| R2 (with @xr-eng) | Infinite far plane in VR's depth layer | Finite in VR (100 × rig scale [I]) until Virtual Desktop's runtime is shown to accept infinite |
+| R2 (with @xr-eng) | Infinite far plane in VR's depth layer | Finite in VR (2 km × rig scale [I], past the home's 1 km platform) until Virtual Desktop's runtime is shown to accept infinite |
 | R3 | Shadows in M1 | One shadow-casting key light; lamps unshadowed |
 | R4 | The graphics path and shader compiler | **Ruled** (on review M1): Vulkan first, with multiview; D3D12 with FXC, two passes, as the fallback; no shipped DXC |
 | R5 (WS-app) | The window's thread | **Decided** (app.md 3): pe-app's main thread runs winit and drives `DesktopView`; in VR the XR thread draws |
 | R6 | The correction cue's form | A 250 ms fading outline, plus a ghost at the old pose |
 | R7 | The desktop hand's controls | As section 9; revisited in the UI lab |
 | R8 (with @xr-eng) | Gravity in X8 (a)'s extrapolation | Measured [V, CPU test]: a falling ball (60 Hz simulation, 90 Hz display, 50 ms lead) misses by up to 1.14 cm a tick and is drawn up to 4.0 cm from its target, never with a cue. @shader-reviewer's suggestion: extrapolate unsupported dynamic bodies with the world's gravity, which needs the gravity vector or a flag in S5. Under Present the span is the view's age (at most 2 frames), so the miss shrinks with it [I]. Judged at the headset test |
-| R9 | Known limits of the M1 scene | Metals read dark (no environment lighting); a mesh blob draws as its bounding stand-in; a box's outline may crack at corners (section 6) |
+| R9 | Known limits of the M1 scene | Metals read dark (no environment lighting); a mesh blob is flat-shaded only (no smooth normals, no textures); a mesh blob is read and uploaded on the render thread the first time it is drawn, so a large one arriving mid-session (an import) costs that frame (up to ~6 MB of vertices for a 960 KiB blob: a dropped frame in VR; the home's load under the veil); a box's outline may crack at corners (section 6) |
 | R10 | Notices (8.1): told when final, or at once | **Ruled**: when final. Never a notice for a grab won after the replay; costs the cut lag plus finality (about 0.3-0.6 s [I], measured in the test-6 run) |
 | R11 | Notices (8.1) in the headset | **Ruled**: head-locked for M1, 1 m ahead, 20° down; the lazy-follow panel is a mode switchable in the headset, for the user to compare at the headset test |
 | R12 | Draw systems (7.1), open from file 21's section 12 | Where draw systems run so the frame loop never blocks: on the render thread within its budget, or a worker a frame ahead. The engine menu's drawing, invocation, focus and hit-testing priority over script content, to confirm when built |

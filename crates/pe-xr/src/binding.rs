@@ -413,7 +413,7 @@ mod tests {
         let d = vr_depth_info();
         assert_eq!((d.min_depth, d.max_depth), (0.0, 1.0));
         assert!(d.near_z > d.far_z, "reverse Z: the distance at depth 0 is the far plane");
-        assert_eq!((d.near_z, d.far_z), (100.0, 0.02));
+        assert_eq!((d.near_z, d.far_z), (2000.0, 0.02));
     }
 
     #[test]
@@ -425,6 +425,6 @@ mod tests {
         let rig = RigTransform { pos: pe_seams::Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 10.0 };
         let [l, _] = eye_cameras(&rig, &[eye, eye]);
         assert_eq!(l.fov.left, -0.8);
-        assert!((l.near - 0.2).abs() < 1e-9 && l.far == Some(1000.0), "near and far at rig scale 10");
+        assert!((l.near - 0.2).abs() < 1e-9 && l.far == Some(20_000.0), "near and far at rig scale 10");
     }
 }

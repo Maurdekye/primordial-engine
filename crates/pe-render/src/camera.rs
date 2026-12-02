@@ -55,8 +55,10 @@ pub struct DepthRange {
 
 impl DepthRange {
     pub const DESKTOP: DepthRange = DepthRange { near: 0.02, far: None };
-    /// Finite in VR, 100 × the rig scale [I], until Virtual Desktop's runtime is shown to accept infinite (R2).
-    pub const VR: DepthRange = DepthRange { near: 0.02, far: Some(100.0) };
+    /// Finite in VR until Virtual Desktop's runtime is shown to accept infinite (R2): 2 km × the rig scale [I], past
+    /// the home's 1 km platform (its corners ~710 m out), so distant ground fades into the fog rather than being cut
+    /// off. Reverse Z with a float depth buffer keeps its precision over this range.
+    pub const VR: DepthRange = DepthRange { near: 0.02, far: Some(2000.0) };
 }
 
 impl DepthRange {
@@ -199,7 +201,7 @@ mod tests {
     fn the_xr_depth_info_is_in_physical_metres_at_any_rig_scale() {
         let info = DepthRange::VR.xr_depth_info();
         assert_eq!((info.min_depth, info.max_depth), (0.0, 1.0));
-        assert_eq!((info.near_z, info.far_z), (100.0, 0.02), "reverse Z: near_z is the far plane");
+        assert_eq!((info.near_z, info.far_z), (2000.0, 0.02), "reverse Z: near_z is the far plane");
         for scale in [1.0f32, 2.0, 0.01] {
             let rig = RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale };
             let cam = Camera::of_eye(&rig, &RigPose::IDENTITY, Fov::symmetric(1.5, 1.0), DepthRange::VR);

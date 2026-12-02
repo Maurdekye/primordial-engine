@@ -821,6 +821,11 @@ pub struct Sim {
     /// shown on the status line, ms a frame (0 for none).
     slow_frame: Option<Arc<crate::slowframe::SlowFrame>>,
     slow_frame_shown: u32,
+    /// The renderer's meshes read this world's blobs through it ([`Sim::with_mesh_store`]), re-pointed at the next
+    /// publication when `mesh_store_due`: at the first, and after an import (a join's or a resync's), the only times
+    /// the replica's world is replaced. Today an import keeps the same store, so this is conservative.
+    mesh_store: Option<crate::look::MeshStore>,
+    mesh_store_due: bool,
     /// The status line's message last logged, its numbers blanked ([`status_kind`]); `None` while it is down.
     status_logged: Option<String>,
     /// The tick trace's `others_*`: every frame up to this one is counted ([`Sim::others_due`]).
@@ -1247,6 +1252,8 @@ impl Sim {
             hand_feel: None,
             hand_feel_shown: 0,
             slow_frame: None,
+            mesh_store: None,
+            mesh_store_due: true,
             slow_frame_shown: 0,
             status_logged: None,
             others_counted: 0,
@@ -1685,6 +1692,13 @@ impl Sim {
         self
     }
 
+    /// Point `meshes` at this world's blob store from the first view published, and again after an import, so the
+    /// renderer draws its mesh shapes (render.md 6). Display only.
+    pub fn with_mesh_store(mut self, meshes: crate::look::MeshStore) -> Sim {
+        self.mesh_store = Some(meshes);
+        self
+    }
+
     /// A rollback's cause, as far as this tick shows it (1.11; @coordinator-opus): the keyframe restored
     /// (`to`), how far the replica had stepped past it, the two causes S2 v1.11 reports (the frame whose entries
     /// changed, and the commit frame of my own code commit whose prediction ended), the entries agreement now holds at
@@ -1989,6 +2003,8 @@ impl Sim {
         let state = self.diverge.as_ref().and_then(|d| d.d.join_state().cloned());
         let line = match state {
             Some(pe_diverge::Join::Joined { cut }) => {
+                // The imported world may have another blob store: re-point the renderer's meshes (as in `check_join`).
+                self.mesh_store_due = true;
                 format!("resync: imported the world at frame {}; catching up to the present", cut.frame.0)
             }
             Some(pe_diverge::Join::Failed { why, .. }) => {
@@ -2011,6 +2027,11 @@ impl Sim {
     fn check_join(&mut self, now: HostTime) {
         let Some(inviter) = self.joining else { return };
         let state = self.diverge.as_ref().and_then(|d| d.d.join_state().cloned());
+        // An imported world may have another blob store (today it keeps the same one): the renderer's meshes follow it
+        // from the next publication.
+        if matches!(state, Some(pe_diverge::Join::Joined { .. })) {
+            self.mesh_store_due = true;
+        }
         let failed = match state {
             Some(pe_diverge::Join::Joined { cut }) => match self.imported_members_differ(&self.join_members) {
                 // logic.md 6.2a's voter snapshot takes the voters from the world, and in M1 every member votes, so
@@ -2786,6 +2807,13 @@ impl Sim {
                 if !let_go.is_empty() {
                     out = Arc::new(released_local(&out, &let_go));
                 }
+            }
+            if self.mesh_store_due
+                && let Some(m) = &self.mesh_store
+                && let Some(snap) = crate::api::snapshot_of(&*self.replica)
+            {
+                m.follow(snap.blob_store());
+                self.mesh_store_due = false;
             }
             // The group tint's groups go up before the view, so the presenter finds them with it. Only a reading at
             // the view's own frame is kept (S2 v1.18).

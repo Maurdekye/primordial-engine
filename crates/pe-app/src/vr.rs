@@ -733,7 +733,10 @@ pub fn start(
     let targets = parts.targets;
     let mut session = parts.session;
     session.set_moves(moves);
-    let renderer = Renderer::new(shared(&gpu), render);
+    let mut renderer = Renderer::new(shared(&gpu), render);
+    if let Some(source) = presenter.mesh_source() {
+        renderer.set_mesh_source(source);
+    }
     // The whole image until the render scale comes (@xr-eng's L2, with the 90 Hz pacing work).
     let mut sink = VrSink::new(slot, presenter, renderer, targets, effects, None, report);
     if let Some(lead) = shown {
@@ -1200,6 +1203,7 @@ mod tests {
             link_notes: Default::default(),
             voice: None,
             invite: Default::default(),
+            meshes: Default::default(),
             api: Default::default(),
         };
         let first = session::start(&pit, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("session 1");

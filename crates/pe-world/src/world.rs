@@ -130,6 +130,12 @@ impl BlobStore {
         let m = self.0.read().unwrap_or_else(|e| e.into_inner());
         m.get(&r.hash).filter(|b| b.len() as u64 == r.len).cloned()
     }
+
+    /// The bytes whose hash is `hash`, if this machine has them: for a reader that has the hash alone (the renderer's
+    /// meshes, whose view carries no length). Stored bytes always match their hash, so these are the blob's.
+    pub fn get_by_hash(&self, hash: &[u8; 32]) -> Option<Arc<[u8]>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(hash).cloned()
+    }
 }
 
 /// One world.
