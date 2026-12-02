@@ -378,6 +378,13 @@ publishing rules.
   the touched paths call for (pe-physics and box3d-rust; pe-replica with logic; pe-app with its ignored tests, and
   the worker trial). Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
   and the landing itself (the gate, the fast-forward and main's hook), stay local.
+* **A crash on windows-x64:** `scripts/ci_crash_watch.ps1` turns on WER's crash dumps (a minidump of any process
+  that dies on an unhandled exception) and samples the machine's commit charge every 5 s into
+  `commit-samples.log` in the log artifact. On a failure, cdb (when the image has it) prints each dump's crashing
+  stack, its frame count and its depth; without cdb, the dumps are kept 1 day, after a scan for token-shaped
+  strings. A shallow stack with commit near its limit is memory; a deep one is a runaway path. The runner's error
+  mode turns WER off for a crash (SEM_NOGPFAULTERRORBOX, which children inherit, and Git bash sets it again for its
+  own), so on Windows `candidate_checks.sh` runs every cargo call under `scripts/ci_crash_run.ps1`, which clears it.
 * **What stays public:** deleting `ci/batch-<n>` after landing or bouncing is cleanup, not a retraction: the commit
   stays fetchable by its id, and its run and logs stay public. A candidate's tests must not print environment or
   host details.

@@ -48,10 +48,40 @@ jobs:
           fi
           rustup toolchain install 2> /dev/null || rustup show
           rustc --version --verbose && cargo --version
+      # Windows only: a crash dump of any process that dies, its crashing stack, and the commit charge every 5 s
+      # (scripts/ci_crash_watch.ps1; the pe-net stack overflow ticket, windows-pe-app-release-lib-occasionally-dies-wit).
+      - name: Crash dumps and commit samples (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci_crash_watch.ps1 start -Out "candidate-${{ matrix.name }}" -Dumps candidate-dumps
       - name: The landing checks (scripts/candidate_checks.sh)
         env:
           PE_CANDIDATE_PLATFORM: ${{ matrix.name }}
         run: bash scripts/candidate_checks.sh "candidate-${{ matrix.name }}"
+      - name: Stop the commit sampler (windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci_crash_watch.ps1 stop -Out "candidate-${{ matrix.name }}"
+      - name: The crash's stack (windows, on failure)
+        id: crash
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci_crash_watch.ps1 analyze -Out "candidate-${{ matrix.name }}" -Dumps candidate-dumps
+      # Only when there's no cdb to read them here: scanned for token-shaped strings first (the job maps no secret),
+      # kept 1 day.
+      - name: Scan the dumps (windows, no cdb)
+        id: scan
+        if: failure() && runner.os == 'Windows' && steps.crash.outputs.missing == 'true'
+        shell: pwsh
+        run: ./scripts/ci_crash_watch.ps1 scan -Dumps candidate-dumps
+      - name: Keep the dumps (windows, no cdb)
+        if: failure() && steps.scan.outputs.clean == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ matrix.name }}-dumps
+          path: candidate-dumps
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Keep the logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

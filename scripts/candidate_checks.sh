@@ -29,6 +29,17 @@ out=$1
 [ -f Cargo.toml ] && [ -f scripts/candidate_checks.sh ] || die "run it from the root of a checkout"
 git rev-parse -q --verify "$base^{commit}" > /dev/null || die "no base $base (fetch it: fetch-depth 2)"
 mkdir -p "$out" || die "can't make $out"
+# On windows-x64 every cargo call runs under scripts/ci_crash_run.ps1, so a crashing test leaves a crash dump
+# (scripts/ci_crash_watch.ps1): the runner's error mode has SEM_NOGPFAULTERRORBOX, which turns WER off for a crash,
+# and Git bash sets it again for its own children, so the clearing has to sit between bash and cargo. Exported, so
+# tier1.sh's `bash -c` uses it too. The tests themselves run as before.
+if [ "${PE_CANDIDATE_PLATFORM:-}" = windows-x64 ]; then
+  PE_CRASH_RUN_PS1=$(cygpath -w "$PWD/scripts/ci_crash_run.ps1")
+  export PE_CRASH_RUN_PS1
+  cargo() { pwsh -NoProfile -NonInteractive -File "$PE_CRASH_RUN_PS1" cargo "$@"; }
+  export -f cargo
+  echo "candidate: cargo runs under scripts/ci_crash_run.ps1 (a crash leaves a dump)"
+fi
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
 export CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-never}
 where=${PE_CANDIDATE_PLATFORM:-$(uname -s)-$(uname -m)}
