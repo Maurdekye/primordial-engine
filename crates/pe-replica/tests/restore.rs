@@ -61,6 +61,9 @@ struct Source {
     /// Below this it has no entries at all, whatever it promised (`keep_from`): a source that broke its promise, as
     /// pe-agree's time cap on kept entries (keep_s) does for a member dark longer than it. 0 unless a test drops.
     gone: Frame,
+    /// For the cuts at or above this frame, `entries_for_cut` leaves this entry out though the cut includes it: a
+    /// source that broke its promise silently (the C1 backstop's forced row). `None` unless a test sets it.
+    hidden: Option<(Frame, pe_seams::EntryRef)>,
 }
 
 impl Source {
@@ -82,6 +85,15 @@ impl EntrySource for Source {
             return None;
         }
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+    }
+    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+        let all = self.entries_at(frame)?;
+        if frame >= cut.at.frame {
+            return Some(all.to_vec());
+        }
+        let hidden = self.hidden.filter(|(from, _)| cut.at.frame >= *from).map(|(_, e)| e);
+        let inc = |e: &&SignedEntry| cut.includes(&e.entry.chain, e.entry.seq) && Some(e.id()) != hidden;
+        Some(all.iter().filter(inc).cloned().collect())
     }
     fn kept_from(&self) -> Frame {
         self.kept
@@ -1197,6 +1209,153 @@ fn after_the_tail_passes_a_held_over_push_the_cuts_at_or_above_t_still_root() {
     assert_eq!(s.tails.last(), Some(&Frame(88)), "the tail rose above the push");
     assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
     assert_eq!(live.faults(), 0);
+}
+
+/// The C1/C2 backstop's grace, in asks of one per advance of 2 frames: 10 cut intervals of [`K`] frames.
+const STRANDED_ASKS: u64 = 10 * K / 2;
+/// The backstop's forced rows ask each stranded cut for a "view" of this many advances before the next one, as
+/// pe-agree asks for one candidate at a time until its view times out.
+const VIEW_ASKS: u64 = 10;
+
+/// The backstop's forced setup: the late push at 60 re-runs from below the floor (64) and swaps in at T, well above
+/// it. Each row then has the source's `entries_for_cut` leave out a push that some cuts include, a source breaking its
+/// promise silently (not a path found in the replica), so those cuts can't root from the swap's line and nothing that
+/// runs can change that. Returns the replica, the source, the present and T.
+fn swapped_above_the_floor() -> (ReplicaImpl<PeWorld>, Source, u64, Frame) {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 64, Some(0), None);
+    s.add(late.expect("held back"));
+    let mut present = 136;
+    live.advance(Frame(present), &mut s);
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        if present % 8 == 0 {
+            let _ = live.root_at_cut(&cut_at(&s, present / 8, present), &mut s);
+        }
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
+    let t = live.rerun_floor().expect("a swap frame");
+    assert!(t.0 > 128 && live.floor_frame() < Frame(84), "T {t:?}, floor {:?}", live.floor_frame());
+    (live, s, present, t)
+}
+
+/// The push stamped at `f`.
+fn push_at(s: &Source, f: u64) -> pe_seams::EntryRef {
+    s.entries.get(&Frame(f)).and_then(|es| es.first()).expect("a push").id()
+}
+
+/// Asks `cut` once per advance of 2 frames, `n` times or until it answers other than `Pending`: the answers.
+fn ask(
+    live: &mut ReplicaImpl<PeWorld>,
+    s: &mut Source,
+    p: &mut u64,
+    cut: &Cut,
+    n: u64,
+) -> Vec<Result<Hash, RootError>> {
+    let mut answers = Vec::new();
+    for _ in 0..n {
+        *p += 2;
+        live.advance(Frame(*p), s);
+        let root = live.root_at_cut(cut, s);
+        answers.push(root);
+        if root != Err(RootError::Pending) {
+            break;
+        }
+    }
+    answers
+}
+
+/// The cuts at or above T from `above` on, every 8 frames, which hold the push stamped at 102 the source hides from
+/// them; the push is no chain's head in them (its author's next one is at 126), so the fold's L1 check passes and C1
+/// is what fails.
+fn hidden_above_t(s: &mut Source, t: Frame, n: u64) -> (u64, Vec<Cut>) {
+    let above = ((t.0 / 8 + 1) * 8).max(128);
+    s.hidden = Some((Frame(above), push_at(s, 102)));
+    (above, (0..n).map(|i| cut_at(s, above / 8 + i, above + 8 * i)).collect())
+}
+
+/// The C1/C2 backstop (forced, [`swapped_above_the_floor`]): a run of three covered cuts stranded at C1, each asked
+/// for a view in turn with none rooting between them, goes to rung 2 once its oldest has waited ten cut intervals.
+/// Before the backstop each stayed `Pending` for good: the replica's final frame stopped with no fault and no repair
+/// (the cliff's 40 s row's shape). Every cut of the run then answers `Damaged`, and the run counts once.
+#[test]
+fn a_run_of_three_cuts_stranded_at_c1_goes_to_rung_2() {
+    let (mut live, mut s, present, t) = swapped_above_the_floor();
+    let (above, cuts) = hidden_above_t(&mut s, t, 3);
+    let mut p = present.max(above + 16);
+    for cut in &cuts[..2] {
+        let answers = ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS);
+        assert_eq!(answers, vec![Err(RootError::Pending); VIEW_ASKS as usize]);
+    }
+    let answers = ask(&mut live, &mut s, &mut p, &cuts[2], 4 * STRANDED_ASKS);
+    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
+    assert!(2 * VIEW_ASKS + answers.len() as u64 > STRANDED_ASKS, "not before the run's oldest waited: {answers:?}");
+    for cut in &cuts[..2] {
+        assert_eq!(live.root_at_cut(cut, &mut s), Err(RootError::Damaged), "the whole run");
+    }
+}
+
+/// The C1/C2 backstop (forced): one stranded cut asked alone, as for one long view, never fires. A cut built before
+/// its proposer held an entry this member holds below T names a smaller set, and agreement may ask for it alone for
+/// seconds on a slow link; a later one roots (@fable-reviewer).
+#[test]
+fn one_stranded_cut_asked_alone_for_a_long_view_stays_pending() {
+    let (mut live, mut s, present, t) = swapped_above_the_floor();
+    let (above, cuts) = hidden_above_t(&mut s, t, 1);
+    let mut p = present.max(above);
+    let answers = ask(&mut live, &mut s, &mut p, &cuts[0], 4 * STRANDED_ASKS);
+    assert_eq!(answers, vec![Err(RootError::Pending); 4 * STRANDED_ASKS as usize]);
+}
+
+/// The C1/C2 backstop (forced): a covered cut that roots ends the run (@fable-reviewer's M1, @engine-architect's N2).
+/// Two cuts are stranded a view each; another covered cut, below the frame from which the source hides the push,
+/// roots; the next stranded cut starts a new run, so nothing fires at the old run's deadline, and the new run goes to
+/// rung 2 only once it holds three cuts and its oldest has waited ten cut intervals. A counted cut stays `Damaged`
+/// across a later root (N1).
+#[test]
+fn a_root_ends_the_run_of_stranded_cuts_and_a_counted_cut_stays_damaged() {
+    let (mut live, mut s, present, t) = swapped_above_the_floor();
+    let (above, cuts) = hidden_above_t(&mut s, t, 5);
+    let other = cut_at(&s, above / 8 + 500, above - 8);
+    let mut p = present.max(above + 32);
+    for cut in &cuts[..2] {
+        assert_eq!(ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS), vec![Err(RootError::Pending); VIEW_ASKS as usize]);
+    }
+    assert!(live.root_at_cut(&other, &mut s).is_ok(), "the other covered cut roots");
+    let mut since_root = 0;
+    for cut in &cuts[2..4] {
+        let answers = ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS);
+        assert_eq!(answers, vec![Err(RootError::Pending); VIEW_ASKS as usize]);
+        since_root += VIEW_ASKS;
+    }
+    // Without the root, the first run would have fired here (three cuts, its oldest 2 views + 20 asks old).
+    let answers = ask(&mut live, &mut s, &mut p, &cuts[4], 4 * STRANDED_ASKS);
+    since_root += answers.len() as u64;
+    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
+    assert!(since_root > STRANDED_ASKS, "not before the new run's oldest waited: {since_root}");
+    assert!(live.root_at_cut(&other, &mut s).is_ok(), "a later root");
+    assert_eq!(ask(&mut live, &mut s, &mut p, &cuts[4], 2), vec![Err(RootError::Damaged)], "stays Damaged");
+    assert_eq!(live.root_at_cut(&cuts[0], &mut s), Err(RootError::Pending), "the ended run's cuts start over");
+}
+
+/// The C1/C2 backstop (forced) below T: the source hides the push stamped at 84 from the cuts at or above 112, which
+/// include it (its author's next push is at 108, so it is no head). The copy passed 112, 120 and 128 with it, so
+/// those cuts' sets never match what it passed (C2), and the copy is gone. A run of the three goes to rung 2.
+#[test]
+fn a_run_of_three_cuts_stranded_below_t_goes_to_rung_2() {
+    let (mut live, mut s, present, t) = swapped_above_the_floor();
+    s.hidden = Some((Frame(112), push_at(&s, 84)));
+    let cuts: Vec<Cut> = [112, 120, 128].iter().map(|&f| cut_at(&s, f / 8 + 900, f)).collect();
+    assert!(cuts.iter().all(|c| c.at.frame < t), "below T {t:?}");
+    let mut p = present;
+    for cut in &cuts[..2] {
+        assert_eq!(ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS), vec![Err(RootError::Pending); VIEW_ASKS as usize]);
+    }
+    let answers = ask(&mut live, &mut s, &mut p, &cuts[2], 4 * STRANDED_ASKS);
+    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
 }
 
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
