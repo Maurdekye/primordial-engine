@@ -970,6 +970,14 @@ impl Image { pub fn draw_labels(&mut self, labels: &[LabelPlace]); }
   - Running in Session 0 is still to be measured; it's the first test of the capture path.
 - **One capture in flight per principal;** another gets `rate_limited` (api.md).
 
+**The demo recorder** (development aid, `pe_render::recorder`, off unless `PE_RECORD_DIR` is set): the desktop window
+draws each displayed frame's scene a second time offscreen, at the display layer's drawn poses, unlike
+`view_capture`, and saves it as `frame-NNNNN.png` at 30 fps. It never reads the screen, a window or the swapchain.
+Readbacks are polled, never waited on, and a writer thread encodes them from a bounded queue (a full queue drops
+the frame). A 30 fps slot with no frame written repeats the last one written, so the files play back at the real
+pace. The last few frames, still being read back at close, are not written. Cost measured with one remote fox: +0.4 ms CPU per frame
+(p50), plus the untimed second draw.
+
 ## 12. What pe-render needs from S5 (to @engine-architect, @world-model, @vdw-physics)
 
 Beyond world-model.md 9.3's object fields (id, class, simulated `Pos`, rotation and scale, shape, appearance, light,

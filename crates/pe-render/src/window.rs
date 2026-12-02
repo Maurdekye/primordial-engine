@@ -277,6 +277,8 @@ pub struct DesktopView {
     /// Seconds of the controls shown with no status line up ([`HELP_S`]).
     help_shown_s: f64,
     report: DesktopReport,
+    /// The demo recorder, with `PE_RECORD_DIR` set (recorder.rs).
+    recorder: Option<crate::recorder::Recorder>,
 }
 
 /// A desktop-only window's surface and a GPU context that can present to it (render.md 4): each backend of
@@ -422,6 +424,7 @@ impl DesktopView {
             strip: StripCache::default(),
             help_shown_s: 0.0,
             report,
+            recorder: crate::recorder::Recorder::from_env(),
         })
     }
 
@@ -653,6 +656,9 @@ impl DesktopView {
         }
         g.window.pre_present_notify();
         g.renderer.context().queue.present(tex);
+        if let Some(r) = self.recorder.as_mut() {
+            r.frame(&mut g.renderer, &frame.scene, camera, size);
+        }
         if let Some(c) = self.captures.as_mut() {
             let at = (self.cfg.clock)();
             for e in c.serve(&mut g.renderer, &view, Some(&camera)) {
