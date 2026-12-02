@@ -870,7 +870,12 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   pile stepped alone or beside another, a group put back in other slots, worker counts), each over hundreds of frames,
   with a red control per record class [V `crates/pe-physics/tests/l1_property.rs`]; and checked in the harness by the
   shadow (`pe-replica` `physics_shadow`), which takes both hashes at every root over 12 scenes and found one id-free
-  hash per check hash and no frame where the check hashes differ and the id-free hashes don't [V, d2 L1 (d)].
+  hash per check hash and no frame where the check hashes differ and the id-free hashes don't [V, d2 L1 (d)]. With
+  the ring on grouped keyframes (L3), a re-step from a reassembled keyframe holds other contact and island ids and
+  order, so check hashes differ at 38 to 39 of 47 compared frames in the two-member scenes that roll back, while the
+  id-free hashes stay equal at every final frame after [V, `pe-app` `l1_shadow_runs`, release, 11 scenes]. The shadow
+  compares final histories only: a cut a re-step passed without its root (E3) and frames above the last final cut
+  hold predictions.
 - **Why id-free:** a group replayed in place (re-solve step 4's L3/L4) puts its bodies back in other slots, which the
   whole image's hash would see as a different state.
 - **The per-body digests localize; `physics_global` makes the root complete:**
