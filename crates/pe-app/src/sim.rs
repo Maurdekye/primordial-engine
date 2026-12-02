@@ -603,6 +603,10 @@ fn lap(mark: &mut Instant) -> u64 {
 /// lapses (S3 v1.17), so a longer wait could end with nothing to catch up from; past it the join fails, naming why.
 pub(crate) const HELD_START_MAX: Duration = Duration::from_secs(570);
 
+/// What the player is told when a late action's re-run reached history this machine no longer keeps (P2-8; text
+/// @fable-reviewer's, ruled by @coordinator-opus).
+pub const SPILL_NOTICE: &str = "A late action reached further back than this machine still keeps, so this game may need to re-sync with the other players.";
+
 /// The key the held start pins the final log from E under (S3 v1.17 `pin_history`).
 fn held_start_pin() -> pe_seams::Hash {
     pe_seams::Hash::of("pe.app.held_start", &[])
@@ -1997,9 +2001,9 @@ impl Sim {
         });
     }
 
-    /// P2-8 (@coordinator-opus): a late action needed history this machine no longer keeps (past the spill's disk
-    /// cap, or a failed disk), so the replica repairs from the other players. The player is told, at most once a
-    /// minute, not only the log.
+    /// P2-8 (@coordinator-opus): a late action's re-run needed history this machine no longer keeps (past the spill's
+    /// disk cap, a failed disk, or no spill), so the replica repairs from the other players. The player is told, at
+    /// most once a minute, not only the log ([`SPILL_NOTICE`]).
     fn check_spill(&mut self, now: HostTime) {
         let misses = self.agree.stats().spill_misses;
         if misses <= self.spill_told.0 {
@@ -2010,10 +2014,7 @@ impl Sim {
             return;
         }
         self.spill_told.1 = Some(now);
-        self.notices.push(
-            "history: a late action reached back further than this machine still keeps on disk, so it is repairing              the game from the other players"
-                .to_string(),
-        );
+        self.notices.push(SPILL_NOTICE.to_string());
     }
 
     /// After step 5: a resync's import ended. Imported, the member steps on from the cut and catches up; failed, it
@@ -7979,6 +7980,79 @@ pub(crate) mod tests {
             }
         }
         out
+    }
+
+    /// The spill notice's text, as ruled (@coordinator-opus), with no run of spaces (@fable-reviewer's
+    /// M1 on d8f524ae0: a joined line continuation had put one in).
+    #[test]
+    fn the_spill_notice_says_what_was_ruled() {
+        assert_eq!(
+            SPILL_NOTICE,
+            "A late action reached further back than this machine still keeps, so this game may need to re-sync with the other players."
+        );
+        assert!(!SPILL_NOTICE.contains("  "), "{SPILL_NOTICE:?}");
+    }
+
+    /// @fable-reviewer's M1 on d8f524ae0: three members of the ball pit, all on time, with `keep_s` 2 and each node
+    /// spilling (on SimFs), for 20 s. Memory is trimmed (kept_from rises past 15 s) and frames go to the spill, but no
+    /// late action reaches below what is kept, so no miss is counted and the player is never told.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
+    fn a_long_ordinary_run_with_trimming_tells_the_player_nothing_of_the_spill() {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(17, 3);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let k: Vec<MemberKey> = (0..3).map(|i| keys.key(i)).collect();
+        for a in 0..3 {
+            for b in (0..3).filter(|&b| b != a) {
+                hub.delay.lock().expect("the delays").insert((k[a], k[b]), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((k[a], k[b]), 0);
+            }
+        }
+        let mut sims = Vec::new();
+        for i in 0..3 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let mut config = NodeConfig::new(line, members.clone(), genesis);
+            config.keep_s = 2.0;
+            let spill = pe_agree::spill::Spill::create(
+                pe_agree::store::SimFs::new(),
+                std::path::Path::new("spill"),
+                pe_agree::spill::DEFAULT_CAP_BYTES,
+            )
+            .expect("a spill");
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0))
+                .with_spill(Box::new(spill));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None);
+            sims.push(sim);
+        }
+        let mut notices = vec![Vec::new(); 3];
+        for f in 1..=20 * 60u64 {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (i, sim) in sims.iter_mut().enumerate() {
+                sim.tick(now);
+                notices[i].extend(sim.take_notices());
+            }
+        }
+        for (i, sim) in sims.iter().enumerate() {
+            let kept = sim.agree.kept_from();
+            let misses = sim.agree.stats().spill_misses;
+            println!("member {i}: kept_from {kept:?}, spill misses {misses}");
+            assert!(kept.0 > 15 * 60, "member {i}: memory wasn't trimmed (kept_from {kept:?})");
+            assert_eq!(misses, 0, "member {i}");
+            assert!(!notices[i].iter().any(|n| n == SPILL_NOTICE), "member {i}: {:?}", notices[i]);
+        }
     }
 
     /// @fable-reviewer's M1 on 67e61e31b (P2-1): a member dark for a while, playing on, then back, with every frame

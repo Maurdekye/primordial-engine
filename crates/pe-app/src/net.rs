@@ -262,27 +262,95 @@ impl From<io::Error> for NetError {
 /// repair instead.
 static SPILL_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
-/// Name the folder sessions spill their entry logs under: `<data>/spill`, each session in a folder of its own that it
-/// deletes when it ends. A crash leaves its folder, so folders there older than a day are removed now.
+/// Name the folder sessions spill their entry logs under: `<data>/spill` (made absolute), each session in a folder of
+/// its own, `<pid>-<nanos>`, that it deletes when it ends. A crash leaves its folder, so the folders there older than a
+/// day that no live session holds are removed now ([`sweep_spills`]).
 pub fn set_spill_root(data_dir: &Path) {
-    let root = data_dir.join("spill");
-    if let Ok(dirs) = std::fs::read_dir(&root) {
-        let day = Duration::from_secs(24 * 3600);
-        for d in dirs.flatten() {
-            let ours = d.file_name().to_str().is_some_and(|n| {
-                let mut parts = n.split('-');
-                parts.next().is_some_and(|a| a.parse::<u32>().is_ok())
-                    && parts.next().is_some_and(|b| b.parse::<u128>().is_ok())
-                    && parts.next().is_none()
-            });
-            let old =
-                d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > day);
-            if ours && old && d.file_type().is_ok_and(|t| t.is_dir()) {
-                let _ = std::fs::remove_dir_all(d.path());
+    let root = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()).join("spill");
+    sweep_spills(&root, Duration::from_secs(24 * 3600));
+    let _ = SPILL_ROOT.set(root);
+}
+
+/// The file a live session holds open in its spill folder ([`SpillLock`]).
+pub const SPILL_LOCK: &str = "live.lock";
+
+/// A live session's hold on its spill folder: `live.lock`, kept open while the spill lives. On Windows it is opened
+/// without delete sharing, so no other process can remove it meanwhile, and [`sweep_spills`] skips the folder (on
+/// Linux the sweep asks whether the folder's process is running instead). Dropping it closes and removes the file.
+pub struct SpillLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl SpillLock {
+    /// Make `dir` and take its lock; an error if another lock is there.
+    pub fn take(dir: &Path) -> io::Result<SpillLock> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(SPILL_LOCK);
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.share_mode(0x1); // FILE_SHARE_READ only: no delete while it is open
+        }
+        Ok(SpillLock { file: Some(o.open(&path)?), path })
+    }
+}
+
+impl Drop for SpillLock {
+    fn drop(&mut self) {
+        self.file = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Remove the session folders (`<pid>-<nanos>`) under `root` last changed more than `max_age` ago that no live
+/// session holds: a crash's leftovers. Other names stay. A folder is held while its process runs (Linux) or while its
+/// lock can't be removed (Windows); elsewhere age alone decides.
+pub fn sweep_spills(root: &Path, max_age: Duration) {
+    let Ok(dirs) = std::fs::read_dir(root) else { return };
+    for d in dirs.flatten() {
+        let pid = d.file_name().to_str().and_then(|n| {
+            let mut parts = n.split('-');
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            parts.next()?.parse::<u128>().ok()?;
+            parts.next().is_none().then_some(pid)
+        });
+        let Some(pid) = pid else { continue };
+        let old =
+            d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > max_age);
+        if !old || !d.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if Path::new("/proc").join(pid.to_string()).exists() {
+            continue;
+        }
+        let _ = pid;
+        match std::fs::remove_file(d.path().join(SPILL_LOCK)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => continue, // held open: a live session
+        }
+        let _ = std::fs::remove_dir_all(d.path());
+    }
+}
+
+/// Before the process ends without ending its sessions (`process::exit`, which runs no `Drop`): remove this process's
+/// spill files. What can't go yet (its lock, held open on Windows) goes at a later start-up's sweep.
+pub fn end_spills() {
+    let Some(root) = SPILL_ROOT.get() else { return };
+    let Ok(dirs) = std::fs::read_dir(root) else { return };
+    let ours = format!("{}-", std::process::id());
+    for d in dirs.flatten() {
+        if d.file_name().to_str().is_some_and(|n| n.starts_with(&ours)) && d.file_type().is_ok_and(|t| t.is_dir()) {
+            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_file(f.path());
             }
+            let _ = std::fs::remove_dir(d.path());
         }
     }
-    let _ = SPILL_ROOT.set(root);
 }
 
 /// `node` with a spill in a new folder of its own under the spill root, if the app named one; a spill that can't
@@ -291,9 +359,14 @@ fn with_spill(node: Node) -> Node {
     let Some(root) = SPILL_ROOT.get() else { return node };
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = root.join(format!("{}-{at}", std::process::id()));
-    match pe_agree::spill::Spill::create(pe_agree::store::StdFs, &dir, pe_agree::spill::DEFAULT_CAP_BYTES) {
+    let spill = SpillLock::take(&dir).and_then(|lock| {
+        let spill = pe_agree::spill::Spill::create(pe_agree::store::StdFs, &dir, pe_agree::spill::DEFAULT_CAP_BYTES)?;
+        Ok(spill.with_guard(Box::new(lock)))
+    });
+    match spill {
         Ok(spill) => node.with_spill(Box::new(spill)),
         Err(e) => {
+            let _ = std::fs::remove_dir(&dir);
             crate::out!("no entry log on disk this session ({}): {e}", dir.display());
             node
         }

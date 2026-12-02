@@ -675,7 +675,7 @@ pub struct Node {
     /// The entry log on disk (P2-8): every frame `trim` drops from memory, for `entries_spilled`. `None` keeps no log
     /// there (the seam's default answer).
     spill: Option<std::cell::RefCell<Box<dyn crate::spill::SpillLog>>>,
-    /// `entries_spilled` answers below `kept_from` with nothing to give (`AgreeStats::spill_misses`).
+    /// `entries_spilled` asks below `kept_from` with nothing to give (`AgreeStats::spill_misses`).
     spill_misses: std::cell::Cell<u64>,
     /// A joiner's: the world's root at E, certified by the start it joined from.
     start_root: Option<Hash>,
@@ -3668,6 +3668,10 @@ impl Node {
         if let Some(t) = tail {
             to = to.min(t);
         }
+        if let Some(spill) = &self.spill {
+            // The log covers every frame trimmed from here on, empty ones too (L2 on d8f524ae0).
+            spill.borrow_mut().start(self.kept_from);
+        }
         loop {
             let first = self.final_by_frame.keys().next().copied();
             match first {
@@ -4273,15 +4277,10 @@ impl Node {
         self.core.epoch()
     }
 
-    /// Keep the entry log on disk in `spill` (v0.1.3 P2-8): each frame of final entries leaving memory is appended
-    /// there first, and `entries_spilled` reads it back. A local setting: members may differ.
     /// A frame below `kept_from`: its final entries from the spill, with any made final there since it was spilled,
-    /// in `order`. `None` (counted in `spill_misses`) without a spill or where it no longer covers the frame.
+    /// in `order`. `None` without a spill or where it no longer covers the frame.
     fn spilled_final(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
-        let Some(mut v) = self.spill.as_ref().and_then(|s| s.borrow_mut().read(frame)) else {
-            self.spill_misses.set(self.spill_misses.get() + 1);
-            return None;
-        };
+        let mut v = self.spill.as_ref().and_then(|s| s.borrow_mut().read(frame))?;
         v.extend(self.final_by_frame.get(&frame).into_iter().flatten().cloned());
         let mut seen = std::collections::HashSet::new();
         v.retain(|e| seen.insert(e.id()));
@@ -4289,6 +4288,17 @@ impl Node {
         Some(v)
     }
 
+    /// `final_v` (a spilled frame's final entries) with the pending ones served at `frame`, in `entries_at`'s order.
+    fn with_pending(&self, frame: Frame, mut v: Vec<SignedEntry>) -> Vec<SignedEntry> {
+        v.extend(self.predicted.get(&frame).into_iter().flatten().cloned());
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|e| seen.insert(e.id()));
+        self.order(&mut v);
+        v
+    }
+
+    /// Keep the entry log on disk in `spill` (v0.1.3 P2-8): each frame of final entries leaving memory is appended
+    /// there first, and `entries_spilled` and `entries_for_cut` read it back. A local setting: members may differ.
     pub fn with_spill(mut self, spill: Box<dyn crate::spill::SpillLog>) -> Node {
         self.spill = Some(std::cell::RefCell::new(spill));
         self
@@ -4613,7 +4623,7 @@ impl EntrySource for Node {
         let spilled = if frame < self.kept_from { Some(self.spilled_final(frame)?) } else { None };
         if frame >= cut.at.frame {
             return match spilled {
-                Some(_) => self.entries_spilled(frame),
+                Some(v) => Some(self.with_pending(frame, v)),
                 None => self.entries_at(frame).map(|v| v.to_vec()),
             };
         }
@@ -4718,17 +4728,17 @@ impl EntrySource for Node {
 
     /// (S2 v1.15, P2-8.) Below `kept_from`: the frame's final entries from the spill, with any still in memory there
     /// (made final since the frame was spilled) and the pending ones served at it, in `entries_at`'s order. `None`
-    /// without a spill, at or above `kept_from`, or for a frame the spill no longer covers.
+    /// without a spill, at or above `kept_from`, or for a frame the spill no longer covers; below `kept_from` that
+    /// counts in `spill_misses` (only here: this is the late re-run's read, @fable-reviewer's M1 on d8f524ae0).
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         if frame >= self.kept_from {
             return None;
         }
-        let mut v = self.spilled_final(frame)?;
-        v.extend(self.predicted.get(&frame).into_iter().flatten().cloned());
-        let mut seen = std::collections::HashSet::new();
-        v.retain(|e| seen.insert(e.id()));
-        self.order(&mut v);
-        Some(v)
+        let Some(v) = self.spilled_final(frame) else {
+            self.spill_misses.set(self.spill_misses.get() + 1);
+            return None;
+        };
+        Some(self.with_pending(frame, v))
     }
 
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final

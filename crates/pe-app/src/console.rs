@@ -201,6 +201,7 @@ impl Quit {
         let spawned = std::thread::Builder::new().name("pe-quit".into()).spawn(move || q.handle_from(false, why));
         if let Err(e) = spawned {
             crate::err!("pe-app: {why}, and the quit's thread did not start ({e}): ending now");
+            crate::net::end_spills();
             std::process::exit(EXIT_INTERRUPTED);
         }
     }
@@ -216,6 +217,7 @@ impl Quit {
         match self.request() {
             Action::ExitNow => {
                 crate::err!("pe-app: ended at once");
+                crate::net::end_spills();
                 std::process::exit(EXIT_INTERRUPTED)
             }
             Action::Run(shutdown) => {
@@ -226,6 +228,7 @@ impl Quit {
                     q.finished();
                     // The menu's restart (option D), once the quit is done.
                     crate::menu::relaunch_if_asked();
+                    crate::net::end_spills();
                     std::process::exit(0)
                 };
                 if !closing {

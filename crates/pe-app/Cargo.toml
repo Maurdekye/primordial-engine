@@ -58,6 +58,8 @@ pe-seams = { path = "../pe-seams", features = ["world-api", "test-util"] }
 pe-replica = { path = "../pe-replica", features = ["logic", "test-util"] }
 # A world with an active script, for the script watch's tests (src/scripts.rs).
 pe-world = { path = "../pe-world", features = ["test-util"] }
+# SimFs, for the sessions' spills in the sim tests (sim.rs, P2-8).
+pe-agree = { path = "../pe-agree", features = ["test-util"] }
 bytes.workspace = true
 # The agent demo script (src/agent_demo.rs) and the M1 demo test (tests/demo.rs): an MCP client over pe-mcp's
 # server, as pe-mcp's own tests use it. The test also needs tokio's timers and its process pipes.

@@ -910,8 +910,27 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     which would leave the replica no re-runs (@fable-reviewer's Low on 67e61e31b). It never goes back. Head
     announcements (P2-3) will raise it past an idle author's last stamp.
   - *Retention for the replica's history* (`keep_from(tail)`): entries from the tail on are kept, down to the time
-    cap (`keep_s`); the byte limit doesn't trim at or above the tail. Below what is kept, the entry log on disk will
-    serve them (`entries_spilled`, P2-8).
+    cap (`keep_s`); the byte limit doesn't trim at or above the tail. Below what is kept, the entry log on disk
+    serves them (`entries_spilled`, P2-8, next).
+  - *The entry log on disk* (P2-8; `pe_agree::spill`). Every frame `trim` drops from memory is first appended to a
+    local log, and `entries_spilled(f)` and `entries_for_cut(cut, f)` below `kept_from` read it back: the frame's
+    final entries from disk, with any made final there since it was spilled (and, for `entries_spilled`, the pending
+    ones served at it), in `entries_at`'s order. It covers every frame from where the first trim began, empty frames
+    included. It is a cache of this session on this machine: nothing synced, never recovered after a crash, never
+    sent, and members may differ in it (with or without one, or a different cap). A local setting
+    (`Node::with_spill`); pe-app keeps one per session under the per-user data folder (`spill/<pid>-<nanos>`), removes
+    it when the session ends or the process quits, and sweeps a crash's leftovers a day old at start-up, skipping
+    folders a live session holds. Its cap is 1 GiB per session (the user's "just as long as it doesn't break the
+    disk"): past it the oldest 8 MiB segment goes, whole, and its frames read `None`, never part of a frame. A failed
+    write or read stops it for good. Its index in memory is one 16-byte run per frame covered, plus one per frame
+    appended again: about 1-4 % of its bytes on disk [V: 64 KiB for 3,600 frames of 4 entries, 5.1 MB on disk;
+    `tests/spill_std.rs`]. A frame is read with one read per run, through a handle per segment kept open (about 4 us
+    a frame in release on the development PC, the first read of a segment up to a few ms [V]).
+  - *A miss* (`AgreeStats::spill_misses`): `entries_spilled` below `kept_from` with nothing to give: past the cap,
+    a failed disk, or no log. Only that read counts, since it is a late entry's re-run (`entries_for_cut` below
+    `kept_from` doesn't). The replica then fails the job and repairs from the other members; pe-app tells the player
+    "A late action reached further back than this machine still keeps, so this game may need to re-sync with the
+    other players.", at most once a minute.
   - *`final_entries(from, to)`* is by height (@fable-reviewer on 67e61e31b): every entry a final cut in
     `(from, to]` made final, at its stamp, which may lie below `from`'s frame. Ranges that chain hold each final entry
     exactly once. `None` if the range isn't kept whole: `from` below `kept_from`, or a cut in it made final an entry
@@ -919,9 +938,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     valid-base rule: `from`'s state is a base only if no entry in the range is stamped below `from`'s frame;
     otherwise it needs an older base, or the merge is refused. That is a function of the final log, so every member
     decides it alike; which of the two is the merge owner's call.
-  - *Known limit, until P2-8* (@fable-reviewer's M1 on 67e61e31b; a release rule: no user kit is cut from a main
-    with P2-1 and without P2-8). An entry that arrives stamped below `kept_from` is final, but no member serves it
-    from memory: `entries_at` and `entries_for_cut` answer `None` there, and `entries_spilled` comes with P2-8. Before
+  - *Known limit, until P2-8's replica side* (@fable-reviewer's M1 on 67e61e31b; a release rule: no user kit is cut
+    from a main with P2-1 and without P2-8). An entry that arrives stamped below `kept_from` is final, but no member
+    serves it from memory: `entries_at` answers `None` there; the entry log on disk serves it, and the replica reading
+    it there (a re-run from a base below the late entry's frame) is P2-8's replica side (@diverge-eng). Before
     P2-1 it was void as `Late`, alike everywhere. It happens at n >= 3 when a member is dark for longer than `keep_s`
     while it keeps playing, then returns (with the silence tally off it is no longer removed at 30 s).
     `pe-app`'s test of it pins what the replica then does. Each such frame is reported as a change once, on

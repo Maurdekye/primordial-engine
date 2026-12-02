@@ -147,12 +147,19 @@ impl Default for Options {
 /// and crashes.
 pub trait Fs {
     type File;
+    /// A file held open for reads at offsets ([`Fs::open_read`]), so a reader of many records opens it once.
+    type Reader;
     fn create_dir_all(&mut self, dir: &Path) -> io::Result<()>;
     /// The names of the files in `dir`.
     fn list(&mut self, dir: &Path) -> io::Result<Vec<String>>;
     fn read(&mut self, path: &Path) -> io::Result<Vec<u8>>;
     /// `len` bytes of the file from `offset` (fewer at its end).
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>>;
+    /// Open an existing file for [`Fs::read_from`].
+    fn open_read(&mut self, path: &Path) -> io::Result<Self::Reader>;
+    /// `len` bytes from `offset` of a file opened with [`Fs::open_read`] (fewer at its end), including bytes appended
+    /// since it was opened.
+    fn read_from(&mut self, file: &mut Self::Reader, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     /// Create a new, empty file; an existing one is an error.
     fn create_new(&mut self, path: &Path) -> io::Result<Self::File>;
     /// Open an existing file to append to.
@@ -163,6 +170,10 @@ pub trait Fs {
     /// Cut the file to `len` bytes, durably.
     fn truncate(&mut self, file: &mut Self::File, len: u64) -> io::Result<()>;
     fn remove(&mut self, path: &Path) -> io::Result<()>;
+    /// Remove an empty folder. A no-op where the file system has no folders of its own (`SimFs`).
+    fn remove_dir(&mut self, _dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
     /// Make the folder's entries (created and removed files) durable. A no-op where the platform can't.
     fn sync_dir(&mut self, dir: &Path) -> io::Result<()>;
     /// 16 bytes no peer can predict, for a new segment's salt.
@@ -175,6 +186,7 @@ pub struct StdFs;
 
 impl Fs for StdFs {
     type File = std::fs::File;
+    type Reader = std::fs::File;
 
     fn create_dir_all(&mut self, dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(dir)
@@ -206,6 +218,18 @@ impl Fs for StdFs {
         Ok(out)
     }
 
+    fn open_read(&mut self, path: &Path) -> io::Result<std::fs::File> {
+        std::fs::File::open(path)
+    }
+
+    fn read_from(&mut self, file: &mut std::fs::File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek};
+        file.seek(io::SeekFrom::Start(offset))?;
+        let mut out = Vec::with_capacity(len);
+        Read::by_ref(file).take(len as u64).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
     fn create_new(&mut self, path: &Path) -> io::Result<std::fs::File> {
         std::fs::OpenOptions::new().append(true).create_new(true).open(path)
     }
@@ -231,6 +255,10 @@ impl Fs for StdFs {
 
     fn remove(&mut self, path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)
+    }
+
+    fn remove_dir(&mut self, dir: &Path) -> io::Result<()> {
+        std::fs::remove_dir(dir)
     }
 
     #[cfg(unix)]
@@ -929,6 +957,7 @@ impl SimFs {
 #[cfg(any(test, feature = "test-util"))]
 impl Fs for SimFs {
     type File = SimHandle;
+    type Reader = SimHandle;
 
     fn create_dir_all(&mut self, _dir: &Path) -> io::Result<()> {
         self.step()
@@ -956,6 +985,16 @@ impl Fs for SimFs {
         let all = self.read(path)?;
         let from = (offset as usize).min(all.len());
         Ok(all[from..(from + len).min(all.len())].to_vec())
+    }
+
+    fn open_read(&mut self, path: &Path) -> io::Result<SimHandle> {
+        self.step()?;
+        self.live(path)?;
+        Ok(SimHandle(path.to_owned()))
+    }
+
+    fn read_from(&mut self, file: &mut SimHandle, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.read_at(&file.0.clone(), offset, len)
     }
 
     fn create_new(&mut self, path: &Path) -> io::Result<SimHandle> {

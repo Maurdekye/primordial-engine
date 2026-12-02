@@ -1039,6 +1039,7 @@ fn main() {
             if !done {
                 pe_app::err!("pe-app: the console's quit did not finish; ending now");
             }
+            pe_app::net::end_spills();
             std::process::exit(if done { 0 } else { EXIT_INTERRUPTED });
         }
     }

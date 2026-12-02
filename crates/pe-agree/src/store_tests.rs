@@ -654,6 +654,13 @@ struct FailSync {
 
 impl Fs for FailSync {
     type File = SimHandle;
+    type Reader = SimHandle;
+    fn open_read(&mut self, p: &Path) -> std::io::Result<SimHandle> {
+        self.fs.open_read(p)
+    }
+    fn read_from(&mut self, f: &mut SimHandle, o: u64, l: usize) -> std::io::Result<Vec<u8>> {
+        self.fs.read_from(f, o, l)
+    }
     fn create_dir_all(&mut self, d: &Path) -> std::io::Result<()> {
         self.fs.create_dir_all(d)
     }
