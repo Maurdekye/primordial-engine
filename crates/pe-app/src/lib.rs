@@ -46,6 +46,7 @@ pub mod local;
 pub mod log;
 pub mod look;
 pub mod menu;
+pub mod movelog;
 pub mod mydomain;
 pub mod net;
 pub mod order_notes;

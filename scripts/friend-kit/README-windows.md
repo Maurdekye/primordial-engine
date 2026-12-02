@@ -87,3 +87,7 @@ someone else's session at that address, an IP or a name). Any other pe-app optio
 
 Each run writes `%LOCALAPPDATA%\Primordial Engine\friend-test\logs\<time>\`: this machine's VR setup
 (`system.txt`), pe-app's log, the cut log, the tick trace, the Steam Audio metrics (`steam-audio.txt`) and stderr.
+
+With `PE_RECORD_MOVES=1` set before the start script, a run also writes `moves.txt`: your own head pose and stick, one
+line a frame (the developers' move recorder). It holds nothing about other players and is sent nowhere; it is only in
+the logs folder you collect.

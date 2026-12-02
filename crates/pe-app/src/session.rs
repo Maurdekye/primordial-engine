@@ -678,6 +678,19 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         }
         None => sim,
     };
+    let sim = match env("PE_MOVE_LOG") {
+        Some(path) => match crate::movelog::MoveLog::create(std::path::Path::new(&path), (kept.host)()) {
+            Ok(l) => {
+                crate::out!("move log: writing {path} (PE_MOVE_LOG): this player's own head and stick, each frame");
+                sim.with_move_log(l)
+            }
+            Err(e) => {
+                crate::err!("move log: couldn't open {path} ({e}); running without it");
+                sim
+            }
+        },
+        None => sim,
+    };
     let sim = match env("PE_CUT_LOG") {
         Some(path) => match crate::cutlog::CutLog::create(std::path::Path::new(&path), (kept.host)()) {
             Ok(l) => {

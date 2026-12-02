@@ -101,6 +101,8 @@ $report | ForEach-Object { Write-Host $_ }
 
 $env:PE_XR_LOG = '1'
 $env:PE_CUT_LOG = Join-Path $logs 'cuts.txt'
+# This player's own head and stick each frame, for tuning the Move coalescing on a real walk (the user's request).
+if ($env:PE_RECORD_MOVES -eq '1') { $env:PE_MOVE_LOG = Join-Path $logs 'moves.txt' }
 $env:PE_TICK_TRACE = Join-Path $logs 'trace.txt'
 # A Steam Audio trial kit carries phonon.dll (as run.sh's libphonon.so); a build without the trial feature ignores these.
 $env:PE_STEAM_AUDIO_LOG = Join-Path $logs 'steam-audio.txt'

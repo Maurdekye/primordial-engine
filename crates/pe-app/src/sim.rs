@@ -860,6 +860,8 @@ pub struct Sim {
     stamp_trace: Vec<(u64, Frame, Frame)>,
     /// The cut log, when `PE_CUT_LOG` names a file ([`Sim::with_cut_log`], [`crate::cutlog`]).
     cut_log: Option<crate::cutlog::CutLog>,
+    /// The move log, when `PE_MOVE_LOG` names a file ([`Sim::with_move_log`], [`crate::movelog`]).
+    move_log: Option<crate::movelog::MoveLog>,
 }
 
 /// pe-api's ports and the loop's own state for them (app.md 3.1).
@@ -1294,6 +1296,7 @@ impl Sim {
             #[cfg(test)]
             stamp_trace: Vec::new(),
             cut_log: None,
+            move_log: None,
         }
     }
 
@@ -1860,6 +1863,12 @@ impl Sim {
     /// Records every tick in `trace` ([`crate::trace`]): off unless the binary was given `PE_TICK_TRACE`.
     pub fn with_tick_trace(mut self, trace: crate::trace::TickTrace) -> Sim {
         self.trace = Some(trace);
+        self
+    }
+
+    /// Records this player's own `Move` sample each frame to `log` (`PE_MOVE_LOG`, [`crate::movelog`]).
+    pub fn with_move_log(mut self, log: crate::movelog::MoveLog) -> Sim {
+        self.move_log = Some(log);
         self
     }
 
@@ -2577,7 +2586,11 @@ impl Sim {
                     && st == stamp
                 {
                     let sample = local::move_sample(&m);
-                    if thin && l.moved.is_some_and(|last| last.jumps == sample.jumps) {
+                    let thinned = thin && l.moved.is_some_and(|last| last.jumps == sample.jumps);
+                    if let Some(log) = &mut self.move_log {
+                        log.record(now, stamp, !thinned, &sample);
+                    }
+                    if thinned {
                         self.stats.moves_thinned += 1;
                     } else {
                         let hold = move_hold(self.clock.rate_hz());
@@ -4036,6 +4049,60 @@ pub(crate) mod tests {
         }
         assert!(v.heads.iter().any(|h| h.own && h.body == body), "my head names my body: {:?}", v.heads);
         assert_eq!((st.deepest_rollback, v.counters.frames_resimulated), (0, 0), "alone, nothing corrects my body");
+    }
+
+    /// The move log (`PE_MOVE_LOG`, [`crate::movelog`]): a member alone walking on the plane writes one line a frame
+    /// with its own Move sample, the stick and heading it sends.
+    #[test]
+    fn the_move_log_records_this_players_own_sample_each_frame() {
+        struct Walk;
+        impl pe_seams::MoveFeed for Walk {
+            fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+                Some(MoveInput {
+                    sampled_at: at,
+                    stick: [0.0, 1.0],
+                    stick_yaw: 0.0,
+                    heading: 1 << 30,
+                    jumps: 1,
+                    head: pe_seams::RigPose { position: [0.2, 1.6, -0.1], orientation: [0.0, 0.0, 0.0, 1.0] },
+                    tracked: true,
+                })
+            }
+        }
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let mut world =
+            pe_world::preset::plane_on(pe_world::preset::m1_line(), 7, pe_world::BlobStore::default(), Pos::ORIGIN);
+        let spawn = world.join_spawn();
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        world.admit(pe_world::preset::m1_line(), me, all, Frame(0), spawn).expect("admitted");
+        let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
+        config.local = Some(me);
+        let pw = crate::fault::FaultWorld::new(pe_replica::PeWorld::new(world, pe_seams::DomainId(0)), None);
+        let replica = pe_replica::ReplicaImpl::new(pw, config).expect("a replica").with_runner(runner());
+        let buf = crate::cutlog::test_util::Shared::default();
+        let log = crate::movelog::MoveLog::to_writer(Box::new(buf.clone()), HostTime(0)).expect("a move log");
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.2, -0.4])))
+            .with_moves(Arc::new(Walk))
+            .with_move_log(log);
+        for f in 1..=60 {
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+        }
+        let st = s.stats().clone();
+        drop(s);
+        let text = buf.text();
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("move ")).collect();
+        assert_eq!(lines.len() as u64, st.moves_sent + st.moves_thinned, "a line a frame with a body: {st:?}");
+        assert!(lines.len() >= 50, "{} lines", lines.len());
+        for l in &lines {
+            assert!(
+                l.contains(" stick=0,127 ") && l.contains(" heading=1073741824 ") && l.contains(" tracked=1"),
+                "{l}"
+            );
+            assert!(l.contains(" head=0.2000,1.6000,-0.1000 "), "{l}");
+        }
     }
 
     /// The console's `hand-mode` (the pull-ahead plan's 1.10, [`crate::handfeel`]): a member alone sends `HandMode` for
