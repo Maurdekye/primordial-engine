@@ -587,8 +587,14 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **The horizon** (`EntrySource::horizon`, default `None`, today's S3): every entry with an effect stamped below h
     is known, so a state at k <= h is complete. The replica clamps to the largest it has been given and counts each
     lower one (`horizon_seen`). With `None` none of what follows happens, and the ring's trim is the one before P2.
-  - **The tail:** the newest kept state at or below min(h, floor) (a kept final cut's, a derived one, or the first
-    state). The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
+  - **The tail:** the newest valid kept state at or below min(h, floor) (a kept final cut's, a derived one, or the
+    first state), held at or below a re-run waiting for its base, a follow-up, the running job's feed and a held-over
+    entry of mine whose re-run hasn't started, and never below the tail already told to the source. Valid: equal to the
+    fold's mark at its frame where the fold has one; otherwise the state's birth flag. A kept final cut is born valid
+    only if the live line stepped exactly its set, it leaves out no held-over entry of mine below it, and no re-run of
+    late entries is under way; a derived state is never made above such an entry, nor from the old line's keys below
+    a swap's T; a change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut
+    that left out a backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
     within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`).
   - **Derived states:** a keyframe the trim lets go becomes one, at most one per `KeptPolicy` slot, unless a kept
     final cut holds the slot (a certified state replaces a derived one in its slot) or the keyframe lacks a grid

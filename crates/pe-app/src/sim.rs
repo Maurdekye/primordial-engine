@@ -7792,7 +7792,8 @@ pub(crate) mod tests {
     /// either), the share of ticks past 6 s at which A's view was at the present, both final frames, and the edits B
     /// made.
     /// The run's lead, late voids, current share, final frames and edits, and the most any member's re-run backstop
-    /// counted (`SimStats::rerun_stranded`, `rerun_fold_fallbacks` and `rerun_stranded_alone` together; 0 unless a bug).
+    /// counted (`SimStats::rerun_stranded`, `rerun_fold_fallbacks` and `rerun_stranded_alone` together; 0 here,
+    /// as a bug for the first two and to look at for the last).
     fn a_slow_member_run(lo_ms: i64, hi_ms: i64, stamp_ahead: bool) -> (u64, usize, f64, [u64; 2], u64, u64) {
         use crate::api::{Facts, Ports};
         use pe_agree::{Node, NodeConfig};
@@ -8179,7 +8180,8 @@ pub(crate) mod tests {
         damaged: u64,
         rung_failures: u64,
         voids: usize,
-        /// The replica's backstop counts ([`SimStats::rerun_stranded`]): 0 unless a bug.
+        /// The replica's backstop counts ([`SimStats::rerun_stranded`] and the rest): 0 here; nonzero stranded or
+        /// fold fallbacks is a bug, nonzero stranded alone is to look at.
         stranded: u64,
         fold_fallbacks: u64,
         stranded_alone: u64,
@@ -8473,7 +8475,7 @@ pub(crate) mod tests {
         damaged: u64,
         rung_failures: u64,
         /// The replica's re-run backstop counts (`SimStats::rerun_stranded`, `rerun_fold_fallbacks`,
-        /// `rerun_stranded_alone`): 0 unless a bug.
+        /// `rerun_stranded_alone`): 0 here; the first two nonzero is a bug, the last is to look at.
         backstop: [u64; 3],
     }
 

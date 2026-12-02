@@ -1284,7 +1284,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// keyframe there lacks it, so it is no base for anything that follows, and a derived state is valid by its birth
     /// (the valid tail's feed gap, as for a kept cut in [`Self::move_floor`]). Nor below the swap's T while it stands:
     /// the old line's keys in [floor, T) stay in the ring until the next final cut drops them, and the age trim can
-    /// hand them over first; they lack the late entries too (@fable-reviewer's Low).
+    /// hand them over first; they lack the late entries too (@fable-reviewer's Low). Nor above a held-over entry of
+    /// mine whose re-run hasn't started: the live line was re-based without it, so the keyframe lacks it, as a kept cut
+    /// above it does ([`Self::move_floor`]; @neon-reviewer).
     fn derive(&mut self, dropped: Vec<(Frame, Key<W::Saved>)>) {
         if self.horizon.is_none() {
             return;
@@ -1295,7 +1297,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if k < tail || self.preview_at_or_below(k) || key.stale.is_some() || key.set {
                 continue;
             }
-            if (self.rerun_late && k > self.rerun_low) || self.rerun_floor.is_some_and(|(t, _)| k < t) {
+            let held_over = (self.held_over.values()).any(|(f, _, started)| !started && k > *f);
+            if (self.rerun_late && k > self.rerun_low) || self.rerun_floor.is_some_and(|(t, _)| k < t) || held_over {
                 continue;
             }
             let slot = Frame(k.0 / every * every)..Frame(k.0 / every * every + every);
@@ -1842,9 +1845,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_roots.retain(|c, _| c.height > at.height);
         } else {
             self.rerun_passed.retain(|f, _| *f > at.frame);
-            // Agreement moved past the stranded cuts at or below this one, whether or not they rooted here: they leave
-            // the run, so a later run can't fire on two fresh cuts and a stale oldest (@engine-architect's L1).
-            self.stranded_cuts.retain(|c, (_, counted)| *counted || c.frame > at.frame);
+            // This cut rooted on the swap's line, so `rerun_root` already ended the run (its uncounted cuts); the
+            // cuts counted as stranded alone at or below it are past.
             self.stranded_alone.retain(|c| c.frame > at.frame);
         }
         self.release();
@@ -1911,6 +1913,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             })
             .min();
         if let Some(f) = due {
+            // As for a change the source reports ([`Self::advance`]): every state kept above `f` lacks the entry, and
+            // the derived states and the ring's tail keyframes above it go, so the tail can't rise onto one before the
+            // fold marks it (@neon-reviewer).
+            for (_, k) in self.kept.range_mut(Frame(f.0 + 1)..) {
+                k.valid = false;
+            }
+            self.drop_history_above(f, false);
             self.rerun_change(f, source);
         }
         if !self.rerun_late {
@@ -5058,6 +5067,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             Finalized::Diverged { mine }
         };
         self.move_floor(&cut.cut, mine, differs.is_none());
+        // Agreement moved past the stranded cuts at or below this one, which this replica rooted on its live line (one
+        // the swap doesn't cover, say): they leave the run, so a later run can't fire on two fresh cuts and a stale
+        // oldest (@engine-architect's L1; @neon-reviewer: a cut rooted on the swap's line ends the run in `rerun_root`).
+        self.stranded_cuts.retain(|c, (_, counted)| *counted || c.frame > at.frame);
+        self.stranded_alone.retain(|c| c.frame > at.frame);
         if self.imported.is_some_and(|i| i.0.frame <= at.frame) {
             self.imported = None;
         }
