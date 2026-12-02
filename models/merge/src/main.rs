@@ -6,10 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use merge_model::enumerate::{Profile, for_each};
+use merge_model::enumerate::{Profile, for_each_n};
 use merge_model::members::{self, Members};
 use merge_model::merge::{Input, Mutation, merge};
 use merge_model::props::{EXAMPLES, Violation, check, expected};
@@ -39,76 +39,120 @@ const CONTROLS: [Mutation; 19] = [
 
 type First<T> = (u64, Option<T>);
 
+/// An input's place in the profile's enumeration: its base index, then its rank among the inputs `emit` makes of it.
+/// The same for every thread count, so the kept counterexample is the first in this order and the results files
+/// don't change from run to run.
+type Place = (usize, u32);
+
 #[derive(Default)]
 struct Found {
     inputs: u64,
     by_property: BTreeMap<&'static str, First<(Input, Violation)>>,
     examples: BTreeMap<&'static str, First<Input>>,
+    places: BTreeMap<(bool, &'static str), Place>,
+    /// Under a control, the base index of every input that broke each property, to cut the counts at the stop.
+    hits: BTreeMap<&'static str, Vec<usize>>,
 }
 
 impl Found {
+    /// Counts one more for `k` and keeps `first` if it comes earlier than the one kept.
+    fn note<T>(
+        map: &mut BTreeMap<&'static str, First<T>>,
+        places: &mut BTreeMap<(bool, &'static str), Place>,
+        key: (bool, &'static str),
+        n: u64,
+        at: Place,
+        first: Option<T>,
+    ) {
+        let e = map.entry(key.1).or_default();
+        e.0 += n;
+        if first.is_some() && places.get(&key).is_none_or(|p| at < *p) {
+            places.insert(key, at);
+            e.1 = first;
+        }
+    }
+
     fn absorb(&mut self, other: Found) {
         self.inputs += other.inputs;
+        for (k, v) in other.hits {
+            self.hits.entry(k).or_default().extend(v);
+        }
         for (k, (n, first)) in other.by_property {
-            let e = self.by_property.entry(k).or_default();
-            e.0 += n;
-            if e.1.is_none() {
-                e.1 = first;
-            }
+            let at = other.places.get(&(false, k)).copied().unwrap_or((usize::MAX, 0));
+            Self::note(&mut self.by_property, &mut self.places, (false, k), n, at, first);
         }
         for (k, (n, first)) in other.examples {
-            let e = self.examples.entry(k).or_default();
-            e.0 += n;
-            if e.1.is_none() {
-                e.1 = first;
-            }
+            let at = other.places.get(&(true, k)).copied().unwrap_or((usize::MAX, 0));
+            Self::note(&mut self.examples, &mut self.places, (true, k), n, at, first);
         }
     }
 }
 
 /// Runs every input of `profile` under `m`. The unmutated merge sees every input; a control stops at its first
-/// counterexample to a property it must break (so the tier-1 run stays time-bounded).
+/// counterexample to a property it must break (so the tier-1 run stays time-bounded). The stop is the earliest such
+/// input in enumeration order: every input up to it is run on every shard count and nothing past it is counted, so the
+/// results are the same for any `--threads`.
 fn run(profile: &Profile, m: Mutation, threads: usize) -> Found {
     let found = Mutex::new(Found::default());
-    let stop = AtomicBool::new(false);
+    let stop = AtomicUsize::new(usize::MAX);
     std::thread::scope(|s| {
-        for shard in 0..threads {
+        for n in 0..threads {
             let (found, stop) = (&found, &stop);
             s.spawn(move || {
-                let mut local = Found::default();
-                for_each(profile, shard, threads, |input| {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    local.inputs += 1;
-                    for viol in check(input, m) {
-                        if m != Mutation::None && expected(m).contains(&viol.property) {
-                            stop.store(true, Ordering::Relaxed);
-                        }
-                        let e = local.by_property.entry(viol.property).or_default();
-                        e.0 += 1;
-                        if e.1.is_none() {
-                            e.1 = Some((input.clone(), viol));
-                        }
-                    }
-                    if m == Mutation::None {
-                        let got = merge(input, m);
-                        for (name, pred) in EXAMPLES {
-                            if pred(input, &got) {
-                                let e = local.examples.entry(name).or_default();
-                                e.0 += 1;
-                                if e.1.is_none() {
-                                    e.1 = Some(input.clone());
-                                }
-                            }
-                        }
-                    }
-                });
+                let local = shard(profile, m, n, threads, stop);
                 found.lock().expect("the results").absorb(local);
             });
         }
     });
-    found.into_inner().expect("the results")
+    finish(found.into_inner().expect("the results"), stop.into_inner())
+}
+
+/// One shard of [`run`]: every `threads`th input from `shard` on, skipping those past `stop`.
+fn shard(profile: &Profile, m: Mutation, shard: usize, threads: usize, stop: &AtomicUsize) -> Found {
+    let mut local = Found::default();
+    let mut last = (usize::MAX, 0u32);
+    for_each_n(profile, shard, threads, |n, input| {
+        if n > stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let at = if last.0 == n { (n, last.1 + 1) } else { (n, 0) };
+        last = at;
+        local.inputs += 1;
+        for viol in check(input, m) {
+            if m != Mutation::None {
+                if expected(m).contains(&viol.property) {
+                    stop.fetch_min(n, Ordering::Relaxed);
+                }
+                local.hits.entry(viol.property).or_default().push(n);
+            }
+            let key = (false, viol.property);
+            let first = (!local.places.contains_key(&key)).then(|| (input.clone(), viol));
+            Found::note(&mut local.by_property, &mut local.places, key, 1, at, first);
+        }
+        if m == Mutation::None {
+            let got = merge(input, m);
+            for (name, pred) in EXAMPLES {
+                if pred(input, &got) {
+                    let key = (true, *name);
+                    let first = (!local.places.contains_key(&key)).then(|| input.clone());
+                    Found::note(&mut local.examples, &mut local.places, key, 1, at, first);
+                }
+            }
+        }
+    });
+    local
+}
+
+/// The run's results once every shard is in: under a control that stopped, only hits at or below the stop count.
+fn finish(mut f: Found, stop: usize) -> Found {
+    if stop != usize::MAX {
+        let hits = std::mem::take(&mut f.hits);
+        f.by_property.retain(|p, e| {
+            e.0 = hits.get(p).map_or(0, |v| v.iter().filter(|&&n| n <= stop).count() as u64);
+            e.0 > 0
+        });
+    }
+    f
 }
 
 fn main() {
@@ -361,4 +405,42 @@ fn witnesses() -> bool {
         }
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use merge_model::world::{Obj, Op};
+
+    /// [`run`]'s shards, one after another in `order`, as threads finishing in that order would be absorbed; with
+    /// whether a control's stop fired.
+    fn run_in_order(profile: &Profile, m: Mutation, threads: usize, order: &[usize]) -> (Found, bool) {
+        let stop = AtomicUsize::new(usize::MAX);
+        let mut f = Found::default();
+        for &n in order {
+            f.absorb(shard(profile, m, n, threads, &stop));
+        }
+        let stop = stop.into_inner();
+        (finish(f, stop), stop != usize::MAX)
+    }
+
+    fn results(f: &Found) -> String {
+        format!("{:?}\n{:?}", f.by_property, f.examples)
+    }
+
+    // provenance-eng's report on model v5's landing: with --threads 3 the results files changed from run to run,
+    // because the kept counterexample was the first shard's to finish. Now it is the first in enumeration order, and
+    // a control's stop is the earliest expected counterexample, so the order shards finish in changes nothing.
+    #[test]
+    fn the_results_do_not_depend_on_the_order_shards_finish() {
+        let ops = vec![Op::Grab(Obj::P), Op::Write(Obj::P, 1), Op::WriteIf(Obj::P, 0, 1), Op::Delete(Obj::P)];
+        let profile = Profile { ops, ..Profile::restart() };
+        for m in [Mutation::None, Mutation::UnclosedWitness] {
+            let (forward, stopped) = run_in_order(&profile, m, 5, &[0, 1, 2, 3, 4]);
+            let (backward, _) = run_in_order(&profile, m, 5, &[4, 3, 2, 1, 0]);
+            // The control's run must reach its stop, or the stop path goes unchecked (@design-reviewer's Low).
+            assert_eq!(stopped, m != Mutation::None, "{m:?}: the stop fired");
+            assert_eq!(results(&forward), results(&backward), "{m:?}: the results depend on the order shards finish");
+        }
+    }
 }

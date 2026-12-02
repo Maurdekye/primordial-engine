@@ -367,6 +367,12 @@ fn sequences(items: usize, n: usize, out: &mut Vec<Vec<usize>>) {
 
 /// Calls `f` on every input of `p`, in a fixed order; `shard` of `shards` takes every `shards`-th input.
 pub fn for_each(p: &Profile, shard: usize, shards: usize, mut f: impl FnMut(&Input)) {
+    for_each_n(p, shard, shards, |_, i| f(i));
+}
+
+/// As `for_each`, with each input's base index in the whole profile's enumeration (the same for every shard count),
+/// so a run can keep the first counterexample in that order whatever its thread count.
+pub fn for_each_n(p: &Profile, shard: usize, shards: usize, mut f: impl FnMut(usize, &Input)) {
     let authors: Vec<u8> = if p.two_main { MAIN.to_vec() } else { vec![MAIN[0]] };
     let mut main_kinds = Vec::new();
     for stamp in 0..F_M {
@@ -487,7 +493,7 @@ pub fn for_each(p: &Profile, shard: usize, shards: usize, mut f: impl FnMut(&Inp
                                                     landing: None,
                                                     limit: p.limit,
                                                 };
-                                                emit(p, &input, &mut f);
+                                                emit(p, &input, &mut |i: &Input| f(n, i));
                                                 if p.reissue
                                                     && let Some(x) = e_t.iter().find(|x| x.author == RETURNER)
                                                 {
@@ -496,7 +502,7 @@ pub fn for_each(p: &Profile, shard: usize, shards: usize, mut f: impl FnMut(&Inp
                                                     let mut again = input.clone();
                                                     again.e_o.push((r, Verdict::Valid));
                                                     again.reissues = vec![(r.id(), x.id())];
-                                                    emit(p, &again, &mut f);
+                                                    emit(p, &again, &mut |i: &Input| f(n, i));
                                                 }
                                                 if p.reissue
                                                     && let Some(x) = e_t.iter().find(|x| x.author == RETURNER).copied()
@@ -522,7 +528,7 @@ pub fn for_each(p: &Profile, shard: usize, shards: usize, mut f: impl FnMut(&Inp
                                                                     }
                                                                     again.tie ^= flip << stamp;
                                                                     again.reissues = vec![(r.id(), x.id())];
-                                                                    emit(p, &again, &mut f);
+                                                                    emit(p, &again, &mut |i: &Input| f(n, i));
                                                                 }
                                                             }
                                                         }

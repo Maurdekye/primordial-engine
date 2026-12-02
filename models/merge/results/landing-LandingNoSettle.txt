@@ -1,9 +1,9 @@
-P-M1: 2 inputs
+P-M1: 118 inputs
   S_1 World { objs: [ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: Some(P) }], g: 0, admins: 7, pos: [0, 0], branch: 1, sealed: 3, limit: 2 } differs from the definition's World { objs: [ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None }], g: 0, admins: 7, pos: [0, 0], branch: 1, sealed: 3, limit: 2 }
   Input { e_o: [], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Create(P) }], witnessed: [], contact: None, tie: 0, reissues: [], landing: Some(Landing { frame: 1, edits: [Gone(P, None)], expired: false }), limit: 2 }
-P-M11: 2 inputs
+P-M11: 118 inputs
   S_1: D under gone P
   Input { e_o: [], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Create(P) }], witnessed: [], contact: None, tie: 0, reissues: [], landing: Some(Landing { frame: 1, edits: [Gone(P, None)], expired: false }), limit: 2 }
-P-M12: 1 inputs
+P-M12: 150 inputs
   D, the top of a kept part, isn't a root
   Input { e_o: [], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Create(P) }], witnessed: [], contact: None, tie: 0, reissues: [], landing: Some(Landing { frame: 1, edits: [Gone(P, None)], expired: false }), limit: 2 }

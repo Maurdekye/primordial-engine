@@ -1,6 +1,6 @@
-P-M1: 2 inputs
+P-M1: 59 inputs
   S_1 World { objs: [ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: Some(X) }], g: 0, admins: 7, pos: [0, 0], branch: 1, sealed: 3, limit: 1 } differs from the definition's World { objs: [ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: false, field: 0, hold: None, comp: false, version: 0, parent: None }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: Some(P) }, ObjState { exists: true, field: 0, hold: None, comp: false, version: 0, parent: None }], g: 0, admins: 7, pos: [0, 0], branch: 1, sealed: 3, limit: 1 }
   Input { e_o: [], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Create(X) }], witnessed: [], contact: None, tie: 0, reissues: [], landing: Some(Landing { frame: 1, edits: [Nest(P, None)], expired: false }), limit: 1 }
-P-M13: 1 inputs
+P-M13: 35 inputs
   the landing detached X, not the topmost object below one it moved
   Input { e_o: [], e_o2: [], e_t: [Entry { stamp: 0, author: 2, seq: 1, op: Create(X) }], witnessed: [], contact: None, tie: 0, reissues: [], landing: Some(Landing { frame: 1, edits: [Nest(P, None)], expired: false }), limit: 1 }
