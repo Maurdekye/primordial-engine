@@ -766,3 +766,48 @@ fn a_grab_s_verdict_is_the_same_recording_or_not() {
         }
     }
 }
+
+/// A late pose's preview (`World::preview_pose`, pe-app's coalescer) leaves the hand's row, transform and pack as a step
+/// that applied it at its stamp would have at the start of `next`: inside the pack's poses, in its hold, and past it.
+#[test]
+fn a_previewed_late_pose_leaves_the_hand_as_stepping_it_at_its_stamp_would() {
+    let poses = vec![pose(1.0, true), pose(1.5, true), pose(2.0, true)];
+    for next in [4, 5, 6, 7, 8, 9, 12] {
+        let mut stepped = fx();
+        let mut previewed = fx();
+        let first = entry(&mut stepped.a, &hand(HAND_A, vec![pose(0.6, true)], 1));
+        let late = entry(&mut stepped.a, &hand(HAND_A, poses.clone(), 2));
+        for f in [&mut stepped, &mut previewed] {
+            run(&mut f.w, 0, 1);
+            ok(&f.w.apply_input(Frame(1), &first));
+            run(&mut f.w, 1, 3);
+        }
+        ok(&stepped.w.apply_input(Frame(3), &late));
+        run(&mut stepped.w, 3, next);
+        run(&mut previewed.w, 3, next);
+        assert!(previewed.w.preview_pose(Frame(3), Frame(next), &late), "next {next}");
+        let row = |w: &World| *w.store().get::<Hand>(oid(HAND_A)).unwrap();
+        let pack = |w: &World| w.hand_pack(oid(HAND_A)).map(|(s, p, h)| (s, p.to_vec(), h));
+        assert_eq!(row(&previewed.w), row(&stepped.w), "the row at next {next}");
+        assert_eq!(target(&previewed.w, HAND_A), target(&stepped.w, HAND_A), "the target at next {next}");
+        assert_eq!(pack(&previewed.w), pack(&stepped.w), "the pack at next {next}");
+        // Once written it is the row's: a second preview, or one of an older stamp, changes nothing.
+        assert!(!previewed.w.preview_pose(Frame(3), Frame(next), &late));
+        assert!(!previewed.w.preview_pose(Frame(2), Frame(next), &late));
+        assert_eq!(row(&previewed.w), row(&stepped.w));
+    }
+}
+
+/// Only a pose is previewed, and only a late one: a grab, or a stamp at or past `next`, changes nothing.
+#[test]
+fn only_a_late_hand_pose_is_previewed() {
+    let mut f = fx();
+    run(&mut f.w, 0, 5);
+    let before = f.w.store().get::<Hand>(oid(HAND_A)).copied();
+    let g = entry(&mut f.a, &grab(TRAY, HAND_A));
+    assert!(!f.w.preview_pose(Frame(3), Frame(5), &g));
+    let p = entry(&mut f.a, &hand(HAND_A, vec![pose(1.0, false)], 0));
+    assert!(!f.w.preview_pose(Frame(5), Frame(5), &p), "a stamp at next is no late pose");
+    assert_eq!(f.w.store().get::<Hand>(oid(HAND_A)).copied(), before);
+    assert!(f.w.preview_pose(Frame(4), Frame(5), &p));
+}

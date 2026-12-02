@@ -639,3 +639,53 @@ fn a_ground_is_in_the_root_reaches_a_joiner_refuses_its_owner_s_grab_and_expires
     let mut b1 = EntryBuilder::new(&keys, 1);
     assert!(applied(&input(&mut w, 17, &mut b1, &grab).0), "another member's grab takes it");
 }
+
+/// A late `BodyHand` pose's preview (`World::preview_pose`, pe-app's coalescer) leaves the hand's row, its offset in the
+/// body and the body pack as a step that applied it at its stamp would have at the start of `next`.
+#[test]
+fn a_previewed_late_body_hand_pose_leaves_the_hand_as_stepping_it_would() {
+    let keys = keys();
+    let pose = |x| BodyHandPose { offset: Offset([x, 1.0, -0.4]), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let run = |w: &mut World, from: u64, to: u64| {
+        for f in from..to {
+            w.end_frame(Frame(f));
+            w.set_frame(Frame(f + 1));
+        }
+    };
+    for next in [4, 5, 6, 7, 9] {
+        let (mut stepped, mut previewed) = (plane(), plane());
+        let [left, _] = hands_of(&stepped, keys.key(0))[..] else { panic!("two hands") };
+        let body = stepped.body_of(keys.key(0)).unwrap();
+        let mut b = EntryBuilder::new(&keys, 0);
+        let first: SignedEntry = b.next(
+            Class::Input,
+            Frame(1),
+            Bytes::from(Input::BodyHand { hand: left, poses: vec![pose(0.2)], hold: 0 }.encode()),
+        );
+        let late: SignedEntry = b.next(
+            Class::Input,
+            Frame(3),
+            Bytes::from(
+                Input::BodyHand { hand: left, poses: vec![pose(0.3), pose(0.35), pose(0.4)], hold: 1 }.encode(),
+            ),
+        );
+        for w in [&mut stepped, &mut previewed] {
+            run(w, 0, 1);
+            assert!(applied(&w.apply_input(Frame(1), &first).0));
+            run(w, 1, 3);
+        }
+        assert!(applied(&stepped.apply_input(Frame(3), &late).0));
+        run(&mut stepped, 3, next);
+        run(&mut previewed, 3, next);
+        assert!(previewed.preview_pose(Frame(3), Frame(next), &late), "next {next}");
+        let row = |w: &World| *w.store().get::<Hand>(left).unwrap();
+        assert_eq!(row(&previewed), row(&stepped), "the row at next {next}");
+        assert_eq!(offset(&previewed, left, body), offset(&stepped, left, body), "the offset at next {next}");
+        assert!(!previewed.preview_pose(Frame(3), Frame(next), &late), "once only");
+        // The frames after go on alike: the pack, if any is left, writes the same poses.
+        run(&mut stepped, next, next + 3);
+        run(&mut previewed, next, next + 3);
+        assert_eq!(offset(&previewed, left, body), offset(&stepped, left, body), "after next {next}");
+        assert_eq!(row(&previewed), row(&stepped));
+    }
+}

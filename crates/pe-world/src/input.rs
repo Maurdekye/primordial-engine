@@ -548,6 +548,69 @@ impl World {
         }
     }
 
+    /// A late hand pose's preview (pe-app's coalescer, @ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi):
+    /// the rows a step would have left at the start of frame `next` had `entry`, stamped `stamp` below `next`, been
+    /// applied at its stamp. The hand's row takes the input's stamp, span and `previous` as [`Self::apply_input`] writes
+    /// them, its transform takes the pose its pack would have placed for `next`, and the pack is left as `end_frame`
+    /// would have left it, so the frames after `next` go on as if it had been stepped. Only a `Hand` or `BodyHand`
+    /// input: anything else, a stamp at or past `next`, a hand whose row already has this stamp or a newer one, or an
+    /// input the step would refuse changes nothing (false). The frame's input order is untouched.
+    ///
+    /// A prediction only: the replica that calls it marks its live history from here as no cut's (C4's guard), and a
+    /// rollback that re-steps the entry replaces what it wrote.
+    pub fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> bool {
+        if stamp >= next || entry.entry.class != Class::Input {
+            return false;
+        }
+        let (hand, body) = match Input::decode(&entry.entry.payload) {
+            Some(Input::Hand { hand, .. }) => (hand, false),
+            Some(Input::BodyHand { hand, .. }) => (hand, true),
+            _ => return false,
+        };
+        if self.store.get::<Hand>(hand).is_some_and(|h| h.span > 0 && h.stamp >= stamp.0) {
+            return false;
+        }
+        let seq = self.input_seq;
+        let (outcome, _) = self.apply_input(stamp, entry);
+        self.input_seq = seq;
+        if !matches!(outcome, Outcome::Applied { .. }) {
+            return false;
+        }
+        // `end_frame` of each frame f from the stamp to `next - 1` writes the pack's item for f + 1 (k = f + 1 - stamp)
+        // while k is below its length, and drops the pack once k reaches its length plus its hold.
+        let k = next.0 - stamp.0;
+        if body {
+            let Some(p) = self.inputs.body_packs.get(&hand).cloned() else { return true };
+            let len = p.items.len() as u64;
+            let last = k.min(len - 1);
+            let placed = last == 0 || {
+                let pose = p.items[last as usize];
+                self.place_body_pose(hand, &pose)
+            };
+            if !placed || k >= len + u64::from(p.hold) {
+                Arc::make_mut(&mut self.inputs).body_packs.remove(&hand);
+            }
+        } else {
+            let Some(p) = self.inputs.packs.get(&hand).cloned() else { return true };
+            let len = p.poses.len() as u64;
+            let last = k.min(len - 1);
+            let placed = last == 0 || {
+                let pose = p.poses[last as usize];
+                self.place(hand, pose.pos, pose.rot) && {
+                    if let Some(&row) = self.store.get::<Hand>(hand) {
+                        let _ =
+                            self.store.insert(hand, Hand { grip: pose.grip, engaged: u8::from(pose.engaged), ..row });
+                    }
+                    true
+                }
+            };
+            if !placed || k >= len + u64::from(p.hold) {
+                Arc::make_mut(&mut self.inputs).packs.remove(&hand);
+            }
+        }
+        true
+    }
+
     /// A member's publish (logic.md 7.4): the object live, the author a member, the field decoupled on the object
     /// (not synchronized, not locked), and the value the field's size, valid for its kind as a row write would be. A
     /// later publish of the same field by the same member replaces it, so the frame's last one is what stays.

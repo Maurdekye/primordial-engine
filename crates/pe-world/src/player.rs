@@ -255,6 +255,18 @@ impl World {
         Ok(())
     }
 
+    /// A body pack's pose written as `end_frame_players` writes it: the transform, then the row's grip and engaged.
+    /// False, writing nothing, if the pose is out of a child's range.
+    pub(crate) fn place_body_pose(&mut self, hand: ObjectId, pose: &BodyHandPose) -> bool {
+        if !self.place_in_body(hand, pose) {
+            return false;
+        }
+        if let Some(&row) = self.store.get::<Hand>(hand) {
+            let _ = self.store.insert(hand, Hand { grip: pose.grip, engaged: u8::from(pose.engaged), ..row });
+        }
+        true
+    }
+
     /// Writes `hand`'s local transform from a body-frame pose, keeping its scale. False, writing nothing, if the pose
     /// is out of a child's range.
     fn place_in_body(&mut self, hand: ObjectId, p: &BodyHandPose) -> bool {
