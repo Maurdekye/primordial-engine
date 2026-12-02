@@ -1131,6 +1131,74 @@ fn a_held_over_push_holds_the_tail_at_or_below_its_frame() {
     assert_eq!(live.faults(), 0);
 }
 
+/// The fold's restart at a risen tail (v0.1.3's cliff, the 40 s dark row's member 2): the author's push at 60 is held
+/// over through the final cuts at 64 to 88, which leave it out, so the kept state at 88 lacks it. The cut at 136 holds
+/// it; its re-run swaps in at T while the horizon is still 0, and the swap winds the fold back below the states it
+/// hands over. A cut below T then moves the floor to 96, which the fold hasn't marked, and the horizon to 96, so the
+/// tail rises to 88, above the fold. The fold started again from 88's state, so every set it marked from there lacked
+/// the push: no cut at or above T matched T's held state (C1), and each stayed `Pending` for good. The fold's own mark
+/// at 88 holds it.
+#[test]
+fn after_the_tail_passes_a_held_over_push_the_cuts_at_or_above_t_still_root() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 56, Some(0), None);
+    let c64 = cut_at(&s, 8, 64);
+    let push = late.expect("held back");
+    let chain = push.entry.chain;
+    let before = c64.heads.iter().find(|h| h.chain == chain).copied();
+    s.add(push);
+    live.advance(Frame(64), &mut s);
+    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
+    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
+    for (height, f) in [(9, 72), (10, 80), (11, 88)] {
+        live.advance(Frame(f), &mut s);
+        let mut cut = cut_at(&s, height, f);
+        cut.heads.retain(|h| h.chain != chain);
+        cut.heads.extend(before);
+        cut.heads.sort_by_key(|h| h.chain);
+        let root = live.root_at_cut(&cut, &mut s).expect("a root without the push");
+        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    // The present runs on to 136; the cut there holds the push, so its re-run starts. The horizon stays at 0 through
+    // the swap, so the tail is the first state, and the swap hands its states over from below the fold's floor mark.
+    let mut present = 136;
+    live.advance(Frame(present), &mut s);
+    let _ = live.root_at_cut(&cut_at(&s, present / 8, present), &mut s);
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        if present % 8 == 0 {
+            let _ = live.root_at_cut(&cut_at(&s, present / 8, present), &mut s);
+        }
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
+    let t = live.rerun_floor().expect("a swap frame");
+    assert!(t.0 > 96, "T above the cut below it: {t:?}");
+    // A cut below T goes final (C2): the floor moves to 96, which the fold hasn't marked.
+    let c96 = cut_at(&s, 12, 96);
+    let r96 = live.root_at_cut(&c96, &mut s).expect("the copy's root below T");
+    assert_eq!(live.finalize(&FinalCut { cut: c96, root: r96, voters: vec![] }, &mut s), Finalized::Agreed);
+    s.horizon = Some(Frame(96));
+    // A cut at or above T roots from T's held state within a few advances.
+    let above = (t.0 / 8 + 1) * 8;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(above + 2), &mut all);
+    let cut = cut_at(&s, above / 8, above);
+    let mut root = Err(RootError::Pending);
+    for p in (present + 2..=present + 40).step_by(2) {
+        live.advance(Frame(p.max(above + 2)), &mut s);
+        root = live.root_at_cut(&cut, &mut s);
+        if root != Err(RootError::Pending) {
+            break;
+        }
+    }
+    assert_eq!(s.tails.last(), Some(&Frame(88)), "the tail rose above the push");
+    assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+    assert_eq!(live.faults(), 0);
+}
+
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
 /// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
 #[test]
