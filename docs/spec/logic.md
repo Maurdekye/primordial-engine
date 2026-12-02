@@ -329,8 +329,9 @@ into the module, so they are the same bytes on every machine [I; to check with t
     age (`born`, the frame its asset first activated, carried forward by every later version and never taken from a
     commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
   - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
-    younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one write can hide the other's
-    on an object carrying both scripts. Each pure reader runs after every writer, so it sees the write that stands.
+    younger one), so each sees the ones before and the newest write stands. Two scripts may write one field. Not built yet [I]: the commit is to warn that one
+    write can hide the other's on an object carrying both scripts, and to preview changed relative orders and new
+    cycles. Each pure reader runs after every writer, so it sees the write that stands.
     A `prev` read runs before every writer, so it sees the value from before this step's script writes (this step's
     hand edits are already in it). A field's hook system (later) is its last writer whatever its age. A system
     that gives the physics step input through host calls runs before PHYSICS.
@@ -383,10 +384,11 @@ into the module, so they are the same bytes on every machine [I; to check with t
     frames. The order's version (`pe_logic::order::ORDER_VERSION`) is in the runner's identity and changes whenever the
     same world could order differently, so two runners that order differently never share an identity.
   - **Grain.** Manifests v1 and v2 declare whole components, so a system reads or writes each as one field. A
-    `pe.Pose` read counts as reading `Transform`. Manifest v3 declares fields: `write: [t: Transform { mut position,
-    rotation }]` writes `position` and reads `rotation`. A write to a field not marked `mut` faults the script
-    (`InvalidRow`, naming the field, comparing only that field's bytes). A read of an undeclared field can't be
-    detected; it sees whatever the order gives [I].
+    `pe.Pose` read counts as reading `Transform`. So two systems on different fields of one component can form a
+    cycle the fields don't have, and one of them reads a step late. Not built yet [I]: manifest v3 is to declare
+    fields: `write: [t: Transform { mut position, rotation }]` writes `position` and reads `rotation`. A write to a
+    field not marked `mut` is to fault the script (`InvalidRow`, naming the field, comparing only that field's
+    bytes). A read of an undeclared field can't be detected; it sees whatever the order gives.
   - **The old order.** `Rule::KeyThenIndex` runs each stage by asset id, then the system's index, as before this rule.
     It keeps the runner identity runners had then, so a replay of a recording made before it selects it by the
     recording's engine version, never by a manifest's version.
