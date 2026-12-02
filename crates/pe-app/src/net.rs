@@ -3518,6 +3518,22 @@ B's console {notices_b:?}",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // M2 F1 (design note 2.3, engine-architect's L5): the frame signatures' start counter rises at each start and
+    // survives it, so a restarted member never reuses a revision; a damaged file is an error, never a silent 0.
+    #[test]
+    fn the_signature_start_counter_rises_at_each_start() {
+        let dir = std::env::temp_dir().join(format!("pe-app-sigboot-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity.seed.sigboot");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(next_sig_boot(&path).unwrap(), 1, "a first start");
+        assert_eq!(next_sig_boot(&path).unwrap(), 2, "a restart");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "2", "kept on disk");
+        std::fs::write(&path, "garbled").unwrap();
+        assert!(next_sig_boot(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Hands that move: both tracked, swaying 10 cm at 0.5 Hz, so every frame makes two hand entries.
     struct MovingHands([f32; 3]);
 

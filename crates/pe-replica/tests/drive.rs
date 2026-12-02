@@ -52,6 +52,9 @@ impl EntrySource for Agree {
 }
 
 impl Agreement for Agree {
+    fn sign_frame(&mut self, point: pe_seams::SigPoint) {
+        note(&self.log, format!("agree.sign_frame {}", point.frame.0));
+    }
     fn line(&self) -> LineId {
         LineId::default()
     }
@@ -110,9 +113,19 @@ struct Rep {
     view: Arc<FrameView>,
     /// What `vote_holds` answers (S2 v1.7).
     holds: Vec<Frame>,
+    /// (M2 F1) The frame signatures due, oldest first: `sig_points_due` hands out the first `max`.
+    due: VecDeque<pe_seams::SigPoint>,
 }
 
 impl Replica for Rep {
+    fn sig_points_due(&mut self, _: Option<Frame>, max: usize, _: &dyn EntrySource) -> Vec<pe_seams::SigPoint> {
+        let n = max.min(self.due.len());
+        let points: Vec<_> = self.due.drain(..n).collect();
+        for p in &points {
+            note(&self.log, format!("replica.sig_points_due {}", p.frame.0));
+        }
+        points
+    }
     fn domain(&self) -> DomainId {
         DomainId(0)
     }
@@ -200,6 +213,7 @@ fn node() -> Node {
             pending: Vec::new(),
             view,
             holds: Vec::new(),
+            due: VecDeque::new(),
         },
         driver: Driver::new(),
         log,
@@ -359,4 +373,28 @@ fn a_rollback_or_a_rebuilt_replica_never_leaves_a_hold_behind() {
     n.replica.holds = vec![Frame(30), Frame(50)];
     n.tick(23, SelfTest::NotRun);
     assert_eq!(n.log(), ["replica.advance 23", "agree.hold 50", "agree.release 40"]);
+}
+
+/// M2 F1: after the votes and `finalize`, the replica's next frame signature due goes to S3's `sign_frame`, one at a
+/// time and at most one every `SIGN_EVERY_FRAMES` frames, so a backlog (a re-run's, a settle's) is spread out within
+/// the receivers' signature budget (@fable-reviewer's F1b Low).
+#[test]
+fn frame_signatures_are_signed_after_finalize_one_per_fifteen_frames() {
+    let mut n = node();
+    let point = |f: u64| pe_seams::SigPoint { frame: Frame(f), digest: Hash([f as u8; 32]), root: Hash([1; 32]) };
+    n.replica.due = (1..=3).map(|i| point(120 * i)).collect();
+    n.agree.final_cut = Some(final_cut(0, 4));
+    let r = n.tick(8, SelfTest::NotRun);
+    assert_eq!(
+        n.log(),
+        ["replica.advance 8", "replica.finalize h0", "replica.sig_points_due 120", "agree.sign_frame 120"]
+    );
+    assert_eq!(r.signed, Some(point(120)));
+    let gap = pe_replica::drive::SIGN_EVERY_FRAMES;
+    for present in 9..8 + gap {
+        assert_eq!(n.tick(present, SelfTest::NotRun).signed, None, "at {present}: within {gap} frames of the last");
+    }
+    assert_eq!(n.tick(8 + gap, SelfTest::NotRun).signed, Some(point(240)));
+    assert_eq!(n.tick(8 + 2 * gap, SelfTest::NotRun).signed, Some(point(360)));
+    assert_eq!(n.tick(8 + 3 * gap, SelfTest::NotRun).signed, None, "nothing left due");
 }
