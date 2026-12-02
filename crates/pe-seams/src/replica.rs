@@ -1059,7 +1059,8 @@ pub struct RerunStatus {
     /// report.
     pub fold_fallbacks: u64,
     /// (S2 v1.20) Cuts stranded at the swap's checks for about 4 s with the run still short of 3: the backstop's
-    /// known limit, which it never repairs (replica.md, P4, "Stranded cuts"). Nonzero is a bug to report.
+    /// known limit, which it never repairs (replica.md, P4, "Stranded cuts"). Nonzero is to look at, not proof of a
+    /// bug: a view can last about 10 s on a very bad link.
     pub stranded_alone: u64,
 }
 

@@ -4305,10 +4305,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // entry of mine below it (the live line stepped those, but a frame below the old floor isn't compared).
         // Entries a change brought in below the old floor are the fold's to judge: its mark is the authority there.
         // That is safe only while such an entry, when the cut lacks it, either holds the tail below it through
-        // `waiting` in `tail()` or leaves the fold a mark at `at` to overrule this flag (@engine-architect). Before the
-        // swap, a pending re-run or the feeding holds the tail below the change; after it, the live line stepped the
-        // late entry, so a cut without it fails `live_exact`. A change to `waiting` must keep one of the two, or this
-        // flag calls a state valid with nothing to overrule it.
+        // `waiting` in `tail()` or leaves the fold a mark at `at` to overrule this flag (@engine-architect). A pending
+        // re-run holds the tail below the change until its job starts; after the swap the live line stepped the late
+        // entry, so a cut without it fails `live_exact`. Between the two there is a gap (@fable-reviewer): the job's
+        // feed rises past the floor before the copy catches up, so a cut that lacks the entry and goes final then is
+        // born valid, and the fold marks it only at the next `rerun_tick`. A trim in between can take the true base's
+        // kept state; it needs a proposer still lacking the entry after the feed passed the floor and the cut on a
+        // kept slot, and it ends in rung 2, not a hang. A change to `waiting` must not widen it.
         let left_out = (self.held_over.values()).any(|(f, seen, _)| *f < at && !cut.includes(&seen.chain, seen.seq));
         self.keep_final(at, root, live_exact && !left_out);
         let cv = self.cv.as_ref().map(|c| c.0.at.frame);

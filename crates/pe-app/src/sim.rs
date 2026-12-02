@@ -348,7 +348,7 @@ pub struct SimStats {
     /// fold's restarts from a tail state with no mark after a swap. Each nonzero one is a bug to report.
     pub rerun_stranded: u64,
     pub rerun_fold_fallbacks: u64,
-    /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): 0 unless a bug.
+    /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes

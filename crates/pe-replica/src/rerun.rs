@@ -371,7 +371,8 @@ pub struct RerunCounts {
     /// the mark rule leaves open (@engine-architect). Nonzero is a bug.
     pub fold_fallback_after_swap: u64,
     /// Covered cuts stranded longer than [`crate::replica::STRANDED_ALONE_INTERVALS`] with the run still short: the
-    /// backstop's known limit (a hang re-proposing the same cut), counted and never repaired. Nonzero is a bug.
+    /// backstop's known limit (a hang re-proposing the same cut), counted and never repaired. Nonzero is to
+    /// look at, not proof of a bug: a view can last about 10 s on a very bad link.
     pub stranded_alone: u64,
 }
 
