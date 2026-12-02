@@ -1,6 +1,10 @@
 //! Seam S3, agreement: agreed cuts at fixed membership (plan 3.2; models/cuts; divergence.md 11.2; the harness's
 //! DESIGN.md 10).
 //!
+//! Version tags below are S3's. S3 v1.20 has two parts, landed separately: (a) [`Agreement::not_heard`] and
+//! [`NotHeard`], for "not responding"; (b) the v0.1.3 no-late text (no entry is late, pending entries applied at their
+//! stamp, the admission frame).
+//!
 //! - **Sans-IO, no hidden inputs:** no wall clock, no unseeded randomness, no iteration order that reaches an
 //!   output. Time comes in as [`HostTime`]; the frame comes from pe-net's clock model through [`FrameClock`]; keys and
 //!   the seed come in pe-agree's configuration.

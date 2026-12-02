@@ -1129,6 +1129,88 @@ fn fault_kind(f: &CoreFault) -> FaultKind {
 }
 
 impl Node {
+    /// The lowest, over every chain of member `m` held here, of the stamp its contiguous prefix reaches, as
+    /// [`EntrySource::horizon`] takes it (the horizon is the lowest of these over the present members, held from going
+    /// back): this member can count every entry `m` stamped below it as held.
+    fn member_horizon(&self, m: &MemberKey) -> Frame {
+        let mut low: Option<Frame> = None;
+        let keys = self.log.keys();
+        if *m == self.me {
+            // This member's own entries are all here, and it stamps none below its next-stamp frame (P2-3).
+            return self.own_next();
+        }
+        let mut any = false;
+        let admitted = self.admitted_at.get(m).copied();
+        let ann = self.announced.get(m);
+        // An announced next-stamp frame counts at most up to this member's present plus the frame tolerance, and
+        // not at all before it has a present.
+        let cap = self.present.map(|p| Frame(p.0.saturating_add(self.tolerance_frames())));
+        let counted = |next: Frame| cap.map(|c| next.min(c));
+        for &key in keys.iter().filter(|k| k.author == *m) {
+            let fin = self.final_high.get(&key).copied();
+            let linked = self.pred_head.get(&key).and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp);
+            let Some(h) = fin.max(linked) else { continue };
+            any = true;
+            // Nothing of its author stamped below its admission frame has effect, on any chain (S3 v1.20), so an
+            // old chain of a key admitted again holds the horizon no lower than that (@fable-reviewer's Low).
+            let mut h = admitted.map_or(h, |f| h.max(f));
+            // Held through the head its author last announced for it: it stamps nothing there below its
+            // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way. An
+            // announcement that names no chain says its author's Node has signed nothing (pred_head never drops an own
+            // chain, my_head is never reset), and a Node starts only at genesis or behind a new Admit, so every chain
+            // held for it here predates its admission: it counts from the next-stamp frame too. The log keeps a
+            // departed author's chains, so without this an idle player rejoined under the same key held the horizon
+            // at its admission and was awaited by every later join (@engine-architect's Low on P2-6' a43667c26).
+            if let Some((next, cs, _)) = ann
+                && (cs.is_empty() || cs.iter().any(|c| c.chain == key.chain && self.linked_seq(&key) >= c.seq))
+                && let Some(n) = counted(*next)
+            {
+                h = h.max(n);
+            }
+            low = Some(low.map_or(h, |l| l.min(h)));
+        }
+        // A chain its author announced that this member's log doesn't hold. Held through the announced seq all the
+        // same (a joiner's import holds an idle member's chain only as a final head, @engine-architect's L2), it
+        // counts from the next-stamp frame; otherwise none of it is held through, and it counts from the author's
+        // admission, as a member with no chain does.
+        if let Some((next, cs, _)) = ann {
+            for c in cs {
+                let key = ChainKey { author: *m, chain: c.chain };
+                if keys.contains(&key) {
+                    continue;
+                }
+                if self.linked_seq(&key) >= c.seq
+                    && let Some(n) = counted(*next)
+                {
+                    let h = admitted.map_or(n, |f| f.max(n));
+                    low = Some(low.map_or(h, |l| l.min(h)));
+                    any = true;
+                } else {
+                    any = false;
+                    break;
+                }
+            }
+        }
+        if !any {
+            // A member with no chain here counts from its admission, or else from the first frame this member
+            // knows (the line's first cut, or E for a joiner): never above a stamp it can still send
+            // (@fable-reviewer's Low on 67e61e31b: a member that never inputs left the horizon `None`).
+            let f = self.admitted_at.get(m).copied().unwrap_or(self.cfg.genesis.at.frame);
+            // An author that announced no chain at all has signed nothing it hasn't sent: it counts from its
+            // next-stamp frame, as an idle author's held chain does, so a member that never inputs doesn't hold the
+            // horizon at its admission (@fable-reviewer's M3 on P2-6' 7a8443a6c: a live member who had made no entry
+            // was awaited for good by a join).
+            let f = match ann {
+                Some((next, cs, _)) if cs.is_empty() => counted(*next).map_or(f, |n| f.max(n)),
+                _ => f,
+            };
+            low = Some(low.map_or(f, |l| l.min(f)));
+        }
+        low.unwrap_or(self.cfg.genesis.at.frame)
+    }
+}
+
+impl Node {
     pub fn new(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
         Node::build(cfg, signer, verifier, now, 0)
     }
@@ -4843,70 +4925,7 @@ impl EntrySource for Node {
     /// also lets the horizon pass an idle author. A chain announced but not held at all counts from the admission
     /// frame, and this member's own chains from its own next-stamp frame.
     fn horizon(&self) -> Option<Frame> {
-        let mut low: Option<Frame> = None;
-        let keys = self.log.keys();
-        for m in &self.cfg.members {
-            if *m == self.me {
-                // This member's own entries are all here, and it stamps none below its next-stamp frame (P2-3).
-                let h = self.own_next();
-                low = Some(low.map_or(h, |l| l.min(h)));
-                continue;
-            }
-            let mut any = false;
-            let admitted = self.admitted_at.get(m).copied();
-            let ann = self.announced.get(m);
-            // An announced next-stamp frame counts at most up to this member's present plus the frame tolerance, and
-            // not at all before it has a present.
-            let cap = self.present.map(|p| Frame(p.0.saturating_add(self.tolerance_frames())));
-            let counted = |next: Frame| cap.map(|c| next.min(c));
-            for &key in keys.iter().filter(|k| k.author == *m) {
-                let fin = self.final_high.get(&key).copied();
-                let linked = self.pred_head.get(&key).and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp);
-                let Some(h) = fin.max(linked) else { continue };
-                any = true;
-                // Nothing of its author stamped below its admission frame has effect, on any chain (S3 v1.20), so an
-                // old chain of a key admitted again holds the horizon no lower than that (@fable-reviewer's Low).
-                let mut h = admitted.map_or(h, |f| h.max(f));
-                // Held through the head its author last announced for it: it stamps nothing there below its
-                // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way.
-                if let Some((next, cs, _)) = ann
-                    && cs.iter().any(|c| c.chain == key.chain && self.linked_seq(&key) >= c.seq)
-                    && let Some(n) = counted(*next)
-                {
-                    h = h.max(n);
-                }
-                low = Some(low.map_or(h, |l| l.min(h)));
-            }
-            // A chain its author announced that this member's log doesn't hold. Held through the announced seq all the
-            // same (a joiner's import holds an idle member's chain only as a final head, @engine-architect's L2), it
-            // counts from the next-stamp frame; otherwise none of it is held through, and it counts from the author's
-            // admission, as a member with no chain does.
-            if let Some((next, cs, _)) = ann {
-                for c in cs {
-                    let key = ChainKey { author: *m, chain: c.chain };
-                    if keys.contains(&key) {
-                        continue;
-                    }
-                    if self.linked_seq(&key) >= c.seq
-                        && let Some(n) = counted(*next)
-                    {
-                        let h = admitted.map_or(n, |f| f.max(n));
-                        low = Some(low.map_or(h, |l| l.min(h)));
-                        any = true;
-                    } else {
-                        any = false;
-                        break;
-                    }
-                }
-            }
-            if !any {
-                // A member with no chain here counts from its admission, or else from the first frame this member
-                // knows (the line's first cut, or E for a joiner): never above a stamp it can still send
-                // (@fable-reviewer's Low on 67e61e31b: a member that never inputs left the horizon `None`).
-                let f = self.admitted_at.get(m).copied().unwrap_or(self.cfg.genesis.at.frame);
-                low = Some(low.map_or(f, |l| l.min(f)));
-            }
-        }
+        let low = self.cfg.members.iter().map(|m| self.member_horizon(m)).min();
         let h = low.max(self.horizon_high.get());
         self.horizon_high.set(h);
         h
@@ -5498,6 +5517,10 @@ impl Agreement for Node {
             bound_frames: (bound_ns.saturating_mul(rate)).div_ceil(1_000_000_000),
             joining: self.joined.iter().copied().collect(),
         }
+    }
+
+    fn awaited(&self, frame: Frame) -> Vec<MemberKey> {
+        self.cfg.members.iter().filter(|m| **m != self.me && self.member_horizon(m) < frame).copied().collect()
     }
 
     fn ready_root(&mut self, package: PackageId, x: CutRef, root: Hash) {

@@ -1085,6 +1085,7 @@ impl Endpoint {
         let mut start_by = Instant::now() + t_join;
         // Another joiner holds A's join slot: ask again after each `JoinBusy`, backing off (crate::join::BUSY_BACKOFF).
         let (mut busy, mut ask_at) = (0usize, None::<Instant>);
+        let mut waiting_for = Vec::<MemberKey>::new();
         let start = 'wait: loop {
             // Only a quit, after `JoinReady` (the manager refuses Cancel from here).
             if cancel.load(Ordering::Acquire) {
@@ -1120,6 +1121,15 @@ impl Endpoint {
                         busy += 1;
                         ask_at = Some(Instant::now() + wait);
                         start_by = Instant::now() + wait + t_join;
+                    }
+                    // The `Admit` waits for a member the inviter hasn't heard enough from (v0.1.3's join guard): wait
+                    // on, saying for whom when that changes.
+                    Some(Some(AppMsg::JoinWaiting(ms))) if r.lane == Lane::Protocol && r.from == opener => {
+                        if waiting_for != ms {
+                            crate::out!("{}", crate::join::joiner_waiting_for(&ms));
+                            waiting_for = ms;
+                        }
+                        start_by = start_by.max(Instant::now() + t_join);
                     }
                     // A script newer than the first batch (app.md 4): built, then ready again.
                     Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
@@ -2048,6 +2058,14 @@ impl NetHook for MemberHook {
             return None;
         }
         let members = agree.members();
+        // v0.1.3's join guard (U3 b): the `Admit` waits while a member's entries before the joiner's ready aren't all
+        // held here (S3 v1.23).
+        if let Some(stamp) = world.stamp()
+            && inviter.awaits_members(stamp, |f| agree.awaited(f), now)
+        {
+            self.act(&members);
+            return None;
+        }
         if inviter.awaits_departure(&agree.awaiting_departure(), now) {
             self.act(&members);
             return None;

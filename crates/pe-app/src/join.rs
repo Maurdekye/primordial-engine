@@ -8,6 +8,7 @@
 //!   - `JoinBuilding`, B to A, while B builds them, and `JoinCantBuild`, B to A, if one doesn't build here;
 //!   - `JoinReady`, B to A, once B's checks on the welcome passed, its clock is ready and it built every script;
 //!   - `JoinBusy`, A to B, when another joiner holds the join slot: B asks again with `JoinReady` after a backoff;
+//!   - `JoinWaiting`, A to B, while B's `Admit` waits for a member A hasn't heard enough from (v0.1.3's join guard);
 //!   - `JoinStart`, A to B: pe-agree's start record, once E is final at A;
 //!   - `JoinImported`, B to A, once B holds E's state.
 //!
@@ -40,7 +41,7 @@ use std::time::Duration;
 use pe_net::lifecycle::{CloseCode, Refusal};
 use pe_net_crypto::identity::{Invite, Pin, Reply};
 use pe_seams::agree::CutRef;
-use pe_seams::{Admit, Agreement, Hash, HostTime, LineId, MemberKey, SubmitError};
+use pe_seams::{Admit, Agreement, Frame, Hash, HostTime, LineId, MemberKey, SubmitError};
 
 use crate::genesis::Role;
 use crate::leave::{capitalized, player};
@@ -49,6 +50,11 @@ use crate::world::DEV_MEMBER;
 /// How long a join may take one step (app.md 4): its steps are the `Admit`, `JoinStart` sent, `JoinImported` and the
 /// new epoch's first final cut, so the fetch and the catch-up each get a whole `T_join`.
 pub const T_JOIN: Duration = Duration::from_secs(30);
+
+/// How long an `Admit` waits for awaited members before anyone is told ([`Inviter::awaits_members`]): longer than a
+/// live member needs to be counted at the stamp (the stamp's lead, up to 3 s, plus a round trip), and well under
+/// `T_join` / 3, so a joiner is told before its own wait runs out. A `T_join` under 15 s takes `T_join` / 3 instead.
+pub const WAIT_TOLD_AFTER: Duration = Duration::from_secs(5);
 
 /// How long the inviter holds a join request it hasn't decided, from a key that may be the next reply's. pe-net closes
 /// such a connection at `T_welcome` (10 s, code 8), which the joiner waits through, and the inviter's own dial carries
@@ -151,6 +157,7 @@ const K_SCRIPTS: u8 = 5;
 const K_BUILDING: u8 = 6;
 const K_CANT_BUILD: u8 = 7;
 const K_BUSY: u8 = 8;
+const K_WAITING: u8 = 9;
 
 /// One script version a joiner builds before it is admitted (app.md 4): its version V (the archive's hash), the
 /// module the session agreed on for it, how the consoles name it, and its source archive.
@@ -184,6 +191,9 @@ pub enum AppMsg {
     JoinCantBuild { label: String, reason: String },
     /// A to B: another joiner holds the join slot; B asks again with `JoinReady` after a backoff ([`BUSY_BACKOFF`]).
     JoinBusy,
+    /// A to B: B's `Admit` waits for these members, which A can't yet count as having sent everything they stamped
+    /// before B was ready (v0.1.3's join guard, [`Inviter::awaits_members`]). B waits `T_join` again from each one.
+    JoinWaiting(Vec<MemberKey>),
 }
 
 /// How long a joiner waits after each `JoinBusy` before its next `JoinReady`: 1, 2, 4, then 8 s each time after.
@@ -226,6 +236,13 @@ impl AppMsg {
                 b.extend_from_slice(reason.as_bytes());
             }
             AppMsg::JoinBusy => b.push(K_BUSY),
+            AppMsg::JoinWaiting(ms) => {
+                b.push(K_WAITING);
+                b.push(u8::try_from(ms.len()).unwrap_or(u8::MAX));
+                for m in ms.iter().take(usize::from(u8::MAX)) {
+                    b.extend_from_slice(&m.0);
+                }
+            }
         }
         b
     }
@@ -239,8 +256,9 @@ impl AppMsg {
             Some((&K_START, rest)) => decode_start_msg(rest),
             Some((&K_IMPORTED, [])) => Some(AppMsg::JoinImported),
             Some((&K_BUSY, [])) => Some(AppMsg::JoinBusy),
+            Some((&K_WAITING, rest)) => decode_waiting(rest),
             Some((&K_SCRIPT, rest)) => decode_script(rest),
-            Some((&K_SCRIPTS, n)) => Some(AppMsg::JoinScripts(u32::from_le_bytes(n.try_into().ok()?))),
+            Some((&K_SCRIPTS, n)) => <[u8; 4]>::try_from(n).ok().map(|n| AppMsg::JoinScripts(u32::from_le_bytes(n))),
             Some((&K_BUILDING, n)) if n.len() == 8 => Some(AppMsg::JoinBuilding {
                 done: u32::from_le_bytes(n[..4].try_into().ok()?),
                 total: u32::from_le_bytes(n[4..].try_into().ok()?),
@@ -261,6 +279,15 @@ fn decode_start_msg(rest: &[u8]) -> Option<AppMsg> {
     let keys = rest.get(..n.checked_mul(32)?)?;
     let ended = keys.as_chunks::<32>().0.iter().map(|k| MemberKey(*k)).collect();
     Some(AppMsg::JoinStart { start: rest[n * 32..].to_vec(), ended })
+}
+
+/// `JoinWaiting`'s body: the count (one byte), then exactly that many keys.
+fn decode_waiting(rest: &[u8]) -> Option<AppMsg> {
+    let (&n, keys) = rest.split_first()?;
+    if keys.len() != usize::from(n) * 32 {
+        return None;
+    }
+    Some(AppMsg::JoinWaiting(keys.as_chunks::<32>().0.iter().map(|k| MemberKey(*k)).collect()))
 }
 
 /// A label of at most 255 bytes, its length first (cut at a character boundary).
@@ -402,6 +429,14 @@ struct Join {
     /// Its link came up here (pe-net's `LinkUp`). Only such a link's close fails the join ([`Inviter::on_link_down`]):
     /// a dial pe-net closed before it came up isn't the joiner's link.
     up: bool,
+    /// The frame at which its `Admit` was first ready to go: the members it waits for are counted there
+    /// ([`Inviter::awaits_members`]).
+    ready_frame: Option<Frame>,
+    /// When its `Admit` started waiting for the members awaited at `ready_frame`.
+    wait_since: Option<HostTime>,
+    /// The members its `Admit` waits for, as last seen past [`WAIT_TOLD_AFTER`], and when the joiner was last told.
+    waiting_told: Vec<MemberKey>,
+    waiting_sent: Option<HostTime>,
 }
 
 impl Join {
@@ -424,6 +459,10 @@ impl Join {
             by_address: false,
             awaiting_since: None,
             up: false,
+            ready_frame: None,
+            wait_since: None,
+            waiting_told: Vec::new(),
+            waiting_sent: None,
         }
     }
 }
@@ -731,6 +770,58 @@ impl Inviter {
         if self.awaiting_told != Some(j.key) {
             self.awaiting_told = Some(j.key);
             self.notices.push(rejoining(j.key));
+        }
+        true
+    }
+
+    /// Whether the `Admit` waiting must wait for other members (v0.1.3's join guard; the user's U3 (b), 11-30): v0.1.3
+    /// carries no entry of the old epoch past its end, so the `Admit` goes only once this machine can count every
+    /// member as having sent all it stamped before `frame`, the frame it is first asked at (the tick's stamp, pinned).
+    /// `awaited` names the members it can't yet (S3 v1.23 `Agreement::awaited`).
+    ///
+    /// - Live members are awaited too, for about the stamp's lead plus a round trip, so for [`WAIT_TOLD_AFTER`] the
+    ///   wait is silent (@fable-reviewer's M1). Past it the console says whom it waits for, and again when a member
+    ///   joins the list (not when one leaves it, @engine-architect's L1), and the joiner hears the list every
+    ///   `T_join` / 3 ([`AppMsg::JoinWaiting`]), which keeps it waiting.
+    /// - A silent member holds the join for as long as it stays silent: the join's clock doesn't run meanwhile (a known
+    ///   limit the user accepted for v0.1.3; M2's frame signatures remove the guard).
+    /// - A wait that lasted past `WAIT_TOLD_AFTER` is taken again from `frame` once it clears, since another member may
+    ///   have gone silent after the pinned frame meanwhile (@fable-reviewer's L1).
+    pub fn awaits_members(&mut self, frame: Frame, awaited: impl Fn(Frame) -> Vec<MemberKey>, now: HostTime) -> bool {
+        let Some(j) = &mut self.join else { return false };
+        if self.entry.is_none() {
+            return false;
+        }
+        let (key, me) = (j.key, self.me);
+        let list = |f: Frame| -> Vec<MemberKey> { awaited(f).into_iter().filter(|m| *m != key && *m != me).collect() };
+        let at = *j.ready_frame.get_or_insert(frame);
+        let mut waits = list(at);
+        // A T_join under 15 s shortens the grace to T_join / 3, so the joiner is told before its own wait runs out
+        // (@fable-reviewer's nit on a43667c26).
+        let every = self.t_join.load(Ordering::Relaxed) / 3;
+        let grace = u64::try_from(WAIT_TOLD_AFTER.as_nanos()).unwrap_or(u64::MAX).min(every);
+        let waited = |since: HostTime| u64::try_from(now.0.saturating_sub(since.0)).unwrap_or(0);
+        if waits.is_empty() && j.wait_since.is_some_and(|t| waited(t) >= grace) {
+            j.ready_frame = Some(frame);
+            j.wait_since = None;
+            waits = list(frame);
+        }
+        if waits.is_empty() {
+            return false;
+        }
+        let since = *j.wait_since.get_or_insert(now);
+        j.since = now;
+        if waited(since) < grace {
+            return true;
+        }
+        if waits.iter().any(|m| !j.waiting_told.contains(m)) {
+            self.notices.push(waiting_for(key, &waits));
+            j.waiting_sent = None;
+        }
+        j.waiting_told = waits.clone();
+        if j.waiting_sent.is_none_or(|t| waited(t) >= every) {
+            j.waiting_sent = Some(now);
+            self.acts.push(Act::Send(key, AppMsg::JoinWaiting(waits)));
         }
         true
     }
@@ -1318,6 +1409,19 @@ pub fn rejoining(m: MemberKey) -> String {
     format!("{} is rejoining…", capitalized(player(m)))
 }
 
+/// The inviter's console, while `m`'s `Admit` waits for members it hasn't heard enough from (v0.1.3's join guard).
+pub fn waiting_for(m: MemberKey, waits: &[MemberKey]) -> String {
+    let names: Vec<String> = waits.iter().map(|w| player(*w)).collect();
+    format!("{} is joining; waiting for {}…", capitalized(player(m)), names.join(", "))
+}
+
+/// The joiner's console, while its `Admit` waits for members `ms` ([`AppMsg::JoinWaiting`]). After its ready the
+/// join can't be cancelled, so the line says how to stop waiting (@fable-reviewer's L2).
+pub fn joiner_waiting_for(ms: &[MemberKey]) -> String {
+    let names: Vec<String> = ms.iter().map(|m| player(*m)).collect();
+    format!("Waiting for {} to be heard from before joining (quit to stop waiting)…", names.join(", "))
+}
+
 /// The inviter's console, when a join fails before its `Admit`: nothing is lost.
 pub fn couldnt_join(m: MemberKey, why: &str) -> String {
     format!("{} couldn't join: {why}.", capitalized(player(m)))
@@ -1392,6 +1496,26 @@ pub fn left_mid_join(m: MemberKey) -> String {
     format!("{} left before their join finished; you can invite someone else.", capitalized(player(m)))
 }
 
+/// Tests only: an inviter on `me` whose join of `joiner` holds the slot with its `Admit` ready to go (sim.rs's join
+/// guard row drives it as [`crate::net::MemberHook`] does).
+#[cfg(test)]
+pub(crate) fn ready_inviter_for_tests(me: MemberKey, line: LineId, joiner: MemberKey, now: HostTime) -> Inviter {
+    let invite = Invite {
+        id: [4; 8],
+        key: me.0,
+        expiry_unix_s: crate::net::unix_now() + 600,
+        addrs: vec!["127.0.0.1:1".parse().expect("an address")],
+        pin: None,
+    };
+    let (_, replies) = std::sync::mpsc::channel();
+    let mut inv = Inviter::new(me, line, invite, replies, T_JOIN);
+    let mut j = Join::new(joiner, Role::Joiner.perms(), None, now);
+    j.step = Step::Ready;
+    inv.join = Some(j);
+    inv.entry = Some(Admit::new(joiner, Role::Joiner.perms()).encode().to_vec());
+    inv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,13 +1539,19 @@ mod tests {
             AppMsg::JoinBuilding { done: 1, total: 2 },
             AppMsg::JoinCantBuild { label: "a1b2c3d4".into(), reason: "Compile".into() },
             AppMsg::JoinBusy,
+            AppMsg::JoinWaiting(vec![B]),
+            AppMsg::JoinWaiting(vec![A, B]),
+            AppMsg::JoinWaiting(Vec::new()),
         ] {
             let bytes = m.encode();
             assert_eq!(AppMsg::decode(&bytes), Some(Some(m.clone())));
             // pe-agree's wire tags are single bytes from 1: the tag's first byte is none of them.
             assert!(pe_agree::codec::decode(&bytes).is_err(), "pe-agree reads {m:?}");
         }
-        assert_eq!(AppMsg::decode(b"pe.app/\x09"), Some(None), "the tag, then no message this build knows");
+        assert_eq!(AppMsg::decode(b"pe.app/\x0a"), Some(None), "the tag, then no message this build knows");
+        assert_eq!(AppMsg::decode(b"pe.app/\x09\x01short"), Some(None), "a JoinWaiting whose key isn't 32 bytes");
+        assert_eq!(AppMsg::decode(b"pe.app/\x09"), Some(None), "a JoinWaiting without its count");
+        assert_eq!(AppMsg::decode(b"pe.app/\x05\x01\x00"), Some(None), "a JoinScripts count cut short");
         assert_eq!(AppMsg::decode(b"pe.app/\x02\x05\x00"), Some(None), "a start naming more keys than it carries");
         assert_eq!(AppMsg::decode(b"pe.app/\x08x"), Some(None), "JoinBusy carries nothing");
         assert_eq!(AppMsg::decode(b"pe.app/\x01x"), Some(None), "JoinReady carries nothing");
@@ -2230,6 +2360,91 @@ mod tests {
             "{acts:?}"
         );
         assert_ne!(inv.invite().id, first, "renewed");
+    }
+
+    /// P2-6' (v0.1.3's join guard, the user's U3 (b)): B's `Admit` waits while agreement awaits a member at the frame
+    /// it was first ready at (pinned there), with no limit on the join's clock. For `WAIT_TOLD_AFTER` nobody is told
+    /// (a live member is awaited that long at most, @fable-reviewer's M1); then the console says whom it waits for,
+    /// again only when a member joins the list (@engine-architect's L1), and B hears the list every `T_join` / 3. A long
+    /// wait that clears is taken again from the present frame, which catches D, silent after the pin (fable's L1);
+    /// once nobody is awaited there, or only this machine and B are named, the `Admit` goes.
+    #[test]
+    fn an_admit_waits_quietly_then_says_whom_for_and_goes_once_nobody_is_awaited() {
+        use std::cell::{Cell, RefCell};
+        let (c, d) = (MemberKey([0x0c; 32]), MemberKey([0x0d; 32]));
+        let at = AgreeAt { members: vec![A, c, d], epoch: 1, final_height: 1, final_cut: None };
+        let (mut inv, _) = inviter();
+        let t_join = T_JOIN.as_nanos() as i64;
+        let id = inv.invite().id;
+        assert!(inv.on_join_request(B, &id, None, &[A, c, d], 1, T0));
+        slotted(&mut inv, B, Step::Ready);
+        inv.entry = Some(vec![1]);
+        let _ = (inv.take_acts(), inv.take_notices());
+        let secs = |s: f64| HostTime(T0.0 + (s * 1e9) as i64);
+        let asked = RefCell::new(Vec::new());
+        let silent = RefCell::new(vec![c]);
+        let late_d = Cell::new(false);
+        let awaited = |f: Frame| {
+            asked.borrow_mut().push(f);
+            if late_d.get() && f >= Frame(200) { vec![d] } else { silent.borrow().clone() }
+        };
+        // Quiet for WAIT_TOLD_AFTER.
+        for t in [0.0, 2.0, 4.9] {
+            assert!(inv.awaits_members(Frame(100 + t as u64), awaited, secs(t)), "held at {t} s");
+        }
+        assert_eq!((inv.take_notices(), inv.take_acts()), (vec![], vec![]), "nobody told within the grace");
+        // Then told, and held for five T_join without its clock failing it.
+        let mut sent = 0;
+        for k in 0..=150 {
+            let t = 5.0 + k as f64;
+            assert!(inv.awaits_members(Frame(300), awaited, secs(t)), "held at {t} s");
+            inv.tick(&at, None, &|| None, secs(t));
+            assert_eq!(inv.join(), Some((B, Step::Ready, false)), "held at {t} s");
+            sent += inv.take_acts().iter().filter(|a| **a == Act::Send(B, AppMsg::JoinWaiting(vec![c]))).count();
+        }
+        assert!(asked.borrow().iter().all(|f| *f == Frame(100)), "always counted at the pinned frame");
+        assert_eq!(inv.take_notices(), vec![waiting_for(B, &[c])], "said once");
+        let every = t_join / 3;
+        assert_eq!(sent as i64, 150_000_000_000 / every + 1, "B hears it every T_join / 3");
+        // D joins the list: said again; D leaves it: not.
+        *silent.borrow_mut() = vec![c, d];
+        assert!(inv.awaits_members(Frame(300), awaited, secs(156.0)));
+        *silent.borrow_mut() = vec![c];
+        assert!(inv.awaits_members(Frame(300), awaited, secs(157.0)));
+        assert_eq!(inv.take_notices(), vec![waiting_for(B, &[c, d])], "said again only when D was added");
+        let acts = inv.take_acts();
+        assert_eq!(acts, vec![Act::Send(B, AppMsg::JoinWaiting(vec![c, d]))], "B told of D at once");
+        // C is heard; D went silent after the pin. The long wait is taken again from the present frame: held for D.
+        silent.borrow_mut().clear();
+        late_d.set(true);
+        assert!(inv.awaits_members(Frame(250), awaited, secs(158.0)), "held for D at the present frame");
+        assert_eq!(asked.borrow().last(), Some(&Frame(250)), "pinned again at the present");
+        // D heard: the Admit goes (this machine and B never count).
+        late_d.set(false);
+        *silent.borrow_mut() = vec![A, B];
+        assert!(!inv.awaits_members(Frame(260), awaited, secs(159.0)), "only A and B named");
+        assert_eq!(inv.take_entry(&[], false, secs(159.0)), Some(vec![1]), "the Admit goes");
+    }
+
+    /// P2-6' (@fable-reviewer's nit on a43667c26): with `T_join` at 9 s the silent grace is `T_join` / 3 (3 s), not
+    /// `WAIT_TOLD_AFTER`, so the joiner is told before its own wait runs out.
+    #[test]
+    fn a_short_t_join_shortens_the_silent_grace_to_a_third_of_it() {
+        let c = MemberKey([0x0c; 32]);
+        let (mut inv, _) = inviter();
+        inv.t_join_handle().store(9_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        let id = inv.invite().id;
+        assert!(inv.on_join_request(B, &id, None, &[A, c], 1, T0));
+        slotted(&mut inv, B, Step::Ready);
+        inv.entry = Some(vec![1]);
+        let _ = (inv.take_acts(), inv.take_notices());
+        let secs = |s: f64| HostTime(T0.0 + (s * 1e9) as i64);
+        assert!(inv.awaits_members(Frame(100), |_| vec![c], secs(0.0)));
+        assert!(inv.awaits_members(Frame(100), |_| vec![c], secs(2.9)));
+        assert_eq!((inv.take_notices(), inv.take_acts()), (vec![], vec![]), "quiet before 3 s");
+        assert!(inv.awaits_members(Frame(100), |_| vec![c], secs(3.0)));
+        assert_eq!(inv.take_notices(), vec![waiting_for(B, &[c])], "said at 3 s");
+        assert_eq!(inv.take_acts(), vec![Act::Send(B, AppMsg::JoinWaiting(vec![c]))], "B told at 3 s");
     }
 
     /// Only B's reply to this invite starts a join, one at a time, and nobody else's hello is taken meanwhile.

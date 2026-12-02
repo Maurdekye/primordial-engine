@@ -349,6 +349,108 @@ fn a_rejoin_before_the_world_follows_is_void_and_the_retry_after_it_admits() {
     }
 }
 
+/// P2-6' (@engine-architect's Low on a43667c26): member 3 signs entries, goes silent and is removed; once its departure
+/// is final it is admitted again under the same key and comes back on a fresh Node that makes no entry. The others still
+/// hold its old chains, and its announcements name none, so those chains count from the announced next-stamp frame:
+/// member 3 isn't awaited a second after a frame, and doesn't hold the horizon at its re-admission. Not a red: it passes
+/// on round 1's rule too, since the rejoiner names its old chain once its first cut is final (its start's final heads
+/// seed it); the empty-announcement rule covers the window before that.
+#[test]
+fn an_idle_member_rejoined_under_the_same_key_is_not_awaited_for_its_old_chains() {
+    let mut s = Sim::new(4, 4127);
+    s.down_from[3] = 1_000;
+    s.run(1_500);
+    let live = [0, 1, 2];
+    for &i in &live {
+        sign(&mut s, i, 3, RemoveReason::Silent);
+    }
+    run_to_members(&mut s, &live, &live, 3_000);
+    s.drive_protocol = true;
+    let end = s.now / MS + 3_000;
+    while live.iter().any(|&i| !Agreement::awaiting_departure(&s.nodes[i]).is_empty()) && s.now / MS < end {
+        let t = s.now / MS + 10;
+        s.run(t);
+    }
+    s.drive_protocol = false;
+    let k = s.keys.key(3);
+    let p = present(&s);
+    let e = s.builders[0].next_unsigned(Class::Protocol, p, crate::node::Admit::new(k, 3).encode());
+    let e = s.nodes[0].submit(e).expect("own Admit refused");
+    s.submitted[0].push(e.id());
+    s.submitted_at[0].push(p);
+    let epoch = s.nodes[0].epoch();
+    for &i in &live {
+        s.run_to_epoch(i, epoch + 1, 3_000);
+    }
+    s.join(3, 0, &live, None);
+    s.down_from[3] = i64::MAX;
+    s.every_ms[3] = 0;
+    let joined = s.submitted[3].len();
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let at = Frame(present_frame(&s));
+    s.run(t + 4_000);
+    assert_eq!(s.submitted[3].len(), joined, "member 3 made no entry since it came back");
+    for &i in &live {
+        assert!(s.nodes[i].members().contains(&k), "member {i} has 3 back");
+        let h = s.nodes[i].horizon().expect("a horizon");
+        eprintln!("member {i}: awaited at {at:?}: {:?}; horizon {h:?}", s.nodes[i].awaited(at));
+        assert_eq!(s.nodes[i].awaited(at), Vec::<MemberKey>::new(), "member {i} at {at:?}");
+        assert!(h >= at, "member {i}'s horizon {h:?} below {at:?}");
+    }
+}
+
+/// P2-6' (follow-up to @engine-architect's Low on a43667c26): member 3 lives five times under one key, signing entries
+/// in the first four, so the others hold more of its old chains than an announcement names (`MAX_ANN_CHAINS`, 4). In its
+/// fifth life it makes no entry: it still isn't awaited a second after a frame, and the horizon passes that frame.
+#[test]
+fn a_member_back_five_times_under_one_key_is_not_awaited_for_any_old_chain() {
+    let mut s = Sim::new(4, 4129);
+    let live = [0, 1, 2];
+    let k = s.keys.key(3);
+    for life in 0..5 {
+        s.down_from[3] = s.now / MS + 1_000;
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        for &i in &live {
+            sign(&mut s, i, 3, RemoveReason::Silent);
+        }
+        run_to_members(&mut s, &live, &live, 3_000);
+        s.drive_protocol = true;
+        let end = s.now / MS + 3_000;
+        while live.iter().any(|&i| !Agreement::awaiting_departure(&s.nodes[i]).is_empty()) && s.now / MS < end {
+            let t = s.now / MS + 10;
+            s.run(t);
+        }
+        s.drive_protocol = false;
+        let p = present(&s);
+        let e = s.builders[0].next_unsigned(Class::Protocol, p, crate::node::Admit::new(k, 3).encode());
+        let e = s.nodes[0].submit(e).expect("own Admit refused");
+        s.submitted[0].push(e.id());
+        s.submitted_at[0].push(p);
+        let epoch = s.nodes[0].epoch();
+        for &i in &live {
+            s.run_to_epoch(i, epoch + 1, 3_000);
+        }
+        s.join(3, 0, &live, None);
+        s.down_from[3] = i64::MAX;
+        s.every_ms[3] = if life < 4 { 50 } else { 0 };
+    }
+    let joined = s.submitted[3].len();
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let at = Frame(present_frame(&s));
+    s.run(t + 4_000);
+    assert_eq!(s.submitted[3].len(), joined, "member 3 made no entry in its fifth life");
+    for &i in &live {
+        assert!(s.nodes[i].members().contains(&k), "member {i} has 3 back");
+        let h = s.nodes[i].horizon().expect("a horizon");
+        eprintln!("member {i}: awaited at {at:?}: {:?}; horizon {h:?}", s.nodes[i].awaited(at));
+        assert_eq!(s.nodes[i].awaited(at), Vec::<MemberKey>::new(), "member {i} at {at:?}");
+        assert!(h >= at, "member {i}'s horizon {h:?} below {at:?}");
+    }
+}
+
 #[test]
 fn a_member_admitted_after_the_drop_offers_the_departure_too() {
     // @chunks-reviewer's Low 1 on 544655cf: 3 is removed by silence (votes by hand, the driver off, so no `Departed`

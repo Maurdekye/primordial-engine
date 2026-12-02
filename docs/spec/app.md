@@ -656,6 +656,23 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
     sent, `JoinImported` (a pe-app message on the Protocol lane that B sends when pe-diverge reports `Joined`) and
     that first final cut. Each starts the time again, so the fetch and the catch-up each get a whole `T_join`.
 
+  **A join waits for a silent member** (v0.1.3's join guard, P2-6'; the user's U3 (b), 11-30: "skip it, join waits
+  for silent member"). v0.1.3 carries no old-epoch entry past an epoch's end, so A writes B's `Admit` only once
+  agreement awaits nobody at the frame B was first ready at (S3 v1.23 `awaited`, agreement.md 8): every member's
+  entries stamped before it are held at A. The frame is the tick's stamp, which runs ahead of the present by the
+  stamp's lead, so an ordinary join now waits about the lead (up to 3 s) plus a round trip for live members. For
+  `WAIT_TOLD_AFTER` (5 s, or `T_join` / 3 if that is shorter) the wait is silent; past it A's console says "Player b
+  is joining; waiting for player c…" (again when a member joins that list, not when one leaves it), and A sends B `JoinWaiting` with the list every
+  `T_join` / 3, which restarts B's wait for the start record and has B say "Waiting for player c to be heard from
+  before joining (quit to stop waiting)…": after `JoinReady` the join can't be cancelled, only the app quit. The
+  `Admit` waits with no limit on the join's clock. A wait that lasted past the grace is taken again from the present
+  stamp once it clears, so a member that went silent after the first frame holds it too. A member that stays silent
+  holds the join for as long as it does: a known limit the user accepted for v0.1.3 testing ("we probably wont be running many 3 player tests, and if we do theyll likely join all at once at
+  the start"); M2's frame signatures remove the guard [V: crate::join's
+  `an_admit_waits_quietly_then_says_whom_for_and_goes_once_nobody_is_awaited`; crate::sim's
+  `a_join_into_a_live_session_goes_within_the_grace_and_says_nothing` and
+  `a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back`, three members with real nodes].
+
   A's console then says "<player> couldn't join. This session can't confirm changes any more: start a new one." If
   the cut becomes final after all, it says "<player> joined after all; changes are confirmed again." [V: pe-app's
   `a_join_held_past_t_join_fails_and_joins_after_all_once_the_cut_is_final`.] A join that fails before its `Admit`

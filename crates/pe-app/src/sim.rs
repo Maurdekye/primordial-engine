@@ -904,6 +904,12 @@ pub trait WorldFacts {
     fn admins(&self) -> Option<Vec<MemberKey>> {
         Some(self.access().1)
     }
+
+    /// The stamp an entry the hook hands over this tick would carry ([`NetHook::take_entry`]); `None` when not asked
+    /// for one.
+    fn stamp(&self) -> Option<Frame> {
+        None
+    }
 }
 
 /// The replica's present world, as the hook asks it: pe-world's snapshot, read only when asked.
@@ -952,7 +958,9 @@ impl WorldFacts for ReplicaFacts<'_> {
 
 /// The `Admit`'s facts: the replica's, and whether this member's own script commit is stamped ahead of what the
 /// replica has stepped, so the check that the world holds no scripts can't miss it (app.md 4).
-struct AdmitFacts<'a>(ReplicaFacts<'a>, bool);
+/// The world as [`NetHook::take_entry`] asks it: whether a script commit of this member's is unstepped, and the
+/// frame's stamp.
+struct AdmitFacts<'a>(ReplicaFacts<'a>, bool, Frame);
 
 impl WorldFacts for AdmitFacts<'_> {
     fn holds_scripts(&self) -> bool {
@@ -969,6 +977,10 @@ impl WorldFacts for AdmitFacts<'_> {
 
     fn verified_cut(&self) -> Option<CutRef> {
         self.0.verified_cut()
+    }
+
+    fn stamp(&self) -> Option<Frame> {
+        Some(self.2)
     }
 }
 
@@ -2474,7 +2486,7 @@ impl Sim {
         if !leaving
             && let (Some(hook), Some(l)) = (&mut self.net_hook, &mut self.local)
             && let Some(payload) = hook.take_entry(
-                &AdmitFacts(ReplicaFacts(&*self.replica, self.diverge.as_ref()), unstepped_script),
+                &AdmitFacts(ReplicaFacts(&*self.replica, self.diverge.as_ref()), unstepped_script, stamp),
                 &*self.agree,
                 now,
             )
@@ -7949,6 +7961,167 @@ pub(crate) mod tests {
         damaged: u64,
         rung_failures: u64,
         voids: usize,
+    }
+
+    /// P2-6' (v0.1.3's join guard, @fable-reviewer's M1/M2 on 7a8443a6c): member 0's inviter, driven as
+    /// [`crate::net::MemberHook`] drives it, with the real `awaited` of member 0's node and each tick's stamp. Its
+    /// joiner is ready from `ready_at`; what the inviter does is recorded until its `Admit` would go.
+    struct GuardHook {
+        inv: crate::join::Inviter,
+        ready_at: HostTime,
+        log: Arc<std::sync::Mutex<GuardLog>>,
+    }
+
+    #[derive(Default)]
+    struct GuardLog {
+        cleared: Option<HostTime>,
+        notices: Vec<(HostTime, String)>,
+        told: Vec<(HostTime, Vec<MemberKey>)>,
+    }
+
+    impl NetHook for GuardHook {
+        fn on_event(&mut self, _: &NetEvent, _: &mut dyn Agreement, _: &dyn WorldFacts) {}
+
+        fn take_entry(&mut self, world: &dyn WorldFacts, agree: &dyn Agreement, now: HostTime) -> Option<Vec<u8>> {
+            let mut log = self.log.lock().expect("the guard's log");
+            if now < self.ready_at || log.cleared.is_some() {
+                return None;
+            }
+            let stamp = world.stamp().expect("take_entry's world names the stamp");
+            let waits = self.inv.awaits_members(stamp, |f| agree.awaited(f), now);
+            log.notices.extend(self.inv.take_notices().into_iter().map(|n| (now, n)));
+            for a in self.inv.take_acts() {
+                if let crate::join::Act::Send(_, crate::join::AppMsg::JoinWaiting(ms)) = a {
+                    log.told.push((now, ms));
+                }
+            }
+            if !waits {
+                log.cleared = Some(now);
+            }
+            None
+        }
+    }
+
+    /// What a [`guard_run`] saw: when the `Admit` would have gone, and what was said meanwhile.
+    #[derive(Debug)]
+    struct GuardSeen {
+        cleared_s: Option<f64>,
+        notices: Vec<(f64, String)>,
+        told: Vec<(f64, Vec<MemberKey>)>,
+        dark_member: MemberKey,
+        joiner: MemberKey,
+    }
+
+    /// Three members of the ball pit on scripted time, 25 ms apart each way, all sweeping their hands; member 2 dark
+    /// both ways over `dark` seconds, if any. Member 0's inviter has a joiner ready from `ready_s` ([`GuardHook`]).
+    fn guard_run(dark: Option<(f64, f64)>, ready_s: f64, secs: f64) -> GuardSeen {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        const LINK_NS: i64 = 25_000_000;
+        let ns = |s: f64| (s * 1e9) as i64;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(14, 4);
+        let k: Vec<MemberKey> = (0..4).map(|i| keys.key(i)).collect();
+        let mut members: Vec<MemberKey> = k[..3].to_vec();
+        members.sort();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        for a in 0..3 {
+            for b in (0..3).filter(|&b| b != a) {
+                hub.delay.lock().expect("the delays").insert((k[a], k[b]), LINK_NS);
+                hub.in_order.lock().expect("the in-order links").insert((k[a], k[b]), 0);
+            }
+        }
+        if let Some(d) = dark {
+            let w = (ns(d.0), ns(d.1));
+            for a in 0..2 {
+                hub.dark.lock().expect("the dark windows").extend([((k[a], k[2]), w), ((k[2], k[a]), w)]);
+            }
+        }
+        let log = Arc::new(std::sync::Mutex::new(GuardLog::default()));
+        let mut sims = Vec::new();
+        for i in 0..3 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            // v0.1.3 runs with the silence tally off (silence_s infinite, genesis::node_config on main 35a908a67):
+            // a silent member is never removed, so the guard holds the join for as long as it stays silent.
+            let mut config = NodeConfig::new(line, members.clone(), genesis);
+            config.silence_s = f64::INFINITY;
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let guard: Option<Box<dyn NetHook>> = (i == 0).then(|| {
+                Box::new(GuardHook {
+                    inv: crate::join::ready_inviter_for_tests(me, line, k[3], HostTime(0)),
+                    ready_at: HostTime(ns(ready_s)),
+                    log: log.clone(),
+                }) as Box<dyn NetHook>
+            });
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot, Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), guard);
+            sims.push(sim);
+        }
+        let frames = (secs * RATE.hz() as f64) as u64;
+        for f in 1..=frames {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for sim in sims.iter_mut() {
+                sim.tick(now);
+            }
+        }
+        let secs_of = |t: HostTime| t.0 as f64 / 1e9;
+        let g = log.lock().expect("the guard's log");
+        GuardSeen {
+            cleared_s: g.cleared.map(secs_of),
+            notices: g.notices.iter().map(|(t, n)| (secs_of(*t), n.clone())).collect(),
+            told: g.told.iter().map(|(t, m)| (secs_of(*t), m.clone())).collect(),
+            dark_member: k[2],
+            joiner: k[3],
+        }
+    }
+
+    /// P2-6' (@fable-reviewer's M1/M2): a join into a live session of three waits less than `WAIT_TOLD_AFTER`, and
+    /// nobody is told anything.
+    #[test]
+    fn a_join_into_a_live_session_goes_within_the_grace_and_says_nothing() {
+        let seen = guard_run(None, 2.0, 9.0);
+        println!("{seen:?}");
+        let grace = crate::join::WAIT_TOLD_AFTER.as_secs_f64();
+        let waited = seen.cleared_s.map(|c| c - 2.0);
+        assert!(waited.is_some_and(|w| w < grace), "the Admit waited {waited:?} s (grace {grace} s)");
+        assert!(seen.notices.is_empty() && seen.told.is_empty(), "{seen:?}");
+    }
+
+    /// P2-6' (@fable-reviewer's M2): member 2 is dark from 3 s to 68 s and the joiner is ready at 5 s, so the `Admit`
+    /// waits past two `T_join`. The console says so once (after the grace), the joiner hears it every `T_join` / 3 or
+    /// sooner the whole time, and the `Admit` goes once member 2's backlog is in.
+    #[test]
+    fn a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back() {
+        let seen = guard_run(Some((3.0, 68.0)), 5.0, 100.0);
+        println!("{seen:?}");
+        let cleared = seen.cleared_s.expect("the Admit went after member 2 came back");
+        assert!(cleared > 68.0 && cleared < 95.0, "the Admit went at {cleared} s (dark until 68 s)");
+        let t_join = crate::join::T_JOIN.as_secs_f64();
+        assert!(cleared - 5.0 > 2.0 * t_join, "held past two T_join");
+        let to_end = |t: f64| t >= cleared - t_join / 3.0 - 0.05;
+        assert!(seen.told.last().is_some_and(|(t, _)| to_end(*t)), "told to the end: {:?}", seen.told);
+        let said = crate::join::waiting_for(seen.joiner, &[seen.dark_member]);
+        let texts: Vec<&String> = seen.notices.iter().map(|(_, n)| n).collect();
+        assert_eq!(texts, vec![&said], "said once: {:?}", seen.notices);
+        let grace = crate::join::WAIT_TOLD_AFTER.as_secs_f64();
+        assert!(seen.notices[0].0 >= 5.0 + grace - 0.05, "told after the grace: {:?}", seen.notices);
+        assert!(
+            !seen.told.is_empty() && seen.told.iter().all(|(_, m)| *m == vec![seen.dark_member]),
+            "{:?}",
+            seen.told
+        );
+        let gaps = seen.told.windows(2).map(|w| w[1].0 - w[0].0);
+        let every = crate::join::T_JOIN.as_secs_f64() / 3.0;
+        assert!(gaps.into_iter().all(|g| g <= every + 0.05), "the joiner told every T_join / 3: {:?}", seen.told);
     }
 
     /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over

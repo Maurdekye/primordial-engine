@@ -907,7 +907,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     the highest stamp its contiguous prefix reaches (through the final head, or the linked head beyond it). A member
     with no chain held counts from its admission frame, or else from the first frame this member knows (the line's
     first cut, or E for a joiner): a member that never inputs (an agent-only seat) holds it low rather than `None`,
-    which would leave the replica no re-runs (@fable-reviewer's Low on 67e61e31b). It never goes back. A chain held
+    which would leave the replica no re-runs (@fable-reviewer's Low on 67e61e31b); once its announcement names no
+    chain at all, it counts from that announcement's next-stamp frame (P2-6'), and so does every chain held for it
+    (all from an earlier membership: an empty list means its Node has signed nothing, and a Node starts only at
+    genesis or behind a new `Admit`; the log keeps a departed author's chains). It never goes back. A chain held
     through the head its author last announced counts from the announcement's next-stamp frame instead, and a chain
     the author announced that isn't held at all counts from its admission; this member's own chains count from its
     own next-stamp frame (P2-3, below).
@@ -937,6 +940,20 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     the rest (speed only, and rare). Tests (node_tests/stamps.rs): an idle author's announcements let the horizon pass its last stamp
     (red: the horizon stays at its last stamp, frame 60 against a present of 240); a lost tail in a stall fills
     within a second (a guard: the stalled view's timeouts carry heads too).
+  - *Awaited members* (`awaited(frame)`, S3 v1.23; v0.1.3 P2-6', the user's U3 (b), 11-30): the present members,
+    this one aside, whose part of the horizon (the lowest over their chains, as above) is below `frame`: this member
+    can't yet count everything they stamped before it as held. A silent member stays awaited at a frame past its last
+    stamp; a live one stops being awaited about a round trip plus an announcement period after a frame, one that has
+    signed nothing too (its announcement names no chain and counts from its next-stamp frame, as an idle author's held
+    chain does; before, it counted from its admission and was awaited for good, @fable-reviewer's M3), and one
+    admitted again under the same key that makes no entry, whose old chains are still held (@engine-architect's Low). v0.1.3 carries
+    no old-epoch entry past an epoch's end (the epoch carry was dropped), so an inviter holds its `Admit` while
+    `awaited` at the frame its joiner was first ready isn't empty (app.md 4, "A join waits for a silent member"). A
+    member that goes silent after the last frame the inviter counted at, before E is final, isn't caught (a long
+    wait is counted again from the present when it clears): a known limit with the wait itself,
+    which the user accepted for v0.1.3 testing; M2's frame signatures remove the guard. Rows (node_tests/stamps.rs): a
+    mute member is awaited past its last stamp and live ones are not; a live member that has signed nothing is not
+    awaited; (node_tests/silence.rs) an idle member rejoined under the same key is not awaited for its old chains.
   - *Retention for the replica's history* (`keep_from(tail)`): entries from the tail on are kept, down to the time
     cap (`keep_s`); the byte limit doesn't trim at or above the tail. Below what is kept, the entry log on disk
     serves them (`entries_spilled`, P2-8, next).
