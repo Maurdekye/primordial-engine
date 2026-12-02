@@ -294,6 +294,9 @@ impl EntrySource for Coalesced<'_> {
     fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
         self.inner.arrived_at(entry)
     }
+    fn held_from(&self) -> Option<Frame> {
+        self.coalesce.held()
+    }
 }
 
 #[cfg(test)]

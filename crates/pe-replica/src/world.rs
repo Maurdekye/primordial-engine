@@ -459,6 +459,12 @@ pub trait WorldModel: Send {
     fn predicted_from(&self) -> Option<Frame> {
         None
     }
+    /// A late hand pose's preview (pe-world's `World::preview_pose`): the rows a step would have left at the start of
+    /// `next` had `entry`, stamped `stamp` below it, been applied at its stamp. True if it wrote anything. The default
+    /// previews nothing.
+    fn preview_pose(&mut self, _stamp: Frame, _next: Frame, _entry: &SignedEntry) -> bool {
+        false
+    }
     /// Whether the live frame about to end is canonical: a rung-1 replay's below its cut, whose root there is the
     /// cut's entries' alone. No prediction activates in such a frame, though its entries are watched as in any live
     /// frame, so a prediction still starts and ends there (C4). Set before each live frame's end. The default never

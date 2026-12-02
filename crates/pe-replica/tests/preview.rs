@@ -1,0 +1,223 @@
+//! A late pose's preview (`ReplicaImpl::preview_late_poses`; pe-app's coalescer,
+//! @ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi): the live state takes the held-back
+//! hand poses as stepping them would have, and from there no live root, keyframe or transfer is a cut's, as under my
+//! own predicted code (C4; @fable-reviewer's condition). A cut that leaves the late poses out roots as on a replica
+//! that never previewed them, and the rollback that steps them makes the live history a cut's again.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pe_replica::mock::MockClock;
+use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{
+    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId, ObjectId,
+    Offset, Pos, Replica, SignedEntry,
+};
+use pe_sim::Transform;
+use pe_world::components::Hand;
+use pe_world::{BlobStore, HandPose, Input, World, perm};
+
+/// Agreement's stand-in, with the coalescer's hold: entries by frame; a change is reported unless held back.
+#[derive(Default)]
+struct Source {
+    entries: BTreeMap<Frame, Vec<SignedEntry>>,
+    changed: Option<Frame>,
+    held: Option<Frame>,
+}
+
+impl Source {
+    fn put(&mut self, e: SignedEntry) -> Frame {
+        let f = e.entry.stamp;
+        let at = self.entries.entry(f).or_default();
+        at.push(e);
+        at.sort_by_key(|e| (e.entry.chain, e.entry.seq));
+        f
+    }
+
+    fn add(&mut self, e: SignedEntry) {
+        let f = self.put(e);
+        self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
+    }
+}
+
+impl EntrySource for Source {
+    fn final_cut(&self) -> Option<&FinalCut> {
+        None
+    }
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(0)
+    }
+    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        self.changed.take()
+    }
+    fn held_from(&self) -> Option<Frame> {
+        self.held
+    }
+}
+
+const K: u64 = 8;
+const HAND: u128 = 0xB_0001;
+const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_234_567_891) };
+
+fn keys() -> TestKeys {
+    TestKeys::new(5, 2)
+}
+
+/// The M1 ball pit with B's hand above the balls.
+fn world() -> World {
+    let keys = keys();
+    let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, 12);
+    world.set_member(keys.key(0), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDIT);
+    let h = ObjectId::from_u128(HAND);
+    world.create(h, None, keys.key(1), pe_world::GENESIS).expect("the hand");
+    world.insert(h, Transform::at(at(0))).expect("its transform");
+    world.insert(h, Hand { owner: keys.key(1), ..Hand::default() }).expect("its row");
+    world
+}
+
+/// B's hand's point at frame `f`: sweeping along x, 1 cm a frame, half a metre up.
+fn at(f: u64) -> Pos {
+    Pos::ORIGIN.checked_add(Offset([-0.3 + 0.01 * f as f64, 0.5, 0.2])).expect("in range")
+}
+
+fn pose(b: &mut EntryBuilder, f: u64) -> SignedEntry {
+    let p = HandPose { pos: at(f), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: false };
+    let i = Input::Hand { hand: ObjectId::from_u128(HAND), poses: vec![p], hold: 2 };
+    b.next(Class::Input, Frame(f), Bytes::from(i.encode()))
+}
+
+fn replica(world: World) -> ReplicaImpl<PeWorld> {
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
+}
+
+/// The cut at `frame` over `entries`: per author, the last entry stamped below it.
+fn cut_at(entries: &[SignedEntry], height: u64, frame: u64) -> Cut {
+    let mut heads: BTreeMap<_, ChainHead> = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.entry.stamp.0 < frame) {
+        let h = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() };
+        if heads.get(&h.chain).is_none_or(|old| old.seq < h.seq) {
+            heads.insert(h.chain, h);
+        }
+    }
+    Cut { at: CutRef { line: LineId::origin(), height, frame: Frame(frame) }, heads: heads.into_values().collect() }
+}
+
+fn hand(r: &ReplicaImpl<PeWorld>) -> Pos {
+    r.world().world().store().world_transform(ObjectId::from_u128(HAND)).expect("the hand").pos
+}
+
+/// B streams a pose a frame. Its poses for frames 26 to 30 arrive late, at frame 33, and stay held back while both
+/// step on to 41: `set` previews them (its live state from 34 has them) and `plain` doesn't. The cut at 40, above the
+/// preview, leaves them out (B's head is its pose at 25), so its entries are exactly what both live histories stepped,
+/// and its root must be a plain replay's: without the guard `set` takes its live root there, which holds the preview.
+/// Then the hold lets go at the final cut's frame, as the coalescer raises a hold that finality passed (coalesce.rs,
+/// `clamped`): `set` rolls back to the floor's state, which `move_floor` took from the cut's root and not from its live
+/// keyframe, so its live history is a cut's once more, and the cut at 48 with every entry roots as `plain`'s.
+#[test]
+fn a_cut_that_leaves_a_previewed_late_pose_out_roots_as_a_plain_replay() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let (mut set, mut plain) = (replica(world()), replica(world()));
+    let (mut s_set, mut s_plain) = (Source::default(), Source::default());
+    let mut on_time = Vec::new();
+    for f in 1..=33u64 {
+        if f < 26 {
+            let e = pose(&mut b, f);
+            s_set.add(e.clone());
+            s_plain.add(e.clone());
+            on_time.push(e);
+        }
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+    }
+    let late: Vec<SignedEntry> = (26..=30).map(|f| pose(&mut b, f)).collect();
+    for e in &late {
+        s_set.put(e.clone());
+        s_plain.put(e.clone());
+    }
+    s_set.held = Some(Frame(26));
+    for f in 34..=41 {
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+    }
+    let (previewed, from) = set.previewed_poses();
+    assert!(previewed > 0 && from.is_some(), "the late poses were previewed: {previewed}, from {from:?}");
+    assert_ne!(hand(&set), hand(&plain), "the preview moved the hand");
+
+    let cut = cut_at(&on_time, 1, 40);
+    let mine = set.root_at_cut(&cut, &mut s_set).expect("set's root");
+    let theirs = plain.root_at_cut(&cut, &mut s_plain).expect("plain's root");
+    assert_eq!(mine, theirs, "a cut without the late poses roots as a plain replay");
+    let fin = FinalCut { cut: cut.clone(), root: theirs, voters: vec![] };
+    assert!(matches!(set.finalize(&fin, &mut s_set), Finalized::Agreed));
+    assert!(matches!(plain.finalize(&fin, &mut s_plain), Finalized::Agreed));
+
+    // The hold lets go, raised to the final cut's frame.
+    s_set.held = None;
+    s_set.changed = Some(Frame(40));
+    s_plain.changed = Some(Frame(40));
+    for f in 42..=49 {
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+    }
+    assert_eq!(set.previewed_poses().1, None, "the rollback that stepped them ended the preview");
+    assert_eq!(hand(&set), hand(&plain));
+    let all: Vec<SignedEntry> = on_time.iter().chain(&late).cloned().collect();
+    let cut = cut_at(&all, 2, 48);
+    let mine: Hash = set.root_at_cut(&cut, &mut s_set).expect("set's root");
+    assert_eq!(mine, plain.root_at_cut(&cut, &mut s_plain).expect("plain's root"), "the cut with every entry");
+}
+
+/// The common case: the hold lets go before finality passes it. `set` rolls back from below the preview's first frame
+/// and steps the late poses, as `plain` does when it hears of them, and both live histories and roots are the same.
+#[test]
+fn the_rollback_that_steps_the_previewed_poses_ends_the_preview() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let (mut set, mut plain) = (replica(world()), replica(world()));
+    let (mut s_set, mut s_plain) = (Source::default(), Source::default());
+    let mut all = Vec::new();
+    for f in 1..=33u64 {
+        if f < 26 {
+            let e = pose(&mut b, f);
+            s_set.add(e.clone());
+            s_plain.add(e.clone());
+            all.push(e);
+        }
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+    }
+    for f in 26..=30 {
+        let e = pose(&mut b, f);
+        s_set.put(e.clone());
+        s_plain.add(e.clone());
+        all.push(e);
+    }
+    s_set.held = Some(Frame(26));
+    for f in 34..=37 {
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+        assert_eq!(hand(&set), hand(&plain), "the preview at {f} is where stepping put the hand");
+    }
+    assert!(set.previewed_poses().1.is_some());
+    s_set.held = None;
+    s_set.changed = Some(Frame(26));
+    for f in 38..=41 {
+        set.advance(Frame(f), &mut s_set);
+        plain.advance(Frame(f), &mut s_plain);
+    }
+    assert_eq!(set.previewed_poses().1, None, "the rollback ended the preview");
+    let cut = cut_at(&all, 1, 40);
+    let mine = set.root_at_cut(&cut, &mut s_set).expect("set's root");
+    assert_eq!(mine, plain.root_at_cut(&cut, &mut s_plain).expect("plain's root"));
+}

@@ -263,6 +263,9 @@ struct Key<S> {
     /// cut's vote (E3), so its rows were never written. `None` once a root wrote them. A step from here that finds
     /// the world scripted writes them first (`catch_up_rows`).
     stale: Option<Frame>,
+    /// Saved from a live state a late pose's preview wrote ([`ReplicaImpl::preview_late_poses`]): no cut's state, and
+    /// restoring it keeps the live history marked.
+    set: bool,
 }
 
 /// What [`ReplicaImpl::step`]'s three parts carry between them for one frame ([`ReplicaImpl::begin_frame`],
@@ -609,6 +612,13 @@ pub struct ReplicaImpl<W: WorldModel> {
     live_transfers: BTreeMap<Frame, Taken<W::Saved>>,
     /// The newest grid frame whose `BodyState` rows the world model lacks, as [`Key::stale`] (E3).
     stale_rows: Option<Frame>,
+    /// The first frame whose live state a late pose's preview wrote ([`Self::preview_late_poses`]; pe-app's coalescer,
+    /// @ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi): from there up the live history is
+    /// no cut's, as under my own predicted code (C4), until a rollback, swap or import replaces it from a state that
+    /// never had the preview.
+    set_from: Option<Frame>,
+    /// Advances that previewed a late pose ([`Self::preview_late_poses`]).
+    previewed: u64,
     /// The last `take_root`'s parts, with a probe (crate::costs): the physics rows and transfer, the write into the
     /// world model with its tree cache refresh, and the root's hash.
     root_split: [u64; 3],
@@ -992,6 +1002,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             live: BTreeMap::new(),
             live_transfers: BTreeMap::new(),
             stale_rows: None,
+            set_from: None,
+            previewed: 0,
             root_split: [0; 3],
             taken: None,
             stepped: BTreeMap::new(),
@@ -1222,7 +1234,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let every = self.config.kept.every.max(1);
         let tail = self.tail();
         for (k, key) in dropped {
-            if k < tail || self.preview_at_or_below(k) || key.stale.is_some() {
+            if k < tail || self.preview_at_or_below(k) || key.stale.is_some() || key.set {
                 continue;
             }
             let slot = Frame(k.0 / every * every)..Frame(k.0 / every * every + every);
@@ -1594,6 +1606,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.frame = t;
         self.stale_rows = None;
+        self.set_from = None;
         let root = self.take_root();
         if root != swap.root {
             put_back(self, backup);
@@ -1990,7 +2003,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// set without the late entry. So `set` must be the vector of what a step would apply below `k`, not of what the
     /// source holds there (@engine-architect).
     pub fn valid_base(&self, k: Frame, set: &Vector) -> bool {
-        let live = |key: Option<&Key<W::Saved>>| !self.preview_at_or_below(k) && key.is_some_and(|s| s.vector == *set);
+        let live = |key: Option<&Key<W::Saved>>| {
+            !self.preview_at_or_below(k) && key.is_some_and(|s| !s.set && s.vector == *set)
+        };
         live(self.ring.get(k))
             || live(self.derived.get(&k))
             || self.kept.get(&k).is_some_and(|s| s.vector == *set)
@@ -2195,6 +2210,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The domain this replica's physics is (S7 row 4b's staged switch).
     pub(crate) fn domain(&self) -> DomainId {
         self.domain
+    }
+
+    /// Advances that previewed a late pose the coalescer held back ([`Self::preview_late_poses`]), and the first frame
+    /// the live history's preview runs from, if it still does.
+    pub fn previewed_poses(&self) -> (u64, Option<Frame>) {
+        (self.previewed, self.set_from)
     }
 
     /// The frame this replica steps next (S7 row 4b's off-loop copy).
@@ -3410,7 +3431,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         match self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting) {
             Ok((image, _)) => {
                 let stale = self.stale_rows;
-                let key = Key { world: self.world.save(), vector: self.vector.clone(), image: Arc::new(image), stale };
+                let key = Key {
+                    world: self.world.save(),
+                    vector: self.vector.clone(),
+                    image: Arc::new(image),
+                    stale,
+                    set: self.set_from.is_some(),
+                };
                 self.ring.insert(at, key);
                 if let Some(on) = stale {
                     self.ring.depend(at, on);
@@ -3472,6 +3499,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         world.restore(&key.world);
         let (stale, vector) = (key.stale, key.vector.clone());
+        if !key.set {
+            self.set_from = None;
+        }
         self.frame = k;
         self.stale_rows = stale;
         self.vector = vector;
@@ -3503,6 +3533,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             vector: h.vector.clone(),
             image: h.image.clone(),
             stale: None,
+            set: false,
         }) else {
             return false;
         };
@@ -3749,10 +3780,51 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Ok(root)
     }
 
+    /// The late poses pe-app's coalescer holds back from `held` (coalesce.rs, [`EntrySource::held_from`]), previewed on
+    /// the live state: each `Hand` or `BodyHand` entry at a frame from `held` below the next one that the live history
+    /// did not step is written as stepping it at its stamp would have left its hand ([`WorldModel::preview_pose`]), in
+    /// apply order. So the hand everyone sees moves on between coalesced rollbacks, instead of standing at its last
+    /// stepped pose while its body coasts on and snaps back (@ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi;
+    /// ruling @coordinator-opus, conditions @fable-reviewer). Its body follows from the row, as `drive` moves it: no
+    /// physics write.
+    ///
+    /// The live state is then no step's of its entries: from the frame it was written at, no live root, live keyframe
+    /// or live transfer is a cut's ([`Self::preview_at_or_below`], as for my own predicted code, C4), until the
+    /// rollback that steps the entries replaces it from a key below that frame, or from the floor's ([`Self::advance`]).
+    fn preview_late_poses(&mut self, held: Frame, source: &dyn EntrySource) {
+        let next = self.frame;
+        let from = held.max(self.floor_frame());
+        let mut wrote = false;
+        for f in from.0..next.0 {
+            let f = Frame(f);
+            let Some(all) = source.entries_at(f) else { continue };
+            let stepped = self.stepped.get(&f);
+            for e in apply_order(all, W::phase) {
+                if stepped.is_some_and(|ids| ids.contains(&e.id())) {
+                    continue;
+                }
+                wrote |= self.world.preview_pose(f, next, e);
+            }
+        }
+        if wrote {
+            self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
+            self.previewed += 1;
+        }
+    }
+
     /// Whether the live history ran my own predicted code commit at or below `at` (logic.md 6.2a's option (i)), from
     /// [`WorldModel::predicted_from`]: a re-step never does, so no live root or keyframe from there on is a cut's (C4).
     fn preview_at_or_below(&self, at: Frame) -> bool {
-        self.world.predicted_from().is_some_and(|p| p <= at)
+        self.not_canonical_from().is_some_and(|p| p <= at)
+    }
+
+    /// The first live frame no cut's state is taken from: my own predicted code's (C4), or a late pose's preview's
+    /// ([`Self::preview_late_poses`]), whichever is lower.
+    fn not_canonical_from(&self) -> Option<Frame> {
+        match (self.world.predicted_from(), None::<Frame>) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Where a vote's or finalize's re-step for a cut at `at` starts, given `from`, the first frame whose live entries
@@ -3769,7 +3841,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// `None` if the base's root is not held, which `release` never allows.
     fn start_for(&self, from: Frame, at: Frame, walk: Option<&Walk>) -> Option<Start> {
         let resume = |from: Frame| Some(walk.map_or(Start::Ring(from), |w| self.resume_from(from, at, w)));
-        let Some(p) = self.world.predicted_from().filter(|&p| p <= at) else { return resume(from) };
+        let Some(p) = self.not_canonical_from().filter(|&p| p <= at) else { return resume(from) };
         let base = self.base_frame();
         if base < p {
             return resume(from.min(Frame(p.0 - 1)));
@@ -4009,6 +4081,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 vector: h.vector.clone(),
                 image: h.image.clone(),
                 stale: None,
+                set: false,
             })
         });
         if let Some(key) = key {
@@ -4043,6 +4116,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             vector: h.vector.clone(),
             image: h.image.clone(),
             stale: None,
+            set: false,
         }) else {
             return false;
         };
@@ -4534,7 +4608,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 // A change the running job's copy covers too.
                 self.rerun_change(f, &*source);
             }
-            let to = f.max(self.rollback_floor());
+            // A late pose's preview at or below the change goes with it: from a key below its first frame, or the
+            // floor's, which is a cut's state (`move_floor`), so the live history is a cut's again.
+            let to = match self.set_from {
+                Some(s) if s.0 <= f.0 => Frame(s.0.saturating_sub(1)),
+                _ => f,
+            }
+            .max(self.rollback_floor());
             let t = self.costs.is_some().then(std::time::Instant::now);
             if let Some(k) = (to < self.frame).then(|| self.roll_back(to)).flatten() {
                 if let Some(p) = self.costs.as_deref_mut() {
@@ -4569,6 +4649,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
             }
             self.run(present, &*source, &mut budget, &mut out);
+        }
+        // A late pose the coalescer holds back is previewed on the live state (pe-app's coalescer).
+        if let Some(held) = source.held_from()
+            && self.replay.is_none()
+        {
+            self.preview_late_poses(held, &*source);
         }
         // The ring's policy holds without a finalize too, so memory stays logarithmic in the unconfirmed span.
         let tail = self.tail();
@@ -4811,6 +4897,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // The live history starts again at `Cv`, with exactly the cut's entries below the cut's frame. Everything the
         // ring held after `Cv` belongs to the history being replaced, the floor's keyframe included.
         self.frame = cv_frame;
+        self.set_from = None;
         self.vector = held_vector.clone();
         self.ring.rewind_to(cv_frame);
         self.drop_history_above(cv_frame, false);
@@ -4826,7 +4913,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         // `Cv`'s keyframe is its held snapshot, the state just restored: under my own prediction it could be the live
         // preview's (C4's (c), `move_floor`), which a replay with exactly the cut's entries never starts from.
-        let key = Key { world: held_world, vector: held_vector, image: held_image, stale: None };
+        let key = Key { world: held_world, vector: held_vector, image: held_image, stale: None, set: false };
         self.ring.insert(cv_frame, key);
         self.forget_after(cv_frame);
         self.voted.clear();
@@ -4948,6 +5035,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // outcomes included: entries there that I never applied report none.
         let floor = self.floor_frame();
         self.frame = c;
+        self.set_from = None;
         self.reached = self.reached.max(c);
         self.vector = Vector::based_on(root);
         if let Some(active) = self.reach_restore()
@@ -4957,7 +5045,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         self.ring = Ring::new();
         let image = whole_key(image, &self.physics);
-        let key = Key { world: self.world.save(), vector: self.vector.clone(), image: image.clone(), stale: None };
+        let key = Key {
+            world: self.world.save(),
+            vector: self.vector.clone(),
+            image: image.clone(),
+            stale: None,
+            set: false,
+        };
         self.first = Some((c, key.clone()));
         self.cancel_rerun();
         (self.fold, self.fold_marks) = (None, BTreeMap::new());
@@ -5158,7 +5252,8 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
         // Its vector is based on Cv's root, as an import's is: it never stepped the entries below Cv.
         r.vector = Vector::based_on(*root);
         r.ring = Ring::new();
-        let key = Key { world: r.world.save(), vector: r.vector.clone(), image: image.clone(), stale: None };
+        let key =
+            Key { world: r.world.save(), vector: r.vector.clone(), image: image.clone(), stale: None, set: false };
         r.first = Some((c, key.clone()));
         r.ring.insert(c, key);
         r.ring.pin([c]);

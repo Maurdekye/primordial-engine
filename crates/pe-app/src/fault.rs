@@ -336,6 +336,9 @@ impl WorldModel for FaultWorld {
     fn predicted_from(&self) -> Option<Frame> {
         self.inner.predicted_from()
     }
+    fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &pe_seams::SignedEntry) -> bool {
+        self.inner.preview_pose(stamp, next, entry)
+    }
     fn set_canonical(&mut self, canonical: bool) {
         self.inner.set_canonical(canonical)
     }

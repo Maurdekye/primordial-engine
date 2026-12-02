@@ -322,6 +322,12 @@ pub trait EntrySource {
     fn arrived_at(&self, _entry: &EntryRef) -> Option<HostTime> {
         None
     }
+    /// The lowest frame of a change this source holds back from [`EntrySource::take_changed_from`] for now, if any
+    /// (pe-app's coalescer: a late pose's rollback, let go within its window). The replica previews the late hand poses
+    /// there on its live state, as a prediction only, until the change comes. The default holds nothing back.
+    fn held_from(&self) -> Option<Frame> {
+        None
+    }
 }
 
 /// What one [`Replica::advance`] did.
