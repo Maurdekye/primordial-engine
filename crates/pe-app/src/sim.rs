@@ -348,6 +348,8 @@ pub struct SimStats {
     /// fold's restarts from a tail state with no mark after a swap. Each nonzero one is a bug to report.
     pub rerun_stranded: u64,
     pub rerun_fold_fallbacks: u64,
+    /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): 0 unless a bug.
+    pub rerun_stranded_alone: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes
     /// no rollback line, so these and the log's `voids:` line are its only trace (@diverge-eng, K4's
@@ -1993,6 +1995,7 @@ impl Sim {
         let reruns = self.replica.rerun_status();
         self.stats.rerun_stalls = reruns.stalls;
         (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
+        self.stats.rerun_stranded_alone = reruns.stranded_alone;
         let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
         self.stats.rerun_age_max_ms = self.stats.rerun_age_max_ms.max(age_ms);
         match verdict {
@@ -7789,7 +7792,7 @@ pub(crate) mod tests {
     /// either), the share of ticks past 6 s at which A's view was at the present, both final frames, and the edits B
     /// made.
     /// The run's lead, late voids, current share, final frames and edits, and the most any member's re-run backstop
-    /// counted (`SimStats::rerun_stranded` and `rerun_fold_fallbacks` together; 0 unless a bug).
+    /// counted (`SimStats::rerun_stranded`, `rerun_fold_fallbacks` and `rerun_stranded_alone` together; 0 unless a bug).
     fn a_slow_member_run(lo_ms: i64, hi_ms: i64, stamp_ahead: bool) -> (u64, usize, f64, [u64; 2], u64, u64) {
         use crate::api::{Facts, Ports};
         use pe_agree::{Node, NodeConfig};
@@ -7896,8 +7899,11 @@ pub(crate) mod tests {
         }
         let fin = |i: usize| sims[i].1.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0);
         let lead = sims[1].0.stats().lead;
-        let backstop =
-            (sims.iter()).map(|(sim, _, _)| sim.stats().rerun_stranded + sim.stats().rerun_fold_fallbacks).max();
+        let backstop = (sims.iter())
+            .map(|(sim, _, _)| {
+                sim.stats().rerun_stranded + sim.stats().rerun_fold_fallbacks + sim.stats().rerun_stranded_alone
+            })
+            .max();
         let edits = sims[1].0.stats().edits;
         (lead, late, current as f64 / counted as f64, [fin(0), fin(1)], edits, backstop.unwrap_or(0))
     }
@@ -8176,6 +8182,7 @@ pub(crate) mod tests {
         /// The replica's backstop counts ([`SimStats::rerun_stranded`]): 0 unless a bug.
         stranded: u64,
         fold_fallbacks: u64,
+        stranded_alone: u64,
     }
 
     /// P2-6' (v0.1.3's join guard, @fable-reviewer's M1/M2 on 7a8443a6c): member 0's inviter, driven as
@@ -8412,6 +8419,7 @@ pub(crate) mod tests {
                     voids,
                     stranded: reruns.stranded,
                     fold_fallbacks: reruns.fold_fallbacks,
+                    stranded_alone: reruns.stranded_alone,
                 }
             })
             .collect()
@@ -8437,7 +8445,7 @@ pub(crate) mod tests {
             if (m.diverged, m.rung_failures, m.voids) != (0, 0, 0) || m.damaged > u64::from(i == 2) {
                 out.push(format!("{at}: diverged, failed a rung, voided or damaged"));
             }
-            if (m.stranded, m.fold_fallbacks) != (0, 0) {
+            if (m.stranded, m.fold_fallbacks, m.stranded_alone) != (0, 0, 0) {
                 out.push(format!("{at}: a re-run backstop fired (a stranded cut or a fold fallback)"));
             }
         }
@@ -8464,8 +8472,9 @@ pub(crate) mod tests {
         diverged: u64,
         damaged: u64,
         rung_failures: u64,
-        /// The replica's re-run backstop counts (`SimStats::rerun_stranded`, `rerun_fold_fallbacks`): 0 unless a bug.
-        backstop: [u64; 2],
+        /// The replica's re-run backstop counts (`SimStats::rerun_stranded`, `rerun_fold_fallbacks`,
+        /// `rerun_stranded_alone`): 0 unless a bug.
+        backstop: [u64; 3],
     }
 
     /// Two members of the ball pit on scripted time, sweeping their hands to the end (`secs`), on links that lose 10 %
@@ -8655,7 +8664,11 @@ pub(crate) mod tests {
                     diverged: d.diverged,
                     damaged: d.damaged,
                     rung_failures: d.rung_failures,
-                    backstop: [sim.stats().rerun_stranded, sim.stats().rerun_fold_fallbacks],
+                    backstop: [
+                        sim.stats().rerun_stranded,
+                        sim.stats().rerun_fold_fallbacks,
+                        sim.stats().rerun_stranded_alone,
+                    ],
                 }
             })
             .collect();
@@ -8733,7 +8746,7 @@ pub(crate) mod tests {
             assert!(m.final_seqs.len() >= 2 && m.final_seqs.iter().all(|c| c.2), "member {i}: a gap: {m:?}");
             assert_eq!((m.voids, m.off_stamp), (0, 0), "member {i}: void, or final off its stamp: {m:?}");
             assert_eq!((m.root_splits, m.diverged, m.damaged, m.rung_failures), (0, 0, 0, 0), "member {i}: {m:?}");
-            assert_eq!(m.backstop, [0, 0], "member {i}: a re-run backstop fired: {m:?}");
+            assert_eq!(m.backstop, [0, 0, 0], "member {i}: a re-run backstop fired: {m:?}");
         }
         assert!(same_logs, "the members' final logs differ");
         assert_eq!(oracle.map(|o| o.1), Some(true), "the final root isn't the oracle's: {oracle:?}");

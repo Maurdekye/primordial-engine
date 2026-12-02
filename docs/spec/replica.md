@@ -663,7 +663,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     The runs are counted (`stranded`), and so is each restart of the held set's fold at the tail from the tail's own
     state with no mark there while T stands (`fold_fallback_after_swap`, the case the fold's mark rule leaves open).
     Both reach S2 v1.19's `RerunStatus` (`stranded`, `fold_fallbacks`) and pe-app's stats line, and each nonzero one
-    is a bug to report.
+    is a bug to report. A stranded cut leaves the run once a final cut at or above its frame passes it. The known
+    limit: when agreement proposes the same cut again (a split's re-propose, a reconfiguration's E, the cap), a hang
+    never grows a run, so the backstop never repairs it. Such a cut, stranded about 4 s (40 cut intervals) with the
+    run still short, is counted once (`stranded_alone`, S2 v1.20's `RerunStatus`), never acted on; nonzero is a bug.
   - **Finalize:** at or above T the floor moves as usual, the first difference looked for over [T, at) only (below T
     both lines stepped the same entries; the swap replaced the state). Below T it moves without a state, and `Cv` stays
     at the last agreed cut whose state is held. The keys of the line without the late entries in [old floor, T) go.

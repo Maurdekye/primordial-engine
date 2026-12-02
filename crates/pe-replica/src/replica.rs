@@ -383,6 +383,11 @@ pub const STRANDED_INTERVALS: u64 = 10;
 /// cut built before its proposer held an entry this member holds below T names a smaller set, and a later one roots).
 /// A hang strands every view's candidate, each with a new frame, so it reaches three (@fable-reviewer).
 pub const STRANDED_RUN: usize = 3;
+/// P4's backstop, its known limit: a cut stranded this many cut intervals (about 4 s) since the run last ended,
+/// with the run still short of [`STRANDED_RUN`], is counted (`RerunCounts::stranded_alone`), once, and nothing more.
+/// A hang whose candidate agreement proposes again as the same cut (a split's re-propose, a reconfiguration's E, the
+/// cap) never grows a run, so the backstop never repairs it; the count makes it visible (@engine-architect's L2).
+pub const STRANDED_ALONE_INTERVALS: u64 = 4 * STRANDED_INTERVALS;
 
 /// P5's check (the design note's 3.3; coordinator's ruling (B) with @fable-reviewer's fix): the running job's copy is
 /// sampled every [`CATCHUP_SAMPLE_FRAMES`] live frames (a second at 60 Hz). A copy that, over the last
@@ -795,6 +800,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// whether its run went to rung 2. The uncounted ones are the current run: a covered cut that roots, or anything
     /// running that could change a cut's set, ends it. A counted cut stays `Damaged` until the history resets.
     stranded_cuts: BTreeMap<CutRef, (Frame, bool)>,
+    /// The stranded cuts counted in `stranded_alone` ([`STRANDED_ALONE_INTERVALS`]), so each is counted once.
+    stranded_alone: BTreeSet<CutRef>,
     rerun_wanted: BTreeSet<CutRef>,
     /// P4: how a replica installs a job's swap (set by [`Self::with_swaps`]), and the swap window in frames.
     rerun_install: Option<InstallSwap<W>>,
@@ -1123,6 +1130,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             cut_vectors: BTreeMap::new(),
             cut_vectors_t: BTreeMap::new(),
             stranded_cuts: BTreeMap::new(),
+            stranded_alone: BTreeSet::new(),
             rerun_wanted: BTreeSet::new(),
             rerun_install: None,
             swap_within: None,
@@ -1723,6 +1731,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.cut_vectors.clear();
         self.cut_vectors_t.clear();
         self.stranded_cuts.clear();
+        self.stranded_alone.clear();
         self.rerun_passed.retain(|f, _| *f < t);
         self.rerun_passed.extend(swap.passed.into_iter().filter(|(f, ..)| *f < t).map(|(f, v, h)| (f, (v, h))));
         while self.rerun_passed.len() > crate::rerun::PASSED_KEPT {
@@ -1822,9 +1831,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.cut_vectors.clear();
             self.cut_vectors_t.clear();
             self.stranded_cuts.clear();
+            self.stranded_alone.clear();
             self.rerun_roots.retain(|c, _| c.height > at.height);
         } else {
             self.rerun_passed.retain(|f, _| *f > at.frame);
+            // Agreement moved past the stranded cuts at or below this one, whether or not they rooted here: they leave
+            // the run, so a later run can't fire on two fresh cuts and a stale oldest (@engine-architect's L1).
+            self.stranded_cuts.retain(|c, (_, counted)| *counted || c.frame > at.frame);
+            self.stranded_alone.retain(|c| c.frame > at.frame);
         }
         self.release();
         verdict
@@ -1845,6 +1859,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_passed.clear();
         self.cut_vectors_t.clear();
         self.stranded_cuts.clear();
+        self.stranded_alone.clear();
         self.rerun_held_floor = None;
         self.cv_lacks_late = None;
         self.rerun_low = Frame(u64::MAX);
@@ -2044,6 +2059,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let run = (self.stranded_cuts.values()).filter(|(_, counted)| !counted).map(|(f, _)| *f);
         let (len, oldest) = run.fold((0, now), |(n, o), f| (n + 1, o.min(f)));
         if len < STRANDED_RUN || now.0 < oldest.0 + STRANDED_INTERVALS * self.config.cut_every {
+            let first = self.stranded_cuts[&cut].0;
+            if now.0 > first.0 + STRANDED_ALONE_INTERVALS * self.config.cut_every && self.stranded_alone.insert(cut) {
+                self.reruns.stranded_alone += 1;
+            }
             return Err(RootError::Pending);
         }
         for (_, counted) in self.stranded_cuts.values_mut() {
@@ -5385,6 +5404,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             stalls: self.reruns.catchup_stalls,
             stranded: self.reruns.stranded,
             fold_fallbacks: self.reruns.fold_fallback_after_swap,
+            stranded_alone: self.reruns.stranded_alone,
         }
     }
 

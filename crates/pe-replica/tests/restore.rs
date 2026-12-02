@@ -1316,7 +1316,12 @@ fn one_stranded_cut_asked_alone_for_a_long_view_stays_pending() {
     let mut p = present.max(above);
     let answers = ask(&mut live, &mut s, &mut p, &cuts[0], 4 * STRANDED_ASKS);
     assert_eq!(answers, vec![Err(RootError::Pending); 4 * STRANDED_ASKS as usize]);
-    assert_eq!(live.reruns().stranded, 0);
+    assert_eq!((live.reruns().stranded, live.reruns().stranded_alone), (0, 0));
+    // Past four times the grace it is the backstop's known limit (a hang re-proposing the same cut): counted once,
+    // never repaired (@engine-architect's L2).
+    let answers = ask(&mut live, &mut s, &mut p, &cuts[0], STRANDED_ASKS);
+    assert_eq!(answers, vec![Err(RootError::Pending); STRANDED_ASKS as usize]);
+    assert_eq!((live.reruns().stranded, live.reruns().stranded_alone), (0, 1));
 }
 
 /// The C1/C2 backstop (forced): a covered cut that roots ends the run (@fable-reviewer's M1, @engine-architect's N2).
