@@ -1470,6 +1470,61 @@ fn in_a_quiet_session_the_tail_follows_the_horizon() {
     assert_eq!((live.reruns().started, live.faults()), (0, 0));
 }
 
+/// The tail doesn't rest on a cut that went final while a re-run of late entries was under way (@fable-reviewer's
+/// gap, @engine-architect): such a cut can lack the late entries though the live line stepped exactly its set, and the
+/// job's feed rises past the floor before the copy catches up, so nothing else holds the tail below it until the fold
+/// marks it. One chain goes dark from 54 while the others' cuts go final to 192; a cut at 200 is built then, without
+/// it. The backlog arrives with the horizon well above the floor; once the job feeds past 200, the cut at 200 goes
+/// final (a kept slot). The tail must stay below the backlog, and must rise past 200 once the cuts holding it are
+/// final, so the rule never stalls the tail for good.
+#[test]
+fn a_cut_final_during_a_re_run_lacking_its_entries_is_not_the_tail() {
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(30), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
+    let mut held: Vec<SignedEntry> = Vec::new();
+    for es in s.entries.range_mut(Frame(54)..).map(|(_, es)| es) {
+        held.extend(es.iter().filter(|e| e.entry.chain == dark).cloned());
+        es.retain(|e| e.entry.chain != dark);
+    }
+    held.retain(|e| e.entry.stamp <= Frame(100));
+    drive(&mut live, &mut s, 200, Some(1), None);
+    assert_eq!(live.floor_frame(), Frame(192));
+    let lacking = cut_at(&s, 1000, 200);
+    for e in held {
+        s.add(e);
+    }
+    s.horizon = Some(Frame(260));
+    let mut present = 200;
+    while present < 216 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.swaps, counts.failed, counts.no_base), (1, 0, 0, 0), "a job runs: {counts:?}");
+    let root = live.root_at_cut(&lacking, &mut s).expect("the live line roots the cut without the backlog");
+    let _ = live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s);
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    assert!(s.tails.last().is_some_and(|t| *t < Frame(54)), "the tail rests below the backlog: {:?}", s.tails);
+    // The cuts holding the backlog go final; the tail then rises past 200.
+    let mut height = 1000;
+    while s.tails.last().is_none_or(|t| *t <= Frame(200)) && present < 1200 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        if present % 8 == 0 {
+            height += 1;
+            let cut = cut_at(&s, height, present - 8);
+            if let Ok(root) = live.root_at_cut(&cut, &mut s) {
+                let _ = live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s);
+            }
+        }
+    }
+    let counts = live.reruns();
+    assert!(s.tails.last().is_some_and(|t| *t > Frame(200)), "the tail rose past 200: {:?}, {counts:?}", s.tails);
+    assert_eq!((counts.swaps, counts.no_base, counts.failed, live.faults()), (1, 0, 0, 0), "{counts:?}");
+}
+
 /// The valid tail can stand still for long (@engine-architect): while a backlog arrives, the source keeps entries
 /// from it, but only down to its time cap (`keep_s`). Past that, the second chunk's re-run can't be fed from the
 /// tail's base: it ends as the lost path did before, and the cut holding the chunk answers `Damaged` (rung 2), never
