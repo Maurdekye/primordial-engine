@@ -91,3 +91,19 @@ fn only_a_members_own_signed_signature_counts() {
     Agreement::sign_frame(&mut s.nodes[0], point("x"));
     assert_eq!(pair(&s, 0, 0, 1), PairState::InStep { at: Frame(N) });
 }
+
+// M1 (@fable-reviewer): the sender's budget is charged before the signature is checked, so past the budget a
+// signature costs no check: a bad one is a fault while the budget lasts and ignored after.
+#[test]
+fn past_the_budget_no_signature_is_checked() {
+    let mut s = Sim::new(3, 13);
+    s.run(1_000);
+    let at = HostTime(s.now);
+    let k1 = s.keys.key(1);
+    let mut bad = frame_sig(&s, 1, "x");
+    bad.sig.0[0] ^= 1;
+    let bytes = encode(&Wire::FrameSig(bad));
+    let n = crate::sigs::SIG_BURST as usize;
+    let faults = (0..n + 8).filter(|_| s.nodes[0].receive(k1, Lane::Protocol, &bytes, at).is_err()).count();
+    assert_eq!(faults, n, "only the budget's worth was checked");
+}

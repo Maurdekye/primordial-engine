@@ -38,6 +38,9 @@ pub const SIG_BURST: u64 = 32;
 /// A sender's signature budget: one more each this many nanoseconds (4 a second: an honest member signs a frame
 /// about every 2 s, plus a re-run's and the settled re-signs).
 pub const SIG_REFILL_NS: i64 = 250_000_000;
+/// The most events held for [`Sigs::take_events`]; past it the newest are dropped and counted
+/// ([`Sigs::events_dropped`]), so a member raising events faster than the driver drains them can't grow memory.
+pub const MAX_EVENTS: usize = 1024;
 
 /// A frame signature on the wire (`Wire::FrameSig`): its signer's root and set digest at `frame`, under `revision`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,8 +86,6 @@ pub enum Taken {
     Misbehaviour,
     /// Off the signature grid or outside the window: not kept.
     OutOfWindow,
-    /// Past the sender's budget: not kept.
-    OverBudget,
 }
 
 /// The frame signatures this member holds, and the pair states ([module docs](self)).
@@ -97,6 +98,7 @@ pub struct Sigs {
     budget: BTreeMap<MemberKey, (u64, i64)>,
     boot: u32,
     signed: u32,
+    events_dropped: u64,
 }
 
 impl Sigs {
@@ -110,6 +112,7 @@ impl Sigs {
             budget: BTreeMap::new(),
             boot: 0,
             signed: 0,
+            events_dropped: 0,
         }
     }
 
@@ -152,25 +155,24 @@ impl Sigs {
         Some(revision)
     }
 
-    /// Take another member's signature, already checked as signed by `s.signer`, a member, which sent it. `present`:
-    /// this member's present frame; `now_ns`: host time, for the sender's budget.
-    pub fn take(&mut self, s: &FrameSig, present: Frame, now_ns: i64) -> Taken {
+    /// Take another member's signature, already charged to its sender's budget ([`Sigs::charge`]) and checked as signed
+    /// by `s.signer`, a member, which sent it. `present`: this member's present frame.
+    pub fn take(&mut self, s: &FrameSig, present: Frame) -> Taken {
         if !self.in_window(s.frame, present) {
             return Taken::OutOfWindow;
-        }
-        if !self.charge(s.signer, now_ns) {
-            return Taken::OverBudget;
         }
         self.insert(s.signer, s.point(), s.revision)
     }
 
-    /// Whether `sender` may send one more signature now (its budget, refilled by host time).
+    /// Whether `sender` may send one more signature now, charging it if so: its budget, refilled by host time. Called
+    /// before the signature is checked.
     pub fn charge(&mut self, sender: MemberKey, now_ns: i64) -> bool {
         let (tokens, last) = self.budget.entry(sender).or_insert((SIG_BURST, now_ns));
-        let refill = (now_ns.saturating_sub(*last) / SIG_REFILL_NS).max(0) as u64;
+        let refill = (now_ns.saturating_sub(*last) / SIG_REFILL_NS).max(0);
         if refill > 0 {
-            *tokens = (*tokens + refill).min(SIG_BURST);
-            *last = now_ns;
+            *tokens = (*tokens + refill as u64).min(SIG_BURST);
+            // The whole periods used, keeping the remainder (@fable-reviewer's Low).
+            *last = last.saturating_add(refill * SIG_REFILL_NS);
         }
         if *tokens == 0 {
             return false;
@@ -187,7 +189,8 @@ impl Sigs {
             }
             Some(h) if revision == h.revision && h.root != p.root => {
                 let roots = [h.root, p.root];
-                self.events.push(SigEvent::Misbehaviour { signer, frame: p.frame, digest: p.digest, revision, roots });
+                let e = SigEvent::Misbehaviour { signer, frame: p.frame, digest: p.digest, revision, roots };
+                self.event(e);
                 return Taken::Misbehaviour;
             }
             Some(_) => return Taken::Same,
@@ -247,7 +250,8 @@ impl Sigs {
                 pair.state = PairState::CatchingUp { last_in_step: pair.last_in_step };
             }
         } else if pair.newest.is_some_and(|n| frame < n) {
-            self.events.push(SigEvent::Late { a, b, frame, in_step: differ.is_none() });
+            let e = SigEvent::Late { a, b, frame, in_step: differ.is_none() };
+            self.event(e);
             return;
         } else {
             pair.newest = Some(frame);
@@ -265,8 +269,27 @@ impl Sigs {
             }
         }
         if pair.state != before {
-            self.events.push(SigEvent::Pair(PairView { a, b, state: pair.state }));
+            let e = SigEvent::Pair(PairView { a, b, state: pair.state });
+            self.event(e);
         }
+    }
+
+    fn event(&mut self, e: SigEvent) {
+        if self.events.len() < MAX_EVENTS {
+            self.events.push(e);
+        } else {
+            self.events_dropped += 1;
+        }
+    }
+
+    /// Events dropped past [`MAX_EVENTS`].
+    pub fn events_dropped(&self) -> u64 {
+        self.events_dropped
+    }
+
+    /// Drop every pair with a key outside `members` (one that left this epoch).
+    pub fn retain_members(&mut self, members: &[MemberKey]) {
+        self.pairs.retain(|(a, b), _| members.contains(a) && members.contains(b));
     }
 
     /// Forget signatures of frames behind the window, with this member's present at `present`.

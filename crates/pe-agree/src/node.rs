@@ -164,6 +164,8 @@ pub enum ConfigError {
     /// `ready_age * ready_every_s` (`span_s`) is at or above `keep_s` less [`READY_FETCH_MARGIN_S`], or a `Ready`
     /// setting is zero.
     ReadyAge { span_s: f64, keep_s: f64 },
+    /// (M2 F1) `sig_every` is 0.
+    SigEvery,
 }
 
 /// Who may sign a `Voter` entry (S3 v1.16; agreement.md 8, "Non-voters"). A promotion (`Voter{k, true}`) is any
@@ -364,6 +366,10 @@ impl NodeConfig {
         let ok = self.ready_every_s > 0.0 && self.ready_age > 0 && span < self.keep_s - READY_FETCH_MARGIN_S;
         if !ok {
             return Err(ConfigError::ReadyAge { span_s: span, keep_s: self.keep_s });
+        }
+        // (M2 F1) No signature frame at an interval of 0 (@fable-reviewer's Low).
+        if self.sig_every == 0 {
+            return Err(ConfigError::SigEvery);
         }
         Ok(())
     }
@@ -4494,10 +4500,15 @@ impl Node {
         if !self.sigs.in_window(f.frame, present) {
             return Ok(());
         }
+        // The budget before the check (@fable-reviewer's M1): the sender is the signer, so nobody spends another
+        // member's budget, and past it nothing costs this member a signature check.
+        if !self.sigs.charge(f.signer, at.0) {
+            return Ok(());
+        }
         if !self.verifier.verify(&f.signer, &codec::frame_sig_signing_bytes(self.cfg.line, &f), &f.sig) {
             return Err(self.fault(from, Some(f.signer), FaultKind::BadSignature, "a frame signature".into()));
         }
-        self.sigs.take(&f, present, at.0);
+        self.sigs.take(&f, present);
         Ok(())
     }
 
@@ -5670,6 +5681,8 @@ impl Agreement for Node {
         }
         let present = self.sig_present();
         self.sigs.prune(present);
+        // A pair with a member that left this epoch goes (@fable-reviewer's Low; F4 makes it "a member at the frame").
+        self.sigs.retain_members(&self.cfg.members);
         self.end_import();
         self.check_unchecked(now);
         self.admit_deferred(now);

@@ -20,6 +20,7 @@ const SET_DIGEST: &str = "pe.seams.set-digest.v1";
 pub fn set_digest(heads: impl IntoIterator<Item = (ChainId, u64, EntryRef)>) -> Hash {
     let mut heads: Vec<(ChainId, u64, EntryRef)> = heads.into_iter().collect();
     heads.sort_unstable_by_key(|&(chain, _, _)| chain);
+    debug_assert!(heads.windows(2).all(|w| w[0].0 != w[1].0), "one head per chain (@fable-reviewer's Low)");
     let mut h = Hasher::new(SET_DIGEST);
     h.write_u64(heads.len() as u64);
     for (chain, seq, entry) in heads {

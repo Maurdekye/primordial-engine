@@ -2,7 +2,7 @@
 
 use pe_seams::{CATCHING_UP_PERIODS, Frame, Hash, MemberKey, PairState, PairView, SigEvent, SigPoint, Signature};
 
-use crate::sigs::{AHEAD_SIGS, FrameSig, MAX_DIGESTS, SIG_BURST, SIG_REFILL_NS, Sigs, Taken, WINDOW_SIGS};
+use crate::sigs::{AHEAD_SIGS, FrameSig, MAX_DIGESTS, MAX_EVENTS, SIG_BURST, SIG_REFILL_NS, Sigs, Taken, WINDOW_SIGS};
 
 const N: u64 = 120;
 
@@ -21,12 +21,14 @@ fn state(s: &Sigs, a: MemberKey, b: MemberKey) -> PairState {
 fn desynced_event(events: &[SigEvent]) -> bool {
     events.iter().any(|e| matches!(e, SigEvent::Pair(PairView { state: PairState::Desynced { .. }, .. })))
 }
-/// Signatures taken one budget tick apart, so the budget never decides, each at its own frame as the present.
+/// Signatures taken each at its own frame as the present (the budget is the node's, before the check).
 fn take_all(s: &mut Sigs, sigs: &[FrameSig]) -> Vec<Taken> {
-    sigs.iter()
-        .enumerate()
-        .map(|(i, f)| s.take(f, Frame(f.frame.0.max(N)), (i as i64 + 1) * SIG_REFILL_NS * 1000))
-        .collect()
+    sigs.iter().map(|f| s.take(f, Frame(f.frame.0.max(N)))).collect()
+}
+
+/// As the node takes one: the sender's budget first, then the signature.
+fn charge_and_take(s: &mut Sigs, f: &FrameSig, present: Frame, now_ns: i64) -> Option<Taken> {
+    s.charge(f.signer, now_ns).then(|| s.take(f, present))
 }
 
 // R4: a digest decides which roots are compared. Equal digests with equal roots are in step; equal digests with
@@ -131,29 +133,53 @@ fn a_flood_of_valid_signatures_stays_within_the_caps() {
     let mut s = Sigs::new(N);
     take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "r", 1)]);
     // Many digests for one frame at one instant: the burst budget takes the first SIG_BURST, each a higher revision
-    // that replaces the lowest past the digest cap; the rest are over budget.
+    // that replaces the lowest past the digest cap; the rest are over budget, never checked or kept.
     let t0 = 1 << 40;
-    let taken: Vec<Taken> =
-        (0..200u64).map(|i| s.take(&sig(f, N, &format!("d{i}"), "r", i + 1), Frame(N), t0)).collect();
-    assert_eq!(taken.iter().filter(|t| **t == Taken::Kept).count(), SIG_BURST as usize, "the burst budget");
-    assert_eq!(taken.iter().filter(|t| **t == Taken::OverBudget).count(), 200 - SIG_BURST as usize);
+    let taken: Vec<Option<Taken>> =
+        (0..200u64).map(|i| charge_and_take(&mut s, &sig(f, N, &format!("d{i}"), "r", i + 1), Frame(N), t0)).collect();
+    assert_eq!(taken.iter().filter(|t| **t == Some(Taken::Kept)).count(), SIG_BURST as usize, "the burst budget");
+    assert_eq!(taken.iter().filter(|t| t.is_none()).count(), 200 - SIG_BURST as usize);
     assert_eq!(s.digests_held(f, Frame(N)), MAX_DIGESTS, "the digest cap");
-    // Spread out, under the budget: still at most MAX_DIGESTS per frame, the newest revisions kept.
+    // Spread out, within the budget: still at most MAX_DIGESTS per frame, the newest revisions kept.
     let mut t = t0;
     for i in 0..200u64 {
         t += SIG_REFILL_NS;
-        s.take(&sig(f, N, &format!("e{i}"), "r", 1000 + i), Frame(N), t);
+        charge_and_take(&mut s, &sig(f, N, &format!("e{i}"), "r", 1000 + i), Frame(N), t);
     }
     assert_eq!(s.digests_held(f, Frame(N)), MAX_DIGESTS);
     // Off the grid and far ahead: not kept.
-    t += SIG_REFILL_NS;
-    assert_eq!(s.take(&sig(f, N + 1, "d", "r", 1), Frame(N), t), Taken::OutOfWindow);
+    assert_eq!(s.take(&sig(f, N + 1, "d", "r", 1), Frame(N)), Taken::OutOfWindow);
     let far = N * (AHEAD_SIGS + 2);
-    assert_eq!(s.take(&sig(f, far, "d", "r", 1), Frame(N), t), Taken::OutOfWindow);
+    assert_eq!(s.take(&sig(f, far, "d", "r", 1), Frame(N)), Taken::OutOfWindow);
     assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(N) });
+    // The events held are bounded; past the bound they are counted.
+    for i in 0..(MAX_EVENTS as u64 + 10) {
+        s.take(&sig(f, N, "e199", &format!("other{i}"), 1199), Frame(N));
+    }
+    assert!(s.take_events().len() <= MAX_EVENTS);
+    assert!(s.events_dropped() > 0);
     // The window behind: pruned.
     s.prune(Frame(N * (WINDOW_SIGS + 3)));
     assert_eq!(s.slots(), 0);
+}
+
+// The budget refills at its rate, the remainder of a period kept.
+#[test]
+fn the_budget_refills_at_its_rate() {
+    let f = k(9);
+    let mut s = Sigs::new(N);
+    let t0 = 1 << 40;
+    assert_eq!((0..SIG_BURST + 5).filter(|_| s.charge(f, t0)).count(), SIG_BURST as usize);
+    // Ten and a half periods, in steps of one and a half: 10 tokens, not the 7 a refill that drops the remainder gives.
+    let mut t = t0;
+    let mut got = 0;
+    for _ in 0..7 {
+        t += SIG_REFILL_NS * 3 / 2;
+        while s.charge(f, t) {
+            got += 1;
+        }
+    }
+    assert_eq!(got, 10);
 }
 
 // A3: a match below the pair's newest compared frame is recorded and leaves the state alone.
