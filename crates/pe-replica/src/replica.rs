@@ -3821,7 +3821,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The first live frame no cut's state is taken from: my own predicted code's (C4), or a late pose's preview's
     /// ([`Self::preview_late_poses`]), whichever is lower.
     fn not_canonical_from(&self) -> Option<Frame> {
-        match (self.world.predicted_from(), None::<Frame>) {
+        match (self.world.predicted_from(), self.set_from) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
