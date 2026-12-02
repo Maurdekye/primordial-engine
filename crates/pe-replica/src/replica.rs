@@ -378,6 +378,18 @@ const LIVE_KEPT: usize = 16;
 /// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
 const SIG_HEADS_KEPT: usize = 300;
 
+/// (M2 F1) [`ReplicaImpl::sig_counts`]: what kept a signature frame from being signed, counted (@fable-reviewer's M1,
+/// M2, M3 and L2 on F1b).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigCounts {
+    /// Signature frames passed without a record: the state's heads couldn't be made absolute.
+    pub unrecorded: u64,
+    /// Records dropped because no root of their state can be had any more.
+    pub dropped: u64,
+    /// `root_of_set` answers refused because the state re-stepped didn't hold the set asked for.
+    pub wrong_set: u64,
+}
+
 /// (M2 F1) A signature frame's state: its absolute heads, and its root where a re-run's copy took it.
 #[derive(Clone, Debug)]
 struct SigState {
@@ -732,8 +744,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 F1) The last import's heads with their entry ids: the base a state's absolute heads build on (design note
     /// 2.2, "it must be absolute").
     import_chain_heads: Vec<ChainHead>,
-    /// (M2 F1) Each chain's author, from the entries stepped.
+    /// (M2 F1) The root of the state my last import installed, the base its vectors count from: kept after the
+    /// import's cut goes final (`imported` is cleared then), so an imported member keeps recording (M1).
+    import_root: Option<Hash>,
+    /// (M2 F1) Each chain's author, from the entries stepped here or fed to a re-run's copy (M3).
     chain_authors: BTreeMap<ChainId, MemberKey>,
+    /// (M2 F1) Signature frames passed without a record (heads that couldn't be made absolute), records dropped for a
+    /// root that can't be had, and `root_of_set` answers refused for a state whose heads aren't the set asked for.
+    sig_counts: SigCounts,
     /// (M2 F1) Per signature frame the live history stepped into, its state's absolute heads there, the newest
     /// [`SIG_HEADS_KEPT`] kept, with the root where a re-run's copy took it. A re-step through the frame, or a re-run
     /// that passed it, records it again.
@@ -1118,7 +1136,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             import_at: None,
             import_heads: BTreeMap::new(),
             import_chain_heads: Vec::new(),
+            import_root: None,
             chain_authors: BTreeMap::new(),
+            sig_counts: SigCounts::default(),
             sig_heads: BTreeMap::new(),
             sig_signed: BTreeMap::new(),
             lacked: BTreeSet::new(),
@@ -1473,6 +1493,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let g = self.rerun_fed;
             // A frame the source no longer keeps is never stepped as an empty one: the copy would be wrong.
             let Some(set) = source.entries_at(g).map(<[SignedEntry]>::to_vec) else { return self.fail_rerun() };
+            // (M2 F1, M3) The copy steps these, not this replica: their chains' authors are learnt here.
+            for e in &set {
+                self.chain_authors.entry(e.entry.chain).or_insert(e.entry.author);
+            }
             match job.feed(g, set, present) {
                 Ok(crate::rerun::Fed::Missed(_)) => {
                     self.rerun = None;
@@ -1767,10 +1791,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // (M2 F1) The copy's state at each signature frame it passed: its heads, and its root there (rules 2 and 3).
         for (f, v, root) in &swap.passed {
-            if f.0.is_multiple_of(self.sig_interval())
-                && let Some(heads) = self.absolute_heads(v)
-            {
-                self.sig_heads.insert(*f, SigState { heads, root: Some(*root) });
+            if f.0.is_multiple_of(self.sig_interval()) {
+                match self.absolute_heads(v) {
+                    Some(heads) => {
+                        self.sig_heads.insert(*f, SigState { heads, root: Some(*root) });
+                    }
+                    None => self.sig_counts.unrecorded += 1,
+                }
             }
         }
         self.vector = swap.vector.clone();
@@ -2819,9 +2846,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn absolute_heads(&self, v: &Vector) -> Option<Vec<ChainHead>> {
         let mut heads: BTreeMap<ChainId, ChainHead> = match v.base() {
             None => BTreeMap::new(),
-            Some(r) if self.imported.is_some_and(|(_, root)| root == r) => {
-                self.import_chain_heads.iter().map(|h| (h.chain, *h)).collect()
-            }
+            Some(r) if self.import_root == Some(r) => self.import_chain_heads.iter().map(|h| (h.chain, *h)).collect(),
             Some(_) => return None,
         };
         for (chain, m) in v.chains() {
@@ -2834,7 +2859,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (M2 F1) Record the live state's absolute heads at signature frame `at`, the frame it just stepped into, with its
     /// root there where one was taken of a canonical state.
     fn record_sig_heads(&mut self, at: Frame, root: Option<Hash>) {
-        let Some(heads) = self.absolute_heads(&self.vector) else { return };
+        let Some(heads) = self.absolute_heads(&self.vector) else {
+            self.sig_counts.unrecorded += 1;
+            return;
+        };
         self.sig_heads.insert(at, SigState { heads, root });
         while self.sig_heads.len() > SIG_HEADS_KEPT {
             self.sig_heads.pop_first();
@@ -2919,11 +2947,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let root = match known {
                 Some(root) => root,
                 None if restepped => continue,
+                // Below the base no root of a set can be had any more: the record goes, counted, and holds no slot.
+                None if f < self.base_frame() => {
+                    self.sig_heads.remove(&f);
+                    self.sig_counts.dropped += 1;
+                    continue;
+                }
                 None => {
                     restepped = true;
                     let owed = (!self.preview_at_or_below(f)).then(|| self.grid_root(f)).flatten();
                     match owed.map_or_else(|| self.root_of_set(f, &heads, source), Ok) {
                         Ok(root) => root,
+                        Err(RootError::NotKept | RootError::Damaged) => {
+                            self.sig_heads.remove(&f);
+                            self.sig_counts.dropped += 1;
+                            restepped = false;
+                            continue;
+                        }
                         Err(_) => continue,
                     }
                 }
@@ -2987,8 +3027,45 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return Ok(root);
         }
         let start = self.start_for(from, at, None).ok_or(RootError::Damaged)?;
-        let (root, _) = self.state_at_cut(&cut, start, &set)?;
+        // (M4) A vote's or finalize's re-step leaves its records in the scratch for `rebase_on_floor`: this one runs
+        // between them and puts everything back as it found it.
+        let kept = (
+            std::mem::take(&mut self.scratch_records),
+            std::mem::take(&mut self.scratch_checks),
+            std::mem::take(&mut self.scratch_events),
+            std::mem::take(&mut self.scratch_acts),
+            std::mem::take(&mut self.scratch_hits),
+            self.scratch,
+        );
+        let result = self.state_at_cut(&cut, start, &set);
+        (
+            self.scratch_records,
+            self.scratch_checks,
+            self.scratch_events,
+            self.scratch_acts,
+            self.scratch_hits,
+            self.scratch,
+        ) = kept;
+        let (root, held) = result?;
+        // (L2) The state re-stepped must hold exactly the set asked for: a set that differs below the base isn't seen
+        // by `first_difference`.
+        let mut want = heads.to_vec();
+        want.sort();
+        let got = self.absolute_heads(&held.vector).map(|mut h| {
+            h.sort();
+            h
+        });
+        if got.as_ref() != Some(&want) {
+            self.sig_counts.wrong_set += 1;
+            return Err(RootError::Damaged);
+        }
         Ok(root)
+    }
+
+    /// (M2 F1) The frame signatures' counts: signature frames passed without a record, records dropped for a root that
+    /// can't be had, and set roots refused for a state that wasn't the set asked for.
+    pub fn sig_counts(&self) -> SigCounts {
+        self.sig_counts
     }
 
     /// The frame below which nothing changes again (rung 1 aside).
@@ -4563,6 +4640,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// floor's snapshot, and a live re-step from it runs no preview until the world model activates it again.
     fn move_floor(&mut self, cut: &Cut, root: Hash, live_exact: bool) {
         let at = cut.at.frame;
+        // (M2 F1, M2) A signature frame recorded without a root (its live step's root owed under E3) takes it now,
+        // from the live root or the owed keyframe, before the trim below drops both: below the floor no other way is
+        // left. Not where a preview reaches: `sig_points` refuses that one.
+        let rootless: Vec<Frame> = (self.sig_heads.range(..at))
+            .filter(|(f, s)| s.root.is_none() && !self.preview_at_or_below(**f))
+            .map(|(f, _)| *f)
+            .collect();
+        for f in rootless {
+            if let Some(r) = self.grid_root(f)
+                && let Some(state) = self.sig_heads.get_mut(&f)
+            {
+                state.root = Some(r);
+            }
+        }
         self.lineage += 1;
         // Under my own code's preview the live key stays, flagged if a late pose's preview wrote it too: the mark then
         // lasts until the prediction ends, which is safe, as roots start from the held root (@fable-reviewer's Low 3).
@@ -5639,9 +5730,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.import_at = Some(cut.at.frame);
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
         self.import_chain_heads = cut.heads.clone();
-        // The heads recorded at signature frames below the cut were the replaced history's.
-        self.sig_heads = self.sig_heads.split_off(&cut.at.frame);
-        self.sig_signed = self.sig_signed.split_off(&cut.at.frame);
+        self.import_root = Some(root);
+        // (L1) Every record was the replaced history's: the live step records the frames above the cut again, and a
+        // cut on the signature grid is the import's own state there.
+        self.sig_heads.clear();
+        if cut.at.frame.0.is_multiple_of(self.sig_interval()) {
+            self.sig_heads.insert(cut.at.frame, SigState { heads: cut.heads.clone(), root: Some(root) });
+        }
         // (@engine-architect's L2) What it doesn't hold but is stamped at or past its frame, I step live after it.
         let (heads, j) = (&self.import_heads, cut.at.frame);
         self.lacked.retain(|(c, seq, stamp)| *stamp < j && heads.get(c).is_none_or(|h| *seq > *h));

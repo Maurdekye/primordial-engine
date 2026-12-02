@@ -4675,5 +4675,47 @@ mod frame_sigs {
             assert_eq!((jh, jd), (hh, hd), "at {k}: the joiner's heads are absolute");
             assert!(!hh.is_empty(), "the scene's chain is in the digest");
         }
+        // M1 (@fable-reviewer on F1b): once the import's cut goes final, the joiner still records, with the host's
+        // heads.
+        let fc = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
+        assert_eq!(joiner.finalize(&fc, &mut s), Finalized::Agreed);
+        host.advance(Frame(8 * N), &mut hs);
+        joiner.advance(Frame(8 * N), &mut s);
+        for k in [6 * N, 7 * N] {
+            let (hh, hd) = host.heads_at(Frame(k)).expect("the host's");
+            assert_eq!(joiner.heads_at(Frame(k)), Some((hh, hd)), "at {k}, after the import's cut went final");
+        }
+        assert_eq!(joiner.sig_counts().unrecorded, 0, "no signature frame passed without a record");
+    }
+
+    // M2 (@fable-reviewer on F1b): a signature frame a rollback re-stepped records no root (E3: a re-step takes none
+    // on the grid); before a final cut passes it, its root comes from the owed keyframe, so it is still signed, with
+    // the root of a replica that had every entry from the start.
+    #[test]
+    fn a_re_stepped_signature_frame_is_signed_after_a_final_cut_passes_it() {
+        let entries = drops_at(&[3, N + 2, 2 * N + 4]);
+        let (on_time, late) = (vec![entries[0].clone(), entries[2].clone()], entries[1].clone());
+        let (mut r, mut s) = run(genesis(), &on_time, 3 * N + 4, true);
+        // The drop stamped N + 2 arrives late: the live history rolls back to it and re-steps 2N and 3N.
+        s.add(late);
+        r.advance(Frame(3 * N + 6), &mut s);
+        let (mut oracle, mut os) = run(genesis(), &entries, 4 * N, true);
+        let fin = cut_at(&entries, 1, 3 * N + 8);
+        let root = r.root_at_cut(&fin, &mut s).expect("my root");
+        assert_eq!(Some(root), oracle.root_at_cut(&fin, &mut os).ok(), "the same state at the cut");
+        assert_eq!(r.finalize(&FinalCut { cut: fin, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        let mut points = Vec::new();
+        loop {
+            let p = r.sig_points(Frame(3 * N + 8), None, 10, &s);
+            if p.is_empty() {
+                break;
+            }
+            points.extend(p);
+        }
+        assert_eq!(points.iter().map(|p| p.frame.0).collect::<Vec<_>>(), vec![N, 2 * N, 3 * N]);
+        for p in &points {
+            assert_eq!(Some(p.root), oracle.grid_root(p.frame), "the root at {:?}", p.frame);
+        }
+        assert_eq!(r.sig_counts().dropped, 0);
     }
 }

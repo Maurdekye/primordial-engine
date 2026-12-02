@@ -2087,3 +2087,65 @@ fn settled_frames_are_signed_again_unless_more_than_ten_are_due() {
     assert_eq!(re_signed_after_a_re_run(100, true), vec![64, 72, 80, 88, 96]);
     assert_eq!(re_signed_after_a_re_run(150, true), vec![80]);
 }
+
+/// M3 (@fable-reviewer on F1b): a chain whose entries only a re-run's copy stepped still has its author here, so the
+/// swap's records include it and no signature frame is passed without a record. The late push's author's whole chain
+/// arrives late, from its first push on.
+#[test]
+fn a_chain_only_a_re_run_stepped_is_recorded_after_the_swap() {
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), K);
+    let late = late.expect("held back");
+    let mine = |e: &SignedEntry| e.entry.chain == late.entry.chain && e.entry.stamp.0 < 160;
+    let mut held: Vec<SignedEntry> = s.entries.values().flatten().filter(|e| mine(e)).cloned().collect();
+    s.entries.values_mut().for_each(|es| es.retain(|e| !mine(e)));
+    held.push(late.clone());
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 150, Some(0), None);
+    held.into_iter().for_each(|e| s.add(e));
+    let mut present = 150;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().swaps, 1);
+    assert_eq!(live.sig_counts().unrecorded, 0, "every signature frame has its record");
+    let (heads, _) = live.heads_at(Frame(80)).expect("the swap's record at 80");
+    assert!(heads.iter().any(|h| h.chain == late.entry.chain), "the late author's chain is in it: {heads:?}");
+}
+
+/// M4 (@fable-reviewer on F1b): a set root taken between a vote's re-step and the finalize that reads its records
+/// changes nothing that finalize does: two runs, one with the call, end alike.
+#[test]
+fn a_set_root_between_a_vote_and_its_finalize_changes_nothing() {
+    let run = |between: bool| {
+        let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), K);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late.expect("held back"));
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let t = live.rerun_floor().expect("a swap frame");
+        let below = Frame(t.0 - 8);
+        let c_below = cut_at(&s, below.0 / 8 + 1000, below.0);
+        let root = live.root_at_cut(&c_below, &mut s).expect("a root");
+        if between {
+            let k = Frame(t.0 / K * K - K);
+            let heads = live.heads_at(k).expect("recorded").0.to_vec();
+            let _ = live.root_of_set(k, &heads, &s);
+        }
+        let verdict = live.finalize(&FinalCut { cut: c_below, root, voters: vec![] }, &mut s);
+        live.advance(Frame(present + 8), &mut s);
+        let late_id = s.entries[&Frame(60)][0].id();
+        (
+            verdict,
+            live.floor_frame(),
+            live.vector().clone(),
+            live.outcome(&late_id),
+            live.grid_root(Frame((present + 8) / 8 * 8)),
+        )
+    };
+    assert_eq!(run(true), run(false));
+}
