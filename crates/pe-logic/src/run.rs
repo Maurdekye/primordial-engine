@@ -249,11 +249,15 @@ pub fn read_manifest(script: &Script) -> Result<Manifest, BindError> {
 }
 
 /// One bound component of a system.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Bound {
     id: ComponentId,
     access: Access,
     size: usize,
+    /// The fields it reads, writes and reads as last step's (3.5's grain).
+    grain: manifest::Grain,
+    /// A write binding's fields not marked `mut`, as (name, offset, length): a call that changes one faults (3.5).
+    kept: Vec<(String, usize, usize)>,
 }
 
 /// A system, resolved against the world's components, with its batch layout. The layout is the script's: every
@@ -270,11 +274,47 @@ struct Plan {
     emits: usize,
     bound: Vec<Bound>,
     reads_other: Vec<(ComponentId, usize)>,
+    /// Which `reads_other` components it reads as last step's, parallel to it.
+    prev_other: Vec<bool>,
     rows: usize,
     ids_at: u32,
     columns: Vec<u32>,
     cmd_at: u32,
     cmd_cap: u32,
+}
+
+/// Field grain across manifests (3.5): a whole-component use, [`WHOLE`], also stands for every field of that component
+/// any system or the physics step names, so a whole write meets a field read and a whole read meets a field write.
+/// Returns the physics table widened the same way.
+pub fn at_field_grain(
+    nodes: &mut [crate::order::Node<SystemKey, Field>],
+    physics: &crate::order::Physics<Field>,
+) -> crate::order::Physics<Field> {
+    let mut named: BTreeMap<ComponentId, BTreeSet<u32>> = BTreeMap::new();
+    let sets = nodes.iter().flat_map(|n| [&n.reads, &n.writes, &n.prev]).chain([&physics.reads, &physics.writes]);
+    for &(c, i) in sets.flatten() {
+        if i != WHOLE {
+            named.entry(c).or_default().insert(i);
+        }
+    }
+    let widen = |set: &mut BTreeSet<Field>| {
+        let whole: Vec<ComponentId> = set.iter().filter(|f| f.1 == WHOLE).map(|f| f.0).collect();
+        for c in whole {
+            set.extend(named.get(&c).into_iter().flatten().map(|&i| (c, i)));
+        }
+    };
+    for n in nodes.iter_mut() {
+        widen(&mut n.reads);
+        widen(&mut n.writes);
+        widen(&mut n.prev);
+        let (writes, reads) = (n.writes.clone(), n.reads.clone());
+        n.reads.retain(|f| !writes.contains(f));
+        n.prev.retain(|f| !writes.contains(f) && !reads.contains(f));
+    }
+    let mut p = physics.clone();
+    widen(&mut p.reads);
+    widen(&mut p.writes);
+    p
 }
 
 fn align(x: usize) -> usize {
@@ -429,7 +469,7 @@ impl Loaded {
         let mut plans = Vec::new();
         for (index, s) in manifest.systems.iter().enumerate() {
             let mut bound = Vec::new();
-            for (name, access) in &s.bound {
+            for ((name, access), grain) in s.bound.iter().zip(&s.grain) {
                 let (id, size) = resolve(&s.name, name)?;
                 if bound.iter().any(|b: &Bound| b.id == id) {
                     return Err(BindError(format!("system {}: {name} is bound twice", s.name)));
@@ -439,7 +479,15 @@ impl Loaded {
                 {
                     return Err(BindError(format!("system {}: scripts may not write {name}", s.name)));
                 }
-                bound.push(Bound { id, access: *access, size });
+                // The fields a write binding doesn't mark `mut`: their bytes must come back as they went in.
+                let kept = match (&grain.writes, manifest.components.iter().find(|c| c.name == *name)) {
+                    (manifest::Fields::List(_), Some(c)) => (c.fields.iter().enumerate())
+                        .filter(|&(i, _)| !grain.writes.has(i as u32))
+                        .map(|(_, f)| (f.name.clone(), f.offset as usize, (f.kind.size() * f.count) as usize))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                bound.push(Bound { id, access: *access, size, grain: grain.clone(), kept });
             }
             if bound.is_empty() {
                 return Err(BindError(format!("system {} binds no component", s.name)));
@@ -455,6 +503,7 @@ impl Loaded {
                 emits: s.emits.len(),
                 bound,
                 reads_other,
+                prev_other: s.prev_other.clone(),
                 rows,
                 ids_at,
                 columns,
@@ -513,14 +562,19 @@ impl Loaded {
         Frame(self.born)
     }
 
-    /// The fields each of this script's systems reads and writes, for the order (3.5), at component grain: a bound
-    /// or other-object component counts as one field, [`WHOLE`], so one dropped dependency is one break. `pe.Pose`
-    /// counts as `Transform`, which the host computes it from.
+    /// The fields each of this script's systems reads, writes and reads as last step's, for the order (3.5). A
+    /// binding's field list gives fields by index; a whole component (manifests v1 and v2, a binding without a list,
+    /// an other-object read) is [`WHOLE`], which [`at_field_grain`] widens. `pe.Pose` counts as all of `Transform`,
+    /// which the host computes it from.
     fn nodes(&self) -> Vec<crate::order::Node<SystemKey, Field>> {
         use crate::order::{Node, Side};
-        let fields = |id: ComponentId| {
-            let id = if id == pose::ID { ComponentId::TRANSFORM } else { id };
-            std::iter::once((id, WHOLE))
+        let fields = |id: ComponentId, f: &manifest::Fields| -> Vec<Field> {
+            match (id, f) {
+                (pose::ID, f) if f.is_empty() => Vec::new(),
+                (pose::ID, _) => vec![(ComponentId::TRANSFORM, WHOLE)],
+                (_, manifest::Fields::All) => vec![(id, WHOLE)],
+                (_, manifest::Fields::List(l)) => l.iter().map(|&i| (id, i)).collect(),
+            }
         };
         self.plans
             .iter()
@@ -531,16 +585,28 @@ impl Loaded {
                     Stage::PostPhysics => Side::Post,
                 });
                 for b in &p.bound {
-                    match b.access {
-                        Access::Read => n.reads.extend(fields(b.id)),
-                        Access::Write => n.writes.extend(fields(b.id)),
-                    }
+                    n.reads.extend(fields(b.id, &b.grain.reads));
+                    n.writes.extend(fields(b.id, &b.grain.writes));
+                    n.prev.extend(fields(b.id, &b.grain.prev));
                 }
-                for &(id, _) in &p.reads_other {
-                    n.reads.extend(fields(id));
+                for (&(id, _), &prev) in p.reads_other.iter().zip(&p.prev_other) {
+                    let to = if prev { &mut n.prev } else { &mut n.reads };
+                    to.extend(fields(id, &manifest::Fields::All));
                 }
-                let writes = n.writes.clone();
+                // Any `reads:` entry lets the system query near objects and read their poses, both from Transforms
+                // (`ctx.near`, `ctx.get::<Pose>`), which aren't declared apart: it reads all of Transform, as
+                // last step's only when every entry is `prev` and the system reads no Transform field now.
+                if !p.reads_other.is_empty() {
+                    let now = n.reads.iter().chain(&n.writes).any(|f| f.0 == ComponentId::TRANSFORM);
+                    let late = p.prev_other.iter().all(|&x| x) && !now;
+                    let to = if late { &mut n.prev } else { &mut n.reads };
+                    to.insert((ComponentId::TRANSFORM, WHOLE));
+                }
+                // A field read now and as last step's is read now (fable's F1): the current read wins, and a cycle
+                // that closes is reported and broken like any other.
+                let (writes, reads) = (n.writes.clone(), n.reads.clone());
                 n.reads.retain(|f| !writes.contains(f));
+                n.prev.retain(|f| !writes.contains(f) && !reads.contains(f));
                 n
             })
             .collect()
@@ -1031,8 +1097,10 @@ impl Logic {
                 at.push((l.key, pi));
             }
         }
+        let physics = &at_field_grain(&mut nodes, physics);
         // Each pin's reader by its script and system name; one naming no running system reads as past the nodes,
-        // which the order counts unused. The field is the component at this grain (`pe.Pose` counts as `Transform`).
+        // which the order counts unused. A pin names a component (`pe.Pose` counts as `Transform`): it covers every
+        // field of it the reader reads.
         let graph_pins: Vec<crate::order::Pin<Field>> = (pins.iter())
             .map(|p| {
                 let reader = (self.scripts.iter())
@@ -1043,7 +1111,9 @@ impl Logic {
                     })
                     .unwrap_or(usize::MAX);
                 let c = if p.component == pose::ID { ComponentId::TRANSFORM } else { p.component };
-                crate::order::Pin { reader, field: (c, WHOLE) }
+                let fields = (nodes.get(reader).map(|n| n.reads.iter().filter(|f| f.0 == c).copied().collect()))
+                    .unwrap_or_else(|| BTreeSet::from([(c, WHOLE)]));
+                crate::order::Pin { reader, fields }
             })
             .collect();
         let o = crate::order::order_pinned(&nodes, physics, &graph_pins);
@@ -1406,6 +1476,12 @@ fn call_system(
                     held.push(chunk[k]);
                     skipped = true;
                     continue;
+                }
+                // A field the binding doesn't mark `mut` must come back as it went in (3.5's grain).
+                let old = old_row(k);
+                if let Some((name, _, _)) = b.kept.iter().find(|&&(_, at, len)| new[at..at + len] != old[at..at + len])
+                {
+                    return Err(Fault::InvalidRow { component: desc.name().into(), field: name.clone() });
                 }
                 if let Some(field) = desc.invalid_field(new) {
                     return Err(Fault::InvalidRow { component: desc.name().into(), field: field.into() });

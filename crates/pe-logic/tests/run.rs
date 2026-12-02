@@ -882,7 +882,7 @@ fn sdk_two_adds_field_kinds_while_sdk_one_manifests_still_decode() {
     let mut bytes = [0; 1024];
     let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<Keys>()], &[]).unwrap();
     let decoded = manifest::decode(&bytes[..len]).unwrap();
-    assert_eq!(decoded.sdk, 2);
+    assert_eq!(decoded.sdk, pe_sdk::layout::SDK_VERSION);
     assert_eq!(decoded.components[0].fields[1].offset, 1);
     bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
     assert!(manifest::decode(&bytes[..len]).unwrap_err().to_string().contains("requires SDK 2"));
@@ -890,6 +890,67 @@ fn sdk_two_adds_field_kinds_while_sdk_one_manifests_still_decode() {
     let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<pe_sdk::engine::Light>()], &[]).unwrap();
     bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(manifest::decode(&bytes[..len]).unwrap().sdk, 1);
+}
+
+/// Manifest v3 (SDK 3) adds three field lists after each binding's access, and a `prev` byte after each other-object
+/// read; an SDK 2 manifest has neither and binds whole components, as it did.
+#[test]
+fn sdk_three_adds_field_lists_while_sdk_two_systems_bind_whole_components() {
+    use pe_logic::manifest::{self, Fields, Grain};
+    use pe_sdk::component::info;
+    use pe_sdk::manifest::{EVERY_FIELD, Writer};
+
+    // The components part, from the encoder, then one system by hand: `s` writes pe.Light and reads pe.Light of
+    // other objects.
+    let manifest = |sdk: u32, lists: &[u32], prev: Option<u8>| {
+        let mut bytes = vec![0; 1024];
+        let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<pe_sdk::engine::Light>()], &[]).unwrap();
+        bytes[8..12].copy_from_slice(&sdk.to_le_bytes());
+        let mut tail = [0; 256];
+        let mut w = Writer::new(&mut tail);
+        w.u32(1);
+        w.str("s");
+        w.u8(1);
+        w.u8(0);
+        w.u32(1);
+        w.str("pe.Light");
+        w.u8(1);
+        for &x in lists {
+            w.u32(x);
+        }
+        w.u32(1);
+        w.str("pe.Light");
+        if let Some(p) = prev {
+            w.u8(p);
+        }
+        w.u32(0);
+        let n = w.len;
+        bytes.truncate(len - 4);
+        bytes.extend_from_slice(&tail[..n]);
+        manifest::decode(&bytes)
+    };
+    let s = manifest(2, &[], None).unwrap();
+    assert_eq!(s.systems[0].grain, [Grain::whole(pe_sdk::layout::Access::Write)]);
+    assert_eq!(s.systems[0].prev_other, [false]);
+    // Reads field 0, writes field 1, nothing as last step's; the other-object read is `prev`.
+    let s = manifest(3, &[1, 0, 1, 1, 0], Some(1)).unwrap();
+    let list = |l: &[u32]| Fields::List(l.to_vec());
+    assert_eq!(s.systems[0].grain, [Grain { reads: list(&[0]), writes: list(&[1]), prev: list(&[]) }]);
+    assert_eq!(s.systems[0].prev_other, [true]);
+    assert_eq!(
+        manifest(3, &[0, EVERY_FIELD, 0], Some(0)).unwrap().systems[0].grain,
+        [Grain::whole(pe_sdk::layout::Access::Write)]
+    );
+    // Refused: a write binding writing nothing, a field in two lists, out of order, past the component's fields.
+    for (lists, why) in [
+        (&[EVERY_FIELD, 0, 0][..], "writes no field"),
+        (&[1, 1, 1, 1, 0], "named twice"),
+        (&[0, 2, 1, 0, 0], "out of order"),
+        (&[0, 1, 99, 0], "out of order"),
+    ] {
+        let e = manifest(3, lists, Some(0)).unwrap_err().to_string();
+        assert!(e.contains(why), "{lists:?}: {e}");
+    }
 }
 
 #[test]

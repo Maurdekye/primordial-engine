@@ -386,7 +386,9 @@ pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[Syste
         name: "",
         stage: crate::layout::Stage::PrePhysics,
         bound: &[],
+        grain: &[],
         reads_other: &[],
+        prev_other: &[],
         emits: &[],
         creates: false,
         physics: false,
@@ -424,21 +426,73 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// once per bound object with `ctx` ([`Ctx`]) and `me` (a row with a shared reference per read component and a
 /// mutable one per written component).
 ///
-/// The optional reads list declares cross-object reads. Place it after `write`.
+/// Field grain (logic.md 3.5, SDK 3): a binding may list the fields it uses, so the order links systems by field,
+/// not by component. In `write:`, `mut` marks a written field, a bare field is read, and `prev` reads a field as it
+/// was before this step's script writes: `write: [t: Transform { mut position, rotation }]`. Writing a field not
+/// marked `mut` faults the script. In `read:`, fields are reads only, and `prev` before the binding reads it as last
+/// step's: `read: [prev h: Health { hp }]`. A binding without a list uses its whole component. The row's type is the
+/// whole component either way.
+///
+/// The optional reads list declares cross-object reads (`reads: [Door, prev Health]`). Place it after `write`.
 /// Optional, in this order after `write`: `creates: true` lets the body create, destroy and copy objects; `physics:
 /// true` lets it set velocities and place players; `emits: ["name", ...]` lists the event types it may emit (once for
 /// the world), which `ctx.emit` names by index.
 ///
 /// ```ignore
 /// pe_sdk::system! {
-///     fn pulse(stage: PrePhysics, read: [blink: Blink], write: [light: Light]) |ctx, me| {
+///     fn pulse(stage: PrePhysics, read: [blink: Blink], write: [light: Light { mut intensity }]) |ctx, me| {
 ///         me.light.intensity = if (ctx.time_s() / me.blink.period).fract() < 0.5 { 1.0 } else { 0.0 };
 ///     }
 /// }
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($rn:ident : $rt:ty),* $(,)?], write: [$($wn:ident : $wt:ty),* $(,)?] $(, reads: [$($other:ty),* $(,)?])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+        $crate::__pe_system! {
+            @read [] [$($r)*]
+            @write [] [$($w)*]
+            @other [] [$($($o)*)?]
+            @rest { $(#[$m])* fn $name ($stage) creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] |$ctx, $me| $body }
+        }
+    };
+}
+
+/// `system!`'s steps: the binding lists are brought to one form, then the module is written.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_system {
+    // `read:` entries, to `(prev|now name: Type [fields])`.
+    (@read [$($d:tt)*] [prev $n:ident : $t:ty { $($f:tt)* } $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($d)* (prev $n : $t [$($f)*])] [$($($x)*)?] $($rest)* }
+    };
+    (@read [$($d:tt)*] [prev $n:ident : $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($d)* (prev $n : $t [*])] [$($($x)*)?] $($rest)* }
+    };
+    (@read [$($d:tt)*] [$n:ident : $t:ty { $($f:tt)* } $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($d)* (now $n : $t [$($f)*])] [$($($x)*)?] $($rest)* }
+    };
+    (@read [$($d:tt)*] [$n:ident : $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($d)* (now $n : $t [*])] [$($($x)*)?] $($rest)* }
+    };
+    // `write:` entries, to `(name: Type [fields])`.
+    (@read [$($rd:tt)*] [] @write [$($d:tt)*] [$n:ident : $t:ty { $($f:tt)* } $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($d)* ($n : $t [$($f)*])] [$($($x)*)?] $($rest)* }
+    };
+    (@read [$($rd:tt)*] [] @write [$($d:tt)*] [$n:ident : $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($d)* ($n : $t [*])] [$($($x)*)?] $($rest)* }
+    };
+    // `reads:` entries, to `(prev|now Type)`.
+    (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [prev $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* (prev $t)] [$($($x)*)?] $($rest)* }
+    };
+    (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [$t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* (now $t)] [$($($x)*)?] $($rest)* }
+    };
+    // Every list is in one form: write the module.
+    (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
+     @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
+     @other [$(($op:ident $ot:ty))*] []
+     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -460,8 +514,13 @@ macro_rules! system {
                         $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                         $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
                     ],
-                    reads_other: &[$($(<$other as $crate::component::Component>::NAME,)*)?],
-                    emits: &[$($(($ev, false),)*)?],
+                    grain: &[
+                        $($crate::__pe_grain!(@read $rp $rt; $($rf)*),)*
+                        $($crate::__pe_grain!(@write $wt; [] [] []; $($wf)*),)*
+                    ],
+                    reads_other: &[$(<$ot as $crate::component::Component>::NAME,)*],
+                    prev_other: &[$($crate::__pe_grain!(@prev $op),)*],
+                    emits: &[$(($ev, false),)*],
                     creates: false $(|| $creates)?,
                     physics: false $(|| $physics)?,
                 },
@@ -499,6 +558,56 @@ macro_rules! system {
                 status
             }
         }
+    };
+}
+
+/// A binding's [`Grain`](crate::manifest::Grain), from its field list.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_grain {
+    (@prev prev) => { true };
+    (@prev now) => { false };
+    // `read:`: no list (`*` here) is the whole component; a list is reads only; empty braces don't build.
+    (@read $p:ident $t:ty; *) => {
+        $crate::manifest::Grain::read($crate::__pe_grain!(@prev $p), $crate::manifest::Fields::All)
+    };
+    (@read $p:ident $t:ty;) => {
+        compile_error!("an empty field list reads nothing; leave the braces out to read the whole component")
+    };
+    (@read $p:ident $t:ty; $($f:ident),+ $(,)?) => {
+        $crate::manifest::Grain::read(
+            $crate::__pe_grain!(@prev $p),
+            $crate::manifest::Fields::List(&$crate::manifest::sorted([
+                $($crate::manifest::field(<$t as $crate::component::Component>::FIELDS, stringify!($f))),+
+            ])),
+        )
+    };
+    (@read $p:ident $t:ty; $($x:tt)*) => {
+        compile_error!("a `read:` binding lists plain field names; `mut` and `prev` on a field are for `write:`")
+    };
+    // `write:`: no list (`*` here) writes the whole component; otherwise `mut f` writes, `prev f` reads last step's,
+    // `f` reads; empty braces don't build.
+    (@write $t:ty; [] [] []; *) => {
+        $crate::manifest::Grain::whole($crate::layout::Access::Write)
+    };
+    (@write $t:ty; [] [] [];) => {
+        compile_error!("an empty field list writes nothing; leave the braces out to write the whole component")
+    };
+    (@write $t:ty; [$($r:ident)*] [$($w:ident)*] [$($p:ident)*]; mut $f:ident $(, $($x:tt)*)?) => {
+        $crate::__pe_grain!(@write $t; [$($r)*] [$($w)* $f] [$($p)*]; $($($x)*)?)
+    };
+    (@write $t:ty; [$($r:ident)*] [$($w:ident)*] [$($p:ident)*]; prev $f:ident $(, $($x:tt)*)?) => {
+        $crate::__pe_grain!(@write $t; [$($r)*] [$($w)*] [$($p)* $f]; $($($x)*)?)
+    };
+    (@write $t:ty; [$($r:ident)*] [$($w:ident)*] [$($p:ident)*]; $f:ident $(, $($x:tt)*)?) => {
+        $crate::__pe_grain!(@write $t; [$($r)* $f] [$($w)*] [$($p)*]; $($($x)*)?)
+    };
+    (@write $t:ty; [$($r:ident)*] [$($w:ident)*] [$($p:ident)*];) => {
+        $crate::manifest::Grain::write(
+            &$crate::manifest::sorted([$($crate::manifest::field(<$t as $crate::component::Component>::FIELDS, stringify!($r))),*]),
+            &$crate::manifest::sorted([$($crate::manifest::field(<$t as $crate::component::Component>::FIELDS, stringify!($w))),*]),
+            &$crate::manifest::sorted([$($crate::manifest::field(<$t as $crate::component::Component>::FIELDS, stringify!($p))),*]),
+        )
     };
 }
 

@@ -37,8 +37,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// The order's version, in the runner's identity (pe-logic `identity`): bumped whenever the same world could order
 /// differently, such as a change to this sort, to where a script's age comes from, to the physics step's field table, or
-/// to what counts as a read or a write. Two runners whose orders differ never share an identity.
-pub const ORDER_VERSION: u32 = 1;
+/// to what counts as a read or a write. Two runners whose orders differ never share an identity. Version 2: field grain
+/// (manifest v3), and a system with any `reads:` entry reads Transform.
+pub const ORDER_VERSION: u32 = 2;
 
 /// Which side of the physics step a system runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,12 +138,19 @@ pub struct Order<F> {
     pub pins: Vec<PinUse>,
 }
 
-/// A pinned break: system `reader` (its index in the input) reads `field` one step late wherever that read closes a
-/// cycle.
+/// A pinned break: system `reader` (its index in the input) reads `fields` one step late wherever such a read closes
+/// a cycle. A pin names a component, so at field grain it covers each of that component's fields the reader reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin<F> {
     pub reader: usize,
-    pub field: F,
+    pub fields: BTreeSet<F>,
+}
+
+impl<F: Ord> Pin<F> {
+    /// A pin on one field.
+    pub fn one(reader: usize, field: F) -> Pin<F> {
+        Pin { reader, fields: BTreeSet::from([field]) }
+    }
 }
 
 /// What became of a [`Pin`] this frame.
@@ -338,7 +346,7 @@ impl<'a, K: Ord + Clone, F: Ord + Clone> Graph<'a, K, F> {
                 Some(comp) if comp.len() > 1 => (self.into[r].iter().copied())
                     .filter(|&e| {
                         let edge = &self.edges[e];
-                        comp.contains(&edge.from) && matches!(&edge.why, Some(Why::Read(f)) if *f == pin.field)
+                        comp.contains(&edge.from) && matches!(&edge.why, Some(Why::Read(f)) if pin.fields.contains(f))
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -354,12 +362,12 @@ impl<'a, K: Ord + Clone, F: Ord + Clone> Graph<'a, K, F> {
             self.pins.push(if kept.is_empty() { PinUse::Cut } else { PinUse::NotHonoured });
             for e in cut {
                 let w = self.edges[e].from;
+                let Some(Why::Read(f)) = self.edges[e].why.clone() else { unreachable!("a read edge, matched above") };
                 self.unlink(e);
-                let why = Why::Read(pin.field.clone());
-                self.cuts.push((k, w, Break { from: self.at(w), to: self.at(r), why }));
+                self.cuts.push((k, w, Break { from: self.at(w), to: self.at(r), why: Why::Read(f.clone()) }));
                 // Both ends are in one component, so the stages can meet this edge too: it is linked.
                 let at = self.edges.len();
-                self.edge(r, w, false, Some(Why::Prev(pin.field.clone())));
+                self.edge(r, w, false, Some(Why::Prev(f)));
                 self.edges[at].pin = Some(k);
             }
         }
@@ -628,7 +636,7 @@ mod tests {
         let o = order(&nodes, &Physics::default());
         assert_eq!(o.pre, vec![0, 1]);
         assert_eq!(o.breaks, vec![Break { from: At::System(1), to: At::System(0), why: Why::Read(("B", "y")) }]);
-        let o = order_pinned(&nodes, &Physics::default(), &[Pin { reader: 1, field: ("A", "x") }]);
+        let o = order_pinned(&nodes, &Physics::default(), &[Pin::one(1, ("A", "x"))]);
         assert_eq!(o.pre, vec![1, 0]);
         assert_eq!(o.breaks, vec![Break { from: At::System(0), to: At::System(1), why: Why::Read(("A", "x")) }]);
         assert_eq!(o.pins, vec![PinUse::Cut]);
@@ -648,7 +656,7 @@ mod tests {
         let mut r = node(1);
         r.writes = set(&[("D", "d")]);
         r.reads = set(&[("C", "c"), ("E", "e")]);
-        let o = order_pinned(&[w, r], &Physics::default(), &[Pin { reader: 1, field: ("C", "c") }]);
+        let o = order_pinned(&[w, r], &Physics::default(), &[Pin::one(1, ("C", "c"))]);
         assert_eq!(o.pre, vec![1, 0]);
         assert_eq!(o.pins, vec![PinUse::Cut]);
         assert_eq!(
@@ -686,10 +694,10 @@ mod tests {
         let mut r = node(1);
         r.reads = set(&[("A", "x")]);
         let nodes = [w, r];
-        let o = order_pinned(&nodes, &Physics::default(), &[Pin { reader: 1, field: ("A", "x") }]);
+        let o = order_pinned(&nodes, &Physics::default(), &[Pin::one(1, ("A", "x"))]);
         assert_eq!((o.pre.clone(), o.breaks.clone(), o.pins.clone()), (vec![0, 1], vec![], vec![PinUse::Unused]));
         // A reader index past the systems (a script that isn't running) is unused too.
-        let o = order_pinned(&nodes, &Physics::default(), &[Pin { reader: 7, field: ("A", "x") }]);
+        let o = order_pinned(&nodes, &Physics::default(), &[Pin::one(7, ("A", "x"))]);
         assert_eq!(o.pins, vec![PinUse::Unused]);
     }
 
@@ -705,7 +713,7 @@ mod tests {
         let mut c = node(2);
         c.writes = set(&[("C", "z")]);
         c.reads = set(&[("B", "y")]);
-        let pins = [Pin { reader: 2, field: ("B", "y") }, Pin { reader: 1, field: ("A", "x") }];
+        let pins = [Pin::one(2, ("B", "y")), Pin::one(1, ("A", "x"))];
         let o = order_pinned(&[a, b, c], &Physics::default(), &pins);
         assert_eq!(o.pins, vec![PinUse::Cut, PinUse::Unused]);
         assert_eq!(o.breaks, vec![Break { from: At::System(1), to: At::System(2), why: Why::Read(("B", "y")) }]);
@@ -842,9 +850,8 @@ mod tests {
                 s.feeds_physics = next(5) == 0;
                 nodes.push(s);
             }
-            let pins: Vec<Pin<F>> = (0..next(4))
-                .map(|_| Pin { reader: next(count as u64) as usize, field: FIELDS[next(6) as usize] })
-                .collect();
+            let pins: Vec<Pin<F>> =
+                (0..next(4)).map(|_| Pin::one(next(count as u64) as usize, FIELDS[next(6) as usize])).collect();
             let o = order_pinned(&nodes, &physics(), &pins);
             assert_eq!(o.pins.len(), pins.len());
             let mut place = BTreeMap::new();
@@ -896,7 +903,9 @@ mod tests {
             }
             // A cut pin's reader runs before every writer whose read it cut, so it reads the field one step late.
             for (pin, used) in pins.iter().zip(&o.pins) {
-                let cuts = o.breaks.iter().filter(|b| b.to == At::System(pin.reader) && b.why == Why::Read(pin.field));
+                let cuts = o.breaks.iter().filter(|b| {
+                    b.to == At::System(pin.reader) && matches!(&b.why, Why::Read(f) if pin.fields.contains(f))
+                });
                 match used {
                     PinUse::Cut => {
                         let mut any = false;

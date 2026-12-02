@@ -32,8 +32,65 @@ pub struct System {
     /// It may set velocities and place players (logic.md 3.2).
     pub physics: bool,
     pub bound: Vec<(String, Access)>,
+    /// The fields of each bound component it reads, writes and reads as last step's, parallel to `bound` (3.5).
+    /// Manifests v1 and v2 give the whole component, as its access says.
+    pub grain: Vec<Grain>,
     pub reads_other: Vec<String>,
+    /// Which `reads_other` components it reads as last step's (`prev`), parallel to it.
+    pub prev_other: Vec<bool>,
     pub emits: Vec<(String, bool)>,
+}
+
+/// Some fields of a component, by index, or all of them (manifest v3; pe-sdk's `Fields`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fields {
+    All,
+    /// Ascending, none twice.
+    List(Vec<u32>),
+}
+
+impl Fields {
+    pub fn none() -> Fields {
+        Fields::List(Vec::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Fields::List(l) if l.is_empty())
+    }
+
+    pub fn has(&self, i: u32) -> bool {
+        match self {
+            Fields::All => true,
+            Fields::List(l) => l.binary_search(&i).is_ok(),
+        }
+    }
+
+    /// The indices, given the component's field count.
+    pub fn indices(&self, n: u32) -> Vec<u32> {
+        match self {
+            Fields::All => (0..n).collect(),
+            Fields::List(l) => l.clone(),
+        }
+    }
+}
+
+/// Which fields of one bound component a system reads, writes, and reads as they were before this step's script
+/// writes (`prev`); a field is in at most one list (3.5, manifest v3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grain {
+    pub reads: Fields,
+    pub writes: Fields,
+    pub prev: Fields,
+}
+
+impl Grain {
+    /// A whole component read or written, as manifests v1 and v2 declare it.
+    pub fn whole(access: Access) -> Grain {
+        match access {
+            Access::Read => Grain { reads: Fields::All, writes: Fields::none(), prev: Fields::none() },
+            Access::Write => Grain { reads: Fields::none(), writes: Fields::All, prev: Fields::none() },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +146,25 @@ impl Reader<'_> {
     fn u8(&mut self) -> Result<u8, ManifestError> {
         Ok(self.take(1)?[0])
     }
+    /// A manifest v3 field list (pe-sdk's `EVERY_FIELD`, or ascending indices below `n` when the component is
+    /// declared; an undeclared one is refused at bind).
+    fn fields(&mut self, n: Option<u32>, at: &str) -> Result<Fields, ManifestError> {
+        let k = self.u32()?;
+        if k == pe_sdk::manifest::EVERY_FIELD {
+            return Ok(Fields::All);
+        }
+        let k = if k <= 256 { k } else { return Err(ManifestError(format!("{at}: too many fields ({k})"))) };
+        let mut l: Vec<u32> = Vec::new();
+        for _ in 0..k {
+            let f = self.u32()?;
+            if l.last().is_some_and(|&p| p >= f) || n.is_some_and(|n| f >= n) {
+                return Err(ManifestError(format!("{at}: field {f} out of order, twice or not in the component")));
+            }
+            l.push(f);
+        }
+        Ok(Fields::List(l))
+    }
+
     fn u32(&mut self) -> Result<u32, ManifestError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -125,7 +201,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     }
     let abi = r.u32()?;
     let sdk = r.u32()?;
-    if !matches!(sdk, 1 | 2) {
+    if !matches!(sdk, 1..=3) {
         return Err(ManifestError(format!("unsupported SDK version {sdk}")));
     }
     let batch_addr = r.u32()?;
@@ -172,6 +248,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
         }
         let (creates, physics) = (flags & FLAG_CREATES != 0, flags & FLAG_PHYSICS != 0);
         let mut bound = Vec::new();
+        let mut grain = Vec::new();
         for _ in 0..r.count(MAX_BOUND as u32, "bound components")? {
             let c = r.component_name()?;
             let a = match r.u8()? {
@@ -182,11 +259,31 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             if bound.iter().any(|(b, _): &(String, Access)| *b == c) {
                 return Err(ManifestError(format!("system {name} binds {c} twice")));
             }
+            let g = if sdk >= 3 {
+                let n = components.iter().find(|k: &&Component| k.name == c).map(|k| k.fields.len() as u32);
+                let at = format!("system {name}, {c}");
+                let g = Grain { reads: r.fields(n, &at)?, writes: r.fields(n, &at)?, prev: r.fields(n, &at)? };
+                check_grain(&g, a, &at)?;
+                g
+            } else {
+                Grain::whole(a)
+            };
             bound.push((c, a));
+            grain.push(g);
         }
         let mut reads_other = Vec::new();
+        let mut prev_other = Vec::new();
         for _ in 0..r.count(64, "reads")? {
             reads_other.push(r.component_name()?);
+            prev_other.push(if sdk >= 3 {
+                match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    p => return Err(ManifestError(format!("system {name}: bad prev byte {p}"))),
+                }
+            } else {
+                false
+            });
         }
         let mut emits = Vec::new();
         for _ in 0..r.count(64, "events")? {
@@ -197,7 +294,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
         if systems.iter().any(|s: &System| s.name == name) {
             return Err(ManifestError(format!("system {name} declared twice")));
         }
-        systems.push(System { name, stage, creates, physics, bound, reads_other, emits });
+        systems.push(System { name, stage, creates, physics, bound, grain, reads_other, prev_other, emits });
     }
     // The per-player modes, only when some field has one (pe-sdk writes no empty section).
     let mut modes: Vec<DeclaredMode> = Vec::new();
@@ -241,6 +338,30 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
 
 /// The store's layout rules, checked here so a bad declaration is refused at submission: fields inside the row,
 /// aligned to their kind, not overlapping, and no padding (a row is exactly its fields, so its bytes are defined).
+/// A binding's field lists, checked (3.5): no field in two lists, a whole-component list alone, a read binding writes
+/// nothing, a write binding writes some field.
+fn check_grain(g: &Grain, a: Access, at: &str) -> Result<(), ManifestError> {
+    let lists = [&g.reads, &g.writes, &g.prev];
+    let all = lists.iter().filter(|f| matches!(f, Fields::All)).count();
+    if all > 1 || (all == 1 && lists.iter().filter(|f| !f.is_empty()).count() > 1) {
+        return Err(ManifestError(format!("{at}: every field, and some field again")));
+    }
+    for (i, x) in lists.iter().enumerate() {
+        if let Fields::List(l) = x {
+            for f in l {
+                if lists.iter().enumerate().any(|(k, y)| k != i && y.has(*f)) {
+                    return Err(ManifestError(format!("{at}: field {f} is named twice")));
+                }
+            }
+        }
+    }
+    match a {
+        Access::Read if !g.writes.is_empty() => Err(ManifestError(format!("{at}: a read binding writes a field"))),
+        Access::Write if g.writes.is_empty() => Err(ManifestError(format!("{at}: a write binding writes no field"))),
+        _ => Ok(()),
+    }
+}
+
 /// The prefix of an engine component's name in a manifest (`pe.Light`): `pe_sdk::engine` declares them.
 pub const ENGINE_PREFIX: &str = "pe.";
 

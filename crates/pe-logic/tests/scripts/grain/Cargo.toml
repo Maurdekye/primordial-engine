@@ -1,0 +1,17 @@
+# A test script for pe-logic's field grain (docs/spec/logic.md 3.5, manifest v3): systems on different fields of one
+# component, a write to a field not marked `mut`, and a `prev` read. Its own workspace, so the root workspace never
+# builds it for the host; pe-logic's tests build it for wasm32 through the build service.
+[package]
+name = "grain"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pe-sdk = { path = "../../../../pe-sdk" }

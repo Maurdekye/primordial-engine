@@ -6,7 +6,7 @@
 pub const MANIFEST_MAGIC: [u8; 4] = *b"PEM1";
 
 /// pe-sdk's version, recorded in the manifest and pinned under the SDK hash in `CommitScript`.
-pub const SDK_VERSION: u32 = 2;
+pub const SDK_VERSION: u32 = 3;
 
 /// The most components one system may bind.
 pub const MAX_BOUND: usize = 8;

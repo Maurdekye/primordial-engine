@@ -114,8 +114,12 @@ Per module:
   - `name`, `stage` (3.5) and `mode`: `shared` (default) or `per_player` (section 7, M2). Under the local rule
     (7.1) the mode is set by the build rather than declared, for the whole script [I]. Reading a per-player field
     doesn't change it (7.1, point 2);
-  - `bound`: the components every bound object must have, each `read` or `write`;
-  - `reads_other`: components it may read on objects other than the bound one, through queries (3.4);
+  - `bound`: the components every bound object must have, each `read` or `write`, and (SDK 3, manifest v3) three
+    field lists: the fields it reads, writes, and reads as last step's (`prev`), each ascending field indices or
+    "every field" (3.5's grain). pe-logic refuses a field in two lists, a field the component lacks, a `read`
+    binding that writes a field and a `write` binding that writes none. A v1 or v2 binding uses its whole component;
+  - `reads_other`: components it may read on objects other than the bound one, through queries (3.4), each (SDK 3)
+    with a `prev` mark;
   - `emits`: the event types it may emit, each `once_for_world` or `once_per_player` (file 11, 3.5);
   - `flags`, one byte: bit 0 `creates` (it may create, destroy and copy objects), bit 1 `physics` (it may set
     velocities and place players, world-model.md 7.9). A manifest from before `physics` has 0 or 1 there and decodes
@@ -312,7 +316,8 @@ Buffered writes and commands from the same call are invisible to these reads. Fu
 construction, candidates examined and results written. A read also pays for the row copied and any ancestors
 visited to compose a Pose. The ABI version stays at 1. The unused four-argument query is replaced by the
 five-argument signature with an explicit centre. SDK manifests at version 2 add the MemberKey and Hash field
-kinds. The host continues to decode version 1.
+kinds. Version 3 adds each binding's field lists and each cross-object read's `prev` mark (3.2, 3.5). The host
+continues to decode versions 1 and 2.
 
 There is deliberately no host function for maths. Transcendental functions come from Rust's own library compiled
 into the module, so they are the same bytes on every machine [I; to check with the measurements of section 11].
@@ -352,8 +357,9 @@ into the module, so they are the same bytes on every machine [I; to check with t
     set by a `SetCycleBreak` edit through the log, under the world's edit right (the right to edit the script), so no
     machine and no player holds authority over it. The table holds at most 256 rows; a new row past that is refused
     (`TooLarge`), the same on every machine. Rows key on the asset, so a new version of the script keeps them; a
-    renamed system no longer matches its row. A row is three-way: `Cut`, `Kept` (no row's effect today; it will keep
-    a read that a script's own `prev` would cut, manifest v3), or no row.
+    renamed system no longer matches its row. A row is three-way: `Cut`, `Kept` (no effect yet [I]: it is to keep a
+    read that the script's own `prev` would cut), or no row. A pin names a component, so at field grain it covers
+    each field of that component the reader reads.
     - Pins apply one at a time, in the table's key order. A pin applies only where its read lies on a cycle: some
       writer of the component and the reader are in one strongly connected component of the graph as the earlier
       pins left it. Then each such writer's read edge is dropped (reported as "read one step late") and replaced by
@@ -369,7 +375,7 @@ into the module, so they are the same bytes on every machine [I; to check with t
       order (reading this step's value, late by default, or late by a pin) and each pin that cuts nothing or not
       fully; `cut <n>` pins line `n`, and `cut <n> default` clears it. A dash button can come later on the same data.
       M2 limit: a pin lives in the world, not the script, so a script placed in another world gets the default break
-      there until a pin is set (the author's `prev` comes with manifest v3).
+      there until a pin is set, unless the author marked the read `prev` (manifest v3), which travels with the script.
   - **When.** The order is computed at each frame's `pre_physics`, from the scripts bound then, and used for both of
     the frame's stages. It is recomputed only when that set (asset, age, module, tag) changes, so replay uses the
     order in force at each frame. A script that binds only at `post_physics` runs from the next frame. A machine
@@ -383,12 +389,28 @@ into the module, so they are the same bytes on every machine [I; to check with t
     `Transform` and `BodyState`. A player's `moved` and `prev_feet` are written by the world's frame end, between
     frames. The order's version (`pe_logic::order::ORDER_VERSION`) is in the runner's identity and changes whenever the
     same world could order differently, so two runners that order differently never share an identity.
-  - **Grain.** Manifests v1 and v2 declare whole components, so a system reads or writes each as one field. A
-    `pe.Pose` read counts as reading `Transform`. So two systems on different fields of one component can form a
-    cycle the fields don't have, and one of them reads a step late. Not built yet [I]: manifest v3 is to declare
-    fields: `write: [t: Transform { mut position, rotation }]` writes `position` and reads `rotation`. A write to a
-    field not marked `mut` is to fault the script (`InvalidRow`, naming the field, comparing only that field's
-    bytes). A read of an undeclared field can't be detected; it sees whatever the order gives.
+  - **Grain** (manifest v3, SDK 3) [V pe-logic `tests/grain.rs`]. A binding may list the fields it uses. In
+    `write:`, `mut` marks a written field, a bare field is read, and `prev` reads a field as last step's: `write: [h:
+    Health { mut hp, max }]` writes `hp` and reads `max`. In `read:`, fields are reads only, and `prev` before the
+    binding reads them as last step's: `read: [prev h: Health { hp }]`. A `reads:` entry may be `prev` too (`reads:
+    [prev Door]`). pe-sdk resolves the names when the script builds, so a field the component lacks, a field named
+    twice, `mut` under `read:` or empty braces doesn't build. The row's type is the whole component either way. So two systems on
+    different fields of one component form no cycle, and neither reads a step late.
+    - A binding without a list, and every binding of manifests v1 and v2, uses its whole component. A whole use
+      counts as a use of every field of that component that any system or PHYSICS names, so a whole write meets a
+      field read and a whole read meets a field write.
+    - A `pe.Pose` read counts as reading all of `Transform`, and so does any `reads:` entry: `ctx.near` and other
+      objects' poses come from Transforms, which a system doesn't declare apart. That read is last step's only when
+      every `reads:` entry is `prev` and the system reads or writes no `Transform` field now.
+    - A field a system reads both now and as last step's is read now: the current read wins (`read: [h: Health { hp
+      }]` with `reads: [prev Health]` reads its own `hp` now). If that closes a cycle, the cycle is reported and
+      broken like any other.
+    - A write to a field not marked `mut`, a field listed as read in a `write:` binding included, faults the script
+      with `InvalidRow`, naming the field. Only that field's bytes are compared, so layout padding never faults. It
+      depends on data, so a rare branch can fault mid-game; `code_check`'s run of the author's tests reports it too
+      [I]. A read of an undeclared field can't be detected; it sees whatever the order gives.
+    - The `reads:` rule changes the order of some existing worlds, and field grain that of rebuilt scripts, so
+      `ORDER_VERSION` is 2.
   - **The old order.** `Rule::KeyThenIndex` runs each stage by asset id, then the system's index, as before this rule.
     It keeps the runner identity runners had then, so a replay of a recording made before it selects it by the
     recording's engine version, never by a manifest's version.
