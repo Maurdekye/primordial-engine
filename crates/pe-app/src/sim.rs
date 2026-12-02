@@ -9425,6 +9425,8 @@ pub(crate) mod tests {
         frame: u64,
         hand: f32,
         ball: f32,
+        /// The gap between B's hands and the nearest ball, surface to surface, in m.
+        near: f64,
     }
 
     /// A drain run: each frame A's view advanced by, B's lead after each present frame's tick, and B's stats.
@@ -9538,10 +9540,22 @@ pub(crate) mod tests {
             last = Some(v.frame);
             let hands = v.objects.iter().filter(|o| o.hand_of.is_some_and(|(m, _)| m == b));
             let ball = v.objects.iter().filter(|o| o.hand_of.is_none()).map(|o| speed(o.linear_velocity));
+            let near = v
+                .objects
+                .iter()
+                .filter(|o| o.hand_of.is_some_and(|(m, _)| m == b))
+                .flat_map(|h| {
+                    v.objects.iter().filter(|o| o.hand_of.is_none() && o.radius < 0.1).map(move |o| {
+                        let d: f64 = (o.pos - h.pos).0.iter().map(|c| c * c).sum::<f64>().sqrt();
+                        d - f64::from(o.radius) - f64::from(h.radius)
+                    })
+                })
+                .fold(f64::INFINITY, f64::min);
             view.push(DrainFrame {
                 frame: v.frame.0,
                 hand: hands.map(|o| speed(o.linear_velocity)).fold(0.0, f32::max),
                 ball: ball.fold(0.0, f32::max),
+                near,
             });
         }
         DrainRun { view, leads, stats: sims[1].0.stats().clone() }
@@ -9552,18 +9566,6 @@ pub(crate) mod tests {
         v.get(v.len() / 2).copied().unwrap_or(0.0)
     }
 
-    /// A strike through a drain (@coordinator-opus, test 1). B's closed hands sweep at 0.63 m/s, above
-    /// the speed test's threshold all run, while its 3 s lead drains. In M1 a player sends only hand inputs, so a strike
-    /// is a closed hand pushing balls.
-    ///
-    /// - A sees B's hands at most 1.1 times their tracking speed while the lead drains, and never paused: the pose
-    ///   clock spreads each shed frame over the next ten stamps (without it, one stamp in eleven carried two frames).
-    /// - The sweep's first turn, through the pit's resting balls, strikes them at most 10% harder than the no-lead
-    ///   maximum: the hardest the same turn strikes with no lead, over four sub-frame phases (a strike's speed depends
-    ///   on where the contact falls between frames). The same turn with no lead and the hands 10% faster is printed
-    ///   beside it.
-    /// - Later turns meet balls the earlier ones scattered, which differ from run to run, so the fastest ball over the
-    ///   whole drain is printed for each run, not compared.
     /// The other player's hand moves at a loaded machine as it does when every late pose rolls back at once
     /// (@ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi; @coordinator-opus, after
     /// @fable-reviewer). Once B's lead is gone, its poses reach A about 1.5 frames late, and the coalescer holds each
@@ -9600,6 +9602,70 @@ pub(crate) mod tests {
         }
     }
 
+    /// A hand that stops dead beside a ball while its late poses are held doesn't knock it (@fable-reviewer's row for
+    /// the coalescer's hand set). B's hands sweep through the pit; they stop at the first present after the drain at
+    /// which A, with every late pose rolled back at once, sees a hand within 3 cm of a ball and closing. A body that
+    /// coasted on for the whole window (100 ms, about 6 cm at the sweep's speed) would reach it; held, the newest pose
+    /// is written at each tick, so the body coasts past the last pose only for the lateness, as rolled back at once.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "three 36 s runs of two members in the ball pit: release (--include-ignored)"
+    )]
+    fn a_hand_that_stops_dead_beside_a_ball_while_its_late_poses_are_held_does_not_knock_it() {
+        let clock = LocalClock::new(HostTime(0), RATE);
+        let frames = 36 * 60;
+        let cost = Some(Duration::from_millis(1));
+        let probe = drain_run_with(
+            Some(180),
+            Arc::new(SweepHands::until(HostTime(i64::MAX))),
+            frames,
+            cost,
+            Some(Duration::ZERO),
+        );
+        let gone = probe.gone().expect("the lead drained");
+        let closing = probe
+            .view
+            .windows(2)
+            .find(|w| w[0].frame > gone + 2 && w[0].frame + 60 < frames && w[0].near < 0.03 && w[1].near < w[0].near);
+        let Some(at) = closing.map(|w| &w[0]) else { panic!("no hand closed on a ball after the drain") };
+        // A plays B's present p at its view frame p + 1.
+        let stop = at.frame - 1;
+        let sweep = || SweepHands::until(clock.host_time_of(Frame(stop)));
+        let held = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, None);
+        let each = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, Some(Duration::ZERO));
+        let after = held.played(stop, (stop + 60).min(frames - 1));
+        let nearest = |r: &DrainRun| {
+            r.view.iter().filter(|v| after.contains(&v.frame)).map(|v| v.near).fold(f64::INFINITY, f64::min)
+        };
+        println!(
+            "B's hands stop at {stop}, {:.3} m from a ball; over view frames {after:?}: fastest ball {:.3} held, {:.3} rolled back at once; nearest gap {:.3} held, {:.3} rolled back at once",
+            at.near,
+            held.ball(&after),
+            each.ball(&after),
+            nearest(&held),
+            nearest(&each)
+        );
+        assert!(
+            held.ball(&after) <= each.ball(&after) + 0.05,
+            "a knock: {:.3} m/s held, {:.3} rolled back at once",
+            held.ball(&after),
+            each.ball(&after)
+        );
+    }
+
+    /// A strike through a drain (@coordinator-opus, test 1). B's closed hands sweep at 0.63 m/s, above
+    /// the speed test's threshold all run, while its 3 s lead drains. In M1 a player sends only hand inputs, so a strike
+    /// is a closed hand pushing balls.
+    ///
+    /// - A sees B's hands at most 1.1 times their tracking speed while the lead drains, and never paused: the pose
+    ///   clock spreads each shed frame over the next ten stamps (without it, one stamp in eleven carried two frames).
+    /// - The sweep's first turn, through the pit's resting balls, strikes them at most 10% harder than the no-lead
+    ///   maximum: the hardest the same turn strikes with no lead, over four sub-frame phases (a strike's speed depends
+    ///   on where the contact falls between frames). The same turn with no lead and the hands 10% faster is printed
+    ///   beside it.
+    /// - Later turns meet balls the earlier ones scattered, which differ from run to run, so the fastest ball over the
+    ///   whole drain is printed for each run, not compared.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "six 36 s runs of two members in the ball pit: release (--include-ignored)")]
     fn a_strike_through_a_drain_lands_at_most_about_10_percent_harder() {
