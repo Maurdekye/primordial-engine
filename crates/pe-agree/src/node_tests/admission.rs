@@ -307,3 +307,37 @@ fn an_entry_not_final_yet_is_served_by_range_however_old_its_stamp() {
     eprintln!("member 2 signed {last}; its chain's final head at each member {heads:?}; linked at 0 and 1 {linked:?}");
     assert!(heads.iter().all(|h| *h == Some(last)), "member 2's entries aren't all final: {heads:?} of {last}");
 }
+
+/// The longest time (ms) member `i`'s final frame stood still from `from_ms` to `until_ms`, sampled every 100 ms.
+fn longest_stand_still(s: &mut Sim, i: usize, from_ms: i64, until_ms: i64) -> (i64, Vec<i64>) {
+    let (mut last, mut since, mut longest) = (s.final_frame(i), from_ms, 0);
+    let mut t = from_ms;
+    while t < until_ms {
+        t += 100;
+        s.run(t);
+        let f = s.final_frame(i);
+        if f != last {
+            longest = longest.max(t - 100 - since);
+            (last, since) = (f, t);
+        }
+    }
+    longest = longest.max(until_ms - since);
+    (longest, (0..s.nodes.len()).map(|j| s.final_frame(j).0 as i64).collect())
+}
+
+/// @shader-lang's probe: three members at 120 Hz, two hands a frame each; member 1 is dark from 3 s to
+/// 63 s and comes back with its whole backlog (about 14,400 entries, P2-2). Members 0 and 2 keep finalizing through
+/// its return, and member 1 catches up. Red before: every leader capped its cut at member 1's last-held stamp (about
+/// 3 s), below its parent's frame, so nobody proposed until the cap's wait lapsed (about 30 s).
+#[test]
+fn a_quorum_keeps_finalizing_when_a_member_returns_from_a_long_dark() {
+    let mut s = Sim::new(3, 504);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.partition = Some((1, 3_000, 63_000));
+    s.run(62_000);
+    let (still, finals) = longest_stand_still(&mut s, 0, 62_000, 80_000);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap().0 as i64;
+    eprintln!("member 0's longest stand-still {still} ms; final frames {finals:?}, present {present}");
+    assert!(still <= 2_000, "member 0's final frame stood still {still} ms through member 1's return");
+}
