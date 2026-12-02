@@ -2647,6 +2647,7 @@ mod tests {
     fn scripted_join(
         builds: StubBuilds,
         stall: Duration,
+        t_welcome: Option<Duration>,
         settled: impl Fn(&Sim, &[String], MemberKey) -> bool,
     ) -> (Sim, Vec<String>, Result<CutJoin, NetError>, MemberKey) {
         use crate::api::{Facts, Ports};
@@ -2657,7 +2658,11 @@ mod tests {
         let host = crate::clock::shared();
         // Neither side closes B's dial for want of a decision while A stands still: a close A reads only after its
         // welcome fails the join (`Inviter::on_link_down`), which isn't what this test is about.
-        let undecided = |c: &mut Config| c.t_welcome = Duration::from_secs(60);
+        let undecided = |c: &mut Config| {
+            if let Some(t) = t_welcome {
+                c.t_welcome = t
+            }
+        };
         let a = Endpoint::bind_with([23; 32], loopback(), Vec::new(), true, host.clone(), None, undecided).unwrap();
         let mut b =
             Endpoint::bind_with([24; 32], loopback(), Vec::new(), false, host.clone(), None, undecided).unwrap();
@@ -2728,10 +2733,11 @@ mod tests {
         // Past B's old 20 s wait for its welcome and clock: under load a test can stand still this long (pe-app's full
         // release `--lib` run on a loaded machine once ended B's join before its build).
         const STALL: Duration = Duration::from_secs(21);
+        const UNDECIDED: Option<Duration> = Some(Duration::from_secs(60));
         use crate::join::{building, couldnt_build, couldnt_join};
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (sim, notices, joined, me_b) =
-            scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) }, Duration::ZERO, |s, n, b| {
+            scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) }, Duration::ZERO, UNDECIDED, |s, n, b| {
                 n.contains(&building(b, 1)) && s.stats().hook_entries == 1
             });
         let cj = joined.expect("B starts agreement at E");
@@ -2745,7 +2751,7 @@ mod tests {
         let fail = PrebuildFail { reason: "Compile".into(), detail: "error[E0425]: cannot find value `x`".into() };
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (sim, notices, joined, me_b) =
-            scripted_join(StubBuilds { seen: seen.clone(), outcome: Err(fail) }, STALL, |_, n, b| {
+            scripted_join(StubBuilds { seen: seen.clone(), outcome: Err(fail) }, STALL, UNDECIDED, |_, n, b| {
                 seen.lock().unwrap().first().is_some_and(|l| n.contains(&couldnt_join(b, &couldnt_build(l))))
             });
         let Some(label) = seen.lock().unwrap().first().cloned() else {
@@ -2760,6 +2766,28 @@ mod tests {
         assert!(notices.contains(&couldnt_join(me_b, &couldnt_build(&label))), "A's console says why: {notices:?}");
         assert_eq!(sim.stats().hook_entries, 0, "no Admit");
         assert!(sim.other_members().is_empty(), "A is alone");
+    }
+
+    /// An inviter that stands still past pe-net's `T_welcome` while B joins still lets B in: B dials again after a dial
+    /// closed for want of a decision ([`REDIAL_GAP`]). Each stall leaves B's first dial, and maybe its redial, closed
+    /// undecided by the time A takes the reply; the close A reads after its welcome must not end the join.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only, as a two-machine run (@coordinator-opus): run with --release")]
+    fn an_inviter_standing_still_past_t_welcome_still_lets_its_joiner_in() {
+        use crate::join::building;
+        for stall in [11, 15, 21].map(Duration::from_secs) {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (sim, notices, joined, me_b) =
+                scripted_join(StubBuilds { seen: seen.clone(), outcome: Ok(()) }, stall, None, |s, n, b| {
+                    n.contains(&building(b, 1)) && s.stats().hook_entries == 1
+                });
+            let cj = joined.unwrap_or_else(|e| {
+                panic!("A stood still {stall:?}, and B's join ended: {e:?}; A's console {notices:?}")
+            });
+            assert_eq!(cj.members.len(), 2, "A stood still {stall:?}: B is in the new epoch");
+            assert_eq!(sim.other_members(), vec![me_b], "A stood still {stall:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "A stood still {stall:?}: B built the one script");
+        }
     }
 
     /// B's simulation over its empty replica, its import of E from A under way (pe-diverge's join), and its window's
