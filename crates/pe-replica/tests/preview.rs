@@ -221,3 +221,70 @@ fn the_rollback_that_steps_the_previewed_poses_ends_the_preview() {
     let mine = set.root_at_cut(&cut, &mut s_set).expect("set's root");
     assert_eq!(mine, plain.root_at_cut(&cut, &mut s_plain).expect("plain's root"));
 }
+
+/// A closed hand's pose (its body is physical) at `p`, one frame and no hold, as pe-app sends them.
+fn closed(b: &mut EntryBuilder, f: u64, p: [f64; 3]) -> SignedEntry {
+    let pos = Pos::ORIGIN.checked_add(Offset(p)).expect("in range");
+    let pose = HandPose { pos, rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let i = Input::Hand { hand: ObjectId::from_u128(HAND), poses: vec![pose], hold: 0 };
+    b.next(Class::Input, Frame(f), Bytes::from(i.encode()))
+}
+
+/// The hand body's place and velocity.
+fn body(r: &ReplicaImpl<PeWorld>) -> ([f64; 3], [f32; 3]) {
+    let id = ObjectId::from_u128(HAND);
+    (r.physics().pose(id).expect("a body").position, r.physics().velocity(id).expect("a body").0)
+}
+
+/// The body's target (@fable-reviewer's row, ruling @coordinator-opus): in free space, after a late pose's preview,
+/// the hand's body is where, and moves as, it is on a replica that stepped the pose at its stamp
+/// and has coasted since: for a pose 1, 2 and 3 frames late that turns the hand, and for two late poses that stop it.
+#[test]
+fn a_previewed_pose_drives_the_body_where_stepping_it_and_coasting_since_would() {
+    let p = |f: u64| [-0.3 + 0.01 * f as f64, 0.6, 0.2];
+    let turned = |f: u64| [-0.3 + 0.01 * 19.0, 0.6, 0.2 + 0.012 * (f - 19) as f64];
+    for (late, age) in [(vec![20], 1), (vec![20], 2), (vec![20], 3), (vec![20, 21], 2)] {
+        let still = late.len() == 2;
+        let keys = keys();
+        let mut b = EntryBuilder::new(&keys, 1);
+        let (mut set, mut stepped) = (replica(world()), replica(world()));
+        let (mut s_set, mut s_stepped) = (Source::default(), Source::default());
+        let last = *late.last().expect("a late pose");
+        let present = last + age;
+        let mut held = Vec::new();
+        for f in 1..=present {
+            if f < 20 {
+                let e = closed(&mut b, f, p(f));
+                s_set.add(e.clone());
+                s_stepped.add(e);
+            } else if late.contains(&f) {
+                let e = closed(&mut b, f, if still { p(19) } else { turned(f) });
+                s_stepped.add(e.clone());
+                held.push(e);
+            }
+            set.advance(Frame(f), &mut s_set);
+            stepped.advance(Frame(f), &mut s_stepped);
+        }
+        // The late poses reach `set` at the present, after it stepped their frames, and are held back: an advance with
+        // nothing to step previews them.
+        for e in held.drain(..) {
+            s_set.put(e);
+        }
+        s_set.held = Some(Frame(20));
+        set.advance(Frame(present), &mut s_set);
+        stepped.advance(Frame(present), &mut s_stepped);
+        assert!(set.previewed_poses().0 > 0, "previewed: late {late:?}, age {age}");
+        let what = format!("late {late:?}, {age} frame(s) late");
+        for f in [present + 1, present + 2] {
+            set.advance(Frame(f), &mut s_set);
+            stepped.advance(Frame(f), &mut s_stepped);
+            let ((a, va), (b, vb)) = (body(&set), body(&stepped));
+            let gap = (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f64::max);
+            assert!(gap < 1e-4, "{what}: the body {gap} m off at {f} ({a:?} against {b:?})");
+            {
+                let dv = (0..3).map(|i| (va[i] - vb[i]).abs()).fold(0.0, f32::max);
+                assert!(dv < 1e-3, "{what}: the body's velocity at {f}: {va:?} against {vb:?}");
+            }
+        }
+    }
+}

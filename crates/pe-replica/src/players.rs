@@ -290,6 +290,7 @@ mod tests {
     fn a_move_ignores_every_hand_and_what_its_owner_holds() {
         let r = row(0, [0.0, 1.6, 0.0]);
         let hand = |n: u128| HandRow {
+            body_target: None,
             hand: ObjectId::from_u128(n),
             owner: MemberKey([2; 32]),
             target: Pos::ORIGIN,

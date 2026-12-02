@@ -525,7 +525,9 @@ fn drive(
     frame: Frame,
     g: f32,
 ) -> Result<(), PhysicsError> {
-    let target = Pose { position: (hand.target - origin).0, rotation: hand.rotation };
+    // A late pose's preview drives the body where the step of the pose and the coast since would have left it
+    // ([`HandRow::body_target`]), instead of coasting it on at the velocity the last re-step left.
+    let target = Pose { position: (hand.body_target.unwrap_or(hand.target) - origin).0, rotation: hand.rotation };
     if !physics.has_body(hand.hand) {
         let shape = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: HAND_RADIUS });
         let desc = BodyDesc::new(BodyKind::Kinematic, target.position).with_rotation(target.rotation).with_shape(shape);
@@ -537,7 +539,7 @@ fn drive(
     let streamed = hand
         .previous
         .is_some_and(|(stamp, span)| hand.stamp.0 <= stamp.0.saturating_add(u64::from(span)).saturating_add(coast));
-    if frame.0 >= span_end && streamed && frame.0 < span_end.saturating_add(coast) {
+    if hand.body_target.is_none() && frame.0 >= span_end && streamed && frame.0 < span_end.saturating_add(coast) {
         let (linear, angular) = physics.velocity(hand.hand)?;
         let speed = linear.iter().map(|v| v * v).sum::<f32>().sqrt();
         let scale = if speed > COAST_SPEED { COAST_SPEED / speed } else { 1.0 };

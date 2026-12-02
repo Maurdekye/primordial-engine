@@ -299,6 +299,11 @@ pub struct HandRow {
     /// Its player's strength, N: the most force its hold applies to what it holds ([`crate::hands::grab_spring`];
     /// world-model.md 8.1).
     pub strength: f32,
+    /// Where the replica drives the hand's body this frame in place of coasting it, if anywhere: a late pose's
+    /// preview, the place a step of the pose at its stamp and the coast since would have left it
+    /// ([`crate::ReplicaImpl::previewed_poses`]; pe-app's coalescer). Never the world model's: always `None` from
+    /// [`WorldModel::hands`], set by the replica for a live frame only.
+    pub body_target: Option<Pos>,
 }
 
 /// A player body's row (world-model.md 8.2; the friend test's locomotion, L3): what the drive turns into the body's
@@ -460,10 +465,10 @@ pub trait WorldModel: Send {
         None
     }
     /// A late hand pose's preview (pe-world's `World::preview_pose`): the rows a step would have left at the start of
-    /// `next` had `entry`, stamped `stamp` below it, been applied at its stamp. True if it wrote anything. The default
+    /// `next` had `entry`, stamped `stamp` below it, been applied at its stamp. The hand it wrote, if any. The default
     /// previews nothing.
-    fn preview_pose(&mut self, _stamp: Frame, _next: Frame, _entry: &SignedEntry) -> bool {
-        false
+    fn preview_pose(&mut self, _stamp: Frame, _next: Frame, _entry: &SignedEntry) -> Option<ObjectId> {
+        None
     }
     /// Whether the live frame about to end is canonical: a rung-1 replay's below its cut, whose root there is the
     /// cut's entries' alone. No prediction activates in such a frame, though its entries are watched as in any live

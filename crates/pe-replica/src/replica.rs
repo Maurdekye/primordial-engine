@@ -619,6 +619,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     set_from: Option<Frame>,
     /// Advances that previewed a late pose ([`Self::preview_late_poses`]).
     previewed: u64,
+    /// The hands a preview wrote, each with its newest pose's stamp, the frame its span and coast end, its place, and
+    /// the distance a frame its newest two poses moved, capped at the coast's speed: a live frame `f` below the coast's
+    /// end drives the body to the place plus that distance times `f` less the stamp, which is where a step of the pose
+    /// and the coast since would have left it ([`HandRow::body_target`]; ruling @coordinator-opus after
+    /// @fable-reviewer). Each advance's preview sets them anew for the hands it wrote, so an advance with no newer pose
+    /// coasts the body by the ordinary rule at the velocity the last one left it; a rollback, swap or import clears
+    /// them, so no re-step drives to them.
+    body_targets: BTreeMap<ObjectId, (Frame, Frame, Pos, [f64; 3])>,
     /// The last `take_root`'s parts, with a probe (crate::costs): the physics rows and transfer, the write into the
     /// world model with its tree cache refresh, and the root's hash.
     root_split: [u64; 3],
@@ -1004,6 +1012,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stale_rows: None,
             set_from: None,
             previewed: 0,
+            body_targets: BTreeMap::new(),
             root_split: [0; 3],
             taken: None,
             stepped: BTreeMap::new(),
@@ -1607,6 +1616,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.frame = t;
         self.stale_rows = None;
         self.set_from = None;
+        self.body_targets.clear();
         let root = self.take_root();
         if root != swap.root {
             put_back(self, backup);
@@ -2854,7 +2864,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         stage.movers = t_movers.map_or(0, costs::since).saturating_sub(digest_ns - d_movers);
         let (t_hands, d_hands, s_hands) = (at(), digest_ns, scan_ns);
         // The hand bodies for this frame, rebuilt from the world model's hands and the physics state (3.3).
-        let hands = self.world.hands();
+        let mut hands = self.world.hands();
+        // A previewed hand's body: driven to where a step of its pose and the coast since would have left it, and
+        // given that coast's velocity after the step (below).
+        let mut coasting = Vec::new();
+        if live && !self.body_targets.is_empty() {
+            let hz = f64::from(self.rate.hz());
+            for h in &mut hands {
+                if let Some(&(stamp, end, at, d)) = self.body_targets.get(&h.hand)
+                    && f < end
+                {
+                    let n = f.0.saturating_sub(stamp.0) as f64;
+                    h.body_target = at.checked_add(pe_seams::Offset(d.map(|c| c * n))).ok();
+                    coasting.push((h.hand, d.map(|c| (c * hz) as f32)));
+                }
+            }
+        }
         if observe {
             let players = self.world.players();
             for (s, author) in seen.iter_mut() {
@@ -2894,6 +2919,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         scan_ns += t.map_or(0, costs::since);
         let t = probe.then(std::time::Instant::now);
         self.faults += u64::from(self.physics.step_holding(self.dt, &reaches).is_err());
+        // The swept move carried out the correction to the target; the body leaves the frame at the velocity a step of
+        // its pose would have left it coasting at, as a re-step does (ruling @coordinator-opus after @fable-reviewer).
+        for (hand, v) in coasting {
+            if self.physics.has_body(hand)
+                && let Ok((_, angular)) = self.physics.velocity(hand)
+            {
+                self.faults += u64::from(self.physics.set_velocity(hand, v, angular).is_err());
+            }
+        }
         physics_ns += t.map_or(0, costs::since);
         let t_hits = at();
         let hits = self.step_hits(f, resimulated, &hands);
@@ -3502,6 +3536,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if !key.set {
             self.set_from = None;
         }
+        self.body_targets.clear();
         self.frame = k;
         self.stale_rows = stale;
         self.vector = vector;
@@ -3794,7 +3829,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn preview_late_poses(&mut self, held: Frame, source: &dyn EntrySource) {
         let next = self.frame;
         let from = held.max(self.floor_frame());
-        let mut wrote = false;
+        // Each hand's poses as written, oldest first, from its row before the first: (stamp, span, place).
+        let row = |h: &HandRow| (h.stamp, h.span, h.target);
+        let before: BTreeMap<ObjectId, (Frame, u32, Pos)> =
+            self.world.hands().iter().map(|h| (h.hand, row(h))).collect();
+        let mut written: BTreeMap<ObjectId, Vec<(Frame, u32, Pos)>> = BTreeMap::new();
         for f in from.0..next.0 {
             let f = Frame(f);
             let Some(all) = source.entries_at(f) else { continue };
@@ -3803,10 +3842,32 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 if stepped.is_some_and(|ids| ids.contains(&e.id())) {
                     continue;
                 }
-                wrote |= self.world.preview_pose(f, next, e);
+                if let Some(hand) = self.world.preview_pose(f, next, e)
+                    && let Some(h) = self.world.hands().iter().find(|h| h.hand == hand)
+                {
+                    written.entry(hand).or_default().push(row(h));
+                }
             }
         }
-        if wrote {
+        // The body's target: the newest pose, moving on at what its newest two poses moved a frame (the coast a
+        // step of it would start), at most the coast's speed; a pose with none before it in its stream stands.
+        let coast = frames_ceil(hands::COAST, self.rate.hz());
+        let most = f64::from(hands::COAST_SPEED) / f64::from(self.rate.hz());
+        for (hand, poses) in &written {
+            let &(stamp, span, at) = poses.last().expect("one written");
+            let prior = poses.len().checked_sub(2).map(|i| poses[i]).or_else(|| before.get(hand).copied());
+            let d = prior
+                .filter(|&(s, span, _)| span > 0 && s < stamp && stamp.0 <= s.0 + u64::from(span) + coast)
+                .map_or([0.0; 3], |(s, _, p)| {
+                    let gap = (stamp.0 - s.0) as f64;
+                    let d = (at - p).0.map(|c| c / gap);
+                    let len = d.iter().map(|c| c * c).sum::<f64>().sqrt();
+                    if len > most { d.map(|c| c * most / len) } else { d }
+                });
+            let end = Frame(stamp.0 + u64::from(span) + coast);
+            self.body_targets.insert(*hand, (stamp, end, at, d));
+        }
+        if !written.is_empty() {
             self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
             self.previewed += 1;
         }
@@ -4651,6 +4712,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.run(present, &*source, &mut budget, &mut out);
         }
         // A late pose the coalescer holds back is previewed on the live state (pe-app's coalescer).
+        // A previewed hand's body target lasts one advance (@fable-reviewer's condition 3).
+        self.body_targets.clear();
         if let Some(held) = source.held_from()
             && self.replay.is_none()
         {
@@ -4898,6 +4961,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // ring held after `Cv` belongs to the history being replaced, the floor's keyframe included.
         self.frame = cv_frame;
         self.set_from = None;
+        self.body_targets.clear();
         self.vector = held_vector.clone();
         self.ring.rewind_to(cv_frame);
         self.drop_history_above(cv_frame, false);
@@ -5036,6 +5100,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let floor = self.floor_frame();
         self.frame = c;
         self.set_from = None;
+        self.body_targets.clear();
         self.reached = self.reached.max(c);
         self.vector = Vector::based_on(root);
         if let Some(active) = self.reach_restore()

@@ -554,33 +554,34 @@ impl World {
     /// them, its transform takes the pose its pack would have placed for `next`, and the pack is left as `end_frame`
     /// would have left it, so the frames after `next` go on as if it had been stepped. Only a `Hand` or `BodyHand`
     /// input: anything else, a stamp at or past `next`, a hand whose row already has this stamp or a newer one, or an
-    /// input the step would refuse changes nothing (false). The frame's input order is untouched.
+    /// input the step would refuse changes nothing (`None`; else the hand written). The frame's input order is
+    /// untouched.
     ///
     /// A prediction only: the replica that calls it marks its live history from here as no cut's (C4's guard), and a
     /// rollback that re-steps the entry replaces what it wrote.
-    pub fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> bool {
+    pub fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> Option<ObjectId> {
         if stamp >= next || entry.entry.class != Class::Input {
-            return false;
+            return None;
         }
         let (hand, body) = match Input::decode(&entry.entry.payload) {
             Some(Input::Hand { hand, .. }) => (hand, false),
             Some(Input::BodyHand { hand, .. }) => (hand, true),
-            _ => return false,
+            _ => return None,
         };
         if self.store.get::<Hand>(hand).is_some_and(|h| h.span > 0 && h.stamp >= stamp.0) {
-            return false;
+            return None;
         }
         let seq = self.input_seq;
         let (outcome, _) = self.apply_input(stamp, entry);
         self.input_seq = seq;
         if !matches!(outcome, Outcome::Applied { .. }) {
-            return false;
+            return None;
         }
         // `end_frame` of each frame f from the stamp to `next - 1` writes the pack's item for f + 1 (k = f + 1 - stamp)
         // while k is below its length, and drops the pack once k reaches its length plus its hold.
         let k = next.0 - stamp.0;
         if body {
-            let Some(p) = self.inputs.body_packs.get(&hand).cloned() else { return true };
+            let Some(p) = self.inputs.body_packs.get(&hand).cloned() else { return Some(hand) };
             let len = p.items.len() as u64;
             let last = k.min(len - 1);
             let placed = last == 0 || {
@@ -591,7 +592,7 @@ impl World {
                 Arc::make_mut(&mut self.inputs).body_packs.remove(&hand);
             }
         } else {
-            let Some(p) = self.inputs.packs.get(&hand).cloned() else { return true };
+            let Some(p) = self.inputs.packs.get(&hand).cloned() else { return Some(hand) };
             let len = p.poses.len() as u64;
             let last = k.min(len - 1);
             let placed = last == 0 || {
@@ -608,7 +609,7 @@ impl World {
                 Arc::make_mut(&mut self.inputs).packs.remove(&hand);
             }
         }
-        true
+        Some(hand)
     }
 
     /// A member's publish (logic.md 7.4): the object live, the author a member, the field decoupled on the object

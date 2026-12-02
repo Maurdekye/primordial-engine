@@ -785,15 +785,15 @@ fn a_previewed_late_pose_leaves_the_hand_as_stepping_it_at_its_stamp_would() {
         ok(&stepped.w.apply_input(Frame(3), &late));
         run(&mut stepped.w, 3, next);
         run(&mut previewed.w, 3, next);
-        assert!(previewed.w.preview_pose(Frame(3), Frame(next), &late), "next {next}");
+        assert!(previewed.w.preview_pose(Frame(3), Frame(next), &late).is_some(), "next {next}");
         let row = |w: &World| *w.store().get::<Hand>(oid(HAND_A)).unwrap();
         let pack = |w: &World| w.hand_pack(oid(HAND_A)).map(|(s, p, h)| (s, p.to_vec(), h));
         assert_eq!(row(&previewed.w), row(&stepped.w), "the row at next {next}");
         assert_eq!(target(&previewed.w, HAND_A), target(&stepped.w, HAND_A), "the target at next {next}");
         assert_eq!(pack(&previewed.w), pack(&stepped.w), "the pack at next {next}");
         // Once written it is the row's: a second preview, or one of an older stamp, changes nothing.
-        assert!(!previewed.w.preview_pose(Frame(3), Frame(next), &late));
-        assert!(!previewed.w.preview_pose(Frame(2), Frame(next), &late));
+        assert!(previewed.w.preview_pose(Frame(3), Frame(next), &late).is_none());
+        assert!(previewed.w.preview_pose(Frame(2), Frame(next), &late).is_none());
         assert_eq!(row(&previewed.w), row(&stepped.w));
     }
 }
@@ -805,9 +805,9 @@ fn only_a_late_hand_pose_is_previewed() {
     run(&mut f.w, 0, 5);
     let before = f.w.store().get::<Hand>(oid(HAND_A)).copied();
     let g = entry(&mut f.a, &grab(TRAY, HAND_A));
-    assert!(!f.w.preview_pose(Frame(3), Frame(5), &g));
+    assert!(f.w.preview_pose(Frame(3), Frame(5), &g).is_none());
     let p = entry(&mut f.a, &hand(HAND_A, vec![pose(1.0, false)], 0));
-    assert!(!f.w.preview_pose(Frame(5), Frame(5), &p), "a stamp at next is no late pose");
+    assert!(f.w.preview_pose(Frame(5), Frame(5), &p).is_none(), "a stamp at next is no late pose");
     assert_eq!(f.w.store().get::<Hand>(oid(HAND_A)).copied(), before);
-    assert!(f.w.preview_pose(Frame(4), Frame(5), &p));
+    assert_eq!(f.w.preview_pose(Frame(4), Frame(5), &p), Some(oid(HAND_A)));
 }

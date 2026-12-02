@@ -677,11 +677,11 @@ fn a_previewed_late_body_hand_pose_leaves_the_hand_as_stepping_it_would() {
         assert!(applied(&stepped.apply_input(Frame(3), &late).0));
         run(&mut stepped, 3, next);
         run(&mut previewed, 3, next);
-        assert!(previewed.preview_pose(Frame(3), Frame(next), &late), "next {next}");
+        assert!(previewed.preview_pose(Frame(3), Frame(next), &late).is_some(), "next {next}");
         let row = |w: &World| *w.store().get::<Hand>(left).unwrap();
         assert_eq!(row(&previewed), row(&stepped), "the row at next {next}");
         assert_eq!(offset(&previewed, left, body), offset(&stepped, left, body), "the offset at next {next}");
-        assert!(!previewed.preview_pose(Frame(3), Frame(next), &late), "once only");
+        assert!(previewed.preview_pose(Frame(3), Frame(next), &late).is_none(), "once only");
         // The frames after go on alike: the pack, if any is left, writes the same poses.
         run(&mut stepped, next, next + 3);
         run(&mut previewed, next, next + 3);

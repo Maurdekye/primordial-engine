@@ -459,7 +459,7 @@ impl WorldModel for PeWorld {
         self.predict.replay_from.take()
     }
 
-    fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> bool {
+    fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> Option<ObjectId> {
         self.world.preview_pose(stamp, next, entry)
     }
 
@@ -593,6 +593,7 @@ impl WorldModel for PeWorld {
             .filter_map(|(hand, h)| {
                 let at = store.world_transform(hand)?;
                 Some(HandRow {
+                    body_target: None,
                     hand,
                     owner: h.owner,
                     target: at.pos,
