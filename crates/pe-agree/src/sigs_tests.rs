@@ -182,6 +182,21 @@ fn the_budget_refills_at_its_rate() {
     assert_eq!(got, 10);
 }
 
+// A departed member's pairs go, and its held signatures with them, so another member's signature for one of its
+// frames doesn't pair it again (@fable-reviewer's follow-up 2 on F1a).
+#[test]
+fn a_departed_member_is_not_paired_again() {
+    let (a, b, c) = (k(1), k(2), k(3));
+    let mut s = Sigs::new(N);
+    take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "r", 1)]);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(N) });
+    s.retain_members(&[a, c]);
+    assert!(s.pair_states().is_empty());
+    take_all(&mut s, &[sig(c, N, "d", "r", 1)]);
+    let pairs: Vec<_> = s.pair_states().into_iter().map(|p| (p.a, p.b)).collect();
+    assert_eq!(pairs, vec![(a, c)], "the departed member is not paired again");
+}
+
 // A3: a match below the pair's newest compared frame is recorded and leaves the state alone.
 #[test]
 fn a_late_match_is_recorded_and_changes_nothing() {

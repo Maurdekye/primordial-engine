@@ -5932,6 +5932,10 @@ impl Agreement for Node {
         self.sigs.take_events()
     }
 
+    fn sig_events_dropped(&self) -> u64 {
+        self.sigs.events_dropped()
+    }
+
     fn awaited(&self, frame: Frame) -> Vec<MemberKey> {
         self.cfg.members.iter().filter(|m| **m != self.me && self.member_horizon(m) < frame).copied().collect()
     }

@@ -750,6 +750,13 @@ pub trait Agreement: EntrySource + Send {
     fn sig_events(&mut self) -> Vec<SigEvent> {
         Vec::new()
     }
+
+    /// (S3 v1.27; @fable-reviewer's follow-up 1 on F1a.) How many frame-signature events were dropped since the start,
+    /// past the queue's bound: whenever it has risen, a reader reads [`Agreement::pair_states`] again, since a dropped
+    /// pair change leaves its own view stale. 0 in a source without frame signatures.
+    fn sig_events_dropped(&self) -> u64 {
+        0
+    }
 }
 
 /// (S3 v1.20.) [`Agreement::not_heard`]'s answer.

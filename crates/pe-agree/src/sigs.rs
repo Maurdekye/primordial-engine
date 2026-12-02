@@ -313,9 +313,11 @@ impl Sigs {
         self.events_dropped
     }
 
-    /// Drop every pair with a key outside `members` (one that left this epoch).
+    /// Drop every pair with a key outside `members` (one that left this epoch), and that key's held signatures, so a
+    /// later signature of another member's for one of its frames can't pair it again (@fable-reviewer's follow-up 2).
     pub fn retain_members(&mut self, members: &[MemberKey]) {
         self.pairs.retain(|(a, b), _| members.contains(a) && members.contains(b));
+        self.held.retain(|(_, signer), _| members.contains(signer));
     }
 
     /// Forget signatures of frames behind the window, with this member's present at `present`.
