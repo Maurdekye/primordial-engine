@@ -257,6 +257,49 @@ impl From<io::Error> for NetError {
     }
 }
 
+/// The folder under which each session keeps its entry log on disk (pe-agree's spill, v0.1.3 P2-8), once the app
+/// names it ([`set_spill_root`]); without it a session keeps none, and a re-run below what memory holds fails to
+/// repair instead.
+static SPILL_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Name the folder sessions spill their entry logs under: `<data>/spill`, each session in a folder of its own that it
+/// deletes when it ends. A crash leaves its folder, so folders there older than a day are removed now.
+pub fn set_spill_root(data_dir: &Path) {
+    let root = data_dir.join("spill");
+    if let Ok(dirs) = std::fs::read_dir(&root) {
+        let day = Duration::from_secs(24 * 3600);
+        for d in dirs.flatten() {
+            let ours = d.file_name().to_str().is_some_and(|n| {
+                let mut parts = n.split('-');
+                parts.next().is_some_and(|a| a.parse::<u32>().is_ok())
+                    && parts.next().is_some_and(|b| b.parse::<u128>().is_ok())
+                    && parts.next().is_none()
+            });
+            let old =
+                d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > day);
+            if ours && old && d.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(d.path());
+            }
+        }
+    }
+    let _ = SPILL_ROOT.set(root);
+}
+
+/// `node` with a spill in a new folder of its own under the spill root, if the app named one; a spill that can't
+/// start is reported and left out (the session runs on without it).
+fn with_spill(node: Node) -> Node {
+    let Some(root) = SPILL_ROOT.get() else { return node };
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = root.join(format!("{}-{at}", std::process::id()));
+    match pe_agree::spill::Spill::create(pe_agree::store::StdFs, &dir, pe_agree::spill::DEFAULT_CAP_BYTES) {
+        Ok(spill) => node.with_spill(Box::new(spill)),
+        Err(e) => {
+            crate::out!("no entry log on disk this session ({}): {e}", dir.display());
+            node
+        }
+    }
+}
+
 /// Where this machine's identity seed lives unless `--identity` names a file: the platform's per-user data folder
 /// (`%LOCALAPPDATA%\Primordial Engine` on Windows, per machine, never the roaming profile, which could carry one
 /// identity to two machines; `~/Library/Application Support/Primordial Engine` on macOS, the XDG
@@ -1045,7 +1088,7 @@ impl Endpoint {
             Box::new(StrictVerifier),
             (self.host)(),
         ) {
-            Ok(node) => node,
+            Ok(node) => with_spill(node),
             Err(e) => return self.fail(NetError::Join(format!("{e:?}"))),
         };
         let Some(e) = pe_agree::codec::decode_start(&start).ok().and_then(|s| s.e().cloned()) else {
@@ -1158,7 +1201,12 @@ impl Endpoint {
             return self.fail(NetError::Genesis(GenesisError::Agree { record: agree, mine }));
         }
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
-        let node = Node::new(cfg, Box::new(Identity::from_seed(&self.seed)), Box::new(StrictVerifier), (self.host)());
+        let node = with_spill(Node::new(
+            cfg,
+            Box::new(Identity::from_seed(&self.seed)),
+            Box::new(StrictVerifier),
+            (self.host)(),
+        ));
         let welcome = self.welcome.take().ok_or_else(|| NetError::Core("no welcome".into()))?;
         Ok(Session {
             me: self.me,

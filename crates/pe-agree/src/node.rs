@@ -3685,6 +3685,10 @@ impl Node {
                 _ => break,
             }
             let f = first.expect("matched above");
+            if let (Some(v), Some(spill)) = (self.final_by_frame.get(&f), &self.spill) {
+                // On disk before it leaves memory (P2-8): a re-run below `kept_from` reads it back.
+                spill.borrow_mut().append(f, v);
+            }
             if let Some(v) = self.final_by_frame.remove(&f) {
                 self.final_bytes = self.final_bytes.saturating_sub(v.iter().map(entry_bytes).sum());
                 for e in &v {
@@ -4691,6 +4695,25 @@ impl EntrySource for Node {
     /// (@design-reviewer's N2 on 57c9b27b).
     fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
         self.arrived.get(entry).copied()
+    }
+
+    /// (S2 v1.15, P2-8.) Below `kept_from`: the frame's final entries from the spill, with any still in memory there
+    /// (made final since the frame was spilled) and the pending ones served at it, in `entries_at`'s order. `None`
+    /// without a spill, at or above `kept_from`, or for a frame the spill no longer covers.
+    fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        if frame >= self.kept_from {
+            return None;
+        }
+        let Some(mut v) = self.spill.as_ref().and_then(|s| s.borrow_mut().read(frame)) else {
+            self.spill_misses.set(self.spill_misses.get() + 1);
+            return None;
+        };
+        v.extend(self.final_by_frame.get(&frame).into_iter().flatten().cloned());
+        v.extend(self.predicted.get(&frame).into_iter().flatten().cloned());
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|e| seen.insert(e.id()));
+        self.order(&mut v);
+        Some(v)
     }
 
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final

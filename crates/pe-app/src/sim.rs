@@ -845,6 +845,8 @@ pub struct Sim {
     resyncing: bool,
     /// Slow past the freeze at `n = 2`, where no resync is possible: told once per slow stint.
     cant_resync: bool,
+    /// Agreement's `spill_misses` last seen, and when the player was last told of one (P2-8).
+    spill_told: (u64, Option<HostTime>),
     /// The cut log, when `PE_CUT_LOG` names a file ([`Sim::with_cut_log`], [`crate::cutlog`]).
     cut_log: Option<crate::cutlog::CutLog>,
 }
@@ -1265,6 +1267,7 @@ impl Sim {
             stepping: crate::slow::SlowWatch::default(),
             resyncing: false,
             cant_resync: false,
+            spill_told: (0, None),
             cut_log: None,
         }
     }
@@ -1992,6 +1995,25 @@ impl Sim {
                  catching up; the others confirm without its vote"
             )
         });
+    }
+
+    /// P2-8 (@coordinator-opus): a late action needed history this machine no longer keeps (past the spill's disk
+    /// cap, or a failed disk), so the replica repairs from the other players. The player is told, at most once a
+    /// minute, not only the log.
+    fn check_spill(&mut self, now: HostTime) {
+        let misses = self.agree.stats().spill_misses;
+        if misses <= self.spill_told.0 {
+            return;
+        }
+        self.spill_told.0 = misses;
+        if self.spill_told.1.is_some_and(|t| now.0.saturating_sub(t.0) < 60_000_000_000) {
+            return;
+        }
+        self.spill_told.1 = Some(now);
+        self.notices.push(
+            "history: a late action reached back further than this machine still keeps on disk, so it is repairing              the game from the other players"
+                .to_string(),
+        );
     }
 
     /// After step 5: a resync's import ended. Imported, the member steps on from the cut and catches up; failed, it
@@ -2732,6 +2754,7 @@ impl Sim {
         }
         self.check_join(now);
         self.check_resync(now);
+        self.check_spill(now);
         // `--check-replay` (crate::replay): a replay the console asked for.
         if self.replay.is_some() && crate::replay::take_request() {
             match self.start_replay() {

@@ -841,6 +841,8 @@ fn main() {
         pe_app::out!("joining the domain at {addr} in-game: this machine's own session runs meanwhile");
         asker.ask(Want::JoinAddress((*addr).into(), None));
     }
+    // Each session's entry log on disk (pe-agree's spill), under the per-user data folder beside the identity.
+    pe_app::net::set_spill_root(identity.parent().unwrap_or_else(|| std::path::Path::new(".")));
     // The menu (S3), for a session shared with others: its role follows the manager's (app.md 4.1).
     let mut menu_seed = networked.then(|| MenuSeed {
         role: menu_role(&first_role),
