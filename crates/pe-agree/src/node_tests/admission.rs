@@ -70,7 +70,7 @@ fn a_players_inputs_are_never_refused_by_the_own_budget() {
 }
 
 /// Every member keeps waiting entries on disk past `defer_bytes` of memory ([`crate::defer_store`] on a `SimFs`).
-fn defer_all(s: &mut Sim) {
+pub(super) fn defer_all(s: &mut Sim) {
     let nodes = std::mem::take(&mut s.nodes);
     s.nodes = nodes
         .into_iter()

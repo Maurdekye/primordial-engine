@@ -214,6 +214,24 @@ struct Sim {
     second_chain: Option<(usize, pe_seams::ChainId, u64, Option<EntryRef>)>,
     /// A member whose outgoing messages are altered and padded with what it crafts (hostile.rs).
     hostile: Option<hostile::Hostile>,
+    /// v0.1.3 P2-4's delivery tests: loss, duplication, reordering and delay spikes on every link.
+    impair: Impair,
+    /// (author, receiver or every member, from ms, until ms): every `Wire::Entries` message that author sends holding
+    /// only its own entries in that window is lost (a lost tail, or a hole one member sees past).
+    lose_own: Option<(usize, Option<usize>, i64, i64)>,
+}
+
+/// Impairments on every link (v0.1.3 design note, test 1: random order, 5 % duplicates, 10 % loss).
+#[derive(Clone, Copy, Default)]
+struct Impair {
+    /// Each message is lost with this chance, per mille.
+    loss_pm: i64,
+    /// Each message that isn't lost also arrives a second time, with its own delay, with this chance, per mille.
+    dup_pm: i64,
+    /// Each copy is delayed by a further 0 to this many ms, uniformly (a reorder window).
+    reorder_ms: i64,
+    /// (period ms, length ms, extra ms): a message sent in the first `length` ms of each period is `extra` ms later.
+    spike: Option<(i64, i64, i64)>,
 }
 
 impl Sim {
@@ -312,6 +330,8 @@ impl Sim {
             reported: vec![None; n as usize],
             second_chain: None,
             hostile: None,
+            impair: Impair::default(),
+            lose_own: None,
             seq: 0,
             now: 0,
             rng: Rng(seed),
@@ -391,6 +411,19 @@ impl Sim {
             {
                 continue;
             }
+            if self.impair.loss_pm > 0 && self.rng.range(0, 1000) < self.impair.loss_pm {
+                continue;
+            }
+            if let Some((a, to, from, until)) = self.lose_own
+                && i == a
+                && to.is_none_or(|t| t == j)
+                && self.now >= from * MS
+                && self.now < until * MS
+                && let Ok(crate::codec::Wire::Entries(es)) = crate::codec::decode(&o.bytes)
+                && es.iter().all(|e| e.entry.author == self.keys.key(a))
+            {
+                continue;
+            }
             let within = |w: Option<(usize, i64, i64)>, k: usize| {
                 // Saturating: a window open to i64::MAX (ms) would wrap negative and never apply.
                 w.is_some_and(|(m, a, b)| m == k && self.now >= a.saturating_mul(MS) && self.now < b.saturating_mul(MS))
@@ -449,9 +482,58 @@ impl Sim {
                 at = self.down_free;
             }
             self.count(i, &o.bytes);
-            self.seq += 1;
-            self.net.insert((at, self.seq), (i, j, o.lane, o.bytes));
+            let copies = if self.impair.dup_pm > 0 && self.rng.range(0, 1000) < self.impair.dup_pm { 2 } else { 1 };
+            for copy in 0..copies {
+                let mut at = at;
+                if copy > 0 {
+                    // The duplicate takes its own delay from the send.
+                    at = sent + (self.rng.range(a, b) + self.rng.range(c, d)) / 2 * MS;
+                }
+                if self.impair.reorder_ms > 0 {
+                    at += self.rng.range(0, self.impair.reorder_ms) * MS;
+                }
+                if let Some((period, len, extra)) = self.impair.spike
+                    && (sent / MS) % period < len
+                {
+                    at += extra * MS;
+                }
+                self.seq += 1;
+                self.net.insert((at, self.seq), (i, j, o.lane, o.bytes.clone()));
+            }
         }
+    }
+
+    /// The design's horizon rule (v0.1.3, section 2): no entry with an effect can still arrive stamped below a
+    /// member's horizon. Every entry each member submitted that another doesn't hold yet must be stamped at or above
+    /// that one's horizon. `held` remembers what each member was once seen holding, since old entries leave memory.
+    /// Returns how many (member, entry) pairs not held yet it checked, so a run shows the check had something to check.
+    fn assert_horizon_holds(&self, held: &mut [std::collections::HashSet<EntryRef>]) -> usize {
+        let mut unheld = 0;
+        for (j, held) in held.iter_mut().enumerate() {
+            if self.absent[j] {
+                continue;
+            }
+            let Some(h) = self.nodes[j].horizon() else { continue };
+            for i in 0..self.nodes.len() {
+                let key = pe_log::ChainKey { author: self.keys.key(i), chain: self.builders[i].chain() };
+                for (id, stamp) in self.submitted[i].iter().zip(&self.submitted_at[i]) {
+                    if held.contains(id) {
+                        continue;
+                    }
+                    if self.nodes[j].holds_entry(&key, id) {
+                        held.insert(*id);
+                        continue;
+                    }
+                    unheld += 1;
+                    assert!(
+                        *stamp >= h,
+                        "at {} ms member {j}'s horizon {h:?} passed member {i}'s entry at {stamp:?}, not held there",
+                        self.now / MS
+                    );
+                }
+            }
+        }
+        unheld
     }
 
     /// scale-eval: tally one message member `i` puts on the network.
@@ -4589,3 +4671,5 @@ mod voters;
 mod stamps;
 // v0.1.3 part 2, P2-2: admission never drops.
 mod admission;
+// v0.1.3 part 2, P2-4: delivery through loss, duplicates and reordering.
+mod delivery;

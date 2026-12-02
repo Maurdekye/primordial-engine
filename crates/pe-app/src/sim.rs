@@ -6018,8 +6018,36 @@ pub(crate) mod tests {
         /// then takes its usual delay, as packets a sender held and released together would (the E1 harness's burst
         /// mode, crate::resolve_cost). Unlike `dark`, nothing sent after `until` waits.
         pub(crate) hold: ByLink<(i64, i64)>,
+        /// v0.1.3 P2-4's lossy links, by (from, to), per mille: a message is lost with the first chance, and one that
+        /// isn't arrives a second time, with its own delay, with the second. pe-net's streams never lose a message;
+        /// these model the guarantee not resting on the transport (v0.1.3 design note 5).
+        pub(crate) loss_dup: ByLink<(u64, u64)>,
+        /// If set, `loss_dup` applies to this lane only (P2-4's measurement of which lane's loss sets finality's
+        /// trail).
+        pub(crate) loss_lane: Arc<std::sync::Mutex<Option<Lane>>>,
+        /// Delay spikes by (from, to): (period, length, extra), host nanoseconds. A message sent in the first `length`
+        /// of each period arrives `extra` later.
+        pub(crate) spike: ByLink<(i64, i64, i64)>,
         /// Messages sent, for the jitter's sequence.
         sent: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Hub {
+        /// The next draw of the hub's fixed sequence (splitmix64 over the count of draws), so a run repeats.
+        fn draw(&self) -> u64 {
+            let mut z = self.sent.fetch_add(1, Ordering::SeqCst).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        /// A one-way delay on `(from, to)`: jittered if set, else fixed (none unless set).
+        fn delay_of(&self, from: MemberKey, to: MemberKey) -> i64 {
+            match self.jitter.lock().expect("the jitter").get(&(from, to)).copied() {
+                Some((lo, hi)) => lo + (self.draw() % (hi - lo + 1) as u64) as i64,
+                None => self.delay.lock().expect("the delays").get(&(from, to)).copied().unwrap_or(0),
+            }
+        }
     }
 
     pub(crate) struct Port {
@@ -6032,22 +6060,10 @@ pub(crate) mod tests {
         pub(crate) fn new(me: MemberKey, hub: Hub) -> Port {
             Port { me, hub, events: Arc::default() }
         }
-    }
 
-    impl Transport for Port {
-        fn send(&mut self, to: MemberKey, lane: Lane, bytes: bytes::Bytes) {
-            let jitter = self.hub.jitter.lock().expect("the jitter").get(&(self.me, to)).copied();
-            let d = match jitter {
-                Some((lo, hi)) => {
-                    // splitmix64 over the count of messages sent.
-                    let mut z = self.hub.sent.fetch_add(1, Ordering::SeqCst).wrapping_add(0x9e37_79b9_7f4a_7c15);
-                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                    z ^= z >> 31;
-                    lo + (z % (hi - lo + 1) as u64) as i64
-                }
-                None => self.hub.delay.lock().expect("the delays").get(&(self.me, to)).copied().unwrap_or(0),
-            };
+        /// One copy of a message onto the hub, with the link's delay, holds, dark windows and spikes.
+        fn send_once(&mut self, to: MemberKey, lane: Lane, bytes: bytes::Bytes) {
+            let d = self.hub.delay_of(self.me, to);
             let late = self.hub.image_late.lock().expect("the image delays").get(&(self.me, to)).copied();
             let image =
                 |b: &[u8]| matches!(pe_diverge::msg::Msg::decode(b), Ok(pe_diverge::msg::Msg::PhysicsReply { .. }));
@@ -6062,6 +6078,11 @@ pub(crate) mod tests {
                 _ => now,
             };
             let mut at = leaves + d;
+            if let Some((period, len, extra)) = self.hub.spike.lock().expect("the spikes").get(&(self.me, to)).copied()
+                && now.rem_euclid(period) < len
+            {
+                at += extra;
+            }
             if let Some((from, until)) = self.hub.dark.lock().expect("the dark windows").get(&(self.me, to)).copied()
                 && now < until
                 && at >= from
@@ -6078,6 +6099,24 @@ pub(crate) mod tests {
             let q = boxes.entry(to).or_default();
             let i = q.partition_point(|m| m.at <= at);
             q.insert(i, r);
+        }
+    }
+
+    impl Transport for Port {
+        fn send(&mut self, to: MemberKey, lane: Lane, bytes: bytes::Bytes) {
+            let (loss, dup) =
+                self.hub.loss_dup.lock().expect("the losses").get(&(self.me, to)).copied().unwrap_or((0, 0));
+            let (loss, dup) = match *self.hub.loss_lane.lock().expect("the loss lane") {
+                Some(l) if l != lane => (0, 0),
+                _ => (loss, dup),
+            };
+            if loss > 0 && self.hub.draw() % 1000 < loss {
+                return;
+            }
+            let copies = if dup > 0 && self.hub.draw() % 1000 < dup { 2 } else { 1 };
+            for _ in 0..copies {
+                self.send_once(to, lane, bytes.clone());
+            }
         }
         fn poll(&mut self) -> Option<Received> {
             let now = self.hub.now.load(Ordering::SeqCst);
@@ -8275,6 +8314,297 @@ pub(crate) mod tests {
             }
         }
         out
+    }
+
+    // ---- v0.1.3 P2-4: delivery over lossy links (design note 7, test 2) ----
+
+    /// What [`lossy_link_run`] saw of each member.
+    #[derive(Debug)]
+    struct LossySeen {
+        final_frame: u64,
+        /// While the links were lossy: how far its final frame trailed the present, the largest and the 95th
+        /// percentile over every frame, in seconds (design note 8's "finality's trail behind the present").
+        trail_max_s: f64,
+        trail_p95_s: f64,
+        /// Per chain (by author index), how many entries its final log holds, and whether their seqs run from 1 with
+        /// no gap up to a seq this member's final cut includes.
+        final_seqs: Vec<(usize, u64, bool)>,
+        /// Entries of its final log at a frame other than their stamp.
+        off_stamp: usize,
+        voids: usize,
+        root_splits: u64,
+        diverged: u64,
+        damaged: u64,
+        rung_failures: u64,
+    }
+
+    /// Two members of the ball pit on scripted time, sweeping their hands to the end (`secs`), on links that lose 10 %
+    /// of messages, duplicate 5 %, reorder within 200 ms (a 25-225 ms jittered delay) and add 1 s to what is sent in the
+    /// first second of every 10 (v0.1.3 design note 7, test 2), until `heal_s`; after it every link is a plain 25 ms. Each node spills
+    /// (P2-8, on SimFs), so at the end each member's whole final log is read back, from memory and the spill: a late
+    /// entry is final at its stamp below frames already final, so the log can't be read frame by frame as it goes.
+    /// Returns what each member saw, whether the members' final logs are the same, and whether the final cut's agreed
+    /// root equals an oracle's: a fresh replica stepped from genesis over member 0's final log, then finalized at that cut.
+    fn lossy_link_run(heal_s: f64, secs: u64, seed: u64) -> (Vec<LossySeen>, bool, Option<(Frame, bool)>) {
+        lossy_link_run_with(LossyLinks::DESIGN, heal_s, secs, seed)
+    }
+
+    /// One link profile of [`lossy_link_run_with`], each way.
+    #[derive(Clone, Copy, Debug)]
+    struct LossyLinks {
+        /// Lost and duplicated, per mille.
+        loss_dup: (u64, u64),
+        /// The one-way delay's range, ns (a fixed 25 ms when both ends are equal).
+        jitter: (i64, i64),
+        /// A 1 s spike in the first second of every 10.
+        spikes: bool,
+        /// Loss and duplication on this lane only (every lane if none).
+        lane: Option<Lane>,
+    }
+
+    impl LossyLinks {
+        /// The design note's test 2.
+        const DESIGN: LossyLinks =
+            LossyLinks { loss_dup: (100, 50), jitter: (25_000_000, 225_000_000), spikes: true, lane: None };
+        const CLEAN: LossyLinks =
+            LossyLinks { loss_dup: (0, 0), jitter: (25_000_000, 25_000_000), spikes: false, lane: None };
+    }
+
+    /// [`lossy_link_run`] on `links` until `heal_s`.
+    fn lossy_link_run_with(
+        links: LossyLinks,
+        heal_s: f64,
+        secs: u64,
+        seed: u64,
+    ) -> (Vec<LossySeen>, bool, Option<(Frame, bool)>) {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let ns = |s: f64| (s * 1e9) as i64;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(seed, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        hub.sent.store(seed, Ordering::SeqCst);
+        let k = [keys.key(0), keys.key(1)];
+        for (a, b) in [(0, 1), (1, 0)] {
+            hub.jitter.lock().expect("the jitter").insert((k[a], k[b]), links.jitter);
+            hub.loss_dup.lock().expect("the losses").insert((k[a], k[b]), links.loss_dup);
+            *hub.loss_lane.lock().expect("the loss lane") = links.lane;
+            if links.spikes {
+                hub.spike.lock().expect("the spikes").insert((k[a], k[b]), (ns(10.0), ns(1.0), ns(1.0)));
+            }
+        }
+        let world = || pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+        let mut sims = Vec::new();
+        for i in 0..2 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = NodeConfig::new(line, members.clone(), genesis);
+            let spill = pe_agree::spill::Spill::create(
+                pe_agree::store::SimFs::new(),
+                std::path::Path::new("spill"),
+                pe_agree::spill::DEFAULT_CAP_BYTES,
+            )
+            .expect("a spill");
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0))
+                .with_spill(Box::new(spill));
+            let replica =
+                crate::world::ball_pit(world(), &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_event_log(log.clone())
+                .with_diverge(pe_diverge::Config::default(), None)
+                .expect("pe-diverge");
+            sims.push((sim, log));
+        }
+        let frames = secs * RATE.hz() as u64;
+        let heal = (heal_s * RATE.hz() as f64) as u64;
+        let mut trails: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        for f in 1..=frames {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            if f == heal {
+                hub.jitter.lock().expect("the jitter").clear();
+                hub.loss_dup.lock().expect("the losses").clear();
+                hub.spike.lock().expect("the spikes").clear();
+                hub.delay.lock().expect("the delays").extend([((k[0], k[1]), 25_000_000), ((k[1], k[0]), 25_000_000)]);
+            }
+            for (i, (sim, _)) in sims.iter_mut().enumerate() {
+                sim.tick(now);
+                if f < heal {
+                    trails[i].push(f.saturating_sub(sim.agree.final_cut().map_or(0, |c| c.cut.at.frame.0)));
+                }
+            }
+        }
+        let hz = RATE.hz() as f64;
+        let trail = |i: usize| {
+            let mut t = trails[i].clone();
+            t.sort_unstable();
+            let p95 = t.get(t.len() * 95 / 100).copied().unwrap_or(0);
+            (t.last().copied().unwrap_or(0) as f64 / hz, p95 as f64 / hz)
+        };
+        // Each member's final log below the lower final frame of the two, frame by frame, from memory or the spill.
+        let low = sims.iter().map(|(sim, _)| sim.agree.final_cut().map_or(0, |c| c.cut.at.frame.0)).min().unwrap_or(0);
+        let logs: Vec<Vec<Vec<pe_seams::SignedEntry>>> = sims
+            .iter()
+            .map(|(sim, _)| {
+                (0..low)
+                    .map(|f| {
+                        let f = Frame(f);
+                        sim.agree
+                            .entries_at(f)
+                            .map(<[_]>::to_vec)
+                            .or_else(|| sim.agree.entries_spilled(f))
+                            .expect("a final frame in memory or the spill")
+                    })
+                    .collect()
+            })
+            .collect();
+        let ids = |log: &Vec<Vec<pe_seams::SignedEntry>>| -> Vec<Vec<pe_seams::EntryRef>> {
+            log.iter().map(|v| v.iter().map(|e| e.id()).collect()).collect()
+        };
+        let same_logs = ids(&logs[0]) == ids(&logs[1]);
+        // The oracle: member 0's final cut at or below `low`, replayed from genesis over member 0's log.
+        let oracle = sims[0].0.agree.final_cut().cloned().filter(|fc| fc.cut.at.frame.0 <= low).map(|fc| {
+            let mut fresh = crate::world::ball_pit(world(), &members, keys.key(0), RATE, clock.clone(), runner())
+                .expect("a replica");
+            let mut source = FinalLog { fin: fc.clone(), frames: logs[0].clone() };
+            // Step it from genesis over the recorded log to the cut, then compare its root there with the agreed one.
+            fresh.set_budget(Duration::from_secs(3_600));
+            let mut verdict = pe_seams::Finalized::NotReady;
+            for _ in 0..1_000 {
+                let _ = fresh.advance(fc.cut.at.frame, &mut source);
+                verdict = fresh.finalize(&fc, &mut source);
+                if !matches!(verdict, pe_seams::Finalized::NotReady) {
+                    break;
+                }
+            }
+            (fc.cut.at.frame, matches!(verdict, pe_seams::Finalized::Agreed))
+        });
+        let author = |key: MemberKey| (0..2).find(|&i| keys.key(i) == key).expect("a member");
+        let seen = sims
+            .iter()
+            .enumerate()
+            .map(|(i, (sim, log))| {
+                let d = sim.diverge_counters().expect("pe-diverge");
+                let voids =
+                    log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
+                let mut seqs: BTreeMap<(MemberKey, pe_seams::ChainId), Vec<u64>> = BTreeMap::new();
+                let mut off_stamp = 0;
+                for (f, v) in logs[i].iter().enumerate() {
+                    for e in v {
+                        seqs.entry((e.entry.author, e.entry.chain)).or_default().push(e.entry.seq);
+                        off_stamp += usize::from(e.entry.stamp.0 != f as u64);
+                    }
+                }
+                // Gap-free from 1, and final: the chain's highest seq in the log is in this member's final cut (the log
+                // is read from `entries_at`, which serves held entries; @fable-reviewer's Low 1 on P2-4).
+                let fin = sim.agree.final_cut().map(|c| c.cut.clone());
+                let final_seqs = seqs
+                    .iter()
+                    .map(|((a, chain), v)| {
+                        let mut v = v.clone();
+                        v.sort_unstable();
+                        let whole = v.iter().enumerate().all(|(n, &q)| q == n as u64 + 1)
+                            && v.last().is_some_and(|&q| fin.as_ref().is_some_and(|c| c.includes(chain, q)));
+                        (author(*a), v.len() as u64, whole)
+                    })
+                    .collect();
+                LossySeen {
+                    final_frame: sim.agree.final_cut().map_or(0, |c| c.cut.at.frame.0),
+                    trail_max_s: trail(i).0,
+                    trail_p95_s: trail(i).1,
+                    final_seqs,
+                    off_stamp,
+                    voids,
+                    root_splits: sim.stats().root_splits,
+                    diverged: d.diverged,
+                    damaged: d.damaged,
+                    rung_failures: d.rung_failures,
+                }
+            })
+            .collect();
+        (seen, same_logs, oracle)
+    }
+
+    /// P2-4's measurement (not a gate): finality's trail behind the present on each part of test 2's links alone, and
+    /// on all of them, for 60 s of two members sweeping their hands (healed at 50 s), to show what makes test 2's trail.
+    #[test]
+    #[ignore = "a measurement, in release: finality's trail behind the present per link impairment"]
+    fn finality_s_trail_on_each_impairment_of_the_lossy_links() {
+        let d = LossyLinks::DESIGN;
+        let c = LossyLinks::CLEAN;
+        let cases = [
+            ("clean 25 ms", c),
+            ("10 % loss, 5 % dup", LossyLinks { loss_dup: d.loss_dup, ..c }),
+            (
+                "10 % loss, 5 % dup, protocol lane only (votes, proposals, asks)",
+                LossyLinks { loss_dup: d.loss_dup, lane: Some(Lane::Protocol), ..c },
+            ),
+            (
+                "10 % loss, 5 % dup, action lane only (entries and answers)",
+                LossyLinks { loss_dup: d.loss_dup, lane: Some(Lane::Action), ..c },
+            ),
+            ("25-225 ms jitter", LossyLinks { jitter: d.jitter, ..c }),
+            ("1 s spike every 10 s", LossyLinks { spikes: true, ..c }),
+            ("all (test 2)", d),
+        ];
+        for (what, links) in cases {
+            let (seen, same, oracle) = lossy_link_run_with(links, 50.0, 60, 2431);
+            let t: Vec<(f64, f64)> = seen.iter().map(|m| (m.trail_p95_s, m.trail_max_s)).collect();
+            println!("{what}: trail (p95 s, max s) per member {t:?}; same logs {same}; oracle {oracle:?}");
+        }
+    }
+
+    /// A recorded final log as an entry source for the oracle's replay: everything below `fin`'s frame, kept from
+    /// genesis, never trimmed or changed.
+    struct FinalLog {
+        fin: pe_seams::agree::FinalCut,
+        frames: Vec<Vec<pe_seams::SignedEntry>>,
+    }
+
+    impl pe_seams::EntrySource for FinalLog {
+        fn final_cut(&self) -> Option<&pe_seams::agree::FinalCut> {
+            Some(&self.fin)
+        }
+        fn entries_at(&self, frame: Frame) -> Option<&[pe_seams::SignedEntry]> {
+            Some(self.frames.get(frame.0 as usize).map_or(&[], |v| v.as_slice()))
+        }
+        fn kept_from(&self) -> Frame {
+            Frame(0)
+        }
+        fn keep_final_from(&mut self, _: Frame, _: Frame) {}
+        fn take_changed_from(&mut self) -> Option<Frame> {
+            None
+        }
+    }
+
+    /// v0.1.3 P2-4, test 2 (the user's hard condition 1a): two members sweep their hands for 120 s on links that lose
+    /// 10 %, duplicate 5 %, reorder within 200 ms and spike by 1 s every 10 s, healed at 110 s. Every entry either
+    /// signed is final at both at its stamp, with the same final log at both, in chain order with no gap (nothing shed
+    /// or lost), nothing void, finality back within 1 s of the present by the end, the members never split or diverge,
+    /// and the final cut's root is a fresh replica's, stepped from genesis over the final log. Prints finality's trail
+    /// behind the present while the links were lossy.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "120 s of two members in the ball pit: release (--include-ignored)")]
+    fn every_entry_is_final_at_its_stamp_over_lossy_links_and_matches_a_replay_from_genesis() {
+        let (seen, same_logs, oracle) = lossy_link_run(110.0, 120, 2431);
+        println!("lossy links: {seen:#?}; same final logs {same_logs}; oracle {oracle:?}");
+        for (i, m) in seen.iter().enumerate() {
+            assert!(
+                m.final_frame + RATE.hz() as u64 >= 120 * RATE.hz() as u64,
+                "member {i}: finality fell behind: {m:?}"
+            );
+            assert!(m.final_seqs.len() >= 2 && m.final_seqs.iter().all(|c| c.2), "member {i}: a gap: {m:?}");
+            assert_eq!((m.voids, m.off_stamp), (0, 0), "member {i}: void, or final off its stamp: {m:?}");
+            assert_eq!((m.root_splits, m.diverged, m.damaged, m.rung_failures), (0, 0, 0, 0), "member {i}: {m:?}");
+        }
+        assert!(same_logs, "the members' final logs differ");
+        assert_eq!(oracle.map(|o| o.1), Some(true), "the final root isn't the oracle's: {oracle:?}");
     }
 
     /// The spill notice's text, as ruled (@coordinator-opus), with no run of spaces (@fable-reviewer's

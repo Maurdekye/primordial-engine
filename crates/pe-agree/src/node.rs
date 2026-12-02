@@ -504,6 +504,12 @@ pub struct Node {
     /// Entries shed past a sender's unchecked bound (unverified, so no hole is recorded: a real author's chain still
     /// shows its hole through its head announcements and the range refetch). A diagnostic.
     unchecked_shed: u64,
+    /// Range answers this member gave that started above the seq asked for (it lacks that seq, or no longer indexes
+    /// it; a diagnostic, P2-4).
+    range_above: u64,
+    /// Entries inserted that had been asked for by id (`wanted`; a P2-4 diagnostic).
+    #[cfg(test)]
+    by_id_inserted: u64,
     /// Per chain: the entries held, by seq (the first at a seq), to serve a range refetch.
     by_seq: BTreeMap<ChainKey, BTreeMap<u64, EntryRef>>,
     /// Per chain: the highest seq this member has seen checked (held, waiting or refused). Only the author can raise
@@ -1394,6 +1400,9 @@ impl Node {
             verify_budget: BTreeMap::new(),
             unchecked: BTreeMap::new(),
             unchecked_shed: 0,
+            range_above: 0,
+            #[cfg(test)]
+            by_id_inserted: 0,
             by_seq: BTreeMap::new(),
             seen_high: BTreeMap::new(),
             vote_high: BTreeMap::new(),
@@ -2547,6 +2556,10 @@ impl Node {
         let prev = e.entry.prev;
         let e_seq = e.entry.seq;
         let solicited = self.wanted.contains_key(&id);
+        #[cfg(test)]
+        if solicited {
+            self.by_id_inserted += 1;
+        }
         let hinted_by = self.hinted.get(&id).map(|h| h.1);
         let hinted = hinted_by.is_some();
         let unchecked = AcceptAll;
@@ -4807,6 +4820,12 @@ impl Node {
         self.shed_from.keys().map(|k| k.author).collect()
     }
 
+    /// Whether this member holds entry `id` of chain `key` (P2-4's horizon check).
+    #[cfg(test)]
+    pub(crate) fn holds_entry(&self, key: &ChainKey, id: &EntryRef) -> bool {
+        self.log.get(key, id).is_some()
+    }
+
     /// Entries shed past an author's honest allowance or the disk cap (their places kept as holes; a diagnostic).
     pub fn shed_entries(&self) -> u64 {
         self.shed_entries
@@ -5050,8 +5069,25 @@ impl Node {
         self.outage_admitted
     }
 
+    /// Entries inserted that had been asked for by id (P2-4's deaf-member measurement).
+    #[cfg(test)]
+    pub(crate) fn by_id_inserted(&self) -> u64 {
+        self.by_id_inserted
+    }
+
+    /// Range answers that started above the seq asked for (P2-4's diagnostic).
+    pub fn range_answers_above(&self) -> u64 {
+        self.range_above
+    }
+
     pub fn deferred_entries(&self) -> usize {
         self.deferred.values().map(|q| q.entries.len()).sum()
+    }
+
+    /// Waiting entries on disk (P2-4's pinned-vs-live measurement).
+    #[cfg(test)]
+    pub(crate) fn deferred_on_disk(&self) -> usize {
+        self.deferred.values().map(|q| q.entries.values().filter(|w| matches!(w.0, Waiting::Disk { .. })).count()).sum()
     }
 
     /// How many blocks from just above the final cut up to `cut`'s, if it descends from the final cut (a diagnostic:
@@ -5526,6 +5562,14 @@ impl Agreement for Node {
                         m.range(from_seq..).take(count).filter_map(|(_, id)| self.log.get(&key, id).cloned()).collect()
                     })
                     .unwrap_or_default();
+                // An answer starting above the asked seq (this member lacks it, or pruned it as final below `kept_from`)
+                // still goes: under loss the asker lacks the entries above it too. Answering only from the asked seq
+                // (@engine-architect's Low on P2-2 round 4) left a member dark on a 20 % lossy link final at frame 24
+                // for good (stamps.rs, seed 71) [V]. Counted, so a hole no range can fill shows in a number
+                // (@fable-reviewer).
+                if es.first().is_some_and(|e| e.entry.seq != from_seq) {
+                    self.range_above += 1;
+                }
                 if !es.is_empty() {
                     let b = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
                     self.out.push(Outgoing { to: from, lane: Lane::Action, bytes: b });

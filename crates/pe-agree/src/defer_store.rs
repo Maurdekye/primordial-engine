@@ -13,8 +13,9 @@ use pe_seams::SignedEntry;
 use crate::store::Fs;
 
 /// The most bytes all waiting entries may take on disk in one session, beside the entry log's own cap
-/// ([`crate::spill::DEFAULT_CAP_BYTES`]). A placeholder [I] until P2-4's measurements size it: an honest member back
-/// from ten dark minutes brings about 19 MB per author (two hand entries a frame at 60 Hz, unthinned).
+/// ([`crate::spill::DEFAULT_CAP_BYTES`]). It bounds a flood: an honest flush waits nearly all in memory (P2-4 [V]: 292 s
+/// of two hands a frame, 35,040 entries, at most about 1,100 waiting, 270 KB), and at 32 KiB of memory per queue about
+/// 1 MB on disk.
 pub const DEFER_DISK_CAP: u64 = 256 << 20;
 
 /// The largest segment before a new one starts.

@@ -97,13 +97,17 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       arrival rate, and is not capped by the history kept: an honest member back from minutes dark brings minutes of
       entries. Ten minutes of two hands a frame at 60 Hz is about 72,000 entries, about 19 MB per author [I] (that
       is not `per_s × keep_s`, which is about 2.2 MB, roughly `defer_bytes`). All authors' waiting entries share one
-      disk cap per session (`DEFER_DISK_CAP`, 256 MiB, a placeholder until P2-4 measures), beside the entry log's,
+      disk cap per session (`DEFER_DISK_CAP`, 256 MiB: it bounds a flood, since P2-4 measured an honest flush
+      nearly all in memory), beside the entry log's,
       counted on the live segments' bytes. That bounds disk by live segments, not live bytes: a segment stays while
-      any one of its records waits, so sparse long-waiting records pin whole 4 MiB segments. An honest backlog
-      interleaved with a flooder at twice the budget pins about three times its own bytes [I] (a ten-minute 19 MB
-      backlog about 57 MB, inside the cap); the worst case, one waiting record per segment, fills the cap with 64
-      records, after which the cap's shed order applies (@engine-architect's Low). P2-4's ten-minute measurement
-      reports pinned against live bytes; compaction or smaller segments wait for that figure.
+      any one of its records waits, so sparse long-waiting records pin whole 4 MiB segments: the worst case, one
+      waiting record per segment, fills the cap with 64 records, after which the cap's shed order applies
+      (@engine-architect's Low). Measured by P2-4 [V, pe-agree Sim, n = 3]: an honest flush of 35,040 entries (292 s
+      of two hands a frame held, then sent at once) waits almost wholly in memory (at most about 1,100 entries,
+      270 KB, under the 2 MiB `defer_bytes`); with 32 KiB of memory per queue at most about 960 records wait on
+      disk, about 1.04 MB on disk against 0.24 MB live, a ratio of up to 37 while only a few records hold a segment.
+      As a ratio that is large, but in bytes it stays near one segment per queue, far inside the cap, so compaction
+      and smaller segments aren't needed for it.
     - **Shed past it, keeping the place.** Past the allowance, or past the disk cap, the newest end of a queue is
       shed. At the cap the author furthest over its allowance sheds first (one that has already gone past it, holding
       a shed hole, before one that hasn't; then by waiting entries over allowance), its newest entries, until the
@@ -137,6 +141,24 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       `min_backlog`, with the same values), but what counts as a fault between members changes: a flood is never
       refused as `RateExceeded`, and nothing past a sender's check limit is dropped unchecked, so builds before and
       after it would judge each other's floods differently.
+    - **Delivery, as measured (v0.1.3 P2-4; design note 7, tests 1 and 2).** [V] pe-agree's Sim, three members
+      signing for 20 s over links that lose 10 %, duplicate 5 % and reorder within 200 ms (one seed with a 1 s spike
+      every 10 s): every signed entry is final at every member, none void, shed, refused or a fault, and no member's
+      horizon passes an entry it doesn't hold yet (checked every 100 ms; a mutation that lets an announcement lift
+      the horizon over a hole fails it). A lost tail (an author's last 300 ms lost, then silence) is found through
+      head announcements; a high seq taken first never moves the horizon past the hole below it. pe-app, two members
+      of the ball pit for 120 s on such links (healed at 110 s): the same final log at both, each chain gap-free,
+      every entry at its stamp, and the final root equal to a fresh replica's stepped from genesis over that log.
+      Finality trails the present while the links are lossy: 95th percentile 0.45 s clean, 1.1 s with the jitter,
+      1.3 s with the spikes, 4.4 s with the loss and 6.1 s with all of them. The loss's share splits by lane: 10 %
+      loss on the protocol lane alone (votes, proposals, range asks) trails 2.4 s, on the action lane alone (entries
+      and their answers) 1.25 s, and losses on both compound (4.4 s, not the sum). With no entry lost there is nothing
+      to ask for again, so the protocol lane's 2.4 s is the view timeout after a lost vote or proposal, which M2's
+      checkpoints replace. What remains after M2 is the action lane's share and the back-off on a lost ask, not
+      measured apart here. pe-net's streams don't lose messages,
+      so the test link is harsher than the transport. An honest 292 s flush (35,040 entries) is final everywhere
+      58.8 s after it arrives, nothing shed. Through a 15.9 s finality stand-still at n = 4 (a 2 | 2 partition)
+      every member signs both hands every frame at its present, and all of it is final afterwards with no void.
   - **The budget delays a valid entry but never loses it** (before v0.1.3 P2-2; superseded by the bullet above) (coordinator, on @fable-reviewer's; @design-reviewer's Low 1). Before, a refused entry left a hole in its author's chain
     that nothing fetched back: at 120 Hz a 3 s stall's flush (720 entries into a burst of 240) cut the member off for
     good. Now:
@@ -940,7 +962,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     final cut. Since P2-1 nothing is late, so an entry not final yet is asked for by range however old its stamp: an
     honest member back from a long dark spell, or one whose flush was shed from a peer's unverified queue. An index
     pruned past it answered from a higher seq, and the hole never filled: a flush of about 35,000 entries (292 s of
-    hands held) stalled for good at one seq (v0.1.3 P2-4's measurement) [V].
+    hands held) stalled for good at one seq (v0.1.3 P2-4's measurement) [V]. A member behind on entries already final elsewhere (deaf
+    for a while, as against mute) gets them by id from what the final cuts name, not by range: with `keep_s` at 2 s,
+    one of four members deaf for 5 s took 1,347 of its ~1,800 missing entries by id and was level 4 s after [V]. A range
+    answer still starts above the asked seq when the server lacks it: under loss its later entries are what the asker
+    lacks too (answering only from the asked seq left a member dark on a 20 % lossy link final at frame 24 for good
+    [V]); such answers are counted (`Node::range_answers_above`).
   - Open (@design-reviewer, not blocking): a Byzantine voter can fill an author's four vote-only
     claim slots with fabricated chain ids until checked entries reach them; a genuinely new chain of that author is
     then not claimable from votes until one of its entries arrives directly, which is fine while entries are
