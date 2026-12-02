@@ -196,3 +196,39 @@ fn a_member_whose_links_lag_catches_up_and_is_never_desynced() {
         assert!(matches!(pair(&nodes, at, 1, 2), PairState::InStep { .. }), "member {at}: 1-2");
     }
 }
+
+/// @fable-reviewer's membership row: while the vote runs, membership verdicts are decided at final cuts, so around a
+/// leave a pair can share a digest and differ in root for a frame or two with no fault (design note 2.2's rule 2 holds
+/// only after F4). Member 3 leaves at 4 s; the two that stay compare as before. The run reports whether any pair showed
+/// desynced, which decides whether F2 may show pair states to players before F4.
+#[test]
+fn a_member_that_leaves_drops_out_and_the_others_stay_in_step() {
+    let keys = TestKeys::new(17, 3);
+    let mut nodes: BTreeMap<NodeId, Node> = (1..=3).map(|id| (id, node(&keys, id, false))).collect();
+    let leaver = nodes.remove(&3).expect("member 3");
+    nodes.insert(3, leaver.submit_at(4 * SEC, Class::Protocol, pe_seams::LEAVE.to_vec()));
+    let sc = Scenario::new(17, 12 * SEC);
+    let r = run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
+    let mut finals: BTreeMap<u64, Vec<[u8; 32]>> = BTreeMap::new();
+    for rec in &r.trace.records {
+        if let Ev::Final { frame, root, .. } = rec.ev {
+            finals.entry(frame).or_default().push(root);
+        }
+    }
+    let events = measure("leave", &mut nodes, &finals);
+    let desynced = events
+        .iter()
+        .filter(|e| matches!(e, SigEvent::Pair(pe_seams::PairView { state: PairState::Desynced { .. }, .. })))
+        .count();
+    println!("MEASURED frame_sigs leave: desynced pair events {desynced}");
+    for at in 1..=2 {
+        assert!(
+            matches!(pair(&nodes, at, 1, 2), PairState::InStep { .. }),
+            "member {at}: 1-2 {:?}",
+            pair(&nodes, at, 1, 2)
+        );
+        for x in [1, 2] {
+            assert_eq!(pair(&nodes, at, x, 3), PairState::Unknown, "member {at}: the leaver's pair {x}-3 is dropped");
+        }
+    }
+}
