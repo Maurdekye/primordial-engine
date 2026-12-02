@@ -558,7 +558,9 @@ impl World {
     /// untouched.
     ///
     /// A prediction only: the replica that calls it marks its live history from here as no cut's (C4's guard), and a
-    /// rollback that re-steps the entry replaces what it wrote.
+    /// rollback that re-steps the entry replaces what it wrote. It renews claims at the stamp as the step would, but
+    /// can't bring back a claim `end_frame` already ended (with its cooldown) between the stamp and `next`: with a
+    /// short claim length a held object can leave the previewed hand until that rollback (@world-model's note).
     pub fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> Option<ObjectId> {
         if stamp >= next || entry.entry.class != Class::Input {
             return None;

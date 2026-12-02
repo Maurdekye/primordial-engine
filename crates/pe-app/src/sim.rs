@@ -9721,7 +9721,8 @@ pub(crate) mod tests {
             sims.push((sim, slot));
         }
         // Drawn speeds: how far B's body (its root) and its hands moved between A's views, per second.
-        let (mut out, mut last): (Vec<(u64, f32, f32)>, Option<(Frame, Vec<(ObjectId, Pos)>)>) = (Vec::new(), None);
+        type Places = (Frame, Vec<(ObjectId, Pos)>);
+        let (mut out, mut last): (Vec<(u64, f32, f32)>, Option<Places>) = (Vec::new(), None);
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
@@ -9798,6 +9799,11 @@ pub(crate) mod tests {
     ///   beside it.
     /// - Later turns meet balls the earlier ones scattered, which differ from run to run, so the fastest ball over the
     ///   whole drain is printed for each run, not compared.
+    /// - The no-lead runs' first-turn balls stay below 1 m/s. Until the coalescer's hand set
+    ///   (@ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi), a held late pose let B's hand
+    ///   body coast on for the whole window and snap back, striking those balls at about 3.5 m/s; since then they
+    ///   reach about 0.7. The ratio's baseline hid that snap, so a ceiling on it keeps the next one from hiding the
+    ///   same way (@engine-architect; @fable-reviewer).
     #[test]
     #[cfg_attr(debug_assertions, ignore = "six 36 s runs of two members in the ball pit: release (--include-ignored)")]
     fn a_strike_through_a_drain_lands_at_most_about_10_percent_harder() {
@@ -9836,6 +9842,7 @@ pub(crate) mod tests {
         assert!(fastest <= 1.1 * tracking * 1.01, "the hand at {:.3}x its tracking speed", fastest / tracking);
         assert!(slowest >= 0.95 * tracking, "a pause: {slowest:.3} m/s");
         assert!(most > 0.2, "the first turn strikes: {no_lead:?}");
+        assert!(most <= 1.0, "the no-lead first turn strikes at most 1 m/s: {no_lead:?}");
         assert!(strike <= 1.1 * most, "the first turn's strike {:.3}x the no-lead maximum", strike / most);
     }
 

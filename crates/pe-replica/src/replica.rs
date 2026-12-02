@@ -2921,11 +2921,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.faults += u64::from(self.physics.step_holding(self.dt, &reaches).is_err());
         // The swept move carried out the correction to the target; the body leaves the frame at the velocity a step of
         // its pose would have left it coasting at, as a re-step does (ruling @coordinator-opus after @fable-reviewer).
+        // No turn: the target keeps the newest pose's rotation, so the body leaves the frame not turning (the swept
+        // step's angular velocity would be the correction's; @fable-reviewer's Low 1).
         for (hand, v) in coasting {
-            if self.physics.has_body(hand)
-                && let Ok((_, angular)) = self.physics.velocity(hand)
-            {
-                self.faults += u64::from(self.physics.set_velocity(hand, v, angular).is_err());
+            if self.physics.has_body(hand) {
+                self.faults += u64::from(self.physics.set_velocity(hand, v, [0.0; 3]).is_err());
             }
         }
         physics_ns += t.map_or(0, costs::since);
@@ -3820,8 +3820,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// did not step is written as stepping it at its stamp would have left its hand ([`WorldModel::preview_pose`]), in
     /// apply order. So the hand everyone sees moves on between coalesced rollbacks, instead of standing at its last
     /// stepped pose while its body coasts on and snaps back (@ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi;
-    /// ruling @coordinator-opus, conditions @fable-reviewer). Its body follows from the row, as `drive` moves it: no
-    /// physics write.
+    /// ruling @coordinator-opus, conditions @fable-reviewer). Its body is driven (swept) to where a step of the pose
+    /// and the coast since would have left it ([`HandRow::body_target`]), and given that coast's velocity after the
+    /// physics step, as a re-step leaves it.
     ///
     /// The live state is then no step's of its entries: from the frame it was written at, no live root, live keyframe
     /// or live transfer is a cut's ([`Self::preview_at_or_below`], as for my own predicted code, C4), until the
@@ -3834,6 +3835,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let before: BTreeMap<ObjectId, (Frame, u32, Pos)> =
             self.world.hands().iter().map(|h| (h.hand, row(h))).collect();
         let mut written: BTreeMap<ObjectId, Vec<(Frame, u32, Pos)>> = BTreeMap::new();
+        // The mark follows every write, listed hand or not (@fable-reviewer's G1).
+        let mut wrote = false;
         for f in from.0..next.0 {
             let f = Frame(f);
             let Some(all) = source.entries_at(f) else { continue };
@@ -3842,9 +3845,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 if stepped.is_some_and(|ids| ids.contains(&e.id())) {
                     continue;
                 }
-                if let Some(hand) = self.world.preview_pose(f, next, e)
-                    && let Some(h) = self.world.hands().iter().find(|h| h.hand == hand)
-                {
+                let Some(hand) = self.world.preview_pose(f, next, e) else { continue };
+                wrote = true;
+                if let Some(h) = self.world.hands().iter().find(|h| h.hand == hand) {
                     written.entry(hand).or_default().push(row(h));
                 }
             }
@@ -3867,7 +3870,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let end = Frame(stamp.0 + u64::from(span) + coast);
             self.body_targets.insert(*hand, (stamp, end, at, d));
         }
-        if !written.is_empty() {
+        if wrote {
             self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
             self.previewed += 1;
         }
@@ -4133,6 +4136,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn move_floor(&mut self, cut: &Cut, root: Hash, live_exact: bool) {
         let at = cut.at.frame;
         self.lineage += 1;
+        // Under my own code's preview the live key stays, flagged if a late pose's preview wrote it too: the mark then
+        // lasts until the prediction ends, which is safe, as roots start from the held root (@fable-reviewer's Low 3).
         let preview = live_exact && self.world.predicted_from().is_some_and(|p| p <= at);
         let live = || self.ring.get(at).cloned().or_else(|| self.live_transfers.get(&at).and_then(|t| t.key.clone()));
         let key = preview.then(live).flatten();
@@ -4193,8 +4198,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// as a replay's: the outcomes, the events and the activation records, the preview's activation at `c` retracted,
     /// and the digests my interaction checks are judged by (3.4). pe-api tells an entry's outcome and an activation
     /// once the final frame passes it (api.md 7), so it tells the old code's, never the preview's (C4). The live state
-    /// is unchanged, and keeps the preview above `at`.
-    fn canonical_records(&mut self, g: Frame, at: Frame) {
+    /// is unchanged, and keeps the preview above `at`. Under a late pose's preview alone (`with_acts` false) there are
+    /// no activation records of the preview's own: the live ones stay.
+    fn canonical_records(&mut self, g: Frame, at: Frame, with_acts: bool) {
         self.outcomes.retain(|_, (f, _)| *f < g || *f >= at);
         let scratch = std::mem::take(&mut self.scratch_records);
         for (id, (r, seen)) in scratch.into_iter().filter(|(_, (r, _))| (g..at).contains(&r.frame)) {
@@ -4208,7 +4214,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut hits = std::mem::take(&mut self.scratch_hits);
         for f in (g.0..at.0).map(Frame) {
             self.note_events(f, events.remove(&f).unwrap_or_default(), true);
-            self.note_acts(f, acts.remove(&f).unwrap_or_default());
+            if with_acts {
+                self.note_acts(f, acts.remove(&f).unwrap_or_default());
+            }
             self.note_hits(f, as_resimulated(hits.remove(&f).unwrap_or_default()));
         }
     }
@@ -4855,11 +4863,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // Whether the live history below the cut's frame stepped exactly the cut's entries, asked before the floor
         // moves past those frames.
         let differs = self.first_difference(&cut.cut, &*source);
-        // Under my own prediction, the frames this cut makes final from `g`, whose live records are the preview's (C4);
-        // asked before the floor moves. Not at my import's cut, whose root no re-step made.
+        // Under my own prediction, or a late pose's preview (`set_from`, @fable-reviewer's G2), the frames this cut makes
+        // final from `g`, whose live records are the preview's (C4); asked before the floor moves. Not at my import's
+        // cut, whose root no re-step made. Only my own code's preview has activation records to retract.
         let re_stepped = self.imported.is_none_or(|i| i.0 != at);
-        let preview = self.world.predicted_from().filter(|&p| p <= at.frame && re_stepped && differs.is_none());
-        let g = preview.map(|p| Frame(p.0 - 1).max(self.floor_frame()));
+        let code = self.world.predicted_from().filter(|&p| p <= at.frame && re_stepped && differs.is_none());
+        let preview = self.not_canonical_from().filter(|&p| p <= at.frame && re_stepped && differs.is_none());
+        let g = preview.map(|p| Frame(p.0.saturating_sub(1)).max(self.floor_frame()));
+        let with_acts = code.is_some();
         self.voted.retain(|c, _| c.height > at.height);
         self.split_cuts.retain(|c| c.height > at.height);
         self.finals.retain(|f| f.0 != at);
@@ -4884,7 +4895,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // for each entry I stepped below it that the cut's order leaves out, while S3 still keeps those frames.
         if matches!(verdict, Finalized::Agreed) {
             if let Some(g) = g {
-                self.canonical_records(g, at.frame);
+                self.canonical_records(g, at.frame, with_acts);
             }
             self.settle(&cut.cut, at.frame, &*source, None);
         }
