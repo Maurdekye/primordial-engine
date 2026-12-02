@@ -343,6 +343,22 @@ impl Sim {
                 }
                 _ => Wire::Heads(h),
             },
+            // (M2 F1) Frames off the grid or far away, a stranger's signer, another root under the same revision.
+            Wire::FrameSig(mut f) => match self.rng.next() % 4 {
+                0 => {
+                    f.frame = Frame(self.wild(f.frame.0));
+                    Wire::FrameSig(f)
+                }
+                1 => {
+                    f.signer = self.some_key();
+                    Wire::FrameSig(f)
+                }
+                2 => {
+                    f.root = self.hash();
+                    Wire::FrameSig(f)
+                }
+                _ => Wire::FrameSig(f),
+            },
             Wire::Progress { stepped, heads, mut holds } => match self.rng.next() % 4 {
                 0 => Wire::Progress { stepped: Frame(self.wild(stepped.0)), heads, holds },
                 1 => {

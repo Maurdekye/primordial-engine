@@ -11,6 +11,7 @@
 //! - [`cuts`]: building a cut as the leader and checking a proposed one before voting.
 //! - [`journal`]: the S5 overflow journal, other authors' entries beyond the final cut, durably, over [`store`].
 //! - [`store`]: the durable storage seam, an append-only record log with fsync and crash recovery.
+//! - [`sigs`]: frame signatures and the pair states (M2 F1, S3 v1.26), beside the vote.
 
 pub mod codec;
 pub mod core;
@@ -21,6 +22,7 @@ pub mod journal;
 pub mod node;
 pub mod packages;
 pub mod ready;
+pub mod sigs;
 pub mod spill;
 pub mod store;
 
@@ -32,5 +34,7 @@ mod core_tests;
 mod journal_tests;
 #[cfg(test)]
 mod node_tests;
+#[cfg(test)]
+mod sigs_tests;
 #[cfg(test)]
 mod store_tests;

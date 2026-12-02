@@ -1,0 +1,297 @@
+//! Frame signatures (M2 F1; @fable-reviewer's design note "frame signatures replace the vote", draft 4c, sections 2
+//! and 4; S3 v1.26, [`pe_seams::frames`]).
+//!
+//! Every [`Sigs::every`]th frame each member signs its own state's root there, with the state's set digest, and sends
+//! the signature to every other member. This module keeps the signatures it holds and compares them pair by pair.
+//! It runs beside the vote in F1 and changes no behaviour. It knows nothing of the vote (core.rs, cuts.rs, epoch.rs),
+//! so F6 can remove those without touching it.
+//!
+//! - **Kept** per signer and frame, per digest: the root under the highest revision seen. At most [`MAX_DIGESTS`]
+//!   digests per signer and frame (the lowest revision goes first), only for frames on the signature grid, from
+//!   [`WINDOW_SIGS`] signature frames behind this member's present to [`AHEAD_SIGS`] ahead (@fable-reviewer's A2).
+//!   A sender's signatures are charged to its own budget ([`SIG_BURST`], one more each [`SIG_REFILL_NS`]); past it
+//!   they are ignored. Signatures are not actions, so ignoring one drops nothing a player did.
+//! - **Revisions.** A higher revision replaces the root for its frame and digest (a corrected signature, note 4.3).
+//!   Two roots under one revision are [`SigEvent::Misbehaviour`]: shown, the first kept, nothing else changed. A
+//!   member's revisions are `boot << 32 | n`, `boot` a counter its driver keeps durable and raises at each start
+//!   ([`crate::Node::set_sig_boot`]), so a restart never reuses one (note 2.3, engine-architect's L5).
+//! - **Pairs** (note 4.1). At each frame both members of a pair signed, a digest they share decides: equal roots under
+//!   every shared digest put the pair in step there, a differing one desyncs it. A pair's state follows the newest
+//!   frame it compared; a match below that is a [`SigEvent::Late`] and leaves it alone, and a desync clears only on a
+//!   later frame in step (@fable-reviewer's A3). Frames with no shared digest for [`CATCHING_UP_PERIODS`] signature
+//!   periods make a pair that isn't desynced "catching up". Every pair is kept, a third party's too.
+//! - **Members** (F1): the members of this member's current epoch sign; F4 makes it "a member at frame k".
+
+use std::collections::BTreeMap;
+
+use pe_seams::{CATCHING_UP_PERIODS, Frame, Hash, MemberKey, PairState, PairView, SigEvent, SigPoint, Signature};
+
+/// Signature frames kept behind this member's present (@fable-reviewer's A2: 300, about 10 minutes at N = 120 and
+/// 60 Hz, counted in frames so it means the same at any speed).
+pub const WINDOW_SIGS: u64 = 300;
+/// Signature frames accepted ahead of this member's present: another member may be a few seconds ahead.
+pub const AHEAD_SIGS: u64 = 10;
+/// The most digests kept per signer and frame.
+pub const MAX_DIGESTS: usize = 8;
+/// A sender's signature budget: this many at once.
+pub const SIG_BURST: u64 = 32;
+/// A sender's signature budget: one more each this many nanoseconds (4 a second: an honest member signs a frame
+/// about every 2 s, plus a re-run's and the settled re-signs).
+pub const SIG_REFILL_NS: i64 = 250_000_000;
+
+/// A frame signature on the wire (`Wire::FrameSig`): its signer's root and set digest at `frame`, under `revision`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameSig {
+    pub signer: MemberKey,
+    pub frame: Frame,
+    pub digest: Hash,
+    pub root: Hash,
+    pub revision: u64,
+    pub sig: Signature,
+}
+
+impl FrameSig {
+    pub fn point(&self) -> SigPoint {
+        SigPoint { frame: self.frame, digest: self.digest, root: self.root }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    root: Hash,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pair {
+    state: PairState,
+    /// The newest frame compared (a shared digest).
+    newest: Option<Frame>,
+    /// The first frame both signed.
+    first: Frame,
+    last_in_step: Option<Frame>,
+}
+
+/// What [`Sigs::take`] did with a signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// Kept (a new digest or a higher revision), and compared.
+    Kept,
+    /// Already held, or a lower revision: nothing changed.
+    Same,
+    /// Two roots under one revision: [`SigEvent::Misbehaviour`] raised, the first kept.
+    Misbehaviour,
+    /// Off the signature grid or outside the window: not kept.
+    OutOfWindow,
+    /// Past the sender's budget: not kept.
+    OverBudget,
+}
+
+/// The frame signatures this member holds, and the pair states ([module docs](self)).
+#[derive(Debug)]
+pub struct Sigs {
+    every: u64,
+    held: BTreeMap<(Frame, MemberKey), BTreeMap<Hash, Held>>,
+    pairs: BTreeMap<(MemberKey, MemberKey), Pair>,
+    events: Vec<SigEvent>,
+    budget: BTreeMap<MemberKey, (u64, i64)>,
+    boot: u32,
+    signed: u32,
+}
+
+impl Sigs {
+    /// Signatures every `every` frames (at least 1).
+    pub fn new(every: u64) -> Sigs {
+        Sigs {
+            every: every.max(1),
+            held: BTreeMap::new(),
+            pairs: BTreeMap::new(),
+            events: Vec::new(),
+            budget: BTreeMap::new(),
+            boot: 0,
+            signed: 0,
+        }
+    }
+
+    /// The signature interval in frames.
+    pub fn every(&self) -> u64 {
+        self.every
+    }
+
+    /// The durable start counter this member's revisions carry.
+    pub fn set_boot(&mut self, boot: u32) {
+        self.boot = boot;
+    }
+
+    /// Whether `frame` is a signature frame.
+    pub fn on_grid(&self, frame: Frame) -> bool {
+        frame.0.is_multiple_of(self.every)
+    }
+
+    /// Whether `frame` is one this member keeps signatures for, with its present at `present`.
+    pub fn in_window(&self, frame: Frame, present: Frame) -> bool {
+        let lo = present.0.saturating_sub(WINDOW_SIGS * self.every);
+        let hi = present.0.saturating_add(AHEAD_SIGS * self.every);
+        self.on_grid(frame) && frame.0 >= lo && frame.0 <= hi
+    }
+
+    /// This member (`me`) signs `point`: the revision to sign it under, or `None` when it already holds the same frame,
+    /// digest and root of its own, or the frame is off the grid. Kept and compared as any signature.
+    pub fn own(&mut self, me: MemberKey, point: SigPoint) -> Option<u64> {
+        if !self.on_grid(point.frame) {
+            return None;
+        }
+        let same =
+            self.held.get(&(point.frame, me)).and_then(|d| d.get(&point.digest)).is_some_and(|h| h.root == point.root);
+        if same {
+            return None;
+        }
+        self.signed = self.signed.wrapping_add(1);
+        let revision = (u64::from(self.boot) << 32) | u64::from(self.signed);
+        self.insert(me, point, revision);
+        Some(revision)
+    }
+
+    /// Take another member's signature, already checked as signed by `s.signer`, a member, which sent it. `present`:
+    /// this member's present frame; `now_ns`: host time, for the sender's budget.
+    pub fn take(&mut self, s: &FrameSig, present: Frame, now_ns: i64) -> Taken {
+        if !self.in_window(s.frame, present) {
+            return Taken::OutOfWindow;
+        }
+        if !self.charge(s.signer, now_ns) {
+            return Taken::OverBudget;
+        }
+        self.insert(s.signer, s.point(), s.revision)
+    }
+
+    /// Whether `sender` may send one more signature now (its budget, refilled by host time).
+    pub fn charge(&mut self, sender: MemberKey, now_ns: i64) -> bool {
+        let (tokens, last) = self.budget.entry(sender).or_insert((SIG_BURST, now_ns));
+        let refill = (now_ns.saturating_sub(*last) / SIG_REFILL_NS).max(0) as u64;
+        if refill > 0 {
+            *tokens = (*tokens + refill).min(SIG_BURST);
+            *last = now_ns;
+        }
+        if *tokens == 0 {
+            return false;
+        }
+        *tokens -= 1;
+        true
+    }
+
+    fn insert(&mut self, signer: MemberKey, p: SigPoint, revision: u64) -> Taken {
+        let digests = self.held.entry((p.frame, signer)).or_default();
+        match digests.get_mut(&p.digest) {
+            Some(h) if revision > h.revision => {
+                *h = Held { root: p.root, revision };
+            }
+            Some(h) if revision == h.revision && h.root != p.root => {
+                let roots = [h.root, p.root];
+                self.events.push(SigEvent::Misbehaviour { signer, frame: p.frame, digest: p.digest, revision, roots });
+                return Taken::Misbehaviour;
+            }
+            Some(_) => return Taken::Same,
+            None => {
+                if digests.len() >= MAX_DIGESTS {
+                    let (&low, lowest) = digests.iter().min_by_key(|(_, h)| h.revision).expect("a full map");
+                    if lowest.revision >= revision {
+                        return Taken::Same;
+                    }
+                    digests.remove(&low);
+                }
+                digests.insert(p.digest, Held { root: p.root, revision });
+            }
+        }
+        self.compare(signer, p.frame);
+        Taken::Kept
+    }
+
+    /// Compare `signer` at `frame` with every other signer of that frame.
+    fn compare(&mut self, signer: MemberKey, frame: Frame) {
+        let others: Vec<MemberKey> = self
+            .held
+            .range((frame, MemberKey([0; 32]))..=(frame, MemberKey([0xff; 32])))
+            .map(|((_, k), _)| *k)
+            .filter(|k| *k != signer)
+            .collect();
+        for other in others {
+            let (a, b) = if signer < other { (signer, other) } else { (other, signer) };
+            self.evaluate(a, b, frame);
+        }
+    }
+
+    fn evaluate(&mut self, a: MemberKey, b: MemberKey, frame: Frame) {
+        let (Some(da), Some(db)) = (self.held.get(&(frame, a)), self.held.get(&(frame, b))) else { return };
+        let mut shared = false;
+        let mut differ = None;
+        for (digest, ha) in da {
+            if let Some(hb) = db.get(digest) {
+                shared = true;
+                if ha.root != hb.root && differ.is_none() {
+                    differ = Some([ha.root, hb.root]);
+                }
+            }
+        }
+        let every = self.every;
+        let pair = self.pairs.entry((a, b)).or_insert(Pair {
+            state: PairState::Unknown,
+            newest: None,
+            first: frame,
+            last_in_step: None,
+        });
+        let before = pair.state;
+        if !shared {
+            let base = pair.newest.unwrap_or(pair.first);
+            let behind = frame.0 >= base.0.saturating_add(CATCHING_UP_PERIODS * every);
+            if behind && matches!(pair.state, PairState::Unknown | PairState::InStep { .. }) {
+                pair.state = PairState::CatchingUp { last_in_step: pair.last_in_step };
+            }
+        } else if pair.newest.is_some_and(|n| frame < n) {
+            self.events.push(SigEvent::Late { a, b, frame, in_step: differ.is_none() });
+            return;
+        } else {
+            pair.newest = Some(frame);
+            match differ {
+                None => {
+                    pair.state = PairState::InStep { at: frame };
+                    pair.last_in_step = Some(frame);
+                }
+                Some(roots) => {
+                    if !matches!(pair.state, PairState::Desynced { .. }) {
+                        let last_in_step = pair.last_in_step;
+                        pair.state = PairState::Desynced { since: frame, roots, last_in_step };
+                    }
+                }
+            }
+        }
+        if pair.state != before {
+            self.events.push(SigEvent::Pair(PairView { a, b, state: pair.state }));
+        }
+    }
+
+    /// Forget signatures of frames behind the window, with this member's present at `present`.
+    pub fn prune(&mut self, present: Frame) {
+        let lo = Frame(present.0.saturating_sub(WINDOW_SIGS * self.every));
+        self.held = self.held.split_off(&(lo, MemberKey([0; 32])));
+    }
+
+    /// Every pair compared, the lower key first, ascending.
+    pub fn pair_states(&self) -> Vec<PairView> {
+        self.pairs.iter().map(|(&(a, b), p)| PairView { a, b, state: p.state }).collect()
+    }
+
+    /// The events since the last call.
+    pub fn take_events(&mut self) -> Vec<SigEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// How many digests are held for `signer` at `frame` (tests and stats).
+    pub fn digests_held(&self, signer: MemberKey, frame: Frame) -> usize {
+        self.held.get(&(frame, signer)).map_or(0, BTreeMap::len)
+    }
+
+    /// How many (signer, frame) slots are held.
+    pub fn slots(&self) -> usize {
+        self.held.len()
+    }
+}

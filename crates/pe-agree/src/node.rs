@@ -145,6 +145,10 @@ pub struct NodeConfig {
     /// the final cut that includes it is at most this many grid cuts past its `X`. [`NodeConfig::validate`] refuses
     /// `ready_age * ready_every_s` at or above `keep_s` less [`READY_FETCH_MARGIN_S`].
     pub ready_age: u32,
+    /// (M2 F1, S3 v1.26.) `N`: members sign their state every this many frames ([`crate::sigs`]). Counted in frames, so
+    /// it means the same at any speed (design note 2.1: 120, a world setting). Members with different intervals sign
+    /// different frames and never compare.
+    pub sig_every: u64,
     /// A planted defect for the harness's mutation tests (feature `mutants` only).
     #[cfg(feature = "mutants")]
     pub mutation: Option<core::Mutation>,
@@ -224,6 +228,7 @@ impl NodeConfig {
             history_budget_bytes: 512 << 20,
             ready_every_s: 1.0,
             ready_age: 30,
+            sig_every: 120,
             #[cfg(feature = "mutants")]
             mutation: None,
         }
@@ -285,6 +290,8 @@ impl NodeConfig {
             // Members with different grids or age limits count different `Ready` entries.
             ready_every_s,
             ready_age,
+            // Members with different intervals sign different frames.
+            sig_every,
             // Local.
             cut_lag_s: _,
             cut_lag_floor_s: _,
@@ -328,7 +335,9 @@ impl NodeConfig {
         // v20: no new setting (pending_s and min_pending renamed backlog_s and min_backlog, same values), but
         // admission never refuses or drops a signed entry (v0.1.3 P2-2): a flood waits within the author's allowance
         // and is shed as holes past it, never refused as a fault.
-        let mut h = Hasher::new("pe.agree.consensus.v20");
+        // v21: sig_every joined the set; members sign their state every `sig_every` frames (Wire::FrameSig, M2 F1,
+        // S3 v1.26), a wire change.
+        let mut h = Hasher::new("pe.agree.consensus.v21");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(backlog_s.to_bits());
@@ -338,6 +347,7 @@ impl NodeConfig {
         h.write_u64(*voter_rule as u64);
         h.write_u64(merge_window_s.to_bits()).write_u64(*history_budget_bytes);
         h.write_u64(ready_every_s.to_bits()).write_u64(*ready_age as u64);
+        h.write_u64(*sig_every);
         h.write_u64(timing.cadence_ns as u64)
             .write_u64(timing.min_timeout_ns as u64)
             .write_u64(timing.max_timeout_ns as u64);
@@ -597,6 +607,8 @@ pub struct Node {
     progress_sent: Option<i64>,
     /// (v0.1.3 P2-3) When this member last sent its head announcement to every other member.
     heads_sent: Option<i64>,
+    /// (M2 F1) The frame signatures held and the pair states ([`crate::sigs`]).
+    sigs: crate::sigs::Sigs,
     /// (v0.1.3 P2-3) Each other member's latest verified head announcement, its next-stamp frame and its chains' heads,
     /// and when it came (one is checked per [`HEADS_MIN_NS`] per author).
     announced: BTreeMap<MemberKey, (Frame, Vec<pe_seams::ChainHead>, HostTime)>,
@@ -1439,6 +1451,7 @@ impl Node {
             progress: BTreeMap::new(),
             progress_sent: None,
             heads_sent: None,
+            sigs: crate::sigs::Sigs::new(cfg.sig_every),
             announced: BTreeMap::new(),
             packages: crate::packages::Packages::default(),
             holder_hints: BTreeMap::new(),
@@ -4466,6 +4479,41 @@ impl Node {
         Ok(())
     }
 
+    /// (M2 F1) A frame signature: only from its signer, a member of this epoch, on the signature grid within the window,
+    /// within its sender's budget, and signed. A bad signature is a fault, as for a head announcement; anything else
+    /// that doesn't count is ignored ([`crate::sigs`]).
+    fn take_frame_sig(&mut self, from: PeerId, f: crate::sigs::FrameSig, at: HostTime) -> Result<(), Fault> {
+        if f.signer != from || self.relaying.is_some() {
+            let detail = "a frame signature not from its signer".to_string();
+            return Err(self.fault(from, Some(f.signer), FaultKind::Protocol, detail));
+        }
+        if f.signer == self.me || !self.cfg.members.contains(&f.signer) {
+            return Ok(());
+        }
+        let present = self.sig_present();
+        if !self.sigs.in_window(f.frame, present) {
+            return Ok(());
+        }
+        if !self.verifier.verify(&f.signer, &codec::frame_sig_signing_bytes(self.cfg.line, &f), &f.sig) {
+            return Err(self.fault(from, Some(f.signer), FaultKind::BadSignature, "a frame signature".into()));
+        }
+        self.sigs.take(&f, present, at.0);
+        Ok(())
+    }
+
+    /// The present frame the frame signatures' window counts from: the world clock's, else the frame the replica has
+    /// stepped to.
+    fn sig_present(&self) -> Frame {
+        self.present.or(self.stepped).unwrap_or(self.cfg.genesis.at.frame)
+    }
+
+    /// (M2 F1) The durable start counter this member's frame signatures carry in their revisions: the driver raises
+    /// it at each start and keeps it durable, so a restarted member never signs two roots under one revision (design
+    /// note 2.3, engine-architect's L5). 0 until set.
+    pub fn set_sig_boot(&mut self, boot: u32) {
+        self.sigs.set_boot(boot);
+    }
+
     /// The seq `key`'s author last announced for that chain (0 if none).
     fn announced_seq(&self, key: &ChainKey) -> u64 {
         self.announced
@@ -5519,6 +5567,7 @@ impl Agreement for Node {
             }
             Wire::EpochCert { epoch, proposals, top } => self.take_epoch_cert(from, epoch, proposals, top, at),
             Wire::Heads(h) => self.take_heads(from, h, at),
+            Wire::FrameSig(f) => self.take_frame_sig(from, f, at),
             Wire::Progress { stepped, heads, holds } => {
                 self.take_hint(from, holds);
                 self.take_progress(from, stepped, heads, at);
@@ -5619,6 +5668,8 @@ impl Agreement for Node {
                 }
             }
         }
+        let present = self.sig_present();
+        self.sigs.prune(present);
         self.end_import();
         self.check_unchecked(now);
         self.admit_deferred(now);
@@ -5824,6 +5875,31 @@ impl Agreement for Node {
             bound_frames: (bound_ns.saturating_mul(rate)).div_ceil(1_000_000_000),
             joining: self.joined.iter().copied().collect(),
         }
+    }
+
+    fn sign_frame(&mut self, point: pe_seams::SigPoint) {
+        if !self.cfg.members.contains(&self.me) {
+            return;
+        }
+        let Some(revision) = self.sigs.own(self.me, point) else { return };
+        let mut f = crate::sigs::FrameSig {
+            signer: self.me,
+            frame: point.frame,
+            digest: point.digest,
+            root: point.root,
+            revision,
+            sig: pe_seams::Signature([0; 64]),
+        };
+        f.sig = self.signer.sign(&codec::frame_sig_signing_bytes(self.cfg.line, &f));
+        self.send_all(Lane::Protocol, &Wire::FrameSig(f), &[]);
+    }
+
+    fn pair_states(&self) -> Vec<pe_seams::PairView> {
+        self.sigs.pair_states()
+    }
+
+    fn sig_events(&mut self) -> Vec<pe_seams::SigEvent> {
+        self.sigs.take_events()
     }
 
     fn awaited(&self, frame: Frame) -> Vec<MemberKey> {

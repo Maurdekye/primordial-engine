@@ -32,6 +32,7 @@
 
 pub mod agree;
 pub mod entry;
+pub mod frames;
 pub mod gov;
 pub mod ids;
 pub mod package;
@@ -52,6 +53,7 @@ pub use agree::{
     NotHeard, Outgoing, SelfTest, SubmitError, VoidReason, VoteResult, is_leave, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier};
+pub use frames::{CATCHING_UP_PERIODS, PairState, PairView, SigEvent, SigPoint, set_digest};
 pub use gov::{ADMIT, Admit, GovState, GovVerdict, REMOVE, ROLE_ADMIN, Remove, RemoveReason, VOTER, Voter};
 pub use ids::{
     ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,

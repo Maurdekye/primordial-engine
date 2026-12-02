@@ -1731,6 +1731,7 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("history_budget_bytes", Box::new(|c| c.history_budget_bytes += 1)),
         ("ready_every_s", Box::new(|c| c.ready_every_s = 2.0)),
         ("ready_age", Box::new(|c| c.ready_age = 31)),
+        ("sig_every", Box::new(|c| c.sig_every = 60)),
         ("cadence", Box::new(|c| c.timing.cadence_ns += 1)),
         ("min timeout", Box::new(|c| c.timing.min_timeout_ns += 1)),
         ("max timeout", Box::new(|c| c.timing.max_timeout_ns += 1)),

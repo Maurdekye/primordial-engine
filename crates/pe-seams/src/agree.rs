@@ -85,6 +85,7 @@
 use bytes::Bytes;
 
 use crate::entry::{Entry, EntryError, SignedEntry};
+use crate::frames::{PairView, SigEvent, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, LineId, MemberKey};
 use crate::replica::EntrySource;
 use crate::time::HostTime;
@@ -727,6 +728,26 @@ pub trait Agreement: EntrySource + Send {
     /// Empty in a source with no announcements.
     fn awaited(&self, frame: Frame) -> Vec<MemberKey> {
         let _ = frame;
+        Vec::new()
+    }
+
+    /// (S3 v1.26; M2 F1, [`crate::frames`].) Sign this member's own state at `point.frame`, a multiple of the world's
+    /// signature interval, and send the signature to every other member. Signing the same frame, digest and root again
+    /// sends nothing; a different root for a frame and digest already signed goes out under a higher revision. A frame
+    /// off the interval is ignored. A no-op in a source without frame signatures.
+    fn sign_frame(&mut self, point: SigPoint) {
+        let _ = point;
+    }
+
+    /// (S3 v1.26.) Every pair of members this member has compared, by their frame signatures, the lower key first,
+    /// ascending. A third party's pairs are included: signatures are signed, so any member can compare any two. Empty
+    /// in a source without frame signatures.
+    fn pair_states(&self) -> Vec<PairView> {
+        Vec::new()
+    }
+
+    /// (S3 v1.26.) The frame signatures' events since the last call: pair changes, late matches and misbehaviour.
+    fn sig_events(&mut self) -> Vec<SigEvent> {
         Vec::new()
     }
 }

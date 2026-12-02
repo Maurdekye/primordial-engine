@@ -8,6 +8,7 @@ use pe_seams::{
 use pe_seams::package::{PackageId, SignedCommitment, SignedIntent};
 
 use crate::core::{Block, BlockId, Lateness, Msg, Proposal, Qc, Report, Tc, Timeout, Vote};
+use crate::sigs::FrameSig;
 
 /// Most heads in a cut: one per chain, and a member has one chain per line (a few more over restarts).
 pub const MAX_HEADS: usize = 1024;
@@ -43,6 +44,18 @@ pub fn heads_signing_bytes(line: LineId, h: &Heads) -> Vec<u8> {
     for c in &h.chains {
         w.head(c);
     }
+    w.0
+}
+
+/// What a [`FrameSig`]'s signer signs (M2 F1): a domain tag, the line, then the signature's fields but its own.
+pub fn frame_sig_signing_bytes(line: LineId, s: &FrameSig) -> Vec<u8> {
+    let mut w = W(b"pe.agree.framesig.v1".to_vec());
+    w.b32(&line.0.0);
+    w.b32(&s.signer.0);
+    w.u64(s.frame.0);
+    w.b32(&s.digest.0);
+    w.b32(&s.root.0);
+    w.u64(s.revision);
     w.0
 }
 
@@ -92,6 +105,8 @@ pub enum Wire {
     Relayed { origin: MemberKey, inner: Vec<u8> },
     /// (v0.1.3 P2-3) A head announcement, sent by its author to every other member.
     Heads(Heads),
+    /// (M2 F1) A frame signature, sent by its signer to every other member ([`crate::sigs`]).
+    FrameSig(FrameSig),
 }
 
 /// The most bytes a [`Wire::Relayed`] message carries (a proposal with every head is about 110 kB).
@@ -120,6 +135,7 @@ const T_RELAY_REFUSED: u8 = 17;
 const T_RELAYED: u8 = 18;
 /// 22: 19-21 are the ranged catch-up's (the block-fetch cliff, agree/block-cliff).
 const T_HEADS: u8 = 22;
+const T_FRAME_SIG: u8 = 23;
 
 struct W(Vec<u8>);
 
@@ -752,6 +768,15 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             }
             w.sig(&h.sig);
         }
+        Wire::FrameSig(f) => {
+            w.u8(T_FRAME_SIG);
+            w.b32(&f.signer.0);
+            w.u64(f.frame.0);
+            w.b32(&f.digest.0);
+            w.b32(&f.root.0);
+            w.u64(f.revision);
+            w.sig(&f.sig);
+        }
         Wire::Relayed { origin, inner } => {
             w.u8(T_RELAYED);
             w.b32(&origin.0);
@@ -924,6 +949,14 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
             }
             Wire::Heads(Heads { author, next, chains, sig: r.sig()? })
         }
+        T_FRAME_SIG => Wire::FrameSig(FrameSig {
+            signer: MemberKey(r.b32()?),
+            frame: Frame(r.u64()?),
+            digest: r.hash()?,
+            root: r.hash()?,
+            revision: r.u64()?,
+            sig: r.sig()?,
+        }),
         T_RELAYED => {
             let origin = MemberKey(r.b32()?);
             let len = r.u32()? as usize;
@@ -1184,6 +1217,14 @@ mod tests {
                     entry: EntryRef(h(b"e")),
                 }],
                 sig: Signature([3; 64]),
+            }),
+            Wire::FrameSig(FrameSig {
+                signer: MemberKey([6; 32]),
+                frame: Frame(240),
+                digest: h(b"d"),
+                root: h(b"r"),
+                revision: (2 << 32) | 7,
+                sig: Signature([4; 64]),
             }),
             Wire::FetchPackage { id: PackageId(h(b"p")), from: 3 },
             Wire::Package { p: sample_commitment(), from: 0, intents: vec![sample_intent()] },
