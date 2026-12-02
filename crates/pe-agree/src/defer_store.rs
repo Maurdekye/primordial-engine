@@ -260,6 +260,25 @@ mod tests {
         assert_eq!(s.take(slot).map(|e| e.id()), Some(es[0].id()), "writes again after emptying");
     }
 
+    /// @engine-architect's Low on P2-2: a remove the file system refuses (Windows, a file another process holds) leaves
+    /// the store working: puts and takes go on. Red before: the store broke for the session.
+    #[test]
+    fn a_refused_remove_leaks_the_file_and_the_store_goes_on() {
+        let es = entries(6, 100);
+        let one = es[0].encode().len() as u64;
+        let mut s = store(4 * one, one);
+        s.fs.refuse_remove = true;
+        for e in &es[..3] {
+            let slot = s.put(e).expect("room");
+            assert_eq!(s.take(slot).map(|x| x.id()), Some(e.id()));
+        }
+        assert!(!s.broken(), "a refused remove broke the store");
+        s.fs.refuse_remove = false;
+        let slot = s.put(&es[3]).expect("room after leaks");
+        assert_eq!(s.take(slot).map(|x| x.id()), Some(es[3].id()));
+        assert!(!s.broken());
+    }
+
     #[test]
     fn past_the_cap_nothing_is_written() {
         let es = entries(10, 1000);
