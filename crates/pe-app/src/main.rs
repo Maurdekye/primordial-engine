@@ -364,6 +364,8 @@ fn presenter(
     p.set_mesh_source(Arc::new(meshes().clone()));
     // Every player as the fox (render.md 8.5); in a headset you see your own, headless.
     p.set_avatars(true);
+    // PE_HAND_SPHERES=1 keeps the hand spheres on the foxes' hands (a debug view).
+    p.set_hand_spheres(std::env::var_os("PE_HAND_SPHERES").is_some_and(|v| v == "1"));
     p.set_status(status.clone());
     // The group-tint debug view's groups, from each session's simulation (pe_render::groups).
     p.set_groups(pe_render::groups::slot());

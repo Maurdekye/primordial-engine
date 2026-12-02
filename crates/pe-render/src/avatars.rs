@@ -1,6 +1,9 @@
 //! The players' foxes (render.md 8.5): each player in the view, posed from what is drawn for them this display frame
 //! (their body's feet and velocity, their head, their hands), drawn as the fox in place of their capsule and head
-//! sphere. Their hands stay drawn: they are the objects the simulation grabs with.
+//! sphere and hand spheres (the user's ruling for v0.1.3: the fox's own hands show where they are). The hand bodies
+//! stay in the simulation, unchanged: only their drawing goes. What a hand holds is its own object and stays drawn.
+//! A player not drawn as the fox keeps their hand spheres: the desktop's own hand, the first-person reach, has no fox
+//! around it. [`Avatars::set_hand_spheres`] keeps them all, as a debug view.
 //!
 //! Display only: nothing here changes what the simulation computes. Each machine poses the foxes from its own view
 //! and its own display clock; there is no shared "now" and nothing to agree on.
@@ -40,11 +43,13 @@ pub struct Avatars {
     drivers: BTreeMap<MemberKey, (FoxDriver, Pos)>,
     /// Members seen this frame, to forget the rest.
     seen: Vec<MemberKey>,
+    /// Keep the hand spheres of players drawn as the fox (a debug view).
+    hand_spheres: bool,
 }
 
 impl Default for Avatars {
     fn default() -> Self {
-        Avatars { rig: FoxRig::of(AvatarAsset::fox()), drivers: BTreeMap::new(), seen: Vec::new() }
+        Avatars { rig: FoxRig::of(AvatarAsset::fox()), drivers: BTreeMap::new(), seen: Vec::new(), hand_spheres: false }
     }
 }
 
@@ -82,8 +87,18 @@ fn feet_of(
 }
 
 impl Avatars {
+    /// Keep drawing the hand spheres (and a tracked hand's joints) of players drawn as the fox: a debug view, off by
+    /// default.
+    pub fn set_hand_spheres(&mut self, keep: bool) {
+        self.hand_spheres = keep;
+    }
+
+    pub fn hand_spheres(&self) -> bool {
+        self.hand_spheres
+    }
+
     /// Pose every player's fox for this display frame and put it in `scene` (built by [`Scene::displayed`] from
-    /// `view` and `frame`), removing their capsule and head sphere.
+    /// `view` and `frame`), removing their capsule, head sphere and hand spheres.
     pub fn apply(&mut self, scene: &mut Scene, view: &FrameView, frame: &DisplayFrame, own: OwnFox) {
         let Some(rig) = &self.rig else { return };
         let fox = AvatarAsset::fox();
@@ -160,10 +175,16 @@ impl Avatars {
         let seen = &self.seen;
         self.drivers.retain(|m, _| seen.contains(m));
 
-        // The fox stands in for the body's drawn parts (not its hands) and the head sphere.
+        // The fox stands in for the body's drawn parts, its hands (unless kept) and the head sphere. The own hands are
+        // in `front`, the others' in `items`.
+        let keep_hands = self.hand_spheres;
         let is_body_part = |id: ObjectId| {
-            view.object(id).is_some_and(|o| o.hand_of.is_none() && o.body_of.is_some_and(|m| replaced.contains(&m)))
+            view.object(id).is_some_and(|o| match o.hand_of {
+                Some((m, _)) => !keep_hands && replaced.contains(&m),
+                None => o.body_of.is_some_and(|m| replaced.contains(&m)),
+            })
         };
+        scene.front.retain(|it| !is_body_part(it.id));
         scene.items.retain(|it| {
             if it.id == ObjectId::NONE {
                 // A head sphere (`head_item`): the drawn head's pose, exactly.
@@ -215,7 +236,19 @@ mod tests {
         }
     }
 
-    /// Two players: the local one (own) at the origin, and `other` 3 m ahead with a capsule, a right hand and a head.
+    /// Pure, glowing colours no fox palette has: the own hand blue, the other's green.
+    fn glowing(c: [f32; 3]) -> Option<pe_seams::Appearance> {
+        Some(pe_seams::Appearance {
+            base_color: [c[0], c[1], c[2], 1.0],
+            emissive: c,
+            roughness: 1.0,
+            metalness: 0.0,
+            material: None,
+        })
+    }
+
+    /// Two players: the local one (own) at the origin with a left hand in front of their eyes, and `other` 3 m ahead
+    /// with a capsule, a right hand holding a ball, and a head.
     fn world(own: MemberKey, other: MemberKey) -> (FrameView, DisplayFrame) {
         let mut objects = vec![
             // As pe-replica publishes them: no row for a body's root (it has no shape), its capsule 0.85 m over the
@@ -231,10 +264,20 @@ mod tests {
                 ..object(3, at([0.0, 0.85, -3.0]), Some(Shape::Capsule { radius: 0.25, half_height: 0.6 }))
             },
             ViewObject {
+                hand_of: Some((own, Hand::Left)),
+                flags: ViewFlags::OWN_HAND,
+                appearance: glowing([0.0, 0.0, 1.0]),
+                ..object(2, at([-0.2, 1.45, -0.5]), Some(Shape::Sphere { radius: 0.05 }))
+            },
+            ViewObject {
                 hand_of: Some((other, Hand::Right)),
+                appearance: glowing([0.0, 1.0, 0.0]),
                 ..object(4, at([0.25, 1.1, -3.35]), Some(Shape::Sphere { radius: 0.05 }))
             },
-            object(5, at([1.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 })),
+            ViewObject {
+                held_by: Some(pe_seams::Holder { member: other, hand: ObjectId::from_u128(4) }),
+                ..object(5, at([1.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 }))
+            },
         ];
         objects.sort_by_key(|o| o.id);
         let head =
@@ -279,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_player_is_a_fox_in_place_of_its_capsule_and_head_and_keeps_its_hands() {
+    fn a_remote_player_is_a_fox_in_place_of_its_capsule_head_and_hand_spheres() {
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let (view, frame) = world(own, other);
         let mut scene = Scene::displayed(&view, &frame);
@@ -292,11 +335,127 @@ mod tests {
         assert!(near(fox.origin, at([0.0, 0.0, -3.0])), "the fox stands at the capsule's lower end");
         assert_eq!(fox.pose.model.len(), AvatarAsset::fox().skeleton.len());
         assert_eq!(fox.palette, palette_of(&other, 7));
-        // The capsule and the head sphere are gone; the hand and the ball stay.
-        assert_eq!(scene.items.len(), before - 2);
+        // The capsule, the head sphere and the hand sphere are gone; the ball the hand holds stays. The own hand (no
+        // fox on the desktop: it is the first-person reach) stays too.
+        assert_eq!(scene.items.len(), before - 3);
         let ids: Vec<ObjectId> = scene.items.iter().map(|i| i.id).collect();
-        assert!(ids.contains(&ObjectId::from_u128(4)) && ids.contains(&ObjectId::from_u128(5)));
-        assert!(!ids.contains(&ObjectId::from_u128(3)) && !ids.contains(&ObjectId::NONE));
+        assert!(ids.contains(&ObjectId::from_u128(5)));
+        assert!(![3, 4].map(ObjectId::from_u128).iter().any(|i| ids.contains(i)) && !ids.contains(&ObjectId::NONE));
+        assert!(scene.front.iter().any(|i| i.id == ObjectId::from_u128(2)), "the desktop's own hand stays");
+    }
+
+    /// The ids of the hand spheres drawn, own (in `front`) and others' (in `items`).
+    fn hands_drawn(scene: &Scene) -> Vec<u128> {
+        let hands = [2u128, 4];
+        let ids = scene.items.iter().chain(&scene.front).map(|i| i.id);
+        let mut v: Vec<u128> = ids.filter_map(|id| hands.into_iter().find(|h| ObjectId::from_u128(*h) == id)).collect();
+        v.sort();
+        v
+    }
+
+    /// In a headset the own fox is drawn too, so neither hand sphere is; the debug view keeps both.
+    #[test]
+    fn no_hand_sphere_is_drawn_on_a_fox_unless_kept() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (view, frame) = world(own, other);
+        let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
+        for (own_fox, keep, drawn) in [
+            (OwnFox::HeadHidden(eyes), false, vec![]),
+            (OwnFox::Hidden, false, vec![2]),
+            (OwnFox::HeadHidden(eyes), true, vec![2, 4]),
+            (OwnFox::Hidden, true, vec![2, 4]),
+        ] {
+            let mut scene = Scene::displayed(&view, &frame);
+            let mut a = Avatars::default();
+            a.set_hand_spheres(keep);
+            a.apply(&mut scene, &view, &frame, own_fox);
+            assert_eq!(hands_drawn(&scene), drawn, "{own_fox:?}, kept {keep}");
+            assert!(scene.items.iter().any(|i| i.id == ObjectId::from_u128(5)), "the held ball stays");
+        }
+    }
+
+    /// A tracked hand's joints take the place of its hand sphere (hands.rs), run after the foxes (present.rs): on
+    /// the own fox's hand in a headset they are not drawn either; kept, or with no fox, they are.
+    #[test]
+    fn a_tracked_hand_on_the_own_fox_draws_no_joints() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (view, frame) = world(own, other);
+        let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
+        let mut joints = [crate::HandJoint::default(); crate::HandJoints::COUNT];
+        for (i, j) in joints.iter_mut().enumerate() {
+            *j = crate::HandJoint { position: [-0.2, 1.45, -0.5 - 0.01 * i as f32], radius: 0.01, valid: true };
+        }
+        let hand = crate::DisplayHand {
+            pose: pe_seams::RigPose { position: [-0.2, 1.45, -0.5], orientation: ID },
+            joints: Some(crate::HandJoints(joints)),
+        };
+        let local = crate::LocalPresentation { display_time: HostTime::from_millis(1000), hands: [Some(hand), None] };
+        let joints_drawn = |own_fox: Option<OwnFox>, keep: bool| {
+            let mut scene = Scene::displayed(&view, &frame);
+            if let Some(own_fox) = own_fox {
+                let mut a = Avatars::default();
+                a.set_hand_spheres(keep);
+                a.apply(&mut scene, &view, &frame, own_fox);
+            }
+            crate::hands::draw_tracked_joints(&mut scene, &view, &local, &view.local_rig);
+            scene.front.iter().filter(|i| i.id == ObjectId::NONE).count()
+        };
+        assert_eq!(joints_drawn(Some(OwnFox::HeadHidden(eyes)), false), 0);
+        assert!(joints_drawn(Some(OwnFox::HeadHidden(eyes)), true) > 20);
+        assert!(joints_drawn(None, false) > 20, "without foxes, as before");
+    }
+
+    /// The same on a software adapter, read back: no blue (own) or green (other) hand pixel on the foxes, in a
+    /// headset and on the desktop, except the desktop's own hand; the debug view draws them, so the row can see them.
+    #[test]
+    fn read_back_no_hand_sphere_is_drawn_on_a_fox() {
+        use crate::camera::{Camera, DepthRange, Fov};
+        let Some(mut r) = crate::testing::TestRenderer::new(
+            crate::gpu::AdapterChoice::SoftwareOnly,
+            crate::scene::RenderSettings::default(),
+        ) else {
+            return;
+        };
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (view, frame) = world(own, other);
+        let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
+        let size = [512u32, 288];
+        let cam = Camera::placed(eyes, Fov::symmetric(1.0, size[0] as f32 / size[1] as f32), DepthRange::DESKTOP);
+        let mut shot = |own_fox: OwnFox, keep: bool| {
+            let mut scene = Scene::displayed(&view, &frame);
+            let mut a = Avatars::default();
+            a.set_hand_spheres(keep);
+            a.apply(&mut scene, &view, &frame, own_fox);
+            let mut read = |scene: &Scene| {
+                r.capture(scene, cam, size)
+                    .expect("capture")
+                    .wait(&r.context().device, std::time::Duration::from_secs(60))
+                    .expect("readback")
+                    .rgba
+            };
+            let img = read(&scene);
+            let foxes = scene.avatars.len();
+            scene.avatars.clear();
+            let bare = read(&scene);
+            let pure = |px: &[u8], c: usize| px[c] > 120 && (0..3).all(|k| k == c || px[k] < 60);
+            let count = |c: usize| img.chunks(4).filter(|px| pure(px, c)).count();
+            let fox = img.chunks(4).zip(bare.chunks(4)).filter(|(a, b)| a != b).count();
+            (count(2), count(1), fox, foxes)
+        };
+        // (own blue px, other green px, px the foxes change, foxes)
+        let vr = shot(OwnFox::HeadHidden(eyes), false);
+        let vr_kept = shot(OwnFox::HeadHidden(eyes), true);
+        let desk = shot(OwnFox::Hidden, false);
+        let desk_kept = shot(OwnFox::Hidden, true);
+        eprintln!("vr {vr:?} kept {vr_kept:?} desktop {desk:?} kept {desk_kept:?}");
+        assert!(vr_kept.0 > 20 && vr_kept.1 > 5, "the debug view draws both hands: {vr_kept:?}");
+        assert_eq!((vr.0, vr.1), (0, 0), "in a headset no hand sphere is drawn");
+        assert_eq!(vr.3, 2);
+        assert!(vr.2 > 1000, "the foxes are drawn: {vr:?}");
+        assert!(desk.0 > 20, "the desktop's own hand (no fox) stays: {desk:?}");
+        assert_eq!(desk.1, 0, "on the desktop the other's fox has no hand sphere");
+        assert!(desk.2 > 1000 && desk.3 == 1, "the other's fox is drawn: {desk:?}");
+        assert!(desk_kept.1 > 5, "the debug view draws it: {desk_kept:?}");
     }
 
     #[test]

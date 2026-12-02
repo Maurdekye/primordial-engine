@@ -286,9 +286,17 @@ impl Presenter {
 
     /// Draw every player as the fox (render.md 8.5) in place of their capsule and head sphere, or stop. With two
     /// cameras (a headset) the local player sees their own fox, its head hidden; with one (the desktop) they don't.
+    /// The players' hand spheres are not drawn on their foxes (avatars.rs).
     pub fn set_avatars(&mut self, on: bool) {
         if on != self.avatars.is_some() {
             self.avatars = on.then(crate::avatars::Avatars::default);
+        }
+    }
+
+    /// Keep drawing the hand spheres of players drawn as the fox, and an own tracked hand's joints (a debug view).
+    pub fn set_hand_spheres(&mut self, keep: bool) {
+        if let Some(a) = &mut self.avatars {
+            a.set_hand_spheres(keep);
         }
     }
 
@@ -541,9 +549,6 @@ impl Presenter {
         self.last = Some(newest.clone());
         let notices = self.notices.as_mut().map(|n| n.lines(now)).unwrap_or_default();
         let mut scene = Scene::displayed(newest, &display);
-        if self.display.settings().own_hands == OwnHands::LateLatched {
-            crate::hands::draw_tracked_joints(&mut scene, newest, local, &rig.unwrap_or(newest.local_rig));
-        }
         if let Some(g) = (self.groups.as_ref())
             .filter(|(_, on)| on.load(std::sync::atomic::Ordering::Relaxed))
             .and_then(|(slot, _)| slot.at(newest.frame))
@@ -565,6 +570,11 @@ impl Presenter {
                 _ => crate::avatars::OwnFox::Hidden,
             };
             a.apply(&mut scene, newest, &display, own);
+        }
+        // After the foxes: a tracked hand's joints stand in for its hand sphere, so a hand drawn as the fox's (its sphere
+        // gone, avatars.rs) gets no joints either, unless the debug view keeps the spheres.
+        if self.display.settings().own_hands == OwnHands::LateLatched {
+            crate::hands::draw_tracked_joints(&mut scene, newest, local, &rig.unwrap_or(newest.local_rig));
         }
         scene.environment = self.environment;
         if let Some(secs) = self.reveal {

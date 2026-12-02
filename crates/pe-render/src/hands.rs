@@ -3,7 +3,8 @@
 //! - **A tracked hand** (`DisplayHand::joints` is `Some`) is drawn as its joints: a sphere per joint the runtime
 //!   located, at the runtime's joint radius, and a capsule per bone whose two joints it located ([`joint_items`]).
 //!   It is display only: the simulation's hand body stays the 9 cm sphere, and a capture draws that sphere.
-//!   [`draw_tracked_joints`] puts the joints in place of an `OWN_HAND` object's own shape (pe-app's case);
+//!   [`draw_tracked_joints`] puts the joints in place of an `OWN_HAND` object's own shape (pe-app's case; after the
+//!   foxes, which take the own hand's sphere away in a headset, so a fox's hand gets no joints, render.md 8.5);
 //!   [`markers`] draws them when there is no hand object.
 //! - **A controller or the desktop hand** (`joints` is `None`) draws as before. The display layer moves the frame
 //!   view's `OWN_HAND` objects to `LocalPresentation::hands`.

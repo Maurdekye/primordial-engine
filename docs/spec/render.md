@@ -540,7 +540,8 @@ that decays to zero. The simulated pose comes from S5; time-resolving it (sectio
     `ObjectId::NONE`, in `Scene::front`. They replace the `OWN_HAND` object's own shape (`hands::draw_tracked_joints`,
     only while the own hands are late-latched) or the block and pointer (`markers`). It is display only: the
     simulation's hand body stays the 9 cm sphere, the capture still draws that sphere, and a controller or the
-    desktop hand (`joints: None`) draws as before. A skinned or meshed hand is out of scope.
+    desktop hand (`joints: None`) draws as before. A skinned or meshed hand is out of scope. On the own fox's hand
+    (VR, 8.5) neither the sphere nor the joints are drawn.
   - **When the player lets go** (a hand-off; @item:primordial-engine/letting-go-in-vr-the-ball-flies-at-once-with-no-g,
     @coordinator-opus): a hold that ends in a view marking the object `RELEASED_LOCAL`
     (pe-app marks it from its own applied `Release`, app.md 3 step 6) and not `CORRECTED` is not a correction. The
@@ -813,9 +814,15 @@ seven palettes. Display only: nothing here changes what the simulation computes.
 - **Drawing** (skin.rs, skin.wgsl): the mesh and palettes are uploaded once. Each frame, each fox's joint matrices go
   into a storage buffer, its origin minus the frame's anchor taken in f64 before the cast (5). All foxes are one
   instanced draw in the scene pass, before anything blended, and one in the shadow pass. skin.wgsl follows lit.wgsl,
-  so light, shadow and fog match the scene's. The fox replaces its player's capsule and head sphere; their hand
-  objects stay drawn, being what the simulation grabs with. The group tint (8.4) colours objects only, so a fox
-  keeps its palette while the view is on.
+  so light, shadow and fog match the scene's. The fox replaces its player's capsule, head sphere and hand spheres
+  [the user, v0.1.3: "drop the spheres on the hands please"]: the fox's own hands show where the hands are. The hand
+  bodies stay in the simulation unchanged (they still grab and hold), and what a hand holds is its own object and
+  stays drawn. A tracked hand's joints, which stand in for its hand sphere (5), go with it: `draw_tracked_joints`
+  runs after the foxes. A player drawn without a fox keeps their hand spheres, so the desktop's own hand (8.3, no own
+  fox) stays. A cue drawn on a hand object (a correction's outline, D3, or a capture highlight) goes with its sphere:
+  a corrected hand shows only as the fox's hand moving. `PE_HAND_SPHERES=1` (pe-app; `Presenter::set_hand_spheres`)
+  keeps them all, as a debug view. The group tint (8.4) colours objects only, so a fox keeps its palette while the
+  view is on.
 - **Who sees what:** other players see your fox. In VR you see your own fox without its head, since the camera is in
   it. On the desktop your own body stays hidden (first person, 8.3). A player's palette is a hash of their member key
   over the seven palettes.
