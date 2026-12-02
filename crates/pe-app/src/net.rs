@@ -2802,7 +2802,10 @@ mod tests {
     ///
     /// Every wait is a condition with [`LOADED`] as its bound, so a loaded machine slows the test without failing it.
     /// B's 20 s wait for its welcome and clock once ran out before its build, under pe-app's full release `--lib` run
-    /// on a loaded machine. Both sides' `T_welcome` is 60 s too, for the reason given where they bind.
+    /// on a loaded machine. Both sides' `T_welcome` is 60 s too, for the reason given where they bind. Both sides'
+    /// `T_join` is `stall` plus [`LOADED`]: the stall counts toward A's `T_join` (a step's age), and at
+    /// [`crate::join::T_JOIN`] a 21 s stall left a loaded machine 9 s, which one full release `--lib` run used up
+    /// ("the join took no step for 30 s", @provenance-eng).
     fn scripted_join(
         builds: StubBuilds,
         stall: Duration,
@@ -2810,11 +2813,11 @@ mod tests {
         settled: impl Fn(&Sim, &[String], MemberKey) -> bool,
     ) -> (Sim, Vec<String>, Result<CutJoin, NetError>, MemberKey) {
         use crate::api::{Facts, Ports};
-        use crate::join::T_JOIN;
         use pe_api::queue::Submission;
         use pe_world::edit::{Actor, AssetTarget, Op, Transaction};
         use pe_world::script::{pack_source, tag_desc};
         let host = crate::clock::shared();
+        let t_join = stall + LOADED;
         // Neither side closes B's dial for want of a decision while A stands still: a close A reads only after its
         // welcome fails the join (`Inviter::on_link_down`), which isn't what this test is about.
         let undecided = |c: &mut Config| {
@@ -2827,7 +2830,7 @@ mod tests {
             Endpoint::bind_with([24; 32], loopback(), Vec::new(), false, host.clone(), None, undecided).unwrap();
         let p = OpenParams { epoch_lead: Duration::ZERO, ..params() };
         let Opened { session: s, invite, replies, .. } =
-            a.open_alone(&p, Duration::from_secs(600), T_JOIN, runner()).expect("A opens alone");
+            a.open_alone(&p, Duration::from_secs(600), t_join, runner()).expect("A opens alone");
         let (me_a, me_b) = (s.me, b.me());
         let genesis = crate::api::snapshot_of(&*s.replica).expect("a pe-world replica");
         let facts = Facts { world_name: "Pit".into(), line: s.node.config().line, rate: RATE, me: Some(me_a) };
@@ -2867,7 +2870,7 @@ mod tests {
         b.dial(&invite).unwrap();
         let theirs = invite.clone();
         let joiner = std::thread::spawn(move || {
-            b.join_at_cut_with(&theirs, RATE, LOADED, T_JOIN, &AtomicBool::new(false), &mut || true, &builds)
+            b.join_at_cut_with(&theirs, RATE, LOADED, t_join, &AtomicBool::new(false), &mut || true, &builds)
         });
         replies.send(reply).unwrap();
         std::thread::sleep(stall);
