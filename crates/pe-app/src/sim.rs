@@ -9476,6 +9476,18 @@ pub(crate) mod tests {
     /// Two pe-agree members on a fast link (25 ms each way) for `frames` frames: A still, B's hands fed by `hands`. B
     /// starts with `lead` frames of lead (`None`: stamp-ahead off), which the reports, finding no delay, soon drain.
     fn drain_run(lead: Option<u64>, hands: Arc<dyn pe_seams::HandFeed>, frames: u64) -> DrainRun {
+        drain_run_with(lead, hands, frames, None, None)
+    }
+
+    /// [`drain_run`] with each member's frame cost fixed at `cost` (`None`: measured), as on a loaded machine but the
+    /// same every run, and the coalescer's window at `window` (`None`: [`crate::coalesce::WINDOW`]).
+    fn drain_run_with(
+        lead: Option<u64>,
+        hands: Arc<dyn pe_seams::HandFeed>,
+        frames: u64,
+        cost: Option<Duration>,
+        window: Option<Duration>,
+    ) -> DrainRun {
         use crate::stamp::{LeadConfig, StampLead};
         use pe_agree::{Node, NodeConfig};
         use pe_seams::Pos;
@@ -9501,7 +9513,9 @@ pub(crate) mod tests {
             let slot = Arc::new(FrameSlot::new());
             let feed: Arc<dyn pe_seams::HandFeed> =
                 if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { hands.clone() };
-            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+            let budget = cost.map_or_else(|| Budget::new(RATE), |c| Budget::new(RATE).with_fixed_cost(c));
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
+                .with_coalesce_window(window.unwrap_or(crate::coalesce::WINDOW))
                 .with_local(me, keys.nonce(i, 0), feed)
                 .with_transport(Box::new(Port::new(me, hub.clone())), None);
             if i == 1 {
@@ -9550,6 +9564,42 @@ pub(crate) mod tests {
     ///   beside it.
     /// - Later turns meet balls the earlier ones scattered, which differ from run to run, so the fastest ball over the
     ///   whole drain is printed for each run, not compared.
+    /// The other player's hand moves at a loaded machine as it does when every late pose rolls back at once
+    /// (@ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi; @coordinator-opus, after
+    /// @fable-reviewer). Once B's lead is gone, its poses reach A about 1.5 frames late, and the coalescer holds each
+    /// such rollback for up to [`crate::coalesce::WINDOW`]. Each member's frame cost is fixed at 1 ms, as on a loaded
+    /// machine, which brings the drain's last sheds inside the window.
+    ///
+    /// Red [V, release, on batch A 9ef05953a and main 24df04b91]: B's hand at A stepped in 100 ms steps, still for
+    /// five or six ticks and then 6x its tracking speed for one (fastest 4.147 against 0.691 m/s with the window at 0).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "two 36 s runs of two members in the ball pit: release (--include-ignored)")]
+    fn a_held_late_pose_moves_the_other_players_hand_as_one_rolled_back_at_once_on_a_loaded_machine() {
+        let sweep = || SweepHands::until(HostTime(i64::MAX));
+        let frames = 36 * 60;
+        let cost = Some(Duration::from_millis(1));
+        let held = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, None);
+        let each = drain_run_with(Some(180), Arc::new(sweep()), frames, cost, Some(Duration::ZERO));
+        let gone = held.gone().expect("the lead drained");
+        let draining = held.played(held.sheds().first().copied().expect("a shed"), gone - 1);
+        let after = held.played(gone, frames - 1);
+        let fastest = |r: &DrainRun, f: &std::ops::RangeInclusive<u64>| r.hand(f).into_iter().fold(0.0f32, f32::max);
+        let first = |r: &DrainRun| r.ball(&r.played(1, 180));
+        let rows = [
+            ("while draining", fastest(&held, &draining), fastest(&each, &draining)),
+            ("after the drain", fastest(&held, &after), fastest(&each, &after)),
+            ("the first turn's fastest ball", first(&held), first(&each)),
+        ];
+        println!(
+            "held against rolled back at once (window 0), 1 ms frames: {rows:.3?}; held stats {:?}",
+            held.stats.coalesce
+        );
+        assert!(held.stats.coalesce.held > 0, "the coalescer held nothing: {:?}", held.stats.coalesce);
+        for (what, h, e) in rows {
+            assert!((h - e).abs() <= 1e-3, "{what}: {h:.3} m/s held, {e:.3} rolled back at once");
+        }
+    }
+
     #[test]
     #[cfg_attr(debug_assertions, ignore = "six 36 s runs of two members in the ball pit: release (--include-ignored)")]
     fn a_strike_through_a_drain_lands_at_most_about_10_percent_harder() {
