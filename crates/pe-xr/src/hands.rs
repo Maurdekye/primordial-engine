@@ -370,6 +370,7 @@ impl HandState {
             grip: self.grip,
             closed: self.grasp.closed(),
             discontinuity: self.discontinuity,
+            fingers: None,
         })
     }
 }

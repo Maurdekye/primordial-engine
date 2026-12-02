@@ -118,7 +118,7 @@ fn input(b: &mut EntryBuilder, at: u64, i: &Input) -> SignedEntry {
 
 /// The hand at (x, 0.1, 0), engaged or open.
 fn hand_at(x: f64, engaged: bool) -> Input {
-    let pose = HandPose { pos: pos(x, 0.1, 0.0), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged };
+    let pose = HandPose { pos: pos(x, 0.1, 0.0), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged, fingers: None };
     Input::Hand { hand: oid(HAND), poses: vec![pose], hold: 0 }
 }
 

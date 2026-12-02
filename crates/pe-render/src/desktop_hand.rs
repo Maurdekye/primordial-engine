@@ -384,6 +384,7 @@ impl DesktopHand {
             grip: if self.closed { 1.0 } else { 0.0 },
             closed: self.closed,
             discontinuity: self.discontinuity,
+            fingers: None,
         };
         (pose, hand)
     }

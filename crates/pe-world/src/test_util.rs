@@ -104,7 +104,7 @@ pub fn five_kinds() -> World {
     Arc::make_mut(&mut w.tombstones).insert(gone, stone);
     let inputs = Arc::make_mut(&mut w.inputs);
     inputs.cooldowns.insert((b, lamp), Frame(30));
-    let pose = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true };
+    let pose = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true, fingers: None };
     // The longest hold a pack can carry, so with the `Hand` row above it lives to frame 258, past a replica's first
     // cuts, and a repair test on the real replica can see it (@diverge-eng: with hold 1 it was gone at
     // frame 4).

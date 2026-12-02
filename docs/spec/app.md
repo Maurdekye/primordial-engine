@@ -109,6 +109,14 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
    throw adds the body's velocity (the view's `OWN_BODY` object's). SimStats counts `moves_sent`, `moves_refused`
    and `moves_thinned`. In a world without bodies nothing changes: no Move, and world-frame `Hand` entries.
 
+   **Fingers** (world-model.md 8.1, "Fingers"). A tracked hand's sample carries its finger bends (`HandInput::fingers`,
+   from pe-xr's joints at the display time). Each hand input carries the quantised set when it differs from the last
+   one signed for that hand (`local::finger_set`, a lossless skip; the first always), nothing while it is unchanged or
+   while a tracked hand's joints are missing for a frame or it has lost tracking (the set holds, as the pose does: a
+   lost hand sends nothing, so others see its last pose and last set together; @coordinator-opus's ruling on
+   @fable-reviewer's F1), and the empty set once when the hand becomes a controller or the desktop hand. A second tick
+   at the same stamp (`thin`) signs no pose, so the next signed pose compares with the last set actually signed.
+
    **A hand's grasp** (world-model.md 7.2, 8.1; @coordinator-opus and its ruling on the defaults,
    after @fable-reviewer). A hand entry whose `engaged` differs from the one last sent for that hand is the grasp's
    edge; the raw sample's changes are not.

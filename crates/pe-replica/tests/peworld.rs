@@ -613,7 +613,8 @@ fn input(b: &mut EntryBuilder, at: u64, i: &Input) -> SignedEntry {
 
 /// A hand input with one pose per `x`, each at (x, 0.1, 0), held `hold` frames more.
 fn hand_to(xs: &[f64], hold: u8) -> Input {
-    let pose = |x| HandPose { pos: pos(x, 0.1, 0.0), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true };
+    let pose =
+        |x| HandPose { pos: pos(x, 0.1, 0.0), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true, fingers: None };
     Input::Hand { hand: oid(HAND), poses: xs.iter().map(|&x| pose(x)).collect(), hold }
 }
 
@@ -643,6 +644,52 @@ fn a_hand_input_applies_before_a_grab_sent_ahead_of_it() {
     let (outcome, claims) = run(4);
     assert!(matches!(outcome, Some(Outcome::Refused { reason: Reason::OutOfReach, .. })), "{outcome:?}");
     assert!(claims.is_empty());
+}
+
+/// Recorded fingers (S5 v1.15): a hand input's finger sets reach the view as the hand's bends, decoded from
+/// pe-world's values, frame by frame through its pack; the empty set takes them off; nothing else has any.
+#[test]
+fn the_view_gives_a_hand_its_recorded_finger_bends() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let set = |v: u8| [v; 15];
+    let pose = |x: f64, fingers| HandPose {
+        pos: pos(x, 0.1, 0.0),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 0.5,
+        engaged: false,
+        fingers,
+    };
+    let pack = Input::Hand {
+        hand: oid(HAND),
+        poses: vec![pose(0.1, Some(set(0))), pose(0.2, None), pose(0.3, Some(set(254)))],
+        hold: 0,
+    };
+    let end = Input::Hand { hand: oid(HAND), poses: vec![pose(0.3, Some(pe_world::fingers::FINGERS_END))], hold: 0 };
+    let mut s = Source::default();
+    s.add(input(&mut b, 2, &pack));
+    s.add(input(&mut b, 8, &end));
+    let mut r = replica_of(with_hand_and_ball());
+    let at = |r: &mut ReplicaImpl<PeWorld>, f: u64| {
+        r.advance(Frame(f), &mut Source::default());
+        let v = r.view();
+        let ball = v.objects.iter().find(|o| o.id == oid(BALL)).expect("the ball").fingers;
+        assert_eq!(ball, None, "only hands have fingers");
+        v.objects.iter().find(|o| o.id == oid(HAND)).expect("the hand").fingers
+    };
+    // The view at frame N is the world at N's start: the pack stamped 2 shows from 3 (pose 0 stepped at 2, pose 1
+    // written for 3), its pose 2 from 4.
+    r.advance(Frame(2), &mut s);
+    assert_eq!(at(&mut r, 2), None, "no fingers before a set");
+    r.advance(Frame(3), &mut s);
+    assert_eq!(at(&mut r, 3), Some([-0.5; 15]), "value 0 is -0.5 rad; pose 1 holds pose 0's set");
+    r.advance(Frame(4), &mut s);
+    assert_eq!(at(&mut r, 4), Some([2.5; 15]), "value 254 is 2.5 rad");
+    r.advance(Frame(8), &mut s);
+    assert_eq!(at(&mut r, 8), Some([2.5; 15]), "held");
+    r.advance(Frame(9), &mut s);
+    assert_eq!(at(&mut r, 9), None, "the empty set takes them off");
+    assert_eq!(r.faults(), 0);
 }
 
 /// An input's push becomes a physics push: the ball rolls along x, and without the push it stays where it was.
@@ -1173,7 +1220,7 @@ fn a_joiner_takes_every_world_setting_from_the_real_world_it_imports() {
     let mut b = EntryBuilder::on_line(&keys, 0, line);
     let mut entries = Vec::new();
     for f in (4..60).step_by(4) {
-        let pose = HandPose { pos: near(0.15), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged: f >= 36 };
+        let pose = HandPose { pos: near(0.15), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged: f >= 36, fingers: None };
         entries.push(input(&mut b, f, &Input::Hand { hand: left, poses: vec![pose], hold: 3 }));
         match f {
             40 => entries.push(input(&mut b, f, &Input::Grab { object: ball, hand: Some(left) })),
@@ -1222,7 +1269,8 @@ fn a_joiner_takes_every_world_setting_from_the_real_world_it_imports() {
 
 /// A hand pack along the floor: one pose per `x`, at (x, 0.1, 0), closed or open.
 fn hand_path(xs: &[f64], closed: bool) -> Input {
-    let pose = |x| HandPose { pos: pos(x, 0.1, 0.0), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: closed };
+    let pose =
+        |x| HandPose { pos: pos(x, 0.1, 0.0), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: closed, fingers: None };
     Input::Hand { hand: oid(HAND), poses: xs.iter().map(|&x| pose(x)).collect(), hold: 0 }
 }
 
@@ -1439,6 +1487,7 @@ fn hand_of(hand: u128, points: &[[f64; 3]], rot: [f32; 4], closed: bool) -> Inpu
         rot,
         grip: if closed { 1.0 } else { 0.0 },
         engaged: closed,
+        fingers: None,
     };
     Input::Hand { hand: oid(hand), poses: points.iter().map(pose).collect(), hold: 0 }
 }
@@ -1729,6 +1778,7 @@ fn a_held_object_keeps_the_rotation_it_was_grabbed_at() {
             rot: about_y(3.0 * f64::from(k)),
             grip: 1.0,
             engaged: true,
+            fingers: None,
         })
         .collect();
     let keys = keys();
@@ -4169,6 +4219,7 @@ fn hand_turned(hand: u128, poses: &[([f64; 3], [f32; 4])], closed: bool) -> Inpu
         rot: *rot,
         grip: if closed { 1.0 } else { 0.0 },
         engaged: closed,
+        fingers: None,
     };
     Input::Hand { hand: oid(hand), poses: poses.iter().map(pose).collect(), hold: 0 }
 }

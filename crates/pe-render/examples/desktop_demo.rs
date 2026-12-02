@@ -48,6 +48,7 @@ fn object(id: u128, p: [f64; 3], v: [f32; 3], shape: Shape, color: [f32; 4], rad
         body_of: None,
         held_by: None,
         grip: None,
+        fingers: None,
         flags: ViewFlags::default(),
         version: None,
     }

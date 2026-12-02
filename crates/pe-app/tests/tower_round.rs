@@ -214,14 +214,19 @@ impl Game {
         let hand = ObjectId::hand(LINE, self.keys.key(m), 1, Frame(0));
         let feet = self.feet(m);
         let offset = pe_seams::Offset([at[0] - feet[0], at[1] - feet[1], at[2] - feet[2]]);
-        let pose = BodyHandPose { offset, rot: [0.0, 0.0, 0.0, 1.0], grip, engaged: false };
+        let pose = BodyHandPose { offset, rot: [0.0, 0.0, 0.0, 1.0], grip, engaged: false, fingers: None };
         self.input(m, from, &Input::BodyHand { hand, poses: vec![pose], hold: 250 });
     }
 
     /// Member `m`'s right hand gripping or not where it is now (relative to its body), from frame `from`.
     fn grip(&mut self, m: usize, from: u64, grip: f32) {
-        let pose =
-            BodyHandPose { offset: pe_seams::Offset([0.2, 1.2, 0.3]), rot: [0.0, 0.0, 0.0, 1.0], grip, engaged: false };
+        let pose = BodyHandPose {
+            offset: pe_seams::Offset([0.2, 1.2, 0.3]),
+            rot: [0.0, 0.0, 0.0, 1.0],
+            grip,
+            engaged: false,
+            fingers: None,
+        };
         let hand = ObjectId::hand(LINE, self.keys.key(m), 1, Frame(0));
         self.input(m, from, &Input::BodyHand { hand, poses: vec![pose], hold: 250 });
     }

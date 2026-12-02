@@ -26,7 +26,7 @@ use crate::locomotion::{MoveRing, MoveState};
 use crate::phases::{FrameTimes, Phase, Phases};
 use crate::pointer::{Pointer, PointerState};
 use crate::ring::HandRing;
-use crate::seam::{Hand, HostTime, RigPose};
+use crate::seam::{Hand, HandSource, HostTime, RigPose};
 use crate::space::SpaceCorrection;
 
 /// How long frames may keep failing, with errors other than a loss, before the session is ended (spec 3.1).
@@ -584,7 +584,16 @@ impl<B: Backend> XrSession<B> {
                 if let Some(line) = self.diag.hand_source(h, source, now.0) {
                     diag::emit(&line);
                 }
-                if let Some(sample) = self.hands[h.index()].update_shown(reading, Some(shown)) {
+                // The joints of the `shown` reading, made at the display time: for the pointer below, and for the
+                // finger bends the simulation records (world-model.md 8.1, "Fingers").
+                let joints = self.space.joints(self.backend.hand_joints(h, shown_at));
+                if let Some(mut sample) = self.hands[h.index()].update_shown(reading, Some(shown)) {
+                    if sample.source == HandSource::Tracked {
+                        sample.fingers = joints
+                            .as_ref()
+                            .and_then(|j| pe_render::fox::fingers_from_joints(h.index(), j))
+                            .and_then(|f| pe_render::fox::flat_bends(&f));
+                    }
                     self.ring.push(sample);
                 }
                 if let Some(e) = self.hands[h.index()].take_edge()
@@ -595,7 +604,6 @@ impl<B: Backend> XrSession<B> {
                 // The pointer at the display time, every focused frame, so no press is lost to a frame that isn't
                 // drawn (spec 5.7). The joints are those of the `shown` reading just made at that time.
                 let reading = self.space.pointer(self.backend.read_pointer(h, shown_at));
-                let joints = self.space.joints(self.backend.hand_joints(h, shown_at));
                 let holding = self.hands[h.index()].closed();
                 let step = self.pointers[h.index()].step(h, shown_at, reading, joints.as_ref(), holding);
                 self.pointer_now[h.index()] = step.pointer;

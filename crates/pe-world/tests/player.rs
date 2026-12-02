@@ -134,7 +134,13 @@ fn a_move_and_a_body_hand_round_trip_and_their_codecs_are_bounded() {
     assert_eq!(Input::decode(&Input::Move { body, samples: vec![], hold: 0 }.encode()), None, "no samples");
     let many = Input::Move { body, samples: vec![sample([0, 0], 0, [0.0; 3]); 17], hold: 0 };
     assert_eq!(Input::decode(&many.encode()), None, "more than 16 samples");
-    let pose = BodyHandPose { offset: Offset([0.3, 1.1, -0.4]), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true };
+    let pose = BodyHandPose {
+        offset: Offset([0.3, 1.1, -0.4]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 0.5,
+        engaged: true,
+        fingers: None,
+    };
     let bh = Input::BodyHand { hand: body, poses: vec![pose; 2], hold: 1 };
     assert_eq!(Input::decode(&bh.encode()), Some(bh));
     assert_eq!(MoveSample::quantise_stick([1.0, 0.0]), [127, 0]);
@@ -233,7 +239,13 @@ fn body_hand_poses_are_in_the_body_s_frame_and_the_hands_follow_the_body() {
     let mut b = EntryBuilder::new(&keys, 0);
     let body = w.body_of(keys.key(0)).unwrap();
     let [left, _] = hands_of(&w, keys.key(0))[..] else { panic!("two hands") };
-    let pose = |x| BodyHandPose { offset: Offset([x, 1.0, -0.4]), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let pose = |x| BodyHandPose {
+        offset: Offset([x, 1.0, -0.4]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 1.0,
+        engaged: true,
+        fingers: None,
+    };
     let (o, fp) = input(&mut w, 1, &mut b, &Input::BodyHand { hand: left, poses: vec![pose(0.3), pose(0.4)], hold: 0 });
     assert!(applied(&o), "{o:?}");
     assert_eq!(fp.hands, [left]);
@@ -259,7 +271,7 @@ fn body_hand_poses_are_in_the_body_s_frame_and_the_hands_follow_the_body() {
     // A world-frame `Hand` input on a body's hand still places it in the world (converted to the body's frame), and
     // ends a pending BodyHand pack.
     let at = Pos::ORIGIN.checked_add(Offset([5.0, 1.5, -3.0])).unwrap();
-    let hp = HandPose { pos: at, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: false };
+    let hp = HandPose { pos: at, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: false, fingers: None };
     assert!(applied(&input(&mut w, 2, &mut b, &Input::Hand { hand: left, poses: vec![hp], hold: 0 }).0));
     assert_eq!(offset(&w, left, body), [0.0, 1.5, 0.0]);
 }
@@ -320,7 +332,13 @@ fn pending_body_packs_are_in_the_root_and_reach_a_joiner_through_an_import() {
     let after_move = (w.root_hash(D), w.root());
     assert_ne!(after_move.0, before.0);
     assert_ne!(after_move.1, before.1, "the older state hash covers the packs too");
-    let pose = BodyHandPose { offset: Offset([0.1, 1.0, 0.0]), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: false };
+    let pose = BodyHandPose {
+        offset: Offset([0.1, 1.0, 0.0]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 0.0,
+        engaged: false,
+        fingers: None,
+    };
     assert!(applied(&input(&mut w, 1, &mut b, &Input::BodyHand { hand: left, poses: vec![pose; 3], hold: 0 }).0));
     assert_ne!(w.root_hash(D), after_move.0);
     let entries = w.table_entries(table::HAND_PACKS);
@@ -645,7 +663,13 @@ fn a_ground_is_in_the_root_reaches_a_joiner_refuses_its_owner_s_grab_and_expires
 #[test]
 fn a_previewed_late_body_hand_pose_leaves_the_hand_as_stepping_it_would() {
     let keys = keys();
-    let pose = |x| BodyHandPose { offset: Offset([x, 1.0, -0.4]), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let pose = |x| BodyHandPose {
+        offset: Offset([x, 1.0, -0.4]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 1.0,
+        engaged: true,
+        fingers: None,
+    };
     let run = |w: &mut World, from: u64, to: u64| {
         for f in from..to {
             w.end_frame(Frame(f));

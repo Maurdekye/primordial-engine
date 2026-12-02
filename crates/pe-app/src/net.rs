@@ -2308,6 +2308,7 @@ mod tests {
                 grip: 0.0,
                 closed: false,
                 discontinuity: 0,
+                fingers: None,
             })
         }
     }

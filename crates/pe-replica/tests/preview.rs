@@ -89,7 +89,7 @@ fn at(f: u64) -> Pos {
 }
 
 fn pose(b: &mut EntryBuilder, f: u64) -> SignedEntry {
-    let p = HandPose { pos: at(f), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: false };
+    let p = HandPose { pos: at(f), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: false, fingers: None };
     let i = Input::Hand { hand: ObjectId::from_u128(HAND), poses: vec![p], hold: 2 };
     b.next(Class::Input, Frame(f), Bytes::from(i.encode()))
 }
@@ -225,7 +225,7 @@ fn the_rollback_that_steps_the_previewed_poses_ends_the_preview() {
 /// A closed hand's pose (its body is physical) at `p`, one frame and no hold, as pe-app sends them.
 fn closed(b: &mut EntryBuilder, f: u64, p: [f64; 3]) -> SignedEntry {
     let pos = Pos::ORIGIN.checked_add(Offset(p)).expect("in range");
-    let pose = HandPose { pos, rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let pose = HandPose { pos, rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true, fingers: None };
     let i = Input::Hand { hand: ObjectId::from_u128(HAND), poses: vec![pose], hold: 0 };
     b.next(Class::Input, Frame(f), Bytes::from(i.encode()))
 }

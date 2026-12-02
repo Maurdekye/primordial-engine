@@ -19,6 +19,7 @@ pub mod content;
 pub mod cycle_pins;
 pub mod default_body;
 pub mod edit;
+pub mod fingers;
 mod import;
 pub mod inline;
 pub mod input;

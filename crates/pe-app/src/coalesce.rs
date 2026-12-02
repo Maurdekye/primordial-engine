@@ -359,7 +359,11 @@ mod tests {
     const HAND: u128 = 7;
 
     fn hand(engaged: bool) -> Bytes {
-        let pose = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged };
+        hand_with(engaged, None)
+    }
+
+    fn hand_with(engaged: bool, fingers: Option<pe_world::fingers::FingerSet>) -> Bytes {
+        let pose = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged, fingers };
         Bytes::from(Input::Hand { hand: ObjectId::from_u128(HAND), poses: vec![pose], hold: 0 }.encode())
     }
 
@@ -410,6 +414,33 @@ mod tests {
         assert_eq!(at(&mut c, 220, Some(68), 71, &src), None);
         assert_eq!(at(&mut c, 230, Some(71), 71, &src), None);
         assert_eq!(c.held(), Some(Frame(68)));
+    }
+
+    /// Recorded fingers (tag 9) are hand poses to the coalescer (@fable-reviewer's F3): the same stream with a new
+    /// finger set at every frame is held and let go tick for tick as the stream without, so fingers moving don't
+    /// turn the held rollbacks back into one per frame.
+    #[test]
+    fn finger_entries_are_held_and_let_go_as_plain_hand_poses_are() {
+        let keys = TestKeys::new(5, 2);
+        let plain = poses(&keys, 0..200, u64::MAX);
+        let mut fingered = Src::default();
+        let mut b = EntryBuilder::new(&keys, 1);
+        for f in 0..200u64 {
+            let e = b.next(Class::Input, Frame(f), hand_with(false, Some([(f % 200) as u8; 15])));
+            fingered.frames.entry(f).or_default().push(e);
+        }
+        let ticks = |src: &Src| {
+            let mut c = Coalesce::default();
+            let mut out = Vec::new();
+            for k in 0..40i64 {
+                let changed = (k % 3 == 0).then_some(50 + k as u64 / 2);
+                out.push(at(&mut c, k * 10, changed, 60 + k as u64, src));
+            }
+            (out, c.stats)
+        };
+        let (a, b) = (ticks(&plain), ticks(&fingered));
+        assert_eq!(a, b);
+        assert!(a.1.held > 0 && a.1.urgent == 0, "the stream is held, not rolled back at once: {:?}", a.1);
     }
 
     #[test]

@@ -118,7 +118,7 @@ fn admission_gives_a_member_two_hands_it_alone_moves() {
     // The admin's hand reaches a ball and grabs it; the other key cannot move the admin's hand.
     let ball = find(&w, "Ball 0").unwrap();
     let to = w.store().world_transform(ball).unwrap().pos;
-    let pose = HandPose { pos: to, rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let pose = HandPose { pos: to, rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true, fingers: None };
     let mut a = EntryBuilder::new(&keys, 0);
     let mut b = EntryBuilder::new(&keys, 1);
     let mv = Input::Hand { hand: hands[1], poses: vec![pose], hold: 0 };

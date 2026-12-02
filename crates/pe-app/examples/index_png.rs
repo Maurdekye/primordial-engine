@@ -69,6 +69,7 @@ fn object(id: ObjectId, pos: Pos) -> ViewObject {
         body_of: None,
         held_by: None,
         grip: None,
+        fingers: None,
         flags: ViewFlags::default(),
         version: None,
     }

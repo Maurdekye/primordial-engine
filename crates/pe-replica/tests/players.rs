@@ -149,7 +149,8 @@ fn a_body_walks_where_its_stick_points_and_its_hands_go_with_it() {
     let start = feet(&world, body);
     let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
     let offset = [0.3, 1.2, -0.4];
-    let pose = BodyHandPose { offset: Offset(offset), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let pose =
+        BodyHandPose { offset: Offset(offset), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true, fingers: None };
     let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
     let mut s = Source::default();
     s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
@@ -188,7 +189,13 @@ fn the_physics_step_writes_only_the_order_s_physics_fields() {
     let world = plane();
     let body = body_of(&world, 0);
     let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
-    let pose = BodyHandPose { offset: Offset([0.3, 1.2, -0.4]), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let pose = BodyHandPose {
+        offset: Offset([0.3, 1.2, -0.4]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 1.0,
+        engaged: true,
+        fingers: None,
+    };
     let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
     let mut s = Source::default();
     s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
@@ -882,7 +889,8 @@ fn an_off_loop_copy_forked_while_a_player_walks_holding_a_body_has_the_live_root
     let offset = [0.3, 1.2, -0.4];
     let at = [f0[0] + offset[0], f0[1] + offset[1], f0[2] + offset[2]];
     let crate_box = add_box(&mut world, 0x0FF100, at, [0.08; 3], body_kind::DYNAMIC, 300.0);
-    let pose = BodyHandPose { offset: Offset(offset), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true };
+    let pose =
+        BodyHandPose { offset: Offset(offset), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true, fingers: None };
     let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
     let mut s = Source::default();
     s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));

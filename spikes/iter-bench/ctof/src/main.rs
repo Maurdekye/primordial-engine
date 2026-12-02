@@ -55,6 +55,7 @@ impl HandFeed for StillHands {
             grip: 0.0,
             closed: false,
             discontinuity: 0,
+            fingers: None,
         })
     }
 }

@@ -170,7 +170,7 @@ pub fn hand_target(world: &World, ball: ObjectId) -> Option<Pos> {
 
 /// The input that moves `hand` to `to` and holds it there [`HAND_HOLD`] frames.
 pub fn hand_payload(hand: ObjectId, to: Pos) -> Vec<u8> {
-    let pose = HandPose { pos: to, rot: Transform::IDENTITY.rot, grip: 0.0, engaged: false };
+    let pose = HandPose { pos: to, rot: Transform::IDENTITY.rot, grip: 0.0, engaged: false, fingers: None };
     Input::Hand { hand, poses: vec![pose], hold: HAND_HOLD }.encode()
 }
 

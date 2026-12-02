@@ -2460,7 +2460,8 @@ pub enum Input {
     /// Sets the author's own hand's mode (below); the mode it already has notes `NoEffect`.
     HandMode { hand: ObjectId, mode: u8 },                    // 0 or 1; anything else does not decode
 }
-pub struct HandPose { pub pos: Pos, pub rot: [f32; 4], pub grip: f32, pub engaged: bool }
+pub struct HandPose { pub pos: Pos, pub rot: [f32; 4], pub grip: f32, pub engaged: bool,
+                     pub fingers: Option<[u8; 15]> }   // recorded fingers, below
 ```
 
 **Time limits are integer milliseconds** (@design-reviewer's M1). Each is a world setting, a `u32` of
@@ -2476,6 +2477,31 @@ arithmetic at the tick rate in effect when the claim or cooldown is set, so ever
 **Validity.** Every value is finite and every `Pos` in range (4.3). A pose's rotation must have a norm within
 `1 ± 1e-3` and is stored normalized by `quat_normalize` (deterministic); `grip` is in [0, 1]. A failure refuses
 the whole entry as `Invalid`.
+
+**Fingers** (recorded fingers, stage (i); the user: "Grip-only now, recorded fingers after", "Yes, fingers will
+interact"; design ballpit-viz's note r3, reviewed by @fable-reviewer and ruled by @coordinator-opus). A pose may
+carry a finger set: fifteen bytes, the bends toward the palm of the thumb's metacarpal, proximal and distal joints,
+then the proximal, intermediate and distal joints of the index, middle, ring and little fingers. Each byte is a value
+0 to 254 for -0.5 to 2.5 rad (`-0.5 + 3.0 × v / 254`, 254 steps of about 0.68°); the empty set, every byte 255,
+ends the hand's fingers (sent when a tracked hand becomes a controller or the desktop hand; a tracked hand that loses
+tracking sends nothing and holds its fingers, as it holds its pose). A set with some but not all bytes 255 is
+`Invalid`.
+- **The encoding:** a `Hand` or `BodyHand` entry with any pose carrying a set takes tag 9 or 10 instead of 0 or 7,
+  and after its poses (before `hold`) a finger section: a little-endian `u16` mask of the poses that carry a set,
+  then each set in pose order. A mask of zero (one meaning, one encoding), a bit at or past the pose count, or too
+  few bytes, is malformed. An entry without sets has the bytes it always had. Both tags are hand inputs: phase 0,
+  coalesced and previewed as `Hand` and `BodyHand` are.
+- **What it writes:** the root's input tables hold each hand's newest set (the hand-packs table, key suffix 4), only
+  while it has one. A pose's set becomes the hand's when the pose is written (at the stamp for pose 0, by
+  `end_frame` for a pack's later poses, and by the late-pose preview); a pose without one holds the set before it,
+  and an entry's first pose without one holds the hand's. The pending pack keeps its poses' sets, so a rollback into
+  a pack's middle re-steps the same bends. The set goes when the hand leaves. A world without fingers has every
+  table, byte and hash it always had.
+- **Who sends it:** the hand's owner, every frame's set unthinned: a pose carries one when the quantised set differs
+  from the last one signed (a lossless skip), and the first tracked pose after none always does (app.md 3.1). Nothing in the
+  simulation reads the sets yet (stage (ii), fingers that touch the world, has its own review); S5 carries them to
+  pe-render (replica.md, "Fingers").
+
 
 **What a hand input writes** (a trusted write: no version moves, 7.3). It is refused with `NotYourHand` unless
 the author is the `Hand` row's owner. Applied at its stamp frame, pose 0 goes to the hand object's `Transform`

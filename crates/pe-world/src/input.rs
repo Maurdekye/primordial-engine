@@ -15,19 +15,22 @@ use pe_seams::{Class, Note, Outcome, Reason, SignedEntry};
 use crate::apply::{Footprint, Push, Thrown};
 use crate::components::{Body, Hand, Shape, shape_kind};
 use crate::edit::{R, W};
+use crate::fingers::{FINGERS_END, FingerSet, read_section, set_valid, write_section};
 use crate::player::{BodyHandPose, MIN_BODY_POSE_BYTES, MIN_SAMPLE_BYTES, MoveSample, Pending};
 use crate::world::{Claim, World};
 
 /// The most poses one hand input may carry (8.1).
 pub const MAX_POSES: usize = 16;
 
-/// One pose of a hand pack: the hand's target, its grip and whether it is engaged.
+/// One pose of a hand pack: the hand's target, its grip, whether it is engaged, and its finger bends if they changed
+/// (recorded fingers, [`crate::fingers`]): `None` holds the set before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandPose {
     pub pos: Pos,
     pub rot: [f32; 4],
     pub grip: f32,
     pub engaged: bool,
+    pub fingers: Option<FingerSet>,
 }
 
 /// An input entry's payload (8.1).
@@ -69,6 +72,9 @@ const TAG_THROW: u8 = 5;
 const TAG_MOVE: u8 = 6;
 const TAG_BODY_HAND: u8 = 7;
 const TAG_PUBLISH: u8 = 8;
+/// `Hand` and `BodyHand` with a finger section (recorded fingers): written when some pose carries a set.
+const TAG_HAND_FINGERS: u8 = 9;
+const TAG_BODY_HAND_FINGERS: u8 = 10;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -105,9 +111,15 @@ impl R<'_> {
         self.take(n)?;
         Some(p)
     }
+    /// A finger section for `n` poses ([`read_section`]).
+    fn fingers(&mut self, n: usize) -> Option<Vec<Option<FingerSet>>> {
+        let (sets, used) = read_section(self.b, n)?;
+        self.take(used)?;
+        Some(sets)
+    }
     fn input(&mut self) -> Option<Input> {
         Some(match self.u8()? {
-            TAG_HAND => {
+            tag @ (TAG_HAND | TAG_HAND_FINGERS) => {
                 let hand = self.id()?;
                 let n = self.count(MIN_POSE_BYTES, MAX_POSES)?;
                 if n == 0 {
@@ -119,7 +131,12 @@ impl R<'_> {
                     let rot = [self.f32()?, self.f32()?, self.f32()?, self.f32()?];
                     let grip = self.f32()?;
                     let engaged = self.flag()?;
-                    poses.push(HandPose { pos, rot, grip, engaged });
+                    poses.push(HandPose { pos, rot, grip, engaged, fingers: None });
+                }
+                if tag == TAG_HAND_FINGERS {
+                    for (p, f) in poses.iter_mut().zip(self.fingers(n)?) {
+                        p.fingers = f;
+                    }
                 }
                 Input::Hand { hand, poses, hold: self.u8()? }
             }
@@ -166,7 +183,7 @@ impl R<'_> {
                 }
                 Input::Move { body, samples, hold: self.u8()? }
             }
-            TAG_BODY_HAND => {
+            tag @ (TAG_BODY_HAND | TAG_BODY_HAND_FINGERS) => {
                 let hand = self.id()?;
                 let n = self.count(MIN_BODY_POSE_BYTES, MAX_POSES)?;
                 if n == 0 {
@@ -178,7 +195,12 @@ impl R<'_> {
                     let rot = self.f32s::<4>()?;
                     let grip = self.f32()?;
                     let engaged = self.flag()?;
-                    poses.push(BodyHandPose { offset, rot, grip, engaged });
+                    poses.push(BodyHandPose { offset, rot, grip, engaged, fingers: None });
+                }
+                if tag == TAG_BODY_HAND_FINGERS {
+                    for (p, f) in poses.iter_mut().zip(self.fingers(n)?) {
+                        p.fingers = f;
+                    }
                 }
                 Input::BodyHand { hand, poses, hold: self.u8()? }
             }
@@ -219,7 +241,8 @@ impl Input {
         let mut w = W(Vec::new());
         match self {
             Input::Hand { hand, poses, hold } => {
-                w.u8(TAG_HAND);
+                let sets: Vec<Option<FingerSet>> = poses.iter().map(|p| p.fingers).collect();
+                w.u8(if sets.iter().any(Option::is_some) { TAG_HAND_FINGERS } else { TAG_HAND });
                 w.id(*hand);
                 w.len(poses.len());
                 for p in poses {
@@ -230,6 +253,7 @@ impl Input {
                     w.f32(p.grip);
                     w.u8(u8::from(p.engaged));
                 }
+                write_section(&mut w.0, &sets);
                 w.u8(*hold);
             }
             Input::Push { object, impulse, at } => {
@@ -291,7 +315,8 @@ impl Input {
                 w.u8(*hold);
             }
             Input::BodyHand { hand, poses, hold } => {
-                w.u8(TAG_BODY_HAND);
+                let sets: Vec<Option<FingerSet>> = poses.iter().map(|p| p.fingers).collect();
+                w.u8(if sets.iter().any(Option::is_some) { TAG_BODY_HAND_FINGERS } else { TAG_BODY_HAND });
                 w.id(*hand);
                 w.len(poses.len());
                 for p in poses {
@@ -304,6 +329,7 @@ impl Input {
                     w.f32(p.grip);
                     w.u8(u8::from(p.engaged));
                 }
+                write_section(&mut w.0, &sets);
                 w.u8(*hold);
             }
             Input::Publish { object, component, field, value } => {
@@ -336,7 +362,10 @@ impl Input {
 /// version change.
 pub fn input_phase(entry: &SignedEntry) -> u8 {
     let e = &entry.entry;
-    let first = matches!(e.payload.first(), Some(&(TAG_HAND | TAG_MOVE | TAG_BODY_HAND)));
+    let first = matches!(
+        e.payload.first(),
+        Some(&(TAG_HAND | TAG_MOVE | TAG_BODY_HAND | TAG_HAND_FINGERS | TAG_BODY_HAND_FINGERS))
+    );
     u8::from(!(e.class == Class::Input && first))
 }
 
@@ -419,6 +448,9 @@ pub(crate) struct InputTables {
     pub(crate) body_packs: BTreeMap<ObjectId, Pending<BodyHandPose>>,
     /// Pending `Move` packs of more than one sample, by body (8.2).
     pub(crate) moves: BTreeMap<ObjectId, Pending<MoveSample>>,
+    /// Each hand's newest finger set (recorded fingers, [`crate::fingers`]): only while it has one, so a world
+    /// without fingers has the tables it always had.
+    pub(crate) fingers: BTreeMap<ObjectId, FingerSet>,
     /// The dynamic body each player body last stood on, and the last frame it still counts as that body's ground
     /// (8.1's `Supports`; [`crate::player::GROUND_MS`]): only while one is unexpired, so a world where nobody stands on
     /// a dynamic body has the table it always had.
@@ -453,7 +485,8 @@ pub(crate) fn copy_object(tables: &mut Arc<InputTables>, from: &InputTables, x: 
         && tables.packs.get(&x) == from.packs.get(&x)
         && tables.body_packs.get(&x) == from.body_packs.get(&x)
         && tables.moves.get(&x) == from.moves.get(&x)
-        && tables.grounds.get(&x) == from.grounds.get(&x);
+        && tables.grounds.get(&x) == from.grounds.get(&x)
+        && tables.fingers.get(&x) == from.fingers.get(&x);
     if same {
         return;
     }
@@ -474,6 +507,7 @@ pub(crate) fn copy_object(tables: &mut Arc<InputTables>, from: &InputTables, x: 
     put(&mut t.body_packs, &from.body_packs, x);
     put(&mut t.moves, &from.moves, x);
     put(&mut t.grounds, &from.grounds, x);
+    put(&mut t.fingers, &from.fingers, x);
 }
 
 fn invalid() -> Reason {
@@ -494,7 +528,10 @@ fn norm(v: [f32; 3]) -> f64 {
 /// range by construction.
 fn pose_valid(p: &HandPose) -> bool {
     let n2: f64 = p.rot.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    finite(&p.rot) && (n2.sqrt() - 1.0).abs() <= 1e-3 && (0.0..=1.0).contains(&p.grip)
+    finite(&p.rot)
+        && (n2.sqrt() - 1.0).abs() <= 1e-3
+        && (0.0..=1.0).contains(&p.grip)
+        && p.fingers.is_none_or(|f| set_valid(&f))
 }
 
 impl World {
@@ -606,6 +643,12 @@ impl World {
                 let pose = p.items[last as usize];
                 self.place_body_pose(hand, &pose)
             };
+            // The fingers as `end_frame` would have left them: each later pose's set up to `next`'s, in order.
+            if placed {
+                for q in &p.items[1..=last as usize] {
+                    self.hold_fingers(hand, q.fingers);
+                }
+            }
             if !placed || k >= len + u64::from(p.hold) {
                 Arc::make_mut(&mut self.inputs).body_packs.remove(&hand);
             }
@@ -623,6 +666,11 @@ impl World {
                     true
                 }
             };
+            if placed {
+                for q in &p.poses[1..=last as usize] {
+                    self.hold_fingers(hand, q.fingers);
+                }
+            }
             if !placed || k >= len + u64::from(p.hold) {
                 Arc::make_mut(&mut self.inputs).packs.remove(&hand);
             }
@@ -747,6 +795,7 @@ impl World {
             let _ = self.store.insert(hand, old);
             return Err(Reason::OutOfRange);
         }
+        self.hold_fingers(hand, first.fingers);
         // Implicit renewal (8.1): the newest pose engaged renews every claim this hand holds.
         if poses[poses.len() - 1].engaged {
             self.renew_claims_of(author, hand, now);
@@ -768,6 +817,29 @@ impl World {
                 }
             }
         }
+    }
+
+    /// A pose's finger set becomes `hand`'s (recorded fingers): the empty set ends its fingers, and no set holds them.
+    pub(crate) fn hold_fingers(&mut self, hand: ObjectId, set: Option<FingerSet>) {
+        let Some(s) = set else { return };
+        let new = (s != FINGERS_END).then_some(s);
+        if self.inputs.fingers.get(&hand).copied() == new {
+            return;
+        }
+        let t = Arc::make_mut(&mut self.inputs);
+        match new {
+            Some(s) => {
+                t.fingers.insert(hand, s);
+            }
+            None => {
+                t.fingers.remove(&hand);
+            }
+        }
+    }
+
+    /// `hand`'s newest finger set (recorded fingers), if it has one. pe-replica publishes it in the view.
+    pub fn hand_fingers(&self, hand: ObjectId) -> Option<FingerSet> {
+        self.inputs.fingers.get(&hand).copied()
     }
 
     /// The mode of `hand` (8.1), if it is a hand. pe-replica reads it each frame when it places hand bodies.
@@ -1149,6 +1221,16 @@ impl World {
             }
             t.pushes.retain(|_, q| !q.is_empty());
         }
+        // A finger set whose hand is gone, by whatever path (leave removes its own; an edit's delete doesn't),
+        // leaves the table (@engine-architect's Low): at most two rows a player to look at.
+        let orphans: Vec<ObjectId> =
+            self.inputs.fingers.keys().copied().filter(|h| !self.store.has::<Hand>(*h)).collect();
+        if !orphans.is_empty() {
+            let t = Arc::make_mut(&mut self.inputs);
+            for h in orphans {
+                t.fingers.remove(&h);
+            }
+        }
         if self.inputs.packs.is_empty() {
             return;
         }
@@ -1175,6 +1257,7 @@ impl World {
                 let row = Hand { grip: pose.grip, engaged: u8::from(pose.engaged), ..row };
                 let _ = self.store.insert(hand, row);
             }
+            self.hold_fingers(hand, pose.fingers);
         }
         if !done.is_empty() {
             let t = Arc::make_mut(&mut self.inputs);

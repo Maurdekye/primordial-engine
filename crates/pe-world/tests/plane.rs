@@ -425,7 +425,7 @@ fn a_template_is_out_of_reach_for_grabs_and_pushes_and_never_picked() {
     let mut bi = EntryBuilder::new(&keys, 0);
     // The hand moves onto the folder's body `a`.
     let at = w.store().world_transform(oid(2)).expect("placed").pos;
-    let pose = HandPose { pos: at, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: false };
+    let pose = HandPose { pos: at, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: false, fingers: None };
     let o = input(&mut w, &mut bi, &Input::Hand { hand: oid(20), poses: vec![pose], hold: 1 }).0;
     assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
     assert_eq!(w.pick_grab(Frame(1), keys.key(0), oid(20), at), None, "a template is never picked");

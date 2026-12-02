@@ -35,6 +35,31 @@ pub struct Grasp {
     pub grabbed: [Option<ObjectId>; 2],
     /// A desktop hand's last paced pose ([`pace_desktop`]): its time, its rig-frame position and its discontinuity.
     pub paced: [Option<(HostTime, [f32; 3], u32)>; 2],
+    /// The finger set last signed for each hand (recorded fingers): `None` before the first, and after an empty set.
+    pub fingers_sent: [Option<pe_world::fingers::FingerSet>; 2],
+}
+
+/// The finger set a hand input carries (world-model.md 8.1, "Fingers"), and the hand's last signed set if it is
+/// signed: a tracked hand's quantised bends when they differ from the last set signed (a lossless skip: the first
+/// after none always carries one); nothing while a tracked hand has lost tracking or its joints for a frame (its set
+/// holds, as its pose does: @coordinator-opus's ruling on @fable-reviewer's F1); the empty set when the hand becomes a
+/// controller or the desktop hand after a set.
+pub fn finger_set(
+    h: &HandInput,
+    last: Option<pe_world::fingers::FingerSet>,
+) -> (Option<pe_world::fingers::FingerSet>, Option<pe_world::fingers::FingerSet>) {
+    use pe_world::fingers::{FINGERS_END, quantise};
+    match (h.fingers.filter(|_| h.tracked), h.source == HandSource::Tracked) {
+        (Some(b), true) => {
+            let q = b.map(quantise);
+            if last == Some(q) { (None, last) } else { (Some(q), Some(q)) }
+        }
+        (None, true) => (None, last),
+        _ => match last {
+            Some(_) => (Some(FINGERS_END), None),
+            None => (None, None),
+        },
+    }
 }
 
 /// How long a desktop hand may go unsampled before its pacing starts over, s: a gap, not a frame's motion.
@@ -284,7 +309,7 @@ pub fn body_pose(frame: &BodyFrame, h: &HandInput) -> Option<BodyHandPose> {
         return None;
     }
     let rot = normalized(mul(pe_replica::players::heading_rotation(frame.heading), h.pose.orientation))?;
-    Some(BodyHandPose { offset: Offset(offset), rot, grip: h.grip.clamp(0.0, 1.0), engaged: h.closed })
+    Some(BodyHandPose { offset: Offset(offset), rot, grip: h.grip.clamp(0.0, 1.0), engaged: h.closed, fingers: None })
 }
 
 /// Sends this frame's `Move` for `frame.body` (locomotion L3): `sample`, held `hold` frames more so a thinned or late
@@ -309,7 +334,7 @@ pub fn world_pose(rig: &RigTransform, h: &HandInput) -> Option<HandPose> {
     let p = rotate(rig.rotation, [x * rig.scale, y * rig.scale, z * rig.scale]);
     let pos = rig.pos.checked_add(Offset(p.map(f64::from))).ok()?;
     let rot = normalized(mul(rig.rotation, h.pose.orientation))?;
-    Some(HandPose { pos, rot, grip: h.grip.clamp(0.0, 1.0), engaged: h.closed })
+    Some(HandPose { pos, rot, grip: h.grip.clamp(0.0, 1.0), engaged: h.closed, fingers: None })
 }
 
 /// Step 2's hands: one input entry for each hand the feed tracks at `at`, frame `p`'s host time, each moving the local
@@ -365,12 +390,14 @@ pub fn submit_hands(
             h.pose.position = pace_desktop(&mut grasp.paced[i], at, &h);
         }
         // The world pose through the newest view's rig: what a grab's pick measures its reach from.
-        let Some(pose) = world_pose(&view.local_rig, &h) else { continue };
+        let Some(mut pose) = world_pose(&view.local_rig, &h) else { continue };
+        let (fingers, signed_fingers) = finger_set(&h, grasp.fingers_sent[i]);
+        pose.fingers = fingers;
         // With a body, the hand goes in the body's frame, from the heading and head of this frame's Move, so it never
         // trails the body (world-model.md 8.2; locomotion L3).
         let payload = match body {
             Some(f) => match body_pose(f, &h) {
-                Some(bp) => Input::BodyHand { hand, poses: vec![bp], hold: 0 }.encode(),
+                Some(bp) => Input::BodyHand { hand, poses: vec![BodyHandPose { fingers, ..bp }], hold: 0 }.encode(),
                 None => {
                     out.out_of_reach += 1;
                     continue;
@@ -382,6 +409,7 @@ pub fn submit_hands(
             Ok(signed) => {
                 chain.took(&signed);
                 out.took += 1;
+                grasp.fingers_sent[i] = signed_fingers;
             }
             Err(_) => {
                 out.refused += 1;
@@ -652,7 +680,116 @@ mod tests {
             grip: 1.5,
             closed: true,
             discontinuity: 0,
+            fingers: None,
         }
+    }
+
+    /// The sending rule for fingers (world-model.md 8.1, "Fingers"): a set when the quantised bends differ from the
+    /// last one signed (the first always), nothing while unchanged, while a tracked hand's joints are missing or while
+    /// it has lost tracking (its set holds, as its pose does), the empty set when the hand becomes a controller or the
+    /// desktop hand, and nothing after that.
+    #[test]
+    fn a_finger_set_is_signed_when_it_changes_and_ends_when_tracking_does() {
+        use pe_world::fingers::{FINGERS_END, quantise};
+        let with = |b: Option<[f32; 15]>| HandInput { fingers: b, ..sample([0.0; 3], [0.0, 0.0, 0.0, 1.0]) };
+        let open = [0.1f32; 15];
+        let q = open.map(quantise);
+        // The first set always goes; the same quantised set again doesn't; a sub-step change doesn't either.
+        assert_eq!(finger_set(&with(Some(open)), None), (Some(q), Some(q)));
+        assert_eq!(finger_set(&with(Some(open)), Some(q)), (None, Some(q)));
+        assert_eq!(finger_set(&with(Some(open.map(|v| v + 0.001))), Some(q)), (None, Some(q)));
+        // A step's change goes.
+        let mut bent = open;
+        bent[4] = 1.2;
+        assert_eq!(finger_set(&with(Some(bent)), Some(q)), (Some(bent.map(quantise)), Some(bent.map(quantise))));
+        // Joints missing for a frame: nothing, the set holds.
+        assert_eq!(finger_set(&with(None), Some(q)), (None, Some(q)));
+        // Tracking lost: nothing, the set holds (even with stale bends in the sample).
+        let lost = HandInput { tracked: false, ..with(Some(bent)) };
+        assert_eq!(finger_set(&lost, Some(q)), (None, Some(q)));
+        // A controller or the desktop hand: the empty set once, then nothing.
+        let pad = HandInput { source: HandSource::Controller, ..with(None) };
+        assert_eq!(finger_set(&pad, Some(q)), (Some(FINGERS_END), None));
+        assert_eq!(finger_set(&pad, None), (None, None));
+        let desk = HandInput { source: HandSource::Desktop, ..with(None) };
+        assert_eq!(finger_set(&desk, Some(q)), (Some(FINGERS_END), None));
+        // After the empty set, the next tracked set goes whatever it is.
+        assert_eq!(finger_set(&with(Some(open)), None), (Some(q), Some(q)));
+    }
+
+    /// One right-hand sample, whatever is asked.
+    struct OneHand(HandInput);
+    impl HandFeed for OneHand {
+        fn hand_at(&self, hand: Hand, _: HostTime) -> Option<HandInput> {
+            (hand == Hand::Right).then_some(self.0)
+        }
+    }
+
+    struct NoGrasps;
+    impl Grasps for NoGrasps {
+        fn pick(&self, _: MemberKey, _: ObjectId, _: Pos, _: Frame) -> Option<ObjectId> {
+            None
+        }
+        fn held(&self, _: ObjectId, _: Frame) -> Vec<ObjectId> {
+            Vec::new()
+        }
+    }
+
+    /// Recorded fingers through `submit_hands` (world-model.md 8.1, "Fingers"; @coordinator-opus's ruling on
+    /// @fable-reviewer's F1): a tracked hand that loses tracking sends nothing, so its fingers hold as its pose does,
+    /// and comes back without a new set while its bends are unchanged; a controller picked up sends the empty set
+    /// once, then plain entries.
+    #[test]
+    fn through_submit_hands_lost_tracking_holds_the_fingers_and_a_controller_ends_them() {
+        use pe_seams::EntrySource;
+        use pe_world::fingers::{FINGERS_END, quantise};
+        let me = MemberKey([3; 32]);
+        let mut view = throw_view(0, 0.0);
+        view.objects[0].hand_of = Some((me, Hand::Right));
+        let mut chain = Chain::new(LineId::origin(), me, [9; 32]);
+        let mut grasp = Grasp::default();
+        let mut agree = crate::standin::SoloAgreement::new(LineId::origin());
+        let bends = [0.4f32; 15];
+        let tracked = HandInput { fingers: Some(bends), ..sample([0.0, 1.0, -0.4], [0.0, 0.0, 0.0, 1.0]) };
+        let lost = HandInput { tracked: false, fingers: None, ..tracked };
+        let pad = HandInput { source: HandSource::Controller, fingers: None, ..tracked };
+        let mut send = |f: u64, h: HandInput| {
+            let t = HostTime::from_millis(f as i64 * 16);
+            let p = Frame(f);
+            submit_hands(
+                &mut chain,
+                &mut grasp,
+                &OneHand(h),
+                &NoGrasps,
+                &view,
+                t,
+                t,
+                p,
+                DomainId(0),
+                &mut agree,
+                false,
+                None,
+                None,
+            );
+            agree
+                .entries_at(p)
+                .unwrap()
+                .iter()
+                .filter_map(|e| match Input::decode(&e.entry.payload)? {
+                    Input::Hand { poses, .. } => Some(poses[0].fingers),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let q = bends.map(quantise);
+        assert_eq!(send(1, tracked), [Some(q)], "the first tracked pose carries a set");
+        assert_eq!(send(2, tracked), [None], "unchanged: a plain pose");
+        assert_eq!(send(3, lost), [], "tracking lost: nothing is sent, so the fingers hold with the pose");
+        assert_eq!(send(4, lost), []);
+        assert_eq!(send(5, tracked), [None], "back, unchanged: still the set signed at 1");
+        assert_eq!(send(6, pad), [Some(FINGERS_END)], "a controller picked up: the empty set once");
+        assert_eq!(send(7, pad), [None], "then plain entries");
+        assert_eq!(send(8, tracked), [Some(q)], "tracked again after the empty set: a set");
     }
 
     /// A view at `ms` with the rig at `x` along +X, holding a hand and an object at the same place (so no spin term).
@@ -674,6 +811,7 @@ mod tests {
             body_of: None,
             held_by: None,
             grip: None,
+            fingers: None,
             flags: pe_seams::ViewFlags::default(),
             version: None,
         };

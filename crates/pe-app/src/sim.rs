@@ -3656,6 +3656,7 @@ pub(crate) mod tests {
                 grip: 0.0,
                 closed: false,
                 discontinuity: 0,
+                fingers: None,
             })
         }
     }
@@ -4689,6 +4690,7 @@ pub(crate) mod tests {
                 grip: if closed { 1.0 } else { 0.0 },
                 closed,
                 discontinuity: 0,
+                fingers: None,
             })
         }
     }
@@ -4847,6 +4849,7 @@ pub(crate) mod tests {
                     grip: if closed { 1.0 } else { 0.0 },
                     closed,
                     discontinuity: 0,
+                    fingers: None,
                 })
             }
         }
@@ -5198,6 +5201,7 @@ pub(crate) mod tests {
                     grip: if closed { 1.0 } else { 0.0 },
                     closed,
                     discontinuity: 0,
+                    fingers: None,
                 })
             }
         }
@@ -5362,6 +5366,7 @@ pub(crate) mod tests {
                     grip: 0.0,
                     closed: false,
                     discontinuity: 0,
+                    fingers: None,
                 });
             }
         };
@@ -8709,6 +8714,7 @@ pub(crate) mod tests {
                 grip: 1.0,
                 closed: true,
                 discontinuity: 0,
+                fingers: None,
             })
         }
     }

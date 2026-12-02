@@ -439,6 +439,7 @@ impl HandFeed for ScriptedHands {
             grip: if state.closed { 1.0 } else { 0.0 },
             closed: state.closed,
             discontinuity: play.tracks[i].discontinuity,
+            fingers: None,
         })
     }
 }
@@ -888,6 +889,7 @@ right swing 0 0 -4 1
             body_of: None,
             held_by: None,
             grip: None,
+            fingers: None,
             flags: pe_seams::ViewFlags::default(),
             version: None,
         }

@@ -65,13 +65,15 @@ impl MoveSample {
     }
 }
 
-/// One pose of a `BodyHand` pack: the hand's target in its body's frame, its grip and whether it is engaged.
+/// One pose of a `BodyHand` pack: the hand's target in its body's frame, its grip, whether it is engaged, and its
+/// finger bends if they changed (recorded fingers): `None` holds the set before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyHandPose {
     pub offset: Offset,
     pub rot: [f32; 4],
     pub grip: f32,
     pub engaged: bool,
+    pub fingers: Option<crate::fingers::FingerSet>,
 }
 
 /// A pending pack: what `end_frame` still writes.
@@ -102,6 +104,7 @@ pub(crate) fn body_pose_valid(p: &BodyHandPose) -> bool {
     p.offset.0.iter().all(|v| v.is_finite() && v.abs() <= MAX_HAND_OFFSET)
         && unit(&p.rot)
         && (0.0..=1.0).contains(&p.grip)
+        && p.fingers.is_none_or(|f| crate::fingers::set_valid(&f))
 }
 
 /// `row` with `s` written as the sample the step reads now. The first sample a body ever gets also sets what the
@@ -241,6 +244,7 @@ impl World {
             return Err(Reason::OutOfRange);
         }
         self.store.insert(hand, row).map_err(|_| Reason::Invalid { field: None })?;
+        self.hold_fingers(hand, first.fingers);
         if poses[poses.len() - 1].engaged {
             self.renew_claims_of(author, hand, now);
         }
@@ -309,6 +313,7 @@ impl World {
                     let row = Hand { grip: pose.grip, engaged: u8::from(pose.engaged), ..row };
                     let _ = self.store.insert(hand, row);
                 }
+                self.hold_fingers(hand, pose.fingers);
             }
             if !done.is_empty() {
                 let t = Arc::make_mut(&mut self.inputs);
@@ -366,6 +371,9 @@ pub(crate) const KEY_MOVE: u8 = 2;
 /// The key suffix of a player body's ground (8.1's `Supports`): the body's id then this byte; its value is the ground's
 /// id (`u128`, little-endian) then the last frame it counts (`u64`).
 pub(crate) const KEY_GROUND: u8 = 3;
+/// The key suffix of a hand's finger set (recorded fingers): the hand's id then this byte; its value is the 15-byte
+/// set.
+pub(crate) const KEY_FINGERS: u8 = 4;
 
 /// How long a player body's ground still counts after its move last stood on it, ms (@coordinator-opus's ruling of
 /// 2026-11-28, after @fable-reviewer): long enough that a jump or a wobble doesn't open a gap in which a grip could
@@ -417,6 +425,8 @@ pub(crate) fn encode_body_pack(p: &Pending<BodyHandPose>) -> Vec<u8> {
         }
         v.push(u8::from(q.engaged));
     }
+    let sets: Vec<_> = p.items.iter().map(|q| q.fingers).collect();
+    crate::fingers::write_section(&mut v, &sets);
     v
 }
 
@@ -480,7 +490,15 @@ pub(crate) fn decode_body_pack(b: &[u8]) -> Option<Pending<BodyHandPose>> {
         let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
         let grip = r.f32()?;
         let engaged = r.flag()?;
-        items.push(BodyHandPose { offset, rot, grip, engaged });
+        items.push(BodyHandPose { offset, rot, grip, engaged, fingers: None });
+    }
+    // Its finger section, if any of its poses carries a set.
+    if !r.0.is_empty() {
+        let (sets, used) = crate::fingers::read_section(r.0, n)?;
+        for (q, f) in items.iter_mut().zip(sets) {
+            q.fingers = f;
+        }
+        r.0 = &r.0[used..];
     }
     r.0.is_empty().then_some(Pending { stamp, items, hold })
 }

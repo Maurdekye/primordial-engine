@@ -816,9 +816,10 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     alike; the trigger isn't read). Only the bend is followed, not the spread; the thumb's metacarpal is not driven,
     and the thumb bends toward the palm, not across it, so a fist's thumb doesn't wrap over the fingers. A fingertip
     joint starts from its bind pose. A digit with a joint the runtime didn't locate stays as posed. Another player's
-    paw closes by the grip their hand entries already carry (S5's `ViewObject::grip`, filled by pe-replica from the
-    hand's row), from open to fist, every finger alike [the user: "Grip-only now, recorded fingers after"]; their
-    finger joints aren't sent. A hand with no grip keeps the clips' fingers. Display only, like the rest of the fox.
+    paw follows their recorded finger bends (S5's `ViewObject::fingers`; world-model.md 8.1, "Fingers"), or, without
+    them (a controller, tracking lost), closes by the grip their hand entries carry (S5's `ViewObject::grip`), from
+    open to fist, every finger alike [the user: "Grip-only now, recorded fingers after"]. A hand with neither keeps
+    the clips' fingers. Display only, like the rest of the fox.
   - limit (v0.2.0): the body faces where the head faces and the gait clips only go forward, so walking backwards or
     sideways moonwalks.
 - **Where the feet come from:** the body's drawn capsule (world-model.md 8.2), whose lower end is on the feet; the

@@ -21,7 +21,7 @@ fn at(x: f64, y: f64) -> Pos {
 }
 
 fn pose(x: f64, engaged: bool) -> HandPose {
-    HandPose { pos: at(x, 0.0), rot: ID, grip: 0.5, engaged }
+    HandPose { pos: at(x, 0.0), rot: ID, grip: 0.5, engaged, fingers: None }
 }
 
 const HAND_A: u128 = 1;
@@ -492,7 +492,7 @@ fn an_admitted_hand_has_the_default_strength_and_its_inputs_keep_it() {
     }
     assert_eq!(Hand::default().strength, DEFAULT_STRENGTH, "and so is a default row");
     let near = w.store().world_transform(hands[0]).unwrap().pos;
-    let pack = HandPose { pos: near, rot: ID, grip: 0.9, engaged: true };
+    let pack = HandPose { pos: near, rot: ID, grip: 0.9, engaged: true, fingers: None };
     ok(&input(&mut w, 1, &mut a, Input::Hand { hand: hands[0], poses: vec![pack], hold: 0 }));
     ok(&input(&mut w, 1, &mut a, Input::HandMode { hand: hands[0], mode: hand_mode::WITHIN_REACH }));
     assert_eq!(w.store().get::<Hand>(hands[0]).map(|r| (r.grip, r.mode)), Some((0.9, hand_mode::WITHIN_REACH)));
@@ -513,7 +513,7 @@ const HAND_C: u128 = 3; // the second member's other hand, a body itself, inside
 const HAND_A2: u128 = 4; // the first member's other hand
 
 fn pose_at(x: f64, y: f64, engaged: bool) -> HandPose {
-    HandPose { pos: at(x, y), rot: ID, grip: 0.5, engaged }
+    HandPose { pos: at(x, y), rot: ID, grip: 0.5, engaged, fingers: None }
 }
 
 fn ball(w: &mut World, owner: MemberKey, id: u128, (x, y): (f64, f64), r: f32, grabbable: u8) {

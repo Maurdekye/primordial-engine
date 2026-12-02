@@ -84,6 +84,10 @@ pub struct HandInput {
     pub closed: bool,
     /// Bumped when the pose jumps for a reason other than motion, so a jump is never read as a throw.
     pub discontinuity: u32,
+    /// A tracked hand's finger bends at the same time, rad, toward the palm (world-model.md 8.1, "Fingers"; the order
+    /// of pe-world's finger set: the thumb's metacarpal, proximal and distal, then three joints per finger). `None`
+    /// for a controller or the desktop hand, and for a tracked hand whose joints weren't all located this frame.
+    pub fingers: Option<[f32; 15]>,
 }
 
 /// Written by pe-xr (or pe-render's desktop hand), read by the simulation thread.
@@ -272,6 +276,11 @@ pub struct ViewObject {
     /// (world-model.md `HandPose::grip`). pe-render curls that player's paw by it (render.md 8.5). `None` on
     /// everything else.
     pub grip: Option<f32>,
+    /// For a hand (S5 v1.15): its newest recorded finger bends, rad, in pe-world's finger-set order (the thumb's
+    /// metacarpal, proximal and distal, then three joints per finger; world-model.md 8.1, "Fingers"). `None` when the
+    /// hand has none (a controller, the desktop hand, tracking lost), and on everything else. pe-render poses that
+    /// player's paw by it (render.md 8.5).
+    pub fingers: Option<[f32; 15]>,
     pub flags: ViewFlags,
     /// The object's edit version, so a UI can show "changed by the agent"; `None` for an object no edit has written
     /// (genesis, or trusted engine code).

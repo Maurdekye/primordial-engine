@@ -315,6 +315,10 @@ impl World {
                 }
                 h.write_u8(u8::from(q.engaged));
             }
+            // Its finger section, only when a pose carries a set (recorded fingers).
+            let mut f = Vec::new();
+            crate::fingers::write_section(&mut f, &p.poses.iter().map(|q| q.fingers).collect::<Vec<_>>());
+            h.write(&f);
         }
         h.write_u64(t.pushes.len() as u64);
         for (m, q) in t.pushes.iter() {
@@ -332,6 +336,14 @@ impl World {
             h.write_u64(t.moves.len() as u64);
             for (body, p) in t.moves.iter() {
                 h.write_u128(body.to_u128()).write(&crate::player::encode_move_pack(p));
+            }
+        }
+        // Hands' finger sets (recorded fingers), in a block of their own and only when there are any, so every world
+        // without fingers keeps its hash.
+        if !t.fingers.is_empty() {
+            h.write_u64(t.fingers.len() as u64);
+            for (hand, s) in t.fingers.iter() {
+                h.write_u128(hand.to_u128()).write(s);
             }
         }
         // Player bodies' grounds (8.1's `Supports`), in a block of their own and only when there are any, so every

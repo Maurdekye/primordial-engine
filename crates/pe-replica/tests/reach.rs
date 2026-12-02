@@ -390,7 +390,8 @@ fn checked_hand(red: Red) -> ReachStats {
     let late = |f: u64| if f >= 60 { f + 8 } else { f };
     for f in (4..140).step_by(4) {
         let dx = 0.6 * (f.clamp(60, 100) - 60) as f64 / 40.0;
-        let pose = pe_world::HandPose { pos: over(dx), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged: f >= 36 };
+        let pose =
+            pe_world::HandPose { pos: over(dx), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged: f >= 36, fingers: None };
         entries.push((late(f), input(&mut b, f, &Input::Hand { hand: left, poses: vec![pose], hold: 3 })));
         if (40..=112).contains(&f) && (f - 40) % 16 == 0 {
             entries.push((late(f), input(&mut b, f, &Input::Grab { object: ball, hand: Some(left) })));
@@ -475,7 +476,13 @@ fn grab_scene(red: Red, start: f64, push: (u64, u64, f32)) -> (ReachStats, bool)
     let mut b = EntryBuilder::new(&keys, 1);
     let mut entries: Vec<(u64, SignedEntry)> = Vec::new();
     for f in (4..160).step_by(4) {
-        let pose = pe_world::HandPose { pos: at(0.8, 0.46), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged: f >= 20 };
+        let pose = pe_world::HandPose {
+            pos: at(0.8, 0.46),
+            rot: [0.0, 0.0, 0.0, 1.0],
+            grip: 0.8,
+            engaged: f >= 20,
+            fingers: None,
+        };
         entries.push((f, input(&mut a, f, &Input::Hand { hand: left, poses: vec![pose], hold: 3 })));
         if f >= 40 {
             entries.push((f, input(&mut a, f, &Input::Grab { object: ball, hand: Some(left) })));

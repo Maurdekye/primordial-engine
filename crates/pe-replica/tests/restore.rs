@@ -3089,6 +3089,7 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
                             rot: [0.0, 0.0, 0.0, 1.0],
                             grip: 0.0,
                             engaged: false,
+                            fingers: None,
                         }
                     })
                     .collect();
@@ -4521,6 +4522,7 @@ fn plane_pit(
                                 rot: [0.0, 0.0, 0.0, 1.0],
                                 grip: 0.0,
                                 engaged: false,
+                                fingers: None,
                             }
                         })
                         .collect();
@@ -4536,6 +4538,7 @@ fn plane_pit(
                             rot: [0.0, 0.0, 0.0, 1.0],
                             grip: 0.0,
                             engaged: aim == Some(m),
+                            fingers: None,
                         }
                     })
                     .collect();

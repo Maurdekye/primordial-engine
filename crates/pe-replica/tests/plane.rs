@@ -244,7 +244,8 @@ fn mixed_play(world: &World) -> (Vec<SignedEntry>, Vec<SignedEntry>, ObjectId) {
     // Member 1's right hand: to just above the box once it has settled, grab, lift and carry, then throw.
     let hand = ObjectId::hand(LINE, keys().key(1), 1, Frame(0));
     let above = |dx: f64, dy: f64, dz: f64| Pos::ORIGIN.checked_add(Offset([dx, 0.2 + 0.12 + dy, dz])).unwrap();
-    let pose = |p: Pos, engaged: bool| HandPose { pos: p, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged };
+    let pose =
+        |p: Pos, engaged: bool| HandPose { pos: p, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged, fingers: None };
     for f in (60..90).step_by(4) {
         b.input(f, &Input::Hand { hand, poses: vec![pose(above(0.0, 0.0, 0.0), f >= 84)], hold: 4 });
     }

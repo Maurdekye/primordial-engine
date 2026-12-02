@@ -168,6 +168,7 @@ impl Avatars {
             };
             let mut hands = [None, None];
             let mut grips = [None, None];
+            let mut bends = [None, None];
             for o in &view.objects {
                 if let Some((m, hand)) = o.hand_of
                     && m == h.member
@@ -175,6 +176,7 @@ impl Avatars {
                 {
                     hands[matches!(hand, Hand::Right) as usize] = Some(placed(feet.pos, &p));
                     grips[matches!(hand, Hand::Right) as usize] = o.grip;
+                    bends[matches!(hand, Hand::Right) as usize] = o.fingers;
                 }
             }
             let (driver, last) = self.drivers.entry(h.member).or_insert_with(|| (FoxDriver::default(), feet.pos));
@@ -188,9 +190,17 @@ impl Avatars {
                 head: Some(placed(feet.pos, &posed_head)),
                 hands,
                 hide_head: h.own,
-                // The own paw from the local hands; another player's by the grip their hand entries carry (S5's
-                // `ViewObject::grip`): a curl from open to fist, the same for every finger.
-                fingers: if h.own { self.own_fingers } else { grips.map(|g| g.map(crate::fox::fingers_from_grip)) },
+                // The own paw from the local hands; another player's by their recorded finger bends (S5's
+                // `ViewObject::fingers`), or else by the grip their hand entries carry (`ViewObject::grip`): a curl
+                // from open to fist, the same for every finger.
+                fingers: if h.own {
+                    self.own_fingers
+                } else {
+                    std::array::from_fn(|i| match bends[i] {
+                        Some(b) => Some(crate::fox::fingers_of_bends(&b)),
+                        None => grips[i].map(crate::fox::fingers_from_grip),
+                    })
+                },
                 palms: if h.own { self.own_palms } else { [None, None] },
             };
             let mut pose = FoxPose::default();
@@ -266,6 +276,7 @@ mod tests {
             body_of: None,
             held_by: None,
             grip: None,
+            fingers: None,
             flags: ViewFlags::default(),
             version: None,
         }
@@ -312,6 +323,7 @@ mod tests {
             ViewObject {
                 held_by: Some(pe_seams::Holder { member: other, hand: ObjectId::from_u128(4) }),
                 grip: None,
+                fingers: None,
                 ..object(5, at([1.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 }))
             },
         ];
@@ -454,6 +466,31 @@ mod tests {
         let (none, open, fist) = (paw(None), paw(Some(0.0)), paw(Some(1.0)));
         assert_ne!(open, fist, "the grip closes it");
         assert_ne!(none, fist);
+    }
+
+    /// Another player's paw follows their recorded finger bends (S5's `ViewObject::fingers`), which take the place of
+    /// their grip's curl: a bent index differs from the straight one, whatever the grip says.
+    #[test]
+    fn another_players_paw_follows_their_recorded_bends() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (mut view, frame) = world(own, other);
+        let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
+        let index_tip = rig.digits[1][1][2];
+        let mut paw = |grip: Option<f32>, bends: Option<[f32; 15]>| {
+            let h = view.objects.iter_mut().find(|o| o.id == ObjectId::from_u128(4)).unwrap();
+            (h.grip, h.fingers) = (grip, bends);
+            let mut scene = Scene::displayed(&view, &frame);
+            Avatars::default().apply(&mut scene, &view, &frame, OwnFox::Hidden);
+            scene.avatars.pop().expect("the other player's fox").pose.model[index_tip]
+        };
+        let straight = [0.0f32; 15];
+        let mut pointing = [1.2f32; 15];
+        pointing[3..6].copy_from_slice(&[0.0; 3]);
+        let mut bent = straight;
+        bent[3..6].copy_from_slice(&[1.0, 1.2, 0.6]);
+        assert_ne!(paw(None, Some(straight)), paw(None, Some(bent)), "the index bends as recorded");
+        assert_eq!(paw(Some(1.0), Some(straight)), paw(Some(0.0), Some(straight)), "the bends, not the grip");
+        assert_ne!(paw(Some(1.0), Some(pointing)), paw(Some(1.0), None), "a pointing index, not the grip's fist");
     }
 
     /// A tracked hand's joints take the place of its hand sphere (hands.rs), run after the foxes (present.rs): on

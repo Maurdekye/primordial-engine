@@ -380,7 +380,8 @@ fn place_scene() -> PlaceScene {
     let the_box = a1.spawn(10, n::BOX, [0.0, 0.3, 0.0]);
     let hand = ObjectId::hand(LINE, keys().key(1), 1, Frame(0));
     let above = |dy: f64| pos(0.0, 0.2 + 0.12 + dy, 0.0);
-    let pose = |p: Pos, engaged: bool| HandPose { pos: p, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged };
+    let pose =
+        |p: Pos, engaged: bool| HandPose { pos: p, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.8, engaged, fingers: None };
     for f in (60..90).step_by(4) {
         a1.input(f, &Input::Hand { hand, poses: vec![pose(above(0.0), f >= 84)], hold: 4 });
     }

@@ -809,6 +809,8 @@ impl World {
                         }
                         v.push(u8::from(q.engaged));
                     }
+                    let sets: Vec<_> = p.poses.iter().map(|q| q.fingers).collect();
+                    crate::fingers::write_section(&mut v, &sets);
                     e.push((id_be(*hand).to_vec(), v));
                 }
                 // Player bodies' packs (8.2), under 17-byte keys: none in a world without bodies, so its table is
@@ -816,6 +818,7 @@ impl World {
                 if !self.inputs.body_packs.is_empty()
                     || !self.inputs.moves.is_empty()
                     || !self.inputs.grounds.is_empty()
+                    || !self.inputs.fingers.is_empty()
                 {
                     let key = |id: ObjectId, tag: u8| {
                         let mut k = id_be(id).to_vec();
@@ -830,6 +833,9 @@ impl World {
                     }
                     for (body, &(ground, until)) in self.inputs.grounds.iter() {
                         e.push((key(*body, crate::player::KEY_GROUND), crate::player::encode_ground(ground, until)));
+                    }
+                    for (hand, s) in self.inputs.fingers.iter() {
+                        e.push((key(*hand, crate::player::KEY_FINGERS), s.to_vec()));
                     }
                     e.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 }
@@ -1403,7 +1409,7 @@ mod table_row_tests {
         w.set_claim(o, claim).unwrap();
         let t = Arc::make_mut(&mut w.inputs);
         t.cooldowns.insert((M, o), Frame(n + 40));
-        let pose = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true };
+        let pose = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true, fingers: None };
         t.packs.insert(o, Pack { stamp: Frame(n), poses: vec![pose], hold: 2 });
         t.grounds.insert(o, (on, Frame(n + 9)));
         let hand = BodyHandPose {
@@ -1411,6 +1417,7 @@ mod table_row_tests {
             rot: [0.0, 0.0, 0.0, 1.0],
             grip: 0.5,
             engaged: true,
+            fingers: None,
         };
         t.body_packs.insert(o, Pending { stamp: Frame(n), items: vec![hand], hold: 1 });
         let sample = MoveSample { head_rot: [0.0, 0.0, 0.0, 1.0], tracked: true, ..MoveSample::default() };

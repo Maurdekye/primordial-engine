@@ -840,6 +840,9 @@ impl WorldModel for PeWorld {
                     body_of,
                     held_by: held.get(&id).cloned(),
                     grip: hand.map(|h| h.grip),
+                    fingers: hand
+                        .and_then(|_| self.world.hand_fingers(id))
+                        .map(|s| s.map(|v| pe_world::fingers::bend_of(v).unwrap_or(0.0))),
                     flags: ViewFlags::default(),
                     // The last edit that changed anything about the object (world-model.md 7.3), or none if no edit
                     // has written it: pe-world's GENESIS, for genesis and trusted engine code.

@@ -213,6 +213,21 @@ pub fn palm_in_hand(side: usize, joints: &crate::HandJoints, hand: Quat) -> Opti
     Some(rotate(qconj(pe_anim::math::qnormalize(hand)), palm))
 }
 
+/// The fifteen bends of a hand whose every digit is located, in [`Fingers`]' order (the thumb's three first), for
+/// recording them (world-model.md 8.1, "Fingers"); `None` if a digit is missing.
+pub fn flat_bends(f: &Fingers) -> Option<[f32; 15]> {
+    let mut out = [0.0; 15];
+    for (d, digit) in f.iter().enumerate() {
+        out[3 * d..3 * d + 3].copy_from_slice(&(*digit)?);
+    }
+    Some(out)
+}
+
+/// [`Fingers`] from fifteen recorded bends, in their order.
+pub fn fingers_of_bends(b: &[f32; 15]) -> Fingers {
+    std::array::from_fn(|d| Some([b[3 * d], b[3 * d + 1], b[3 * d + 2]]))
+}
+
 /// A controller's fingers: from [`OPEN`] at grip 0 to [`FIST`] at grip 1.
 pub fn fingers_from_grip(grip: f32) -> Fingers {
     let g = if grip.is_finite() { grip.clamp(0.0, 1.0) } else { 0.0 };

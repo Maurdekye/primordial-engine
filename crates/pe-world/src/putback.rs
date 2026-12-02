@@ -325,7 +325,7 @@ impl World {
                         out.extend(w.claims.iter().filter(|(_, c)| c.hand == h).map(|(o, _)| Read::Claim(*o)));
                     }
                 }
-                Read::Pack(_, crate::player::KEY_GROUND) => {}
+                Read::Pack(_, crate::player::KEY_GROUND | crate::player::KEY_FINGERS) => {}
                 Read::Pack(b, _) => {
                     out.insert(Read::Row(b, ComponentId::TRANSFORM));
                 }
@@ -388,6 +388,7 @@ impl World {
                     crate::player::KEY_BODY_HAND => !same(&mine.body_packs, &theirs.body_packs, &x),
                     crate::player::KEY_MOVE => !same(&mine.moves, &theirs.moves, &x),
                     crate::player::KEY_GROUND => !same(&mine.grounds, &theirs.grounds, &x),
+                    crate::player::KEY_FINGERS => !same(&mine.fingers, &theirs.fingers, &x),
                     _ => !same(&mine.packs, &theirs.packs, &x),
                 };
                 if differs {
@@ -396,6 +397,7 @@ impl World {
                         crate::player::KEY_BODY_HAND => set(&mut t.body_packs, &from.inputs.body_packs, &x),
                         crate::player::KEY_MOVE => set(&mut t.moves, &from.inputs.moves, &x),
                         crate::player::KEY_GROUND => set(&mut t.grounds, &from.inputs.grounds, &x),
+                        crate::player::KEY_FINGERS => set(&mut t.fingers, &from.inputs.fingers, &x),
                         _ => set(&mut t.packs, &from.inputs.packs, &x),
                     }
                     let fp = &mut out.footprint;

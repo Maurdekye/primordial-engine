@@ -88,6 +88,7 @@ impl World {
             let t = Arc::make_mut(&mut w.inputs);
             t.packs.remove(&h);
             t.body_packs.remove(&h);
+            t.fingers.remove(&h);
         }
         // Then its player body (8.2), with its whole subtree: what is left under it is logic's (its drawn shape),
         // since no edit puts anything directly under a body, and its hands' children became roots above. It goes

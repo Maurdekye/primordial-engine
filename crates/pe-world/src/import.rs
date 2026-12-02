@@ -596,6 +596,7 @@ impl World {
                 t.body_packs.clear();
                 t.moves.clear();
                 t.grounds.clear();
+                t.fingers.clear();
             }
             table::PUSH_WINDOWS => Arc::make_mut(&mut self.inputs).pushes.clear(),
             table::LINES => self.branch = Arc::default(),
@@ -678,6 +679,7 @@ impl World {
                 let mut bodies = BTreeMap::new();
                 let mut moves = BTreeMap::new();
                 let mut grounds = BTreeMap::new();
+                let mut fingers = BTreeMap::new();
                 for (k, v) in entries {
                     // A player body's pack (8.2): the id then a tag byte.
                     if k.len() == 17 {
@@ -691,6 +693,14 @@ impl World {
                             }
                             crate::player::KEY_GROUND => {
                                 grounds.insert(id, crate::player::decode_ground(v)?);
+                            }
+                            crate::player::KEY_FINGERS => {
+                                let s: crate::fingers::FingerSet = v.try_into().ok()?;
+                                // The table holds only sets, never the empty one (it ends a hand's fingers).
+                                if !crate::fingers::set_valid(&s) || s == crate::fingers::FINGERS_END {
+                                    return None;
+                                }
+                                fingers.insert(id, s);
                             }
                             _ => return None,
                         }
@@ -710,7 +720,15 @@ impl World {
                             1 => true,
                             _ => return None,
                         };
-                        poses.push(HandPose { pos, rot, grip, engaged });
+                        poses.push(HandPose { pos, rot, grip, engaged, fingers: None });
+                    }
+                    // Its finger section, if any of its poses carries a set.
+                    if !r.0.is_empty() {
+                        let (sets, used) = crate::fingers::read_section(r.0, poses.len())?;
+                        for (q, f) in poses.iter_mut().zip(sets) {
+                            q.fingers = f;
+                        }
+                        r.0 = &r.0[used..];
                     }
                     r.end()?;
                     m.insert(key_id(k)?, Pack { stamp, poses, hold });
@@ -720,6 +738,7 @@ impl World {
                 t.body_packs = bodies;
                 t.moves = moves;
                 t.grounds = grounds;
+                t.fingers = fingers;
             }
             table::PUSH_WINDOWS => {
                 let mut m = BTreeMap::new();
