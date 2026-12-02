@@ -11,6 +11,13 @@
 //!
 //! Case 1 and case 3 are one check seen from either side: one `physics_global` with two `physics_hash`es. It is also
 //! checked across every record, frames and members alike, since the check hash covers the whole state.
+//!
+//! Rules 2 and 3 compare each member's last record at a frame: what its final history held there. A re-step that
+//! passes a cut frame without taking its root (E3's owed root, `ReplicaConfig::skip_replay_roots`) leaves the
+//! prediction it replaced as the last record there, so it marks the frame owed ([`PhysicsShadow::owe`]), and the
+//! member is not compared there until a later record (the owed root's catch-up, or a vote's root) takes its place.
+//! Above the last final cut, where a run stops, every member's record is still a prediction:
+//! [`PhysicsShadow::verdicts_through`] compares the frames up to a given one only.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -53,7 +60,22 @@ impl MaskedKinds {
 /// The records of every member that shares it (one per run), in the order they were taken.
 #[derive(Debug, Default)]
 pub struct PhysicsShadow {
-    records: Mutex<Vec<ShadowRecord>>,
+    taken: Mutex<Taken>,
+}
+
+/// The records, and the owed marks with the number of records taken before each.
+#[derive(Debug, Default)]
+struct Taken {
+    records: Vec<ShadowRecord>,
+    owed: Vec<Owed>,
+}
+
+/// A member's re-step passed `frame`, a cut frame, without its root, after the first `after` records were taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owed {
+    pub after: usize,
+    pub member: usize,
+    pub frame: Frame,
 }
 
 /// What a run's records show ([`PhysicsShadow::verdicts`]).
@@ -97,25 +119,50 @@ impl PhysicsShadow {
     }
 
     pub(crate) fn note(&self, record: ShadowRecord) {
-        self.records.lock().expect("the shadow's lock").push(record);
+        self.taken.lock().expect("the shadow's lock").records.push(record);
+    }
+
+    /// Member `member`'s re-step passed cut frame `frame` without taking its root: its record there so far is a
+    /// replaced prediction, not its final history's ([module docs](self)).
+    pub(crate) fn owe(&self, member: usize, frame: Frame) {
+        let mut t = self.taken.lock().expect("the shadow's lock");
+        let after = t.records.len();
+        t.owed.push(Owed { after, member, frame });
     }
 
     /// Every record so far, in the order taken.
     pub fn records(&self) -> Vec<ShadowRecord> {
-        self.records.lock().expect("the shadow's lock").clone()
+        self.taken.lock().expect("the shadow's lock").records.clone()
     }
 
-    /// The rule over every record so far.
+    /// The rule over every record and owed mark so far.
     pub fn verdicts(&self) -> Verdicts {
-        verdicts(&self.records())
+        let t = self.taken.lock().expect("the shadow's lock");
+        verdicts_in(&t.records, &t.owed, None)
+    }
+
+    /// [`Self::verdicts`], comparing members at frames up to `last` only (rules 1 and 3 still check every record).
+    pub fn verdicts_through(&self, last: Frame) -> Verdicts {
+        let t = self.taken.lock().expect("the shadow's lock");
+        verdicts_in(&t.records, &t.owed, Some(last))
     }
 }
 
 /// One record's hashes: the check hash, the id-free hash and the masked kinds' prints.
 type Hashes = (Hash, Option<[u8; 32]>, Option<pe_physics::MaskedPrints>);
 
-/// The rule over `records` (see the module).
+/// The rule over `records` (see the module), with no owed marks.
 pub fn verdicts(records: &[ShadowRecord]) -> Verdicts {
+    verdicts_owed(records, &[])
+}
+
+/// The rule over `records` and the owed marks `owed` (in the order taken; see the module).
+pub fn verdicts_owed(records: &[ShadowRecord], owed: &[Owed]) -> Verdicts {
+    verdicts_in(records, owed, None)
+}
+
+/// [`verdicts_owed`], comparing members at frames up to `last` only, if given.
+fn verdicts_in(records: &[ShadowRecord], owed: &[Owed], through: Option<Frame>) -> Verdicts {
     let mut v = Verdicts { records: records.len(), ..Verdicts::default() };
     // Rules 1 and 3 across every record: a check hash names one id-free hash.
     let mut first: BTreeMap<Hash, (Option<[u8; 32]>, Frame, usize)> = BTreeMap::new();
@@ -129,14 +176,22 @@ pub fn verdicts(records: &[ShadowRecord]) -> Verdicts {
             v.not_a_function.push((seen.1, seen.2, r.frame, r.member));
         }
     }
-    // Each member's last record at each frame: what its final history held there.
+    // Each member's last record at each frame: what its final history held there. An owed mark taken after it
+    // withdraws it, until a later record at that frame.
     let mut last: BTreeMap<Frame, BTreeMap<usize, Hashes>> = BTreeMap::new();
-    for r in records {
+    let mut marks = owed.iter().peekable();
+    for (i, r) in records.iter().enumerate() {
+        while let Some(o) = marks.next_if(|o| o.after <= i) {
+            last.entry(o.frame).or_default().remove(&o.member);
+        }
         last.entry(r.frame).or_default().insert(r.member, (r.global, r.l1, r.masked));
+    }
+    for o in marks {
+        last.entry(o.frame).or_default().remove(&o.member);
     }
     // For rule 2: the first masked-only frame of each member pair.
     let mut masked: BTreeMap<(usize, usize), Frame> = BTreeMap::new();
-    for (&frame, members) in &last {
+    for (&frame, members) in last.range(..=through.unwrap_or(Frame(u64::MAX))) {
         if members.len() < 2 {
             continue;
         }
@@ -212,6 +267,45 @@ mod tests {
         let v = verdicts(&[m(0, 1, prints(1, 1)), m(1, 2, prints(1, 1))]);
         assert_eq!(v.unexplained, vec![(Frame(6), 0, 1)]);
         assert!(!v.clean());
+    }
+
+    #[test]
+    fn an_owed_frame_drops_the_replaced_prediction() {
+        let owe = |after, member, frame| Owed { after, member, frame: Frame(frame) };
+        // Member 1 predicted frame 6 differently, then a re-step passed it owing its root: frame 6 is not compared.
+        let records = [r(0, 6, 1, 1), r(1, 6, 2, 2), r(0, 12, 3, 3), r(1, 12, 3, 3)];
+        let v = verdicts_owed(&records, &[owe(2, 1, 6)]);
+        assert!(v.clean());
+        assert_eq!((v.compared, v.both_equal, v.both_unequal), (1, 1, 0));
+        assert_eq!(verdicts(&records).both_unequal, 1);
+        // A later record at the owed frame (the catch-up's root) is compared again.
+        let caught = [records[0], records[1], records[2], records[3], r(1, 6, 1, 1)];
+        let v = verdicts_owed(&caught, &[owe(2, 1, 6)]);
+        assert_eq!((v.compared, v.both_equal, v.both_unequal), (2, 2, 0));
+        // The mark withdraws only records taken before it, and only the marked member's.
+        let v = verdicts_owed(&records, &[owe(0, 1, 6)]);
+        assert_eq!(v.both_unequal, 1);
+        // A masked-only frame followed by an owed stale frame is no later split; a final one that splits still is.
+        let masked = [r(0, 6, 1, 5), r(1, 6, 2, 5), r(0, 12, 3, 6), r(1, 12, 4, 7)];
+        assert_eq!(verdicts(&masked).later_split, vec![(Frame(6), Frame(12), 0, 1)]);
+        assert!(verdicts_owed(&masked, &[owe(4, 1, 12)]).clean());
+        let resplit = [masked[0], masked[1], masked[2], masked[3], r(1, 12, 4, 8)];
+        assert_eq!(verdicts_owed(&resplit, &[owe(4, 1, 12)]).later_split, vec![(Frame(6), Frame(12), 0, 1)]);
+    }
+
+    #[test]
+    fn frames_above_the_last_final_cut_are_not_compared() {
+        // A masked-only frame at 6, then the run stops at 12 with each member's prediction there.
+        let records = [r(0, 6, 1, 5), r(1, 6, 2, 5), r(0, 12, 3, 6), r(1, 12, 4, 7)];
+        let shadow = PhysicsShadow::new();
+        records.iter().for_each(|&x| shadow.note(x));
+        assert_eq!(shadow.verdicts().later_split, vec![(Frame(6), Frame(12), 0, 1)]);
+        let v = shadow.verdicts_through(Frame(6));
+        assert!(v.clean());
+        assert_eq!((v.compared, v.masked_only.len()), (1, 1));
+        // Rules 1 and 3 still check every record, above `last` too.
+        shadow.note(r(0, 18, 3, 9));
+        assert_eq!(shadow.verdicts_through(Frame(6)).not_a_function, vec![(Frame(12), 0, Frame(18), 0)]);
     }
 
     #[test]

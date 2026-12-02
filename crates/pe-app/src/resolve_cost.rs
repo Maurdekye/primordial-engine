@@ -292,6 +292,8 @@ pub(crate) struct MemberReport {
     pub ticks_over_16_7_ms: u64,
     /// The final cuts' roots it saw, by height.
     pub roots: BTreeMap<u64, pe_seams::Hash>,
+    /// The frame of the highest cut it saw final, `None` for none: above it its history is still a prediction.
+    pub final_frame: Option<Frame>,
     /// A hash of every effect in every view it published, in order: red 1's event stream.
     pub effects: u64,
     /// Its rollbacks by cause (from its cut log): for each other member, the rollbacks whose changed frame held that
@@ -696,10 +698,11 @@ pub(crate) fn run(s: &Scenario) -> Report {
                     uncaused.1 += line.depth;
                 }
             }
-            let mut roots = BTreeMap::new();
+            let (mut roots, mut final_frame) = (BTreeMap::new(), None);
             for e in m.events.lock().expect("the events").iter() {
                 if let AgreeEvent::CutFinal { cut, root, .. } = e {
                     roots.insert(cut.height, *root);
+                    final_frame = final_frame.max(Some(cut.frame));
                 }
             }
             let over = |ms: f64| m.ticks.iter().filter(|t| **t > ms).count() as u64;
@@ -709,6 +712,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
                 ticks_over_16_7_ms: over(1000.0 / 60.0),
                 tick_ms: Dist::of(m.ticks.clone()),
                 roots,
+                final_frame,
                 effects: m.effects.finish(),
                 by_cause,
                 uncaused,
@@ -830,7 +834,8 @@ fn grid_runs() {
 /// member takes, over the built scenes (swat, hold, a two-player carry, the 200- and 500-ball mixes, 4 workers and the
 /// spawn flood), `PE_RESOLVE_FRAMES` frames each (default 600). One JSON line per scene to
 /// `PE_RESOLVE_OUT/l1-shadow.jsonl`; fails if any scene has a finding (physics_shadow's three-case rule, and a
-/// masked-only frame no fingerprinted kind explains).
+/// masked-only frame no fingerprinted kind explains). Members are compared through the highest cut every member saw
+/// final: above it, where the run stops, each still holds a prediction made without the others' latest entries.
 #[test]
 #[ignore = "L1's shadow over the harness scenes: run on purpose, in release"]
 fn l1_shadow_runs() {
@@ -862,7 +867,8 @@ fn l1_shadow_runs() {
             ..s
         };
         let r = run(&s);
-        let v = shadow.verdicts();
+        let through = r.members.iter().map(|m| m.final_frame.unwrap_or(Frame(0))).min().unwrap_or(Frame(0));
+        let v = shadow.verdicts_through(through);
         let kinds = |f: fn(&pe_replica::physics_shadow::MaskedKinds) -> bool| {
             v.masked_only.iter().filter(|m| m.3.as_ref().is_some_and(f)).count()
         };
@@ -873,6 +879,7 @@ fn l1_shadow_runs() {
             "workers": s.workers,
             "flood": s.flood,
             "frames": frames,
+            "through": through.0,
             "records": v.records,
             "compared": v.compared,
             "both_equal": v.both_equal,

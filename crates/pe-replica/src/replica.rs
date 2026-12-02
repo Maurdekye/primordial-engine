@@ -2371,6 +2371,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
+    /// The shadow's owed mark: the re-step passed cut frame `frame` without its root (E3), so this member's record
+    /// there so far is the prediction the re-step replaced (crate::physics_shadow).
+    fn shadow_owe(&self, frame: Frame) {
+        if let Some((shadow, member)) = &self.shadow {
+            shadow.owe(*member, frame);
+        }
+    }
+
     /// Observe what each replay's reach would be (crate::reach_probe, re-solve step 4's G1), into `probe`. With
     /// `check`, every re-stepped body outside the reach is compared with the replaced history's (an escape if it
     /// differs). The fork's canonical rules (L0) are on in every physics world (D-S2); `check` turns them on again in
@@ -2948,6 +2956,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && self.is_cut_frame(next);
         if owed {
             self.stale_rows = Some(next);
+            self.shadow_owe(next);
         }
         let root = (self.is_cut_frame(next) && !owed).then(|| {
             let t = probe.then(std::time::Instant::now);
