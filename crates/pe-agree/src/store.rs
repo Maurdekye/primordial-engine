@@ -162,12 +162,12 @@ pub trait Fs {
     fn read_from(&mut self, file: &mut Self::Reader, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     /// Create a new, empty file; an existing one is an error.
     fn create_new(&mut self, path: &Path) -> io::Result<Self::File>;
-    /// Open an existing file to append to.
+    /// Open an existing file to append to, at its end.
     fn open_append(&mut self, path: &Path) -> io::Result<Self::File>;
     fn append(&mut self, file: &mut Self::File, bytes: &[u8]) -> io::Result<()>;
     /// Make the file's bytes (and its own existence, where the platform ties them) durable.
     fn sync(&mut self, file: &mut Self::File) -> io::Result<()>;
-    /// Cut the file to `len` bytes, durably.
+    /// Cut the file to `len` bytes, durably. The next append writes at `len`.
     fn truncate(&mut self, file: &mut Self::File, len: u64) -> io::Result<()>;
     fn remove(&mut self, path: &Path) -> io::Result<()>;
     /// Remove an empty folder. A no-op where the file system has no folders of its own (`SimFs`).
@@ -230,12 +230,17 @@ impl Fs for StdFs {
         Ok(out)
     }
 
+    // Files are opened for writing at a position, never with append(true): Windows refuses set_len on a handle
+    // opened in append mode (it lacks write-data access), which would fail every cut-back in `truncate`.
     fn create_new(&mut self, path: &Path) -> io::Result<std::fs::File> {
-        std::fs::OpenOptions::new().append(true).create_new(true).open(path)
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path)
     }
 
     fn open_append(&mut self, path: &Path) -> io::Result<std::fs::File> {
-        std::fs::OpenOptions::new().append(true).open(path)
+        use std::io::Seek;
+        let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+        f.seek(io::SeekFrom::End(0))?;
+        Ok(f)
     }
 
     fn append(&mut self, file: &mut std::fs::File, bytes: &[u8]) -> io::Result<()> {
@@ -249,7 +254,10 @@ impl Fs for StdFs {
     }
 
     fn truncate(&mut self, file: &mut std::fs::File, len: u64) -> io::Result<()> {
+        use std::io::Seek;
         file.set_len(len)?;
+        // set_len leaves the position where it was: past `len` after a half-written append.
+        file.seek(io::SeekFrom::Start(len))?;
         file.sync_all()
     }
 
