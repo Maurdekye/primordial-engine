@@ -1280,7 +1280,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// predicted code commit covers its frame (C4: such a keyframe holds the preview), or its world model lacks a grid
     /// frame's rows (`Key::stale`, E3): the keyframe `catch_up_rows` would write them from may be gone by the time a
     /// re-run starts there (@fable-reviewer). Derived states are made above the floor too, from keys the age policy
-    /// thins in a stall.
+    /// thins in a stall. None above a late entry while its re-run is under way, before the swap: the live line's
+    /// keyframe there lacks it, so it is no base for anything that follows, and a derived state is valid by its birth
+    /// (the valid tail's feed gap, as for a kept cut in [`Self::move_floor`]).
     fn derive(&mut self, dropped: Vec<(Frame, Key<W::Saved>)>) {
         if self.horizon.is_none() {
             return;
@@ -1289,6 +1291,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let tail = self.tail();
         for (k, key) in dropped {
             if k < tail || self.preview_at_or_below(k) || key.stale.is_some() || key.set {
+                continue;
+            }
+            if self.rerun_late && k > self.rerun_low {
                 continue;
             }
             let slot = Frame(k.0 / every * every)..Frame(k.0 / every * every + every);
@@ -4303,17 +4308,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // A kept final cut is born valid only if it holds every entry held here below its frame: the live line
         // stepped exactly the cut's entries from the old floor (`live_exact`), and the cut leaves out no held-over
         // entry of mine below it (the live line stepped those, but a frame below the old floor isn't compared).
-        // Entries a change brought in below the old floor are the fold's to judge: its mark is the authority there.
-        // That is safe only while such an entry, when the cut lacks it, either holds the tail below it through
-        // `waiting` in `tail()` or leaves the fold a mark at `at` to overrule this flag (@engine-architect). A pending
-        // re-run holds the tail below the change until its job starts; after the swap the live line stepped the late
-        // entry, so a cut without it fails `live_exact`. Between the two there is a gap (@fable-reviewer): the job's
-        // feed rises past the floor before the copy catches up, so a cut that lacks the entry and goes final then is
-        // born valid, and the fold marks it only at the next `rerun_tick`. A trim in between can take the true base's
-        // kept state; it needs a proposer still lacking the entry after the feed passed the floor and the cut on a
-        // kept slot, and it ends in rung 2, not a hang. A change to `waiting` must not widen it.
+        // Entries a change brought in below the old floor are the fold's to judge: while a re-run of late entries is
+        // under way (`rerun_late`), a kept cut is born not valid, and the fold's mark at its frame makes it valid where
+        // the held set's vector there is its own (@fable-reviewer's gap, @engine-architect). `rerun_late` holds from
+        // the report of a change below the base or the swap's T (`rerun_change`, a follow-up's start) through the
+        // pending start, the job's feed and the copy's catch-up, and past the swap until a cut at or above T goes final
+        // with nothing left to run, when `finalize_rerun` clears it; so it is that cut's value here. Before this the
+        // job's feed, which rises past the floor before the copy catches up, left a cut that lacked the late entries
+        // and went final then born valid, and the tail could rise onto it until the fold's next tick. After the clear
+        // the live line steps every entry held here, and `live_exact` decides. A quiet session pays nothing: with no
+        // late entry the flag is false. The keyframes this floor's trim lets go derive no state above the late entry
+        // in that window either ([`Self::derive`]).
         let left_out = (self.held_over.values()).any(|(f, seen, _)| *f < at && !cut.includes(&seen.chain, seen.seq));
-        self.keep_final(at, root, live_exact && !left_out);
+        let clears =
+            self.rerun_floor.is_some_and(|(t, _)| at >= t) && self.rerun.is_none() && self.rerun_pending.is_none();
+        let late = self.rerun_late && !clears;
+        self.keep_final(at, root, live_exact && !left_out && !late);
         let cv = self.cv.as_ref().map(|c| c.0.at.frame);
         self.ring.pin([Some(at), cv].into_iter().flatten());
         let tail = self.tail();
