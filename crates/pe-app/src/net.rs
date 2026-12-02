@@ -1861,6 +1861,9 @@ impl NetHook for MemberHook {
             NetEvent::LinkUp { peer } => {
                 crate::err!("net: link to {} up", short(peer));
                 self.linked.insert(*peer);
+                if let Some(i) = &mut self.inviter {
+                    i.on_link_up(*peer);
+                }
             }
             _ => {}
         }

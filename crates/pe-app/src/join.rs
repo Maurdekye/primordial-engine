@@ -399,6 +399,9 @@ struct Join {
     by_address: bool,
     /// When its `Admit` first waited for its key's departure to reach the world ([`Inviter::awaits_departure`]).
     awaiting_since: Option<HostTime>,
+    /// Its link came up here (pe-net's `LinkUp`). Only such a link's close fails the join ([`Inviter::on_link_down`]):
+    /// a dial pe-net closed before it came up isn't the joiner's link.
+    up: bool,
 }
 
 impl Join {
@@ -420,6 +423,7 @@ impl Join {
             source: None,
             by_address: false,
             awaiting_since: None,
+            up: false,
         }
     }
 }
@@ -1040,9 +1044,21 @@ impl Inviter {
         }
     }
 
-    /// A joiner's link went down: its join past its welcome fails at once, in the slot or building.
+    /// A joiner's link came up (pe-net's `LinkUp`).
+    pub fn on_link_up(&mut self, peer: MemberKey) {
+        if let Some(j) = self.find_mut(peer) {
+            j.up = true;
+        }
+    }
+
+    /// A joiner's link went down: its join past its welcome fails at once, in the slot or building, if that link had
+    /// come up. pe-net reports the close of a dial that never came up too: one it closed after `T_welcome` while this
+    /// machine stood still (a hitch, a slow frame) with the joiner's hello unread. The joiner dials again, and that
+    /// close can come after this machine has read the hello and welcomed it; it isn't the joiner's link, which is the
+    /// redial's, welcomed in turn ([`Inviter::on_join_request`]). A welcomed joiner whose link never comes up fails
+    /// on `T_join`.
     pub fn on_link_down(&mut self, peer: MemberKey, members: &[MemberKey], now: HostTime) {
-        if self.find(peer).is_some_and(|j| j.step >= Step::Welcomed) {
+        if self.find(peer).is_some_and(|j| j.up && j.step >= Step::Welcomed) {
             self.fail_key(peer, "their connection closed", members, now);
         }
     }
@@ -1536,6 +1552,7 @@ mod tests {
         assert_eq!(inv.join(), Some((B, Step::Admitted, false)));
         // A member, then its link closes: failed after its Admit, so the join waits for the epoch's cut.
         inv.tick(&at(vec![A, B, c], 2), None, &none, T0);
+        inv.on_link_up(B);
         inv.on_link_down(B, &[A, B, c], T0);
         assert_eq!(inv.join(), Some((B, Step::Admitted, true)));
         assert_eq!(inv.take_notices().last(), Some(&join_failed(B)));
@@ -1593,6 +1610,7 @@ mod tests {
         // B's join fails before its `Admit` (the coordinator's ruling): the invite is spent and a fresh one replaces it,
         // so the inviter can invite someone else at once and a leaked copy of the old id stays dead, for B too.
         inv.tick(&AgreeAt { members: vec![A], epoch: 0, final_height: 1, final_cut: None }, None, &|| None, T0);
+        inv.on_link_up(B);
         inv.on_link_down(B, &[A], T0);
         let _ = inv.take_acts();
         let failed = inv.invite().clone();
@@ -1740,6 +1758,7 @@ mod tests {
         assert!(inv.holds_leave(), "a join A admitted is in flight");
         assert_eq!(inv.take_notices(), vec![joining(B)]);
         // B's link closes before E: the join fails, the session is stranded, and the Leave may go.
+        inv.on_link_up(B);
         inv.on_link_down(B, &[A], T0);
         assert_eq!(inv.join(), Some((B, Step::Admitted, true)));
         assert!(!inv.holds_leave());
@@ -1943,6 +1962,7 @@ mod tests {
         let at = AgreeAt { members: vec![me], epoch: 0, final_height: 1, final_cut: None };
         inv.tick(&at, None, &|| None, HostTime(T0.0 + 35_000_000_000));
         assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
+        inv.on_link_up(c);
         inv.on_link_down(c, &[me], later);
         assert_eq!(inv.join_of(c), None);
         let _ = inv.take_acts();
@@ -2114,6 +2134,7 @@ mod tests {
         inv.on_message(B, AppMsg::JoinReady, &[A], T0);
         let _ = inv.take_entry(&[script(1), script(3), script(5)], false, T0);
         let _ = inv.take_acts();
+        inv.on_link_up(B);
         inv.on_link_down(B, &[A], T0);
         assert!(inv.take_acts().contains(&Act::ClockMembers(Vec::new())));
         assert_eq!((inv.join(), inv.holds_script_commits()), (None, false));
@@ -2132,6 +2153,32 @@ mod tests {
         assert!(inv.on_join_request(B, &ticket, lan(20), &[me, c], 1, T0));
         assert_eq!(inv.join_of(B), Some((Step::Welcomed, false)));
     }
+
+    /// A hitch longer than `T_welcome` (@logic-eng's measurement): pe-net closes B's unread dial, B dials again, and
+    /// that close is read after B's welcome. It isn't B's link: the join goes on, and B's redial is welcomed again,
+    /// not refused as a used invite. A link that came up and then closed still fails the join.
+    #[test]
+    fn a_dial_closed_before_it_came_up_leaves_a_welcomed_join_and_its_redial_is_welcomed() {
+        let c = MemberKey([0x0c; 32]);
+        let (mut inv, _) = inviter();
+        assert!(inv.on_join_request(B, &[4; 8], None, &[A, c], 1, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(B)]);
+        let _ = inv.take_notices();
+        inv.on_link_down(B, &[A, c], T0);
+        assert_eq!(
+            (inv.take_acts(), inv.join_of(B)),
+            (vec![], Some((Step::Welcomed, false))),
+            "the unread dial's close"
+        );
+        assert!(inv.on_join_request(B, &[4; 8], None, &[A, c], 1, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(B)], "the redial, welcomed again");
+        assert_eq!(inv.invite_bound, Some(B), "the invite still B's");
+        inv.on_link_up(B);
+        inv.on_link_down(B, &[A, c], T0);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal("their connection closed"))], "its link closed");
+        assert_eq!(inv.join_of(B), None);
+    }
+
     /// The join slot on J and session-full: a builder by invite holds the invite as J's join did, and its failure
     /// before its `Admit` (here its link closing) renews the invite. An `Admit` waiting for its key's departure holds the join at most DEPARTURE_WAIT x `T_join`;
     /// past it, `T_join` fails the join and the invite is renewed (@engine-architect's Low on J).
@@ -2146,6 +2193,7 @@ mod tests {
             (Some((Step::Welcomed, false)), Some(B), true)
         );
         let _ = (inv.take_acts(), inv.take_notices());
+        inv.on_link_up(B);
         inv.on_link_down(B, &[A, c], T0);
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal("their connection closed"))]);
         assert_eq!(inv.join_of(B), None);
