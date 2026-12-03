@@ -648,7 +648,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     it was first seen there, across waits, and not at all past that. The time is forgotten once the chain is within the
     lag cap of the parent or no longer claimed ahead of what is held. Such a lapse counts a halving only if the chain
     hasn't advanced since it was first seen far below (judged over that episode, not one wait, since a wait born after
-    the 1 s lapses at once): one that advanced is a return draining, not an unanswered claim. Why: the parent
+    the 1 s lapses at once): one that advanced is a return draining, not an unanswered claim. Such an uncounted lapse
+    leaves the wait unmarked, so it still counts if the chain later stops short within the lag cap or the wait ends
+    unfilled (`a_wait_that_drains_far_below_then_stops_short_counts_a_halving`). Why: the parent
     already passed what the chain lacks up to it, so a long wait to link that only stalls. Since admission keeps a dark
     author's whole backlog (section 2, v0.1.3 part 2), a member back from 60 s dark at n = 3 brought about 14,400
     entries; every leader's cap sat at its last-held stamp (about 3 s) under a parent at about 63 s, so nobody proposed
@@ -662,7 +664,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     about 1 s anyway. **Where the line costs** (@fable-reviewer): a link steadily slower than the lag cap now gets the
     no-wait behaviour after its first second far below, so the leader proposes past that author's in-flight entries
     (the author abstains, section 3's outage rule, and they are re-run when a later cut takes them) where it used to
-    wait out its views. The rule is leader-local: no wire format, hashed setting or consensus number changes, so builds
+    wait out its views [I, reasoned: @fable-reviewer's slow-link measurement, n = 3, 1 -> 0 at +0.5 s and +1.5 s,
+    seeds 301-304, came out identical to main on stand-still, lag, abstentions and passed entries, so it shows no
+    regression there but doesn't measure this cost]. The rule is leader-local: no wire format, hashed setting or consensus number changes, so builds
     with and without it mix. The returning member's own catch-up is the replica's (the cliff fix), not this rule's.
   - **Claims count only as far as they are plausible** (the coordinator's ruling, options 1 and 3 with the halving
     memory, after @fable-reviewer). At n = 7 one hostile member stopped finality for about 40 s with one validly signed

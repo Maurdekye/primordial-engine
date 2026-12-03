@@ -4788,16 +4788,16 @@ impl Node {
                 None => w.holds(now, bound, unbounded),
             };
             if !holds {
-                if !w.lapsed {
+                // Far below the parent, a chain that advanced since it was first seen there is a return draining, not
+                // an unanswered claim, and counts no halving (@fable-reviewer); one that never moved still does.
+                // Judged over the episode, not the wait: a wait born after the 1 s has passed lapses at once. An
+                // uncounted lapse isn't marked lapsed, so the wait still counts if it later stops holding within the lag
+                // cap or ends unfilled (@fable-reviewer on 54256ffff).
+                if !w.lapsed && episode.is_none_or(|(_, linked)| held <= linked) {
                     if let Some(c) = self.cap_wait.get_mut(&key) {
                         c.lapsed = true;
                     }
-                    // Far below the parent, a chain that advanced since it was first seen there is a return draining,
-                    // not an unanswered claim, and counts no halving (@fable-reviewer); one that never moved still
-                    // does. Judged over the episode, not the wait: a wait born after the 1 s has passed lapses at once.
-                    if episode.is_none_or(|(_, linked)| held <= linked) {
-                        self.note_wait_end(key, false);
-                    }
+                    self.note_wait_end(key, false);
                 }
                 continue;
             }
