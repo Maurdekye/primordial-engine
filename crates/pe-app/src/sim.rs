@@ -7814,6 +7814,8 @@ pub(crate) mod tests {
         rerun: pe_seams::RerunStatus,
         /// Its agreement's pending entries at the end of each whole second (index 0 is second 1).
         pending: Vec<usize>,
+        /// How many times agreement told it it can't catch up (`CannotCatchUp`).
+        told: usize,
     }
 
     /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
@@ -7826,10 +7828,18 @@ pub(crate) mod tests {
     }
 
     /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over
-    /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`, each
+    /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s` and,
+    /// given `body_bytes`, every member keeping only that many bytes of committed blocks for others' catch-ups, each
     /// member's step cost fixed at `cost` if given ([`Budget::with_fixed_cost`]; measured otherwise). What each member
     /// shows after `frames` frames, and member 0's longest stand-still.
-    fn cliff_dark_run(keep_s: f64, dark: (f64, f64), stagger_s: f64, frames: u64, cost: Option<Duration>) -> CliffRun {
+    fn cliff_dark_run(
+        keep_s: f64,
+        body_bytes: Option<usize>,
+        dark: (f64, f64),
+        stagger_s: f64,
+        frames: u64,
+        cost: Option<Duration>,
+    ) -> CliffRun {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
@@ -7858,6 +7868,9 @@ pub(crate) mod tests {
             let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
             let mut config = NodeConfig::new(line, members.clone(), genesis);
             config.keep_s = keep_s;
+            if let Some(bytes) = body_bytes {
+                config.body_bytes = bytes;
+            }
             // v0.1.3: a silent machine is never dropped (the 30 s silence tally is off; coordinator, 2026-12-01). With
             // it on, member 2 is removed 30 s into a longer dark window, which isn't what these rows measure.
             config.silence_s = f64::INFINITY;
@@ -7911,6 +7924,8 @@ pub(crate) mod tests {
                     .filter_map(|e| if let AgreeEvent::CutFinal { cut, .. } = e { Some(cut.frame.0) } else { None })
                     .max()
                     .unwrap_or(0);
+                let told =
+                    log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::CannotCatchUp)).count();
                 CliffSeen {
                     final_frame: slot.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0),
                     diverged: d.diverged,
@@ -7920,6 +7935,7 @@ pub(crate) mod tests {
                     agreed_frame,
                     rerun: sim.replica.rerun_status(),
                     pending,
+                    told,
                 }
             })
             .collect();
@@ -7945,7 +7961,7 @@ pub(crate) mod tests {
         )
         .keep_s;
         let frames: u64 = 90 * 60;
-        let run = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, frames, cost);
+        let run = cliff_dark_run(keep_s, None, (3.0, 43.0), 2.0, frames, cost);
         println!("keep_s {keep_s}, dark 3-43 s, {frames} frames, cost {cost:?}: {run:#?}");
         for (i, m) in run.members.iter().enumerate() {
             let r = &m.rerun;
@@ -8008,7 +8024,7 @@ pub(crate) mod tests {
             },
         )
         .keep_s;
-        let seen = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, 48 * 60, None).members;
+        let seen = cliff_dark_run(keep_s, None, (3.0, 43.0), 2.0, 48 * 60, None).members;
         let (m0, m1) = (&seen[0].pending, &seen[1].pending);
         println!("pending at 42-48 s: member 0 {:?}, member 1 {:?}", &m0[41..48], &m1[41..48]);
         // Second 46 is index 45 (3 s after member 0's intake at 43 s).
@@ -8068,6 +8084,56 @@ pub(crate) mod tests {
     /// measured 643 (765 at the measured cost), rounded up to 20 s. Not the acceptance: a member back from 40 s dark
     /// should cost the others no stand-still to speak of (B2, B3 on the ticket).
     const STILL_GUARD: u64 = 20 * 60;
+
+    /// The told row's guard on member 0's longest stand-still, in frames: 753-757 measured at the measured cost, 4 ms
+    /// and 9 ms (three runs each, with B2), rounded up to 15 s. Before B2 it was 1458-1988 (24-33 s).
+    const TOLD_STILL_GUARD: u64 = 15 * 60;
+
+    /// A member held past what the others keep must not stop them (@fable-reviewer's M2 on the cliff fix; an
+    /// otherwise stuck or hostile member could freeze the session). Every member keeps only 16 KiB of committed blocks
+    /// (about 1-2 s' worth, 10-21 proposals: `NodeConfig::body_bytes`), so member 2, dark both ways from 3 s to 43 s,
+    /// can't fetch what it missed: it is told so once and stays behind. Members 0 and 1, a quorum at n = 3, must go on finalizing
+    /// to the present with no divergence, damage, failed rung or void while it keeps sending: its entries still reach
+    /// them and are applied.
+    #[test]
+    #[ignore = "release only: 90 s of three ball-pit members"]
+    fn a_member_told_it_cannot_catch_up_leaves_the_other_two_finalizing() {
+        let keep_s = pe_agree::NodeConfig::new(
+            pe_world::preset::m1_line(),
+            Vec::new(),
+            pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line: pe_world::preset::m1_line(), height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            },
+        )
+        .keep_s;
+        let frames: u64 = 90 * 60;
+        // Measured, and at the fixed step costs where the re-run freeze showed (4 and 9 ms; fixed since the told-row
+        // freeze fix): every on-time member reaches the present. Member 0's longest stand-still is the backlog's
+        // admission while member 2's held hands come in, bounded by TOLD_STILL_GUARD.
+        for cost in [None, Some(Duration::from_millis(4)), Some(Duration::from_millis(9))] {
+            let run = cliff_dark_run(keep_s, Some(16 << 10), (3.0, 43.0), 2.0, frames, cost);
+            let seen = &run.members;
+            println!("body_bytes 16 KiB, dark 3-43 s, {frames} frames, cost {cost:?}: {seen:#?}");
+            println!("TOLD cost {cost:?}: member 0 stood still {} frames from {}", run.still.0, run.still.1);
+            assert!(
+                run.still.0 <= TOLD_STILL_GUARD,
+                "member 0 stood still {} frames from {} at cost {cost:?}",
+                run.still.0,
+                run.still.1
+            );
+            assert_eq!(seen[2].told, 1, "member 2 is told once that it can't catch up: {:?}", seen[2]);
+            assert!(seen[2].final_frame < 43 * 60, "member 2 can't have caught up: {:?}", seen[2]);
+            for (i, m) in seen.iter().enumerate().take(2) {
+                assert!(m.final_frame + 60 >= frames, "member {i} stalled behind the told member: {m:?}");
+                assert!(m.told == 0, "member {i} was told it can't catch up: {m:?}");
+                assert!(
+                    m.diverged == 0 && m.rung_failures == 0 && m.damaged == 0 && m.voids == 0,
+                    "member {i}: diverged, failed a rung, was damaged or voided: {m:?}"
+                );
+            }
+        }
+    }
 
     /// B's hands, closed (physical under the default `CLOSED_HAND` mode), circling 0.3 m around half a turn apart, a
     /// turn every `period` seconds (3 s: 0.63 m/s), the left one through the front row of the pit's balls, until

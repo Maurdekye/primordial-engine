@@ -670,7 +670,7 @@ pub struct Core {
     /// The committed bodies held, in commit order: (id, height, encoded bytes), capped at [`BODY_BYTES`] in all.
     body_order: VecDeque<(BlockId, u64, usize)>,
     body_bytes: usize,
-    /// [`BODY_BYTES`], lowered in tests.
+    /// [`BODY_BYTES`] unless the node's config lowers it (`NodeConfig::body_bytes`).
     body_cap: usize,
     catch_up: Option<CatchUp>,
     /// This member was told it can't catch up (`CoreEvent::CannotCatchUp`): once per session.
@@ -2319,6 +2319,11 @@ impl Core {
         Some(v)
     }
 
+    /// Keep at most `bytes` of committed bodies ([`BODY_BYTES`] unless the node's config lowers it).
+    pub(crate) fn set_body_cap(&mut self, bytes: usize) {
+        self.body_cap = bytes;
+    }
+
     /// The cut reference of a stored block.
     pub fn cut_ref(&self, id: &BlockId) -> Option<CutRef> {
         self.block(id).map(|b| b.cut.at)
@@ -2330,11 +2335,6 @@ impl Core {
     /// The committed block and its height.
     pub(crate) fn committed_ref(&self) -> (BlockId, u64) {
         (self.committed, self.committed_height)
-    }
-
-    /// Keep at most `bytes` of committed bodies, as if [`BODY_BYTES`] were that.
-    pub(crate) fn set_body_cap(&mut self, bytes: usize) {
-        self.body_cap = bytes;
     }
 
     /// A committed body this member keeps, by height.

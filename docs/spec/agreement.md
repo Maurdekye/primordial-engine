@@ -1023,9 +1023,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     the round trip is longer than the cadence (0.6 s a block at 300 ms each way, against 10 blocks a second made), and
     holders used to keep only their last 256 committed blocks (about 25.6 s), so a member dark longer never finalized
     again [V, pe-agree core sim]. So:
-    - Members keep the proposals of their committed blocks by encoded bytes, up to 64 MB (`BODY_BYTES`; about 1-2 h
-      at n = 3-8, 764-1,655 B a proposal [V, @world-chunks]), and serve them to block fetches. The last 256 headers
-      stay as before, for deriving leaders (section 7).
+    - Members keep the proposals of their committed blocks by encoded bytes, up to 64 MB (`BODY_BYTES`, a local
+      setting, `body_bytes`, that tests lower; about 1-2 h at n = 3-8, 764-1,655 B a proposal [V, @world-chunks]), and
+      serve them to block fetches. The last 256 headers stay as before, for deriving leaders (section 7).
     - While a gap stays open past 1 s, the member asks one holder at a time, in key order, for the committed blocks
       after a block (`FetchAfter { after, height }`): first its committed block, then the last block it took in. The
       next holder is asked on the re-send back-off (1 s doubling to 8 s) when an ask goes unanswered or brings
@@ -1054,9 +1054,15 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       block taken in but not committed (it may be off the holder's chain). pe-app puts it on the status line for the
       rest of the session: "Your game fell too far behind to catch up: the other players no longer keep the part
       you missed, so your game can't confirm it matches theirs. Leave and join again to keep playing with them."
-      Its entries still reach the others, who confirm and apply them. Shown at node level (pe-agree's node sim): the
-      others go on finalizing without it. Whether a member stuck this way can stall the others in pe-app is open (on
-      the red of this fix, two members of three stopped when the third returned stuck, cause not found).
+      Its entries still reach the others, who confirm and apply them, and they go on finalizing without it, shown in
+      pe-agree's node sim and in pe-app (at the measured step cost and at a fixed 4 and 9 ms). On this fix's red, two
+      members of three stopped when the third returned stuck; the told state isn't what stopped them. At node level it
+      was P2-2's backlog cap holding every leader's cut below its parent, fixed on main 10c8cd1ea. In pe-app, at some
+      step costs, an on-time member's re-run of the returning member's backlog never swapped in, so the two lost their
+      quorum; fixed by the told-row freeze fix (a member back from 40 s dark no longer freezes the other two) [V]. The
+      two still stand still while that backlog is admitted: 12.6 s from 43 s (753-757 frames, the same at the
+      measured cost, 4 ms and 9 ms, three runs each), down from 24-33 s before B2 gave the outage allowance to a
+      backlog that comes first by another path [V].
     - A block at or below the committed height is history: after the certificates it carries are taken in, it is
       neither kept nor a reason to fetch its parent, or one old proposal delivered again would walk fetches down the
       whole kept history (@fable-reviewer's M1 on b5f27d065).
@@ -1071,7 +1077,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       again; an ended epoch trimmed or dropped answers `NotKept`; a member told it can't catch up leaves the others
       finalizing; one of three dark 60 s is level within 4 s, its finals reaching the node range by range. pe-app:
       one of three ball-pit members dark 40 s at the default `keep_s`, its links returning 2 s apart, finalizes to the
-      present with no divergence.
+      present with no divergence; with every member keeping 16 KiB of bodies, the same member is told once and stays
+      behind while the other two finalize to the present with no divergence, damage, failed rung or void, at the
+      measured cost and at 4 and 9 ms, member 0 standing still at most 15 s (red: before the told-row freeze fix the
+      two stop short of the present, at the measured cost and at 4 and 9 ms; before B2 they stand still 24-33 s).
   - Tests (pe-agree): a 2 s partition at n = 4, once with one member crashed and once all honest, at core and node
     level. Messages sent during the partition are never delivered. The line resumes, and the final logs match.
 - **Hint shares.** Each voter gets its own share of the hint slots (256 / n), so one voter flooding heads can't

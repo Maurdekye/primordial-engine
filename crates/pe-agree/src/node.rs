@@ -94,6 +94,10 @@ pub struct NodeConfig {
     pub keep_s: f64,
     /// The byte limit on final entries kept below the replica's floor.
     pub keep_bytes: usize,
+    /// The byte limit on committed block bodies this member keeps to serve other members' catch-ups, the current epoch's
+    /// and the ended epochs' together ([`core::BODY_BYTES`] by default). Local: it only decides how far back this
+    /// member can answer. Lowered in tests to hold a member past what the others keep (told it can't catch up).
+    pub body_bytes: usize,
     /// Relay each entry first received from its author once to every other member (the old fast path). Off by default
     /// (scale fix 5.1): each entry then crosses n - 1 links instead of about n², and one an author's link to this
     /// member doesn't carry comes by fetch (heads in votes, gaps, the cuts). Local: members may differ.
@@ -207,6 +211,7 @@ impl NodeConfig {
             fetch_retry_ns: 500_000_000,
             keep_s: 60.0 + 10.0,
             keep_bytes: 64 << 20,
+            body_bytes: core::BODY_BYTES,
             relay: false,
             entries_per_frame: 3,
             extra_per_s: 30,
@@ -304,6 +309,7 @@ impl NodeConfig {
             fetch_retry_ns: _,
             keep_s: _,
             keep_bytes: _,
+            body_bytes: _,
             relay: _,
             #[cfg(feature = "mutants")]
                 mutation: _,
@@ -1421,6 +1427,7 @@ impl Node {
         );
         let mut core = core;
         core.set_followers(cfg.non_voters.clone());
+        core.set_body_cap(cfg.body_bytes);
         #[cfg(feature = "mutants")]
         let core = {
             let mut core = core;
@@ -4019,6 +4026,7 @@ impl Node {
             self.now,
         );
         core.set_followers(self.cfg.non_voters.clone());
+        core.set_body_cap(self.cfg.body_bytes);
         #[cfg(feature = "mutants")]
         core.set_mutation(self.cfg.mutation);
         let old = std::mem::replace(&mut self.core, core);
@@ -4170,11 +4178,12 @@ impl Node {
     /// The previous epoch's core, while kept: time it out, propose and vote suffix cuts (E's frame and heads, with
     /// E's root), and send what it says to the old members.
     /// One byte budget for committed bodies (@fable-reviewer): the ended epochs' are dropped oldest first while they and
-    /// the current core's exceed [`core::BODY_BYTES`]. An ended epoch's certificate and E's suffix stay.
+    /// the current core's exceed `body_bytes` ([`core::BODY_BYTES`] by default). An ended epoch's certificate and E's
+    /// suffix stay.
     fn trim_retired(&mut self) {
         let mut total = self.core.body_bytes() + self.retired.iter().map(|r| r.bytes).sum::<usize>();
         for r in self.retired.iter_mut() {
-            while total > core::BODY_BYTES {
+            while total > self.cfg.body_bytes {
                 let Some((id, _, b)) = r.order.pop_front() else { break };
                 if !r.proposals.iter().any(|p| p.block.id() == id) {
                     r.bodies.remove(&id);
@@ -6484,8 +6493,9 @@ mod tally_tests {
 
 #[cfg(test)]
 impl Node {
-    /// Keep at most `bytes` of committed bodies (core::BODY_BYTES in production).
+    /// Keep at most `bytes` of committed bodies, as `NodeConfig::body_bytes` would.
     pub(crate) fn set_body_cap(&mut self, bytes: usize) {
+        self.cfg.body_bytes = bytes;
         self.core.set_body_cap(bytes);
     }
 

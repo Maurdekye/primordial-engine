@@ -1781,6 +1781,7 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("fetch_retry_ns", Box::new(|c| c.fetch_retry_ns += 1)),
         ("keep_s", Box::new(|c| c.keep_s = 1.0)),
         ("keep_bytes", Box::new(|c| c.keep_bytes = 1)),
+        ("body_bytes", Box::new(|c| c.body_bytes = 1)),
         ("relay", Box::new(|c| c.relay = !c.relay)),
         // Carried by the genesis record itself, not the hash (@engine-architect).
         ("line", Box::new(|c| c.line = LineId(Hash::of("l", b"other")))),
