@@ -126,13 +126,24 @@ fn measure(label: &str, nodes: &mut BTreeMap<NodeId, Node>, finals: &BTreeMap<u6
         }
         let events = n.agree.sig_events();
         let late = events.iter().filter(|e| matches!(e, SigEvent::Late { .. })).count();
+        let counts = n.replica.sig_counts();
         println!(
             "MEASURED frame_sigs {label} member {id}: signed {} (frames {:?}), against final roots {same} same / {differ} \
-             other, events {}, late {late}, dropped {}",
+             other, events {}, late {late}, dropped {}, replica unrecorded {} dropped {} wrong_set {}",
             signed.len(),
             signed.iter().map(|p| p.frame.0).collect::<Vec<_>>(),
             events.len(),
             n.agree.sig_events_dropped(),
+            counts.unrecorded,
+            counts.dropped,
+            counts.wrong_set,
+        );
+        // (@fable-reviewer's Low 3 on F1b's fixes) Every row here is an ordinary multi-member one: no signature frame
+        // goes unrecorded, no record is dropped for want of a root, and no set root is refused.
+        assert_eq!(
+            (counts.unrecorded, counts.dropped, counts.wrong_set),
+            (0, 0, 0),
+            "{label}, member {id}: replica counts"
         );
         all.extend(events);
     }
