@@ -698,7 +698,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     frame, and the swap waits only while T is above the live frame (or a replay runs, which a rung-1 replay ends by
     cancelling the job). Only a threaded job's swap published between two advances can be passed in that gap; it is
     stale as before A1, and A1 doesn't lengthen that gap. The waits are counted (S2 v1.23's `RerunStatus::parked_waits`, and `parked_wait_max`, the longest in
-    live present frames, the running one included), and pe-app's cliff rows print and bound them. Tests [V]:
+    live present frames, the running one included); pe-app's cliff rows print them and the 4 ms row bounds them. A
+    threaded job's swap published between the check against the live frame and its take can still be taken above the
+    live line and answered stale [I, @neon-reviewer: a narrow window, recovered by a new job]. Tests [V]:
     `restore.rs`'s `a_swap_parked_above_the_live_line_is_not_installed_while_the_line_stays_below_it` (the control:
     further changes below the floor keep the live line below T; red on main: installed stale, a second job) and
     `a_swap_parked_above_a_rolled_back_live_line_is_installed_once_the_line_reaches_it` (red on main: two jobs, one

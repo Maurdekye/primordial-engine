@@ -921,8 +921,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     rerun_gap: u64,
     /// The present when the running job's parked swap first waited for the live line to reach its frame (A1).
     swap_wait: Option<Frame>,
-    /// A follow-up queued by `start_followup` and not started yet: its change's frame (B1's counts).
-    followup_start: Option<Frame>,
+    /// The pending start is a follow-up `start_followup` queued (B1's counts); cleared wherever that start goes.
+    followup_start: bool,
     /// C(1) on (`finalize` holds back a cut a running copy rooted); off only in the backstop's own test.
     final_waits_on: bool,
     /// The script runner it was given (crate::logic). Without one it refuses to step a world with scripts.
@@ -1249,7 +1249,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_now: Frame(0),
             rerun_gap: 0,
             swap_wait: None,
-            followup_start: None,
+            followup_start: false,
             final_waits_on: true,
         };
         let root = r.is_cut_frame(Frame(0)).then(|| r.take_root());
@@ -1482,7 +1482,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// follow-up job, from the lowest.
     fn start_followup(&mut self) {
         if let Some(f) = self.rerun_followup.take() {
-            self.followup_start = Some(f);
+            self.followup_start = true;
             self.rerun_late = true;
             self.rerun_low = self.rerun_low.min(f);
             self.rerun_pending = Some(self.rerun_pending.map_or(f, |p| p.min(f)));
@@ -1501,6 +1501,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.rerun_pending = None;
                 self.lose_rerun(f);
                 self.reruns.no_base += 1;
+                self.followup_start = false;
                 self.faults += 1;
                 false
             })
@@ -1613,7 +1614,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
             }
         } else if let Some(swap) = job.take_swap() {
-            self.swap_wait = None;
+            if let Some(since) = self.swap_wait.take() {
+                self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
+            }
             let job = self.rerun.take().expect("running");
             let (unmatched, restarts, frames) = job.counts();
             self.reruns.unmatched += unmatched;
@@ -1757,6 +1760,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let (Some(k), Some(start)) = (base, self.rerun_start) else {
             self.lose_rerun(f);
             self.reruns.no_base += 1;
+            self.followup_start = false;
             self.faults += 1;
             return;
         };
@@ -1786,10 +1790,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.swap_wait = None;
                 // B1's counts: a follow-up's base, its frames to re-step, and whether it started below the newest
                 // state a swap handed over at or below its change (the pin missed: the base search's fallback).
-                if let Some(c) = self.followup_start.take() {
+                if std::mem::take(&mut self.followup_start) {
                     self.reruns.followups += 1;
                     self.reruns.followup_frames += self.frame.0.saturating_sub(k.0);
-                    let pinned = self.rerun_states.range(..=c).next_back().map(|(g, _)| *g);
+                    let pinned = self.rerun_states.range(..=f).next_back().map(|(g, _)| *g);
                     if pinned.is_none_or(|g| k < g) {
                         self.reruns.followup_unpinned += 1;
                     }
@@ -1811,6 +1815,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     fn fail_rerun(&mut self) {
         self.swap_wait = None;
+        self.followup_start = false;
         let lost = [Some(self.rerun_base), self.rerun_followup].into_iter().flatten().min();
         if let Some(l) = lost {
             self.lose_rerun(l);
@@ -2071,6 +2076,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn cancel_rerun(&mut self) {
         self.rerun = None;
         self.swap_wait = None;
+        self.followup_start = false;
         self.rerun_pending = None;
         self.rerun_followup = None;
         self.rerun_states.clear();
@@ -2167,8 +2173,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 // C(2): a floor with no live key and no held vector (a floor moved without a state, or with one from
                 // before my last import) gets neither back from anything that runs: the cut is stranded, counted, and
                 // goes to rung 2, never `Pending` for good unseen (the told row's member 1 at 4 ms, 2026-12-03). A
-                // missing fold mark the fold still brings (`rerun_tick` winds it back when it passed the floor).
-                if self.ring.get(floor).is_none() {
+                // missing fold mark the fold still brings (`rerun_tick` winds it back when it passed the floor). Not
+                // while a replay runs: `replay_to` rewinds the ring below the floor, and its steps put the floor's key
+                // back as they reach it (@neon-reviewer).
+                if self.ring.get(floor).is_none() && self.replay.is_none() {
                     return Some(self.stranded_cut(cut.at, floor, false));
                 }
                 let (Some(live), Some(held)) = (self.ring.get(floor).map(|k| &k.vector), self.fold_marks.get(&floor))

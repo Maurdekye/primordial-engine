@@ -423,7 +423,8 @@ pub struct RerunCounts {
     pub followups: u64,
     pub followup_frames: u64,
     pub followup_unpinned: u64,
-    /// C(1): finalizes held back because a cut at or above T was rooted by a running job's copy, waiting for its swap.
+    /// C(1): finalizes held back because a cut (below T or at or above it) was rooted by a running job's copy no swap
+    /// had handed over, waiting for its swap.
     pub final_waits: u64,
 }
 
