@@ -8864,6 +8864,22 @@ pub(crate) mod tests {
         assert!(faults.is_empty(), "{faults:#?}");
     }
 
+    /// The same 8 s dark window on a loaded machine: each member's budget measures 9, 12, then 16 ms a frame, about
+    /// half a frame or more, so each live line ends a tick below the present (@logic-eng's red,
+    /// @ticket:primordial-engine/finality-stops-for-good-after-an-8-s-dark-member). Red at 5eb97d9e0 [V, release]:
+    /// finality stopped at 642 on all three for good. The re-run job read frames past the live line, the coalescer
+    /// drops a change at or past the replica's frame, so an entry landing there never reached the copy; two members
+    /// swapped in a copy without it, and every cut holding it was stranded at C1 on both, so none went final.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
+    fn a_member_dark_for_a_while_then_back_finalizes_on_a_loaded_machine() {
+        let mut faults = Vec::new();
+        for ms in [9, 12, 16] {
+            faults.extend(dark_member_faults_at(70.0, (3.0, 11.0), 20 * 60, Some(Duration::from_millis(ms))));
+        }
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
     /// The known limit until P2-8 (agreement.md 5; @fable-reviewer's M1 on 67e61e31b): member 2 dark for 8 s with
     /// `keep_s` 4, playing on, then back. Its dark entries reach the others stamped below what they keep in memory:
     /// final, and served by nobody until `entries_spilled` (P2-8). Re-runs alone can't pass it; until P2-8, what

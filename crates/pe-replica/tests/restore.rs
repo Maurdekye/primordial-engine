@@ -64,6 +64,10 @@ struct Source {
     /// For the cuts at or above this frame, `entries_for_cut` leaves this entry out though the cut includes it: a
     /// source that broke its promise silently (the C1 backstop's forced row). `None` unless a test sets it.
     hidden: Option<(Frame, pe_seams::EntryRef)>,
+    /// A change at or past this frame is dropped, never reported: a driver that withholds changes the live line steps
+    /// anyway, as pe-app's coalescer does at or past the replica's frame (the seam allows it). `None` unless a test
+    /// sets it, before each advance, to the replica's frame.
+    withhold: Option<Frame>,
 }
 
 impl Source {
@@ -100,7 +104,8 @@ impl EntrySource for Source {
     }
     fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
-        self.changed.take()
+        let withhold = self.withhold;
+        self.changed.take().filter(|f| withhold.is_none_or(|w| *f < w))
     }
     fn horizon(&self) -> Option<Frame> {
         self.horizon
@@ -1464,6 +1469,58 @@ fn a_backlog_s_second_chunk_after_a_swap_finds_a_base() {
         }
     }
     assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+}
+
+/// The finality stop at 9 ms a frame (@ticket:primordial-engine/finality-stops-for-good-after-an-8-s-dark-member): a
+/// driver may withhold a change at or past the replica's frame, as pe-app's coalescer does (the live line steps those
+/// frames with it anyway). The re-run job read frames up to the present, past the frame a slow live line had stepped;
+/// a push landing there afterwards never reached the copy, the swap installed a line without it, and every cut holding
+/// it stayed `Pending` at C1 for good. The job now reads no frame the live line hasn't stepped, so the push reaches the
+/// copy, the swap lands at or below the live frame, and a cut holding the push roots as the oracle's.
+#[test]
+fn a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy() {
+    const H: u64 = 198;
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(H));
+    let mut live = live.with_reruns().with_swaps(15);
+    let early = s.entries.remove(&Frame(60)).expect("a push at 60");
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let faults = live.faults();
+    // The backlog below the floor starts a job. The live line then steps 2 frames an advance while the present moves
+    // 3, so it ends each advance below the present, as at 9 ms a frame in pe-app.
+    for e in early {
+        s.add(e);
+    }
+    live.set_budget(Duration::from_millis(1));
+    let (mut late, mut present, mut swap) = (late, 160, None);
+    for _ in 0..400 {
+        present += if late.is_some() { 3 } else { 2 };
+        // The held push lands in a frame the live line hasn't stepped, once the present has passed it.
+        if late.is_some() && present > H + 2 && live.frame().0 <= H {
+            s.add(late.take().expect("checked"));
+            live.set_budget(Duration::from_secs(10));
+        }
+        let before = live.frame();
+        s.withhold = Some(before);
+        live.advance(Frame(present), &mut s);
+        if swap.is_none() && live.reruns().swaps > 0 {
+            swap = Some((live.rerun_floor().expect("the swap's T"), before));
+        }
+        if late.is_none() && swap.is_some() && live.rerun_idle() && present > 280 {
+            break;
+        }
+    }
+    assert!(late.is_none(), "the push landed");
+    let (t, at) = swap.expect("a swap");
+    assert!(t <= at, "the swap at or below the live frame: T {t:?}, live {at:?}");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
+    let above = (present / 8) * 8 - 8;
+    let cut = cut_at(&s, 1000, above);
+    assert_eq!(live.root_at_cut(&cut, &mut s), Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+    let counts = live.reruns();
+    assert_eq!((counts.stranded, counts.failed, counts.install_failed), (0, 0, 0), "{counts:?}");
+    assert_eq!(live.faults(), faults);
 }
 
 /// The valid tail costs a quiet session nothing (@fable-reviewer): with no late entry, every kept final cut is born
