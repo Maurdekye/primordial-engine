@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use pe_harness::clock::{SEC, SessionClock};
 use pe_harness::kv::{KvEntry, Op};
 use pe_harness::net::{LinkCfg, NodeId};
@@ -21,7 +20,7 @@ use pe_harness::sim::{Fault, NodeUnderTest, Out, Scenario, run};
 use pe_harness::trace::Ev;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::TestKeys;
-use pe_seams::{Agreement, Class, DomainId, Frame, HostTime, ObjectId, PairState, Pos, SigEvent, SimRate};
+use pe_seams::{Agreement, Class, DomainId, HostTime, PairState, Pos, SigEvent, SimRate};
 use pe_world::{BlobStore, Input, World, perm};
 
 type Node = SeamNode<pe_agree::Node, ReplicaImpl<PeWorld>>;
@@ -71,7 +70,7 @@ fn node(keys: &TestKeys, id: NodeId, odd: bool) -> Node {
     let mut n = SeamNode::agree_over(keys, id, cfg, replica, rate);
     // Each member pushes a ball twice a second.
     let ball = pe_world::preset::find(&world(keys, false), &format!("Ball {id}")).expect("a ball");
-    for t in (1..20).map(|i| i * SEC / 2 + i64::from(id) * 7_000_000) {
+    for t in (1..20).map(|i| i * SEC as i64 / 2 + i64::from(id) * 7_000_000) {
         let push = Input::Push { object: ball, impulse: [0.2, 0.3, 0.1], at: None };
         n = n.submit_at(t, Class::Input, push.encode().to_vec());
     }
@@ -87,7 +86,7 @@ fn session(
 ) -> (BTreeMap<NodeId, Node>, BTreeMap<u64, Vec<[u8; 32]>>) {
     let keys = TestKeys::new(17, 3);
     let mut nodes: BTreeMap<NodeId, Node> = (1..=3).map(|id| (id, node(&keys, id, odd && id == 3))).collect();
-    let mut sc = Scenario::new(17, secs * SEC);
+    let mut sc = Scenario::new(17, secs as u64 * SEC);
     sc.links = links;
     let r = run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
     let mut finals: BTreeMap<u64, Vec<[u8; 32]>> = BTreeMap::new();
@@ -99,7 +98,7 @@ fn session(
     (nodes, finals)
 }
 
-fn key(nodes: &BTreeMap<NodeId, Node>, id: NodeId) -> pe_seams::MemberKey {
+fn key(_nodes: &BTreeMap<NodeId, Node>, id: NodeId) -> pe_seams::MemberKey {
     let keys = TestKeys::new(17, 3);
     keys.sorted_keys()[id as usize - 1]
 }
@@ -206,7 +205,7 @@ fn a_member_that_leaves_drops_out_and_the_others_stay_in_step() {
     let keys = TestKeys::new(17, 3);
     let mut nodes: BTreeMap<NodeId, Node> = (1..=3).map(|id| (id, node(&keys, id, false))).collect();
     let leaver = nodes.remove(&3).expect("member 3");
-    nodes.insert(3, leaver.submit_at(4 * SEC, Class::Protocol, pe_seams::LEAVE.to_vec()));
+    nodes.insert(3, leaver.submit_at(4 * SEC as i64, Class::Protocol, pe_seams::LEAVE.to_vec()));
     let sc = Scenario::new(17, 12 * SEC);
     let r = run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
     let mut finals: BTreeMap<u64, Vec<[u8; 32]>> = BTreeMap::new();
