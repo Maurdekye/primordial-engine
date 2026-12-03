@@ -774,6 +774,7 @@ impl Agreement for LockstepAgreement {
             defer_store_broken: false,
             defer_files_leaked: 0,
             range_answers_above: 0,
+            sig_own_off_grid: 0,
         }
     }
 

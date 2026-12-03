@@ -864,6 +864,8 @@ pub struct Sim {
     defer_leaked_told: u64,
     /// Range answers from a higher seq already logged, and when (logged on change, at most once a minute).
     range_above_told: (u64, Option<HostTime>),
+    /// (M2 F1, L3) Own frame signatures refused off the grid, as last told.
+    off_grid_told: u64,
     /// The highest frame passed to agreement's `stepped`: no entry is stamped below it (S3 v1.22, the next-stamp frame
     /// pe-agree announces, v0.1.3 P2-3), even after a resync puts the replica back.
     stamp_floor: Frame,
@@ -1307,6 +1309,7 @@ impl Sim {
             defer_broken_told: false,
             defer_leaked_told: 0,
             range_above_told: (0, None),
+            off_grid_told: 0,
             stamp_floor: Frame(0),
             #[cfg(test)]
             stamp_trace: Vec::new(),
@@ -2075,6 +2078,13 @@ impl Sim {
                 stats.range_answers_above - self.range_above_told.0
             );
             self.range_above_told = (stats.range_answers_above, Some(now));
+        }
+        if stats.sig_own_off_grid > self.off_grid_told {
+            crate::out!(
+                "{} of this member's frame signatures were off the signature grid and not sent (the rate changed since the start)",
+                stats.sig_own_off_grid - self.off_grid_told
+            );
+            self.off_grid_told = stats.sig_own_off_grid;
         }
         let misses = stats.spill_misses;
         if misses <= self.spill_told.0 {

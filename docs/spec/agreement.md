@@ -1086,7 +1086,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     clears only when a later frame is in step. No shared digest for 3 signature periods makes a pair that isn't
     desynced "catching up": one of them lacks entries, which is no fault. `pair_states()` gives every pair, and
     `sig_events()` the changes, from a bounded queue: `sig_events_dropped()` (S3 v1.27) counts the events dropped past
-    its bound, and when it rises a reader reads `pair_states()` again. A departed member's pairs and held signatures
+    its bound, and when it rises a reader reads `pair_states()` again. An own signature off the grid in force is
+    refused and counted (`AgreeStats::sig_own_off_grid`, S3 v1.28): after a rate change, until the replica's grid
+    follows it, which it doesn't yet (the replica's cut grid doesn't follow a rate change either); pe-app logs it. A departed member's pairs and held signatures
     go with it. For a joiner's donor (F5), `sign_on_demand` signs one point of the member's own (a kept state, off the
     grid as often as not) for one asker: not sent, not kept among the shared signatures and not compared, and the
     same point gives the same signature again. On the replica's side (pe-replica, S2), the live step records the

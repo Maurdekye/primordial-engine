@@ -101,6 +101,8 @@ pub struct Sigs {
     boot: u32,
     signed: u32,
     events_dropped: u64,
+    /// Own signatures refused for a frame off the grid (`AgreeStats::sig_own_off_grid`).
+    own_off_grid: u64,
     /// On-demand signatures by (frame, digest): the root and revision signed, for reuse.
     on_demand: BTreeMap<(Frame, Hash), (Hash, u64)>,
 }
@@ -117,6 +119,7 @@ impl Sigs {
             boot: 0,
             signed: 0,
             events_dropped: 0,
+            own_off_grid: 0,
             on_demand: BTreeMap::new(),
         }
     }
@@ -154,6 +157,7 @@ impl Sigs {
     /// digest and root of its own, or the frame is off the grid. Kept and compared as any signature.
     pub fn own(&mut self, me: MemberKey, point: SigPoint) -> Option<u64> {
         if !self.on_grid(point.frame) {
+            self.own_off_grid += 1;
             return None;
         }
         let same =
@@ -171,6 +175,11 @@ impl Sigs {
     /// it, kept out of the shared signatures and the pairs: `(revision, true)` for a new signature, or the revision of
     /// the one already given for the same frame, digest and root, `(revision, false)`, so a donor serving many joiners
     /// signs each state once. A different root for a frame and digest given before takes a higher revision. At most
+    /// Own signatures refused for a frame off the grid in force (L3: after a rate change, until the replica follows it).
+    pub fn own_off_grid(&self) -> u64 {
+        self.own_off_grid
+    }
+
     /// [`MAX_ON_DEMAND`] are remembered, the oldest frames forgotten first.
     pub fn on_demand(&mut self, point: SigPoint) -> (u64, bool) {
         let key = (point.frame, point.digest);

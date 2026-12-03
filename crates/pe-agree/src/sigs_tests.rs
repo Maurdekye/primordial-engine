@@ -224,3 +224,19 @@ fn an_on_demand_signature_is_reused_and_kept_apart() {
     assert_eq!(s.slots(), 0, "kept apart from the shared signatures");
     assert!(s.pair_states().is_empty());
 }
+
+// L3 (@fable-reviewer on F1b): after a rate change the replica still records the old interval's frames; this member's
+// own signatures of them are refused, and counted, until it follows.
+#[test]
+fn an_own_signature_off_the_grid_is_refused_and_counted() {
+    let me = k(1);
+    let mut s = Sigs::new(N);
+    let point = |frame: u64| SigPoint { frame: Frame(frame), digest: h("d"), root: h("r") };
+    assert!(s.own(me, point(N)).is_some(), "on the grid");
+    assert_eq!(s.own_off_grid(), 0);
+    s.set_every(117);
+    assert!(s.own(me, point(2 * N)).is_none(), "the old interval's frame");
+    assert_eq!(s.own_off_grid(), 1);
+    assert!(s.own(me, point(2 * 117)).is_some(), "the new interval's");
+    assert_eq!(s.own_off_grid(), 1);
+}
