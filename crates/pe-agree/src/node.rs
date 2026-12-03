@@ -847,7 +847,7 @@ fn outage_silence_ns(s: f64) -> i64 {
 }
 
 /// Per chain, the samples a lateness report covers.
-const CHAIN_LATENESS_SAMPLES: usize = 128;
+pub(crate) const CHAIN_LATENESS_SAMPLES: usize = 128;
 /// Samples of a chain needed before this member reports on it.
 const CHAIN_LATENESS_MIN: usize = 16;
 /// A chain whose highest final stamp is this far below the final frame is silent: votes carry no report on it until a

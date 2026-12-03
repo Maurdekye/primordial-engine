@@ -3105,6 +3105,17 @@ fn slow_link_run(extra: i64, jitter: i64, seed: u64) -> (Sim, i64) {
 }
 
 fn slow_link_run_with(extra: i64, jitter: i64, seed: u64, f: impl Fn(&mut NodeConfig)) -> (Sim, i64) {
+    slow_link_run_observed(extra, jitter, seed, f, |_, _| {})
+}
+
+/// [`slow_link_run_with`], with `seen` called after every 100 ms step (the sim and the time in ms).
+fn slow_link_run_observed(
+    extra: i64,
+    jitter: i64,
+    seed: u64,
+    f: impl Fn(&mut NodeConfig),
+    mut seen: impl FnMut(&Sim, i64),
+) -> (Sim, i64) {
     let mut s = Sim::with(2, seed, f);
     s.clock = Clock(120);
     s.per_frame = vec![Some((2, 0)); 2];
@@ -3114,6 +3125,7 @@ fn slow_link_run_with(extra: i64, jitter: i64, seed: u64, f: impl Fn(&mut NodeCo
     let (mut last, mut since, mut worst) = (Frame(0), 3_000, 0);
     for t in (100..=33_000).step_by(100) {
         s.run(t);
+        seen(&s, t);
         let f = s.final_frame(0);
         if f > last {
             last = f;
@@ -3433,7 +3445,22 @@ fn votes_tell_a_slow_member_how_late_its_entries_arrive() {
     // delay and over a recent seq of its chain; A reads B's, near zero.
     for (extra, jitter) in [(1_200, 0), (900, 600)] {
         for seed in [103, 104] {
-            let (s, _) = slow_link_run(extra, jitter, seed);
+            // How far B's latest report from A trails B's chain, once a second from 5 s: the largest.
+            let mut trail = 0u64;
+            let (s, _) = slow_link_run_observed(
+                extra,
+                jitter,
+                seed,
+                |_| {},
+                |s, t| {
+                    if t >= 5_000 && t % 1_000 == 0 {
+                        let made = s.submitted[1].len() as u64;
+                        if let Some(r) = Agreement::own_lateness(&s.nodes[1]).first() {
+                            trail = trail.max(made.saturating_sub(r.seq));
+                        }
+                    }
+                },
+            );
             let (a, b) = (s.keys.key(0), s.keys.key(1));
             let on_b = Agreement::own_lateness(&s.nodes[1]);
             assert_eq!(on_b.len(), 1, "seed {seed}: B has no single report: {on_b:?}");
@@ -3451,8 +3478,15 @@ fn votes_tell_a_slow_member_how_late_its_entries_arrive() {
                 ms >= extra && ms <= extra + jitter + 300,
                 "seed {seed}: A reports {ms} ms for a {extra}+{jitter} ms link"
             );
-            // The window is recent: within about two seconds of B's entries (two hands a frame and the edits).
-            assert!(made - on_b[0].seq <= 600, "seed {seed}: the report covers seq {} of {made}", on_b[0].seq);
+            // The window is recent, at every sample, not only the last. The report's seq is its p95 entry's, within A's
+            // last CHAIN_LATENESS_SAMPLES of B's chain. Behind B's newest entry by at most that window, plus what B makes
+            // while its entries cross the link (extra + jitter) and while A goes without a vote or timeout to carry a new
+            // report (under 2 s on this link [I]): about 930-1,010 entries at B's ~252 a second. Measured once a second
+            // (seed 103, +1.2 s), the trail is a sawtooth of 324-731 entries [V]: the old bound, 600 at the end sample
+            // only (593), passed by luck of where the run ended (pre-existing).
+            let rate = made * 1_000 / 33_000;
+            let bound = crate::node::CHAIN_LATENESS_SAMPLES as u64 + rate * (extra + jitter + 2_000) as u64 / 1_000;
+            assert!(trail <= bound, "seed {seed}: the report trailed B's chain by {trail} entries (bound {bound})");
             assert_eq!(on_a.len(), 1, "seed {seed}: A has no single report: {on_a:?}");
             assert_eq!(on_a[0].reporter, b);
             assert!(
