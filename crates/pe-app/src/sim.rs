@@ -344,6 +344,9 @@ pub struct SimStats {
     /// status line says so while it runs), and the longest a job has run so far, in ms of live frames.
     pub rerun_stalls: u64,
     pub rerun_age_max_ms: u64,
+    /// Catch-up samples taken with a job's copy held at a live line that trails the present (`RerunStatus::capped`):
+    /// never counted as stalls; nonzero says this machine's live line trails the present.
+    pub rerun_capped: u64,
     /// The re-runs' backstop counts (replica.md, P4): cuts stranded at the swap's check and sent to rung 2, and the
     /// fold's restarts from a tail state with no mark after a swap. Each nonzero one is a bug to report.
     pub rerun_stranded: u64,
@@ -1993,7 +1996,7 @@ impl Sim {
             self.cant_resync = false;
         }
         let reruns = self.replica.rerun_status();
-        self.stats.rerun_stalls = reruns.stalls;
+        (self.stats.rerun_stalls, self.stats.rerun_capped) = (reruns.stalls, reruns.capped);
         (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
         self.stats.rerun_stranded_alone = reruns.stranded_alone;
         let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
@@ -8185,6 +8188,10 @@ pub(crate) mod tests {
         stranded: u64,
         fold_fallbacks: u64,
         stranded_alone: u64,
+        /// Its re-runs' catch-up readings (replica.md, P5): stalls, and samples taken with the copy at the cap (the live
+        /// frame, trailing the present); printed, not asserted.
+        stalls: u64,
+        capped: u64,
     }
 
     /// P2-6' (v0.1.3's join guard, @fable-reviewer's M1/M2 on 7a8443a6c): member 0's inviter, driven as
@@ -8422,6 +8429,8 @@ pub(crate) mod tests {
                     stranded: reruns.stranded,
                     fold_fallbacks: reruns.fold_fallbacks,
                     stranded_alone: reruns.stranded_alone,
+                    stalls: reruns.stalls,
+                    capped: reruns.capped,
                 }
             })
             .collect()
@@ -8869,7 +8878,9 @@ pub(crate) mod tests {
     /// @ticket:primordial-engine/finality-stops-for-good-after-an-8-s-dark-member). Red at 5eb97d9e0 [V, release]:
     /// finality stopped at 642 on all three for good. The re-run job read frames past the live line, the coalescer
     /// drops a change at or past the replica's frame, so an entry landing there never reached the copy; two members
-    /// swapped in a copy without it, and every cut holding it was stranded at C1 on both, so none went final.
+    /// swapped in a copy without it, and every cut holding it was stranded at C1 on both, so none went final. The job
+    /// now reads no frame the live line hasn't stepped (pe-replica's cap). The backstop counts stay 0 (asserted by
+    /// [`dark_member_faults_at`]); each member's stall and capped counts are printed.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
     fn a_member_dark_for_a_while_then_back_finalizes_on_a_loaded_machine() {

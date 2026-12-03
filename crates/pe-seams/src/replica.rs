@@ -270,7 +270,9 @@ pub trait EntrySource {
     /// The earliest frame whose entries changed since the last call, if any. (S2 v1.15) At any depth: below the final
     /// frame, below the replica's floor, and below [`EntrySource::horizon`] too (the last resort: a bug, or a chain
     /// this member wrongly took as gap-free). The replica routes it: ordinary rollback at or above its floor, a
-    /// background re-run below it, and its last resort below its tail.
+    /// background re-run below it, and its last resort below its tail. A driver may withhold a change at or past the
+    /// replica's frame, as the live line steps those frames with it anyway (pe-app's coalescer does); the replica's
+    /// re-run reads no frame the live line hasn't stepped, so it never needs one (replica.md, "The cap").
     fn take_changed_from(&mut self) -> Option<Frame>;
     /// The history horizon (v0.1.3 design note 2.3), in the replica's terms, where a state at frame `k` has stepped
     /// the frames below `k`: every entry with an effect stamped below `h` is already known here, so a state at a frame
@@ -1062,6 +1064,9 @@ pub struct RerunStatus {
     /// known limit, which it never repairs (replica.md, P4, "Stranded cuts"). Nonzero is to look at, not proof of a
     /// bug: a view can last about 10 s on a very bad link.
     pub stranded_alone: u64,
+    /// (S2 v1.21) Catch-up samples taken with the copy at its cap, the live frame, while that trails the present: never
+    /// counted in `stalls`. Nonzero says this machine's live line trails the present, not that the copy is slow.
+    pub capped: u64,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

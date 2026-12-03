@@ -1487,17 +1487,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let _ = self.rerun_fold(Frame(floor.0 - 1), source);
         }
         let floor = self.floor_frame();
+        // The job reads no frame the live line hasn't stepped: its present is the live frame when that trails the
+        // present. A driver may withhold a change at or past the replica's frame (the seam allows it; pe-app's
+        // coalescer does, as the live line steps those frames with it anyway), so an entry landing in a frame the job
+        // had read past the live line was never reported, and the copy lacked it for good (the finality stop at 9 ms
+        // a frame, 2026-12-03). Every frame the job reads is below the replica's frame at the next advance, where any
+        // change is reported.
+        let cap = present.min(self.frame);
         let Some(job) = self.rerun.as_mut() else { return };
-        let to = present.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES));
+        let to = cap.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES));
         while self.rerun_fed < to {
             let g = self.rerun_fed;
+            debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
             // A frame the source no longer keeps is never stepped as an empty one: the copy would be wrong.
             let Some(set) = source.entries_at(g).map(<[SignedEntry]>::to_vec) else { return self.fail_rerun() };
             // (M2 F1, M3) The copy steps these, not this replica: their chains' authors are learnt here.
             for e in &set {
                 self.chain_authors.entry(e.entry.chain).or_insert(e.entry.author);
             }
-            match job.feed(g, set, present) {
+            match job.feed(g, set, cap) {
                 Ok(crate::rerun::Fed::Missed(_)) => {
                     self.rerun = None;
                     self.reruns.missed += 1;
@@ -1514,14 +1522,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_pending = Some(g);
             return;
         }
-        job.set_present(present);
+        job.set_present(cap);
         job.set_swap_floor(floor);
         // P6: no hold. A job is never rewound, so it never waits behind the horizon for a backlog: a stamp that lands
         // behind it goes to the follow-up (a steady late member held the swap off for good under the old hold).
         job.set_hold(None);
         let stepped = job.step(RERUN_STEP_FRAMES);
         self.rerun_roots.extend(job.take_roots());
+        // The gap reported is to the real present, so a slow live line's lag still shows (@fable-reviewer).
         let gap = present.0.saturating_sub(job.frame().0);
+        // A copy within a grid step of the cap, below the present, can go no faster than the live line: not stalled.
+        let capped = cap < present && cap.0.saturating_sub(job.frame().0) <= self.config.cut_every;
         (self.rerun_now, self.rerun_gap) = (present, gap);
         self.rerun_since.get_or_insert(present);
         // L2: a restarted copy's gap jumps up inside the window, which would read as a stall; start the samples afresh.
@@ -1531,6 +1542,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.catchup.clear();
         }
         if let Some(stalled) = catchup_sample(&mut self.catchup, present, gap, self.swap_within.unwrap_or(0)) {
+            // A sample with the copy at the cap is counted apart, never as a stall (@engine-architect's P5 condition).
+            if capped {
+                self.reruns.catchup_capped += 1;
+            }
+            let stalled = stalled && !capped;
             self.catchup_stalled = stalled;
             if stalled && !self.catchup_counted {
                 self.catchup_counted = true;
@@ -1571,16 +1587,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             return;
         }
-        // P3's end of a job without a swap: parked AT the live present (a threaded job's report can be one its thread
-        // made before it took the feeds that moved its present: the base, parked, with nothing stepped), and only
-        // when no swap is wanted. With swaps a job's only end is its swap, as dropping it would leave the live line
-        // without the late entries; a parked one waits for the present to move on to a grid frame it may swap at.
+        // P3's end of a job without a swap: parked AT its present, the live frame (a threaded job's report can be one
+        // its thread made before it took the feeds that moved its present: the base, parked, with nothing stepped),
+        // and only when no swap is wanted. With swaps a job's only end is its swap, as dropping it would leave the live
+        // line without the late entries; a parked one waits for the present to move on to a grid frame it may swap at.
         match stepped {
             Ok(report)
-                if report.parked
-                    && report.frame >= present
-                    && self.rerun_fed >= present
-                    && self.rerun_install.is_none() =>
+                if report.parked && report.frame >= cap && self.rerun_fed >= cap && self.rerun_install.is_none() =>
             {
                 let job = self.rerun.take().expect("running");
                 let (unmatched, restarts, frames) = job.counts();
@@ -5848,6 +5861,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             stranded: self.reruns.stranded,
             fold_fallbacks: self.reruns.fold_fallback_after_swap,
             stranded_alone: self.reruns.stranded_alone,
+            capped: self.reruns.catchup_capped,
         }
     }
 

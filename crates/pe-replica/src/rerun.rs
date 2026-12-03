@@ -359,6 +359,10 @@ pub struct RerunCounts {
     /// Jobs whose copy didn't close its gap to the present by a fifth in 5 s (P5's check, the design note's 3.3):
     /// at most ~1.25x real time. Each keeps chasing; nonzero says a faster member's result was wanted.
     pub catchup_stalls: u64,
+    /// Catch-up samples taken with the copy at its cap, within a grid step of a live frame that trails the present
+    /// (the job reads no frame the live line hasn't stepped): never counted as a stall, as the copy can go no faster
+    /// than the live line there. Nonzero says the live line itself trails the present.
+    pub catchup_capped: u64,
     /// Rung-1 replays refused because `Cv`'s held state lacks an entry the repaired cut includes stamped below it
     /// (v0.1.3's base rule, the design note's 4): rung 2 imports instead. Counted apart from rung 2's other causes, so
     /// trials show how often a kept cut below `Cv` would have served (@engine-architect).

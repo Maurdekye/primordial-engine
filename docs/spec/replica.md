@@ -624,7 +624,15 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance ahead of it. It keeps a state of its own
-    every second, the newest eight. A change at or above its frame is fed to it. A change below it waits for one
+    every second, the newest eight. A change at or above its frame is fed to it.
+  - **The cap** (2026-12-03, the finality stop at 9 ms a frame): the job reads no frame the live line hasn't stepped.
+    Its feed and its present stop at the replica's frame when that trails the present, so its swap's T is at or below
+    the live frame (a debug assertion checks every frame fed). A driver may withhold a change at or past the replica's
+    frame (the seam allows it: pe-app's coalescer drops one, as the live line steps those frames with it anyway).
+    Before the cap the job read up to the present; an entry landing in a frame it had read past a slow live line was
+    never reported, the copy lacked it, and every cut holding it was stranded at C1 for good (3 members, one dark
+    3-11 s, stepping at 9 ms a frame: two of three stranded, so no cut went final). Test [V]: `restore.rs`'s
+    `a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy`. A change below it waits for one
     follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
     state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)
   - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the
@@ -772,6 +780,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     passing hitch doesn't mark the whole job, and a restarted copy starts its samples afresh (@engine-architect's L1,
     L2). An absolute speed, not the gap's share: "shrank
     less than 20 % in 5 s" fires on a healthy copy with a long gap (any gap over 25 (r - 1) s; 120 s at 2.3x).
+  - **At the cap** (@engine-architect, @fable-reviewer, ruled by @coordinator-opus): the gap stays measured to the real
+    present, so a slow live line's lag still shows. A sample taken with the copy within a grid step of the cap (the
+    live frame, trailing the present) is never a stall, as the copy can go no faster than the live line there; it is
+    counted apart (`RerunCounts::catchup_capped`, S2 v1.21's `RerunStatus::capped`). Test [V]: `restore.rs`'s
+    `a_copy_held_at_a_trailing_live_line_is_capped_not_stalled`.
   - **Reported** (S2 v1.16, `Replica::rerun_status`): the running job's age and gap in live frames, whether it
     stalled, and the stalls so far. pe-app's status line says "Late actions: this machine is N s behind applying them
     and isn't catching up" while the reading is a stall (a "Behind by" line, about the shown world, wins), and counts `SimStats::rerun_stalls` and `rerun_age_max_ms`.

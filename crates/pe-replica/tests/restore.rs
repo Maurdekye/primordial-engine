@@ -1692,19 +1692,25 @@ fn a_cut_whose_folded_set_misses_its_heads_is_pending_and_counted() {
 /// A job whose first report is stale: parked at its base with nothing stepped, as a threaded job's thread publishes
 /// when it takes its first inbox before the live thread's feeds reach it (Tier 2's red lamp test, run 46434448756).
 /// A test job: its first report a stale parked one (`stale`), or its steps throttled (`throttle`: 2 frames a step
-/// call, 3 every eighth, against the 2 frames the live present moves per advance: ~1.06x real time).
+/// call, 3 every eighth, against the 2 frames the live present moves per advance: ~1.06x real time), or never parking
+/// for a swap (`no_swap`: no swap window), so it follows its present and, as the replica wants swaps, never ends.
 struct StaleFirst {
     job: Box<dyn pe_replica::rerun::Job>,
     stale: bool,
     throttle: Option<u64>,
+    no_swap: bool,
 }
 
 fn stale_first(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: true, throttle: None })
+    Box::new(StaleFirst { job, stale: true, throttle: None, no_swap: false })
 }
 
 fn throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: false, throttle: Some(0) })
+    Box::new(StaleFirst { job, stale: false, throttle: Some(0), no_swap: false })
+}
+
+fn never_swaps(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+    Box::new(StaleFirst { job, stale: false, throttle: None, no_swap: true })
 }
 
 impl pe_replica::rerun::Job for StaleFirst {
@@ -1754,7 +1760,7 @@ impl pe_replica::rerun::Job for StaleFirst {
         self.job.take_missed()
     }
     fn set_swap_within(&mut self, within: Option<u64>) {
-        self.job.set_swap_within(within);
+        self.job.set_swap_within(if self.no_swap { None } else { within });
     }
     fn set_swap_floor(&mut self, floor: Frame) {
         self.job.set_swap_floor(floor);
@@ -1762,6 +1768,33 @@ impl pe_replica::rerun::Job for StaleFirst {
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         self.job.take_swap()
     }
+}
+
+/// P5 at the cap (@engine-architect, @fable-reviewer; ruled by @coordinator-opus): a live line that steps 2 frames an
+/// advance while the present moves 3 trails the present further each advance, and the job, capped at the live frame
+/// (here it never parks for a swap), sits within a grid step of it. Its gap to the real present grows, but it can go
+/// no faster than the live line there: its samples are counted as capped, never as a stall, and the gap it reports is
+/// the real one, so the lag still shows. Before the cap's sample rule this counted a stall.
+#[test]
+fn a_copy_held_at_a_trailing_live_line_is_capped_not_stalled() {
+    let (live, mut s, late) = small_pit(1200, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15).with_job_wrapper(never_swaps);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    live.set_budget(Duration::from_millis(1));
+    let mut present = 160;
+    for _ in 0..200 {
+        present += 3;
+        live.advance(Frame(present), &mut s);
+    }
+    let (frame, copy) = (live.frame(), live.rerun_frame().expect("the job runs on"));
+    assert!(frame.0 < present && frame.0 - copy.0 <= K, "the copy at the cap: live {frame:?}, copy {copy:?}");
+    let status = live.rerun_status();
+    let job = status.job.expect("the job runs on");
+    assert!(job.gap >= present - frame.0 && !job.stalled, "the real gap, no stall: {job:?}");
+    assert_eq!(status.stalls, 0, "{status:?}");
+    assert!(status.capped >= 3, "{status:?}");
+    assert_eq!(live.reruns().catchup_capped, status.capped);
 }
 
 /// A stale parked report doesn't end a job: with swaps, a job ends only in its swap, so the late entry reaches the
