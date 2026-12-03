@@ -359,6 +359,9 @@ pub enum AgreeEvent {
     Unconfirmed {
         since: Frame,
     },
+    /// This member lacks committed cuts that every other member says it no longer keeps: it can't catch up in this
+    /// session, and nothing it plays from here becomes final (v0.1.3, the block-fetch cliff). Reported once.
+    CannotCatchUp,
     /// Below quorum past the one-minute bound: the sides became separate lines (provisional: v1, M3).
     LineDiverged {
         line: LineId,
@@ -498,6 +501,10 @@ pub struct AgreeStats {
     /// the later entries too; a count that keeps rising shows a hole no range fills. 0 from a source with no range
     /// refetch.
     pub range_answers_above: u64,
+    /// (S3 v1.28; M2 F1, @fable-reviewer's L3 on F1b.) This member's own frame signatures refused because their frame
+    /// is off the signature grid in force: the replica's grid is fixed at its start, so after a rate change it records
+    /// the old interval's frames and they are refused here. 0 from a source without frame signatures.
+    pub sig_own_off_grid: u64,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].

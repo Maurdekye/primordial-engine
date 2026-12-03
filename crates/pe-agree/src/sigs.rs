@@ -101,6 +101,8 @@ pub struct Sigs {
     boot: u32,
     signed: u32,
     events_dropped: u64,
+    /// Own signatures refused for a frame off the grid (`AgreeStats::sig_own_off_grid`).
+    own_off_grid: u64,
     /// On-demand signatures by (frame, digest): the root and revision signed, for reuse.
     on_demand: BTreeMap<(Frame, Hash), (Hash, u64)>,
 }
@@ -117,6 +119,7 @@ impl Sigs {
             boot: 0,
             signed: 0,
             events_dropped: 0,
+            own_off_grid: 0,
             on_demand: BTreeMap::new(),
         }
     }
@@ -154,6 +157,7 @@ impl Sigs {
     /// digest and root of its own, or the frame is off the grid. Kept and compared as any signature.
     pub fn own(&mut self, me: MemberKey, point: SigPoint) -> Option<u64> {
         if !self.on_grid(point.frame) {
+            self.own_off_grid += 1;
             return None;
         }
         let same =
@@ -165,6 +169,11 @@ impl Sigs {
         let revision = (u64::from(self.boot) << 32) | u64::from(self.signed);
         self.insert(me, point, revision);
         Some(revision)
+    }
+
+    /// Own signatures refused for a frame off the grid in force (L3: after a rate change, until the replica follows it).
+    pub fn own_off_grid(&self) -> u64 {
+        self.own_off_grid
     }
 
     /// (@api-eng's first call, for F5's donor) The revision to sign `point` under for one asker, off the grid or on

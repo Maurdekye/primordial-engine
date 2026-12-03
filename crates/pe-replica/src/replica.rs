@@ -378,23 +378,24 @@ const LIVE_KEPT: usize = 16;
 /// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
 const SIG_HEADS_KEPT: usize = 300;
 
-/// (M2 F1) [`ReplicaImpl::sig_counts`]: what kept a signature frame from being signed, counted (@fable-reviewer's M1,
-/// M2, M3 and L2 on F1b).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SigCounts {
-    /// Signature frames passed without a record: the state's heads couldn't be made absolute.
-    pub unrecorded: u64,
-    /// Records dropped because no root of their state can be had any more.
-    pub dropped: u64,
-    /// `root_of_set` answers refused because the state re-stepped didn't hold the set asked for.
-    pub wrong_set: u64,
-}
+/// (M2 F1) [`ReplicaImpl::sig_counts`], now S2's (v1.22).
+pub use pe_seams::SigCounts;
 
 /// (M2 F1) A signature frame's state: its absolute heads, and its root where a re-run's copy took it.
 #[derive(Clone, Debug)]
 struct SigState {
     heads: Vec<ChainHead>,
     root: Option<Hash>,
+    /// The heads' set digest, taken once when the record is made: `sig_points` compares every record's with what was
+    /// signed on each call (@fable-reviewer's F1c M2).
+    digest: Hash,
+}
+
+impl SigState {
+    fn new(heads: Vec<ChainHead>, root: Option<Hash>) -> SigState {
+        let digest = digest_of(&heads);
+        SigState { heads, root, digest }
+    }
 }
 
 /// (M2 F1) The set digest of `heads` ([`pe_seams::set_digest`]).
@@ -1824,7 +1825,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if f.0.is_multiple_of(self.sig_interval()) {
                 match self.absolute_heads(v) {
                     Some(heads) => {
-                        self.sig_heads.insert(*f, SigState { heads, root: Some(*root) });
+                        self.sig_heads.insert(*f, SigState::new(heads, Some(*root)));
                     }
                     // (@fable-reviewer's Low 1 on F1b's fixes) The old record there goes too: the floor's fill would
                     // pair its heads with this pass's root.
@@ -2971,7 +2972,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.sig_counts.unrecorded += 1;
             return;
         };
-        self.sig_heads.insert(at, SigState { heads, root });
+        self.sig_heads.insert(at, SigState::new(heads, root));
         self.trim_sig_heads();
     }
 
@@ -2995,7 +2996,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (M2 F1) The heads and set digest of the state recorded at signature frame `at` (@api-eng's second call for F5).
     pub fn heads_at(&self, at: Frame) -> Option<(&[ChainHead], Hash)> {
-        self.sig_heads.get(&at).map(|s| (s.heads.as_slice(), digest_of(&s.heads)))
+        self.sig_heads.get(&at).map(|s| (s.heads.as_slice(), s.digest))
     }
 
     /// (M2 F1) The frame signatures due, at most `max` of them, oldest first (design note 2.3). `window_low`: the
@@ -3022,7 +3023,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let n = self.sig_interval();
         let settled = |f: Frame| horizon.is_some_and(|h| f < h);
         let changed: BTreeSet<Frame> = (self.sig_heads.range(..window_low))
-            .filter(|(f, s)| self.sig_signed.get(f).is_some_and(|d| *d != digest_of(&s.heads)))
+            .filter(|(f, s)| self.sig_signed.get(f).is_some_and(|d| *d != s.digest))
             .map(|(f, _)| *f)
             .collect();
         let settled_changed: Vec<Frame> = changed.iter().copied().filter(|f| settled(*f)).collect();
@@ -3031,13 +3032,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // the others count as covered, so they don't come due one by one after.
             for f in settled_changed.iter().filter(|f| !f.0.is_multiple_of(10 * n)) {
                 if let Some(state) = self.sig_heads.get(f) {
-                    self.sig_signed.insert(*f, digest_of(&state.heads));
+                    self.sig_signed.insert(*f, state.digest);
                 }
             }
         }
         let changed: BTreeSet<Frame> = changed
             .into_iter()
-            .filter(|f| self.sig_signed.get(f) != self.sig_heads.get(f).map(|s| digest_of(&s.heads)).as_ref())
+            .filter(|f| self.sig_signed.get(f) != self.sig_heads.get(f).map(|s| &s.digest))
             .collect();
         let due: Vec<Frame> = (self.sig_heads.range(..window_low))
             .map(|(f, _)| *f)
@@ -3057,7 +3058,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 break;
             }
             let Some(state) = self.sig_heads.get(&f) else { continue };
-            let (heads, known) = (state.heads.clone(), state.root);
+            let (heads, known, digest) = (state.heads.clone(), state.root, state.digest);
             let root = match known {
                 Some(root) => root,
                 None if restepped => continue,
@@ -3083,7 +3084,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     }
                 }
             };
-            let digest = digest_of(&heads);
             self.sig_signed.insert(f, digest);
             out.push(SigPoint { frame: f, digest, root });
         }
@@ -3632,12 +3632,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // roots the cut from the keyframe saved here, kept until then (`Ring::owe`). A root's row write is a function
         // of the rows it is given, so a skipped one changes no later root. Scripts may read those `BodyState` rows
         // between cuts, so a scripted world keeps the root, as does a rung-1 replay, whose root at its cut is the point.
+        // (M2 F1c) Not at a signature frame: its record needs its own state's root, and the live root and the owed
+        // keyframe can both be gone before the floor reaches it when finality trails (a slow member's link: the floor
+        // 2.5 s behind, the 16 live roots and the ring's thinned keyframes newer), so the frame would go unsigned. One
+        // root each signature interval during a re-step.
         let owed = live
             && resimulated
             && self.config.skip_replay_roots
             && self.replay.is_none()
             && !self.world.scripted()
-            && self.is_cut_frame(next);
+            && self.is_cut_frame(next)
+            && !next.0.is_multiple_of(self.sig_interval());
         if owed {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
@@ -3649,8 +3654,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             [stage.root_rows, stage.root_write, stage.root_hash] = self.root_split;
             root
         });
-        // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state, unless it is
-        // owed (E3) or the state is a preview's (C4, a late pose's), which no cut's root may come from.
+        // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state (never owed, as
+        // above), unless the state is a preview's (C4, a late pose's), which no cut's root may come from.
         if live && next.0.is_multiple_of(self.sig_interval()) {
             let root = root.filter(|_| !self.preview_at_or_below(next));
             self.record_sig_heads(next, root);
@@ -5988,7 +5993,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // cut on the signature grid is the import's own state there.
         self.sig_heads.clear();
         if cut.at.frame.0.is_multiple_of(self.sig_interval()) {
-            self.sig_heads.insert(cut.at.frame, SigState { heads: cut.heads.clone(), root: Some(root) });
+            self.sig_heads.insert(cut.at.frame, SigState::new(cut.heads.clone(), Some(root)));
         }
         // (@engine-architect's L2) What it doesn't hold but is stamped at or past its frame, I step live after it.
         let (heads, j) = (&self.import_heads, cut.at.frame);
@@ -6064,6 +6069,16 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             under_way: self.rerun_late || !self.rerun_idle() || self.rerun_floor.is_some(),
             horizon_violations: self.horizon_violations,
         }
+    }
+
+    fn sig_points_due(&mut self, horizon: Option<Frame>, max: usize, source: &dyn EntrySource) -> Vec<SigPoint> {
+        // Below the floor (the newest final cut) and below a swap's frame no on-loop rollback goes.
+        let low = self.floor_frame().max(self.rerun_floor().unwrap_or(Frame(0)));
+        self.sig_points(low, horizon, max, source)
+    }
+
+    fn sig_counts(&self) -> SigCounts {
+        ReplicaImpl::sig_counts(self)
     }
 
     fn vote_holds(&self) -> Vec<Frame> {

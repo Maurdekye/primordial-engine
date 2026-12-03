@@ -2459,3 +2459,91 @@ fn a_set_root_between_a_vote_and_its_finalize_changes_nothing() {
     };
     assert_eq!(run(true), run(false));
 }
+
+/// (M2 F1c; @fable-reviewer's timing ask on F1b's fixes) What frame signatures cost a replica, measured, not asserted:
+/// a 200-ball pit for 10 s with four authors pushing, where each cut the pushes stamped in the 8 frames below its last
+/// two arrive late, so the live history rolls back through the signature frame below and re-steps it, taking its root
+/// there (a re-step owes no root at a signature frame). Cuts finalize two cuts behind. The same run with no
+/// signature frame in it is the baseline; after a warm-up run, each runs twice, alternating. Prints the whole run's
+/// time and finalize's, and the time per signature point. Run in release: `cargo test -p pe-replica --release --test restore measure_frame_signature_costs --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement (release)"]
+fn measure_frame_signature_costs() {
+    const TO: u64 = 600;
+    let run = |sig_every: u64| {
+        let keys = keys();
+        let session = Session {
+            seed: 11,
+            origin: Pos::ORIGIN,
+            preset: Preset::BallPit { balls: 200 },
+            line: LINE,
+            rate: pe_seams::SimRate::DEFAULT,
+            gravity: pe_world::GRAVITY,
+            agree: b"pe-agree's settings".to_vec(),
+            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        };
+        let world = m1_session(&session, BlobStore::default()).expect("the pit");
+        let (all, _) = pushes_holding(&world, TO + 16, None);
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        config.sig_every = sig_every;
+        let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        let mut s = Source::default();
+        let mut pending: Vec<SignedEntry> = all.entries.values().flatten().cloned().collect();
+        pending.sort_by_key(|e| e.entry.stamp);
+        let mut next = 0;
+        let mut add_below = |s: &mut Source, below: u64| {
+            while next < pending.len() && pending[next].entry.stamp.0 < below {
+                s.add(pending[next].clone());
+                next += 1;
+            }
+        };
+        let (mut fin_ns, mut sig_ns, mut points, mut rollbacks) = (0u128, 0u128, 0usize, 0usize);
+        let mut voted = std::collections::VecDeque::new();
+        let start = Instant::now();
+        for (height, f) in (K..=TO).step_by(K as usize).enumerate() {
+            add_below(&mut s, f.saturating_sub(10));
+            live.advance(Frame(f - 2), &mut s);
+            add_below(&mut s, f);
+            if live.advance(Frame(f), &mut s).rolled_back_to.is_some() {
+                rollbacks += 1;
+            }
+            let cut = cut_at(&s, height as u64 + 1, f);
+            let root = live.root_at_cut(&cut, &mut s).expect("a root");
+            voted.push_back(FinalCut { cut, root, voters: vec![] });
+            if voted.len() > 2 {
+                let fc = voted.pop_front().expect("one");
+                let t = Instant::now();
+                assert_eq!(live.finalize(&fc, &mut s), Finalized::Agreed);
+                fin_ns += t.elapsed().as_nanos();
+                let t = Instant::now();
+                let p = live.sig_points(live.floor_frame(), None, 1, &s);
+                sig_ns += t.elapsed().as_nanos();
+                points += p.len();
+            }
+        }
+        let total = start.elapsed();
+        (total, fin_ns, sig_ns, points, rollbacks, live.sig_counts())
+    };
+    // A warm-up run first (the first run of the process is the slowest), then each variant twice, alternating.
+    let _ = run(1_000_000);
+    let rows = [
+        ("no signatures, a", run(1_000_000)),
+        ("sig_every 120, a", run(120)),
+        ("no signatures, b", run(1_000_000)),
+        ("sig_every 120, b", run(120)),
+    ];
+    let signed = rows[1].1;
+    for (label, (total, fin, sig, points, rollbacks, counts)) in rows {
+        println!(
+            "MEASURED frame_signature_costs {label}: 200 balls, {TO} frames, {rollbacks} rollbacks: whole run {:.1} ms, \
+             finalize {:.2} ms, sig_points {:.2} ms for {points} points ({:.3} ms each), counts {counts:?}",
+            total.as_secs_f64() * 1e3,
+            fin as f64 / 1e6,
+            sig as f64 / 1e6,
+            if points > 0 { sig as f64 / 1e6 / points as f64 } else { 0.0 },
+        );
+    }
+    assert!(signed.3 > 0, "frames were signed");
+}

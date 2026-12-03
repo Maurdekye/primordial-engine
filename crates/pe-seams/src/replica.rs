@@ -43,6 +43,7 @@ use bytes::Bytes;
 
 use crate::agree::{Cut, CutRef, FinalCut, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
+use crate::frames::{SigCounts, SigPoint};
 use crate::ids::{EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
@@ -853,6 +854,23 @@ pub trait Replica: Send {
     /// only whether this machine may vote: activation stays at the row's frame. Empty by default (@coordinator-opus; S2 v1.7).
     fn vote_holds(&self) -> Vec<Frame> {
         Vec::new()
+    }
+
+    /// (S2 v1.22; M2 F1, @fable-reviewer's design note 2.3) The frame signatures due, at most `max`, oldest first:
+    /// this machine's own state at signature frames that no rollback can change any more (below its rollback floor,
+    /// which while the vote runs is its newest final cut), each with the set digest of the entries it applied and its
+    /// root. `horizon`: the source's h, below which a frame is settled (rule 3). What is returned counts as signed;
+    /// the driver passes each to [`crate::Agreement::sign_frame`]. Empty by default (a replica without signatures).
+    fn sig_points_due(&mut self, horizon: Option<Frame>, max: usize, source: &dyn EntrySource) -> Vec<SigPoint> {
+        let _ = (horizon, max, source);
+        Vec::new()
+    }
+
+    /// (S2 v1.22; M2 F1) What kept this machine's own signature frames from being signed, counted since its start:
+    /// frames passed without a record, records dropped for a root that can't be had, set roots refused. 0 in an
+    /// ordinary session; pe-app reports them. Default: none (a replica without signatures).
+    fn sig_counts(&self) -> SigCounts {
+        SigCounts::default()
     }
 
     /// (S2 v1.16, v0.1.3 P5) This machine's late-entry re-runs (replica.md, P5): the running job's progress, if one

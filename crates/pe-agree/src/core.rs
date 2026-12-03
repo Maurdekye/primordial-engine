@@ -171,6 +171,31 @@ pub enum Msg {
     Fetch(BlockId),
     /// A self-test report.
     Report(Report),
+    /// Ask one holder for the committed blocks after `after`, which is at `height`: oldest first, up to
+    /// [`RANGE_BYTES`] (the block-fetch cliff, v0.1.3). A member behind asks from its committed block, then from the
+    /// last block it took in.
+    FetchAfter {
+        after: BlockId,
+        height: u64,
+    },
+    /// The answer: the holder's committed blocks after `after`, oldest first. Empty when the asker is level with or
+    /// ahead of the holder, or `after` isn't on the holder's committed chain.
+    Blocks {
+        after: BlockId,
+        chain: Vec<Proposal>,
+    },
+    /// `after` is older than anything the holder keeps.
+    NotKept {
+        after: BlockId,
+    },
+}
+
+impl Msg {
+    /// A message another member may forward from its origin (scale fix 5.1): a proposal, vote, timeout or report.
+    /// Fetches and their answers go between two members only.
+    pub fn forwardable(&self) -> bool {
+        matches!(self, Msg::Propose(_) | Msg::Vote(_) | Msg::Timeout(_) | Msg::Report(_))
+    }
 }
 
 /// Why a message was refused.
@@ -221,6 +246,9 @@ pub enum CoreEvent {
         member: MemberKey,
         cut: CutRef,
     },
+    /// Every other member said it no longer keeps the blocks this member lacks: it can't catch up in this session.
+    /// Reported once.
+    CannotCatchUp,
 }
 
 /// Where a message goes.
@@ -390,6 +418,110 @@ const REFETCH_FIRST_NS: i64 = 1_000_000_000;
 const REFETCH_MAX_NS: i64 = 8_000_000_000;
 /// At most this many gaps asked for again per re-send.
 const REFETCH_GAPS: usize = 4;
+/// What one requester may be sent in ranged answers per second, in encoded bytes: four full answers. An honest
+/// member asks once per answer or per back-off; a member asking every tick gets no more than this (@world-chunks' M2,
+/// @fable-reviewer's M3).
+pub const RANGE_SERVE_BYTES_PER_S: usize = 4 * RANGE_BYTES;
+
+/// Ranged answers sent per requester in the current second ([`RANGE_SERVE_BYTES_PER_S`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ServeBudget(BTreeMap<MemberKey, (i64, usize)>);
+
+impl ServeBudget {
+    /// How many bytes `who` may be sent at `now_ns`: any answer while nothing is counted this second, else what is
+    /// left. A holder checks it before it copies a range (@fable-reviewer's nit), so a flood of asks costs no copies.
+    pub(crate) fn room(&self, who: MemberKey, now_ns: i64) -> usize {
+        match self.0.get(&who) {
+            Some(&(start, used)) if used > 0 && now_ns.saturating_sub(start) < 1_000_000_000 => {
+                RANGE_SERVE_BYTES_PER_S.saturating_sub(used)
+            }
+            _ => usize::MAX,
+        }
+    }
+
+    /// Whether `who` may be sent `bytes` more at `now_ns`; if so, they are counted.
+    pub(crate) fn allow(&mut self, who: MemberKey, bytes: usize, now_ns: i64) -> bool {
+        let (start, used) = self.0.entry(who).or_insert((now_ns, 0));
+        if now_ns.saturating_sub(*start) >= 1_000_000_000 {
+            (*start, *used) = (now_ns, 0);
+        }
+        if *used > 0 && *used + bytes > RANGE_SERVE_BYTES_PER_S {
+            return false;
+        }
+        *used += bytes;
+        true
+    }
+}
+
+/// A ranged answer's budget, in encoded bytes (at least one block): about 85 blocks at n = 3, 68 at n = 4. Each answer
+/// reaches the node as one burst of finals to judge (measured: 338 finals in one step took 0.37 s at 256 KiB), and at a
+/// 0.6 s round trip it still fetches over 100 blocks a second against the 10 made.
+pub const RANGE_BYTES: usize = 64 << 10;
+/// The committed bodies a holder keeps to serve members catching up, in encoded bytes: about 1-2 h at 10 blocks a second
+/// at n = 3-8 (@world-chunks' sizes, 764-1,655 B a proposal). Far past `keep_s`.
+pub const BODY_BYTES: usize = 64 << 20;
+
+/// A member's ranged catch-up (the block-fetch cliff, v0.1.3): which block it asks from, of which holder, and when.
+#[derive(Clone, Debug)]
+struct CatchUp {
+    /// Ask for the committed blocks after this one (id, height): the committed block, or the last block taken in.
+    from: (BlockId, u64),
+    /// The holder asked, one at a time.
+    holder: MemberKey,
+    /// When to ask (again), and the back-off, as `refetch_step`'s.
+    due: HostTime,
+    backoff: i64,
+    /// The holders that said they keep nothing as old as the committed block, since the last progress.
+    not_kept: BTreeSet<MemberKey>,
+}
+
+/// A holder's answer to `FetchAfter { after, height }` from committed bodies kept in commit order (`order`: id, height,
+/// encoded bytes; `bodies` by id), its committed block being `committed` (@world-chunks' rules, @fable-reviewer's
+/// "not on my chain"). Shared by the current core and the node's ended epochs. `None` when the blocks to send come to
+/// more than `room` (the requester's serve budget left): the range is sized from the kept sizes before any is copied.
+pub(crate) fn range_from(
+    order: &VecDeque<(BlockId, u64, usize)>,
+    bodies: &BTreeMap<BlockId, Proposal>,
+    committed: (BlockId, u64),
+    after: BlockId,
+    height: u64,
+    room: usize,
+) -> Option<(Msg, usize)> {
+    let empty = Some((Msg::Blocks { after, chain: Vec::new() }, 0));
+    // Level with this holder, or ahead of it: nothing to give, and no sign the asker can't catch up.
+    if after == committed.0 || height >= committed.1 {
+        return empty;
+    }
+    let Some(&(first, lo, _)) = order.front() else { return Some((Msg::NotKept { after }, 0)) };
+    let start = if height + 1 == lo && bodies.get(&first).is_some_and(|p| p.block.parent == after) {
+        // The block just below the first body kept (an epoch's genesis, when nothing was dropped yet).
+        0
+    } else if height < lo {
+        return Some((Msg::NotKept { after }, 0));
+    } else {
+        let i = (height - lo) as usize;
+        // Not on this holder's committed chain (the asker's last block taken in is only certified): no fault.
+        if order.get(i).is_none_or(|(id, h, _)| *id != after || *h != height) {
+            return empty;
+        }
+        i + 1
+    };
+    // At least two blocks when there are two: the asker feeds all but the last (@fable-reviewer's Low). Sized first,
+    // from the kept sizes, then copied only if the budget allows it.
+    let (mut count, mut bytes) = (0, 0);
+    for (id, _, b) in order.iter().skip(start) {
+        if (count >= 2 && bytes + b > RANGE_BYTES) || !bodies.contains_key(id) {
+            break;
+        }
+        bytes += b;
+        count += 1;
+    }
+    if bytes > room {
+        return None;
+    }
+    let chain = order.iter().skip(start).take(count).filter_map(|(id, _, _)| bodies.get(id).cloned()).collect();
+    Some((Msg::Blocks { after, chain }, bytes))
+}
 
 /// The re-send timer, given its state (the lowest gap it is timing, when it is next due, its back-off), the lowest gap
 /// now open and the time: the next state, and whether to send now. The first re-send comes 1 s after a gap is seen,
@@ -533,6 +665,19 @@ pub struct Core {
     history_order: VecDeque<BlockId>,
     /// The proposals of the same recently committed blocks, served to a member that fetches them to catch up.
     history_bodies: BTreeMap<BlockId, Proposal>,
+    /// The committed bodies held, in commit order: (id, height, encoded bytes), capped at [`BODY_BYTES`] in all.
+    body_order: VecDeque<(BlockId, u64, usize)>,
+    body_bytes: usize,
+    /// [`BODY_BYTES`], lowered in tests.
+    body_cap: usize,
+    catch_up: Option<CatchUp>,
+    /// This member was told it can't catch up (`CoreEvent::CannotCatchUp`): once per session.
+    catch_up_told: bool,
+    range_served: ServeBudget,
+    /// Orphans whose parent just arrived, taken in one by one (see `on_proposal`).
+    adopting: Vec<Proposal>,
+    adopting_now: bool,
+    ranges_taken: u64,
     /// Self-test verdicts per split cut and member (S3 v1.3).
     verdicts: BTreeMap<CutRef, BTreeMap<MemberKey, Verdict>>,
 
@@ -639,6 +784,15 @@ impl Core {
             history: BTreeMap::new(),
             history_order: VecDeque::new(),
             history_bodies: BTreeMap::new(),
+            body_order: VecDeque::new(),
+            body_bytes: 0,
+            body_cap: BODY_BYTES,
+            catch_up: None,
+            catch_up_told: false,
+            range_served: ServeBudget::default(),
+            adopting: Vec::new(),
+            adopting_now: false,
+            ranges_taken: 0,
             verdicts: BTreeMap::new(),
             out: Vec::new(),
             events: Vec::new(),
@@ -718,6 +872,11 @@ impl Core {
     }
 
     /// How many fetches were sent again because a missing block stayed missing past the back-off.
+    /// Ranged answers taken in (the block-fetch cliff's catch-up).
+    pub fn ranges_taken(&self) -> u64 {
+        self.ranges_taken
+    }
+
     pub fn refetches(&self) -> u64 {
         self.refetches
     }
@@ -813,12 +972,6 @@ impl Core {
             level = next;
         }
         None
-    }
-
-    /// The proposals of the recently committed blocks (at most [`HEADER_HISTORY`]), which this member serves to
-    /// fetches: kept past the epoch's end to serve a member that missed its reconfiguring cut (agreement.md 8).
-    pub fn committed_proposals(&self) -> Vec<Proposal> {
-        self.history_order.iter().filter_map(|id| self.history_bodies.get(id).cloned()).collect()
     }
 
     /// Take in an epoch certificate (agreement.md 8: a member that missed its epoch's reconfiguring cut E): each
@@ -990,6 +1143,7 @@ impl Core {
     fn refetch_due(&mut self, now: HostTime) {
         if self.commit_target.is_none() && self.orphans.is_empty() {
             self.refetch = None;
+            self.catch_up = None;
             return;
         }
         // Every tick follows the lowest gap; the rest only when a re-send is due (@coordinator-opus).
@@ -997,8 +1151,10 @@ impl Core {
         let mut memo = HashMap::new();
         let Some(first) = self.first_gap_in(&parents, &mut memo) else {
             self.refetch = None;
+            self.catch_up = None;
             return;
         };
+        self.catch_up_due(now);
         let (next, send) = refetch_step(self.refetch, first, now);
         self.refetch = Some(next);
         if send {
@@ -1008,6 +1164,210 @@ impl Core {
                 self.refetches += 1;
             }
         }
+    }
+
+    // ---- the ranged catch-up (the block-fetch cliff, v0.1.3) ----
+
+    /// Keep a committed body for fetches and ranged answers, the oldest dropped past [`BODY_BYTES`].
+    fn keep_body(&mut self, id: BlockId, p: Proposal) {
+        let height = p.block.height();
+        debug_assert!(
+            self.body_order.back().is_none_or(|(_, h, _)| *h + 1 == height),
+            "committed bodies kept at consecutive heights (range_from indexes by height)"
+        );
+        let bytes = crate::codec::proposal_len(&p);
+        if self.history_bodies.insert(id, p).is_none() {
+            self.body_order.push_back((id, height, bytes));
+            self.body_bytes += bytes;
+        }
+        while self.body_bytes > self.body_cap && self.body_order.len() > 1 {
+            if let Some((old, _, b)) = self.body_order.pop_front() {
+                self.history_bodies.remove(&old);
+                self.body_bytes -= b;
+            }
+        }
+    }
+
+    /// A holder's answer to `FetchAfter { after, height }`, from its committed bodies (@world-chunks' rules).
+    fn range_after(&self, after: BlockId, height: u64, room: usize) -> Option<(Msg, usize)> {
+        range_from(&self.body_order, &self.history_bodies, (self.committed, self.committed_height), after, height, room)
+    }
+
+    /// The committed bodies kept, in commit order, with their encoded sizes: an ended epoch's, kept by the node to serve
+    /// members still catching up to its end.
+    pub fn committed_bodies(&self) -> Vec<(Proposal, usize)> {
+        self.body_order.iter().filter_map(|(id, _, b)| self.history_bodies.get(id).map(|p| (p.clone(), *b))).collect()
+    }
+
+    /// The encoded bytes of the committed bodies kept.
+    pub fn body_bytes(&self) -> usize {
+        self.body_bytes
+    }
+
+    /// The other members, in key order: the holders a catch-up asks in turn.
+    fn next_holder(&self, after: Option<MemberKey>) -> Option<MemberKey> {
+        let others: Vec<MemberKey> = self.cfg.members.iter().copied().filter(|k| *k != self.me).collect();
+        let i = after.and_then(|a| others.iter().position(|k| *k == a)).map_or(0, |i| i + 1);
+        others.get(i % others.len().max(1)).copied()
+    }
+
+    /// While a gap stays open: ask one holder for the committed blocks after the catch-up's block, on
+    /// `refetch_step`'s back-off (1 s, doubling to 8 s), the next holder each time it goes unanswered.
+    fn catch_up_due(&mut self, now: HostTime) {
+        let cu = match self.catch_up.take() {
+            Some(cu) => cu,
+            None => {
+                // The last holder in key order, so that the first ask (which moves on) goes to the first.
+                let Some(holder) = self.cfg.members.iter().rev().copied().find(|k| *k != self.me) else { return };
+                CatchUp {
+                    from: (self.committed, self.committed_height),
+                    holder,
+                    due: now.plus_nanos(REFETCH_FIRST_NS),
+                    backoff: REFETCH_FIRST_NS,
+                    not_kept: BTreeSet::new(),
+                }
+            }
+        };
+        let mut cu = cu;
+        if now >= cu.due {
+            // The last ask went unanswered (or was answered with nothing): the next holder.
+            if let Some(h) = self.next_holder(Some(cu.holder)) {
+                cu.holder = h;
+            }
+            self.ask_range(&mut cu, now);
+        }
+        self.catch_up = Some(cu);
+    }
+
+    fn ask_range(&mut self, cu: &mut CatchUp, now: HostTime) {
+        let (after, height) = cu.from;
+        self.out.push((To::One(cu.holder), Msg::FetchAfter { after, height }));
+        cu.due = now.plus_nanos(cu.backoff);
+        cu.backoff = (cu.backoff * 2).min(REFETCH_MAX_NS);
+    }
+
+    /// A ranged answer. Taken in only from the holder asked, for the block asked from, and only whole: the chain must
+    /// start on that block and link, and each block but the last must be certified by the next one's `parent_qc`. Each
+    /// is then fed in oldest first as a fetched block (as [`Core::adopt`] does), all but the last, which nothing in the
+    /// answer certifies; its `parent_qc` certifies the one before it. The next ask starts from the last block fed.
+    fn take_range(
+        &mut self,
+        from: MemberKey,
+        after: BlockId,
+        chain: Vec<Proposal>,
+        now: HostTime,
+        verifier: &dyn Verifier,
+    ) -> Result<(), CoreFault> {
+        let Some(mut cu) = self.catch_up.take() else { return Ok(()) };
+        if from != cu.holder || after != cu.from.0 {
+            self.catch_up = Some(cu);
+            return Ok(());
+        }
+        let fed = match self.check_range(after, cu.from.1, &chain, verifier) {
+            Ok(()) if chain.len() >= 2 => chain.len() - 1,
+            Ok(()) => 0,
+            Err(f) => {
+                // Refused whole: nothing taken in. The next holder, on the back-off.
+                self.catch_up = Some(cu);
+                return Err(f);
+            }
+        };
+        if fed == 0 {
+            // Level with this holder, ahead of it, or off its chain: from the committed block, at the next holder.
+            cu.from = (self.committed, self.committed_height);
+            self.catch_up = Some(cu);
+            return Ok(());
+        }
+        self.ranges_taken += 1;
+        let last = &chain[fed - 1];
+        let next_from = (last.block.id(), last.block.height());
+        let top_qc = chain[fed].parent_qc.clone();
+        for p in chain.into_iter().take(fed) {
+            let id = p.block.id();
+            if !self.blocks.contains_key(&id) {
+                self.requested.insert(id);
+            }
+            if let Err(f) = self.on_proposal(p, now, verifier) {
+                self.catch_up = Some(cu);
+                return Err(f);
+            }
+        }
+        self.note_qc(&top_qc, now);
+        if self.commit_target.is_some() {
+            self.advance_commit();
+        }
+        // Progress: ask on at once, from the last block fed, of the same holder.
+        if next_from.1 > cu.from.1 {
+            cu.not_kept.clear();
+            cu.backoff = REFETCH_FIRST_NS;
+        }
+        cu.from = next_from;
+        self.ask_range(&mut cu, now);
+        self.catch_up = Some(cu);
+        Ok(())
+    }
+
+    /// A ranged answer's chain starts on `after` (at `height`), links at consecutive heights, and each block but the last is certified by the next one's
+    /// `parent_qc` and signed by its proposer, a member, on this line.
+    fn check_range(
+        &self,
+        after: BlockId,
+        height: u64,
+        chain: &[Proposal],
+        verifier: &dyn Verifier,
+    ) -> Result<(), CoreFault> {
+        let (mut parent, mut h) = (after, height);
+        for (i, p) in chain.iter().enumerate() {
+            let b = &p.block;
+            if b.parent != parent
+                || b.height() != h + 1
+                || p.parent_qc.block != b.parent
+                || b.view <= p.parent_qc.view
+                || b.cut.at.line != self.cfg.line
+            {
+                return Err(CoreFault::BadBlock);
+            }
+            h = b.height();
+            let id = b.id();
+            if i + 1 < chain.len() {
+                if !self.is_member(&b.proposer) {
+                    return Err(CoreFault::NotMember);
+                }
+                if !verifier.verify(&b.proposer, &propose_bytes(self.domain(), id), &p.sig) {
+                    return Err(CoreFault::BadSignature);
+                }
+                self.check_qc(&chain[i + 1].parent_qc, verifier)?;
+                if let Some(tc) = &p.tc {
+                    if tc.view.checked_add(1) != Some(b.view) {
+                        return Err(CoreFault::BadBlock);
+                    }
+                    self.check_tc(tc, verifier)?;
+                }
+            }
+            parent = id;
+        }
+        Ok(())
+    }
+
+    /// A holder keeps nothing as old as the block asked from. Once every other member has said so, this member can't
+    /// catch up in this session (reported once). Empty answers never count.
+    fn not_kept(&mut self, from: MemberKey, after: BlockId) {
+        let Some(mut cu) = self.catch_up.take() else { return };
+        if from == cu.holder && after == cu.from.0 {
+            // Only an ask from the committed block counts: a block taken in but not committed may simply be off this
+            // holder's chain (@fable-reviewer's Low).
+            if cu.from.0 == self.committed {
+                cu.not_kept.insert(from);
+                let others = self.cfg.members.iter().filter(|k| **k != self.me).count();
+                if !self.catch_up_told && cu.not_kept.len() >= others {
+                    self.catch_up_told = true;
+                    self.events.push(CoreEvent::CannotCatchUp);
+                }
+            } else {
+                cu.from = (self.committed, self.committed_height);
+            }
+        }
+        self.catch_up = Some(cu);
     }
 
     pub fn block(&self, id: &BlockId) -> Option<&Block> {
@@ -1347,16 +1707,15 @@ impl Core {
             }
             if let Some(h) = self.hdr(&id) {
                 self.history.insert(id, h);
-                if let Some(s) = self.blocks.get(&id) {
-                    self.history_bodies.insert(id, s.proposal.clone());
-                }
                 self.history_order.push_back(id);
                 while self.history_order.len() > HEADER_HISTORY {
                     if let Some(old) = self.history_order.pop_front() {
                         self.history.remove(&old);
-                        self.history_bodies.remove(&old);
                     }
                 }
+            }
+            if let Some(s) = self.blocks.get(&id) {
+                self.keep_body(id, s.proposal.clone());
             }
             self.events.push(CoreEvent::Final { block, qc });
         }
@@ -1430,6 +1789,19 @@ impl Core {
                 if let Some(p) = p {
                     self.out.push((To::One(from), Msg::Propose(p.clone())));
                 }
+                Ok(())
+            }
+            Msg::FetchAfter { after, height } => {
+                if let Some((answer, bytes)) = self.range_after(after, height, self.range_served.room(from, now.0))
+                    && self.range_served.allow(from, bytes, now.0)
+                {
+                    self.out.push((To::One(from), answer));
+                }
+                Ok(())
+            }
+            Msg::Blocks { after, chain } => self.take_range(from, after, chain, now, verifier),
+            Msg::NotKept { after } => {
+                self.not_kept(from, after);
                 Ok(())
             }
             Msg::Report(r) => {
@@ -1577,6 +1949,11 @@ impl Core {
         if let Some(tc) = tc {
             self.note_tc(tc, now);
         }
+        // A block at or below the committed height is history: neither kept nor a reason to fetch its parent, or one
+        // old proposal delivered again would walk fetches down the whole kept history (@fable-reviewer's M1).
+        if b.height() <= self.committed_height {
+            return Ok(());
+        }
         let Some(parent) = self.block(&b.parent).cloned() else {
             if wanted {
                 // A block this member fetched, whose parent it lacks too: keep it, still marked as fetched, so the
@@ -1616,14 +1993,22 @@ impl Core {
         self.events.push(CoreEvent::Proposed { block: id, proposer: b.proposer });
         // Its parent is certified by the proposal itself.
         self.certs.entry(b.parent).or_insert(pqc);
-        // Orphans waiting for this block, and commits that waited for it.
+        // Orphans waiting for this block, and commits that waited for it. Taken in from a work list, not by recursion:
+        // a gap filled under a long chain of orphans would otherwise recurse once per block (@fable-reviewer).
         let waiting: Vec<(u64, MemberKey)> =
             self.orphans.iter().filter(|(_, o)| o.block.parent == id).map(|(k, _)| *k).collect();
         for k in waiting {
             if let Some(o) = self.orphans.remove(&k) {
                 self.orphans_adopted += 1;
+                self.adopting.push(o);
+            }
+        }
+        if !self.adopting_now {
+            self.adopting_now = true;
+            while let Some(o) = self.adopting.pop() {
                 let _ = self.on_proposal(o, now, verifier);
             }
+            self.adopting_now = false;
         }
         // Votes that came before the block.
         let early: Vec<MemberKey> =
@@ -1935,6 +2320,41 @@ impl Core {
     /// The cut reference of a stored block.
     pub fn cut_ref(&self, id: &BlockId) -> Option<CutRef> {
         self.block(id).map(|b| b.cut.at)
+    }
+}
+
+#[cfg(test)]
+impl Core {
+    /// The committed block and its height.
+    pub(crate) fn committed_ref(&self) -> (BlockId, u64) {
+        (self.committed, self.committed_height)
+    }
+
+    /// Keep at most `bytes` of committed bodies, as if [`BODY_BYTES`] were that.
+    pub(crate) fn set_body_cap(&mut self, bytes: usize) {
+        self.body_cap = bytes;
+    }
+
+    /// A committed body this member keeps, by height.
+    pub(crate) fn kept_body(&self, height: u64) -> Option<Proposal> {
+        let (id, _, _) = self.body_order.iter().find(|(_, h, _)| *h == height)?;
+        self.history_bodies.get(id).cloned()
+    }
+
+    /// What this member answers to `FetchAfter { after, height }`.
+    pub(crate) fn answer_range(&self, after: BlockId, height: u64) -> Msg {
+        self.range_after(after, height, usize::MAX).expect("no budget").0
+    }
+
+    /// As if this member had just asked `holder` for the committed blocks after `after`.
+    pub(crate) fn expect_range(&mut self, holder: MemberKey, after: BlockId, height: u64) {
+        self.catch_up = Some(CatchUp {
+            from: (after, height),
+            holder,
+            due: HostTime(i64::MAX),
+            backoff: REFETCH_FIRST_NS,
+            not_kept: BTreeSet::new(),
+        });
     }
 }
 

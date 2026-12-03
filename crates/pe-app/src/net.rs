@@ -363,6 +363,14 @@ pub fn end_spills() {
     }
 }
 
+/// (M2 F1) Every agreement node this machine runs in a session, opened or joined: the frame signatures' start counter
+/// (`boot`, [`sig_boot`]) set, then the spill. A join goes through here as an opening does, so a restarted member that
+/// rejoins never signs under start 0 again (@neon-reviewer's H1 on F1c).
+fn session_node(mut node: Node, boot: u32) -> Node {
+    node.set_sig_boot(boot);
+    with_spill(node)
+}
+
 /// `node` with a spill in a new folder of its own under the spill root, if the app named one; a spill that can't
 /// start is reported and left out (the session runs on without it). Entries waiting for their author's budget go to
 /// disk in the same folder past memory (v0.1.3 P2-2, `pe_agree::defer_store`); the node drops that store before the
@@ -406,6 +414,72 @@ pub fn default_identity_path() -> io::Result<PathBuf> {
     };
     dir.map(|d| d.join("identity.seed")).ok_or_else(|| {
         io::Error::other("no per-user data folder (LOCALAPPDATA, HOME or XDG_DATA_HOME): pass --identity")
+    })
+}
+
+/// (M2 F1) The file this machine's frame-signature start counter is kept in, beside its identity file: set once by main.
+static SIG_BOOT_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// (M2 F1) Keep the frame signatures' start counter beside the identity file at `identity` (`<identity>.sigboot`).
+pub fn set_sig_boot_file(identity: &Path) {
+    let mut name = identity.as_os_str().to_owned();
+    name.push(".sigboot");
+    let _ = SIG_BOOT_FILE.set(PathBuf::from(name));
+}
+
+/// (M2 F1, design note 2.3, engine-architect's L5) The next start counter for this machine's frame-signature
+/// revisions: the stored one plus one, written back durably before it is used (a new file, synced, renamed over the
+/// old, and on Unix the folder synced too), so a restart never signs two roots under one revision. A missing file
+/// counts as 0. A damaged one (not a count) is replaced by a start that can't have been used: the wall clock's seconds
+/// since 1970, which is far above any count of starts, and every later start counts on from it (@fable-reviewer's
+/// F1c Low). An error is returned only where the file can't be read or written.
+pub fn next_sig_boot(path: &Path) -> io::Result<u32> {
+    let next = match std::fs::read_to_string(path) {
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(old) => old.checked_add(1).ok_or_else(|| io::Error::other("the start counter is exhausted"))?,
+            Err(_) => {
+                // The fallback is above any value the file could have held: a count bumped once per start stays far
+                // below the clock's seconds since 1970 (about 1.8e9 in 2027), and an earlier fallback was an older
+                // clock reading, which the clock has passed by more than the starts made since, unless a machine
+                // restarts more than once a second or its clock goes back. Reported in the log, never silent
+                // (@engine-architect's conditions).
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let fresh = u32::try_from(now).unwrap_or(u32::MAX - 1).max(1);
+                crate::out!(
+                    "frame signatures: the start counter {} was damaged; starting again from {fresh} (the clock's seconds), which no earlier start used",
+                    path.display()
+                );
+                fresh
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 1,
+        Err(e) => return Err(e),
+    };
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, format!("{next}\n").as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    // On Unix a rename is durable only once its folder is synced: without it a power loss just after the start can
+    // bring the old count back.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?.sync_all()?;
+    }
+    Ok(next)
+}
+
+/// (M2 F1) This start's counter for a new node, from [`set_sig_boot_file`]'s file; 0 without one (tests, local play).
+/// A file that can't be read or written signs under start 0, said once.
+fn sig_boot() -> u32 {
+    let Some(path) = SIG_BOOT_FILE.get() else { return 0 };
+    next_sig_boot(path).unwrap_or_else(|e| {
+        crate::out!("frame signatures: the start counter {}: {e}; signing under start 0", path.display());
+        0
     })
 }
 
@@ -1195,7 +1269,7 @@ impl Endpoint {
             Box::new(StrictVerifier),
             (self.host)(),
         ) {
-            Ok(node) => with_spill(node),
+            Ok(node) => session_node(node, sig_boot()),
             Err(e) => return self.fail(NetError::Join(format!("{e:?}"))),
         };
         let Some(e) = pe_agree::codec::decode_start(&start).ok().and_then(|s| s.e().cloned()) else {
@@ -1308,12 +1382,10 @@ impl Endpoint {
             return self.fail(NetError::Genesis(GenesisError::Agree { record: agree, mine }));
         }
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
-        let node = with_spill(Node::new(
-            cfg,
-            Box::new(Identity::from_seed(&self.seed)),
-            Box::new(StrictVerifier),
-            (self.host)(),
-        ));
+        let node = session_node(
+            Node::new(cfg, Box::new(Identity::from_seed(&self.seed)), Box::new(StrictVerifier), (self.host)()),
+            sig_boot(),
+        );
         let welcome = self.welcome.take().ok_or_else(|| NetError::Core("no welcome".into()))?;
         Ok(Session {
             me: self.me,
@@ -3471,6 +3543,46 @@ B's console {notices_b:?}",
         std::fs::write(&path, "not a seed").unwrap();
         assert!(identity_seed(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // M2 F1 (design note 2.3, engine-architect's L5): the frame signatures' start counter rises at each start and
+    // survives it, so a restarted member never reuses a revision.
+    #[test]
+    fn the_signature_start_counter_rises_at_each_start() {
+        let dir = std::env::temp_dir().join(format!("pe-app-sigboot-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity.seed.sigboot");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(next_sig_boot(&path).unwrap(), 1, "a first start");
+        assert_eq!(next_sig_boot(&path).unwrap(), 2, "a restart");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "2", "kept on disk");
+        // A damaged file starts again from a start no earlier one used (the clock's seconds), kept on disk, and counts
+        // on from there (@fable-reviewer's F1c Low).
+        std::fs::write(&path, "garbled").unwrap();
+        let fresh = next_sig_boot(&path).unwrap();
+        assert!(fresh > 1_000_000_000, "a start above any count: {fresh}");
+        assert_eq!(next_sig_boot(&path).unwrap(), fresh + 1, "and counts on from it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // M2 F1 (@neon-reviewer's H1 on F1c): a session's node signs under this start's counter, whichever way it was made
+    // (`Endpoint::into_session` and `join_at_cut_with` both make it through `session_node`).
+    #[test]
+    fn a_session_node_signs_under_the_start_counter() {
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let keys = TestKeys::new(3, 2);
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: pe_seams::Frame(0) }, heads: Vec::new() };
+        let cfg = pe_agree::NodeConfig::new(line, keys.sorted_keys(), genesis);
+        let node = Node::new(cfg, Box::new(keys.signer(0)), Box::new(keys.clone()), pe_seams::HostTime(0));
+        let mut node = session_node(node, 7);
+        let point = pe_seams::SigPoint {
+            frame: pe_seams::Frame(120),
+            digest: pe_seams::Hash([1; 32]),
+            root: pe_seams::Hash([2; 32]),
+        };
+        assert_eq!(node.sign_on_demand(point).revision >> 32, 7, "the revision carries the start counter");
     }
 
     /// Hands that move: both tracked, swaying 10 cm at 0.5 Hz, so every frame makes two hand entries.

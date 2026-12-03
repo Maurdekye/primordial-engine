@@ -75,6 +75,8 @@ struct Sim {
     largest_entries: Vec<usize>,
     /// scale-eval: per member, ns spent in receive and act.
     cpu: Vec<u64>,
+    /// Of `cpu`, the time in the node's own `tick` calls (not the driver's rooting).
+    tick_cpu: Vec<u64>,
     /// Per sender, the number of lateness reports its latest vote carried (scale fix 5.3).
     vote_reports: Vec<usize>,
     keys: TestKeys,
@@ -274,6 +276,7 @@ impl Sim {
             tally: vec![BTreeMap::new(); n as usize],
             largest_entries: vec![0; n as usize],
             cpu: vec![0; n as usize],
+            tick_cpu: vec![0; n as usize],
             vote_reports: vec![0; n as usize],
             nodes,
             builders,
@@ -550,6 +553,9 @@ impl Sim {
                 crate::core::Msg::Timeout(_) => "timeout",
                 crate::core::Msg::Fetch(_) => "fetch-block",
                 crate::core::Msg::Report(_) => "report",
+                crate::core::Msg::FetchAfter { .. } => "fetch-after",
+                crate::core::Msg::Blocks { .. } => "blocks",
+                crate::core::Msg::NotKept { .. } => "not-kept",
             },
             Ok(Wire::Entries(es)) => {
                 self.largest_entries[i] = self.largest_entries[i].max(bytes.len());
@@ -698,7 +704,9 @@ impl Sim {
             None => Frame(present.saturating_sub(self.behind[i])),
         };
         Agreement::stepped(&mut self.nodes[i], stepped);
+        let t0 = std::time::Instant::now();
         let out = self.nodes[i].tick(now, &clock);
+        self.tick_cpu[i] += t0.elapsed().as_nanos() as u64;
         self.deliver_out(i, out);
         if self.vote_once {
             self.vote_as_driver(i);
@@ -737,7 +745,9 @@ impl Sim {
             let again = self.nodes[i].vote(&cut.at, r, SelfTest::NotRun);
             self.vote_results.push((first, again));
         }
+        let t0 = std::time::Instant::now();
         let out = self.nodes[i].tick(now, &clock);
+        self.tick_cpu[i] += t0.elapsed().as_nanos() as u64;
         self.deliver_out(i, out);
         let ev = self.nodes[i].events();
         self.events[i].extend(ev);
@@ -4261,6 +4271,157 @@ fn a_member_that_missed_its_epochs_end_past_the_old_cores_fetches_the_certificat
             assert_eq!(s.faults(i), 0, "seed {seed}: faults at {i}");
         }
     }
+}
+
+#[test]
+fn a_member_dark_across_a_leave_past_the_old_256_block_history_finalizes_again() {
+    // The block-fetch cliff across an epoch's end (@fable-reviewer, @world-chunks): 3 -> 2. Member 1 is dark from 3 s to
+    // 60 s; member 2 leaves at 35 s, so member 1 misses about 320 committed blocks of epoch 0 before E (cuts every
+    // 100 ms), more than the 256 an ended epoch used to keep. Back at 60 s, it fetches epoch 0's certificate, then the
+    // blocks below E by ranged answers from epoch 0's kept bodies, switches, and finalizes with member 0 again.
+    // Since P2-2 member 1 returns with its whole 57 s backlog, and at n = 2 every cut needs its chain, so member 0 must
+    // admit that backlog first (about 250-300 entries/s on the outage allowance): finality stands at E until about
+    // 76 s and reaches the present at about 87 s [V, on the cap fix]. Hence 95 s; the recovery's length is admission's
+    // (the "faster backlog admission at n = 2" ticket), not the cliff's.
+    let seed = 503;
+    let mut s = Sim::new(3, seed);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.run(3_000);
+    s.partition = Some((1, 3_000, 60_000));
+    s.run(35_000);
+    leave(&mut s, 2);
+    s.run_to_epoch(0, 1, 5_000);
+    let switched = s.now / MS;
+    s.run(switched + 1_000);
+    s.absent[2] = true;
+    s.run(60_000);
+    assert_eq!(s.nodes[1].epoch(), 0, "member 1 switched while dark");
+    let stood = s.final_frame(0);
+    s.run_to_epoch(1, 1, 20_000);
+    let reached = s.now / MS - 60_000;
+    let again = run_until_final(&mut s, 0, stood, 15_000);
+    s.run(95_000);
+    let n = s.assert_same_final_log_among(&[0, 1], Frame(0));
+    let fin = s.final_frame(0).0 as f64 / 120.0;
+    eprintln!(
+        "0 switched at {switched} ms; 1 in epoch 1 {reached} ms after its return; final at {fin:.2} s of 95; {n} agreed"
+    );
+    assert!(again, "nothing became final again");
+    assert!(fin >= 94.0, "the two didn't go on: final at {fin:.2} s");
+    for i in 0..2 {
+        assert_eq!(s.faults(i), 0, "faults at {i}");
+    }
+}
+
+#[test]
+fn a_member_told_it_cannot_catch_up_leaves_the_others_finalizing() {
+    // @fable-reviewer's M2 on b5f27d065: if a member that can't catch up stopped the others, the told state would be
+    // the whole session's. Members keep about 2 s of bodies here; member 2 is dark 60 s, comes back, is told, and
+    // members 0 and 1 must go on finalizing while it stays behind.
+    let mut s = Sim::new(3, 506);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    for i in 0..3 {
+        s.nodes[i].set_body_cap(16 << 10);
+    }
+    s.partition = Some((2, 3_000, 63_000));
+    s.run(63_000);
+    s.run(75_000);
+    let told = s.events[2].iter().filter(|e| matches!(e, AgreeEvent::CannotCatchUp)).count();
+    let at = s.final_frame(0);
+    s.run(95_000);
+    let fin = s.final_frame(0).0 as f64 / 120.0;
+    eprintln!(
+        "member 2 told {told} time(s); member 0 final at {:.2} s at 75 s, {fin:.2} s at 95 s",
+        at.0 as f64 / 120.0
+    );
+    assert_eq!(told, 1, "member 2 told {told} times");
+    assert!(fin >= 94.0, "members 0 and 1 stalled: final at {fin:.2} s of 95");
+    // From the frame both still hold: each trims its own final log behind it (keep_bytes, P2-8), at its own pace.
+    let from = [0, 1].map(|i| s.nodes[i].kept_from()).into_iter().max().expect("two members");
+    s.assert_same_final_log_among(&[0, 1], from);
+}
+
+#[test]
+fn an_ended_epoch_that_keeps_nothing_answers_not_kept() {
+    // @world-chunks' M1 on b5f27d065: a member asking for an ended epoch's blocks once they are trimmed away, or the
+    // epoch is dropped past RETIRED_EPOCHS, must hear NotKept, or it can never be told it can't catch up.
+    use crate::codec::{Wire, decode, encode};
+    let mut s = Sim::new(3, 505);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.run(3_000);
+    leave(&mut s, 2);
+    s.run_to_epoch(0, 1, 5_000);
+    let switched = s.now / MS;
+    s.absent[2] = true;
+    // Past the 30 s the old core is kept: from then on only the ended epoch's record answers.
+    s.run(switched + 31_000);
+    let ask = encode(&Wire::Core(crate::core::Msg::FetchAfter {
+        after: crate::core::BlockId(Hash::of("x", b"")),
+        height: 1,
+    }));
+    for (what, drop) in [("trimmed", false), ("dropped", true)] {
+        s.nodes[0].forget_retired(drop);
+        let now = HostTime(s.now);
+        s.nodes[0].receive(s.keys.key(1), Lane::Protocol, &ask, now).unwrap();
+        let clock = s.clock;
+        let out = s.nodes[0].tick(now, &clock);
+        let told = out.iter().any(|o| {
+            o.to == s.keys.key(1) && matches!(decode(&o.bytes), Ok(Wire::Core(crate::core::Msg::NotKept { .. })))
+        });
+        assert!(told, "{what}: no NotKept for a block of an ended epoch it keeps nothing of");
+    }
+}
+
+#[test]
+fn a_long_catch_up_reaches_the_node_range_by_range_not_in_one_burst() {
+    // The ranged catch-up's downstream cost (coordinator, point 4): each commit becomes a CutFinal the node judges in
+    // order. Member 1 of 3 is dark for 60 s (about 600 cuts with entries); back, its finals must come range by range,
+    // a bounded number per step, and it must be level with the others soon. Prints the slowest 1 ms step for the record.
+    let mut s = Sim::new(3, 504);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.partition = Some((1, 3_000, 63_000));
+    s.run(63_000);
+    let finals = |s: &Sim| s.events[1].iter().filter(|e| matches!(e, AgreeEvent::CutFinal { .. })).count();
+    let (mut seen, mut most, mut slowest) = (finals(&s), 0usize, std::time::Duration::ZERO);
+    let mut level_at = None;
+    // The slowest step's time in member 1's own ticks, and the most of any single step (the node's share).
+    let (mut worst_at, mut worst_tick, mut tick_most) = (0i64, 0u64, 0u64);
+    for t in 63_001..=78_000 {
+        let w = std::time::Instant::now();
+        let tick0 = s.tick_cpu[1];
+        s.run(t);
+        let took = w.elapsed();
+        let tick = s.tick_cpu[1] - tick0;
+        tick_most = tick_most.max(tick);
+        if took > slowest {
+            (worst_at, worst_tick) = (t - 63_000, tick);
+        }
+        slowest = slowest.max(took);
+        let now = finals(&s);
+        most = most.max(now - seen);
+        seen = now;
+        if level_at.is_none() && s.final_frame(1).0 + 120 >= s.final_frame(0).0 {
+            level_at = Some(t - 63_000);
+        }
+    }
+    eprintln!(
+        "catch-up: level {level_at:?} ms after the return; at most {most} finals in one 1 ms step; slowest step          {slowest:?} (all three members, this build)"
+    );
+    eprintln!(
+        "slowest step at +{worst_at} ms, {} ms of it in member 1's ticks; member 1's slowest ticks in one step: {} ms",
+        worst_tick / 1_000_000,
+        tick_most / 1_000_000
+    );
+    let level = level_at.expect("member 1 never came level with member 0");
+    assert!(level <= 10_000, "member 1 level only {level} ms after its return");
+    // One ranged answer (64 KiB) holds about 85 of these proposals; a step can take one in and adopt the tip above it.
+    assert!(most <= 200, "{most} finals reached the node in one step");
+    // On the lowest final cut, not `entries_at`: member 1 holds its own pending backlog at dark-time frames.
+    s.assert_same_final_log();
 }
 
 #[test]

@@ -1377,6 +1377,19 @@ ruling 3). The calls, and what the replica does behind each:
   step 4 hashes and restores (a replay's reach is made of them), with whether each sleeps and the static bodies, at the frame the state is at.
   pe-app reads it when it publishes a view, only while the tint is on, and keeps it only if its frame is the view's.
   Display only. `None` by default; pe-replica answers from pe-physics `live_groups`.
+- **`sig_points_due(horizon, max, source)`** (S2 v1.22; M2 F1, the frame signatures, agreement.md) is this machine's
+  own state at signature frames no rollback can change any more (below its rollback floor, which while the vote runs is
+  its newest final cut), at most `max`, oldest first, each with the set digest of the entries it applied and its root;
+  `horizon` is the source's h, below which a frame is settled (the third signing rule). What it returns counts as
+  signed. pe-replica's driver passes each to S3's `sign_frame`, at most 3 a second at the rate in force (under S3's
+  budget refill of 4, with a margin for jitter), after `finalize`. The
+  interval is pe-agree's `sig_every` (pe-app sets the replica's from `NodeConfig`), rounded to the cut grid by both;
+  the replica's grid is fixed at its start, so after a rate change its frames are refused and counted
+  (`AgreeStats::sig_own_off_grid`). Empty by default.
+- **`sig_counts()`** (S2 v1.22; M2 F1) is what kept this machine's own signature frames from being signed, counted
+  since its start: frames passed without a record (heads that couldn't be made absolute), records dropped for a root
+  that can't be had, and set roots refused for a state that wasn't the set asked for. This machine's figures, never
+  world state: 0 in an ordinary session, and pe-app keeps them in its stats. Zeros by default.
 - **The group selector:** `GroupSel::Domain` or `Objects`. Every import acts as `Domain` until history-free physics
   exists (6.3).
 - **Unchanged since the proposal:**

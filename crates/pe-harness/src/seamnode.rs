@@ -173,6 +173,9 @@ pub struct SeamNode<A: Agreement, R: NodeReplica = KvSeamReplica> {
     /// Cuts reported final whose entries this member doesn't hold yet (`final_entries` answers `None`), in order,
     /// with their roots. pe-agree reports a cut final before its entries arrive; the lockstep mock never does.
     pending_final: std::collections::VecDeque<(CutRef, pe_seams::Hash)>,
+    /// (M2 F1) The first present at which the next frame signature may go to S3, and those that went.
+    next_sign: Option<Frame>,
+    signed: Vec<pe_seams::SigPoint>,
     /// S3's `entries_for_cut` answers for each cut handed over in `wants_roots`, frame by frame from the last absorbed
     /// final cut up to the cut's frame, as entry ids in order: P15 holds them to the final log if the cut goes final.
     answers: BTreeMap<CutRef, Vec<(u64, Vec<pe_seams::EntryRef>)>>,
@@ -293,6 +296,8 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
             last_view: None,
             finals: None,
             pending_final: std::collections::VecDeque::new(),
+            next_sign: None,
+            signed: Vec::new(),
             answers: BTreeMap::new(),
             final_ids: BTreeMap::new(),
             counter: None,
@@ -565,7 +570,21 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
                 }
             }
         }
+        // (M2 F1) The replica's next frame signature due goes to S3's `sign_frame`, at most `SIGNS_PER_SECOND` a second
+        // at the session's rate, as pe-replica's driver does. A replica without signatures has none due.
+        if self.next_sign.is_none_or(|n| present >= n)
+            && let Some(point) = self.replica.sig_points_due(self.agree.horizon(), 1, &self.agree).into_iter().next()
+        {
+            self.agree.sign_frame(point);
+            self.signed.push(point);
+            self.next_sign = Some(Frame(present.0 + pe_replica::drive::sign_gap(self.clock.rate.hz())));
+        }
         self.check_counter();
+    }
+
+    /// (M2 F1) The frame signatures this node passed to S3, in order.
+    pub fn signed(&self) -> &[pe_seams::SigPoint] {
+        &self.signed
     }
 
     /// Breaches once each time the agreement's safety counter (`counter`) rises.

@@ -337,9 +337,11 @@ impl NodeConfig {
         // v20: no new setting (pending_s and min_pending renamed backlog_s and min_backlog, same values), but
         // admission never refuses or drops a signed entry (v0.1.3 P2-2): a flood waits within the author's allowance
         // and is shed as holes past it, never refused as a fault.
+        // v22: no new setting, but a wire change (v0.1.3, the block-fetch cliff): FetchAfter, Blocks and NotKept, the
+        // ranged catch-up from a member's committed block, and committed bodies kept by bytes.
         // v21: sig_every joined the set; members sign their state every `sig_every` frames (Wire::FrameSig, M2 F1,
         // S3 v1.26), a wire change.
-        let mut h = Hasher::new("pe.agree.consensus.v21");
+        let mut h = Hasher::new("pe.agree.consensus.v22");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(backlog_s.to_bits());
@@ -819,6 +821,8 @@ pub struct Node {
     epoch_asks: BTreeMap<MemberKey, (u64, i64, i64)>,
     /// Per (requester, epoch): when this member last sent it that epoch's certificate, ns.
     epoch_served: BTreeMap<(PeerId, u64), i64>,
+    /// Ranged answers from ended epochs sent per requester this second (core::RANGE_SERVE_BYTES_PER_S).
+    range_served: core::ServeBudget,
     /// Core messages of later epochs, the latest [`LATER_KEPT`]: replayed once this member reaches their epoch.
     later: std::collections::VecDeque<(PeerId, u64, core::Msg, HostTime)>,
     now: HostTime,
@@ -1037,6 +1041,10 @@ struct Retired {
     proposals: Vec<core::Proposal>,
     top: Qc,
     bodies: BTreeMap<BlockId, core::Proposal>,
+    /// The epoch's committed bodies in commit order (id, height, encoded bytes), served to ranged catch-ups and
+    /// trimmed oldest first so that these and the current core's stay within one [`core::BODY_BYTES`].
+    order: std::collections::VecDeque<(BlockId, u64, usize)>,
+    bytes: usize,
 }
 
 /// (v0.1.3 P2-3; design note 5.) A member announces its chains' heads to every other member this often, on a timer of
@@ -1049,6 +1057,7 @@ const HEADS_MIN_NS: i64 = 100_000_000;
 
 /// How many ended epochs a member keeps to serve members that missed them (each at most 256 committed blocks).
 const RETIRED_EPOCHS: usize = 8;
+// (Each keeps the committed bodies its core kept, within one byte budget with the current core's: `trim_retired`.)
 /// A member still in an ended epoch asks again for its certificate after this, doubling up to [`EPOCH_ASK_MAX_NS`].
 const EPOCH_ASK_FIRST_NS: i64 = 1_000_000_000;
 const EPOCH_ASK_MAX_NS: i64 = 8_000_000_000;
@@ -1545,6 +1554,7 @@ impl Node {
             retired: std::collections::VecDeque::new(),
             epoch_asks: BTreeMap::new(),
             epoch_served: BTreeMap::new(),
+            range_served: core::ServeBudget::default(),
             later: std::collections::VecDeque::new(),
             now,
             present: None,
@@ -3865,10 +3875,17 @@ impl Node {
         });
         // Kept to serve a member that misses E once the old core is gone (agreement.md 8).
         if let Some((proposals, top)) = self.core.certified_proposals(e.id()) {
-            let mut bodies: BTreeMap<BlockId, core::Proposal> =
-                self.core.committed_proposals().into_iter().map(|p| (p.block.id(), p)).collect();
+            let mut bodies = BTreeMap::new();
+            let mut order = std::collections::VecDeque::new();
+            let mut bytes = 0;
+            for (p, b) in self.core.committed_bodies() {
+                let id = p.block.id();
+                order.push_back((id, p.block.height(), b));
+                bytes += b;
+                bodies.insert(id, p);
+            }
             bodies.extend(proposals.iter().map(|p| (p.block.id(), p.clone())));
-            self.retired.push_back(Retired { epoch: self.core.epoch(), proposals, top, bodies });
+            self.retired.push_back(Retired { epoch: self.core.epoch(), proposals, top, bodies, order, bytes });
             while self.retired.len() > RETIRED_EPOCHS {
                 self.retired.pop_front();
             }
@@ -4038,6 +4055,22 @@ impl Node {
 
     /// The previous epoch's core, while kept: time it out, propose and vote suffix cuts (E's frame and heads, with
     /// E's root), and send what it says to the old members.
+    /// One byte budget for committed bodies (@fable-reviewer): the ended epochs' are dropped oldest first while they and
+    /// the current core's exceed [`core::BODY_BYTES`]. An ended epoch's certificate and E's suffix stay.
+    fn trim_retired(&mut self) {
+        let mut total = self.core.body_bytes() + self.retired.iter().map(|r| r.bytes).sum::<usize>();
+        for r in self.retired.iter_mut() {
+            while total > core::BODY_BYTES {
+                let Some((id, _, b)) = r.order.pop_front() else { break };
+                if !r.proposals.iter().any(|p| p.block.id() == id) {
+                    r.bodies.remove(&id);
+                }
+                r.bytes -= b;
+                total -= b;
+            }
+        }
+    }
+
     fn tick_old_epoch(&mut self) {
         let now = self.now;
         let Some(old) = self.old_epoch.as_mut() else { return };
@@ -4241,6 +4274,7 @@ impl Node {
                         detail: format!("two self-test verdicts for the split at height {}", cut.height),
                     }));
                 }
+                CoreEvent::CannotCatchUp => self.events.push(AgreeEvent::CannotCatchUp),
             }
         }
         self.finalize();
@@ -5543,7 +5577,7 @@ impl Agreement for Node {
         if self.relaying.is_none()
             && let Some(subs) = self.relay_subs.get(&from).filter(|s| !s.is_empty())
             && let Wire::Core(m) | Wire::Epoch(_, m) = &w
-            && !matches!(m, core::Msg::Fetch(_))
+            && m.forwardable()
         {
             let b = Bytes::from(codec::encode(&Wire::Relayed { origin: from, inner: bytes.to_vec() }));
             for c in subs.iter().filter(|c| **c != from) {
@@ -5574,6 +5608,25 @@ impl Agreement for Node {
                 let m = core::Msg::Propose(p.clone());
                 let w = if e == 0 { Wire::Core(m) } else { Wire::Epoch(e, m) };
                 self.out.push(Outgoing { to: from, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(&w)) });
+            } else if let core::Msg::FetchAfter { after, height } = m
+                && e < self.core.epoch()
+            {
+                // The same ranged catch-up through an ended epoch (@fable-reviewer): from its committed bodies, or
+                // NotKept once they're gone (dropped past RETIRED_EPOCHS, or trimmed), so the asker can be told.
+                let room = self.range_served.room(from, self.now.0);
+                let answer = match self.retired.iter().find(|r| r.epoch == e) {
+                    Some(r) if !r.order.is_empty() => {
+                        let &(top, top_h, _) = r.order.back().expect("not empty");
+                        core::range_from(&r.order, &r.bodies, (top, top_h), *after, *height, room)
+                    }
+                    _ => Some((core::Msg::NotKept { after: *after }, 0)),
+                };
+                if let Some((m, bytes)) = answer
+                    && self.range_served.allow(from, bytes, self.now.0)
+                {
+                    let w = if e == 0 { Wire::Core(m) } else { Wire::Epoch(e, m) };
+                    self.out.push(Outgoing { to: from, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(&w)) });
+                }
             }
             return Ok(());
         }
@@ -5789,6 +5842,7 @@ impl Agreement for Node {
         self.ask_packages(now);
         self.push_offers(now);
         self.tick_old_epoch();
+        self.trim_retired();
         self.greet_former();
         self.replay_later();
         self.ask_epoch_certs(now.0);
@@ -6082,6 +6136,7 @@ impl Agreement for Node {
             defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
             defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
             range_answers_above: self.range_above,
+            sig_own_off_grid: self.sigs.own_off_grid(),
         }
     }
 
@@ -6152,5 +6207,26 @@ mod tally_tests {
         assert_eq!(t.count_demote(k, v[2], Frame(201)), 2);
         t.heard(k, Frame(200));
         assert_eq!(t.demote[&k].len(), 1, "only the vote after k's newest entry is left");
+    }
+}
+
+#[cfg(test)]
+impl Node {
+    /// Keep at most `bytes` of committed bodies (core::BODY_BYTES in production).
+    pub(crate) fn set_body_cap(&mut self, bytes: usize) {
+        self.core.set_body_cap(bytes);
+    }
+
+    /// As if this member's ended epochs had been trimmed to nothing (`drop` false) or dropped past
+    /// `RETIRED_EPOCHS` (`drop` true).
+    pub(crate) fn forget_retired(&mut self, drop: bool) {
+        if drop {
+            self.retired.clear();
+        } else {
+            for r in self.retired.iter_mut() {
+                r.order.clear();
+                r.bytes = 0;
+            }
+        }
     }
 }

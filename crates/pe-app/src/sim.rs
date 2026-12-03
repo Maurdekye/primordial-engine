@@ -353,6 +353,13 @@ pub struct SimStats {
     pub rerun_fold_fallbacks: u64,
     /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
+    /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
+    /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
+    /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
+    pub sig_signed: u64,
+    pub sig_unrecorded: u64,
+    pub sig_dropped: u64,
+    pub sig_wrong_set: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes
     /// no rollback line, so these and the log's `voids:` line are its only trace (@diverge-eng, K4's
@@ -810,6 +817,9 @@ pub struct Sim {
     status: Option<Arc<pe_render::notices::StatusLine>>,
     /// The status this simulation put up ([`Sim::set_status`]): it takes the line over the hand-feel pair.
     status_own: Option<String>,
+    /// Agreement said this member can't catch up (`AgreeEvent::CannotCatchUp`): the line says so for the rest of the
+    /// session ([`cant_catch_up_status`]).
+    cant_catch_up: bool,
     /// Who isn't responding here ([`crate::responding`]), and the status line's part about them, after this machine's
     /// own state.
     responding: crate::responding::Responding,
@@ -864,6 +874,9 @@ pub struct Sim {
     defer_leaked_told: u64,
     /// Range answers from a higher seq already logged, and when (logged on change, at most once a minute).
     range_above_told: (u64, Option<HostTime>),
+    /// (M2 F1, L3) Own frame signatures refused off the grid, as last told, and when: once a minute at most, as the
+    /// range answers above (@neon-reviewer's L6 on F1c).
+    off_grid_told: (u64, Option<HostTime>),
     /// The highest frame passed to agreement's `stepped`: no entry is stamped below it (S3 v1.22, the next-stamp frame
     /// pe-agree announces, v0.1.3 P2-3), even after a resync puts the replica back.
     stamp_floor: Frame,
@@ -1062,6 +1075,13 @@ const STATUS_FLASH: Duration = Duration::from_secs(10);
 /// The most messages step 1 takes from the network in one tick, so a flood cannot stall the tick: the rest wait
 /// in the transport's bounded queue for the next one.
 pub const MAX_IN_PER_TICK: usize = 1024;
+
+/// What the status line says once agreement reports `AgreeEvent::CannotCatchUp` (the block-fetch cliff, v0.1.3;
+/// wording approved by @coordinator-opus): what happened, what it means, and what the player can do.
+pub(crate) fn cant_catch_up_status() -> String {
+    "Your game fell too far behind to catch up: the other players no longer keep the part you missed, so your game can't confirm it matches theirs. Leave and join again to keep playing with them."
+        .to_string()
+}
 
 /// The voids among `events`: this member's own (`me`'s) by reason, and how many of the other members'. With no local
 /// member, every void is another's.
@@ -1282,6 +1302,7 @@ impl Sim {
             lag: None,
             groups: None,
             status_own: None,
+            cant_catch_up: false,
             responding: Default::default(),
             status_others: None,
             quiet_published: Vec::new(),
@@ -1307,6 +1328,7 @@ impl Sim {
             defer_broken_told: false,
             defer_leaked_told: 0,
             range_above_told: (0, None),
+            off_grid_told: (0, None),
             stamp_floor: Frame(0),
             #[cfg(test)]
             stamp_trace: Vec::new(),
@@ -1999,6 +2021,9 @@ impl Sim {
         (self.stats.rerun_stalls, self.stats.rerun_capped) = (reruns.stalls, reruns.capped);
         (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
         self.stats.rerun_stranded_alone = reruns.stranded_alone;
+        let sigs = self.replica.sig_counts();
+        (self.stats.sig_unrecorded, self.stats.sig_dropped, self.stats.sig_wrong_set) =
+            (sigs.unrecorded, sigs.dropped, sigs.wrong_set);
         let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
         self.stats.rerun_age_max_ms = self.stats.rerun_age_max_ms.max(age_ms);
         match verdict {
@@ -2015,7 +2040,8 @@ impl Sim {
                         let job = reruns.job.filter(|j| j.stalled)?;
                         Some(crate::slow::rerun_stalled_status(job.gap as f64 / rate))
                     });
-                self.set_status(text);
+                // Can't catch up stays on the line: nothing else this member shows matters as much.
+                self.set_status(if self.cant_catch_up { Some(cant_catch_up_status()) } else { text });
             }
             Verdict::Run { .. } => {}
             Verdict::Freeze { behind_s } => self.start_resync(behind_s, now),
@@ -2075,6 +2101,15 @@ impl Sim {
                 stats.range_answers_above - self.range_above_told.0
             );
             self.range_above_told = (stats.range_answers_above, Some(now));
+        }
+        if stats.sig_own_off_grid > self.off_grid_told.0
+            && self.off_grid_told.1.is_none_or(|t| now.0.saturating_sub(t.0) >= 60_000_000_000)
+        {
+            crate::out!(
+                "{} of this member's frame signatures were off the signature grid and not sent (the rate changed since the start)",
+                stats.sig_own_off_grid - self.off_grid_told.0
+            );
+            self.off_grid_told = (stats.sig_own_off_grid, Some(now));
         }
         let misses = stats.spill_misses;
         if misses <= self.spill_told.0 {
@@ -2796,6 +2831,10 @@ impl Sim {
         // routed in this tick, and its Repair-lane messages go to the outbox.
         let events = self.agree.events();
         self.stats.events += events.len() as u64;
+        if !self.cant_catch_up && events.iter().any(|e| matches!(e, AgreeEvent::CannotCatchUp)) {
+            self.cant_catch_up = true;
+            self.set_status(Some(cant_catch_up_status()));
+        }
         self.count_voids(&events);
         self.track_split(&events);
         self.note_rollback(&report.advance, stepped_before, p, now, &events);
@@ -3052,9 +3091,12 @@ impl Sim {
                 #[cfg(test)]
                 entries: self.final_entries.as_deref(),
             };
+            // (M2 F1) Frame signatures are paced at the rate in force.
+            self.driver.set_rate(self.clock.rate_hz());
             self.driver.drive(&mut timed, &mut *self.agree, Frame(p.0 + 1), self.self_test)
         };
         self.stats.coalesce = self.coalesce.stats;
+        self.stats.sig_signed += u64::from(report.signed.is_some());
         let frames = report.advance.resimulated + report.advance.stepped;
         if let Some(b) = self.budget.observe(frames, started.elapsed()) {
             self.replica.set_budget(b);
@@ -4357,6 +4399,41 @@ pub(crate) mod tests {
         assert_eq!(status.get(), None);
     }
 
+    /// The block-fetch cliff's told state (v0.1.3): once agreement reports that this member can't catch up, the
+    /// status line says so, with what to do, it is logged once, and it stays up.
+    #[test]
+    fn a_member_that_cannot_catch_up_is_told_on_the_status_line_and_it_stays() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let agree = SoloAgreement::new(LineId::origin());
+        let script = agree.script.clone();
+        let mut s = Sim::new(Box::new(agree), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_status(status.clone());
+        let mut f = 0;
+        let mut run = |s: &mut Sim, n: u64| {
+            for _ in 0..n {
+                f += 1;
+                s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+            }
+            s.take_notices().into_iter().filter(|n| n.starts_with("status: ")).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&mut s, 3), Vec::<String>::new());
+        script.lock().expect("the script").events.push(AgreeEvent::CannotCatchUp);
+        let text = cant_catch_up_status();
+        assert_eq!(
+            text,
+            "Your game fell too far behind to catch up: the other players no longer keep the part you missed, so your game can't confirm it matches theirs. Leave and join again to keep playing with them.",
+            "the approved wording, word for word"
+        );
+        assert!(!text.contains("  "), "no double space");
+        assert_eq!(run(&mut s, 3), [format!("status: shown: {text}")]);
+        assert_eq!(run(&mut s, 120), Vec::<String>::new(), "logged once");
+        assert_eq!(status.get().as_deref(), Some(text.as_str()), "it stays up");
+    }
+
     /// P5: while a late entry's re-run is stalled (its copy at most 1.25x real time), the status line says how far
     /// behind it is and that it isn't catching up; the line goes once the job ends. The stall is counted in the stats.
     #[test]
@@ -5630,9 +5707,10 @@ pub(crate) mod tests {
                 assert!(c.replays > 0 && c.replays <= st.phases.rollbacks, "member {i}: {c:?}; {:?}", st.phases);
                 assert_eq!(c.frames_replayed, st.phases.resimulated, "member {i}: every re-step is a replay's: {c:?}");
                 assert!(c.frames_before_change < c.frames_replayed, "member {i}: {c:?}");
-                // E3 (pe-replica's skip_replay_roots): no root in a replay of this unscripted world; the votes root
-                // those cuts from their keyframes instead.
-                assert!(c.roots_replayed == 0 && c.root_scratch_us > 0, "member {i}: {c:?}");
+                // E3 (pe-replica's skip_replay_roots): no root in a replay of this unscripted world but at a signature
+                // frame (M2 F1c), which a replay this short crosses at most once; the votes root the other cuts from
+                // their keyframes instead.
+                assert!(c.roots_replayed <= c.replays && c.root_scratch_us > 0, "member {i}: {c:?}");
                 assert!(c.root_live_us > 0 && c.scan_live_us >= c.scan_replayed_us, "member {i}: {c:?}");
                 assert!(c.replays_compared > 0 && c.replays_compared <= c.replays, "member {i}: {c:?}");
             }
@@ -6320,6 +6398,15 @@ pub(crate) mod tests {
             assert!(c.windows(2).all(|w| w[0].height < w[1].height), "member {i}: each cut once, in order");
             // Final within a second of the present, as the network test above.
             assert!(st.final_lag.samples() > 0 && st.final_lag.max() <= 60, "member {i}: {:?}", st.final_lag);
+            // M2 F1 (@fable-reviewer's F1c ask; runs in debug, so tier 1 sees it): each member signs (its driver's
+            // frame signatures reach agreement through pe-app's replica wrapper), and no signature frame goes
+            // unrecorded, is dropped for want of a root, or has its set root refused.
+            assert!(st.sig_signed > 0, "member {i} passed no frame signature to agreement: {st:?}");
+            assert_eq!(
+                (st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set),
+                (0, 0, 0),
+                "member {i}'s signature counts"
+            );
         }
         let key = |l: &crate::cutlog::CutLine| (l.line.clone(), l.height, l.frame);
         let theirs: BTreeMap<_, _> = cuts[1].iter().map(|l| (key(l), l.root.clone())).collect();
@@ -6525,6 +6612,17 @@ pub(crate) mod tests {
         }
         fn runner_identity(&self) -> Option<pe_seams::RunnerIdentity> {
             self.inner.runner_identity()
+        }
+        fn sig_points_due(
+            &mut self,
+            horizon: Option<Frame>,
+            max: usize,
+            source: &dyn pe_seams::EntrySource,
+        ) -> Vec<pe_seams::SigPoint> {
+            self.inner.sig_points_due(horizon, max, source)
+        }
+        fn sig_counts(&self) -> pe_seams::SigCounts {
+            self.inner.sig_counts()
         }
         fn module(&self, hash: &pe_seams::Hash) -> Option<bytes::Bytes> {
             self.inner.module(hash)
@@ -7648,6 +7746,163 @@ pub(crate) mod tests {
         assert!(fault.steps() >= 2, "the fault's frame was stepped again with the fault: {}", fault.steps());
     }
 
+    /// What one member of [`cliff_dark_run`] shows at the end (the cliff's copy of @world-chunks' P2-1 helper, with a
+    /// stagger and the frame agreement reported final).
+    #[derive(Debug)]
+    struct CliffSeen {
+        /// Its published final frame.
+        final_frame: u64,
+        diverged: u64,
+        damaged: u64,
+        rung_failures: u64,
+        voids: usize,
+        /// The highest cut agreement reported final to it (`CutFinal`), whatever the replica published.
+        agreed_frame: u64,
+    }
+
+    /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over
+    /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`.
+    /// What each member shows after `frames` frames.
+    fn cliff_dark_run(keep_s: f64, dark: (f64, f64), stagger_s: f64, frames: u64) -> Vec<CliffSeen> {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        const LINK_NS: i64 = 25_000_000;
+        let ns = |s: f64| (s * 1e9) as i64;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(13, 3);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let k: Vec<MemberKey> = (0..3).map(|i| keys.key(i)).collect();
+        for a in 0..3 {
+            for b in (0..3).filter(|&b| b != a) {
+                hub.delay.lock().expect("the delays").insert((k[a], k[b]), LINK_NS);
+                hub.in_order.lock().expect("the in-order links").insert((k[a], k[b]), 0);
+            }
+        }
+        // Member 2's link to member 1 comes back `stagger_s` after its link to member 0: links don't return together.
+        for a in 0..2 {
+            let w = (ns(dark.0), ns(dark.1 + if a == 1 { stagger_s } else { 0.0 }));
+            hub.dark.lock().expect("the dark windows").extend([((k[a], k[2]), w), ((k[2], k[a]), w)]);
+        }
+        let mut sims = Vec::new();
+        for i in 0..3 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let mut config = NodeConfig::new(line, members.clone(), genesis);
+            config.keep_s = keep_s;
+            // v0.1.3: a silent machine is never dropped (the 30 s silence tally is off; coordinator, 2026-12-01). With
+            // it on, member 2 is removed 30 s into a longer dark window, which isn't what these rows measure.
+            config.silence_s = f64::INFINITY;
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_event_log(log.clone())
+                .with_diverge(pe_diverge::Config::default(), None)
+                .expect("pe-diverge");
+            sims.push((sim, slot, log));
+        }
+        for f in 1..=frames {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (sim, _, _) in sims.iter_mut() {
+                sim.tick(now);
+            }
+        }
+        sims.iter()
+            .map(|(sim, slot, log)| {
+                let d = sim.diverge_counters().expect("pe-diverge");
+                let voids =
+                    log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
+                let agreed_frame = log
+                    .lock()
+                    .expect("the log")
+                    .iter()
+                    .filter_map(|e| if let AgreeEvent::CutFinal { cut, .. } = e { Some(cut.frame.0) } else { None })
+                    .max()
+                    .unwrap_or(0);
+                CliffSeen {
+                    final_frame: slot.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0),
+                    diverged: d.diverged,
+                    damaged: d.damaged,
+                    rung_failures: d.rung_failures,
+                    voids,
+                    agreed_frame,
+                }
+            })
+            .collect()
+    }
+
+    /// The cliff row's run: member 2 dark both ways from 3 s to 43 s at the default `keep_s`, 90 s in all: with the
+    /// re-run fold fix, member 1 repairs and is back at the present by about 73 s [V, release].
+    fn cliff_40s_run() -> (u64, Vec<CliffSeen>) {
+        let keep_s = pe_agree::NodeConfig::new(
+            pe_world::preset::m1_line(),
+            Vec::new(),
+            pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line: pe_world::preset::m1_line(), height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            },
+        )
+        .keep_s;
+        let frames: u64 = 90 * 60;
+        let seen = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, frames);
+        println!("keep_s {keep_s}, dark 3-43 s, {frames} frames: {seen:#?}");
+        for (i, m) in seen.iter().enumerate() {
+            println!(
+                "member {i}: final frame {} of {frames} (agreement's {}), {} voids",
+                m.final_frame, m.agreed_frame, m.voids
+            );
+        }
+        (frames, seen)
+    }
+
+    /// The block-fetch cliff in pe-app (v0.1.3; coordinator's gate): three ball-pit members on scripted time, member 2
+    /// dark both ways from 3 s to 43 s while it plays on, at the default `keep_s`. Before the ranged catch-up, holders
+    /// kept 256 committed blocks (about 25.6 s), so member 2's finality never came back. Every member must finalize to
+    /// the present with no divergence; members 0 and 2 also with no failed rung (member 2 may be damaged once: it
+    /// imports at rung 2). Member 1, never dark, is left free here;
+    /// [`a_member_dark_for_40_s_leaves_every_member_unrepaired`] holds the strict form, which binds it too. Since P2-1
+    /// no entry voids as `Late`, but voids aren't counted here.
+    #[test]
+    #[ignore = "release only: 90 s of three ball-pit members"]
+    fn a_member_dark_for_40_s_at_the_default_keep_s_finalizes_to_the_present_and_never_diverges() {
+        let (frames, seen) = cliff_40s_run();
+        for (i, m) in seen.iter().enumerate() {
+            assert!(m.final_frame + 60 >= frames, "member {i}: finality didn't reach the present: {m:?}");
+            assert!(m.diverged == 0, "member {i}: diverged: {m:?}");
+            if i != 1 {
+                assert!(
+                    m.rung_failures == 0 && m.damaged <= u64::from(i == 2),
+                    "member {i}: failed a rung or was damaged: {m:?}"
+                );
+            }
+        }
+    }
+
+    /// The cliff row's strict form: no member but the dark one is damaged and none fails a rung. Member 1, never dark,
+    /// takes member 2's backlog in chunks; it was damaged before the re-run tail rested only on a valid base and the
+    /// re-run job stopped reading past a slow live line (both on main now), and must not be any more.
+    #[test]
+    #[ignore = "release only: 90 s of three ball-pit members"]
+    fn a_member_dark_for_40_s_leaves_every_member_unrepaired() {
+        let (frames, seen) = cliff_40s_run();
+        for (i, m) in seen.iter().enumerate() {
+            assert!(m.final_frame + 60 >= frames, "member {i}: finality didn't reach the present: {m:?}");
+            assert!(
+                m.diverged == 0 && m.rung_failures == 0 && m.damaged <= u64::from(i == 2),
+                "member {i}: diverged, failed a rung or was damaged: {m:?}"
+            );
+        }
+    }
+
     /// B's hands, closed (physical under the default `CLOSED_HAND` mode), circling 0.3 m around half a turn apart, a
     /// turn every `period` seconds (3 s: 0.63 m/s), the left one through the front row of the pit's balls, until
     /// `until`, then still where they were. With `spin`, each also turns about its forearm (x) at that many rad/s.
@@ -7794,10 +8049,17 @@ pub(crate) mod tests {
     /// B's lead at the end, B's entries voided as late over the whole run (@design-reviewer counted none there
     /// either), the share of ticks past 6 s at which A's view was at the present, both final frames, and the edits B
     /// made.
-    /// The run's lead, late voids, current share, final frames and edits, and the most any member's re-run backstop
+    /// The run's lead, late voids, current share, final frames and edits, the most any member's re-run backstop
     /// counted (`SimStats::rerun_stranded`, `rerun_fold_fallbacks` and `rerun_stranded_alone` together; 0 here,
-    /// as a bug for the first two and to look at for the last).
-    fn a_slow_member_run(lo_ms: i64, hi_ms: i64, stamp_ahead: bool) -> (u64, usize, f64, [u64; 2], u64, u64) {
+    /// as a bug for the first two and to look at for the last), and the frame signatures (M2 F1): the fewest any
+    /// member passed to agreement, and the most any member's three signature counts add to (`SimStats::sig_unrecorded`,
+    /// `sig_dropped`, `sig_wrong_set`; 0 in an ordinary run).
+    #[allow(clippy::type_complexity)]
+    fn a_slow_member_run(
+        lo_ms: i64,
+        hi_ms: i64,
+        stamp_ahead: bool,
+    ) -> (u64, usize, f64, [u64; 2], u64, u64, (u64, u64)) {
         use crate::api::{Facts, Ports};
         use pe_agree::{Node, NodeConfig};
         use pe_api::queue::Submission;
@@ -7806,6 +8068,10 @@ pub(crate) mod tests {
         use pe_seams::{Pos, VoidReason};
         use pe_world::edit::{Actor, Op, Target, Transaction};
         const FRAMES: u64 = 720;
+        // (M2 F1c, @fable-reviewer's ask) A replay-cost probe of this run's own, on both replicas, so the run reports the
+        // roots its re-steps took (now at signature frames). Never the process's armed one, which every later replica
+        // in the test binary would take (@neon-reviewer's H2 on F1c).
+        let probe = pe_replica::costs::probe();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let keys = TestKeys::new(11, 2);
         let members = keys.sorted_keys();
@@ -7822,8 +8088,11 @@ pub(crate) mod tests {
             let config = NodeConfig::new(line, members.clone(), genesis);
             let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
-            let replica =
-                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let replica: Box<dyn Replica> = Box::new(
+                crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner())
+                    .expect("a replica")
+                    .with_cost_probe(probe.clone()),
+            );
             let slot = Arc::new(FrameSlot::new());
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             let hands: Arc<dyn pe_seams::HandFeed> = if i == 0 {
@@ -7909,7 +8178,24 @@ pub(crate) mod tests {
             })
             .max();
         let edits = sims[1].0.stats().edits;
-        (lead, late, current as f64 / counted as f64, [fin(0), fin(1)], edits, backstop.unwrap_or(0))
+        for (i, (sim, _, _)) in sims.iter().enumerate() {
+            let st = sim.stats();
+            println!(
+                "MEASURED frame_sigs slow member {lo_ms}-{hi_ms} ms, machine {i}: signed {}, unrecorded {}, dropped {}, wrong_set {}",
+                st.sig_signed, st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set
+            );
+        }
+        let costs = probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).summary();
+        println!(
+            "MEASURED frame_sigs slow member {lo_ms}-{hi_ms} ms: roots taken in re-steps {} over {} replays (both machines)",
+            costs.roots_replayed, costs.replays
+        );
+        let signed = (sims.iter()).map(|(sim, _, _)| sim.stats().sig_signed).min().unwrap_or(0);
+        let counts = (sims.iter())
+            .map(|(sim, _, _)| sim.stats().sig_unrecorded + sim.stats().sig_dropped + sim.stats().sig_wrong_set)
+            .max()
+            .unwrap_or(0);
+        (lead, late, current as f64 / counted as f64, [fin(0), fin(1)], edits, backstop.unwrap_or(0), (signed, counts))
     }
 
     /// The acceptance on a fixed 1.2 s link: B's lead settles at the excess (72 - 6 + 3 = 69 frames, give or take the
@@ -7918,8 +8204,12 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "12 s of two members in the ball pit: release (--include-ignored)")]
     fn a_slow_member_stamps_ahead_and_none_of_its_entries_is_void_on_a_fixed_link() {
-        let (lead, late, current, fin, edits, backstop) = a_slow_member_run(1200, 1200, true);
+        let (lead, late, current, fin, edits, backstop, (signed, sig_counts)) = a_slow_member_run(1200, 1200, true);
         assert_eq!(backstop, 0, "a re-run backstop fired");
+        // M2 F1 (@fable-reviewer's F1c 3): an ordinary two-member run signs, and no signature frame of either member
+        // goes unrecorded, is dropped for want of a root, or has its set root refused.
+        assert!(signed > 0, "each member passed frame signatures to agreement");
+        assert_eq!(sig_counts, 0, "a member's signature counts");
         println!(
             "fixed 1.2 s: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}"
         );
@@ -7936,7 +8226,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "12 s of two members in the ball pit: release (--include-ignored)")]
     fn a_slow_member_stamps_ahead_and_none_of_its_entries_is_void_on_a_jittered_link() {
-        let (lead, late, current, fin, edits, backstop) = a_slow_member_run(900, 1500, true);
+        let (lead, late, current, fin, edits, backstop, _) = a_slow_member_run(900, 1500, true);
         assert_eq!(backstop, 0, "a re-run backstop fired");
         println!("0.9-1.5 s: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}");
         assert!((70..=93).contains(&lead), "B's lead {lead}");
@@ -7950,7 +8240,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "a control, in release: without stamp-ahead the slow member's entries void or finality stalls"]
     fn without_stamp_ahead_a_slow_member_s_entries_void_or_finality_stalls() {
-        let (lead, late, current, fin, edits, _) = a_slow_member_run(1200, 1200, false);
+        let (lead, late, current, fin, edits, _, _) = a_slow_member_run(1200, 1200, false);
         println!("no lead: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}");
         assert!(late > 0 || fin.iter().any(|&f| f < 540), "late voids {late}, finals {fin:?}");
     }
@@ -8194,6 +8484,9 @@ pub(crate) mod tests {
         capped: u64,
         /// Changes reported below the replica's tail (`RerunStatus::horizon_violations`): 0, or a bug.
         horizon_violations: u64,
+        /// (M2 F1) Frame signatures passed to agreement, then the three signature counts (`SimStats::sig_*`):
+        /// reported here, not asserted, since a dark member is no ordinary run (@fable-reviewer's F1c 3).
+        sigs: [u64; 4],
     }
 
     /// P2-6' (v0.1.3's join guard, @fable-reviewer's M1/M2 on 7a8443a6c): member 0's inviter, driven as
@@ -8434,6 +8727,10 @@ pub(crate) mod tests {
                     stalls: reruns.stalls,
                     capped: reruns.capped,
                     horizon_violations: reruns.horizon_violations,
+                    sigs: {
+                        let st = sim.stats();
+                        [st.sig_signed, st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set]
+                    },
                 }
             })
             .collect()
@@ -8453,6 +8750,10 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         for (i, m) in seen.iter().enumerate() {
             println!("member {i}: re-run stalls {}, capped samples {}", m.stalls, m.capped);
+            let [signed, unrecorded, dropped, wrong_set] = m.sigs;
+            println!(
+                "MEASURED frame_sigs dark {dark:?} keep_s {keep_s}, member {i}: signed {signed}, unrecorded {unrecorded}, dropped {dropped}, wrong_set {wrong_set}"
+            );
             let at = format!("keep_s {keep_s}, dark {dark:?}, member {i}: {m:?}");
             if m.final_frame + 60 < frames {
                 out.push(format!("{at}: finality didn't reach the present"));

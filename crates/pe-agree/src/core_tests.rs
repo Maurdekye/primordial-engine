@@ -59,7 +59,8 @@ struct Sim {
     /// (member, from ms, until ms): it proposes nothing in that window and spares its views, as pe-agree's node does
     /// while its backlog cap stops its cut; it still votes.
     no_lead: Option<(usize, i64, i64)>,
-    /// (member, from ms): the block fetches it sends from then on are lost, so a gap below it never fills.
+    /// (member, from ms): the block fetches it sends from then on (single and ranged) are lost, so a gap below it
+    /// never fills.
     no_fetch: Option<(usize, i64)>,
 }
 
@@ -105,7 +106,7 @@ impl Sim {
         if let Some((k, a)) = self.no_fetch
             && from == k
             && self.now >= a * MS
-            && matches!(msg, Msg::Fetch(_))
+            && matches!(msg, Msg::Fetch(_) | Msg::FetchAfter { .. })
         {
             return;
         }
@@ -716,4 +717,171 @@ fn orphans_over_one_gap_cost_a_tick_linear_steps_not_quadratic() {
     let steps = s.nodes[1].gap_steps() - before;
     eprintln!("{steps} gap-walk steps for the {} gaps below {orphans} orphans", gaps.len());
     assert!(!gaps.is_empty() && steps <= 4 * orphans as u64 + 16, "{steps} steps for the gaps {gaps:?}");
+}
+
+/// The block-fetch cliff (v0.1.3; @shader-lang's sim of S1's S-slow): member 3 is dark from `dark.0` to `dark.1` ms,
+/// its links `lag` ms one way all along. Returns the sim after `until` ms, and how many finals member 3 was behind the
+/// least of the others at the end.
+fn dark_member(timing: Timing, lag: i64, dark: (i64, i64), until: i64) -> (Sim, usize) {
+    let mut s = Sim::new(4, 3, vec![Role::Honest; 4], timing);
+    for i in 0..3 {
+        s.delay[i] = (2, 4);
+    }
+    // The sim's link delay is the mean of both ends' draws: twice the lag at member 3 gives `lag` one way.
+    s.delay[3] = (2 * lag, 2 * lag);
+    s.partition = Some((3, dark.0, dark.1));
+    s.run(until);
+    s.assert_agreement();
+    let others = (0..3).map(|i| s.finals[i].len()).min().unwrap();
+    let behind = others.saturating_sub(s.finals[3].len());
+    assert!(
+        !s.events[3].iter().any(|e| matches!(e, CoreEvent::CannotCatchUp)),
+        "told it can't catch up, though it can"
+    );
+    (s, behind)
+}
+
+#[test]
+fn a_member_dark_for_4_s_behind_a_300_ms_link_finalizes_again() {
+    // Before the ranged fetch it walked the missed chain back one block per 0.6 s round trip while 10 blocks a second
+    // were made, and the lowest missing block left every holder's history first: final for good at 142 [V, sim].
+    let (s, behind) = dark_member(Timing::default(), 300, (15_000, 19_000), 40_000);
+    assert!(behind <= 8, "member 3 is {behind} finals behind 21 s after its blackout (finals {:?})", finals(&s));
+    assert!(s.nodes[3].ranges_taken() >= 1, "caught up without a ranged answer");
+}
+
+#[test]
+fn a_member_dark_for_30_s_on_good_links_finalizes_again() {
+    // The 256-block history ran out after about 25.6 s: no holder could serve the first block it missed.
+    let (s, behind) = dark_member(Timing::default(), 2, (5_000, 35_000), 45_000);
+    assert!(behind <= 8, "member 3 is {behind} finals behind 10 s after a 30 s blackout (finals {:?})", finals(&s));
+}
+
+#[test]
+fn a_gap_of_2000_blocks_is_fetched_in_several_ranges_and_finalizes() {
+    // @fable-reviewer: the gap that separates fetching up from the committed block from walking down from the top.
+    // fast() makes 20 blocks a second, so 100 s dark is about 2,000 blocks: several byte-budgeted ranges.
+    let (s, behind) = dark_member(fast(), 2, (5_000, 105_000), 125_000);
+    assert!(behind <= 8, "member 3 is {behind} finals behind 20 s after a 100 s blackout (finals {:?})", finals(&s));
+    let ranges = s.nodes[3].ranges_taken();
+    eprintln!("{ranges} ranges taken in");
+    assert!(ranges >= 2, "{ranges} ranged answers: the gap didn't take several");
+}
+
+fn finals(s: &Sim) -> Vec<usize> {
+    s.finals.iter().map(|f| f.len()).collect()
+}
+
+#[test]
+fn a_ranged_answer_that_does_not_link_or_start_where_asked_is_refused_whole() {
+    // @fable-reviewer's row: a holder answering a chain that doesn't link, or isn't from the block asked from. Member 3
+    // is dark long enough to need a ranged catch-up; its asks are answered by member 0's real chain, twisted.
+    let mut s = Sim::new(4, 5, vec![Role::Honest; 4], fast());
+    s.partition = Some((3, 1_000, 21_000));
+    s.run(21_000);
+    // Member 0's committed chain after member 3's committed block, as an honest answer would carry it.
+    let (after, height) = s.nodes[3].committed_ref();
+    let honest = match s.nodes[0].answer_range(after, height) {
+        Msg::Blocks { chain, .. } => chain,
+        m => panic!("member 0 answered {m:?}"),
+    };
+    assert!(honest.len() >= 4, "only {} blocks to answer with", honest.len());
+    let now = HostTime(s.now);
+    let from = s.keys.key(0);
+    let twisted: Vec<(&str, BlockId, Vec<crate::core::Proposal>)> = vec![
+        ("doesn't start where asked", after, honest[1..].to_vec()),
+        ("doesn't link", after, {
+            let mut c = honest.clone();
+            c.swap(1, 2);
+            c
+        }),
+        ("for another block", BlockId(Hash::of("x", b"")), honest.clone()),
+    ];
+    for (what, asked, chain) in twisted {
+        s.nodes[3].expect_range(from, asked, height);
+        let before = s.nodes[3].committed_ref();
+        let r = s.nodes[3].receive(from, Msg::Blocks { after: asked, chain }, now, &s.keys);
+        assert_eq!(s.nodes[3].ranges_taken(), 0, "{what}: taken in ({r:?})");
+        assert_eq!(s.nodes[3].committed_ref(), before, "{what}: committed something");
+    }
+    // The honest answer is taken in, and commits.
+    s.nodes[3].expect_range(from, after, height);
+    s.nodes[3].receive(from, Msg::Blocks { after, chain: honest }, now, &s.keys).unwrap();
+    assert_eq!(s.nodes[3].ranges_taken(), 1);
+    assert!(s.nodes[3].committed_ref().1 > height, "the honest range committed nothing");
+}
+
+#[test]
+fn a_member_is_told_it_cannot_catch_up_only_once_every_other_member_keeps_nothing_so_old() {
+    // The "not kept" answer (@fable-reviewer): holders keep about 2 s of bodies here, and member 3 is dark for 30 s.
+    // Each holder in turn says it keeps nothing so old; only after the last one is member 3 told, and only once.
+    let mut s = Sim::new(4, 9, vec![Role::Honest; 4], fast());
+    for i in 0..4 {
+        s.nodes[i].set_body_cap(16 << 10);
+    }
+    s.partition = Some((3, 1_000, 31_000));
+    s.run(31_000);
+    let told = |s: &Sim| s.events[3].iter().filter(|e| matches!(e, CoreEvent::CannotCatchUp)).count();
+    assert_eq!(told(&s), 0, "told while still dark");
+    // Three holders, asked one by one on the back-off (1, 2 and 4 s after the gap shows).
+    s.run(36_000);
+    let early = told(&s);
+    s.run(60_000);
+    assert_eq!(told(&s), 1, "told {} times by 60 s ({early} by 36 s)", told(&s));
+    assert_eq!(s.nodes[3].ranges_taken(), 0, "took a range in although nobody keeps that far back");
+    // The others go on: a member that can't catch up is its own problem, not the session's (@fable-reviewer's M2).
+    let before: Vec<usize> = (0..3).map(|i| s.finals[i].len()).collect();
+    s.run(70_000);
+    let after: Vec<usize> = (0..3).map(|i| s.finals[i].len()).collect();
+    assert!(
+        (0..3).all(|i| after[i] >= before[i] + 150),
+        "the others stalled after member 3 was told: {before:?} -> {after:?}"
+    );
+    assert_eq!(told(&s), 1, "told again");
+}
+
+#[test]
+fn an_old_committed_block_delivered_again_fetches_nothing() {
+    // @fable-reviewer's probe (M1 on b5f27d065): handed one committed proposal from far below its committed height,
+    // a member sent 417 block fetches for 117 blocks, down to genesis, within 3 s. A block at or below the committed
+    // height is history now: kept nowhere, and no reason to fetch its parent.
+    let mut s = Sim::new(4, 11, vec![Role::Honest; 4], fast());
+    s.run(20_000);
+    let h = s.nodes[3].committed_ref().1;
+    assert!(h >= 200, "only {h} committed");
+    let old = s.nodes[0].kept_body(h / 3).expect("member 0 keeps that body");
+    let now = HostTime(s.now);
+    s.nodes[3].receive(s.keys.key(0), Msg::Propose(old), now, &s.keys).unwrap();
+    let out = s.nodes[3].take_out();
+    let fetches = out.iter().filter(|(_, m)| matches!(m, Msg::Fetch(_))).count();
+    assert_eq!(fetches, 0, "an old block set off {fetches} fetches");
+}
+
+#[test]
+fn a_member_asking_for_ranges_every_tick_gets_at_most_the_serve_budget() {
+    // @world-chunks' M2, @fable-reviewer's M3: a 41-byte ask brings up to 64 KiB back. Asked 100 times in one second,
+    // a holder answers at most RANGE_SERVE_BYTES_PER_S's worth.
+    let mut s = Sim::new(4, 13, vec![Role::Honest; 4], fast());
+    s.run(40_000);
+    let from = s.nodes[0].kept_body(10).expect("a kept body");
+    let (after, height) = (from.block.id(), from.block.height());
+    let asker = s.keys.key(3);
+    let now = HostTime(s.now);
+    let mut bytes = 0;
+    let mut answers = 0;
+    for _ in 0..100 {
+        s.nodes[0].receive(asker, Msg::FetchAfter { after, height }, now, &s.keys).unwrap();
+        for (_, m) in s.nodes[0].take_out() {
+            if let Msg::Blocks { chain, .. } = m {
+                answers += 1;
+                bytes += chain.iter().map(crate::codec::proposal_len).sum::<usize>();
+            }
+        }
+    }
+    eprintln!("{answers} answers, {bytes} bytes for 100 asks");
+    assert!(answers >= 1, "never answered");
+    assert!(bytes <= crate::core::RANGE_SERVE_BYTES_PER_S, "{answers} answers, {bytes} bytes in one second");
+    // A second later the asker may be answered again.
+    s.nodes[0].receive(asker, Msg::FetchAfter { after, height }, HostTime(s.now + 1_000 * MS), &s.keys).unwrap();
+    assert!(s.nodes[0].take_out().iter().any(|(_, m)| matches!(m, Msg::Blocks { .. })), "not answered a second later");
 }

@@ -387,7 +387,10 @@ fn replays_take_no_root_and_votes_root_their_cuts_from_the_kept_keyframe() {
     let (c_on, c_off) = (p_on.lock().unwrap().clone(), p_off.lock().unwrap().clone());
     assert!(c_on.replays > 20 && c_on.replays == c_off.replays, "a replay at every cut: {c_on:?}; {c_off:?}");
     assert!(c_off.roots_replayed >= 20, "off roots its re-stepped cut frames: {c_off:?}");
-    assert_eq!(c_on.roots_replayed, 0, "on takes no root in a replay: {c_on:?}");
+    // On takes a root in a replay only at a signature frame (M2 F1c: its record needs that state's own root), one each
+    // 120 frames at most, the default interval.
+    let sig_frames = end / pe_seams::sig_interval(120, K_APP);
+    assert!(c_on.roots_replayed <= sig_frames, "on roots only signature frames in a replay ({sig_frames}): {c_on:?}");
     let (s_on, s_off) = (pair.on.scratch(), pair.off.scratch());
     assert_eq!((s_on.frames, s_off.frames), (0, 0), "no vote re-stepped a frame: {s_on:?}; {s_off:?}");
     assert!(s_on.reused < s_off.reused, "on's votes rooted the replayed cuts from keyframes: {s_on:?}; {s_off:?}");
