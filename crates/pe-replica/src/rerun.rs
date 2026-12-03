@@ -463,6 +463,9 @@ pub struct MaskReport {
     pub tail_keys: (usize, usize),
     /// Rewinds that ended the check's comparison: its whole copy kept no state at g.
     pub twin_lost: u64,
+    /// Piece 7: whether the job kept the base's whole state at K (handed over with the swap), and, with the check on,
+    /// whether it equals the whole copy's state at K (its physics image and vector).
+    pub k_state: (bool, Option<bool>),
 }
 
 /// What the replica's re-runs did, for test 8's report (P3).
@@ -722,8 +725,16 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         twin: Option<OffLoop<W>>,
         k_seeds: (usize, usize),
         tail_keys: (usize, usize),
+        (k_state, k_equal): (Option<crate::replica::KState<W>>, Option<bool>),
     ) -> Self {
         let base = self.copy.frame();
+        // Piece 7: the base's whole state at K, kept as a whole job keeps its base (the masked copy, parked, saves
+        // none below P0): the swap hands it over, so B1's pin holds for a follow-up in [K, P0), and a feed below P0
+        // after the handover restarts from it. With the check on, it is compared with the whole copy's at K.
+        let k_kept = k_state.is_some();
+        if let Some((world, image, vector)) = k_state {
+            self.states.insert(base, CopyState { world, image: Arc::new(image), vector });
+        }
         self.whole = Some(whole);
         self.twin = twin;
         self.masked = true;
@@ -747,6 +758,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             restepped: 0,
             tail_keys,
             twin_lost: 0,
+            k_state: (k_kept, k_equal),
         });
         self.keep_masked_state();
         self
@@ -773,6 +785,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             restepped: 0,
             tail_keys: (0, 0),
             twin_lost: 0,
+            k_state: (false, None),
         });
         self
     }

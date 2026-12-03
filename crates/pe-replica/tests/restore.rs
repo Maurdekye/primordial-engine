@@ -3144,6 +3144,7 @@ fn masked_equals_whole(lane: &Lane) -> pe_replica::rerun::MaskReport {
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
     assert_eq!(r.first_phys_diff, None, "the copy's physics log is the whole copy's, frame by frame: {r:?}");
     assert_eq!(r.twin_lost, 0, "the check compared through every rewind: {r:?}");
+    assert_eq!(r.k_state, (true, Some(true)), "K's whole state kept, the whole copy's there: {r:?}");
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root at 416 as with masked jobs off");
     assert_eq!(faults_on, faults_off);
@@ -3993,13 +3994,12 @@ fn a_cut_over_a_floor_with_no_state_is_counted_stranded_not_pending_for_good() {
 /// The freeze fix's B1 under L4 (@engine-architect's merge review): a follow-up queued while a masked chase runs, with
 /// swaps on. The lanes' late push at 100 starts a masked job from K; while its copy is past 104 and still below P0,
 /// member 3's push at 104 on a resting ball lands below the copy and waits as the follow-up. A masked copy is parked
-/// from its start (restored at K with its reach) and a parked world can't be saved, so the job keeps no whole state
-/// below P0, K included (@neon-reviewer): the swap hands none at or below 104, B1's pin misses (counted in
-/// `followup_unpinned`), and the follow-up's base comes from the base search. Correct, only farther back; L4 piece 7
-/// counts it (and may hand K's state over, which turns this count to 0). The root after both swaps is the one with
-/// masked jobs off.
+/// from its start (restored at K with its reach) and a parked world can't be saved, so it saves no whole state below
+/// P0 (@neon-reviewer). L4 piece 7: the job keeps the base's whole state at K, equal to the whole copy's there, and
+/// the swap hands it over, so B1's pin holds (no `followup_unpinned`) and the follow-up starts at or above K. The root
+/// after both swaps is the one with masked jobs off. Red: the state at K not kept (the pin misses, as before piece 7).
 #[test]
-fn a_follow_up_queued_during_a_masked_chase_falls_back_to_the_base_search() {
+fn a_follow_up_queued_during_a_masked_chase_keeps_b1_s_pin_on_k() {
     let lane = lanes(true);
     let second_at = 104;
     let run = |masked: bool| {
@@ -4024,13 +4024,23 @@ fn a_follow_up_queued_during_a_masked_chase_falls_back_to_the_base_search() {
         let followup = live.rerun_reads().and_then(|(_, f)| f);
         assert_eq!(followup, Some(Frame(second_at)), "the push below the copy waits as the follow-up");
         let end = lane.late_at + 400;
+        let mut handed = None;
         while live.reruns().swaps < 2 && present < end - 20 {
             present += 2;
             live.advance(Frame(present), &mut s);
+            if live.reruns().swaps == 1 && handed.is_none() {
+                handed = Some(live.handed_states());
+            }
         }
+        let k = live.l4_masked_runs().first().map(|r| r.base);
+        let handed = handed.expect("the first swap");
+        assert!(k.is_none_or(|k| handed.contains(&k)), "the first swap handed K's state over: K {k:?}, {handed:?}");
         let counts = live.reruns();
         assert_eq!((counts.swaps, counts.followups), (2, 1), "the job and its follow-up swapped in: {counts:?}");
-        assert_eq!(counts.followup_unpinned, u64::from(masked), "a masked chase hands no state below P0: {counts:?}");
+        assert_eq!(
+            counts.followup_unpinned, 0,
+            "the swap handed a state at or below the follow-up's change: {counts:?}"
+        );
         let base = live.last_rerun().expect("the follow-up ran").base;
         live.advance(Frame(end), &mut s);
         let root = live.live_root(Frame(end / K * K - K));
@@ -4046,7 +4056,8 @@ fn a_follow_up_queued_during_a_masked_chase_falls_back_to_the_base_search() {
         "the follow-up landed mid-chase: K {:?}, copy {copy_at:?}, P0 {p0:?}",
         r.base
     );
-    assert!(base <= Frame(second_at), "the follow-up's base {base:?} is at or below its change");
+    assert_eq!(r.k_state, (true, Some(true)), "the job kept K's whole state, the whole copy's there: {r:?}");
+    assert!(r.base <= base && base <= Frame(second_at), "the follow-up's base {base:?} is in [K, {second_at}]");
     println!("K {:?} copy {copy_at:?} P0 {p0:?} follow-up base {base:?}, {} masked chases", r.base, reports.len());
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");

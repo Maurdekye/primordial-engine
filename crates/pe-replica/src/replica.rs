@@ -546,12 +546,12 @@ where
             Some(Err(why)) => Some(why),
             _ => None,
         };
-        if let Some(Ok((masked, twin, base, k_seeds, tail))) = mask {
+        if let Some(Ok((masked, twin, base, k_seeds, tail, k_state))) = mask {
             let whole: Box<dyn FnOnce() -> Option<crate::offloop::OffLoop<W>> + Send> =
                 Box::new(move || from.build(cancel).map(offloop));
             // The dry run reads the base's physics at K (the masked copy's is parked at P0).
             let job = crate::rerun::RerunJob::new(offloop(masked), every, RERUN_STATES)
-                .with_mask(whole, twin.map(offloop), k_seeds, tail)
+                .with_mask(whole, twin.map(offloop), k_seeds, tail, k_state)
                 .with_dry_on(dry, &base);
             return Some(Box::new(job) as Box<dyn Job>);
         }
@@ -694,7 +694,22 @@ fn sleep_time_of(physics: &PhysicsWorld, id: ObjectId) -> f32 {
 
 /// A masked job's copy, the check's whole copy, the base's physics at K (its dry run's), and the seeds the state at
 /// K added, by digest and by leaf ([`crate::l4mask::k_seeds`]).
-type MaskBuilt<W> = (ReplicaImpl<W>, Option<ReplicaImpl<W>>, PhysicsWorld, (usize, usize), (usize, usize));
+/// A masked job's start: the masked copy, the check's whole copy, the base's physics at K, the seed counts, the tail
+/// keys, and the base's whole state at K ([`KState`]) with, when the check's whole copy is built, whether it is that
+/// copy's state at K (physics hash and vector).
+type MaskBuilt<W> = (
+    ReplicaImpl<W>,
+    Option<ReplicaImpl<W>>,
+    PhysicsWorld,
+    (usize, usize),
+    (usize, usize),
+    (Option<KState<W>>, Option<bool>),
+);
+
+/// L4 piece 7: the base's whole state at K (its world, its physics image, its vector), kept by a masked job as a whole
+/// job keeps its base: a masked copy is parked from its start and can save no whole state below P0, so without it the
+/// swap hands none at or below a follow-up's change in [K, P0) and B1's pin misses.
+pub(crate) type KState<W> = (<W as WorldModel>::Saved, pe_physics::WorldImage, Vector);
 
 /// What a masked job starts from ([`ReplicaImpl::mask_start`]).
 struct MaskStart<W: WorldModel> {
@@ -731,7 +746,8 @@ impl<W: WorldModel> MaskStart<W> {
     /// refusal).
     fn build(self, cancel: Option<Arc<AtomicBool>>) -> Result<MaskBuilt<W>, &'static str> {
         let refused = "refused";
-        let base = PhysicsWorld::from_keyframe_with(self.physics, &self.key_k, &self.registry).map_err(|_| refused)?;
+        let mut base =
+            PhysicsWorld::from_keyframe_with(self.physics, &self.key_k, &self.registry).map_err(|_| refused)?;
         let live = PhysicsWorld::from_keyframe_with(self.physics, &self.live_k, &self.registry).map_err(|_| refused)?;
         let (ours, theirs) = (base.group_digests().map_err(|_| refused)?, live.group_digests().map_err(|_| refused)?);
         let base_leaves = W::leaves_of(&self.masked.saved).ok_or("model_has_no_leaves")?;
@@ -740,6 +756,8 @@ impl<W: WorldModel> MaskStart<W> {
         let counts = (digest.len(), leaf.len());
         let seeds: BTreeSet<ObjectId> = self.seeds.iter().copied().chain(digest).chain(leaf).collect();
         let k = self.masked.frame;
+        // Piece 7: the base's world and vector at K (the copy's world is the base's at K; its physics, below).
+        let k_world = self.masked.stale.is_none().then(|| (self.masked.saved.clone(), self.masked.vector.clone()));
         let mut r = self.masked.build(cancel.clone()).ok_or("no_copy")?;
         let seeds: Vec<ObjectId> = seeds.into_iter().filter(|&id| r.physics.has_body(id)).collect();
         let reach = match r.physics.restore_in_place(&self.key_k, &seeds, crate::l4dry::WHOLE_ABOVE) {
@@ -786,7 +804,15 @@ impl<W: WorldModel> MaskStart<W> {
             Some(t) => Some(t.build(cancel).ok_or("no_copy")?),
             None => None,
         };
-        Ok((r, twin, base, counts, tail))
+        // Piece 7: the base's whole state at K, its physics from K's keyframe (the one the reach restores from),
+        // written against the copy's registry so the copy restores it, and the swap hands it with its own registry.
+        // Not from a base with stale rows (a handed-over state carries none); a refused image keeps none.
+        let k_state = k_world.and_then(|(world, vector)| Some((world, r.physics.adopt_image(&mut base).ok()?, vector)));
+        let k_equal = k_state.as_ref().zip(twin.as_ref()).map(|((_, _, vector), t)| {
+            let hash = |p: &PhysicsWorld| p.physics_hash().ok();
+            hash(&base).is_some() && hash(&base) == hash(&t.physics) && *vector == t.vector
+        });
+        Ok((r, twin, base, counts, tail, (k_state, k_equal)))
     }
 }
 
@@ -3441,6 +3467,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// or a follow-up at or below the live frame will re-run it.
     pub fn rerun_reads(&self) -> Option<(Frame, Option<Frame>)> {
         self.rerun.as_ref().map(|_| (self.rerun_fed, self.rerun_followup))
+    }
+
+    /// The frames of the states swaps handed over (P6), oldest first: a follow-up's bases (tests).
+    pub fn handed_states(&self) -> Vec<Frame> {
+        self.rerun_states.keys().copied().collect()
     }
 
     /// The running job's frame, if one runs.
