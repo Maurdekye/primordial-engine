@@ -24,6 +24,8 @@ use pe_seams::{Agreement, Class, DomainId, HostTime, PairState, Pos, SigEvent, S
 use pe_world::{BlobStore, Input, World, perm};
 
 type Node = SeamNode<pe_agree::Node, ReplicaImpl<PeWorld>>;
+/// The agreed roots of the final cuts, by frame.
+type Finals = BTreeMap<u64, Vec<[u8; 32]>>;
 
 const CADENCE_NS: i64 = 100_000_000;
 
@@ -79,17 +81,13 @@ fn node(keys: &TestKeys, id: NodeId, odd: bool) -> Node {
 
 /// Runs three members for `secs`, member 3 with another world when `odd`, with `links` overriding the default link,
 /// and gives back the nodes and the final roots by frame.
-fn session(
-    secs: i64,
-    odd: bool,
-    links: Vec<(NodeId, NodeId, LinkCfg)>,
-) -> (BTreeMap<NodeId, Node>, BTreeMap<u64, Vec<[u8; 32]>>) {
+fn session(secs: i64, odd: bool, links: Vec<(NodeId, NodeId, LinkCfg)>) -> (BTreeMap<NodeId, Node>, Finals) {
     let keys = TestKeys::new(17, 3);
     let mut nodes: BTreeMap<NodeId, Node> = (1..=3).map(|id| (id, node(&keys, id, odd && id == 3))).collect();
     let mut sc = Scenario::new(17, secs as u64 * SEC);
     sc.links = links;
     let r = run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
-    let mut finals: BTreeMap<u64, Vec<[u8; 32]>> = BTreeMap::new();
+    let mut finals: Finals = BTreeMap::new();
     for rec in &r.trace.records {
         if let Ev::Final { frame, root, .. } = rec.ev {
             finals.entry(frame).or_default().push(root);
@@ -110,7 +108,7 @@ fn pair(nodes: &BTreeMap<NodeId, Node>, at: NodeId, x: NodeId, y: NodeId) -> Pai
 
 /// The MEASURED line: per member, the frames it signed, how many of its signed roots met a final cut's root at the
 /// same frame and matched it or not, and the events it raised.
-fn measure(label: &str, nodes: &mut BTreeMap<NodeId, Node>, finals: &BTreeMap<u64, Vec<[u8; 32]>>) -> Vec<SigEvent> {
+fn measure(label: &str, nodes: &mut BTreeMap<NodeId, Node>, finals: &Finals) -> Vec<SigEvent> {
     let mut all = Vec::new();
     for (id, n) in nodes.iter_mut() {
         let signed = n.signed().to_vec();
@@ -219,7 +217,7 @@ fn a_member_that_leaves_drops_out_and_the_others_stay_in_step() {
     nodes.insert(3, leaver.submit_at(4 * SEC as i64, Class::Protocol, pe_seams::LEAVE.to_vec()));
     let sc = Scenario::new(17, 12 * SEC);
     let r = run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
-    let mut finals: BTreeMap<u64, Vec<[u8; 32]>> = BTreeMap::new();
+    let mut finals: Finals = BTreeMap::new();
     for rec in &r.trace.records {
         if let Ev::Final { frame, root, .. } = rec.ev {
             finals.entry(frame).or_default().push(root);
