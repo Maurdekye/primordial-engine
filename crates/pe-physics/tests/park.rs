@@ -363,6 +363,34 @@ fn a_reach_replayed_in_place_from_a_grouped_keyframe_ends_as_the_full_replay() {
     }
 }
 
+/// The per-body digests compose by group across a shared static (pe-physics digest.rs): two histories that differ
+/// in pile 1 alone have the same ground and walls digests, so one history's statics and pile 0 with the other's pile
+/// 1 are the other's digests. A static's digest covers no contacts (re-solve step 4's masked root takes the
+/// unreached bodies' rows from the replaced history).
+#[test]
+fn per_body_digests_compose_by_group_across_a_shared_static() {
+    let config = PhysicsConfig::engine();
+    let (mut a, mut b) = (world(config, Order::PileByPile, &[0, 1]), world(config, Order::PileByPile, &[0, 1]));
+    for f in 0..200 {
+        if f == 120 {
+            b.push(oid(1, 7), Push::Impulse([2.0, 5.0, 0.0])).unwrap();
+        }
+        step(&mut a, f, &[0, 1]);
+        step(&mut b, f, &[0, 1]);
+    }
+    let (da, db) = (a.body_digests().unwrap(), b.body_digests().unwrap());
+    let pile1 = |id: &ObjectId| id.to_u128() >= 2000;
+    assert_ne!(
+        da.iter().filter(|(id, _)| pile1(id)).collect::<Vec<_>>(),
+        db.iter().filter(|(id, _)| pile1(id)).collect::<Vec<_>>(),
+        "the push changed pile 1"
+    );
+    let mut composed: Vec<_> =
+        da.iter().filter(|(id, _)| !pile1(id)).chain(db.iter().filter(|(id, _)| pile1(id))).copied().collect();
+    composed.sort_by_key(|(id, _)| *id);
+    assert_eq!(composed, db, "A's statics and pile 0 with B's pile 1 are B's digests");
+}
+
 /// The fallback at K: a reach holding more than the allowed share of the keyframe's awake bodies is refused as
 /// TooLarge before anything changes (nothing restored, nothing parked); under the share it is restored.
 #[test]

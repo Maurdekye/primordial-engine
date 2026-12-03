@@ -2,9 +2,12 @@
 //! (docs/spec/replica.md 5.1).
 //!
 //! A digest covers what one body carries: its pose bits, its velocities, its awake flag and sleep timer, and the
-//! touching contacts it shares with every body of a higher object id, manifold by manifold, point by point. Each
-//! pair is covered once, by its lower id. A contact with a body that has no object id (the grab anchor, which is
-//! not bound) is in neither side's digest; [`PhysicsWorld::check_hash`] covers it.
+//! touching contacts it covers, manifold by manifold, point by point ([`covers`]). Each touching pair is covered
+//! once: by its lower id between two non-static bodies, and by the non-static body when the other is static. A
+//! static body's digest covers no contacts, so it never sums the contacts of the groups resting on it (re-solve step
+//! 4: a masked root composes the reached groups' state with the replaced history's other groups). A contact with a
+//! body that has no object id (the grab anchor, which is not bound) is in neither side's digest;
+//! [`PhysicsWorld::check_hash`] covers it.
 //!
 //! **Equal digests do not mean equal futures.** A step also reads state that belongs to no body:
 //! - the id pools;
@@ -23,6 +26,7 @@ use box3d_rust::body::{
 use box3d_rust::core::NULL_INDEX;
 use box3d_rust::events::ContactData;
 use box3d_rust::math_functions::Vec3;
+use box3d_rust::types::BodyType;
 use box3d_rust::world::World;
 use pe_core::ids::ObjectId;
 
@@ -93,11 +97,22 @@ fn shape_position(world: &World, shape: usize) -> u32 {
     u32::MAX
 }
 
+/// Whether the digest of body `own` (Box3D index, object `own_id`) covers its touching contact with body `other`
+/// (`other_id`): never for a static body; always with a static one; otherwise by the lower id. Each touching pair is
+/// covered by exactly one side (two static bodies never touch).
+fn covers(world: &World, own: usize, own_id: ObjectId, other: usize, other_id: ObjectId) -> bool {
+    let is_static = |b: usize| world.bodies[b].type_ == BodyType::Static;
+    if is_static(own) {
+        return false;
+    }
+    is_static(other) || other_id > own_id
+}
+
 impl PhysicsWorld {
     /// Every bound body's [`BodyDigest`], in id order.
     ///
-    /// The contacts a body's digest covers are its touching contacts with bodies of a higher id. They are taken in a
-    /// canonical order: the other body's id, then this body's shape position, then the other's. Each carries:
+    /// The contacts a body's digest covers are its touching contacts with static bodies and with non-static bodies of
+    /// a higher id; a static body's covers none ([`covers`]). They are taken in a canonical order: the other body's id, then this body's shape position, then the other's. Each carries:
     /// - which side this body is (Box3D's shape A or B);
     /// - per manifold: the normal and the friction, twist and rolling impulses;
     /// - per point: the anchors, separations, impulses, normal velocity, feature id, triangle index and the
@@ -140,7 +155,7 @@ impl PhysicsWorld {
                 let Some(other_id) = owner.get(world.shapes[other].body_id as usize).copied().flatten() else {
                     continue;
                 };
-                if other_id <= id {
+                if !covers(world, index, id, world.shapes[other].body_id as usize, other_id) {
                     continue;
                 }
                 contacts.push((other_id, shape_position(world, own), shape_position(world, other), is_a, cd));
@@ -176,5 +191,38 @@ impl PhysicsWorld {
             out.push((id, BodyDigest(w.0.finish().0)));
         }
         Ok(out)
+    }
+
+    /// The touching pairs between bound bodies, each as (the body whose digest covers it, the other), in order, and
+    /// every touching pair as seen from both sides (lower id first), deduplicated: for the coverage test (each pair
+    /// covered exactly once).
+    #[doc(hidden)]
+    pub fn digest_coverage(&self) -> (Vec<(ObjectId, ObjectId)>, Vec<(ObjectId, ObjectId)>) {
+        let world = &self.world;
+        let mut owner: Vec<Option<ObjectId>> = vec![None; world.bodies.len()];
+        for (&id, body) in &self.bodies {
+            if let Some(slot) = owner.get_mut((body.index1 - 1) as usize) {
+                *slot = Some(id);
+            }
+        }
+        let (mut covered, mut all) = (Vec::new(), Vec::new());
+        for (&id, &body) in &self.bodies {
+            let index = (body.index1 - 1) as usize;
+            let capacity = body_get_contact_capacity(world, body).max(0) as usize;
+            for cd in body_get_contact_data(world, body, capacity) {
+                let (a, b) = ((cd.shape_id_a.index1 - 1) as usize, (cd.shape_id_b.index1 - 1) as usize);
+                let other = if world.shapes[a].body_id as usize == index { b } else { a };
+                let other_body = world.shapes[other].body_id as usize;
+                let Some(other_id) = owner.get(other_body).copied().flatten() else { continue };
+                all.push((id.min(other_id), id.max(other_id)));
+                if covers(world, index, id, other_body, other_id) {
+                    covered.push((id, other_id));
+                }
+            }
+        }
+        covered.sort_unstable();
+        all.sort_unstable();
+        all.dedup();
+        (covered, all)
     }
 }

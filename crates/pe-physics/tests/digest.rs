@@ -89,3 +89,43 @@ fn transfer_import_is_exact_and_per_body_import_is_not() {
         "the per-body import stayed equal for 600 frames: the control does not bite"
     );
 }
+
+/// A stack of three boxes on a static ground, its ids as given, settled.
+fn stack(ground: u128, boxes: [u128; 3]) -> PhysicsWorld {
+    use pe_physics::{BodyDesc, BodyKind, Geometry, ShapeDesc};
+    let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+    let floor = BodyDesc::new(BodyKind::Static, [0.0, -1.0, 0.0])
+        .with_shape(ShapeDesc::new(Geometry::Box { half_extents: [10.0, 1.0, 10.0] }));
+    pw.add_body(ObjectId::from_u128(ground), &floor).unwrap();
+    for (i, id) in boxes.into_iter().enumerate() {
+        let desc = BodyDesc::new(BodyKind::Dynamic, [0.0, 0.5 + 1.0 * i as f64, 0.0])
+            .with_shape(ShapeDesc::new(Geometry::Box { half_extents: [0.5, 0.5, 0.5] }).with_density(1.0));
+        pw.add_body(ObjectId::from_u128(id), &desc).unwrap();
+    }
+    for _ in 0..60 {
+        pw.step(1.0 / 72.0).unwrap();
+    }
+    pw
+}
+
+/// Each touching pair is covered by exactly one body's digest, whichever side has the higher id, and a static body's
+/// digest covers none: its contacts go into the other body's (re-solve step 4: a static's digest never sums the
+/// groups resting on it).
+#[test]
+fn each_contact_is_covered_once_and_never_by_a_static_body() {
+    for (ground, boxes) in [(1, [2, 3, 4]), (100, [2, 3, 4]), (3, [1, 2, 4])] {
+        let pw = stack(ground, boxes);
+        let (covered, all) = pw.digest_coverage();
+        assert_eq!(all.len(), 3, "ground {ground}: the ground and the boxes touch in a column: {all:?}");
+        let mut once: Vec<(ObjectId, ObjectId)> = covered.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+        once.sort_unstable();
+        assert_eq!(once, all, "ground {ground}: every touching pair covered exactly once");
+        let g = ObjectId::from_u128(ground);
+        assert!(covered.iter().all(|&(by, _)| by != g), "ground {ground}: a static covers no contact: {covered:?}");
+    }
+    let pile = pile_at(200);
+    let (covered, all) = pile.pw.digest_coverage();
+    let mut once: Vec<(ObjectId, ObjectId)> = covered.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+    once.sort_unstable();
+    assert_eq!(once, all, "the pile: every touching pair covered exactly once");
+}
