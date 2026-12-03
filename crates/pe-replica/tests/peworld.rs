@@ -4623,6 +4623,33 @@ mod frame_sigs {
         assert_eq!(Some(point.root), r.grid_root(point.frame), "the root of that state");
     }
 
+    // M2 (@neon-reviewer on F1b): below the floor, a kept final cut is signed on demand with its certified root.
+    #[test]
+    fn a_kept_cut_below_the_floor_is_signed_on_demand_with_its_certified_root() {
+        let entries = drops_at(&[3, N - 1, N + 2]);
+        let mut config = sig_config(true);
+        config.kept = pe_replica::KeptPolicy { every: K, window: 100 * N, max_bytes: usize::MAX };
+        let mut r = ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config).expect("a replica");
+        let mut s = Source::default();
+        entries.iter().cloned().for_each(|e| s.add(e));
+        r.advance(Frame(4 * N + 4), &mut s);
+        for (height, f) in [(1, N + K), (2, 3 * N)] {
+            let c = cut_at(&entries, height, f);
+            let root = r.root_at_cut(&c, &mut s).expect("my root");
+            assert_eq!(r.finalize(&FinalCut { cut: c, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        }
+        r.advance(Frame(4 * N + 8), &mut s);
+        assert_eq!(r.floor_frame(), Frame(3 * N));
+        let (mut oracle, _) = run(genesis(), &entries, 4 * N, true);
+        let asked = Frame(N + K + 3);
+        let (point, heads) = r.sig_point_at(asked, &s).expect("the kept cut at N + K");
+        assert_eq!(point.frame, Frame(N + K));
+        let last = entries.iter().rfind(|e| e.entry.stamp < point.frame).expect("an entry below it");
+        assert_eq!(heads, vec![head(last)]);
+        assert_eq!(point.digest, digest(&heads));
+        assert_eq!(Some(point.root), oracle.grid_root(Frame(N + K)), "the kept cut's certified root");
+    }
+
     // 4d (@fable-reviewer's control): with a cut grid of 9 frames (90 Hz at 0.1 s), N = 120 rounds to 117, so every
     // signature frame is a grid frame and has its root from the live step; two members sign the same frames alike.
     #[test]
@@ -4717,5 +4744,41 @@ mod frame_sigs {
             assert_eq!(Some(p.root), oracle.grid_root(p.frame), "the root at {:?}", p.frame);
         }
         assert_eq!(r.sig_counts().dropped, 0);
+    }
+
+    // H1 (@neon-reviewer on F1b): a final cut on a signature frame that leaves out an entry the live history stepped
+    // re-bases the live state on the cut there; the record at that frame becomes the cut's state, so the point signed
+    // there pairs the cut's digest with the cut's root, as a member that never had the entry signs it.
+    #[test]
+    fn a_re_based_signature_frame_is_signed_with_the_cut_s_state() {
+        let entries = drops_at(&[3, N + 2, 2 * N + 4]);
+        // The drop stamped N + 2 arrives late: the live history rolls back to it and re-steps 2N, recording no root.
+        let (mut r, mut s) = run(genesis(), &[entries[0].clone()], 2 * N + 6, true);
+        s.add(entries[1].clone());
+        s.add(entries[2].clone());
+        r.advance(Frame(2 * N + 8), &mut s);
+        // The final cut at 2N holds the first drop only: the late one is left out (S3 voids it).
+        let (mut oracle, mut os) = run(genesis(), &[entries[0].clone()], 4 * N, true);
+        let c2 = cut_at(&entries[..1], 1, 2 * N);
+        let root = r.root_at_cut(&c2, &mut s).expect("my root at 2N");
+        assert_eq!(Some(root), oracle.root_at_cut(&c2, &mut os).ok(), "the cut's state");
+        assert_eq!(r.finalize(&FinalCut { cut: c2, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        // A later final cut moves the floor past 2N (the fill below it).
+        r.advance(Frame(3 * N + 10), &mut s);
+        let c3 = cut_at(&entries[..1], 2, 3 * N);
+        let root3 = r.root_at_cut(&c3, &mut s).expect("my root at 3N");
+        assert_eq!(Some(root3), oracle.root_at_cut(&c3, &mut os).ok(), "the cut's state at 3N");
+        assert_eq!(r.finalize(&FinalCut { cut: c3, root: root3, voters: vec![] }, &mut s), Finalized::Agreed);
+        let mut points = Vec::new();
+        loop {
+            let p = r.sig_points(Frame(3 * N + 8), None, 10, &s);
+            if p.is_empty() {
+                break;
+            }
+            points.extend(p);
+        }
+        let at = points.iter().find(|p| p.frame == Frame(2 * N)).expect("2N is signed");
+        let (_, digest) = oracle.heads_at(Frame(2 * N)).expect("the oracle's heads at 2N");
+        assert_eq!((at.digest, Some(at.root)), (digest, oracle.grid_root(Frame(2 * N))), "the cut's digest and root");
     }
 }

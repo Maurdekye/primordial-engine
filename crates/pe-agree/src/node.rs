@@ -1457,7 +1457,9 @@ impl Node {
             progress: BTreeMap::new(),
             progress_sent: None,
             heads_sent: None,
-            sigs: crate::sigs::Sigs::new(cfg.sig_every),
+            // (@neon-reviewer's L5 on F1b) Rounded to the cut grid from the start, at the default rate `rate_hz`
+            // holds until the first tick sets the session's.
+            sigs: crate::sigs::Sigs::new(pe_seams::sig_interval(cfg.sig_every, cfg.cut_every(60))),
             announced: BTreeMap::new(),
             packages: crate::packages::Packages::default(),
             holder_hints: BTreeMap::new(),

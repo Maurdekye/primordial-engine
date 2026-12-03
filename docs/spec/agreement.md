@@ -1042,7 +1042,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     within a second (a guard: the stalled view's timeouts carry heads too).
   - *Frame signatures* (`Wire::FrameSig`, S3 v1.26, M2 F1; @fable-reviewer's design note "frame signatures replace
     the vote", draft 4c, sections 2 and 4; consensus v21). Beside the vote, changing nothing it decides. Every
-    `sig_every` frames (a must-match world setting, 120) a member's driver passes `sign_frame` its own state at that
+    `sig_every` frames (a must-match world setting, 120, rounded to the nearest multiple of the cut grid at the rate in
+    force: pe-seams `sig_interval`, so 117 at 90 Hz; a rate change moves signing to the new interval) a member's driver passes `sign_frame` its own state at that
     frame: the set digest (pe-seams `set_digest`: per chain with an applied entry, the chain, its last applied seq and
     that entry's id) and the root. The member signs (domain `pe.agree.framesig.v1`, with the line; the frame, digest,
     root and a revision) and sends it to every other member; the same frame, digest and root again sends nothing. A
@@ -1056,7 +1057,15 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     follows the newest frame it compared, a match below that is `SigEvent::Late` and changes nothing, and a desync
     clears only when a later frame is in step. No shared digest for 3 signature periods makes a pair that isn't
     desynced "catching up": one of them lacks entries, which is no fault. `pair_states()` gives every pair, and
-    `sig_events()` the changes. Tests: pe-agree sigs_tests.rs and node_tests/frame_sigs.rs.
+    `sig_events()` the changes, from a bounded queue: `sig_events_dropped()` (S3 v1.27) counts the events dropped past
+    its bound, and when it rises a reader reads `pair_states()` again. A departed member's pairs and held signatures
+    go with it. For a joiner's donor (F5), `sign_on_demand` signs one point of the member's own (a kept state, off the
+    grid as often as not) for one asker: not sent, not kept among the shared signatures and not compared, and the
+    same point gives the same signature again. On the replica's side (pe-replica, S2), the live step records the
+    state's absolute heads at each signature frame with the root it took there, a re-step or a re-run's swap records
+    them again, and `sig_points` hands the driver the frames due under the three signing rules; `sig_point_at` serves
+    the donor's point. Tests: pe-agree sigs_tests.rs and node_tests/frame_sigs.rs; pe-replica peworld.rs (frame_sigs),
+    restore.rs and preview.rs.
   - *Awaited members* (`awaited(frame)`, S3 v1.23; v0.1.3 P2-6', the user's U3 (b), 11-30): the present members,
     this one aside, whose part of the horizon (the lowest over their chains, as above) is below `frame`: this member
     can't yet count everything they stamped before it as held. A silent member stays awaited at a frame past its last

@@ -1796,10 +1796,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     Some(heads) => {
                         self.sig_heads.insert(*f, SigState { heads, root: Some(*root) });
                     }
-                    None => self.sig_counts.unrecorded += 1,
+                    // (@fable-reviewer's Low 1 on F1b's fixes) The old record there goes too: the floor's fill would
+                    // pair its heads with this pass's root.
+                    None => {
+                        self.sig_heads.remove(f);
+                        self.sig_counts.unrecorded += 1;
+                    }
                 }
             }
         }
+        // (@neon-reviewer's L4 on F1b) As the live step's records are.
+        self.trim_sig_heads();
         self.vector = swap.vector.clone();
         self.ring.truncate_after(t);
         self.keyframe(t);
@@ -2860,15 +2867,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// root there where one was taken of a canonical state.
     fn record_sig_heads(&mut self, at: Frame, root: Option<Hash>) {
         let Some(heads) = self.absolute_heads(&self.vector) else {
+            // (Low 1) The old record at `at` goes too: the floor's fill would pair its heads with this step's root.
+            self.sig_heads.remove(&at);
             self.sig_counts.unrecorded += 1;
             return;
         };
         self.sig_heads.insert(at, SigState { heads, root });
+        self.trim_sig_heads();
+    }
+
+    /// (M2 F1) The newest [`SIG_HEADS_KEPT`] records stay, and what was signed below the oldest goes.
+    fn trim_sig_heads(&mut self) {
         while self.sig_heads.len() > SIG_HEADS_KEPT {
             self.sig_heads.pop_first();
         }
-        let low = self.sig_heads.keys().next().copied().unwrap_or(at);
-        self.sig_signed = self.sig_signed.split_off(&low);
+        if let Some(&low) = self.sig_heads.keys().next() {
+            self.sig_signed = self.sig_signed.split_off(&low);
+        }
     }
 
     /// (M2 F1) The signature frames recorded at or below `through`, with the absolute heads of the state there (chain
@@ -2961,7 +2976,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                         Err(RootError::NotKept | RootError::Damaged) => {
                             self.sig_heads.remove(&f);
                             self.sig_counts.dropped += 1;
-                            restepped = false;
+                            // (Low 2) The slot stays taken: a refusal can come after a whole re-step, and one call
+                            // runs at most one. Removing the record already ends the block across calls.
                             continue;
                         }
                         Err(_) => continue,
@@ -2977,30 +2993,39 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (M2 F1; @api-eng's first call, for F5's donor) The signature point of the newest state this replica keeps at or
     /// below `at_or_below`: a kept cut's state or a ring keyframe, whichever is newer, off the signature grid as often as
-    /// not (kept states thin with age). Its heads are made absolute ([`Self::heads_of_kept`]) and its root is taken by
-    /// [`Self::root_of_set`]. `None` where no such state is kept, its heads can't be made absolute, or its root can't be
-    /// had. pe-agree signs it for the asker alone, outside the shared signatures.
+    /// not (kept states thin with age). Its heads are made absolute ([`Self::heads_of_kept`]). A kept cut's root is its
+    /// certified one; a ring keyframe's is taken by [`Self::root_of_set`], so only one at or above the base frame serves
+    /// (@neon-reviewer's M2 on F1b: one below it doesn't shadow an older kept cut). `None` where no such state is kept,
+    /// its heads can't be made absolute, or its root can't be had. pe-agree signs it for the asker alone, outside the
+    /// shared signatures.
     pub fn sig_point_at(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<(SigPoint, Vec<ChainHead>)> {
-        let (k, heads) = self.heads_of_kept(at_or_below)?;
-        let root = self.root_of_set(k, &heads, source).ok()?;
+        let (k, vector, kept_root) = self.newest_kept(at_or_below)?;
+        let heads = self.absolute_heads(&vector)?;
+        let root = match kept_root {
+            Some(root) => root,
+            None => self.root_of_set(k, &heads, source).ok()?,
+        };
         Some((SigPoint { frame: k, digest: digest_of(&heads), root }, heads))
     }
 
     /// (M2 F1) The newest kept state's frame at or below `at_or_below`, and its absolute heads.
     pub fn heads_of_kept(&self, at_or_below: Frame) -> Option<(Frame, Vec<ChainHead>)> {
-        let ring = self.ring.at_or_before(at_or_below).map(|(k, key)| (k, &key.vector));
-        let kept = self.kept.range(..=at_or_below).next_back().map(|(k, s)| (*k, &s.vector));
-        let (k, vector) = match (ring, kept) {
-            (Some(r), Some(c)) => {
-                if r.0 >= c.0 {
-                    r
-                } else {
-                    c
-                }
-            }
-            (r, c) => r.or(c)?,
-        };
-        Some((k, self.absolute_heads(vector)?))
+        let (k, vector, _) = self.newest_kept(at_or_below)?;
+        Some((k, self.absolute_heads(&vector)?))
+    }
+
+    /// (M2 F1) The newest state kept at or below `at_or_below` that a signature can root: a ring keyframe at or above
+    /// the base frame (rooted by a set re-step), or a kept final cut (its certified root, given here).
+    fn newest_kept(&self, at_or_below: Frame) -> Option<(Frame, Vector, Option<Hash>)> {
+        let base = self.base_frame();
+        let ring = (self.ring.at_or_before(at_or_below)).filter(|(k, _)| *k >= base).map(|(k, key)| (k, &key.vector));
+        let kept = self.kept.range(..=at_or_below).next_back().map(|(k, s)| (*k, &s.vector, s.root));
+        match (ring, kept) {
+            (Some(r), Some(c)) if c.0 > r.0 => Some((c.0, c.1.clone(), Some(c.2))),
+            (Some(r), _) => Some((r.0, r.1.clone(), None)),
+            (None, Some(c)) => Some((c.0, c.1.clone(), Some(c.2))),
+            (None, None) => None,
+        }
     }
 
     /// (M2 F1; @fable-reviewer's A1 and the answer to F1b's question) My root of the state at `at` with exactly `heads`
@@ -4078,8 +4103,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.live_transfers.retain(|f, _| *f >= at);
         self.stepped.retain(|f, _| *f >= at);
         self.live.insert(at, root);
+        self.record_floor_sig(at, root);
         self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0.saturating_sub(at.0));
         true
+    }
+
+    /// (M2 F1; @neon-reviewer's H1 on F1b) The live state was just put back to the floor's certified state at `at` (a
+    /// re-base, or an abandoned replay), and the next step starts after `at`, so nothing records `at` again: at a
+    /// signature frame its record becomes that state's heads and root. The replaced history's record would otherwise
+    /// stay, and a root-less one would take the floor's root at the next fill, a digest paired with another state's
+    /// root. Where the live state isn't at `at` (no keyframe restored), the record goes; the step through `at` records
+    /// it again.
+    fn record_floor_sig(&mut self, at: Frame, root: Hash) {
+        if !at.0.is_multiple_of(self.sig_interval()) {
+            return;
+        }
+        if self.frame == at {
+            self.record_sig_heads(at, Some(root));
+        } else {
+            self.sig_heads.remove(&at);
+        }
     }
 
     /// The live history after frame `k` is being replaced: its roots, stepped ids and outcomes go.
@@ -4782,6 +4825,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
         }
         self.live.insert(at, root);
+        self.record_floor_sig(at, root);
         // finalize's my_root just re-stepped `[k, at)` with exactly the cut's entries, k at or before g.
         self.outcomes.retain(|_, (f, _)| *f < g);
         let scratch = std::mem::take(&mut self.scratch_records);
