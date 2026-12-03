@@ -919,6 +919,12 @@ pub struct ReplicaImpl<W: WorldModel> {
     rerun_since: Option<Frame>,
     rerun_now: Frame,
     rerun_gap: u64,
+    /// The present when the running job's parked swap first waited for the live line to reach its frame (A1).
+    swap_wait: Option<Frame>,
+    /// A follow-up queued by `start_followup` and not started yet: its change's frame (B1's counts).
+    followup_start: Option<Frame>,
+    /// C(1) on (`finalize` holds back a cut a running copy rooted); off only in the backstop's own test.
+    final_waits_on: bool,
     /// The script runner it was given (crate::logic). Without one it refuses to step a world with scripts.
     runner: Option<Box<dyn ScriptRunner>>,
     /// The replay costs it measures for its driver, if given a probe (crate::costs); without one no step is timed.
@@ -1242,6 +1248,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_since: None,
             rerun_now: Frame(0),
             rerun_gap: 0,
+            swap_wait: None,
+            followup_start: None,
+            final_waits_on: true,
         };
         let root = r.is_cut_frame(Frame(0)).then(|| r.take_root());
         r.keyframe(Frame(0));
@@ -1473,6 +1482,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// follow-up job, from the lowest.
     fn start_followup(&mut self) {
         if let Some(f) = self.rerun_followup.take() {
+            self.followup_start = Some(f);
             self.rerun_late = true;
             self.rerun_low = self.rerun_low.min(f);
             self.rerun_pending = Some(self.rerun_pending.map_or(f, |p| p.min(f)));
@@ -1502,6 +1512,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // the floor, within the same budget.
         let floor = self.floor_frame();
         if self.rerun_late && self.rerun_pending.is_none() && !self.fold_marks.contains_key(&floor) && floor.0 > 0 {
+            // A fold already past the floor never marks it (the floor moved onto a frame it passed unmarked): back to
+            // the newest mark at or below it, as `install` winds it back for handed-over states (@fable-reviewer).
+            if self.fold.as_ref().is_some_and(|(f, _)| *f > floor) {
+                self.fold = self.fold_marks.range(..=floor).next_back().map(|(k, v)| (*k, v.clone()));
+            }
             let _ = self.rerun_fold(Frame(floor.0 - 1), source);
         }
         let floor = self.floor_frame();
@@ -1542,6 +1557,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         job.set_present(cap);
         job.set_swap_floor(floor);
+        // B1: the copy keeps its newest state at or below the queued follow-up's change, or, with none queued, at or
+        // below the source's horizon (the arrival edge of a backlog that comes oldest first: the told row's changes
+        // land at it, 406 of 407), so the swap hands over a base near the next follow-up's change. A heuristic, not an
+        // invariant: the replica keeps the largest horizon it was given, a source can report a change below it above
+        // the tail (uncounted), and a later change can land below a queued follow-up's. A follow-up that starts below
+        // its pinned state, or with none, is the base search's fallback, counted in `followup_unpinned`.
+        job.pin(self.rerun_followup.or(self.horizon));
         // P6: no hold. A job is never rewound, so it never waits behind the horizon for a backlog: a stamp that lands
         // behind it goes to the follow-up (a steady late member held the swap off for good under the old hold).
         job.set_hold(None);
@@ -1571,7 +1593,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.reruns.catchup_stalls += 1;
             }
         }
-        if let Some(swap) = job.take_swap() {
+        // A1: a swap is installed only at or below the live frame (`install`'s contract, the feed cap's). The live line
+        // can be below a parked swap's frame after a roll-back (a change below the floor re-steps from the floor), and
+        // during a replay: the swap then waits, parked, until the live line has stepped to its frame. Taking it there
+        // was `Stale`, which threw the job away and restarted from the lowest late entry (the told row's member 1 at
+        // 4 ms: base 6 to 2700, twice). While it waits, a change at or above T rewinds its feed and one below T queues
+        // the follow-up, as for any running job. What bounds the wait: the live line's re-step from its roll-back
+        // floor to T, between changes; a member whose live line is pinned below T by changes arriving faster than that
+        // re-step waits as long as they do (counted: `parked_waits`, `parked_wait_max`).
+        let waits = job.frame() > self.frame || self.replay.is_some();
+        if waits {
+            if job.parked_swap().is_some() {
+                let since = *self.swap_wait.get_or_insert_with(|| {
+                    self.reruns.parked_waits += 1;
+                    present
+                });
+                self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
+            }
+        } else if let Some(swap) = job.take_swap() {
+            self.swap_wait = None;
             let job = self.rerun.take().expect("running");
             let (unmatched, restarts, frames) = job.counts();
             self.reruns.unmatched += unmatched;
@@ -1741,6 +1781,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.catchup_counted = false;
                 self.catchup_restarts = 0;
                 self.rerun_since = None;
+                self.swap_wait = None;
+                // B1's counts: a follow-up's base, its frames to re-step, and whether it started below the newest
+                // state a swap handed over at or below its change (the pin missed: the base search's fallback).
+                if let Some(c) = self.followup_start.take() {
+                    self.reruns.followups += 1;
+                    self.reruns.followup_frames += self.frame.0.saturating_sub(k.0);
+                    let pinned = self.rerun_states.range(..=c).next_back().map(|(g, _)| *g);
+                    if pinned.is_none_or(|g| k < g) {
+                        self.reruns.followup_unpinned += 1;
+                    }
+                }
                 self.rerun_fed = k;
                 self.rerun_base = k;
                 self.rerun_base_vector = self.fold_marks.get(&k).cloned().unwrap_or_default();
@@ -1865,8 +1916,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             (swap.states.into_iter().filter(|(f, ..)| *f >= tail))
                 .map(|(f, world, image, vector)| (f, RerunState { world, image, vector, registry: registry.clone() })),
         );
+        // B1: the newest state at or below the queued follow-up's change stays, whatever its age: the follow-up's base.
+        let keep = self.rerun_followup.and_then(|f| self.rerun_states.range(..=f).next_back().map(|(g, _)| *g));
         while self.rerun_states.len() > 2 * RERUN_STATES {
-            self.rerun_states.pop_first();
+            let Some(g) = self.rerun_states.keys().copied().find(|g| Some(*g) != keep) else { break };
+            self.rerun_states.remove(&g);
         }
         // The fold marks a state's frame only as it passes it: wind it back below the handed-over states, so the
         // follow-up's base search can take them (else it starts below the earlier job's late entries, and the spans
@@ -1881,8 +1935,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_floor = Some((t, root));
         self.cut_vectors.clear();
         self.cut_vectors_t.clear();
-        self.stranded_cuts.clear();
-        self.stranded_alone.clear();
+        // The stranded run's first-seen frames stay (@fable-reviewer): a cut no line can root stays stranded across
+        // back-to-back swaps, so it still ages; one that roots from the new T ends the run (`rerun_root`).
         self.rerun_passed.retain(|f, _| *f < t);
         self.rerun_passed.extend(swap.passed.into_iter().filter(|(f, ..)| *f < t).map(|(f, v, h)| (f, (v, h))));
         while self.rerun_passed.len() > crate::rerun::PASSED_KEPT {
@@ -1917,6 +1971,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// - Below T: `mine` is the copy's root there (C2), with no state: the floor moves without a key or a held state.
     ///   `Cv` stays at the last agreed cut whose state is held, which rung 1 replays from with the cut's entries, the
     ///   late ones included.
+    /// - From a running job's copy that no swap has handed over (a follow-up's root, `rerun_roots`), at or above T or
+    ///   below it: never here. [`Self::finalize`] holds such a cut back until that job's swap moves T past it, so it
+    ///   goes final below T as above, from that copy's vector (C(1); the told row's member 1 at 4 ms, 2026-12-03,
+    ///   whose floor went to 3324 with no state and stayed there).
     /// - Either way the line without the late entries is done (cut sets only grow): its keys in [old floor, T) go,
     ///   and nothing is derived from them. Once the floor reaches T, the swap's state is the floor's and the re-run's
     ///   state clears.
@@ -1937,6 +1995,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.finals.retain(|f| f.0 != at);
         self.finals.push_back((at, mine));
         let held = self.held_here(&mine).is_some();
+        // C(1): a floor without a state is only ever below a standing T, which no roll-back goes below
+        // ([`Self::finalize`]).
+        debug_assert!(
+            held || at.frame < t || !self.final_waits_on,
+            "a floor at {:?}, at or above T {t:?}, with no state",
+            at.frame
+        );
+        debug_assert!(
+            held || !self.final_waits_on || self.rerun_passed.get(&at.frame).is_some_and(|(_, r)| *r == mine),
+            "a floor at {:?} below T with no state, rooted by a copy no swap handed over",
+            at.frame
+        );
         let verdict = if mine == cut.root {
             if held {
                 self.cv = Some((cut.cut.clone(), mine));
@@ -2090,6 +2160,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let (all_live, all_held, held) = match late_floor {
             Some(v) => (false, true, v),
             None => {
+                // C(2): a floor with no live key and no held vector (a floor moved without a state, or with one from
+                // before my last import) gets neither back from anything that runs: the cut is stranded, counted, and
+                // goes to rung 2, never `Pending` for good unseen (the told row's member 1 at 4 ms, 2026-12-03). A
+                // missing fold mark the fold still brings (`rerun_tick` winds it back when it passed the floor).
+                if self.ring.get(floor).is_none() {
+                    return Some(self.stranded_cut(cut.at, floor, false));
+                }
                 let (Some(live), Some(held)) = (self.ring.get(floor).map(|k| &k.vector), self.fold_marks.get(&floor))
                 else {
                     return Some(Err(RootError::Pending));
@@ -2172,13 +2249,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return Some(match passed {
                 Some(root) => Ok(root),
                 // The copy is gone, so what it passed won't change: stranded unless something runs.
-                None => self.stranded_cut(cut.at, floor),
+                None => self.stranded_cut(cut.at, floor, true),
             });
         }
         // C1: at or above T, the held state at T is a base only if the cut's set has its vector there.
         let base = self.held_here(&root_t).map(|h| h.vector.clone());
         if base.is_none() || self.cut_vectors_t.get(&cut.at) != base.as_ref() {
-            return Some(self.stranded_cut(cut.at, floor));
+            return Some(self.stranded_cut(cut.at, floor, true));
         }
         self.stranded_cuts.remove(&cut.at);
         if let Some(&root) = self.voted.get(&cut.at) {
@@ -2200,11 +2277,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// covered cut rooting between them ([`Self::rerun_root`]) and its oldest is [`STRANDED_INTERVALS`] cut intervals
     /// old, the run is counted once and each of its cuts answers `Damaged`, so rung 2 repairs it. A single cut asked
     /// alone for a long view never fires. Each count is a bug to report.
-    fn stranded_cut(&mut self, cut: CutRef, floor: Frame) -> Result<Hash, RootError> {
-        let can_change = self.rerun.is_some()
-            || self.rerun_pending.is_some()
-            || self.rerun_followup.is_some()
-            || !self.fold_marks.contains_key(&floor);
+    ///
+    /// What can still change it is asked of this cut (@fable-reviewer, the told row at 4 ms): a running job only if
+    /// its base is at or below the cut's frame (a copy from above it never passes it), a pending start or a follow-up
+    /// only if its change is at or below it, and the fold only while it can still reach the floor. A chain of short
+    /// follow-ups above the cut, each swapping 6 to 18 frames after the last, kept the run from ever aging before.
+    /// `runs_can_help` false: nothing a job or the fold does can root it (no state at the floor).
+    fn stranded_cut(&mut self, cut: CutRef, floor: Frame, runs_can_help: bool) -> Result<Hash, RootError> {
+        let at = cut.frame;
+        let fold_can = self.fold.as_ref().is_none_or(|(f, _)| *f <= floor) && !self.fold_marks.contains_key(&floor);
+        let can_change = runs_can_help
+            && ((self.rerun.is_some() && self.rerun_base <= at)
+                || self.rerun_pending.is_some_and(|p| p <= at)
+                || self.rerun_followup.is_some_and(|f| f <= at)
+                || fold_can);
         if can_change {
             self.stranded_cuts.retain(|_, (_, counted)| *counted);
             return Err(RootError::Pending);
@@ -2636,6 +2722,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut r = self.with_swaps(within);
         r.rerun_install = Some(install_wrong_root::<W>);
         r
+    }
+
+    /// C(1) off: a cut a running job's copy rooted goes final at once, as before the told-row fix, so the stranded-cut
+    /// backstop's own test (C(2)) can reach the state C(1) prevents.
+    #[doc(hidden)]
+    pub fn without_final_waits(mut self) -> Self {
+        self.final_waits_on = false;
+        self
     }
 
     /// The cap on held-over entries (L1), lowered for its test.
@@ -5637,6 +5731,39 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // swap it waits.
         if let Some(r) = self.rerun_root(&cut.cut, &*source) {
             return match (r, self.rerun_floor) {
+                // C(1): my root from a running job's copy (`rerun_roots`) that no swap has handed over yet: with no
+                // held state for it, and, below T, not the root the last swap's copy passed there. `finalize_rerun`
+                // would take the floor's vector from the last swap's copy (below T, which lacks what this copy has)
+                // or move the floor with no state, no vector and, past the clear at or above T, no re-run left to give
+                // one: every later covered cut `Pending` for good (the told row's member 1 at 4 ms, final 3324,
+                // 2026-12-03). The cut waits for that job's swap, as a cut does before the first swap: the swap's T is
+                // past the copy's frame, so the cut then goes final below T from the copy's root and vector there
+                // (`rerun_passed`), the floor without a state that only below a standing T exists. With nothing left to
+                // run that swap never comes: rung 2. A root from T's held state whose snapshot `release` let go is
+                // re-stepped from T once.
+                (Ok(mine), Some((t, _)))
+                    if self.final_waits_on
+                        && self.held_here(&mine).is_none()
+                        && (at.frame >= t || self.rerun_passed.get(&at.frame).map(|(_, r)| *r) != Some(mine)) =>
+                {
+                    let from_copy = self.rerun_roots.get(&at) == Some(&mine);
+                    if from_copy
+                        && (self.rerun.is_some() || self.rerun_pending.is_some() || self.rerun_followup.is_some())
+                    {
+                        self.reruns.final_waits += 1;
+                        return Finalized::NotReady;
+                    }
+                    if !from_copy && at.frame >= t {
+                        self.voted.remove(&at);
+                        if let Some(Ok(again)) = self.rerun_root(&cut.cut, &*source)
+                            && self.held_here(&again).is_some()
+                        {
+                            return self.finalize_rerun(cut, again, t, &mut *source);
+                        }
+                    }
+                    self.repairing_since.get_or_insert(at.frame);
+                    Finalized::Damaged
+                }
                 (Ok(mine), Some((t, _))) => self.finalize_rerun(cut, mine, t, &mut *source),
                 (Err(RootError::Damaged), _) => {
                     self.repairing_since.get_or_insert(at.frame);
@@ -6068,6 +6195,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             // failure as during the job. `rerun_late` covers that stretch today; this term keeps it covered.
             under_way: self.rerun_late || !self.rerun_idle() || self.rerun_floor.is_some(),
             horizon_violations: self.horizon_violations,
+            parked_waits: self.reruns.parked_waits,
+            parked_wait_max: (self.reruns.parked_wait_max)
+                .max(self.swap_wait.map_or(0, |since| self.rerun_now.0.saturating_sub(since.0))),
+            followups: self.reruns.followups,
+            followup_frames: self.reruns.followup_frames,
+            followup_unpinned: self.reruns.followup_unpinned,
         }
     }
 

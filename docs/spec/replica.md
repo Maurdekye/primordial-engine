@@ -624,7 +624,8 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance ahead of it. It keeps a state of its own
-    every second, the newest eight. A change at or above its frame is fed to it. A change below it waits for one
+    every second, the newest eight, and one more pinned for the next follow-up (B1, below). A change at or above its
+    frame is fed to it. A change below it waits for one
     follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
     state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)
   - **The cap** (2026-12-03, the finality stop at 9 ms a frame): the job reads no frame the live line hasn't stepped.
@@ -680,10 +681,25 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Install:** the world save restored, and the transfer restored in place through its own slots (`restore_transfer`:
     the epoch, the registry and every image saved before still hold). C3: my root at T, taken from the installed
     state, must be the copy's; otherwise the backup goes back, a fault is counted and no new job starts (it would repeat
-    it). A swap the live replica moved past (the floor above T, a replay under way) is stale, and a new job starts. On
-    success the ring's keyframe at T is the installed state with the copy's vector, the history after T goes, T gets a
+    it). A swap the floor moved past (the floor above T) is stale, and a new job starts. On success the ring's keyframe at T is the installed state with the copy's vector, the history after T goes, T gets a
     held snapshot, and `rerun_floor` is T: no rollback goes below T, and the live line re-steps T..present on the next
     advance (at most w + 1 frames). [V desktop, 500 balls: `restore_transfer` 0.763 ms, `restore_image` 0.712 ms.]
+  - **A swap ahead of the live line** (A1, 2026-12-03; the told row's member 1 at 4 ms a frame,
+    @ticket:primordial-engine/v0-1-3-a-member-returning-from-40-s-dark-freezes): a swap is installed only at or below
+    the live frame, the cap's contract. The live line can be below a parked swap's T after a roll-back (a change below
+    the floor re-steps the live line from the floor), and during a replay: the swap then waits, parked, until the live
+    line has stepped to T. Before this it was taken at once and answered stale, and the new job re-ran every late entry
+    from the lowest: the told row's member 1 parked at 2700 with its live line at 2664, twice, each time re-stepping
+    2,700 frames from frame 6, and agreement, which needed its vote, stopped. While it waits, a change at or above T
+    rewinds the job's feed and one below T queues the follow-up, as for any running job. What bounds the wait: the live
+    line's re-step from its roll-back floor to T between changes. A member whose live line is pinned below T by changes
+    arriving faster than that re-step waits as long as they keep coming (no worse than the chain of restarts it
+    replaces). The waits are counted (S2 v1.23's `RerunStatus::parked_waits`, and `parked_wait_max`, the longest in
+    live present frames, the running one included), and pe-app's cliff rows print and bound them. Tests [V]:
+    `restore.rs`'s `a_swap_parked_above_the_live_line_is_not_installed_while_the_line_stays_below_it` (the control:
+    further changes below the floor keep the live line below T; red on main: installed stale, a second job) and
+    `a_swap_parked_above_a_rolled_back_live_line_is_installed_once_the_line_reaches_it` (red on main: two jobs, one
+    stale install).
   - **Votes after the swap:** a cut at or above T that holds the late entries re-steps from T's held state when its
     set's vector at T is the held state's (C1); one below T is the copy's root at its frame when the copy's vector there
     is the cut's (C2); one at or above T without them is `Pending`, as no such line runs any more.
@@ -695,7 +711,17 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     this member holds below T names a smaller set; a later one roots. A hang strands every view's candidate, each at
     a new frame. So the stranded cuts form a run, which a covered cut rooting (or anything starting to run) ends; once
     a run holds 3 distinct cuts and its oldest is 10 cut intervals (about 1 s) old, the run is counted once and each
-    of its cuts answers `Damaged`, so rung 2 repairs it (a counted cut stays `Damaged` until then). Before this such
+    of its cuts answers `Damaged`, so rung 2 repairs it (a counted cut stays `Damaged` until then). What can still
+    change a cut is asked of that cut (C(2), 2026-12-03, @fable-reviewer): a running job only if its base is at or
+    below the cut's frame (a copy from above it never passes it), a pending start or a follow-up only if its change is
+    at or below it, the fold's mark at the floor only while the fold can still reach the floor (a fold past an unmarked
+    floor is wound back to the newest mark at or below it, as the swap winds it back for handed-over states). Before
+    this a chain of short follow-ups above the cut, each swapping a few frames after the last, kept the run from ever
+    aging. A covered cut whose floor has no live key and no held vector is stranded too: nothing that runs brings a
+    floor's state back. And a swap keeps the run's first-seen frames, so a cut that stays unrootable across back-to-back
+    swaps still ages. Test [V]: `restore.rs`'s `a_cut_over_a_floor_with_no_state_is_counted_stranded_not_pending_for_good`
+    (C(1) off by a test knob, agreement re-proposing the waiting height in new views: counted and `Damaged`; on main
+    final stops at 5176 with the present at 7400, stranded 0). Before this such
     cuts stayed `Pending` for good, and the final frame stopped with no fault and no repair (the cliff's 40 s row).
     The runs are counted (`stranded`), and so is each restart of the held set's fold at the tail from the tail's own
     state with no mark there while T stands (`fold_fallback_after_swap`, the case the fold's mark rule leaves open).
@@ -709,6 +735,20 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     both lines stepped the same entries; the swap replaced the state). Below T it moves without a state, and `Cv` stays
     at the last agreed cut whose state is held. The keys of the line without the late entries in [old floor, T) go.
     Once the floor reaches T, the re-run's state clears.
+  - **A cut a running copy rooted** (C(1), 2026-12-03; the told row's member 1 at 4 ms, whose floor went to 3324 with no
+    state and stayed there): my root at a cut can come from a follow-up's copy that no swap has handed over yet
+    (`rerun_roots`), at or above T or below it, when a late entry landed below T after the swap. Such a cut waits
+    (`Finalized::NotReady`, counted in `final_waits`) for that job's swap, as a cut does before the first swap: the swap's
+    T is past the copy's frame, so the cut then goes final below T from that copy's root and vector (`rerun_passed`).
+    Finalized at once, it took the floor's vector from the last swap's copy below T, which lacks the late entry, and at
+    or above T it moved the floor with no state, no vector and, past the clear at or above T, no re-run left to give
+    one. So a floor with no state exists only below a standing T, which no roll-back goes below; debug assertions check
+    it at every such finalize. With nothing left to run, the swap never comes and the cut answers `Damaged` (rung 2). A
+    root from T's held state whose snapshot `release` let go is re-stepped from T once. Test [V]: `restore.rs`'s
+    `a_cut_a_follow_up_s_copy_rooted_goes_final_only_after_its_swap` (a push stamped just above the floor landing after
+    the first swap, one more landing above the stateless floor after a waiting cut went final; asked one cut at a
+    time, pipelined, and in new views; red on main: with one cut asked the live line silently lacks the second push,
+    and at a floor of 3000 final stops at 3960 with the present at 7400, stranded 0).
   - **Records** (S5 v1.13): the copy's records from the lowest late entry up to T reach the next view, those below the
     final frame views carried marked `corrected`. With swaps on, an entry a final cut left out and nothing voided is
     held over, never `Dropped { Late }` (pe-api re-sends its own `Late` voids, which would do the action twice): it is
@@ -764,10 +804,23 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Votes passed on:** each new job's start clears the wanted cuts and their vectors, so cuts the first job couldn't
     match are wanted from the follow-up.
   - **Saved states handed over:** the swap carries the copy's own saved states below T, each with the registry of the
-    copy that wrote its image (each copy's physics has its own). They become bases (`rerun_states`, the newest 16), and
+    copy that wrote its image (each copy's physics has its own). They become bases (`rerun_states`, the newest 16 and the pinned one, B1), and
     the swap winds the base fold back below them, so it marks them. The follow-up then starts near its change, not
     below the previous job's late entries, which the live states there lack. The seed takes the state at k whose vector
     is the set's (a kept cut's and a copy's can share a frame on different lines).
+  - **The follow-up's base** (B1, 2026-12-03; the told row's chain, every follow-up from frame 6): a backlog relayed
+    oldest first arrives behind a copy that outruns it (8 frames an advance against the arrival edge's 2 there), so the
+    rest of it waits for a follow-up whose change is near the edge, while the copy keeps only its newest 8 states. The
+    copy now pins its newest state at or below the queued follow-up's change, or, with none queued, at or below the
+    source's horizon (the arrival edge: 406 of the told row's 407 changes landed at it), and keeps it whatever the
+    window (`Job::pin`); the swap hands it over and keeps it among `rerun_states` while that follow-up waits. A
+    heuristic, not an invariant: the replica keeps the largest horizon it was given, a source can report a change below
+    it above the tail (uncounted; `horizon_violations` counts only those below the tail), and a later change can land
+    below a queued follow-up's. A follow-up that starts below its pinned state, or with none, is the base search's
+    fallback (S2 v1.23's `RerunStatus::followup_unpinned`, with `followups` and `followup_frames`, the frames they
+    re-stepped). Tests [V]: `restore.rs`'s `a_follow_up_behind_a_copy_that_outran_the_backlog_starts_near_its_change`
+    (the follow-up at 528 from 480; red on main: from 72) and
+    `a_change_far_below_the_pinned_state_falls_back_to_the_base_search_counted`.
   - **Back-to-back swaps:** a new swap replaces the earlier T (whose held state is then released), drops the covered
     cuts' vectors so they fold again to the new T, and keeps the copies' passed roots below it, the newest winning.
   - **A cut's set** folds from the newest of the fold's marks at or below the floor that holds nothing past the cut's

@@ -1769,6 +1769,12 @@ impl pe_replica::rerun::Job for StaleFirst {
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         self.job.take_swap()
     }
+    fn parked_swap(&self) -> Option<Frame> {
+        self.job.parked_swap()
+    }
+    fn pin(&mut self, pin: Option<Frame>) {
+        self.job.pin(pin);
+    }
     fn rewind_feed(&mut self, k: Frame) -> bool {
         self.job.rewind_feed(k)
     }
@@ -2561,7 +2567,8 @@ fn a_swap_parked_above_the_live_line() -> (ReplicaImpl<PeWorld>, Source, u64, Ve
     let others = |es: &Vec<SignedEntry>| es.iter().all(|e| e.entry.author != m3);
     let at = (s.entries.range(Frame(96)..Frame(140)).find(|(_, es)| others(es))).map(|(f, _)| *f);
     let late = s.entries.remove(&at.expect("another member's push near 100")).expect("checked");
-    let more: Vec<Frame> = s.entries.range(Frame(144)..Frame(236)).filter(|(_, es)| others(es)).map(|(f, _)| *f).collect();
+    let more: Vec<Frame> =
+        s.entries.range(Frame(144)..Frame(236)).filter(|(_, es)| others(es)).map(|(f, _)| *f).collect();
     let more: Vec<Vec<SignedEntry>> = more.iter().map(|f| s.entries.remove(f).expect("checked")).collect();
     let mut live = live.with_reruns().with_swaps(15);
     drive(&mut live, &mut s, 240, Some(0), None);
@@ -2729,9 +2736,23 @@ fn a_follow_up_behind_a_copy_that_outran_the_backlog_starts_near_its_change() {
     let (live, followup, base) = a_backlog_arriving_behind_the_copy(false);
     println!("follow-up from {followup:?}, base {base:?}: {:?}", live.reruns());
     assert!(followup.0 > 400, "the copy passed the arrival edge: {followup:?}");
-    assert!(base.0 + 60 >= followup.0 && base <= followup, "the follow-up's base {base:?} for its change at {followup:?}");
+    assert!(
+        base.0 + 60 >= followup.0 && base <= followup,
+        "the follow-up's base {base:?} for its change at {followup:?}"
+    );
 }
 
+/// B1's fallback (@engine-architect): a change that lands far below the pinned state, more than the copy's 8 states
+/// behind it, has no handed-over state at or below it. Its follow-up starts from the base search's choice, counted in
+/// `followup_unpinned`, and the live line still ends at the oracle's state.
+#[test]
+fn a_change_far_below_the_pinned_state_falls_back_to_the_base_search_counted() {
+    let (live, followup, base) = a_backlog_arriving_behind_the_copy(true);
+    let counts = live.reruns();
+    println!("follow-up from {followup:?}, base {base:?}: {counts:?}");
+    assert!(counts.followup_unpinned >= 1, "the fallback is counted: {counts:?}");
+    assert_eq!((counts.failed, counts.no_base, counts.install_failed), (0, 0, 0), "{counts:?}");
+}
 
 /// What [`a_late_push_below_t_after_the_swap`] saw: the last frame that went final, each change of a cut's verdict as
 /// (height, frame, verdict), and the present.
@@ -2900,7 +2921,7 @@ fn a_cut_a_follow_up_s_copy_rooted_goes_final_only_after_its_swap() {
 /// its base is at or below the cut.
 #[test]
 fn a_cut_over_a_floor_with_no_state_is_counted_stranded_not_pending_for_good() {
-    let (live, _, seen) = a_late_push_below_t_after_the_swap(3000, 16, Asks::Views, |r| r);
+    let (live, _, seen) = a_late_push_below_t_after_the_swap(3000, 16, Asks::Views, |r| r.without_final_waits());
     let counts = live.reruns();
     println!("final to {} at present {}: {counts:?}", seen.last, seen.present);
     for v in seen.verdicts.iter().filter(|(_, _, v)| *v != Finalized::Agreed) {
