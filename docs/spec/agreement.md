@@ -205,6 +205,21 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       [V, pe-agree sim, n = 2, 60 Hz, S1's floor, the four-second cap] A 10 s outage's backlog waited 2,780 ms after
       the flush before, and 30 ms after. A 25 s outage: 77 stall drops and over 3 s before; none and 2,150 ms after
       (past the pending cap the rest waits for finality). Neither run voided anything.
+    - **A backlog that comes first by another path** (v0.1.3, B2 of the 40 s dark member; @fable-reviewer's form,
+      coordinator's ruling). At n >= 3 the links of a returning author need not come back together, and a member
+      whose link comes back later is sent the backlog first by one that already has it (relayed, or in a range
+      answer). An entry of author A that arrives so, while A's own link to this member has been silent longer than
+      `outage_silence_s`, and is the first of A's entries checked against its budget for longer than that, also sets
+      A's mark (raised to the arrival's frame) and its allowance, from the gap since A's budget was last used: the
+      same bound as above. When A's own link then comes back, the link rule raises the mark but leaves an allowance
+      set during that silence as it is: it would read only the time since the relayed entries, about 0, and cancel
+      what is left. An author that only pauses on a live link (an idle hand, an agent, a sparse clicker) gets
+      neither: its link carries its votes and progress, so it isn't silent, and its entries are sampled for lateness
+      as ever. An author still sending through a relay keeps its budget's clock fresh, so it gets nothing either
+      (@design-reviewer's Medium holds). [V, pe-app's ordinary 40 s row, member 2's link to member 1 back 2 s after
+      its link to member 0] Before: member 1's allowance was 0, and its queue for member 2 held 4,328 entries at 46 s
+      and drained until 70 s; at 46 s it held 1,447 pending against member 0's 5,928. After: it holds the same as
+      member 0 by 46 s. Local, with no wire or consensus-hash change.
     - **Known prototype limit: a long stall voids the overflow** (@coordinator-opus, ruling (a)). Past
       the pending cap and the queue (about 18,000 of one author's entries beyond the final cut at 60 Hz: the 10,200
       cap and about 8,000 queued under `defer_bytes`), the author's further entries are dropped, come back only after
