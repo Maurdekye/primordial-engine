@@ -367,6 +367,14 @@ pub fn end_spills() {
 /// start is reported and left out (the session runs on without it). Entries waiting for their author's budget go to
 /// disk in the same folder past memory (v0.1.3 P2-2, `pe_agree::defer_store`); the node drops that store before the
 /// spill, whose drop removes the folder.
+/// (M2 F1) Every agreement node this machine runs in a session, opened or joined: the frame signatures' start counter
+/// (`boot`, [`sig_boot`]) set, then the spill. A join goes through here as an opening does, so a restarted member that
+/// rejoins never signs under start 0 again (@neon-reviewer's H1 on F1c).
+fn session_node(mut node: Node, boot: u32) -> Node {
+    node.set_sig_boot(boot);
+    with_spill(node)
+}
+
 fn with_spill(node: Node) -> Node {
     let Some(root) = SPILL_ROOT.get() else { return node };
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -1261,7 +1269,7 @@ impl Endpoint {
             Box::new(StrictVerifier),
             (self.host)(),
         ) {
-            Ok(node) => with_spill(node),
+            Ok(node) => session_node(node, sig_boot()),
             Err(e) => return self.fail(NetError::Join(format!("{e:?}"))),
         };
         let Some(e) = pe_agree::codec::decode_start(&start).ok().and_then(|s| s.e().cloned()) else {
@@ -1374,13 +1382,10 @@ impl Endpoint {
             return self.fail(NetError::Genesis(GenesisError::Agree { record: agree, mine }));
         }
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
-        let mut node = with_spill(Node::new(
-            cfg,
-            Box::new(Identity::from_seed(&self.seed)),
-            Box::new(StrictVerifier),
-            (self.host)(),
-        ));
-        node.set_sig_boot(sig_boot());
+        let node = session_node(
+            Node::new(cfg, Box::new(Identity::from_seed(&self.seed)), Box::new(StrictVerifier), (self.host)()),
+            sig_boot(),
+        );
         let welcome = self.welcome.take().ok_or_else(|| NetError::Core("no welcome".into()))?;
         Ok(Session {
             me: self.me,
@@ -3558,6 +3563,26 @@ B's console {notices_b:?}",
         assert!(fresh > 1_000_000_000, "a start above any count: {fresh}");
         assert_eq!(next_sig_boot(&path).unwrap(), fresh + 1, "and counts on from it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // M2 F1 (@neon-reviewer's H1 on F1c): a session's node signs under this start's counter, whichever way it was made
+    // (`Endpoint::into_session` and `join_at_cut_with` both make it through `session_node`).
+    #[test]
+    fn a_session_node_signs_under_the_start_counter() {
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let keys = TestKeys::new(3, 2);
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: pe_seams::Frame(0) }, heads: Vec::new() };
+        let cfg = pe_agree::NodeConfig::new(line, keys.sorted_keys(), genesis);
+        let node = Node::new(cfg, Box::new(keys.signer(0)), Box::new(keys.clone()), pe_seams::HostTime(0));
+        let mut node = session_node(node, 7);
+        let point = pe_seams::SigPoint {
+            frame: pe_seams::Frame(120),
+            digest: pe_seams::Hash([1; 32]),
+            root: pe_seams::Hash([2; 32]),
+        };
+        assert_eq!(node.sign_on_demand(point).revision >> 32, 7, "the revision carries the start counter");
     }
 
     /// Hands that move: both tracked, swaying 10 cm at 0.5 Hz, so every frame makes two hand entries.

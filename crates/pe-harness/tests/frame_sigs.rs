@@ -202,7 +202,12 @@ fn a_member_whose_links_lag_catches_up_and_is_never_desynced() {
     );
     for at in 1..=3 {
         assert!(matches!(pair(&nodes, at, 1, 2), PairState::InStep { .. }), "member {at}: 1-2");
+        // (@neon-reviewer's L5 on F1c) The lagging member's pairs are compared too, not left unknown.
+        for x in [1, 2] {
+            assert_ne!(pair(&nodes, at, x, 3), PairState::Unknown, "member {at}: {x}-3 was compared");
+        }
     }
+    assert!(!nodes[&3].signed().is_empty(), "the lagging member signed");
 }
 
 /// @fable-reviewer's membership row: while the vote runs, membership verdicts are decided at final cuts, so around a

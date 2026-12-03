@@ -2462,8 +2462,8 @@ fn a_set_root_between_a_vote_and_its_finalize_changes_nothing() {
 
 /// (M2 F1c; @fable-reviewer's timing ask on F1b's fixes) What frame signatures cost a replica, measured, not asserted:
 /// a 200-ball pit for 10 s with four authors pushing, where each cut the pushes stamped in the 8 frames below its last
-/// two arrive late, so the live history rolls back through the signature frame below and records it without a root
-/// (E3), and the floor's fill takes it at the next finalize. Cuts finalize two cuts behind. The same run with no
+/// two arrive late, so the live history rolls back through the signature frame below and re-steps it, taking its root
+/// there (a re-step owes no root at a signature frame). Cuts finalize two cuts behind. The same run with no
 /// signature frame in it is the baseline; after a warm-up run, each runs twice, alternating. Prints the whole run's
 /// time and finalize's, and the time per signature point. Run in release: `cargo test -p pe-replica --release --test restore measure_frame_signature_costs --
 /// --ignored --nocapture`.

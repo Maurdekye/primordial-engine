@@ -871,8 +871,9 @@ pub struct Sim {
     defer_leaked_told: u64,
     /// Range answers from a higher seq already logged, and when (logged on change, at most once a minute).
     range_above_told: (u64, Option<HostTime>),
-    /// (M2 F1, L3) Own frame signatures refused off the grid, as last told.
-    off_grid_told: u64,
+    /// (M2 F1, L3) Own frame signatures refused off the grid, as last told, and when: once a minute at most, as the
+    /// range answers above (@neon-reviewer's L6 on F1c).
+    off_grid_told: (u64, Option<HostTime>),
     /// The highest frame passed to agreement's `stepped`: no entry is stamped below it (S3 v1.22, the next-stamp frame
     /// pe-agree announces, v0.1.3 P2-3), even after a resync puts the replica back.
     stamp_floor: Frame,
@@ -1316,7 +1317,7 @@ impl Sim {
             defer_broken_told: false,
             defer_leaked_told: 0,
             range_above_told: (0, None),
-            off_grid_told: 0,
+            off_grid_told: (0, None),
             stamp_floor: Frame(0),
             #[cfg(test)]
             stamp_trace: Vec::new(),
@@ -2089,12 +2090,14 @@ impl Sim {
             );
             self.range_above_told = (stats.range_answers_above, Some(now));
         }
-        if stats.sig_own_off_grid > self.off_grid_told {
+        if stats.sig_own_off_grid > self.off_grid_told.0
+            && self.off_grid_told.1.is_none_or(|t| now.0.saturating_sub(t.0) >= 60_000_000_000)
+        {
             crate::out!(
                 "{} of this member's frame signatures were off the signature grid and not sent (the rate changed since the start)",
-                stats.sig_own_off_grid - self.off_grid_told
+                stats.sig_own_off_grid - self.off_grid_told.0
             );
-            self.off_grid_told = stats.sig_own_off_grid;
+            self.off_grid_told = (stats.sig_own_off_grid, Some(now));
         }
         let misses = stats.spill_misses;
         if misses <= self.spill_told.0 {
@@ -7857,10 +7860,10 @@ pub(crate) mod tests {
         use pe_seams::{Pos, VoidReason};
         use pe_world::edit::{Actor, Op, Target, Transaction};
         const FRAMES: u64 = 720;
-        // (M2 F1c, @fable-reviewer's ask) The replay costs' probe, armed as main arms it, so the run reports the roots
-        // its re-steps took (now at signature frames). Process-wide: other tests running at once add to it.
-        let probe = crate::world::arm_cost_probe();
-        let before = probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).summary();
+        // (M2 F1c, @fable-reviewer's ask) A replay-cost probe of this run's own, on both replicas, so the run reports the
+        // roots its re-steps took (now at signature frames). Never the process's armed one, which every later replica
+        // in the test binary would take (@neon-reviewer's H2 on F1c).
+        let probe = pe_replica::costs::probe();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let keys = TestKeys::new(11, 2);
         let members = keys.sorted_keys();
@@ -7877,8 +7880,11 @@ pub(crate) mod tests {
             let config = NodeConfig::new(line, members.clone(), genesis);
             let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
-            let replica =
-                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let replica: Box<dyn Replica> = Box::new(
+                crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner())
+                    .expect("a replica")
+                    .with_cost_probe(probe.clone()),
+            );
             let slot = Arc::new(FrameSlot::new());
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             let hands: Arc<dyn pe_seams::HandFeed> = if i == 0 {
@@ -7974,8 +7980,7 @@ pub(crate) mod tests {
         let costs = probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).summary();
         println!(
             "MEASURED frame_sigs slow member {lo_ms}-{hi_ms} ms: roots taken in re-steps {} over {} replays (both machines)",
-            costs.roots_replayed - before.roots_replayed,
-            costs.replays - before.replays
+            costs.roots_replayed, costs.replays
         );
         let signed = (sims.iter()).map(|(sim, _, _)| sim.stats().sig_signed).min().unwrap_or(0);
         let counts = (sims.iter())

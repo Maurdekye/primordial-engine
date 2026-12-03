@@ -171,15 +171,15 @@ impl Sigs {
         Some(revision)
     }
 
-    /// (@api-eng's first call, for F5's donor) The revision to sign `point` under for one asker, off the grid or on
-    /// it, kept out of the shared signatures and the pairs: `(revision, true)` for a new signature, or the revision of
-    /// the one already given for the same frame, digest and root, `(revision, false)`, so a donor serving many joiners
-    /// signs each state once. A different root for a frame and digest given before takes a higher revision. At most
     /// Own signatures refused for a frame off the grid in force (L3: after a rate change, until the replica follows it).
     pub fn own_off_grid(&self) -> u64 {
         self.own_off_grid
     }
 
+    /// (@api-eng's first call, for F5's donor) The revision to sign `point` under for one asker, off the grid or on
+    /// it, kept out of the shared signatures and the pairs: `(revision, true)` for a new signature, or the revision of
+    /// the one already given for the same frame, digest and root, `(revision, false)`, so a donor serving many joiners
+    /// signs each state once. A different root for a frame and digest given before takes a higher revision. At most
     /// [`MAX_ON_DEMAND`] are remembered, the oldest frames forgotten first.
     pub fn on_demand(&mut self, point: SigPoint) -> (u64, bool) {
         let key = (point.frame, point.digest);
