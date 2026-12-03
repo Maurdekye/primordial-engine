@@ -105,7 +105,8 @@ pub trait Job: Send {
     /// The swap, if one is parked at or below `max` (the live frame); one parked above it stays parked (A1). A threaded
     /// job reads the parked frame and takes the swap under one outbox lock, so a swap its thread publishes above the
     /// live line after the replica's frame check is never taken there (it was `Stale`, and the job restarted from the
-    /// lowest late entry). This default reads [`Job::parked_swap`], then takes.
+    /// lowest late entry). This default reads [`Job::parked_swap`], then takes, in two calls: a job whose swap is
+    /// published from another thread must override it to check and take at once, and a wrapper must forward it.
     fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
         if self.parked_swap().is_some_and(|t| t > max) {
             return None;

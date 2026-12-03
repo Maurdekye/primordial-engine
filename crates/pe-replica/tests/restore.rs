@@ -2110,7 +2110,7 @@ struct StaleFirst {
     race: Option<(Frame, u8)>,
 }
 
-/// Set once a [`racy`] job's frame has read low for its tick.
+/// Set once a [`racy`] job's frame has read low for its tick: one flag for the process, so one row may use `racy`.
 static RACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn stale_first(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
@@ -3700,7 +3700,9 @@ impl pe_replica::rerun::Job for ParksAt120 {
 }
 
 /// [`ThreadedJob`]'s face (@neon-reviewer's Low 3 on e3d5f5c16): a swap its thread published at 120 is not taken for a
-/// live frame below 120 and stays parked; at 120 it is taken. The check and the take share the outbox lock.
+/// live frame below 120 and stays parked; at 120 it is taken. The check and the take share the outbox lock, but this
+/// row calls from one thread and doesn't test that: the trait's default (check, then take) would pass it too. The lock
+/// rests on reading `ThreadedJob::take_swap_at_or_below` (@fable-reviewer).
 ///
 /// [`ThreadedJob`]: pe_replica::rerun::ThreadedJob
 #[test]
