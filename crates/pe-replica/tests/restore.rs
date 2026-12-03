@@ -1770,6 +1770,60 @@ impl pe_replica::rerun::Job for StaleFirst {
     }
 }
 
+/// The raise check (@ticket:primordial-engine/finality-stops-for-good-after-an-8-s-dark-member; @engine-architect,
+/// @fable-reviewer): pe-app's coalescer lets a held pose change go raised to the final cut's frame when that cut
+/// includes every entry from the change up to its frame (coalesce.rs, "raise only when"), since the floor's state then
+/// holds them. A re-run job whose copy had already read the change's frame hears only of the raised frame. Here: a
+/// backlog below the floor runs a job; once its copy has passed 254, a push stamped at 246 lands, and the driver
+/// reports it raised to a final cut at the present's grid frame that includes it. Red if the copy, and so the live line after the
+/// swap, lacks the push.
+#[test]
+fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() {
+    const H: u64 = 246;
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(H));
+    let mut live = live.with_reruns().with_swaps(15);
+    let early = s.entries.remove(&Frame(60)).expect("a push at 60");
+    drive(&mut live, &mut s, 240, Some(0), None);
+    let faults = live.faults();
+    for e in early {
+        s.add(e);
+    }
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    let (mut late, mut present, mut height) = (late, 240, 1000);
+    for _ in 0..400 {
+        present += 2;
+        // The copy has read past the push's frame: the push lands, and its change is let go raised to a final cut at
+        // the present's grid frame, which includes it and everything up to that frame (as the coalescer's raise wants).
+        if late.is_some() && live.rerun_frame().is_some_and(|f| f.0 > H + 8) {
+            s.add(late.take().expect("checked"));
+            let r = present / K * K;
+            s.changed = Some(Frame(r));
+            live.advance(Frame(present), &mut s);
+            oracle.advance(Frame(present), &mut all);
+            height += 1;
+            let cut = cut_at(&s, height, r);
+            let root = oracle.grid_root(Frame(r)).expect("the oracle's root");
+            let fc = FinalCut { cut, root, voters: vec![] };
+            let verdict = live.finalize(&fc, &mut s);
+            println!("raised to {r}: present {present}, copy {:?}, finalize {verdict:?}", live.rerun_frame());
+            continue;
+        }
+        live.advance(Frame(present), &mut s);
+        if late.is_none() && live.rerun_idle() && live.reruns().swaps > 0 && present > 340 {
+            break;
+        }
+    }
+    assert!(late.is_none(), "the push landed");
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
+    let above = (present / 8) * 8 - 8;
+    let cut = cut_at(&s, height + 1, above);
+    assert_eq!(live.root_at_cut(&cut, &mut s), Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+    let counts = live.reruns();
+    assert_eq!((counts.stranded, counts.failed, counts.install_failed), (0, 0, 0), "{counts:?}");
+    assert_eq!(live.faults(), faults);
+}
+
 /// P5 at the cap (@engine-architect, @fable-reviewer; ruled by @coordinator-opus): a live line that steps 2 frames an
 /// advance while the present moves 3 trails the present further each advance, and the job, capped at the live frame
 /// (here it never parks for a swap), sits within a grid step of it. Its gap to the real present grows, but it can go
