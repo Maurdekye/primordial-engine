@@ -2464,8 +2464,8 @@ fn a_set_root_between_a_vote_and_its_finalize_changes_nothing() {
 /// a 200-ball pit for 10 s with four authors pushing, where each cut the pushes stamped in the 8 frames below its last
 /// two arrive late, so the live history rolls back through the signature frame below and records it without a root
 /// (E3), and the floor's fill takes it at the next finalize. Cuts finalize two cuts behind. The same run with no
-/// signature frame in it is the baseline. Prints the whole run's time and finalize's, and the time per signature
-/// point. Run in release: `cargo test -p pe-replica --release --test restore measure_frame_signature_costs --
+/// signature frame in it is the baseline; after a warm-up run, each runs twice, alternating. Prints the whole run's
+/// time and finalize's, and the time per signature point. Run in release: `cargo test -p pe-replica --release --test restore measure_frame_signature_costs --
 /// --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement (release)"]
@@ -2526,8 +2526,16 @@ fn measure_frame_signature_costs() {
         let total = start.elapsed();
         (total, fin_ns, sig_ns, points, rollbacks, live.sig_counts())
     };
-    let (base, signed) = (run(1_000_000), run(120));
-    for (label, (total, fin, sig, points, rollbacks, counts)) in [("no signatures", base), ("sig_every 120", signed)] {
+    // A warm-up run first (the first run of the process is the slowest), then each variant twice, alternating.
+    let _ = run(1_000_000);
+    let rows = [
+        ("no signatures, a", run(1_000_000)),
+        ("sig_every 120, a", run(120)),
+        ("no signatures, b", run(1_000_000)),
+        ("sig_every 120, b", run(120)),
+    ];
+    let signed = rows[1].1;
+    for (label, (total, fin, sig, points, rollbacks, counts)) in rows {
         println!(
             "MEASURED frame_signature_costs {label}: 200 balls, {TO} frames, {rollbacks} rollbacks: whole run {:.1} ms, \
              finalize {:.2} ms, sig_points {:.2} ms for {points} points ({:.3} ms each), counts {counts:?}",
