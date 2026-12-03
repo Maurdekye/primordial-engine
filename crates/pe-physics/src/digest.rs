@@ -108,6 +108,9 @@ fn covers(world: &World, own: usize, own_id: ObjectId, other: usize, other_id: O
     is_static(other) || other_id > own_id
 }
 
+/// Two bodies, as [`PhysicsWorld::digest_coverage`] names a touching pair.
+type Pair = (ObjectId, ObjectId);
+
 impl PhysicsWorld {
     /// Every bound body's [`BodyDigest`], in id order.
     ///
@@ -197,7 +200,7 @@ impl PhysicsWorld {
     /// every touching pair as seen from both sides (lower id first), deduplicated: for the coverage test (each pair
     /// covered exactly once).
     #[doc(hidden)]
-    pub fn digest_coverage(&self) -> (Vec<(ObjectId, ObjectId)>, Vec<(ObjectId, ObjectId)>) {
+    pub fn digest_coverage(&self) -> (Vec<Pair>, Vec<Pair>) {
         let world = &self.world;
         let mut owner: Vec<Option<ObjectId>> = vec![None; world.bodies.len()];
         for (&id, body) in &self.bodies {
