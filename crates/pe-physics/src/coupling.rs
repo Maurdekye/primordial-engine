@@ -35,7 +35,7 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    fn of(a: Aabb) -> Bounds {
+    pub(crate) fn of(a: Aabb) -> Bounds {
         Bounds {
             lower: [a.lower_bound.x, a.lower_bound.y, a.lower_bound.z],
             upper: [a.upper_bound.x, a.upper_bound.y, a.upper_bound.z],
@@ -54,6 +54,16 @@ impl Bounds {
     pub fn overlaps(&self, o: &Bounds) -> bool {
         (0..3).all(|i| self.lower[i] <= o.upper[i] && o.lower[i] <= self.upper[i])
     }
+}
+
+/// A row of the proxy-move log ([`PhysicsWorld::take_moves`]): shape `place` of `object`'s body (its place on the
+/// body, from 1, as in its canonical key) took the fat box `bounds`; or, with `place` 0 and no `bounds`, the body was
+/// removed (every shape of it gone).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeMove {
+    pub object: ObjectId,
+    pub place: u32,
+    pub bounds: Option<Bounds>,
 }
 
 /// What changed in the couplings since the last [`PhysicsWorld::couplings_changed`] (or since they were switched on).
@@ -134,6 +144,9 @@ pub struct SuspendedCouplings {
     log: Option<Box<CouplingLog>>,
     logged: Option<Couplings>,
     cache: Option<Arc<CouplingState>>,
+    /// The proxy-move log and its pending removal rows, out too (a scratch re-step logs no moves of its own).
+    moves: Option<Box<box3d_rust::coupling::MoveLog>>,
+    gone: Vec<ObjectId>,
 }
 
 fn ordered(a: ObjectId, b: ObjectId) -> (ObjectId, ObjectId) {
@@ -159,6 +172,7 @@ impl PhysicsWorld {
     /// each time a non-static shape's fat box moves in the broad phase, its object and the new box. Changes nothing in
     /// the physics. Off: everything is forgotten.
     pub fn set_moves(&mut self, on: bool) {
+        self.gone_moves.clear();
         if on {
             enable_moves(&mut self.world);
         } else {
@@ -166,19 +180,27 @@ impl PhysicsWorld {
         }
     }
 
-    /// The proxy moves since the last call (or since [`Self::set_moves`]): (object, the shape's new fat box), in the
-    /// broad phase's order, one per shape per pair update. Call it after each step, while the shapes are still the
-    /// ones that moved. Empty when off.
-    pub fn take_moves(&mut self) -> Vec<(ObjectId, Bounds)> {
+    /// The proxy moves since the last call (or since [`Self::set_moves`]), sorted by (object, place) so neither the
+    /// broad phase's traversal order (history, not content) nor a body's shape order decides them: a row whenever a
+    /// shape's fat box changed in the broad phase (Box3D's pair test reads it; a new proxy's first box included), one
+    /// per shape per pair update, and a removal row ([`ShapeMove`], place 0) for each body [`Self::remove_body`]
+    /// destroyed meanwhile. Call it after each step, while the shapes are still the ones that moved. Empty when off.
+    pub fn take_moves(&mut self) -> Vec<ShapeMove> {
         let moves = take_moves(&mut self.world);
         let world = &self.world;
-        moves
+        let mut rows: Vec<ShapeMove> = moves
             .into_iter()
             .filter_map(|(shape, aabb)| {
-                let body = world.shapes.get(shape as usize)?.body_id;
-                Some((*self.objects.get(&(body + 1))?, Bounds::of(aabb)))
+                let s = world.shapes.get(shape as usize)?;
+                let object = *self.objects.get(&(s.body_id + 1))?;
+                // A box row's place counts from 1 (a keyed shape): place 0 is the removal row's (@vdw-physics).
+                debug_assert!(s.canonical_key.1 >= 1, "a move row of an unkeyed shape: canonical rules off");
+                Some(ShapeMove { object, place: s.canonical_key.1, bounds: Some(Bounds::of(aabb)) })
             })
-            .collect()
+            .collect();
+        rows.extend(self.gone_moves.drain(..).map(|object| ShapeMove { object, place: 0, bounds: None }));
+        rows.sort_by_key(|r| (r.object, r.place));
+        rows
     }
 
     /// The log's lasting state now, by object, shared with the last one taken while the log hasn't changed; `None`
@@ -265,7 +287,8 @@ impl PhysicsWorld {
         }
     }
 
-    /// Takes the coupling log out, with what was logged since it was last read, until [`Self::resume_couplings`]:
+    /// Takes the coupling log and the proxy-move log out, with what each logged since it was last read, until
+    /// [`Self::resume_couplings`]:
     /// for a scratch region (a re-step off the live history, restored back to the live image after), which then
     /// neither writes the log nor pays for it, and whose restores neither put back nor seed one. O(1).
     pub fn suspend_couplings(&mut self) -> SuspendedCouplings {
@@ -273,6 +296,8 @@ impl PhysicsWorld {
             log: box3d_rust::coupling::take_coupling_log(&mut self.world),
             logged: self.couplings.take(),
             cache: self.coupling_cache.take(),
+            moves: self.world.moves.take(),
+            gone: std::mem::take(&mut self.gone_moves),
         }
     }
 
@@ -281,6 +306,19 @@ impl PhysicsWorld {
         put_coupling_log(&mut self.world, s.log);
         self.couplings = s.logged;
         self.coupling_cache = s.cache;
+        self.world.moves = s.moves;
+        self.gone_moves = s.gone;
+    }
+
+    /// A restore replaced the history the proxy-move log was logging: when on, it starts over, its rows and pending
+    /// removal rows forgotten (they were the replaced history's), as [`Self::set_moves`] switching it on does. Called
+    /// on every restore's success (`restore_through`, `put_groups_back`), so neither a live rewind nor a scratch
+    /// region that ends in a restore leaves rows of a history no longer the world's (@vdw-physics's review).
+    pub(crate) fn restart_moves(&mut self) {
+        if self.world.moves.is_some() {
+            enable_moves(&mut self.world);
+        }
+        self.gone_moves.clear();
     }
 
     /// Each Box3D body slot's object now, shared until the bodies change (a new bodies generation).

@@ -208,7 +208,9 @@ impl<K: Ord + Copy> CouplingLog<K> {
 pub struct Applied<E, O, K: Ord> {
     pub entry: E,
     pub outcome: O,
-    pub touched: BTreeSet<K>,
+    /// Sorted, without repeats (a sorted list: the live entry log keeps one per applied entry, @engine-architect's
+    /// lever on L4's live cost).
+    pub touched: Vec<K>,
 }
 
 /// The live history's applied entries across the replay window, per frame, for seeding the reach from **both versions**
@@ -252,6 +254,37 @@ impl<E: Eq + Clone, O: Eq + Clone, K: Ord + Copy> EntryLog<E, O, K> {
     /// Drops frames below `to` (a finalize or a trim of the window).
     pub fn trim_below(&mut self, to: Frame) {
         self.frames = self.frames.split_off(&to);
+    }
+
+    /// The oldest frame with a record.
+    pub fn first_frame(&self) -> Option<Frame> {
+        self.frames.keys().next().copied()
+    }
+
+    /// The records and their touched bodies, in all (for a byte charge).
+    pub fn sizes(&self) -> (usize, usize) {
+        let entries = self.frames.values().map(Vec::len).sum();
+        let touched = self.frames.values().flatten().map(|a| a.touched.len()).sum();
+        (entries, touched)
+    }
+
+    /// The frames in `[from, to)` become `other`'s there (a swapped-in copy's re-step replaced that history).
+    pub fn splice(&mut self, from: Frame, to: Frame, other: &Self)
+    where
+        K: Clone,
+    {
+        let mut above = self.frames.split_off(&from);
+        let rest = above.split_off(&to);
+        self.frames.extend(other.frames.range(from..to).map(|(f, a)| (*f, a.clone())));
+        self.frames.extend(rest);
+    }
+
+    /// A copy of the frames in `[from, to)`: what a re-run job is handed (L4, it reads no live state).
+    pub fn slice(&self, from: Frame, to: Frame) -> Self
+    where
+        K: Clone,
+    {
+        EntryLog { frames: self.frames.range(from..to).map(|(f, a)| (*f, a.clone())).collect() }
     }
 
     /// The bodies the reach must take at `frame`, comparing the live history's record there with the re-step's
@@ -518,7 +551,10 @@ mod tests {
     }
 
     fn ap(entry: u8, outcome: u8, touched: &[u32]) -> Applied<u8, u8, u32> {
-        Applied { entry, outcome, touched: touched.iter().copied().collect() }
+        let mut touched = touched.to_vec();
+        touched.sort_unstable();
+        touched.dedup();
+        Applied { entry, outcome, touched }
     }
 
     #[test]

@@ -46,6 +46,15 @@ pub struct LiveGroup {
 }
 
 impl BodyGroup {
+    /// Each member shape's box in the broad-phase tree when saved, as (object, place on its body, box): what Box3D's
+    /// pair test read then, and what the proxy-move log gives (L4 piece 5's ghosts at K). Not `fat` (the narrow
+    /// phase's `World::fat_aabbs`), which can differ. The place is the shape's canonical key's.
+    pub(crate) fn shape_tree_boxes(&self) -> impl Iterator<Item = (ObjectId, u32, crate::Bounds)> + '_ {
+        self.objects.iter().zip(&self.image.bodies).flat_map(|(&id, b)| {
+            b.shapes.iter().map(move |s| (id, s.shape.canonical_key.1, crate::Bounds::of(s.tree_box)))
+        })
+    }
+
     /// Its size in memory, in bytes ([`GroupImage::bytes`] and the object tables).
     pub fn bytes(&self) -> usize {
         use std::mem::size_of;

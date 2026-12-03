@@ -82,6 +82,10 @@ fn a_reached_body_driven_into_a_parked_pile_is_reported_when_the_pair_would_begi
         pw.step(DT).unwrap();
         if first_pair.is_none() && meets_pile(&pw, oid(BALL)) {
             first_pair = Some(f);
+            // A broad-phase pair, not yet touching (fat boxes overlap, no manifold): the would-link must fire on the
+            // pair itself, or a non-touching contact could cross the reach unreported (@vdw-physics's case 2).
+            let touching = pw.group_of(&[oid(BALL)], true).unwrap().0;
+            assert!(!touching.iter().any(|m| PILE.contains(&m.to_u128())), "frame {f}: the first pair isn't touching");
         }
     }
     let first_pair = first_pair.expect("the ball reaches the pile");

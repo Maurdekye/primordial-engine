@@ -51,12 +51,14 @@ pub use config::{
     PhysicsConfig, SUBSTEPS, SWEPT_BUDGET, TICK_HZ_DEFAULT, TICK_HZ_MAX, TICK_HZ_MIN, engine_world_def,
     sub_steps_for_rate,
 };
-pub use coupling::{Bounds, CouplingCosts, CouplingState, Couplings, SuspendedCouplings};
+pub use coupling::{Bounds, CouplingCosts, CouplingState, Couplings, ShapeMove, SuspendedCouplings};
 pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
 pub use digest::BodyDigest;
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
-pub use grouped::{GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, ReachRestore, SavedGroup, Written};
+pub use grouped::{
+    GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, ReachDecision, ReachRestore, SavedGroup, Written,
+};
 pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
 pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};

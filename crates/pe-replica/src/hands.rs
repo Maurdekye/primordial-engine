@@ -364,6 +364,16 @@ fn sync_with(
     grab_ns: Option<&mut u64>,
     passes: &mut Passes,
 ) -> (u64, Vec<(JointKey, HoldReach)>) {
+    // L4's masked chase: a parked hand or body is the replaced history's (at P0) and is never written, so the sync
+    // drives and grabs the reach only.
+    let (kept_hands, kept_bodies): (Vec<&HandRow>, Vec<ObjectId>);
+    let (physical_hands, bodies) = if physics.parked().is_some() {
+        kept_hands = physical_hands.iter().copied().filter(|h| !physics.is_parked(h.hand)).collect();
+        kept_bodies = bodies.iter().copied().filter(|&b| !physics.is_parked(b)).collect();
+        (&kept_hands[..], &kept_bodies[..])
+    } else {
+        (physical_hands, bodies)
+    };
     let stale_of = |physics: &PhysicsWorld| -> Vec<ObjectId> {
         physics
             .objects()
@@ -484,9 +494,14 @@ pub fn reaches(physics: &PhysicsWorld, claims: &[ClaimRow], dt: f32, gravity: [f
     let up = if g > 0.0 { gravity.map(|c| -f64::from(c) / g) } else { [0.0; 3] };
     let support = support(g);
     let mut out: Vec<(JointKey, HoldReach)> = Vec::with_capacity(claims.len());
+    let masked = physics.parked().is_some();
     for c in claims {
         let key = grab_key(c.object);
         if physics.joint_kind(key) != Some(JointKind::Grab) || out.iter().any(|&(k, _)| k == key) {
+            continue;
+        }
+        // L4's masked chase: a parked hold is the replaced history's, read at P0; the step leaves it alone.
+        if masked && (physics.is_parked(c.object) || physics.is_parked(c.hand)) {
             continue;
         }
         let poses =

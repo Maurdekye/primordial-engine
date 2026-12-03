@@ -11,7 +11,7 @@ use pe_core::{Hash, LineId, ObjectId, Pos};
 use pe_seams::{DomainId, Frame, LeafKey, Mismatch, Nibbles, Node, Record, Tree, TreePath};
 use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::putback::Read;
@@ -313,8 +313,31 @@ impl World {
 
     /// Stores the leaf hash of every object written since the last refresh (6.4), so later roots rehash only the
     /// objects written after it. Roots are equal with or without it; it only saves work. pe-replica's call, at cuts.
-    pub fn refresh_tree_cache(&mut self) {
-        self.store.refresh_hashes(|s, id| leaf_in(s, id).expect("a live object has a record").0);
+    /// Returns those objects in id order, each with its leaf hash now, `None` if it no longer exists (every object,
+    /// the first time): L4's live leaf log keeps them per cut (re-solve step 4).
+    pub fn refresh_tree_cache(&mut self) -> Vec<(ObjectId, Option<Hash>)> {
+        let fresh = self.store.refresh_hashes(|s, id| leaf_in(s, id).expect("a live object has a record").0);
+        fresh.into_iter().map(|(id, h)| (id, h.map(Hash))).collect()
+    }
+
+    /// [`World::root_hash`] with some objects' leaves given (re-solve step 4, L4's masked root): each of `leaves`
+    /// (in id order, no repeats) is that object's leaf hash, or its absence for `None`, whatever this world holds for
+    /// it; every other object's leaf is this world's.
+    pub fn root_hash_with(&self, domain: DomainId, leaves: &[(ObjectId, Option<Hash>)]) -> Hash {
+        debug_assert!(leaves.windows(2).all(|w| w[0].0 < w[1].0), "leaves in id order, no repeats");
+        let mut items: BTreeMap<ObjectId, Hash> = (self.store.objects().iter())
+            .map(|&id| (id, self.object_hash(id).expect("a live object has a record")))
+            .collect();
+        for &(id, h) in leaves {
+            match h {
+                Some(h) => items.insert(id, h),
+                None => items.remove(&id),
+            };
+        }
+        let items: Vec<(ObjectId, Nibbles, Hash)> =
+            items.into_iter().map(|(id, h)| (id, Nibbles::of_id(id), h)).collect();
+        let trie = (!items.is_empty()).then(|| Trie::build(&items, 0));
+        WorldTree::with_trie(self, domain, trie).root
     }
 
     /// Rehashes every object from its rows alone and compares it with its cached leaf (@diverge-eng's R-H3): the
@@ -634,7 +657,11 @@ pub struct WorldTree<'a> {
 
 impl<'a> WorldTree<'a> {
     fn new(world: &'a World, domain: DomainId) -> WorldTree<'a> {
-        let trie = trie_of(world);
+        WorldTree::with_trie(world, domain, trie_of(world))
+    }
+
+    /// The tree with `trie` as its objects part ([`World::root_hash_with`]).
+    fn with_trie(world: &'a World, domain: DomainId, trie: Option<Trie>) -> WorldTree<'a> {
         let tables: Vec<Hash> =
             (0..table::COUNT as u8).map(|i| table_hash(i, &table_record(&world.table_entries(i)))).collect();
         let config = Hash::of("pe.config", &world.config_bytes());

@@ -363,34 +363,6 @@ fn a_reach_replayed_in_place_from_a_grouped_keyframe_ends_as_the_full_replay() {
     }
 }
 
-/// The per-body digests compose by group across a shared static (pe-physics digest.rs): two histories that differ
-/// in pile 1 alone have the same ground and walls digests, so one history's statics and pile 0 with the other's pile
-/// 1 are the other's digests. A static's digest covers no contacts (re-solve step 4's masked root takes the
-/// unreached bodies' rows from the replaced history).
-#[test]
-fn per_body_digests_compose_by_group_across_a_shared_static() {
-    let config = PhysicsConfig::engine();
-    let (mut a, mut b) = (world(config, Order::PileByPile, &[0, 1]), world(config, Order::PileByPile, &[0, 1]));
-    for f in 0..200 {
-        if f == 120 {
-            b.push(oid(1, 7), Push::Impulse([2.0, 5.0, 0.0])).unwrap();
-        }
-        step(&mut a, f, &[0, 1]);
-        step(&mut b, f, &[0, 1]);
-    }
-    let (da, db) = (a.body_digests().unwrap(), b.body_digests().unwrap());
-    let pile1 = |id: &ObjectId| id.to_u128() >= 2000;
-    assert_ne!(
-        da.iter().filter(|(id, _)| pile1(id)).collect::<Vec<_>>(),
-        db.iter().filter(|(id, _)| pile1(id)).collect::<Vec<_>>(),
-        "the push changed pile 1"
-    );
-    let mut composed: Vec<_> =
-        da.iter().filter(|(id, _)| !pile1(id)).chain(db.iter().filter(|(id, _)| pile1(id))).copied().collect();
-    composed.sort_by_key(|(id, _)| *id);
-    assert_eq!(composed, db, "A's statics and pile 0 with B's pile 1 are B's digests");
-}
-
 /// L4 piece 4's masked root: at every frame of an in-place replay, the parked world's shared digest and unparked
 /// groups, composed with the replaced history's groups at that frame that hold no reached body, give the full
 /// replay's physics hash there. The replaced history's groups come from a record (L4's root log), never the parked
@@ -474,6 +446,34 @@ fn a_masked_replays_unparked_digests_with_the_replaced_rows_compose_the_full_has
         );
     }
     assert!(differ > 0, "the late push changed the reach's groups (else the test shows nothing)");
+}
+
+/// The per-body digests compose by group across a shared static (pe-physics digest.rs): two histories that differ
+/// in pile 1 alone have the same ground and walls digests, so one history's statics and pile 0 with the other's pile
+/// 1 are the other's digests. A static's digest covers no contacts (re-solve step 4's masked root takes the
+/// unreached bodies' rows from the replaced history).
+#[test]
+fn per_body_digests_compose_by_group_across_a_shared_static() {
+    let config = PhysicsConfig::engine();
+    let (mut a, mut b) = (world(config, Order::PileByPile, &[0, 1]), world(config, Order::PileByPile, &[0, 1]));
+    for f in 0..200 {
+        if f == 120 {
+            b.push(oid(1, 7), Push::Impulse([2.0, 5.0, 0.0])).unwrap();
+        }
+        step(&mut a, f, &[0, 1]);
+        step(&mut b, f, &[0, 1]);
+    }
+    let (da, db) = (a.body_digests().unwrap(), b.body_digests().unwrap());
+    let pile1 = |id: &ObjectId| id.to_u128() >= 2000;
+    assert_ne!(
+        da.iter().filter(|(id, _)| pile1(id)).collect::<Vec<_>>(),
+        db.iter().filter(|(id, _)| pile1(id)).collect::<Vec<_>>(),
+        "the push changed pile 1"
+    );
+    let mut composed: Vec<_> =
+        da.iter().filter(|(id, _)| !pile1(id)).chain(db.iter().filter(|(id, _)| pile1(id))).copied().collect();
+    composed.sort_by_key(|(id, _)| *id);
+    assert_eq!(composed, db, "A's statics and pile 0 with B's pile 1 are B's digests");
 }
 
 /// The fallback at K: a reach holding more than the allowed share of the keyframe's awake bodies is refused as
@@ -628,5 +628,53 @@ fn diag_park_unpark_differences() {
         println!("DIFF {k} (lens {} {}, first hex diff at {at})", x.len(), y.len());
         println!("  kept:   ..{}", &x[from.min(x.len())..x.len().min(at + 120)]);
         println!("  parked: ..{}", &y[from.min(y.len())..y.len().min(at + 120)]);
+    }
+}
+
+/// L4 piece 5's F1 (@engine-architect): a parked world saves its reach's groups (`save_grouped_of`, the masked copy's
+/// own state at a ring-key frame g), and a restore of them there, still parked, re-steps to the same digests: a
+/// joiner's rewind starts from that state.
+#[test]
+fn a_parked_world_saves_its_reach_and_re_steps_from_it_alike() {
+    let config = PhysicsConfig::engine();
+    let mut pw = world(config, Order::PileByPile, &[0, 1]);
+    for f in 0..200 {
+        step(&mut pw, f, &[0, 1]);
+    }
+    let grouped = Keyframe::Grouped(pw.save_grouped(None).unwrap().0);
+    for f in 200..260 {
+        step(&mut pw, f, &[0, 1]);
+    }
+    let late = |pw: &mut PhysicsWorld, f: u64| {
+        if f == 210 {
+            pw.push(oid(0, 7), Push::Impulse([2.0, 5.0, 0.0])).unwrap();
+        }
+    };
+    let InPlace::Restored { reach, .. } = pw.restore_in_place(&grouped, &[oid(0, 7)], 0.5).unwrap() else {
+        panic!("pile 0 alone isn't too large");
+    };
+    let reach: Vec<ObjectId> = reach.into_iter().collect();
+    for f in 200..215 {
+        late(&mut pw, f);
+        step(&mut pw, f, &[0]);
+    }
+    let (at_g, _) = pw.save_grouped_of(&reach, None).expect("a parked world saves its reach");
+    assert!(pw.parked().is_some_and(|n| n > 0), "still parked after the save");
+    let run = |pw: &mut PhysicsWorld| {
+        (215..240)
+            .map(|f| {
+                late(pw, f);
+                step(pw, f, &[0]);
+                pw.unparked_digests().unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = run(&mut pw);
+    let leasts: Vec<ObjectId> = at_g.groups.keys().copied().collect();
+    pw.restore_groups(&at_g, &leasts).expect("the reach's groups back at g, the rest parked");
+    let again = run(&mut pw);
+    assert_eq!(first.len(), again.len());
+    for (i, (a, b)) in first.iter().zip(&again).enumerate() {
+        assert_eq!(a, b, "frame {}: the re-step from the saved reach is the first one", 215 + i);
     }
 }

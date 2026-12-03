@@ -198,6 +198,22 @@ impl R<'_> {
 }
 
 impl Input {
+    /// The objects the input names: its hand, body or target, and a grab's hand. Applying it affects these directly,
+    /// and through a hand what it holds, which the replica adds from the claims (the bodies a hand then moves by
+    /// contact are not named). For the replica's declared touches (re-solve step 4,
+    /// L4's seeds): a hint, never a bound, as the replica checks every touch it steps.
+    pub fn named_objects(&self) -> Vec<ObjectId> {
+        match self {
+            Input::Hand { hand, .. } | Input::HandMode { hand, .. } | Input::BodyHand { hand, .. } => vec![*hand],
+            Input::Push { object, .. }
+            | Input::Release { object }
+            | Input::Throw { object, .. }
+            | Input::Publish { object, .. } => vec![*object],
+            Input::Grab { object, hand } => [Some(*object), *hand].into_iter().flatten().collect(),
+            Input::Move { body, .. } => vec![*body],
+        }
+    }
+
     /// The canonical encoding.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W(Vec::new());

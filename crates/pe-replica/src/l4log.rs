@@ -33,7 +33,7 @@ pub struct L4Logs {
 #[derive(Default)]
 struct FrameLog {
     couplings: Couplings,
-    moves: Vec<(ObjectId, Bounds)>,
+    moves: Vec<pe_physics::ShapeMove>,
 }
 
 impl FrameLog {
@@ -41,7 +41,9 @@ impl FrameLog {
         let pair = size_of::<(ObjectId, ObjectId)>();
         let area = size_of::<(ObjectId, Bounds)>();
         let c = &self.couplings;
-        (c.began.len() + c.ended.len() + c.read.len()) * pair + (c.areas.len() + self.moves.len()) * area
+        (c.began.len() + c.ended.len() + c.read.len()) * pair
+            + c.areas.len() * area
+            + self.moves.len() * size_of::<pe_physics::ShapeMove>()
     }
 }
 
@@ -128,7 +130,7 @@ impl L4Recorder {
     }
 
     /// A live step of `f` ran: what it logged replaces `f` and every later frame (a rewind re-steps them in order).
-    pub(crate) fn stepped(&mut self, f: Frame, couplings: Couplings, moves: Vec<(ObjectId, Bounds)>, ns: u64) {
+    pub(crate) fn stepped(&mut self, f: Frame, couplings: Couplings, moves: Vec<pe_physics::ShapeMove>, ns: u64) {
         self.frames.split_off(&f);
         self.rows.split_off(&Frame(f.0 + 1));
         self.frames.insert(f, FrameLog { couplings, moves });

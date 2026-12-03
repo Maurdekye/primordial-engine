@@ -512,6 +512,41 @@ impl World {
         Ok(w)
     }
 
+    /// Re-solve step 4, L4's handover at P0: each of `ids` becomes `from`'s object, its record as `from` holds it, or
+    /// gone if `from` has none; nothing else changes (tables, config, other objects). Both worlds must be states of
+    /// one session under one registry (a masked job's copy and the live history's keyframe): refused, with this world
+    /// unchanged, for another registry (`RootMismatch`) or a record that doesn't decode here (`BadProof`, its index in
+    /// `ids`). Nothing is proven: `from` is this machine's own state.
+    pub fn copy_objects_from(&mut self, from: &World, ids: &[ObjectId]) -> Result<(), ImportError> {
+        if self.store.registry().iter().map(|d| d.id()).ne(from.store.registry().iter().map(|d| d.id())) {
+            return Err(mismatch());
+        }
+        let mut objects = Vec::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            let o = match from.object_record(id) {
+                Some(bytes) => {
+                    Some(decode_object(self, &bytes).filter(|o| o.id == id).ok_or(ImportError::BadProof(i))?)
+                }
+                None => None,
+            };
+            objects.push((i, id, o));
+        }
+        let mut w = self.clone();
+        for (i, id, o) in objects {
+            match o {
+                Some(o) => {
+                    let rows: Vec<_> = o.rows.iter().map(|(c, b, v)| (*c, b.as_slice(), *v)).collect();
+                    w.store.import_object(id, &o.node, &rows).map_err(|_| ImportError::BadProof(i))?;
+                }
+                None => {
+                    w.store.import_remove(id);
+                }
+            }
+        }
+        *self = w;
+        Ok(())
+    }
+
     fn clear_table(&mut self, t: u8) {
         match t {
             table::GOVERNANCE => self.members = Arc::default(),

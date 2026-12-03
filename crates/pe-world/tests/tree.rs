@@ -377,7 +377,9 @@ fn the_cached_root_equals_the_root_from_scratch() {
                 let r: Vec<bool> = [&mut cached, &mut scratch].into_iter().map(|w| w.insert(b, t).is_ok()).collect();
                 assert_eq!(r[0], r[1]);
             }
-            3 => cached.refresh_tree_cache(),
+            3 => {
+                cached.refresh_tree_cache();
+            }
             4 => saved = Some((cached.clone(), scratch.clone())),
             5 => {
                 // A rollback to a saved state, cache and all.
@@ -400,4 +402,47 @@ fn the_cached_root_equals_the_root_from_scratch() {
     for &id in cached.store().objects() {
         assert_eq!(cached.store().cached_hash(id).map(Hash), scratch.object_hash(id));
     }
+}
+
+/// Re-solve step 4, L4 piece 4: a refresh lists what it refreshed; a root with some leaves given is the root of a
+/// world holding those leaves (or lacking them, for `None`); and copying objects from another state of the world gives
+/// that state's leaves.
+#[test]
+fn leaf_listing_root_with_given_leaves_and_copied_objects() {
+    let objs = ids(40, 11);
+    let mut a = world_with(&objs);
+    let first = a.refresh_tree_cache();
+    assert_eq!(first.len(), objs.len(), "the first refresh lists every object");
+    assert!(first.windows(2).all(|w| w[0].0 < w[1].0), "in id order");
+    assert!(a.refresh_tree_cache().is_empty(), "nothing written since");
+
+    // B: A moved on, three objects moved.
+    let mut b = a.clone();
+    let mut moved = vec![objs[3], objs[17], objs[29]];
+    moved.sort();
+    for (i, &id) in moved.iter().enumerate() {
+        b.insert(id, Transform::at(at(5.0 + i as f64))).unwrap();
+    }
+    let listed = b.refresh_tree_cache();
+    assert_eq!(listed.iter().map(|l| l.0).collect::<Vec<_>>(), moved, "the written objects, in id order");
+    assert!(listed.iter().all(|&(id, h)| h.is_some() && h == b.object_hash(id)), "each with its leaf now");
+
+    // A's root with B's leaves for those objects is B's root (same tables and config).
+    assert_eq!(a.root_hash_with(D, &[]), a.root_hash(D), "no leaves given: the root");
+    assert_eq!(a.root_hash_with(D, &listed), b.root_hash(D), "B's leaves given: B's root");
+    assert_ne!(a.root_hash_with(D, &listed[..1]), b.root_hash(D), "one leaf short: not B's");
+
+    // A with B's objects copied in is B, and only they were written.
+    let mut c = a.clone();
+    c.copy_objects_from(&b, &moved).unwrap();
+    assert_eq!(c.root_hash(D), b.root_hash(D), "copied objects: B's root");
+    assert_eq!(c.refresh_tree_cache().iter().map(|l| l.0).collect::<Vec<_>>(), moved, "only they were written");
+
+    // An object one world lacks: given as None, or copied from the world without it.
+    let gone = objs[8];
+    let without = world_with(&objs.iter().copied().filter(|&o| o != gone).collect::<Vec<_>>());
+    assert_eq!(a.root_hash_with(D, &[(gone, None)]), without.root_hash(D), "a leaf given as absent");
+    let mut d = a.clone();
+    d.copy_objects_from(&without, &[gone]).unwrap();
+    assert_eq!(d.root_hash(D), without.root_hash(D), "an object copied from a world without it is gone");
 }

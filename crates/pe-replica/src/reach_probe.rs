@@ -53,6 +53,57 @@ pub fn probe() -> ReachProbe {
 /// One entry as the observer records it: its identity, a hash of its outcome and effects, and the bodies it touched.
 pub type Seen = Applied<EntryRef, u64, ObjectId>;
 
+/// An applied entry's outcome and effects, hashed by structure (the entry log's and the observer's record of it;
+/// local, never agreed). Bit patterns for floats; the rare parts with no `Hash` (notes, versions, reasons, a
+/// refusal) by their `Debug` text, as [`hash_of`] does. No string is built for the common case: an input applied
+/// with no notes (L4's live cost).
+pub fn outcome_hash(outcome: &pe_seams::Outcome, fx: &crate::world::Effects) -> u64 {
+    use crate::world::Change;
+    let mut h = DefaultHasher::new();
+    let f3 = |h: &mut DefaultHasher, v: &[f32; 3]| v.iter().for_each(|c| c.to_bits().hash(h));
+    match outcome {
+        pe_seams::Outcome::Applied { created, overwrote, notes, inverse } => {
+            0u8.hash(&mut h);
+            created.hash(&mut h);
+            if !overwrote.is_empty() || !notes.is_empty() {
+                format!("{overwrote:?}{notes:?}").hash(&mut h);
+            }
+            inverse.as_deref().hash(&mut h);
+        }
+        other => {
+            1u8.hash(&mut h);
+            format!("{other:?}").hash(&mut h);
+        }
+    }
+    fx.changed.len().hash(&mut h);
+    for (id, c) in &fx.changed {
+        id.hash(&mut h);
+        std::mem::discriminant(c).hash(&mut h);
+        if let Change::Velocity { linear, angular } = c {
+            f3(&mut h, linear);
+            f3(&mut h, angular);
+        }
+    }
+    fx.pushes.len().hash(&mut h);
+    for p in &fx.pushes {
+        p.object.hash(&mut h);
+        f3(&mut h, &p.impulse);
+        p.at.is_some().hash(&mut h);
+        if let Some(at) = p.at {
+            format!("{at:?}").hash(&mut h);
+        }
+    }
+    fx.throws.len().hash(&mut h);
+    for t in &fx.throws {
+        t.object.hash(&mut h);
+        f3(&mut h, &t.linear);
+        f3(&mut h, &t.angular);
+    }
+    fx.grabs.hash(&mut h);
+    fx.written.hash(&mut h);
+    h.finish()
+}
+
 /// A hash of anything printable: the observer's outcome and state hashes (local, never agreed).
 pub fn hash_of(v: &dyn std::fmt::Debug) -> u64 {
     let mut h = DefaultHasher::new();

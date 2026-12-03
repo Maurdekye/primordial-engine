@@ -541,26 +541,29 @@ impl SimStore {
     }
 
     /// Recomputes the hash of every stale object that exists with `f`, drops the hashes of objects that are gone,
-    /// and clears the stale marks. Afterwards every live object has a cached hash.
-    pub fn refresh_hashes(&mut self, f: impl Fn(&SimStore, ObjectId) -> [u8; 32]) {
+    /// and clears the stale marks. Afterwards every live object has a cached hash. Returns what it refreshed, in id
+    /// order: each stale object with its hash now, `None` if it is gone (every object, the first time).
+    pub fn refresh_hashes(&mut self, f: impl Fn(&SimStore, ObjectId) -> [u8; 32]) -> Vec<(ObjectId, Option<[u8; 32]>)> {
         if self.hashes.all_dirty {
             let fresh: BTreeMap<ObjectId, [u8; 32]> = self.objects.iter().map(|&id| (id, f(self, id))).collect();
+            let all = fresh.iter().map(|(&id, &h)| (id, Some(h))).collect();
             self.hashes = HashCache { all_dirty: false, dirty: Arc::default(), hashes: Arc::new(fresh) };
-            return;
+            return all;
         }
         if self.hashes.dirty.is_empty() {
-            return;
+            return Vec::new();
         }
         let stale = std::mem::take(&mut self.hashes.dirty);
         let fresh: Vec<(ObjectId, Option<[u8; 32]>)> =
             stale.iter().map(|&id| (id, self.exists(id).then(|| f(self, id)))).collect();
         let hashes = Arc::make_mut(&mut self.hashes.hashes);
-        for (id, h) in fresh {
+        for &(id, h) in &fresh {
             match h {
                 Some(h) => hashes.insert(id, h),
                 None => hashes.remove(&id),
             };
         }
+        fresh
     }
 
     pub fn iter<T: Component>(&self) -> impl Iterator<Item = (ObjectId, &T)> {

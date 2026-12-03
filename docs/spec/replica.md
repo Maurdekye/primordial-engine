@@ -1412,7 +1412,14 @@ harness, without scripts [V `crates/pe-replica/src/mock.rs`].
     (`ThrowFx`, world-model.md 8.1); and the objects a grab began holding (`grabs`), for the author's check (3.4);
   - `logic_stage(frame, stage, runner) -> LogicFx` runs one logic stage (8.2): the physics effects of what the scripts
     changed, their events, and local counts (host faults, floating-point resets, missing modules);
-  - `end_frame(frame) -> Vec<Activation>` ends the frame (3, step 9), with its code commits' records (7).
+  - `end_frame(frame) -> Vec<Activation>` ends the frame (3, step 9), with its code commits' records (7);
+  - `declared_touches(&entry) -> Vec<ObjectId>` (optional; the default declares nothing) names, without applying the
+    entry, the objects applying it may affect directly: its author's hand and player bodies, the objects those hands
+    hold, and every object its payload names (pe-world's `Input::named_objects`). Re-solve step 4's masked jobs (L4)
+    seed a job's reach at its base with them. It is a hint for speed, never for correctness: the replica checks every
+    touch it steps, and one outside the reach joins the job's reach (L4 piece 5's growth) or makes the job whole;
+  - `reports_writes() -> bool` (optional; default false): whether `Effects::written` lists every object an applied
+    entry wrote. A model that doesn't runs every re-run job whole.
 - **What the physics reads:**
   - `body(id) -> Option<BodyRow>`: an object's body kind, fields, world pose and shapes (its own and its compound
     children's, each with its density; 2.1). `None` means it is not physical;
@@ -1432,7 +1439,12 @@ harness, without scripts [V `crates/pe-replica/src/mock.rs`].
   - `save()` and `restore(&saved)`: the copy-on-write snapshot (world-model.md 5.2), for keyframes and held roots;
   - `tree(&saved)` gives the S2 tree calls on a saved root;
   - `empty()` is the world a joiner imports into, and `import(&saved, &import)` is rung 2's and a joiner's world-model
-    part, checked against the target root before anything applies (6.2).
+    part, checked against the target root before anything applies (6.2);
+  - for re-solve step 4's masked jobs (L4), four optional calls, without which every re-run job runs whole:
+    `take_cut_leaves()`, the objects the last `write_physics` refreshed, each with its leaf then (the live root log's
+    leaves); `root_with(&leaves)`, `root()` with the given objects' leaves (a masked copy's unreached objects take the
+    replaced history's); `leaves_of(&saved)`, every object's leaf in a snapshot; and `copy_objects_from(&saved, &ids)`,
+    which makes `ids`' objects the snapshot's and changes nothing else (the unreached objects at the handover at P0).
 - **For the view and pe-api:** `view_objects()` (7), and `snapshot(final_frame)` and `snapshot_of(&saved,
   final_frame)`, the read-only snapshots behind `world_snapshot` and `agreed_snapshot` (8).
 - **For scripts** (8.2): `scripted()`, whether the world has module rows; `set_local(member)`, the local member, whose
