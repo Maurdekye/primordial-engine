@@ -1127,14 +1127,14 @@ fn an_adopted_image_restores_against_the_adopting_world_s_registry() {
     assert!(matches!(grouped, Keyframe::Grouped(_)));
     let snapshot = live.registry_snapshot();
     let config = PhysicsConfig::engine();
-    let mut base = PhysicsWorld::from_keyframe_with(config.clone(), &grouped, &snapshot).unwrap();
+    let mut base = PhysicsWorld::from_keyframe_with(config, &grouped, &snapshot).unwrap();
     for f in K..K + 30 {
         frame(&mut live, f);
     }
     let (later, _) = live.save_keyframe(None, 0.0).unwrap();
-    let host = PhysicsWorld::from_keyframe_with(config.clone(), &later, &live.registry_snapshot()).unwrap();
+    let host = PhysicsWorld::from_keyframe_with(config, &later, &live.registry_snapshot()).unwrap();
     let image = host.adopt_image(&mut base).unwrap();
-    assert!(PhysicsWorld::from_image_with(config.clone(), &image, &base.registry_snapshot()).is_err());
+    assert!(PhysicsWorld::from_image_with(config, &image, &base.registry_snapshot()).is_err());
     let mut back = PhysicsWorld::from_image_with(config, &image, &host.registry_snapshot()).unwrap();
     assert_eq!(back.physics_hash().unwrap(), base.physics_hash().unwrap(), "at K");
     for f in K..K + 120 {
