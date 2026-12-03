@@ -211,12 +211,21 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       answer). An entry of author A that arrives so, while A's own link to this member has been silent longer than
       `outage_silence_s`, and is the first of A's entries checked against its budget for longer than that, also sets
       A's mark (raised to the arrival's frame) and its allowance, from the gap since A's budget was last used: the
-      same bound as above. When A's own link then comes back, the link rule raises the mark but leaves an allowance
-      set during that silence as it is: it would read only the time since the relayed entries, about 0, and cancel
-      what is left. An author that only pauses on a live link (an idle hand, an agent, a sparse clicker) gets
-      neither: its link carries its votes and progress, so it isn't silent, and its entries are sampled for lateness
-      as ever. An author still sending through a relay keeps its budget's clock fresh, so it gets nothing either
-      (@design-reviewer's Medium holds). [V, pe-app's ordinary 40 s row, member 2's link to member 1 back 2 s after
+      same bound as above. Within one silence of A's own link (an allowance already set since that link was last
+      heard) the allowance only rises: a later, shorter gap in the same silence (a stall on the relay, a fetch retry
+      0.5 s on, or A's own link coming back, which reads only the time since the relayed entries) never cancels what
+      is left, and a longer one (A going dark on every path later in the same silence) raises it to its own measure
+      (@fable-reviewer's and @neon-reviewer's must-fix). A new silence replaces it, as before; so the allowance is
+      never more than one silence at A's rate, less the burst. An author that only pauses on a live link (an idle
+      hand, an agent, a sparse clicker) gets neither: its link carries its votes and progress, so it isn't silent,
+      and its entries are sampled for lateness as ever. An author still sending through a relay keeps its budget's
+      clock fresh, so it gets nothing either (@design-reviewer's Medium holds).
+      *Known limit (@fable-reviewer):* "A's own link" is what this member hears directly from A; a relayed message
+      doesn't count. An author that reaches this member only through a relay is silent for the whole session, so each
+      pause of more than `outage_silence_s` in its entries sets its mark, and its entries for about a link delay after
+      it go unsampled for lateness (sparse entries not at all), so this member's cut lag doesn't see that path. It is
+      never deferred or given more than its rate. The clean rule ("nothing of A by any path") would need A's silence
+      noted when any of its messages arrives; not built. [V, pe-app's ordinary 40 s row, member 2's link to member 1 back 2 s after
       its link to member 0] Before: member 1's allowance was 0, and its queue for member 2 held 4,328 entries at 46 s
       and drained until 70 s; at 46 s it held 1,447 pending against member 0's 5,928. After: it holds the same as
       member 0 by 46 s. Local, with no wire or consensus-hash change.
