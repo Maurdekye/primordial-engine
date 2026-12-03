@@ -4088,6 +4088,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 o.restored(k, states);
             }
         }
+        // The cap at a roll-back (@fable-reviewer): a running job may have read frames at or past k, which the live
+        // line no longer has stepped, so a change there may now be withheld. As for a change reported at k: re-fed from
+        // k while its copy hasn't stepped k, else the follow-up from k re-runs them.
+        if let Some(job) = self.rerun.as_ref()
+            && k < self.rerun_fed
+        {
+            if k >= job.frame() {
+                self.rerun_fed = k;
+            } else {
+                self.rerun_followup = Some(self.rerun_followup.map_or(k, |g| g.min(k)));
+            }
+        }
         Some(k)
     }
 
@@ -5379,6 +5391,15 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if self.replay.is_none() && self.frame >= self.reached && (out.stepped > 0 || out.resimulated > 0) {
             self.publish();
         }
+        debug_assert!(
+            self.rerun.is_none()
+                || self.rerun_fed <= self.frame
+                || self.rerun_followup.is_some_and(|f| f <= self.frame),
+            "the cap: the job read up to {:?} with the live line at {:?} and no follow-up below it ({:?})",
+            self.rerun_fed,
+            self.frame,
+            self.rerun_followup
+        );
         out
     }
 
@@ -5869,7 +5890,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             fold_fallbacks: self.reruns.fold_fallback_after_swap,
             stranded_alone: self.reruns.stranded_alone,
             capped: self.reruns.catchup_capped,
+            // The swap's T standing too (@engine-architect): below T, P4's finalize moves the floor without a state and
+            // `Cv` stays put, so a held frame raised to a final cut below T has no floor state to rebase on, the same
+            // failure as during the job. `rerun_late` covers that stretch today; this term keeps it covered.
             under_way: self.rerun_late || !self.rerun_idle() || self.rerun_floor.is_some(),
+            horizon_violations: self.horizon_violations,
         }
     }
 

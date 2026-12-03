@@ -1521,6 +1521,7 @@ fn a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy()
     let counts = live.reruns();
     assert_eq!((counts.stranded, counts.failed, counts.install_failed), (0, 0, 0), "{counts:?}");
     assert_eq!(live.faults(), faults);
+    assert_eq!(live.horizon_seen().2, 0, "no change below the tail");
 }
 
 /// The valid tail costs a quiet session nothing (@fable-reviewer): with no late entry, every kept final cut is born
@@ -1828,6 +1829,7 @@ fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() 
     let counts = live.reruns();
     assert_eq!((counts.stranded, counts.failed, counts.install_failed), (0, 0, 0), "{counts:?}");
     assert_eq!(live.faults(), faults);
+    assert_eq!(live.horizon_seen().2, 0, "no change below the tail");
 }
 
 /// The cap kept at a roll-back (@fable-reviewer's finding on the cap): the job reads no frame the live line hasn't

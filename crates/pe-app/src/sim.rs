@@ -8192,6 +8192,8 @@ pub(crate) mod tests {
         /// frame, trailing the present); printed, not asserted.
         stalls: u64,
         capped: u64,
+        /// Changes reported below the replica's tail (`RerunStatus::horizon_violations`): 0, or a bug.
+        horizon_violations: u64,
     }
 
     /// P2-6' (v0.1.3's join guard, @fable-reviewer's M1/M2 on 7a8443a6c): member 0's inviter, driven as
@@ -8431,6 +8433,7 @@ pub(crate) mod tests {
                     stranded_alone: reruns.stranded_alone,
                     stalls: reruns.stalls,
                     capped: reruns.capped,
+                    horizon_violations: reruns.horizon_violations,
                 }
             })
             .collect()
@@ -8459,6 +8462,9 @@ pub(crate) mod tests {
             }
             if (m.stranded, m.fold_fallbacks, m.stranded_alone) != (0, 0, 0) {
                 out.push(format!("{at}: a re-run backstop fired (a stranded cut or a fold fallback)"));
+            }
+            if m.horizon_violations != 0 {
+                out.push(format!("{at}: a change came below the replica's tail"));
             }
         }
         out

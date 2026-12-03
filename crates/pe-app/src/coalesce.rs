@@ -95,8 +95,6 @@ impl Coalesce {
         self.window
     }
 
-    /// The host time of the tick whose advance comes next. A tick at the same time as the last, or before it, keeps
-    /// the last as the reference.
     /// Whether the replica's re-run of a late entry is under way (`RerunStatus::under_way`, S2 v1.21), set before each
     /// filter. While it is, a held frame below the final cut's is let go as it is, never raised: the job's copy may
     /// have read that frame already, and only a change at it reaches the copy.
@@ -104,6 +102,8 @@ impl Coalesce {
         self.rerun = under_way;
     }
 
+    /// The host time of the tick whose advance comes next. A tick at the same time as the last, or before it, keeps
+    /// the last as the reference.
     pub fn set_now(&mut self, now: HostTime) {
         if let Some(last) = self.now {
             if now.0 <= last.0 {
@@ -163,6 +163,9 @@ impl Coalesce {
             // every entry from `f` up to its frame: then the floor's state holds them all. Otherwise let go at the
             // lowest frame with one it doesn't include, for the replica's re-run.
             Some(c) if f < c.cut.at.frame && self.rerun => {
+                // No re-run runs without a horizon (@engine-architect): the replica routes `f` below its floor, never
+                // below its tail, which a running re-run holds below the late entry.
+                debug_assert!(source.horizon().is_some(), "a re-run under way with no history horizon");
                 self.stats.unclamped += 1;
                 f
             }

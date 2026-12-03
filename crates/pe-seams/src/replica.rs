@@ -1072,6 +1072,9 @@ pub struct RerunStatus {
     /// to a final cut's (a copy that read the frame would lack the entry for good); pe-app's coalescer raises a held
     /// one only while this is false.
     pub under_way: bool,
+    /// (S2 v1.21) Changes the source reported below the replica's tail (the history horizon broken, P2), each also a
+    /// protocol fault. Nonzero is a bug.
+    pub horizon_violations: u64,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

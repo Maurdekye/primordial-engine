@@ -624,24 +624,34 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance ahead of it. It keeps a state of its own
-    every second, the newest eight. A change at or above its frame is fed to it.
+    every second, the newest eight. A change at or above its frame is fed to it. A change below it waits for one
+    follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
+    state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)
   - **The cap** (2026-12-03, the finality stop at 9 ms a frame): the job reads no frame the live line hasn't stepped.
     Its feed and its present stop at the replica's frame when that trails the present, so its swap's T is at or below
     the live frame (a debug assertion checks every frame fed). A driver may withhold a change at or past the replica's
     frame (the seam allows it: pe-app's coalescer drops one, as the live line steps those frames with it anyway).
     Before the cap the job read up to the present; an entry landing in a frame it had read past a slow live line was
     never reported, the copy lacked it, and every cut holding it was stranded at C1 for good (3 members, one dark
-    3-11 s, stepping at 9 ms a frame: two of three stranded, so no cut went final). Test [V]: `restore.rs`'s
-    `a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy`.
+    3-11 s, stepping at 9 ms a frame: two of three stranded, so no cut went final). The invariant is kept at every
+    roll-back too (@fable-reviewer's finding): three move the live frame back with no reported change, a final cut
+    that differs from the live line re-basing it on the floor (`rebase_on_floor`), a preview's end replaying
+    (`advance`) and late modules replaying (`replay_late_modules`). At a roll-back to k below what the job has read,
+    the job is treated as told of a change at k: re-fed from k if its copy hasn't stepped k, else the follow-up from k
+    re-runs it, counted as any follow-up (`RerunCounts::started` and `done`). A debug assertion at the end of every
+    advance checks it: what a running job has read is at or below the live frame, or a follow-up at or below it is
+    queued. Tests [V]: `restore.rs`'s `a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy`
+    and `a_roll_back_below_what_the_job_has_read_keeps_the_cap` (red at b26dba09f: read up to 288, live at 256).
   - **Under way** (S2 v1.21's `RerunStatus::under_way`; the raise check, 2026-12-03): true while a job runs, a start
     or a follow-up is pending, or a late entry the live line lacks waits for a final cut at or above the swap's T. A
     driver then reports a change at its own frame: pe-app's coalescer raises a held pose to the final cut's frame only
     while this is false, as a copy that read the frame heard only of the raised one and lacked the pose for good
     (red at 6ca0905b6). Tests [V]: `restore.rs`'s
     `a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy`, pe-app coalesce.rs's
-    `while_a_re_run_is_under_way_a_held_pose_below_the_final_cut_is_let_go_where_it_is`. A change below it waits for one
-    follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
-    state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)
+    `while_a_re_run_is_under_way_a_held_pose_below_the_final_cut_is_let_go_where_it_is`.
+  - **Horizon violations** (S2 v1.21's `RerunStatus::horizon_violations`): changes the source reported below the
+    tail, each also a protocol fault. pe-app's dark rows and the raise row assert 0 (@engine-architect: a held frame
+    let go as it is while a re-run is under way must never land below the tail).
   - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the
     live line first (a cut proposed before the entry came), then the copy at that frame, else `Pending`. A cut only
     the copy holds goes final from the swap's state (P4, below). An import or a rung-1 replay cancels the job.
