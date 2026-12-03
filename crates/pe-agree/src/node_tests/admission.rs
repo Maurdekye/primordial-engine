@@ -326,18 +326,92 @@ fn longest_stand_still(s: &mut Sim, i: usize, from_ms: i64, until_ms: i64) -> (i
 }
 
 /// @shader-lang's probe: three members at 120 Hz, two hands a frame each; member 1 is dark from 3 s to
-/// 63 s and comes back with its whole backlog (about 14,400 entries, P2-2). Members 0 and 2 keep finalizing through
-/// its return, and member 1 catches up. Red before: every leader capped its cut at member 1's last-held stamp (about
-/// 3 s), below its parent's frame, so nobody proposed until the cap's wait lapsed (about 30 s).
-#[test]
-fn a_quorum_keeps_finalizing_when_a_member_returns_from_a_long_dark() {
-    let mut s = Sim::new(3, 504);
+/// 63 s and comes back with its whole backlog (about 14,400 entries, P2-2). Returns member 0's longest stand-still from
+/// 62 s to 80 s (ms), the final frames at 80 s, and each member's faults, refusals and equivocations.
+fn long_dark_return(f: impl Fn(&mut NodeConfig)) -> (i64, Vec<i64>, Vec<usize>) {
+    let mut s = Sim::with(3, 504, f);
     s.clock = Clock(120);
     s.per_frame = vec![Some((2, 0)); 3];
     s.partition = Some((1, 3_000, 63_000));
     s.run(62_000);
     let (still, finals) = longest_stand_still(&mut s, 0, 62_000, 80_000);
-    let present = s.clock.frame_at(HostTime(s.now)).unwrap().0 as i64;
-    eprintln!("member 0's longest stand-still {still} ms; final frames {finals:?}, present {present}");
+    let bad = (0..3)
+        .map(|i| {
+            s.events[i]
+                .iter()
+                .filter(|e| {
+                    matches!(e, AgreeEvent::Fault(_) | AgreeEvent::Refused { .. } | AgreeEvent::Equivocation { .. })
+                })
+                .count()
+        })
+        .collect();
+    (still, finals, bad)
+}
+
+/// v0.1.3: members 0 and 2 keep finalizing through member 1's return from a long dark, and nobody counts a fault.
+/// Red before: every leader capped its cut at member 1's last-held stamp (about 3 s), below its parent's frame, so nobody
+/// proposed until the cap's wait lapsed (about 30 s). [V, release] 1.5 s at most now; the stand-still left is the cap's
+/// 1 s for a chain far below the parent, plus a view. Member 1's own catch-up isn't asserted here: it is the cliff fix's (its node rows).
+#[test]
+fn a_quorum_keeps_finalizing_when_a_member_returns_from_a_long_dark() {
+    let (still, finals, bad) = long_dark_return(|_| {});
+    eprintln!("member 0's longest stand-still {still} ms; final frames {finals:?} at 80 s; faults etc. {bad:?}");
     assert!(still <= 2_000, "member 0's final frame stood still {still} ms through member 1's return");
+    assert_eq!(bad, [0, 0, 0], "a member counted a fault, a refusal or an equivocation across the return");
+}
+
+/// The control: with the cap held far below the parent as before v0.1.3 (`CapHeldBelowParent`), the same return
+/// stands still for most of the window.
+#[cfg(feature = "mutants")]
+#[test]
+fn held_below_the_parent_the_cap_stands_a_quorum_still_after_a_long_dark() {
+    let (still, finals, _) = long_dark_return(|c| c.mutation = Some(crate::core::Mutation::CapHeldBelowParent));
+    eprintln!("CapHeldBelowParent: member 0's longest stand-still {still} ms; final frames {finals:?} at 80 s");
+    assert!(still >= 10_000, "the control stood still only {still} ms");
+}
+
+/// @fable-reviewer's measurement for the far-below rule: n = 3 at 120 Hz, two hands a frame each, member 1's link to
+/// member 0 slower by `delay_ms` (1 -> 2 fast), 30 s. Returns member 0's longest stand-still after 5 s (ms), its mean
+/// lag (s), the abstentions summed over the members, and the entries made final below an earlier final frame, summed.
+#[cfg(feature = "mutants")]
+fn slow_link_at_three(seed: u64, delay_ms: i64, f: impl Fn(&mut NodeConfig)) -> (i64, f64, u64, usize) {
+    let mut s = Sim::with(3, seed, f);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.slow_link = Some((1, 0, delay_ms, 0));
+    let (mut last, mut since, mut worst, mut lag_sum, mut n) = (Frame(0), 5_000, 0, 0.0, 0);
+    for t in (100..=30_000).step_by(100) {
+        s.run(t);
+        let f = s.final_frame(0);
+        if t > 5_000 {
+            lag_sum += t as f64 / 1000.0 - f.0 as f64 / 120.0;
+            n += 1;
+            if f > last {
+                since = t;
+            } else {
+                worst = worst.max(t - since);
+            }
+        }
+        last = f;
+    }
+    s.assert_same_final_log();
+    let abstained = (0..3).map(|i| s.nodes[i].abstentions()).sum();
+    let passed = (0..3).map(|i| s.passed(i).len()).sum();
+    (worst, lag_sum / n as f64, abstained, passed)
+}
+
+#[cfg(feature = "mutants")]
+#[test]
+#[ignore = "measurement (@fable-reviewer, far-below rule): cargo test -p pe-agree --release --features mutants --lib -- --ignored far_below_on_a_slow_link --nocapture"]
+fn far_below_on_a_slow_link_at_three_against_main() {
+    use crate::core::Mutation;
+    for delay in [500, 1_500] {
+        for seed in 301..=304 {
+            let main = slow_link_at_three(seed, delay, |c| c.mutation = Some(Mutation::CapHeldBelowParent));
+            let now = slow_link_at_three(seed, delay, |_| {});
+            eprintln!(
+                "1 -> 0 +{delay} ms seed {seed}: (stand-still ms, mean lag s, abstentions, passed) main {main:?},                  far-below rule {now:?}"
+            );
+        }
+    }
 }

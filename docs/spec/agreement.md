@@ -642,6 +642,28 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     proposal could extend it, and a capped leader spares its view rather than failing it. Reverted (coordinator; `finality_recovers_when_a_slow_member_returns_and_both_sides_defer`). Only members' claims count (a
     removed member's don't, once membership changes, section 8). Entries on a chain claimed beyond them are left out
     of the adaptive lag, as fetched ones are.
+  - **Far below the parent, the cap waits at most 1 s** (v0.1.3; @shader-lang's diagnosis, after @fable-reviewer's
+    (b'), coordinator). A chain whose held stamp is more than the lag cap (`cut_lag_cap_s`, 1 s) below the frame of the
+    leader's parent (the block its highest certificate names) is waited for at most `CAP_WAIT_EXTRA_NS` (1 s) from when
+    it was first seen there, across waits, and not at all past that. The time is forgotten once the chain is within the
+    lag cap of the parent or no longer claimed ahead of what is held. Such a lapse counts a halving only if the chain
+    hasn't advanced since it was first seen far below (judged over that episode, not one wait, since a wait born after
+    the 1 s lapses at once): one that advanced is a return draining, not an unanswered claim. Why: the parent
+    already passed what the chain lacks up to it, so a long wait to link that only stalls. Since admission keeps a dark
+    author's whole backlog (section 2, v0.1.3 part 2), a member back from 60 s dark at n = 3 brought about 14,400
+    entries; every leader's cap sat at its last-held stamp (about 3 s) under a parent at about 63 s, so nobody proposed
+    until the wait's bound lapsed, and members 0 and 2 stood still about 30 s [V, pe-agree sim, release,
+    `a_quorum_keeps_finalizing_when_a_member_returns_from_a_long_dark`: 16.9 s within 62-80 s before, and its control
+    `CapHeldBelowParent` the same; 1.5 s after, with no fault, refusal or equivocation]. Within the lag cap the wait is
+    as before: entries in flight, a slow or holed link, and a blackout of everyone, whose backlog lies above the parent
+    (a first form that shortened every wait at or below the parent let 892 of one seed's outage entries be passed at
+    n = 4 with the abstention mutated off, `at_four_members_the_cap_alone_holds_an_outages_backlog`). A chain idle for
+    over a second and then claimed ahead counts as far below too; its claim is a few entries, whose sized wait is
+    about 1 s anyway. **Where the line costs** (@fable-reviewer): a link steadily slower than the lag cap now gets the
+    no-wait behaviour after its first second far below, so the leader proposes past that author's in-flight entries
+    (the author abstains, section 3's outage rule, and they are re-run when a later cut takes them) where it used to
+    wait out its views. The rule is leader-local: no wire format, hashed setting or consensus number changes, so builds
+    with and without it mix. The returning member's own catch-up is the replica's (the cliff fix), not this rule's.
   - **Claims count only as far as they are plausible** (the coordinator's ruling, options 1 and 3 with the halving
     memory, after @fable-reviewer). At n = 7 one hostile member stopped finality for about 40 s with one validly signed
     entry: seq 82,324 (then u64::MAX) on its own chain, seen beyond a hole while the others held seq 9. The leader

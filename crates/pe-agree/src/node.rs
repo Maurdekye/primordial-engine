@@ -720,6 +720,11 @@ pub struct Node {
     /// (b), scale fix 5.1: also the linked seq last seen and when it last advanced, so the wait runs on while the
     /// chain drains.
     cap_wait: BTreeMap<ChainKey, CapWait>,
+    /// Since when each chain claimed ahead of what is held has had its held stamp more than the lag cap below the
+    /// parent frame (host ns), and its linked seq then (v0.1.3's far-below-the-parent rule in `backlog_cap`).
+    cap_below: BTreeMap<ChainKey, (i64, u64)>,
+    /// Abstentions noted (a diagnostic: v0.1.3's far-below measurement).
+    abstentions: u64,
     /// Per author, the halving memory (coordinator, after @fable-reviewer): its chains whose last wait ended with the
     /// gap unfilled and that haven't reached that claim since. Each halves the author's next wait, down to none at
     /// [`MAX_HALVINGS`]; such a chain reaching its claim undoes its halving. A fill on another chain undoes nothing: an
@@ -1108,7 +1113,8 @@ const ACK_SAMPLES: usize = 32;
 /// How long the own chain's times are kept for sampling ack delays: longer than any delay pacing needs to allow.
 const OWN_TIMES_NS: i64 = 10_000_000_000;
 
-/// The leader's wait for a claimed backlog: its entries at the author's rate, plus this.
+/// The leader's wait for a claimed backlog: its entries at the author's rate, plus this; and the longest it waits for a
+/// chain whose held stamp is more than the lag cap below its parent frame (v0.1.3).
 const CAP_WAIT_EXTRA_NS: i64 = 1_000_000_000;
 /// After this many unanswered waits in a row, an author's claims are waited for no more (the halving memory).
 const MAX_HALVINGS: u32 = 6;
@@ -1161,7 +1167,8 @@ struct CapWait {
     advanced: i64,
     /// The claim it waits for, as bounded when it began: reached, the gap was filled.
     claim: u64,
-    /// It stopped holding with the gap unfilled (counted once in the author's halving memory).
+    /// It stopped holding with the gap unfilled (counted once in the author's halving memory, unless it lapsed far
+    /// below the parent with the chain advancing).
     lapsed: bool,
 }
 
@@ -1175,6 +1182,14 @@ impl CapWait {
         let age = now.saturating_sub(self.since);
         let draining = now.saturating_sub(self.advanced) <= CAP_WAIT_EXTRA_NS;
         (age <= bound || unbounded) && (age <= self.wait || draining)
+    }
+
+    /// [`CapWait::holds`] for a chain whose held stamp is more than the lag cap below the leader's parent frame: at
+    /// most `CAP_WAIT_EXTRA_NS` from `since`, when it was first seen there, and never longer than otherwise. The
+    /// parent already passed what the chain lacks up to it, so a long wait there only stalls (v0.1.3: @shader-lang's
+    /// 30 s stand-still at n = 3 after a member's 60 s dark).
+    fn holds_below(&self, now: i64, since: i64, bound: i64, unbounded: bool) -> bool {
+        now.saturating_sub(since) <= CAP_WAIT_EXTRA_NS && self.holds(now, bound, unbounded)
     }
 }
 
@@ -1500,6 +1515,8 @@ impl Node {
             outage_allow: BTreeMap::new(),
             abstained: AbstainBook::default(),
             cap_wait: BTreeMap::new(),
+            cap_below: BTreeMap::new(),
+            abstentions: 0,
             wait_halvings: BTreeMap::new(),
             implausible: BTreeMap::new(),
             implausible_at: BTreeMap::new(),
@@ -4300,6 +4317,7 @@ impl Node {
         if !self.abstained.note(seq, view) {
             return;
         }
+        self.abstentions += 1;
         if view == self.core.view() {
             self.core.abstain();
         }
@@ -4653,7 +4671,16 @@ impl Node {
     ///
     /// A wait that ends with the gap unfilled halves the author's next one, down to none (the halving memory), and an
     /// author found implausible is waited for no more while the flag holds (`halving_keep_s`).
-    fn backlog_cap(&mut self) -> Option<Frame> {
+    ///
+    /// Far below the parent (v0.1.3, after @fable-reviewer's (b')): a chain whose held stamp is more than the lag cap
+    /// (`cut_lag_cap_s`) below `parent` (the frame of the block this member's highest certificate names, which a
+    /// proposal of its builds on) is waited for at most `CAP_WAIT_EXTRA_NS` from when it is first seen there. The
+    /// parent already passed what the chain lacks up to it, so a long wait to link it only stalls (a member back from a
+    /// long dark while a quorum went on). Such a lapse counts a halving only if the chain hasn't advanced since it was
+    /// first seen far below.
+    /// Within the lag cap (in flight, a slow link, a blackout of everyone, whose backlog lies above the parent) the
+    /// wait is as before. Leader-local: no wire or hashed setting changes.
+    fn backlog_cap(&mut self, parent: Frame) -> Option<Frame> {
         if self.core.mutated(Mutation::NoBacklogCap) {
             return None;
         }
@@ -4662,6 +4689,7 @@ impl Node {
         let per_s = budget.per_s.max(1.0);
         let (per_frame, burst) = self.plausible_budget();
         let horizon = self.claim_horizon();
+        let far = self.frames(self.cfg.cut_lag_cap_s);
         let n = self.cfg.members.len();
         let t = n.saturating_sub(1) / 3;
         let plausible = |held: u64, from: u64, to: u64| -> u64 {
@@ -4716,6 +4744,14 @@ impl Node {
             }
         }
         self.expire_halvings();
+        // A chain's time far below the parent counts from when it was first seen there, across waits; it is forgotten
+        // once the chain is within the lag cap of the parent or no longer claimed ahead of what is held.
+        let below_now: std::collections::BTreeSet<ChainKey> = claims
+            .iter()
+            .filter(|(_, claim, held, stamp)| claim > held && parent.0.saturating_sub(stamp.0) > far)
+            .map(|(key, ..)| *key)
+            .collect();
+        self.cap_below.retain(|key, _| below_now.contains(key));
         let mut cap: Option<Frame> = None;
         for (key, claim, held, stamp) in claims {
             if claim <= held || self.implausible_now(&key.author) {
@@ -4742,20 +4778,39 @@ impl Node {
                 w.advanced = now;
             }
             let w = *w;
+            let below = parent.0.saturating_sub(stamp.0) > far && !self.core.mutated(Mutation::CapHeldBelowParent);
+            let episode = if below { Some(*self.cap_below.entry(key).or_insert((now, held))) } else { None };
+            let since = episode.map(|(at, _)| at);
             let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
             let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
-            if !w.holds(now, bound, unbounded) {
+            let holds = match since {
+                Some(since) => w.holds_below(now, since, bound, unbounded),
+                None => w.holds(now, bound, unbounded),
+            };
+            if !holds {
                 if !w.lapsed {
                     if let Some(c) = self.cap_wait.get_mut(&key) {
                         c.lapsed = true;
                     }
-                    self.note_wait_end(key, false);
+                    // Far below the parent, a chain that advanced since it was first seen there is a return draining,
+                    // not an unanswered claim, and counts no halving (@fable-reviewer); one that never moved still
+                    // does. Judged over the episode, not the wait: a wait born after the 1 s has passed lapses at once.
+                    if episode.is_none_or(|(_, linked)| held <= linked) {
+                        self.note_wait_end(key, false);
+                    }
                 }
                 continue;
             }
             cap = Some(cap.map_or(stamp, |c: Frame| c.min(stamp)));
         }
         cap
+    }
+
+    /// The frame a proposal of this member's would build on: its highest certificate's block's (as `Core::lead`'s
+    /// parent), whether or not it leads now, so a chain's time below it counts across views.
+    fn cap_parent(&self) -> Frame {
+        let qc = self.core.high_qc();
+        self.core.block(&qc.block).map_or(Frame(0), |b| b.frame())
     }
 
     /// The halving memory: a wait for chain `key` ended, its gap filled or not.
@@ -5133,13 +5188,19 @@ impl Node {
     /// Whether the leader's cap holds for chain `key` now (scale fix 5.1's (b); a test of the wait).
     #[cfg(test)]
     pub(crate) fn cap_holds_for_test(&mut self, key: ChainKey) -> bool {
-        let _ = self.backlog_cap();
+        let _ = self.backlog_cap(self.cap_parent());
         let budget = self.cfg.rate_budget(self.rate_hz);
         let per_s = budget.per_s.max(1.0);
         let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
         let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
         self.range_high(&key) > self.linked_seq(&key)
             && self.cap_wait.get(&key).is_some_and(|w| w.holds(self.now.0, bound, unbounded))
+    }
+
+    /// Abstentions noted (a diagnostic).
+    #[cfg(test)]
+    pub(crate) fn abstentions(&self) -> u64 {
+        self.abstentions
     }
 
     /// Entries admitted on an outage allowance rather than a token (F3 K8; a diagnostic).
@@ -5715,7 +5776,7 @@ impl Agreement for Node {
         self.report_lateness();
         self.core.tick(now, self.signer.as_ref());
         let lag = self.cut_lag_frames();
-        let cap = match (self.backlog_cap(), self.progress_cap()) {
+        let cap = match (self.backlog_cap(self.cap_parent()), self.progress_cap()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
