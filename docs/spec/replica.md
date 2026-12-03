@@ -904,7 +904,11 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   contact with a body that has no object id (a grab's anchor) included, which no per-body digest covers. It names
   each record by its owner's keys, never by Box3D's ids, array slots or order, and composes per group: a hash of the
   shared part (statics, world state) and each group's (an island, or a lone non-static body) digest in key order
-  [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. An import rebuilds the world
+  [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. A static body's record leaves out
+  its contact and joint counts: they total every group's contacts and joints with it, so with them the shared part
+  couldn't compose with groups from another history (L4's masked root), and each is the number of hashed contact or
+  joint records with an edge on that static [V `crates/pe-physics/tests/l1_property.rs`
+  `the_shared_part_composes_with_groups_from_another_history`]. An import rebuilds the world
   from the canonical transfer and compares its `physics_hash` with the root's (`PhysicsWorld::from_transfer_hashed`).
   So an import accepts any transfer that rebuilds to the root's `physics_hash`, whatever its ids, slots and order:
   the root binds the content, not the transfer's bytes. That is sound only because the id-free hash is complete

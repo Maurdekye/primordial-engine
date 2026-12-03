@@ -297,6 +297,85 @@ fn worker_counts_hash_alike_at_every_frame() {
     }
 }
 
+/// A static body's contact count, read raw.
+fn static_contacts(pw: &PhysicsWorld, id: ObjectId) -> i32 {
+    pw.raw().bodies[pw.body_id(id).unwrap().index1 as usize - 1].contact_count
+}
+
+/// A masked replay's root takes the shared digest from a world whose other groups are at another history. The shared
+/// part must compose all the same: the ground under both piles touches each pile's bodies, and its contact count is a
+/// total over both piles, so the id-free body record masks a static's counts. Pile 1 is kicked on other frames in
+/// `other`, so its ground contacts differ from `whole`'s while pile 0 stays alike. The red: with a static's counts kept
+/// in its record, the composed hash differs from the first frame the ground's counts do.
+#[test]
+fn the_shared_part_composes_with_groups_from_another_history() {
+    let config = PhysicsConfig::default();
+    let mut whole = world(config, Order::PileByPile, &[0, 1]);
+    let mut other = world(config, Order::Interleaved, &[0, 1]);
+    let ground = ObjectId::from_u128(1);
+    let mut counts_differed = 0;
+    for f in 0..FRAMES {
+        step(&mut whole, f, &[0, 1], false);
+        for p in [0, 1] {
+            // Pile 1's kicks come 12 frames later in `other`; pile 0's are the same.
+            let kick_at = if p == 1 { f.checked_sub(12) } else { Some(f) };
+            if let Some((id, j)) = kick_at.and_then(|at| kick(p, at)) {
+                other.push(id, Push::Impulse(j)).unwrap();
+            }
+        }
+        other.step(DT).unwrap();
+        assert_eq!(pile_groups(&whole, 0), pile_groups(&other, 0), "frame {f}: pile 0 in both");
+        counts_differed += usize::from(static_contacts(&whole, ground) != static_contacts(&other, ground));
+        // The shared digest and pile 0's groups from `other`, pile 1's from `whole`: `whole`'s hash.
+        let mut groups = pile_groups(&other, 0);
+        groups.extend(pile_groups(&whole, 1));
+        groups.sort_by_key(|g| g.key);
+        let composed = compose_physics_hash(&other.shared_digest().unwrap(), &groups).unwrap();
+        assert_eq!(composed, whole.physics_hash().unwrap(), "frame {f}: the shared part from another history");
+    }
+    println!("the ground's contact count differed at {counts_differed} of {FRAMES} frames");
+    assert!(counts_differed > 0, "the ground's counts never differed (not a test of the mask)");
+}
+
+/// The mask hides a static's counts only. Changing a static's contact or joint count alone leaves the hash as it
+/// was; changing a contact record on the static, or a dynamic body's count, changes it.
+#[test]
+fn a_static_s_counts_are_masked_and_its_contacts_are_not() {
+    let make = || {
+        let mut pw = world(PhysicsConfig::default(), Order::PileByPile, &[0, 1]);
+        for f in 0..100 {
+            step(&mut pw, f, &[0, 1], false);
+        }
+        pw
+    };
+    let base = make().physics_hash().unwrap();
+    let ground = ObjectId::from_u128(1);
+    let index = |pw: &PhysicsWorld, id: ObjectId| pw.body_id(id).unwrap().index1 - 1;
+
+    let mut pw = make();
+    assert!(static_contacts(&pw, ground) > 0, "the ground touches nothing at frame 100");
+    let g = index(&pw, ground) as usize;
+    pw.raw_mut().bodies[g].contact_count += 1;
+    pw.raw_mut().bodies[g].joint_count += 1;
+    assert_eq!(pw.physics_hash().unwrap(), base, "a static's counts reach the hash");
+
+    let mut pw = make();
+    let g = index(&pw, ground);
+    let w = pw.raw_mut();
+    let c = w
+        .contacts
+        .iter_mut()
+        .find(|c| c.contact_id != -1 && !c.manifolds.is_empty() && (c.edges[0].body_id == g || c.edges[1].body_id == g))
+        .expect("a touching contact on the ground");
+    c.manifolds[0].points[0].normal_impulse += 5.0;
+    assert_ne!(pw.physics_hash().unwrap(), base, "a contact record on the static misses the hash");
+
+    let mut pw = make();
+    let d = index(&pw, oid(0, 0)) as usize;
+    pw.raw_mut().bodies[d].contact_count += 1;
+    assert_ne!(pw.physics_hash().unwrap(), base, "a dynamic body's contact count misses the hash");
+}
+
 /// A red control: two copies of one run to `at`; `nudge` changes one field of `class` in the second. Left out of the
 /// hash, the class can't see the change: the hashes without it are equal at `at`. The futures part: within `within`
 /// frames a body's own digest, or the grouping, differs. With the class in, the hash sees the change at once.

@@ -9,7 +9,7 @@ mod common;
 use common::{DT, splitmix64};
 use pe_physics::{
     BodyDesc, BodyKind, Geometry, GroupDigest, InPlace, JointDesc, JointKey, Keyframe, ObjectId, PhysicsConfig,
-    PhysicsWorld, Push, ReachRestore, ShapeDesc,
+    PhysicsWorld, Push, ReachRestore, ShapeDesc, compose_physics_hash,
 };
 
 const SIDE: usize = 4;
@@ -389,6 +389,91 @@ fn per_body_digests_compose_by_group_across_a_shared_static() {
         da.iter().filter(|(id, _)| !pile1(id)).chain(db.iter().filter(|(id, _)| pile1(id))).copied().collect();
     composed.sort_by_key(|(id, _)| *id);
     assert_eq!(composed, db, "A's statics and pile 0 with B's pile 1 are B's digests");
+}
+
+/// L4 piece 4's masked root: at every frame of an in-place replay, the parked world's shared digest and unparked
+/// groups, composed with the replaced history's groups at that frame that hold no reached body, give the full
+/// replay's physics hash there. The replaced history's groups come from a record (L4's root log), never the parked
+/// bodies.
+#[test]
+fn a_masked_replays_unparked_digests_with_the_replaced_rows_compose_the_full_hash() {
+    let config = PhysicsConfig::engine();
+    let mut pw = world(config, Order::PileByPile, &[0, 1]);
+    for f in 0..200 {
+        step(&mut pw, f, &[0, 1]);
+    }
+    let key = pw.save_image().unwrap();
+    let grouped = Keyframe::Grouped(pw.save_grouped(None).unwrap().0);
+    let mut rows = Vec::new();
+    for f in 200..260 {
+        step(&mut pw, f, &[0, 1]);
+        let (hash, _, groups) = pw.physics_hash_and_groups().unwrap();
+        assert_eq!(hash, pw.physics_hash().unwrap(), "one encoding, the same hash");
+        rows.push(groups);
+    }
+    let live = pw.save_image().unwrap();
+    let late = |pw: &mut PhysicsWorld, f: u64| {
+        if f == 210 {
+            pw.push(oid(0, 7), Push::Impulse([2.0, 5.0, 0.0])).unwrap();
+        }
+    };
+    pw.restore_image(&key).unwrap();
+    let mut full = Vec::new();
+    let mut full_parts = Vec::new();
+    for f in 200..260 {
+        late(&mut pw, f);
+        step(&mut pw, f, &[0, 1]);
+        full.push(pw.physics_hash().unwrap());
+        let (_, shared, groups) = pw.physics_hash_and_groups().unwrap();
+        full_parts.push((shared, groups, pw.shared_records().unwrap()));
+    }
+    pw.restore_image(&live).unwrap();
+    let InPlace::Restored { reach, .. } = pw.restore_in_place(&grouped, &[oid(0, 7)], 0.5).unwrap() else {
+        panic!("pile 0 alone isn't too large");
+    };
+    assert!(pw.group_digests().is_err(), "the whole digests refuse a parked world");
+    let mut differ = 0;
+    for (i, f) in (200..260).enumerate() {
+        late(&mut pw, f);
+        step(&mut pw, f, &[0]);
+        let (shared, mut groups) = pw.unparked_digests().unwrap();
+        assert!(groups.iter().flat_map(|g| &g.members).all(|m| reach.contains(m)), "{f}: only the reach's groups");
+        groups.extend(rows[i].iter().filter(|g| !g.members.iter().any(|m| reach.contains(m))).cloned());
+        groups.sort_by_key(|g| g.key);
+        if compose_physics_hash(&shared, &groups) != Some(full[i]) {
+            let (fs, fg, fr) = &full_parts[i];
+            let mr = pw.shared_records().unwrap();
+            for (a, b) in mr.iter().zip(fr) {
+                if a != b {
+                    let at = a.iter().zip(b).position(|(x, y)| x != y);
+                    eprintln!(
+                        "DIFF class {} len {} vs {} first diff at byte {at:?}: {:?} vs {:?}",
+                        a[0],
+                        a.len(),
+                        b.len(),
+                        &a[..a.len().min(64)],
+                        &b[..b.len().min(64)]
+                    );
+                }
+            }
+            eprintln!("records {} vs {}", mr.len(), fr.len());
+            let only_m: Vec<_> = groups.iter().filter(|g| !fg.contains(g)).map(|g| (g.key, g.members.len())).collect();
+            let only_f: Vec<_> = fg.iter().filter(|g| !groups.contains(g)).map(|g| (g.key, g.members.len())).collect();
+            panic!(
+                "{f}: shared equal {}, groups {} vs {}, only masked {only_m:?}, only full {only_f:?}",
+                *fs == shared,
+                groups.len(),
+                fg.len()
+            );
+        }
+        let unmasked =
+            rows[i].iter().filter(|g| g.members.iter().any(|m| reach.contains(m))).cloned().collect::<Vec<_>>();
+        differ += usize::from(
+            unmasked
+                != groups.iter().filter(|g| g.members.iter().any(|m| reach.contains(m))).cloned().collect::<Vec<_>>(),
+        );
+    }
+    assert!(differ > 0, "the late push changed the reach's groups (else the test shows nothing)");
 }
 
 /// The fallback at K: a reach holding more than the allowed share of the keyframe's awake bodies is refused as

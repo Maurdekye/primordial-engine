@@ -129,6 +129,32 @@ impl PhysicsWorld {
         Ok(Self::digests_of(&self.id_free_encoding(&[])?).0)
     }
 
+    /// [`Self::physics_hash`] with what it composes, its shared digest and its groups' digests in key order, from one
+    /// encoding: the live root keeps the groups for L4's masked roots (re-solve step 4, L4 piece 4).
+    pub fn physics_hash_and_groups(&self) -> Result<(Digest, Digest, Vec<GroupDigest>), PhysicsError> {
+        self.not_parked()?;
+        let (groups, shared) = Self::digests_of(&self.id_free_encoding(&[])?);
+        let hash = compose_physics_hash(&shared, &groups).expect("the encoder's groups are in key order");
+        Ok((hash, shared, groups))
+    }
+
+    /// While bodies are parked (L4's masked chase): the shared digest and the digests of the groups with no parked
+    /// member, in key order. A parked body's state is out of its place, so a group holding one is left out; a closed
+    /// keep set never shares a group with a parked body (a debug check). The masked root composes these with the
+    /// replaced history's digests of the parked groups at the same frame ([`compose_physics_hash`]). Works unparked
+    /// too (every group).
+    pub fn unparked_digests(&self) -> Result<(Digest, Vec<GroupDigest>), PhysicsError> {
+        let (mut groups, shared) = Self::digests_of(&self.id_free_encoding(&[])?);
+        if self.world.park.is_some() {
+            groups.retain(|g| {
+                let parked = g.members.iter().filter(|&&m| self.is_parked(m)).count();
+                debug_assert!(parked == 0 || parked == g.members.len(), "a group straddles the park: {:?}", g.members);
+                parked == 0
+            });
+        }
+        Ok((shared, groups))
+    }
+
     /// The digest of what no group owns: static bodies and their shapes, joints between statics, and the world's
     /// settings and stepping state.
     pub fn shared_digest(&self) -> Result<Digest, PhysicsError> {
@@ -140,6 +166,13 @@ impl PhysicsWorld {
     pub fn physics_hash(&self) -> Result<Digest, PhysicsError> {
         self.not_parked()?;
         self.physics_hash_without(&[])
+    }
+
+    /// The shared part's records (a diagnostic for L4's masked root): static bodies, their shapes, joints between
+    /// statics, the world record. Each starts with its class byte.
+    #[doc(hidden)]
+    pub fn shared_records(&self) -> Result<Vec<Vec<u8>>, PhysicsError> {
+        Ok(self.id_free_encoding(&[])?.shared)
     }
 
     /// [`Self::physics_hash`] with `drop`'s record classes left out: for the L1 property test's red controls only.

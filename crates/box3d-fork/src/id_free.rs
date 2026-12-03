@@ -280,7 +280,20 @@ fn body_record(world: &World, keys: &Keys<'_>, key: u128, b: i32) -> Vec<u8> {
     buf.append(&key.to_le_bytes());
     // Masked: where Box3D keeps it (set and slot, island and its slot, the move-event slot), its list heads, its own
     // id and generation, and its debug name. Kept: its counts, sleep values, mass, flags and type.
+    //
+    // A static body's contact and joint counts are masked too. A static is in the shared part, but its counts are
+    // totals over every group's contacts and joints with it, so the shared part couldn't be composed from parts (a
+    // masked replay's root takes some groups from another frame). Nothing is lost: each count is the number of
+    // contact or joint records with an edge on that static, and every such record is hashed, in the other body's
+    // group or (a joint between two statics) in the shared part. Box3D reads the counts only to pick which body's list
+    // to walk: when it looks for a joint between two bodies (body/lifecycle.rs, should_bodies_collide) and when a new
+    // joint destroys the contacts between its bodies (joint/lifecycle.rs, destroy_contacts_between_bodies). Either
+    // walk finds the same joints or contacts. A non-static body's counts stay: its contacts and joints are all in its
+    // own group.
+    let is_static = body.type_ == BodyType::Static;
     let masked = Body {
+        contact_count: if is_static { 0 } else { body.contact_count },
+        joint_count: if is_static { 0 } else { body.joint_count },
         set_index: 0,
         local_index: 0,
         head_contact_key: 0,
