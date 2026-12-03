@@ -1773,10 +1773,12 @@ impl pe_replica::rerun::Job for StaleFirst {
 /// The raise check (@ticket:primordial-engine/finality-stops-for-good-after-an-8-s-dark-member; @engine-architect,
 /// @fable-reviewer): pe-app's coalescer lets a held pose change go raised to the final cut's frame when that cut
 /// includes every entry from the change up to its frame (coalesce.rs, "raise only when"), since the floor's state then
-/// holds them. A re-run job whose copy had already read the change's frame hears only of the raised frame. Here: a
-/// backlog below the floor runs a job; once its copy has passed 254, a push stamped at 246 lands, and the driver
-/// reports it raised to a final cut at the present's grid frame that includes it. Red if the copy, and so the live line after the
-/// swap, lacks the push.
+/// holds them. A re-run job whose copy had already read the change's frame heard only of the raised frame, and the copy,
+/// and so the live line after the swap, lacked the entry for good (red at 6ca0905b6: one chain at seq 14, count 13).
+/// The replica now says a re-run is under way (S2 v1.21's `RerunStatus::under_way`), and the coalescer raises only
+/// while it isn't. Here: a backlog below the floor runs a job; once its copy has passed 254, a push stamped at 246
+/// lands, and the test driver acts as the coalescer: raised to a final cut at the present's grid frame that includes
+/// it, unless a re-run is under way, when it reports the push's own frame.
 #[test]
 fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() {
     const H: u64 = 246;
@@ -1797,7 +1799,11 @@ fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() 
         if late.is_some() && live.rerun_frame().is_some_and(|f| f.0 > H + 8) {
             s.add(late.take().expect("checked"));
             let r = present / K * K;
-            s.changed = Some(Frame(r));
+            let under_way = live.rerun_status().under_way;
+            assert!(under_way, "a job runs, so a re-run is under way");
+            if !under_way {
+                s.changed = Some(Frame(r));
+            }
             live.advance(Frame(present), &mut s);
             oracle.advance(Frame(present), &mut all);
             height += 1;

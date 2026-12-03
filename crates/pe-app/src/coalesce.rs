@@ -24,7 +24,10 @@
 //! frame and re-steps from a keyframe where they differ (pe-replica's `walk` and `first_difference`). So machines can
 //! batch differently and still agree. A final cut that lands inside the window moves the replica's floor. Finalize
 //! rebases the live history on it when that history was stepped without a held pose. The held frame is therefore
-//! raised to the final cut's, never let below the floor, where the replica would count a protocol fault.
+//! raised to the final cut's, never let below the floor, where the replica would count a protocol fault. Never while
+//! the replica's re-run of a late entry is under way ([`Coalesce::set_rerun`]): a copy that already read the held
+//! frame would hear only of the raised one and lack the pose for good, so the held frame goes as it is, and the
+//! replica routes it (the raise check, 2026-12-03).
 
 use pe_seams::{Class, Cut, EntryRef, EntrySource, FinalCut, Frame, HostTime, MemberKey, ObjectId, SignedEntry};
 use pe_world::input::Input;
@@ -50,7 +53,8 @@ pub struct CoalesceStats {
     /// Held frames raised to the final cut's.
     pub clamped: u64,
     /// (S2 v1.15) Held frames below the final cut's let go where they are: an entry there that the final cut doesn't
-    /// include (pending) would be lost to a raise, since the floor's state lacks it.
+    /// include (pending) would be lost to a raise, since the floor's state lacks it; and every one while a re-run is
+    /// under way ([`Coalesce::set_rerun`]), whose copy the floor's state doesn't serve.
     pub unclamped: u64,
     /// Held changes let go early by this member's own grasp edge ([`Coalesce::flush`]).
     pub flushed: u64,
@@ -68,6 +72,8 @@ pub struct Coalesce {
     held: Option<(Frame, HostTime)>,
     /// Let the held go at the next filter ([`Coalesce::flush`]).
     flush: bool,
+    /// The replica's re-run of a late entry is under way ([`Coalesce::set_rerun`]): no held frame is raised.
+    rerun: bool,
     pub stats: CoalesceStats,
 }
 
@@ -80,7 +86,7 @@ impl Default for Coalesce {
 impl Coalesce {
     /// A coalescer holding changes for at most `window`; zero passes every change through.
     pub fn new(window: Duration) -> Coalesce {
-        Coalesce { window, now: None, gap: 0, held: None, flush: false, stats: CoalesceStats::default() }
+        Coalesce { window, now: None, gap: 0, held: None, flush: false, rerun: false, stats: CoalesceStats::default() }
     }
 
     /// The window (zero: off). The budget's keep-up floor covers the needs of this much time's calls
@@ -91,6 +97,13 @@ impl Coalesce {
 
     /// The host time of the tick whose advance comes next. A tick at the same time as the last, or before it, keeps
     /// the last as the reference.
+    /// Whether the replica's re-run of a late entry is under way (`RerunStatus::under_way`, S2 v1.21), set before each
+    /// filter. While it is, a held frame below the final cut's is let go as it is, never raised: the job's copy may
+    /// have read that frame already, and only a change at it reaches the copy.
+    pub fn set_rerun(&mut self, under_way: bool) {
+        self.rerun = under_way;
+    }
+
     pub fn set_now(&mut self, now: HostTime) {
         if let Some(last) = self.now {
             if now.0 <= last.0 {
@@ -149,6 +162,10 @@ impl Coalesce {
             // With a history below the floor (S2 v1.15, @diverge-eng's rule), raise only when the final cut includes
             // every entry from `f` up to its frame: then the floor's state holds them all. Otherwise let go at the
             // lowest frame with one it doesn't include, for the replica's re-run.
+            Some(c) if f < c.cut.at.frame && self.rerun => {
+                self.stats.unclamped += 1;
+                f
+            }
             Some(c) if f < c.cut.at.frame => match source.horizon().and_then(|_| not_included(source, &c.cut, f)) {
                 Some(g) => {
                     self.stats.unclamped += 1;
@@ -493,6 +510,27 @@ mod tests {
         assert_eq!(at(&mut c, 400, Some(36), 52, &src), None);
         assert_eq!(at(&mut c, 500, None, 53, &src), Some(Frame(43)));
         assert_eq!((c.stats.clamped, c.stats.unclamped), (2, 1));
+    }
+
+    #[test]
+    fn while_a_re_run_is_under_way_a_held_pose_below_the_final_cut_is_let_go_where_it_is() {
+        // The raise check (2026-12-03): a re-run job's copy may have read the held frame already, and a raise to the
+        // final cut's frame would leave it without the pose for good. While the replica says a re-run is under way,
+        // the held frame goes as it is, even when the final cut includes every entry from it up.
+        let keys = TestKeys::new(5, 2);
+        let mut src = poses(&keys, 0..100, u64::MAX);
+        src.horizon = Some(Frame(10));
+        src.fin = Some(final_including(43, &src, 43));
+        let mut c = Coalesce::default();
+        c.set_rerun(true);
+        assert_eq!(at(&mut c, 0, Some(36), 46, &src), None);
+        assert_eq!(at(&mut c, 100, None, 48, &src), Some(Frame(36)), "let go at its own frame");
+        assert_eq!((c.stats.clamped, c.stats.unclamped), (0, 1));
+        // Once the re-run is over, the same case is raised as before.
+        c.set_rerun(false);
+        assert_eq!(at(&mut c, 200, Some(36), 50, &src), None);
+        assert_eq!(at(&mut c, 300, None, 51, &src), Some(Frame(43)));
+        assert_eq!((c.stats.clamped, c.stats.unclamped), (1, 1));
     }
 
     #[test]

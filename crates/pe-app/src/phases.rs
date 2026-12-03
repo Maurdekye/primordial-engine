@@ -96,6 +96,7 @@ impl Replica for Timed<'_> {
         let a = match &mut self.coalesce {
             Some(coalesce) => {
                 let stepped = self.inner.frame();
+                coalesce.set_rerun(self.inner.rerun_status().under_way);
                 let mut source = crate::coalesce::Coalesced { inner: source, coalesce, stepped };
                 self.inner.advance(present, &mut source)
             }

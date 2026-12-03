@@ -632,7 +632,14 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     Before the cap the job read up to the present; an entry landing in a frame it had read past a slow live line was
     never reported, the copy lacked it, and every cut holding it was stranded at C1 for good (3 members, one dark
     3-11 s, stepping at 9 ms a frame: two of three stranded, so no cut went final). Test [V]: `restore.rs`'s
-    `a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy`. A change below it waits for one
+    `a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy`.
+  - **Under way** (S2 v1.21's `RerunStatus::under_way`; the raise check, 2026-12-03): true while a job runs, a start
+    or a follow-up is pending, or a late entry the live line lacks waits for a final cut at or above the swap's T. A
+    driver then reports a change at its own frame: pe-app's coalescer raises a held pose to the final cut's frame only
+    while this is false, as a copy that read the frame heard only of the raised one and lacked the pose for good
+    (red at 6ca0905b6). Tests [V]: `restore.rs`'s
+    `a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy`, pe-app coalesce.rs's
+    `while_a_re_run_is_under_way_a_held_pose_below_the_final_cut_is_let_go_where_it_is`. A change below it waits for one
     follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
     state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)
   - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the

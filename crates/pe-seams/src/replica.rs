@@ -1067,6 +1067,11 @@ pub struct RerunStatus {
     /// (S2 v1.21) Catch-up samples taken with the copy at its cap, the live frame, while that trails the present: never
     /// counted in `stalls`. Nonzero says this machine's live line trails the present, not that the copy is slow.
     pub capped: u64,
+    /// (S2 v1.21) A late entry's re-run is under way: a job, a pending start or follow-up, or a late entry the live line
+    /// lacks until a final cut at or above the swap's T. A driver then reports a change at its own frame, never raised
+    /// to a final cut's (a copy that read the frame would lack the entry for good); pe-app's coalescer raises a held
+    /// one only while this is false.
+    pub under_way: bool,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

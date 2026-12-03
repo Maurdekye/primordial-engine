@@ -5862,6 +5862,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             fold_fallbacks: self.reruns.fold_fallback_after_swap,
             stranded_alone: self.reruns.stranded_alone,
             capped: self.reruns.catchup_capped,
+            under_way: self.rerun_late || !self.rerun_idle() || self.rerun_floor.is_some(),
         }
     }
 
