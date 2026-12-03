@@ -51,7 +51,7 @@ pub use config::{
     PhysicsConfig, SUBSTEPS, SWEPT_BUDGET, TICK_HZ_DEFAULT, TICK_HZ_MAX, TICK_HZ_MIN, engine_world_def,
     sub_steps_for_rate,
 };
-pub use coupling::{Bounds, Couplings};
+pub use coupling::{Bounds, CouplingCosts, CouplingState, Couplings, SuspendedCouplings};
 pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
 pub use digest::BodyDigest;
 pub use error::PhysicsError;

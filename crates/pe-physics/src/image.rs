@@ -117,6 +117,10 @@ pub struct WorldImage {
     /// takes as its own, so a grouped image saved under it still reassembles after a restore (L3's ring); 0 for an
     /// image decoded from bytes, which nothing tags (the world takes a fresh one). Not part of the bytes.
     statics_gen: u64,
+    /// The coupling log as it was when this world saved the image as a whole keyframe, when on (L4's (a)): a restore
+    /// of it puts the log back instead of seeding it. `None` for any other save. Not part of the bytes, nor of
+    /// equality.
+    pub(crate) couplings: Option<std::sync::Arc<crate::coupling::CouplingState>>,
     /// The saving world's keyframe-sharing bookkeeping then (E10's write marks, [`crate::grouped::Marks`]), put back
     /// by a restore in that world; `None` for a transfer's image. Not part of the bytes, not compared.
     marks: Option<std::sync::Arc<crate::grouped::Marks>>,
@@ -338,7 +342,17 @@ impl WorldImage {
             PlayerState::take(bytes).ok_or(PhysicsError::BadImage("a player's state no move can leave"))?;
             players.push((id, bytes.try_into().unwrap()));
         }
-        let image = WorldImage { world, bodies, joints, anchor, players, registry: None, statics_gen: 0, marks: None };
+        let image = WorldImage {
+            world,
+            bodies,
+            joints,
+            anchor,
+            players,
+            registry: None,
+            statics_gen: 0,
+            couplings: None,
+            marks: None,
+        };
         image.check_tables()?;
         Ok(image)
     }
@@ -463,6 +477,7 @@ impl PhysicsWorld {
             // A transfer's image (no registry) is another world's to restore, here or on another machine: untagged,
             // as its bytes decoded would be (@engine-architect's rule (b) on L3).
             statics_gen: if registry.is_some() { self.statics_gen } else { 0 },
+            couplings: None,
             marks: registry.is_some().then(|| {
                 std::sync::Arc::new(crate::grouped::Marks {
                     world: self.world_gen,
@@ -523,6 +538,20 @@ impl PhysicsWorld {
     /// through `slots` (this world's own when `None`), the tables, and the canonical keys, the world poisoned in
     /// between.
     fn restore_through(&mut self, image: &WorldImage, slots: Option<&mut [RegistrySlot]>) -> Result<(), PhysicsError> {
+        // The coupling log stays out of the restore (L4's (a)): Box3D rebuilding contacts would write it for nothing.
+        // Then the image's own saved log goes back; a transfer's image is another world's, with none.
+        let own = slots.is_none();
+        let log = box3d_rust::coupling::take_coupling_log(&mut self.world);
+        let restored = self.restore_through_logless(image, slots);
+        self.after_restore(log, restored.is_ok(), image.couplings.as_ref().filter(|_| own));
+        restored
+    }
+
+    fn restore_through_logless(
+        &mut self,
+        image: &WorldImage,
+        slots: Option<&mut [RegistrySlot]>,
+    ) -> Result<(), PhysicsError> {
         check_settings(&self.world, image)?;
         let slots = match slots {
             Some(s) => s,

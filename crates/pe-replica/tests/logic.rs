@@ -1036,6 +1036,68 @@ fn the_end_of_a_prediction_takes_the_preview_s_keyframes_below_the_floor() {
     assert_eq!(author.faults(), 0);
 }
 
+/// L4 piece 1 keeps the live keyframe at a final cut only where no preview reaches the cut (C4's guard, as the base
+/// rule's) and in a world without scripts (@engine-architect). Here the world's first code commit is A's own, predicted
+/// from 6, and A finalizes cuts at and above 6 while it predicts, the first one before it has stepped one of the cut's
+/// entries (B's at 10, which reaches A late), so its live history is not the cut's. Each final cut agrees with a
+/// replica that never predicted, and the floor's keyframe holds the held root's state (in debug, `check_kept_key`
+/// asserts it whenever the live key is kept). Once B's attestation ends the prediction, the roots are the plain
+/// replica's.
+///
+/// This row has no red, and can't: under a code preview, a live key with the held state's vector means the live
+/// history stepped exactly the cut's entries (`first_difference` compares the stepped entry ids frame by frame, which
+/// the vector folds), so `move_floor`'s preview branch takes the cut, and its other branch sees a preview only where
+/// the vectors differ and no live key is kept. It documents the case for the next change to that branch.
+#[test]
+fn a_final_cut_under_the_author_s_first_prediction_keeps_the_held_state() {
+    let keys = keys();
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let mut world = floor_and_ball();
+    world.set_member(keys.key(1), perm::EDIT);
+    let tag_row = || Row { component: tag(), instance: 0, bytes: vec![] };
+    let late = edit(&mut b, 10, vec![]);
+    let attest = edit(&mut b, 60, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
+    let mut s = Source::default();
+    s.add(commit(&mut a, 5));
+    s.add(edit(&mut a, 6, vec![Op::SetRow { id: Target::Existing(oid(BALL)), row: tag_row() }]));
+    s.add(edit(&mut a, 13, vec![Op::SetRow { id: Target::Existing(oid(BALL)), row: tag_row() }]));
+    s.add(attest);
+    let mut ps = Source::default();
+    for e in s.entries.values().flatten().chain([&late]) {
+        ps.add(e.clone());
+    }
+    let entries: Vec<SignedEntry> = ps.entries.values().flatten().cloned().collect();
+    let mut plain = replica_for(world.clone(), None);
+    let mut author = replica_for(world, Some(keys.key(0)));
+    plain.advance(Frame(16), &mut ps);
+    author.advance(Frame(16), &mut s);
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
+    s.add(late);
+    for (height, f) in (16..=48).step_by(K as usize).enumerate() {
+        if f > 16 {
+            plain.advance(Frame(f), &mut ps);
+            author.advance(Frame(f), &mut s);
+        }
+        let cut = cut_at(&entries, height as u64 + 1, f);
+        let root = plain.root_at_cut(&cut, &mut ps).expect("the rule's root");
+        assert_eq!(author.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed, "at {f}");
+        // (A rebase onto the floor activates the prediction again above it, as at 16's late entry.)
+        assert!(author.predicted_from().is_some_and(|p| p.0 <= f), "still predicting at {f}");
+        assert!(!author.ring_without_rows().contains(&author.floor_frame()), "the floor's keyframe at {f}");
+    }
+    for f in (56..=72).step_by(4) {
+        plain.advance(Frame(f), &mut ps);
+        author.advance(Frame(f), &mut s);
+    }
+    assert_eq!(author.predicted_from(), None);
+    let floor = author.floor_frame().0;
+    let from_floor = |r: Vec<(u64, Hash)>| r.into_iter().filter(|(f, _)| *f >= floor).collect::<Vec<_>>();
+    let ours = roots(&mut author, 72);
+    assert!(ours.len() >= 4, "{ours:?}");
+    assert_eq!(from_floor(ours), from_floor(roots(&mut plain, 72)));
+    assert_eq!((author.faults(), plain.faults()), (0, 0));
+}
+
 /// A's replica predicts A's own commit at 5: the mover runs from frame 6, and A holds its votes from 6. B's
 /// attestation at 12 ends the prediction: the replica steps again from 5 under the rule, in the same advance. The
 /// commit activates at 12's end, the tag at 6 is refused, and the mover runs from 13 once the tag at 13 is on the ball.

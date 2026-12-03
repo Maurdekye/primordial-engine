@@ -618,6 +618,8 @@ fn enqueue_tree_update(world: &mut World) {
 pub fn update_broad_phase_pairs(world: &mut World) {
     // The step mask: the pairs the unmasked world would make with parked bodies, reported, never made.
     crate::park::check_ghosts(world);
+    // Primordial Engine fork (re-solve step 4, L4 step 0): the proxy-move log, when on; read by no step.
+    crate::coupling::note_moves(world);
     {
         let bp = &world.broad_phase;
         let mut need_update = bp.trees[BodyType::Static as usize].has_tree_moved();

@@ -22,6 +22,7 @@ pub mod bodies;
 pub mod costs;
 pub mod drive;
 pub mod hands;
+pub mod l4log;
 pub mod logic;
 pub mod mock;
 pub mod offloop;

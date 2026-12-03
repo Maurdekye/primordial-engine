@@ -290,6 +290,10 @@ pub struct World {
     /// Re-solve step 4 (not in the image): the coupling log, when on ([`crate::coupling`]).
     pub couplings: Option<Box<crate::coupling::CouplingLog>>,
 
+    /// Re-solve step 4, L4 (not in the image): the proxy-move log, when on ([`crate::coupling::enable_moves`]).
+    /// Primordial Engine fork (re-solve step 4, L4 step 0).
+    pub moves: Option<Box<crate::coupling::MoveLog>>,
+
     pub gravity: Vec3,
     pub hit_event_threshold: f32,
     pub restitution_threshold: f32,
@@ -515,6 +519,7 @@ impl World {
             canonical_contact_order: false,
             park: None,
             couplings: None,
+            moves: None,
             gravity: def.gravity,
             hit_event_threshold: def.hit_event_threshold,
             restitution_threshold: def.restitution_threshold,

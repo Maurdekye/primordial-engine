@@ -13,8 +13,13 @@
 //!   superset of what the queries see, by construction].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use box3d_rust::coupling::{active_couplings, disable_couplings, enable_couplings, take_couplings, take_sweep_reads};
+use box3d_rust::coupling::{
+    CouplingLog, active_couplings, check_coupling_log, coupling_generation, coupling_links, disable_couplings,
+    disable_moves, enable_couplings, enable_moves, put_coupling_log, set_coupling_links, take_couplings, take_moves,
+    take_sweep_reads,
+};
 use box3d_rust::math_functions::Aabb;
 use box3d_rust::types::BodyType;
 use box3d_rust::world::world_overlap_aabb;
@@ -66,6 +71,71 @@ pub struct Couplings {
     pub areas: Vec<(ObjectId, Bounds)>,
 }
 
+/// The coupling log's lasting state by object (re-solve step 4, L4's (a), agreed with @engine-architect): each coupled
+/// pair's number of links and the pending links, as the log held them. A saved image or keyframe carries it (in no
+/// bytes, digest or hash), and a restore of that image puts it back, so the log is never seeded again from the whole
+/// world: a restore costs no seed, and the put-back log goes on exactly as the saved one would have, pending links
+/// included. Kept as the log holds it, by Box3D body slot, with the slots' objects then, so a save copies the links
+/// and nothing else (L4's (a'), timed: naming every link by object at each save cost most of the log's live-loop
+/// time); a put-back into the same slots takes them as they are, and one into other slots (a grouped restore that
+/// moved bodies) maps them by object. [`Self::links`] and [`Self::pending`] give them by object. Shared between saves
+/// while the log hasn't changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CouplingState {
+    /// Each coupled pair of slots, in pair order, and its number of links.
+    links: Vec<((i32, i32), u32)>,
+    /// The pending links, in the log's order.
+    pending: Vec<(i32, i32)>,
+    /// Each slot's object when saved (shared by every save under one bodies generation).
+    slots: Arc<Vec<Option<ObjectId>>>,
+    /// The log's generation then (`box3d_rust::coupling::CouplingLinks`).
+    generation: u64,
+}
+
+impl CouplingState {
+    fn object(&self, slot: i32) -> Option<ObjectId> {
+        self.slots.get(slot as usize).copied().flatten()
+    }
+
+    /// The coupled pairs by object, each lower id first, in pair order, with their numbers of links (a pair naming a
+    /// slot with no object is left out; never expected).
+    pub fn links(&self) -> Vec<((ObjectId, ObjectId), u32)> {
+        let mut out: Vec<_> = (self.links.iter())
+            .filter_map(|&((a, b), n)| Some((ordered(self.object(a)?, self.object(b)?), n)))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The pending links by object, each lower id first, in the log's order.
+    pub fn pending(&self) -> Vec<(ObjectId, ObjectId)> {
+        (self.pending.iter()).filter_map(|&(a, b)| Some(ordered(self.object(a)?, self.object(b)?))).collect()
+    }
+}
+
+/// What the coupling log's snapshots and put-backs cost this world so far (L4's (a), timed for the live-loop budget):
+/// snapshots built (a save whose log changed since the last one) and their wall time, and put-backs and theirs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CouplingCosts {
+    pub snapshots: u64,
+    pub snapshot_ns: u64,
+    pub put_backs: u64,
+    pub put_back_ns: u64,
+    /// Put-backs into other slots than the saved ones, mapped by object.
+    pub remapped: u64,
+    /// Of the put-backs' time: mapping the saved links to this world's slots, and setting them in Box3D's log.
+    pub put_back_map_ns: u64,
+    pub put_back_set_ns: u64,
+}
+
+/// A coupling log taken out for a scratch region ([`PhysicsWorld::suspend_couplings`]).
+#[must_use = "put it back with resume_couplings"]
+pub struct SuspendedCouplings {
+    log: Option<Box<CouplingLog>>,
+    logged: Option<Couplings>,
+    cache: Option<Arc<CouplingState>>,
+}
+
 fn ordered(a: ObjectId, b: ObjectId) -> (ObjectId, ObjectId) {
     if a < b { (a, b) } else { (b, a) }
 }
@@ -83,6 +153,159 @@ impl PhysicsWorld {
             disable_couplings(&mut self.world);
             self.couplings = None;
         }
+    }
+
+    /// Switches the proxy-move log on or off (re-solve step 4, L4's ghost boxes; `box3d_rust::coupling::MoveLog`):
+    /// each time a non-static shape's fat box moves in the broad phase, its object and the new box. Changes nothing in
+    /// the physics. Off: everything is forgotten.
+    pub fn set_moves(&mut self, on: bool) {
+        if on {
+            enable_moves(&mut self.world);
+        } else {
+            disable_moves(&mut self.world);
+        }
+    }
+
+    /// The proxy moves since the last call (or since [`Self::set_moves`]): (object, the shape's new fat box), in the
+    /// broad phase's order, one per shape per pair update. Call it after each step, while the shapes are still the
+    /// ones that moved. Empty when off.
+    pub fn take_moves(&mut self) -> Vec<(ObjectId, Bounds)> {
+        let moves = take_moves(&mut self.world);
+        let world = &self.world;
+        moves
+            .into_iter()
+            .filter_map(|(shape, aabb)| {
+                let body = world.shapes.get(shape as usize)?.body_id;
+                Some((*self.objects.get(&(body + 1))?, Bounds::of(aabb)))
+            })
+            .collect()
+    }
+
+    /// The log's lasting state now, by object, shared with the last one taken while the log hasn't changed; `None`
+    /// when off (or, never expected, when a coupled body has no object).
+    pub fn coupling_state(&mut self) -> Option<Arc<CouplingState>> {
+        let generation = coupling_generation(&self.world)?;
+        if let Some(c) = self.coupling_cache.as_ref().filter(|c| c.generation == generation) {
+            return Some(Arc::clone(c));
+        }
+        let t = std::time::Instant::now();
+        let raw = coupling_links(&self.world)?;
+        let slots = self.slot_table();
+        let state = Arc::new(CouplingState { links: raw.links, pending: raw.pending, slots, generation });
+        self.coupling_cache = Some(Arc::clone(&state));
+        self.coupling_costs.snapshots += 1;
+        self.coupling_costs.snapshot_ns += t.elapsed().as_nanos() as u64;
+        Some(state)
+    }
+
+    /// After a restore that ran with the log taken out (`log`, `None` when it was off): on success, the log is
+    /// `saved` put back on this world's bodies, or, with nothing saved (a transfer, an image saved with the log
+    /// off), seeded from the world as [`Self::set_couplings`] does ([`Self::coupling_reseeds`] counts those). On
+    /// failure the old log goes back as it was. In debug, the put-back log is checked against the world
+    /// (`box3d_rust::coupling::check_coupling_log`).
+    pub(crate) fn after_restore(
+        &mut self,
+        log: Option<Box<CouplingLog>>,
+        ok: bool,
+        saved: Option<&Arc<CouplingState>>,
+    ) {
+        if log.is_none() {
+            return;
+        }
+        if !ok {
+            put_coupling_log(&mut self.world, log);
+            return;
+        }
+        let t = std::time::Instant::now();
+        let now = self.slot_table();
+        // The same slots hold the same objects: the saved links are this world's as they are. The condition is exact
+        // (the very table, or an equal one), never a guess.
+        let same_slots = saved.is_some_and(|s| Arc::ptr_eq(&s.slots, &now) || *s.slots == *now);
+        let mapped = saved.and_then(|s| {
+            if same_slots {
+                return Some((std::borrow::Cow::Borrowed(&s.links[..]), std::borrow::Cow::Borrowed(&s.pending[..])));
+            }
+            self.coupling_costs.remapped += 1;
+            let tm = std::time::Instant::now();
+            // Each saved slot's slot now, through its object: one lookup per body, not one per link end.
+            let bodies = &self.bodies;
+            let now_slot: Vec<i32> =
+                s.slots.iter().map(|o| o.and_then(|o| bodies.get(&o)).map_or(-1, |b| b.index1 - 1)).collect();
+            let slot = |x: i32| usize::try_from(x).ok().and_then(|x| now_slot.get(x)).copied().filter(|&y| y >= 0);
+            let pair = |&(a, b): &(i32, i32)| {
+                let (x, y) = (slot(a)?, slot(b)?);
+                Some((x.min(y), x.max(y)))
+            };
+            // Unsorted: Box3D's log keeps its links in a map, so their order here doesn't matter.
+            let links = s.links.iter().map(|(p, n)| Some((pair(p)?, *n))).collect::<Option<Vec<_>>>()?;
+            let pending = s.pending.iter().map(pair).collect::<Option<Vec<_>>>()?;
+            self.coupling_costs.put_back_map_ns += tm.elapsed().as_nanos() as u64;
+            Some((std::borrow::Cow::Owned(links), std::borrow::Cow::Owned(pending)))
+        });
+        match (saved, mapped) {
+            (Some(s), Some((links, pending))) => {
+                let ts = std::time::Instant::now();
+                set_coupling_links(&mut self.world, &links, &pending, s.generation);
+                self.coupling_costs.put_back_set_ns += ts.elapsed().as_nanos() as u64;
+                self.coupling_cache = Some(Arc::clone(s));
+            }
+            _ => {
+                enable_couplings(&mut self.world);
+                self.coupling_reseeds += 1;
+                self.coupling_cache = None;
+            }
+        }
+        self.couplings = Some(Couplings::default());
+        self.coupling_costs.put_backs += 1;
+        self.coupling_costs.put_back_ns += t.elapsed().as_nanos() as u64;
+        if cfg!(debug_assertions)
+            && let Err(e) = check_coupling_log(&self.world)
+        {
+            panic!("the coupling log put back after a restore doesn't match the world: {e}");
+        }
+    }
+
+    /// Takes the coupling log out, with what was logged since it was last read, until [`Self::resume_couplings`]:
+    /// for a scratch region (a re-step off the live history, restored back to the live image after), which then
+    /// neither writes the log nor pays for it, and whose restores neither put back nor seed one. O(1).
+    pub fn suspend_couplings(&mut self) -> SuspendedCouplings {
+        SuspendedCouplings {
+            log: box3d_rust::coupling::take_coupling_log(&mut self.world),
+            logged: self.couplings.take(),
+            cache: self.coupling_cache.take(),
+        }
+    }
+
+    /// Puts back the log [`Self::suspend_couplings`] took, as it was. The caller restored the state it was taken at.
+    pub fn resume_couplings(&mut self, s: SuspendedCouplings) {
+        put_coupling_log(&mut self.world, s.log);
+        self.couplings = s.logged;
+        self.coupling_cache = s.cache;
+    }
+
+    /// Each Box3D body slot's object now, shared until the bodies change (a new bodies generation).
+    fn slot_table(&mut self) -> Arc<Vec<Option<ObjectId>>> {
+        if self.slot_objects.0 != self.bodies_gen || self.slot_objects.1.len() != self.world.bodies.len() {
+            let mut table = vec![None; self.world.bodies.len()];
+            for (&index1, &id) in &self.objects {
+                if let Some(t) = table.get_mut((index1 - 1) as usize) {
+                    *t = Some(id);
+                }
+            }
+            self.slot_objects = (self.bodies_gen, Arc::new(table));
+        }
+        Arc::clone(&self.slot_objects.1)
+    }
+
+    /// What the coupling log's snapshots and put-backs cost so far.
+    pub fn coupling_costs(&self) -> CouplingCosts {
+        self.coupling_costs
+    }
+
+    /// How many restores seeded the coupling log afresh because their image carried no saved log (a transfer, an
+    /// image saved with the log off).
+    pub fn coupling_reseeds(&self) -> u64 {
+        self.coupling_reseeds
     }
 
     /// Whether the coupling log is on.

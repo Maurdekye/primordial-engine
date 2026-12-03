@@ -218,7 +218,7 @@ fn whole_key(mut image: WorldImage, physics: &PhysicsWorld) -> Arc<Keyframe> {
 /// The bytes of `keys` for the kept policy's cap (L3): each key's own ([`Keyframe::bytes`]: shared groups counted in
 /// every key that holds them, an upper bound), plus each grouped key's base once, unless one of the keys is that base
 /// itself (@engine-architect's Q1 on the ring: a base held only by grouped keys is charged once while they hold it).
-fn capped_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
+pub(crate) fn capped_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
     let (mut sum, mut wholes, mut bases) = (0, BTreeSet::new(), BTreeMap::new());
     for k in keys {
         sum += k.bytes();
@@ -238,7 +238,7 @@ fn capped_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
 
 /// The bytes `keys` hold, each whole image, base and group image counted once however many keys share it (the cost
 /// probe's ring bytes, L3).
-fn unique_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
+pub(crate) fn unique_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
     let (mut images, mut groups) = (BTreeMap::new(), BTreeMap::new());
     for k in keys {
         match k {
@@ -719,6 +719,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The kept final cuts, by frame (S7 row 4b, piece 2), and their transfers' bytes.
     kept: BTreeMap<Frame, Kept<W::Saved>>,
     kept_bytes: usize,
+    /// Kept final cuts whose live keyframe was gone at `move_floor` (a cap pushed its hold out), so the held whole
+    /// snapshot was kept there: a lost chance for a grouped kept key, not a fault.
+    kept_key_unheld: u64,
     /// My roots at cuts not final yet, by cut.
     voted: BTreeMap<CutRef, Hash>,
     /// Final cuts within `T_keep`, oldest first, with my root at each.
@@ -921,6 +924,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     costs: Option<Box<costs::Probe>>,
     /// Track R's observer (crate::reach_probe): the reach each replay would need, beside the full replay it runs.
     reach: Option<Box<reach_probe::Observer>>,
+    /// L4 step 0's recorder (crate::l4log), when on.
+    l4log: Option<Box<crate::l4log::L4Recorder>>,
     /// L1's shadow (crate::physics_shadow) and this member's index in it: the id-free hash beside each `physics_global`.
     shadow: Option<(Arc<PhysicsShadow>, usize)>,
     /// The frame's script touches, for the observer (both logic stages; filled only while observing).
@@ -1126,6 +1131,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             held: BTreeMap::new(),
             kept: BTreeMap::new(),
             kept_bytes: 0,
+            kept_key_unheld: 0,
             voted: BTreeMap::new(),
             finals: VecDeque::new(),
             diverged: None,
@@ -1173,6 +1179,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             runner: None,
             costs: None,
             reach: None,
+            l4log: None,
             shadow: None,
             stage_scripts: Vec::new(),
             shadow_logic: Vec::new(),
@@ -1277,8 +1284,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// state (the certified one, never the live history's keyframe, which may carry a preview), and trim.
     fn keep_final(&mut self, at: Frame, root: Hash, valid: bool) {
         let policy = self.config.kept;
-        let due = self.kept.last_key_value().is_none_or(|(f, _)| at.0 >= f.0.saturating_add(policy.every.max(1)));
+        let due = at >= self.kept_due();
         if due && let Some(h) = self.held_here(&root) {
+            let image = self.l4log.is_some().then(|| h.image.clone());
+            let ring = self.l4log.is_some().then(|| {
+                (self.ring.get(at).map(|k| k.image.clone()))
+                    .or_else(|| self.live_transfers.get(&at).and_then(|t| t.key.as_ref()).map(|k| k.image.clone()))
+            });
             let kept = Kept {
                 root,
                 world: h.world.clone(),
@@ -1288,6 +1300,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 global: h.global,
             };
             self.kept_bytes += kept.transfer.len();
+            if let (Some(r), Some(image)) = (self.l4log.as_deref_mut(), image) {
+                r.kept(at, kept.transfer.len(), image, ring.flatten(), self.kept.keys().copied());
+            }
             self.kept.insert(at, kept);
             // One state per slot (@fable-reviewer): a certified state replaces a derived one in its slot, except the
             // state at the tail, which the source keeps entries from (@engine-architect's M3).
@@ -2367,6 +2382,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.kept.keys().copied().collect()
     }
 
+    /// Kept final cuts that kept the held whole snapshot because their live keyframe was gone ([`Self::kept_due`]'s
+    /// hold refused by the ring's owed caps).
+    pub fn kept_key_unheld(&self) -> u64 {
+        self.kept_key_unheld
+    }
+
+    /// The frame from which a final cut is kept ([`KeptPolicy::every`] past the newest kept cut; any frame before the
+    /// first). A vote at or above it leaves the keyframe there owed until the floor passes it, so the kept cut keeps
+    /// the live keyframe, grouped where the ring grouped it ((A)'s hold, @engine-architect).
+    fn kept_due(&self) -> Frame {
+        self.kept.last_key_value().map_or(Frame(0), |(f, _)| Frame(f.0.saturating_add(self.config.kept.every.max(1))))
+    }
+
     /// S7 row 4b, piece 2: an off-loop copy at the newest kept final cut at or below `fb`, and that cut's frame `k`.
     /// The merge job replays the final entries in `[k, fb)` on its own thread ([`OffLoop::replay_to`]). Cheap: a
     /// copy-on-write world and one physics world built from the kept transfer. `runner`: a fork of the live runner
@@ -2692,6 +2720,36 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// `check`, every re-stepped body outside the reach is compared with the replaced history's (an escape if it
     /// differs). The fork's canonical rules (L0) are on in every physics world (D-S2); `check` turns them on again in
     /// case a test turned them off. Changes nothing the replica computes.
+    /// L4 step 0 (crate::l4log): keep and time what L4's re-run job would read from the live loop. Changes nothing
+    /// the replica computes.
+    pub fn with_l4_logs(
+        mut self,
+        logs: crate::l4log::L4Logs,
+        report: Arc<std::sync::Mutex<crate::l4log::L4LogReport>>,
+    ) -> Self {
+        self.l4log = Some(Box::new(crate::l4log::L4Recorder::new(logs, report)));
+        self.l4_logs_on();
+        self
+    }
+
+    /// What L4 step 0's recorder saw, when on.
+    pub fn l4_log_report(&self) -> Option<crate::l4log::L4LogReport> {
+        self.l4log.as_ref().map(|r| r.report())
+    }
+
+    /// The physics logs L4 step 0 reads, switched on where they are off. A restore puts the coupling log back from its
+    /// image or keyframe (L4's (a)); only one that carried none (a transfer) seeds it, and pe-physics counts those.
+    fn l4_logs_on(&mut self) {
+        if let Some(logs) = self.l4log.as_ref().map(|r| r.logs()) {
+            if logs.couplings && !self.physics.couplings_on() {
+                self.physics.set_couplings(true);
+            }
+            if logs.moves {
+                self.physics.set_moves(true);
+            }
+        }
+    }
+
     pub fn with_reach_probe(mut self, probe: ReachProbe, check: bool) -> Self {
         if check {
             self.physics.set_canonical_rules(true);
@@ -2757,11 +2815,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// After any physics restore: the coupling log starts over from the world as it is (pe-physics keeps none in its
     /// image), and under the check the canonical keys are set again. The couplings now, or none without the observer.
     fn reach_restore(&mut self) -> Option<Vec<(ObjectId, ObjectId)>> {
+        if self.l4log.is_some() {
+            let t = std::time::Instant::now();
+            self.l4_logs_on();
+            let ns = costs::since(t);
+            if let Some(r) = self.l4log.as_deref_mut() {
+                r.reseeded(ns);
+            }
+        }
         let check = self.reach.as_ref()?.check();
         if check {
             self.physics.set_canonical_rules(true);
         }
-        self.physics.set_couplings(true);
+        // A restore put the log back from its image or keyframe (L4's (a)); it is seeded only where it is off.
+        if !self.physics.couplings_on() {
+            self.physics.set_couplings(true);
+        }
         Some(self.physics.couplings_active())
     }
 
@@ -2798,6 +2867,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.absent.note(f, body, blob);
             }
         }
+    }
+
+    /// Whether the ring's keyframe at `f` is grouped (E10, L3), if the ring holds one there: a diagnostic, for tests.
+    pub fn ring_key_grouped(&self, f: Frame) -> Option<bool> {
+        self.ring.get(f).map(|k| matches!(*k.image, Keyframe::Grouped(_)))
     }
 
     /// The ring's keyframes now, as (grouped, whole) (E10, L3): a diagnostic, for tests and the cost probe.
@@ -2848,6 +2922,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let key = self.ring.get(frame)?.clone();
         let live = (self.world.save(), self.physics.save_image().ok()?, self.frame, self.taken.take(), self.stale_rows);
+        // A scratch region: the coupling log stays out of it and goes back as it was (L4's (a)).
+        let log = self.physics.suspend_couplings();
         self.world.restore(&key.world);
         let restored = self.physics.restore_keyframe(&key.image).is_ok();
         self.frame = frame;
@@ -2855,6 +2931,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.world.restore(&live.0);
         // The live image goes back whatever the keyframe's restore did (@design-reviewer's L1 on 096fc0f2).
         let back = self.physics.restore_image(&live.1).is_ok();
+        self.physics.resume_couplings(log);
         if !restored || !back {
             self.faults += 1;
         }
@@ -3448,6 +3525,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let boxes_before = self.reach.as_ref().filter(|o| o.wants_boxes()).map(|_| self.physics.body_boxes());
         scan_ns += t.map_or(0, costs::since);
         let t = probe.then(std::time::Instant::now);
+        if live && let Some(logs) = self.l4log.as_ref().map(|r| r.logs()) {
+            // Whatever restore ran since, the logs are on for this step (L4 step 0).
+            if logs.couplings && self.physics.raw().couplings.is_none() {
+                self.physics.set_couplings(true);
+            }
+            if logs.moves && self.physics.raw().moves.is_none() {
+                self.physics.set_moves(true);
+            }
+        }
         self.faults += u64::from(self.physics.step_holding(self.dt, &reaches).is_err());
         // The swept move carried out the correction to the target; the body leaves the frame at the velocity a step of
         // its pose would have left it coasting at, as a re-step does (ruling @coordinator-opus after @fable-reviewer).
@@ -3478,6 +3564,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let acts = self.world.end_frame(f);
         stage.end = t_end.map_or(0, costs::since);
+        if live && let Some(logs) = self.l4log.as_ref().map(|r| r.logs()) {
+            let t = std::time::Instant::now();
+            let ch = if logs.couplings { self.physics.couplings_changed() } else { Default::default() };
+            let moves = if logs.moves { self.physics.take_moves() } else { Vec::new() };
+            let ns = costs::since(t);
+            self.l4log.as_deref_mut().expect("checked").stepped(f, ch, moves, ns);
+            if logs.rows && self.is_cut_frame(Frame(f.0 + 1)) {
+                let t = std::time::Instant::now();
+                let groups = self.physics.group_digests().unwrap_or_default();
+                let ns = costs::since(t);
+                self.l4log.as_deref_mut().expect("checked").row(Frame(f.0 + 1), &groups, ns);
+            }
+        }
         if self.reach.is_some() {
             let ch = self.physics.couplings_changed();
             if let Some(awake) = awake_seen {
@@ -3940,6 +4039,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return;
         };
         let world = self.world.save();
+        let log = self.physics.suspend_couplings();
         self.world.restore(&key.world);
         let restored = self.physics.restore_keyframe(&key.image).is_ok();
         let rows = if restored { self.physics_rows().ok() } else { None };
@@ -3947,6 +4047,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.shadow_note(c);
         }
         let back = self.physics.restore_image(&image).is_ok();
+        self.physics.resume_couplings(log);
         self.world.restore(&world);
         match rows {
             Some((rows, _, global)) if back => self.world.write_physics(&rows, global),
@@ -4008,6 +4109,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 .map(|(_, k)| Arc::clone(&k.image));
         match self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting) {
             Ok((image, _)) => {
+                if let Some(r) = self.l4log.as_deref_mut() {
+                    r.keyframe(matches!(image, Keyframe::Grouped(_)));
+                }
                 let stale = self.stale_rows;
                 let key =
                     Key { world: self.world.save(), vector: self.vector.clone(), image: Arc::new(image), stale, set };
@@ -4550,6 +4654,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         source: &dyn EntrySource,
     ) -> Result<(Hash, Held<W::Saved>), RootError> {
         let live = (self.world.save(), self.physics.save_image().map_err(|_| RootError::Damaged)?, self.frame);
+        let log = self.physics.suspend_couplings();
         let (stale, vector) = (self.stale_rows, self.vector.clone());
         let tally = (self.faults, self.stopped, self.counters.fp_resets);
         self.scratch_records.clear();
@@ -4575,6 +4680,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.physics.restore_image(&live.1).is_err() {
             self.faults += 1;
         }
+        self.physics.resume_couplings(log);
         self.frame = live.2;
         self.stale_rows = stale;
         self.vector = vector;
@@ -4707,6 +4813,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.held.retain(|h, _| keep.contains(h));
     }
 
+    /// Debug: the live keyframe kept at a final cut's frame `at` is the held root's state there: a world built from it
+    /// has the held root's id-free physics hash (equal only up to slots, so never compared by content). It builds a
+    /// whole world at every final cut whose live keyframe stays, which a large debug scene pays for at every floor
+    /// move. A world the registry refuses (a key older than a registry compaction, as the re-run seed treats it) is
+    /// not checked.
+    fn check_kept_key(&self, at: Frame, image: &Keyframe, global: Hash) {
+        let snapshot = self.physics.registry_snapshot();
+        let Ok(world) = PhysicsWorld::from_keyframe_with(*self.physics.config(), image, &snapshot) else { return };
+        assert_eq!(
+            world.physics_hash().ok().map(Hash),
+            Some(global),
+            "the live keyframe kept at the final cut at {at:?} isn't the held root's state"
+        );
+    }
+
     /// The floor moves to the cut: its snapshot becomes the pinned keyframe there, and the history below it goes. A
     /// snapshot held from before my last import never enters the ring: its image is the old physics world's.
     ///
@@ -4716,6 +4837,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// re-step then starts from the floor's held, certified root ([`Self::start_for`]), and the prediction's end puts
     /// that snapshot back as the keyframe (`advance`). Otherwise, as for a rebase onto the floor, the keyframe is the
     /// floor's snapshot, and a live re-step from it runs no preview until the world model activates it again.
+    ///
+    /// Outside a preview, in a world without scripts, the live history's keyframe at the cut's frame stays too when it
+    /// is unflagged and has the held state's vector (the base rule's identity, so it is the same state): a grouped one
+    /// then stays grouped, where the held snapshot is always whole, so a kept cut can seed L4's masked job
+    /// (@engine-architect's ruling (A) on the kept-cut trace). In debug its physics is checked against the held root's.
     fn move_floor(&mut self, cut: &Cut, root: Hash, live_exact: bool) {
         let at = cut.at.frame;
         // (M2 F1, M2) A signature frame recorded without a root (its live step's root owed under E3) takes it now,
@@ -4737,7 +4863,39 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // lasts until the prediction ends, which is safe, as roots start from the held root (@fable-reviewer's Low 3).
         let preview = live_exact && self.world.predicted_from().is_some_and(|p| p <= at);
         let live = || self.ring.get(at).cloned().or_else(|| self.live_transfers.get(&at).and_then(|t| t.key.clone()));
-        let key = preview.then(live).flatten();
+        let (key, unheld) = if preview {
+            (live(), false)
+        } else {
+            let held = self.held_here(&root).map(|h| (&h.vector, h.global));
+            let l = live();
+            // A cut keep_final keeps whose live keyframe is gone: the hold was refused ([`Self::kept_key_unheld`]).
+            let unheld = l.is_none() && held.is_some() && at >= self.kept_due();
+            // Only where no preview reaches the cut (the base rule's C4 guard, `valid_base`): my own code commit's
+            // prediction runs on the live line (logic.md 6.2a) and marks no key, so under it the same vector needn't be
+            // the same state. And only in a world without scripts, whose masked jobs run whole anyway: a scripted world
+            // keeps the held snapshot, whole.
+            let canonical = !self.world.scripted() && !self.preview_at_or_below(at);
+            let same = l.filter(|k| canonical && !k.set && held.is_some_and(|(v, _)| *v == k.vector));
+            if cfg!(debug_assertions)
+                && let (Some(k), Some((_, global))) = (&same, held)
+            {
+                self.check_kept_key(at, &k.image, global);
+            }
+            // The live key's physics (grouped where it was) with the held state's world, which a root wrote: the live
+            // key's world may lack its rows (a re-step left the cut's root to the vote, E3), and the floor's keyframe
+            // must not (@neon-reviewer's finding on the L4 landing).
+            let same = same.and_then(|k| {
+                self.held_here(&root).map(|h| Key {
+                    world: h.world.clone(),
+                    vector: h.vector.clone(),
+                    image: k.image,
+                    stale: None,
+                    set: false,
+                })
+            });
+            (same, unheld)
+        };
+        self.kept_key_unheld += u64::from(unheld);
         let key = key.or_else(|| {
             self.held_here(&root).map(|h| Key {
                 world: h.world.clone(),
@@ -4770,6 +4928,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_floor.is_some_and(|(t, _)| at >= t) && self.rerun.is_none() && self.rerun_pending.is_none();
         let late = self.rerun_late && !clears;
         self.keep_final(at, root, live_exact && !left_out && !late);
+        // The floor passed the keyframes held for a kept cut: kept or not, they go back to the policy.
+        self.ring.settle_through(at);
         let cv = self.cv.as_ref().map(|c| c.0.at.frame);
         self.ring.pin([Some(at), cv].into_iter().flatten());
         let tail = self.tail();
@@ -5346,6 +5506,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         // The ring's policy holds without a finalize too, so memory stays logarithmic in the unconfirmed span.
         let tail = self.tail();
+        if let Some(r) = self.l4log.as_deref_mut() {
+            r.advanced(tail, self.frame);
+            r.reseeds(self.physics.coupling_reseeds(), self.physics.coupling_costs());
+        }
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
         self.derive(dropped);
         if self.horizon.is_some() {
@@ -5439,8 +5603,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         let root = self.my_root(cut, &*source, true)?;
         self.voted.insert(cut.at, root);
-        // The live world's stale rows still need that keyframe (`catch_up_rows`).
-        if self.stale_rows != Some(cut.at.frame) {
+        // The live world's stale rows still need that keyframe (`catch_up_rows`); so does a kept cut at or above the
+        // kept-due frame, until the floor passes it (`move_floor`).
+        if self.stale_rows != Some(cut.at.frame) && cut.at.frame < self.kept_due() {
             self.ring.settle(cut.at.frame);
         }
         // A long stall votes at every cut and finalizes none: the snapshots are thinned at each vote (4.1).

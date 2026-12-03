@@ -158,6 +158,11 @@ impl<K> Ring<K> {
         self.owed.remove(&frame);
     }
 
+    /// Every owed keyframe at or below `frame` goes back to the policy (the floor passed them).
+    pub fn settle_through(&mut self, frame: Frame) {
+        self.owed.retain(|f, _| *f > frame);
+    }
+
     /// Whether a re-step left the root at `frame` to the keyframe there ([`Ring::owe`]).
     pub fn is_owed(&self, frame: Frame) -> bool {
         self.owed.contains_key(&frame)

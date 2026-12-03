@@ -919,6 +919,148 @@ fn l1_shadow_runs() {
     assert!(dirty.is_empty(), "findings in {dirty:?}");
 }
 
+/// Re-solve step 4, L4 step 0 (@engine-architect's open points 2 and 3, `step4-l4-design-d1.md` section 6): what the
+/// live loop would keep for L4's re-run job and what it costs, over pit 500 with four swatters, a holder with two
+/// swatters, a swatter with two open hands, and four still hands (mostly asleep). Each scene runs with the logs off,
+/// with the coupling and proxy-move logs on, and with the digest rows on (pe-replica `l4log`; `PE_L4_MODES` picks
+/// some, `PE_L4_SCENES` some scenes by mix), `PE_L4_REPS` times each (default 1) in that order, `PE_RESOLVE_FRAMES` frames each (default 2700, 30 s). One JSON line per run to
+/// `PE_RESOLVE_OUT/l4-step0.jsonl`. It measures and decides nothing.
+#[test]
+#[ignore = "L4 step 0's measurements: run on purpose, in release"]
+fn l4_step0_runs() {
+    use pe_replica::l4log::{L4LogReport, L4Logs};
+    use std::sync::Mutex;
+    let frames = std::env::var("PE_RESOLVE_FRAMES").ok().and_then(|f| f.parse().ok()).unwrap_or(2700);
+    let reps: usize = std::env::var("PE_L4_REPS").ok().and_then(|f| f.parse().ok()).unwrap_or(1);
+    let only = std::env::var("PE_L4_SCENES").ok();
+    // The modes to run (`off,logs,rows`); the first one run is what the others must match.
+    let modes_only = std::env::var("PE_L4_MODES").ok();
+    let out = std::env::var_os("PE_RESOLVE_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().expect("this binary").parent().expect("its folder").to_path_buf());
+    std::fs::create_dir_all(&out).expect("the output folder");
+    let path = out.join("l4-step0.jsonl");
+    let base = Scenario { frames, balls: 500, ..Scenario::default() };
+    let scenes = [
+        vec![Track::Swat; 4],
+        vec![Track::Hold, Track::Swat, Track::Swat],
+        vec![Track::Swat, Track::Open, Track::Open],
+        vec![Track::Still; 4],
+    ];
+    let modes: [(&str, Option<L4Logs>); 3] = [
+        ("off", None),
+        ("logs", Some(L4Logs { couplings: true, moves: true, rows: false })),
+        ("rows", Some(L4Logs { couplings: false, moves: false, rows: true })),
+    ];
+    let mean =
+        |v: &[u32]| if v.is_empty() { 0.0 } else { v.iter().map(|&x| f64::from(x)).sum::<f64>() / v.len() as f64 };
+    let q = |v: &[u32], p: f64| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v.get(((v.len().max(1) - 1) as f64 * p).round() as usize).copied().unwrap_or(0)
+    };
+    let mut lines = String::new();
+    for _ in 0..reps {
+        for tracks in &scenes {
+            let s0 = Scenario { tracks: tracks.clone(), ..base.clone() };
+            if only.as_ref().is_some_and(|o| !o.split(',').any(|x| x == s0.mix())) {
+                continue;
+            }
+            let mut off: Option<Report> = None;
+            for (mode, logs) in modes {
+                if modes_only.as_ref().is_some_and(|o| !o.split(',').any(|x| x == mode)) {
+                    continue;
+                }
+                let sinks: Vec<Arc<Mutex<L4LogReport>>> =
+                    (0..tracks.len()).map(|_| Arc::new(Mutex::new(L4LogReport::default()))).collect();
+                let held = sinks.clone();
+                let s = Scenario {
+                    replica_hook: logs
+                        .map(|logs| ReplicaHook(Arc::new(move |i, r| r.with_l4_logs(logs, held[i].clone())))),
+                    ..s0.clone()
+                };
+                let r = run(&s);
+                let members: Vec<serde_json::Value> = (r.members.iter().zip(&sinks))
+                    .map(|(m, sink)| {
+                        let l = sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let c = m.stats.replay_costs.as_ref();
+                        let stepped = m.stats.phases.stepped.max(1) as f64;
+                        serde_json::json!({
+                            "tick_ms": m.tick_ms.json(),
+                            "stepped": m.stats.phases.stepped,
+                            "resimulated": m.stats.phases.resimulated,
+                            "step_live_ms_per_frame": c.map(|c| c.step_live_us as f64 / 1e3 / stepped),
+                            "physics_live_ms_per_frame": c.map(|c| c.physics_live_us as f64 / 1e3 / stepped),
+                            "root_live_ms": c.map(|c| c.root_live_us as f64 / 1e3),
+                            "reseed_us": { "n": l.reseed_ns.len(), "mean": mean(&l.reseed_ns) / 1e3,
+                                "p95": f64::from(q(&l.reseed_ns, 0.95)) / 1e3, "sum_ms": l.reseed_ns.iter().map(|&x| f64::from(x)).sum::<f64>() / 1e6 },
+                            "replays": c.map(|c| c.replays),
+                            "restore_ms": c.map(|c| c.restore_us as f64 / 1e3),
+                            "restep_ms": c.map(|c| c.restep_us as f64 / 1e3),
+                            "physics_replayed_ms": c.map(|c| c.physics_replayed_us as f64 / 1e3),
+                            "drain_us": { "n": l.drain_ns.len(), "mean": mean(&l.drain_ns) / 1e3,
+                                "p95": f64::from(q(&l.drain_ns, 0.95)) / 1e3, "max": f64::from(q(&l.drain_ns, 1.0)) / 1e3 },
+                            "row_us": { "n": l.row_ns.len(), "mean": mean(&l.row_ns) / 1e3,
+                                "p95": f64::from(q(&l.row_ns, 0.95)) / 1e3 },
+                            "row_groups": { "mean": mean(&l.row_groups), "max": q(&l.row_groups, 1.0) },
+                            "row_bytes": { "mean": mean(&l.row_bytes), "max": q(&l.row_bytes, 1.0) },
+                            "span_frames": { "mean": mean(&l.span_frames), "p95": q(&l.span_frames, 0.95),
+                                "max": q(&l.span_frames, 1.0) },
+                            "peak_log_frames": l.peak_log_frames,
+                            "peak_log_bytes": l.peak_log_bytes,
+                            "peak_rows": l.peak_rows,
+                            "peak_row_bytes": l.peak_row_bytes,
+                            "peak_row_bytes_members": l.peak_row_bytes_members,
+                            "kept_transfer_bytes": l.kept_transfer_bytes,
+                            "kept_images_unique_bytes": l.kept_images_unique_bytes,
+                            "kept_images_capped_bytes": l.kept_images_capped_bytes,
+                            "kept_ring_unique_bytes": l.kept_ring_unique_bytes,
+                            "kept_ring_grouped": l.kept_ring_grouped,
+                            "keyframes_grouped": l.keyframes_grouped,
+                            "keyframes_whole": l.keyframes_whole,
+                            "coupling_reseeds": l.coupling_reseeds,
+                            "snapshots": l.coupling_costs.snapshots,
+                            "snapshot_ms": l.coupling_costs.snapshot_ns as f64 / 1e6,
+                            "put_backs": l.coupling_costs.put_backs,
+                            "put_back_ms": l.coupling_costs.put_back_ns as f64 / 1e6,
+                            "put_backs_remapped": l.coupling_costs.remapped,
+                            "put_back_map_ms": l.coupling_costs.put_back_map_ns as f64 / 1e6,
+                            "put_back_set_ms": l.coupling_costs.put_back_set_ns as f64 / 1e6,
+                        })
+                    })
+                    .collect();
+                let line = serde_json::json!({
+                    "harness": "resolve_cost/l4-step0",
+                    "scene": format!("pit{}", s.balls),
+                    "mix": s.mix(),
+                    "mode": mode,
+                    "frames": frames,
+                    "commit": env!("PE_SOURCE_COMMIT"),
+                    "machine": { "os": std::env::consts::OS,
+                        "threads": std::thread::available_parallelism().map_or(0, |n| n.get()) },
+                    "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+                    "wall_s": r.wall_s,
+                    "roots": r.roots().len(),
+                    // The logs change nothing: the same roots and effect streams as the run without them.
+                    "same_as_off": off.as_ref().map(|o| same_outcome(o, &r).map_err(|e| e.to_string())),
+                    "per_member": members,
+                });
+                println!("{line}");
+                lines.push_str(&line.to_string());
+                lines.push('\n');
+                std::fs::write(&path, &lines).expect("the JSON lines");
+                if let Some(o) = &off {
+                    let same = same_outcome(o, &r);
+                    assert!(same.is_ok(), "{} {mode}: {same:?}", s.mix());
+                } else {
+                    off = Some(r);
+                }
+            }
+        }
+    }
+    println!("wrote {}", path.display());
+}
+
 /// Red 1 (spec 4): the probe changes nothing. The same scenario with the probe on and off gives the same roots at
 /// every shared final height and the same effect streams; and the comparison catches a 1 mm change of one member's
 /// hand at one frame, as a probe that perturbed input would make (its own red).

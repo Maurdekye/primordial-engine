@@ -247,6 +247,14 @@ pub struct PhysicsWorld {
     /// The coupling log when on ([`PhysicsWorld::set_couplings`]): what changed since it was last read. Not in any
     /// image.
     pub(crate) couplings: Option<crate::coupling::Couplings>,
+    /// The coupling log's last saved state, shared by saves while the log hasn't changed (L4's (a)).
+    pub(crate) coupling_cache: Option<std::sync::Arc<crate::coupling::CouplingState>>,
+    /// Restores that seeded the coupling log afresh ([`PhysicsWorld::coupling_reseeds`]).
+    pub(crate) coupling_reseeds: u64,
+    /// Each Box3D body slot's object, for the bodies generation it was built at (the coupling snapshot's names).
+    pub(crate) slot_objects: (u64, std::sync::Arc<Vec<Option<ObjectId>>>),
+    /// The coupling log's snapshot and put-back costs ([`PhysicsWorld::coupling_costs`]).
+    pub(crate) coupling_costs: crate::coupling::CouplingCosts,
     /// A new generation ([`fresh_gen`]) whenever the bound bodies or the players may have changed
     /// ([`PhysicsWorld::bodies_gen`]).
     pub(crate) bodies_gen: u64,
@@ -514,6 +522,10 @@ impl PhysicsWorld {
             images: crate::image::ImageRegistry::default(),
             poisoned: false,
             couplings: None,
+            coupling_cache: None,
+            coupling_reseeds: 0,
+            slot_objects: (0, Default::default()),
+            coupling_costs: Default::default(),
             bodies_gen: fresh_gen(),
             written: crate::grouped::Written { all: true, ..Default::default() },
             marks_ref: Default::default(),

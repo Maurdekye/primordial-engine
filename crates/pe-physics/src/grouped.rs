@@ -130,6 +130,9 @@ pub struct GroupedImage {
     /// first and reassembles onto it ([`PhysicsWorld::restore_keyframe`]). Shared, never copied. `None` off the ring
     /// ([`PhysicsWorld::save_grouped`]).
     pub base: Option<Arc<WorldImage>>,
+    /// The coupling log as it was when the keyframe was saved, when on (L4's (a); [`crate::CouplingState`]): a
+    /// restore of the keyframe puts it back. Not in any digest or hash.
+    pub couplings: Option<Arc<crate::coupling::CouplingState>>,
 }
 
 /// What a save shared and what it copied.
@@ -190,6 +193,7 @@ impl GroupedImage {
             statics_settled,
             groups,
             base,
+            couplings: None,
         })
     }
 }
@@ -333,6 +337,7 @@ impl PhysicsWorld {
             statics_settled: self.statics_settled(),
             groups: BTreeMap::new(),
             base: None,
+            couplings: None,
         };
         let mut counts = GroupedCounts::default();
         #[cfg(debug_assertions)]
@@ -655,13 +660,16 @@ then {}",
                 let written = self.take_marks();
                 if let Ok((mut image, counts)) = self.save_groups(groups, &written, prev, true) {
                     image.base = base;
+                    image.couplings = self.coupling_state();
                     return Ok((Keyframe::Grouped(image), counts));
                 }
             }
         }
         self.take_written();
         let step = self.world.step_index;
-        Ok((Keyframe::Whole { image: Arc::new(self.save_image()?), step }, GroupedCounts::default()))
+        let mut image = self.save_image()?;
+        image.couplings = self.coupling_state();
+        Ok((Keyframe::Whole { image: Arc::new(image), step }, GroupedCounts::default()))
     }
 
     /// The whole world at `keyframe` again (L3's ring: a rollback, a root at a kept frame): a whole one by
@@ -671,6 +679,19 @@ then {}",
     /// lacks and that has no base under them. If a reassembly fails after the base was restored, the world is left at
     /// the base's state (`Err`; the caller counts a fault, as for any failed restore).
     pub fn restore_keyframe(&mut self, keyframe: &Keyframe) -> Result<(), PhysicsError> {
+        // The coupling log stays out of the restore and the reassembly, then the keyframe's saved log goes back
+        // (L4's (a); [`Self::after_restore`]).
+        let log = box3d_rust::coupling::take_coupling_log(&mut self.world);
+        let restored = self.restore_keyframe_logless(keyframe);
+        let saved = match keyframe {
+            Keyframe::Whole { image, .. } => image.couplings.as_ref(),
+            Keyframe::Grouped(g) => g.couplings.as_ref(),
+        };
+        self.after_restore(log, restored.is_ok(), saved);
+        restored
+    }
+
+    fn restore_keyframe_logless(&mut self, keyframe: &Keyframe) -> Result<(), PhysicsError> {
         match keyframe {
             Keyframe::Whole { image, .. } => self.restore_image(image),
             Keyframe::Grouped(g) => {
