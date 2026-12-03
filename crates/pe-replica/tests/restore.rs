@@ -2172,6 +2172,12 @@ impl pe_replica::rerun::Job for StaleFirst {
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         self.job.take_swap()
     }
+    fn parked_swap(&self) -> Option<Frame> {
+        self.job.parked_swap()
+    }
+    fn pin(&mut self, pin: Option<Frame>) {
+        self.job.pin(pin);
+    }
     fn rewind_feed(&mut self, k: Frame) -> bool {
         self.job.rewind_feed(k)
     }
@@ -3458,4 +3464,381 @@ fn a_body_created_in_a_masked_chase_runs_the_job_whole() {
         assert_eq!(masked, whole, "the same root at 384 as with masked jobs off (kind {kind})");
         assert_eq!(faults_on, faults_off);
     }
+}
+
+/// A1's scene (the told row's member 1 at 4 ms, 2026-12-03,
+/// @ticket:primordial-engine/v0-1-3-a-member-returning-from-40-s-dark-freezes): member 3's backlog from 60 lands with
+/// the floor at 240, and a job re-runs it with swaps. Once its copy is within 24 frames of the present, a push of
+/// another member stamped below the floor lands too: it rolls the live line back to the floor, and from there the
+/// live line steps 2 frames an advance (as the present moves), so it stays below the swap the copy then parks. Returns
+/// the replica, its source, the present, and the other members' pushes stamped from 144 to below the floor, held back
+/// for the test to land.
+fn a_swap_parked_above_the_live_line() -> (ReplicaImpl<PeWorld>, Source, u64, Vec<Vec<SignedEntry>>) {
+    let (live, mut s, backlog, _) = backlog_pit(600, 3, 60);
+    let m3 = keys().key(3);
+    let others = |es: &Vec<SignedEntry>| es.iter().all(|e| e.entry.author != m3);
+    let at = (s.entries.range(Frame(96)..Frame(140)).find(|(_, es)| others(es))).map(|(f, _)| *f);
+    let late = s.entries.remove(&at.expect("another member's push near 100")).expect("checked");
+    let more: Vec<Frame> =
+        s.entries.range(Frame(144)..Frame(236)).filter(|(_, es)| others(es)).map(|(f, _)| *f).collect();
+    let more: Vec<Vec<SignedEntry>> = more.iter().map(|f| s.entries.remove(f).expect("checked")).collect();
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 240, Some(0), None);
+    for e in backlog {
+        s.add(e);
+    }
+    let mut present = 240;
+    while live.rerun_frame().is_none_or(|f| f.0 + 24 < present) && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().swaps, 0, "the copy hasn't parked yet");
+    for e in late {
+        s.add(e);
+    }
+    live.set_budget(Duration::from_millis(1));
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    assert!(live.frame().0 < present - 20, "rolled back to the floor: live {:?}, present {present}", live.frame());
+    (live, s, present, more)
+}
+
+/// A1, the control (@engine-architect): while the live line stays below the swap the copy parked, the swap is not
+/// installed and the job is not thrown away: no stale install, no new job, and the push that landed below the copy
+/// waits as the follow-up. Before A1 the swap was taken at once, `Stale` (its frame above the live frame), and a new
+/// job re-ran the whole backlog from its base.
+#[test]
+fn a_swap_parked_above_the_live_line_is_not_installed_while_the_line_stays_below_it() {
+    let (mut live, mut s, mut present, mut more) = a_swap_parked_above_the_live_line();
+    more.reverse();
+    // A further push below the floor every other advance rolls the live line back to the floor again before it
+    // reaches the parked swap's frame.
+    for i in 0..2 * more.len() {
+        if i % 2 == 0 {
+            for e in more.pop().expect("one left") {
+                s.add(e);
+            }
+        }
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        let counts = live.reruns();
+        assert_eq!(
+            (counts.started, counts.swaps, counts.install_failed),
+            (1, 0, 0),
+            "present {present}, live {:?}, copy {:?}: {counts:?}",
+            live.frame(),
+            live.rerun_frame()
+        );
+        let followup = live.rerun_reads().and_then(|(_, f)| f);
+        assert!(followup.is_some(), "the push below the copy waits as the follow-up: {:?}", live.rerun_reads());
+    }
+    assert!(live.rerun_frame().is_some_and(|f| f > live.frame()), "the copy parked above the live line");
+}
+
+/// A1 (the told row's member 1 at 4 ms): a swap the copy parked above a live line that a change rolled back is
+/// installed once the live line has stepped back up to it: one job, one swap, nothing stale, and the follow-up then
+/// brings in the push that rolled the live line back. The live line ends at the oracle's state.
+#[test]
+fn a_swap_parked_above_a_rolled_back_live_line_is_installed_once_the_line_reaches_it() {
+    let (mut live, mut s, mut present, more) = a_swap_parked_above_the_live_line();
+    for e in more.into_iter().flatten() {
+        s.add(e);
+    }
+    for _ in 0..10 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    // The live line catches up: 8 frames an advance.
+    live.set_budget(Duration::from_millis(133));
+    while live.reruns().swaps == 0 && present < 800 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.started), (1, 0, 1), "{counts:?}");
+    while !live.rerun_idle() && present < 1200 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    for _ in 0..200 {
+        if live.frame().0 >= present {
+            break;
+        }
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.frame().0, present, "the live line caught up");
+    let counts = live.reruns();
+    assert!(live.rerun_idle(), "the follow-up ran: {counts:?}");
+    assert_eq!((counts.install_failed, counts.failed, counts.missed), (0, 0, 0), "{counts:?}");
+    let (mut oracle, mut all, _) = small_pit(600, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the backlog and the push");
+    let g = present / K * K;
+    assert_eq!(live.grid_root(Frame(g)), oracle.grid_root(Frame(g)));
+}
+
+/// B1's scene (the told row, 2026-12-03): member 3's backlog from 60 arrives oldest first, as pe-agree relays it, with
+/// the floor at 800: up to 400 at once, then 2 frames of stamps an advance (the present moves 2), the source's horizon
+/// at the arrival edge. The copy (8 frames an advance) passes the edge near 510, so what arrives after lands below it
+/// and waits for the follow-up. `far`: a push of another member stamped at 150 is held back, and lands once the copy
+/// is more than 8 of its states (480 frames) past it. Returns, after the first follow-up's swap, the replica, the
+/// first follow-up's change, its base, and the oracle's agreement at the end.
+fn a_backlog_arriving_behind_the_copy(far: bool) -> (ReplicaImpl<PeWorld>, Frame, Frame) {
+    const TO: u64 = 1100;
+    let (live, mut s, backlog, _) = backlog_pit(TO, 3, 60);
+    let m3 = keys().key(3);
+    let at = (s.entries.range(Frame(144)..Frame(160)).find(|(_, es)| es.iter().all(|e| e.entry.author != m3)))
+        .map(|(f, _)| *f)
+        .expect("another member's push near 150");
+    let mut held = far.then(|| s.entries.remove(&at).expect("checked"));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 800, Some(0), None);
+    let mut backlog: std::collections::VecDeque<SignedEntry> = backlog.into();
+    let (mut present, mut edge) = (800, 400);
+    let (mut followup, mut base) = (None, None);
+    let mut swaps = 0;
+    while present < 3000 {
+        while backlog.front().is_some_and(|e| e.entry.stamp.0 < edge) {
+            s.add(backlog.pop_front().expect("checked"));
+        }
+        s.horizon = Some(Frame(edge));
+        if far && live.rerun_frame().is_some_and(|f| f.0 > at.0 + 8 * 60 + 60) {
+            for e in held.take().into_iter().flatten() {
+                s.add(e);
+            }
+        }
+        present += 2;
+        edge += 2;
+        live.advance(Frame(present), &mut s);
+        if followup.is_none() {
+            followup = live.rerun_reads().and_then(|(_, f)| f);
+        }
+        let counts = live.reruns();
+        if counts.swaps > swaps {
+            swaps = counts.swaps;
+            if swaps == 2 {
+                base = live.last_rerun().map(|d| d.base);
+            }
+        }
+        if backlog.is_empty() && held.is_none() && live.rerun_idle() && swaps >= 2 {
+            break;
+        }
+    }
+    let (followup, base) = (followup.expect("a follow-up queued"), base.expect("the follow-up swapped"));
+    for _ in 0..400 {
+        if live.frame().0 >= present {
+            break;
+        }
+        live.advance(Frame(present), &mut s);
+    }
+    let (mut oracle, mut all, _) = small_pit(TO, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the whole backlog: {:?}", live.reruns());
+    let g = present / K * K;
+    assert_eq!(live.grid_root(Frame(g)), oracle.grid_root(Frame(g)));
+    (live, followup, base)
+}
+
+/// B1 (the told row's chain of follow-ups, each from base 6): the copy outruns a backlog that arrives oldest first,
+/// so the rest of it waits for a follow-up, whose change is near the arrival edge. The follow-up starts from the
+/// copy's state kept at or below its change (one a second), not from the first job's base, which a swap that hands
+/// over only the copy's newest 8 states left it before.
+#[test]
+fn a_follow_up_behind_a_copy_that_outran_the_backlog_starts_near_its_change() {
+    let (live, followup, base) = a_backlog_arriving_behind_the_copy(false);
+    println!("follow-up from {followup:?}, base {base:?}: {:?}", live.reruns());
+    assert!(followup.0 > 400, "the copy passed the arrival edge: {followup:?}");
+    assert!(
+        base.0 + 60 >= followup.0 && base <= followup,
+        "the follow-up's base {base:?} for its change at {followup:?}"
+    );
+}
+
+/// B1's fallback (@engine-architect): a change that lands far below the pinned state, more than the copy's 8 states
+/// behind it, has no handed-over state at or below it. Its follow-up starts from the base search's choice, counted in
+/// `followup_unpinned`, and the live line still ends at the oracle's state.
+#[test]
+fn a_change_far_below_the_pinned_state_falls_back_to_the_base_search_counted() {
+    let (live, followup, base) = a_backlog_arriving_behind_the_copy(true);
+    let counts = live.reruns();
+    println!("follow-up from {followup:?}, base {base:?}: {counts:?}");
+    assert!(counts.followup_unpinned >= 1, "the fallback is counted: {counts:?}");
+    assert_eq!((counts.failed, counts.no_base, counts.install_failed), (0, 0, 0), "{counts:?}");
+}
+
+/// What [`a_late_push_below_t_after_the_swap`] saw: the last frame that went final, each change of a cut's verdict as
+/// (height, frame, verdict), and the present.
+struct Finalizing {
+    last: u64,
+    verdicts: Vec<(u64, u64, Finalized)>,
+    present: u64,
+}
+
+/// How [`a_late_push_below_t_after_the_swap`] asks for my roots, as pe-agree would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    /// Only the cut agreement waits on, again each advance (my vote is the one it needs).
+    One,
+    /// That cut, and the next two voted on while it waits (pipelining).
+    Pipelined,
+    /// That cut, re-proposed at a later frame each 120 frames it waits (a new view at the same height).
+    Views,
+}
+
+/// C's scene (the told row's member 1 at 4 ms, final 3324 for good, 2026-12-03): member 3's backlog from 60 lands with
+/// the floor at `floor` (1000 or 3000) and is re-run and swapped in at T, about a third of the floor above it. Then
+/// another member's push stamped just above the floor lands: below T, so a job re-runs it, and until that job's swap
+/// only its copy can root a cut that holds the push, below T or at or above it. Cuts are proposed `lag` frames behind
+/// the present (each holding every entry) and finalized as my root comes, as pe-agree asks again after `NotReady`;
+/// `asks` says what else is asked meanwhile. Once a cut the copy rooted went final, one more push lands just above
+/// that floor (@fable-reviewer: a change at a floor with no state).
+fn a_late_push_below_t_after_the_swap(
+    floor: u64,
+    lag: u64,
+    asks: Asks,
+    live: impl FnOnce(ReplicaImpl<PeWorld>) -> ReplicaImpl<PeWorld>,
+) -> (ReplicaImpl<PeWorld>, Source, Finalizing) {
+    let (fresh, mut s, backlog, _) = backlog_pit(floor + 1400, 3, 60);
+    let m3 = keys().key(3);
+    let other = |s: &Source, from: u64, to: u64| {
+        (s.entries.range(Frame(from)..Frame(to)).find(|(_, es)| es.iter().all(|e| e.entry.author != m3)))
+            .map(|(f, _)| *f)
+            .expect("another member's push")
+    };
+    let q = other(&s, floor + 4, floor + 40);
+    let late = s.entries.remove(&q).expect("checked");
+    let r = other(&s, floor + 60, floor + 100);
+    let mut more = Some(s.entries.remove(&r).expect("checked"));
+    let mut live = live(fresh.with_reruns().with_swaps(15));
+    drive(&mut live, &mut s, floor, Some(0), None);
+    for e in backlog {
+        s.add(e);
+    }
+    let mut present = floor;
+    while live.reruns().swaps == 0 && present < 2 * floor {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("swapped");
+    assert!(q < t && q.0 > floor, "the push at {q:?} is below T {t:?}, above the floor");
+    for e in late {
+        s.add(e);
+    }
+    let (mut last, mut height) = (floor, floor / K);
+    let mut waiting: Option<(Cut, u64)> = None;
+    let mut verdicts = Vec::new();
+    while present < 2 * floor + 1400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        while last + K + lag <= present {
+            let h = height + 1;
+            let (cut, since) = waiting.get_or_insert_with(|| (cut_at(&s, h, last + K), present)).clone();
+            let f = cut.at.frame.0;
+            let verdict = match live.root_at_cut(&cut, &mut s) {
+                Ok(root) => live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s),
+                Err(RootError::Pending) => {
+                    match asks {
+                        Asks::One => {}
+                        Asks::Pipelined => {
+                            for g in 1..=2 {
+                                if f + g * K + lag <= present {
+                                    let next = cut_at(&s, h + g, f + g * K);
+                                    let _ = live.root_at_cut(&next, &mut s);
+                                }
+                            }
+                        }
+                        Asks::Views => {
+                            let newer = (present - lag) / K * K;
+                            if present > since + 120 && newer > f {
+                                waiting = Some((cut_at(&s, h, newer), present));
+                            }
+                        }
+                    }
+                    break;
+                }
+                // The backstop's answer: rung 2 repairs it (no ladder here, so the run stops).
+                Err(RootError::Damaged) => Finalized::Damaged,
+                Err(e) => panic!("cut {h} at {f}: {e:?}"),
+            };
+            if verdicts.last().is_none_or(|(g, _, v)| *g != h || *v != verdict) {
+                verdicts.push((h, f, verdict));
+            }
+            match verdict {
+                Finalized::Agreed => (last, height, waiting) = (f, h, None),
+                _ => break,
+            }
+        }
+        if verdicts.iter().any(|(_, _, v)| *v == Finalized::NotReady)
+            && last > floor
+            && let Some(es) = more.take()
+        {
+            for e in es {
+                s.add(e);
+            }
+        }
+        if verdicts.last().is_some_and(|(_, _, v)| *v == Finalized::Damaged) {
+            break;
+        }
+        if live.rerun_idle() && live.rerun_floor().is_none() && last + lag + 64 >= present && present > floor + 1000 {
+            break;
+        }
+    }
+    (live, s, Finalizing { last, verdicts, present })
+}
+
+/// C(1) (the told row's member 1 at 4 ms, 2026-12-03): a cut rooted by a follow-up's copy before that follow-up's
+/// swap went final from what the last swap left: below T with the last copy's vector, which lacks the late push; at or
+/// above T with no state for its floor at all, and the clear at or above T left no re-run to give one. With agreement
+/// waiting on this member's vote for that one cut, every later covered cut stayed `Pending` for good, unseen by the
+/// backstop (red at floor 3000: final 3960 with the present at 7400, stranded 0). Such a cut now waits for that job's
+/// swap, then goes final below its T. Under each way of asking, every cut goes final to the present, none damaged or
+/// stranded, and the live line ends at the oracle's state.
+#[test]
+fn a_cut_a_follow_up_s_copy_rooted_goes_final_only_after_its_swap() {
+    for (floor, lag, asks) in [
+        (1000, 16, Asks::One),
+        (1000, 240, Asks::One),
+        (3000, 16, Asks::One),
+        (3000, 16, Asks::Pipelined),
+        (3000, 16, Asks::Views),
+    ] {
+        let (mut live, mut s, seen) = a_late_push_below_t_after_the_swap(floor, lag, asks, |r| r);
+        let counts = live.reruns();
+        let at = format!("floor {floor} lag {lag} {asks:?}");
+        println!("{at}: final to {} at present {}: {counts:?}", seen.last, seen.present);
+        for v in seen.verdicts.iter().filter(|(_, _, v)| *v != Finalized::Agreed) {
+            println!("  {v:?}");
+        }
+        assert!(seen.last + lag + 64 >= seen.present, "{at}: finality reached the present: {counts:?}");
+        let ok = |v: &Finalized| matches!(v, Finalized::Agreed | Finalized::NotReady);
+        assert!(seen.verdicts.iter().all(|(_, _, v)| ok(v)), "{at}: {:?}", seen.verdicts);
+        assert_eq!((counts.stranded, counts.stranded_alone, counts.failed), (0, 0, 0), "{at}: {counts:?}");
+        let present = seen.present + 2;
+        for _ in 0..400 {
+            if live.frame().0 >= present {
+                break;
+            }
+            live.advance(Frame(present), &mut s);
+        }
+        let (mut oracle, mut all, _) = small_pit(floor + 1400, 16, 10_000, None, None);
+        oracle.advance(Frame(present), &mut all);
+        assert_eq!(live.vector(), oracle.vector(), "{at}: the live line holds the backlog and both pushes");
+    }
+}
+
+/// C(2), the backstop on its own (@engine-architect, @fable-reviewer): with C(1) off, C(1)'s scene reaches the told
+/// row's terminal state, a covered cut over a floor with no state, while agreement re-proposes the waiting height in
+/// new views. Those cuts are counted stranded and answered `Damaged` for rung 2, never `Pending` for good with
+/// stranded 0. Nothing that runs brings back a floor's state, and a running job counts as able to change a cut only if
+/// its base is at or below the cut.
+#[test]
+fn a_cut_over_a_floor_with_no_state_is_counted_stranded_not_pending_for_good() {
+    let (live, _, seen) = a_late_push_below_t_after_the_swap(3000, 16, Asks::Views, |r| r.without_final_waits());
+    let counts = live.reruns();
+    println!("final to {} at present {}: {counts:?}", seen.last, seen.present);
+    for v in seen.verdicts.iter().filter(|(_, _, v)| *v != Finalized::Agreed) {
+        println!("  {v:?}");
+    }
+    assert!(counts.stranded >= 1, "the stranded run was counted: {counts:?}");
+    assert!(seen.verdicts.iter().any(|(_, _, v)| *v == Finalized::Damaged), "and sent to rung 2: {:?}", seen.verdicts);
 }

@@ -1093,6 +1093,19 @@ pub struct RerunStatus {
     /// (S2 v1.21) Changes the source reported below the replica's tail (the history horizon broken, P2), each also a
     /// protocol fault. Nonzero is a bug.
     pub horizon_violations: u64,
+    /// (S2 v1.23) Swaps parked above the live frame that waited for the live line to reach them, and the longest wait
+    /// in live present frames (replica.md, P4, "A swap ahead of the live line"). A wait as long as a backlog's intake
+    /// says the live line is pinned below the swap.
+    pub parked_waits: u64,
+    pub parked_wait_max: u64,
+    /// (S2 v1.23) Follow-up jobs started, the frames they re-stepped from their bases in all, and those that started
+    /// below the copy state pinned for them (replica.md, P6, "The follow-up's base").
+    pub followups: u64,
+    pub followup_frames: u64,
+    pub followup_unpinned: u64,
+    /// (S2 v1.23) Finalizes held back because my root at the cut came from a running job's copy no swap had handed
+    /// over yet, waiting for that swap (replica.md, P4, "A cut a running copy rooted").
+    pub final_waits: u64,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

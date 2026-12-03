@@ -7758,12 +7758,24 @@ pub(crate) mod tests {
         voids: usize,
         /// The highest cut agreement reported final to it (`CutFinal`), whatever the replica published.
         agreed_frame: u64,
+        /// Its replica's re-run readings at the end (S2 v1.23 included).
+        rerun: pe_seams::RerunStatus,
+    }
+
+    /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
+    #[derive(Debug)]
+    struct CliffRun {
+        members: Vec<CliffSeen>,
+        /// The longest stretch, in frames, over which member 0's agreed final frame didn't move, and where it began
+        /// (the tick's frame): an on-time member's stand-still while another's backlog is re-run.
+        still: (u64, u64),
     }
 
     /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over
-    /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`.
-    /// What each member shows after `frames` frames.
-    fn cliff_dark_run(keep_s: f64, dark: (f64, f64), stagger_s: f64, frames: u64) -> Vec<CliffSeen> {
+    /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`, each
+    /// member's step cost fixed at `cost` if given ([`Budget::with_fixed_cost`]; measured otherwise). What each member
+    /// shows after `frames` frames, and member 0's longest stand-still.
+    fn cliff_dark_run(keep_s: f64, dark: (f64, f64), stagger_s: f64, frames: u64, cost: Option<Duration>) -> CliffRun {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
@@ -7801,7 +7813,8 @@ pub(crate) mod tests {
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let slot = Arc::new(FrameSlot::new());
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+            let budget = cost.map_or(Budget::new(RATE), |c| Budget::new(RATE).with_fixed_cost(c));
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
                 .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_event_log(log.clone())
@@ -7809,14 +7822,23 @@ pub(crate) mod tests {
                 .expect("pe-diverge");
             sims.push((sim, slot, log));
         }
+        let (mut still, mut agreed, mut since) = ((0, 0), None, 0);
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
             for (sim, _, _) in sims.iter_mut() {
                 sim.tick(now);
             }
+            let a = sims[0].0.agree_stats().final_frame;
+            if a != agreed {
+                (agreed, since) = (a, f);
+            }
+            if f - since > still.0 {
+                still = (f - since, since);
+            }
         }
-        sims.iter()
+        let members = sims
+            .iter()
             .map(|(sim, slot, log)| {
                 let d = sim.diverge_counters().expect("pe-diverge");
                 let voids =
@@ -7835,14 +7857,22 @@ pub(crate) mod tests {
                     rung_failures: d.rung_failures,
                     voids,
                     agreed_frame,
+                    rerun: sim.replica.rerun_status(),
                 }
             })
-            .collect()
+            .collect();
+        CliffRun { members, still }
     }
 
     /// The cliff row's run: member 2 dark both ways from 3 s to 43 s at the default `keep_s`, 90 s in all: with the
     /// re-run fold fix, member 1 repairs and is back at the present by about 73 s [V, release].
     fn cliff_40s_run() -> (u64, Vec<CliffSeen>) {
+        let (frames, run) = cliff_40s_run_at(None);
+        (frames, run.members)
+    }
+
+    /// [`cliff_40s_run`] with each member's step cost fixed at `cost`, and member 0's longest stand-still.
+    fn cliff_40s_run_at(cost: Option<Duration>) -> (u64, CliffRun) {
         let keep_s = pe_agree::NodeConfig::new(
             pe_world::preset::m1_line(),
             Vec::new(),
@@ -7853,15 +7883,27 @@ pub(crate) mod tests {
         )
         .keep_s;
         let frames: u64 = 90 * 60;
-        let seen = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, frames);
-        println!("keep_s {keep_s}, dark 3-43 s, {frames} frames: {seen:#?}");
-        for (i, m) in seen.iter().enumerate() {
+        let run = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, frames, cost);
+        println!("keep_s {keep_s}, dark 3-43 s, {frames} frames, cost {cost:?}: {run:#?}");
+        for (i, m) in run.members.iter().enumerate() {
+            let r = &m.rerun;
             println!(
-                "member {i}: final frame {} of {frames} (agreement's {}), {} voids",
-                m.final_frame, m.agreed_frame, m.voids
+                "member {i}: final frame {} of {frames} (agreement's {}), {} voids; re-runs: {} parked waits \
+                 (longest {} frames), {} follow-ups ({} frames, {} unpinned), {} final waits, stranded {}",
+                m.final_frame,
+                m.agreed_frame,
+                m.voids,
+                r.parked_waits,
+                r.parked_wait_max,
+                r.followups,
+                r.followup_frames,
+                r.followup_unpinned,
+                r.final_waits,
+                r.stranded
             );
         }
-        (frames, seen)
+        println!("member 0's agreed frame stood still {} frames at most, from frame {}", run.still.0, run.still.1);
+        (frames, run)
     }
 
     /// The block-fetch cliff in pe-app (v0.1.3; coordinator's gate): three ball-pit members on scripted time, member 2
@@ -7902,6 +7944,38 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// The cliff row at a fixed 4 ms a frame
+    /// (@ticket:primordial-engine/v0-1-3-a-member-returning-from-40-s-dark-freezes): member 1, taking member 2's
+    /// backlog in pieces, kept rolling its live line back to the floor, its copy parked a swap above the live line, and
+    /// each such swap was thrown away as stale and re-run from the backlog's start; later a cut a follow-up's copy
+    /// rooted went final with no state for its floor, and member 1 published 2574 for good against agreement's 5376.
+    /// Every member's published final frame must end within 2 s of what agreement made final, at the present, with no
+    /// divergence, failed rung or stranded run. Member 0's longest stand-still is bounded at what the told-row fixes
+    /// (A1, B1, C) measured: a regression guard, not the acceptance, which waits for the backlog intake fix (B2) and
+    /// the ticket's B3.
+    #[test]
+    #[ignore = "release only: 90 s of three ball-pit members"]
+    fn at_4_ms_a_frame_every_member_publishes_what_agreement_made_final_after_a_40_s_dark_member() {
+        let (frames, run) = cliff_40s_run_at(Some(Duration::from_millis(4)));
+        for (i, m) in run.members.iter().enumerate() {
+            assert!(m.agreed_frame + 60 >= frames, "member {i}: agreement didn't reach the present: {m:?}");
+            assert!(m.final_frame + 120 >= m.agreed_frame, "member {i}: published 2 s or more behind agreement: {m:?}");
+            assert!(!m.rerun.under_way, "member {i}: a re-run still under way at the end: {m:?}");
+            assert!(
+                m.diverged == 0 && m.rung_failures == 0 && m.damaged == 0,
+                "member {i}: diverged, failed a rung or was repaired: {m:?}"
+            );
+            assert!(m.rerun.stranded == 0 && m.rerun.horizon_violations == 0, "member {i}: {m:?}");
+            assert!(m.rerun.parked_wait_max <= 120, "member {i}: a swap waited for the live line 2 s or more: {m:?}");
+        }
+        assert!(run.still.0 <= STILL_GUARD, "member 0 stood still {} frames from {}", run.still.0, run.still.1);
+    }
+
+    /// The told-row fixes' regression guard on member 0's longest stand-still in the 4 ms cliff row, in frames: they
+    /// measured 643 (765 at the measured cost), rounded up to 20 s. Not the acceptance: a member back from 40 s dark
+    /// should cost the others no stand-still to speak of (B2, B3 on the ticket).
+    const STILL_GUARD: u64 = 20 * 60;
 
     /// B's hands, closed (physical under the default `CLOSED_HAND` mode), circling 0.3 m around half a turn apart, a
     /// turn every `period` seconds (3 s: 0.63 m/s), the left one through the front row of the pit's balls, until

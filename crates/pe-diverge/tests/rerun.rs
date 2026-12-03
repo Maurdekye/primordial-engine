@@ -177,6 +177,12 @@ impl pe_replica::rerun::Job for Slow {
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         self.0.take_swap()
     }
+    fn parked_swap(&self) -> Option<Frame> {
+        self.0.parked_swap()
+    }
+    fn pin(&mut self, pin: Option<Frame>) {
+        self.0.pin(pin);
+    }
 }
 
 struct Peer {

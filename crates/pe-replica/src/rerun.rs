@@ -97,6 +97,14 @@ pub trait Job: Send {
     fn rewind_feed(&mut self, _k: Frame) -> bool {
         false
     }
+    /// The frame of the swap parked and not taken yet, if one is (A1: the replica takes it only once the live line has
+    /// reached it). `None` from a job that can't say: the replica then only waits, uncounted.
+    fn parked_swap(&self) -> Option<Frame> {
+        None
+    }
+    /// B1: keep the newest of its own states at or below `pin` whatever the window, so the swap hands it over as the
+    /// next follow-up's base; `None` pins nothing. Ignored by a job that can't.
+    fn pin(&mut self, _pin: Option<Frame>) {}
 }
 
 /// What builds a job, gathered on the live thread and run where the job steps ([`ThreadedJob`]): the copy's build is
@@ -112,6 +120,7 @@ struct Inbox {
     hold: Option<Option<Frame>>,
     swap_within: Option<Option<u64>>,
     swap_floor: Option<Frame>,
+    pin: Option<Option<Frame>>,
 }
 
 /// What a [`ThreadedJob`]'s thread publishes after each frame it steps.
@@ -213,6 +222,9 @@ fn run(mut job: Box<dyn Job>, shared: &Shared) {
         if let Some(f) = inbox.swap_floor {
             job.set_swap_floor(f);
         }
+        if let Some(p) = inbox.pin {
+            job.pin(p);
+        }
         let report = job.step(1);
         failed |= report.is_err();
         {
@@ -313,6 +325,13 @@ impl Job for ThreadedJob {
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         self.outbox().swap.take()
     }
+    fn parked_swap(&self) -> Option<Frame> {
+        let out = self.outbox();
+        out.swap.is_some().then_some(out.frame)
+    }
+    fn pin(&mut self, pin: Option<Frame>) {
+        self.inbox().pin = Some(pin);
+    }
 }
 
 impl<W: WorldModel + Clone + 'static> Job for RerunJob<W>
@@ -360,6 +379,12 @@ where
     }
     fn rewind_feed(&mut self, k: Frame) -> bool {
         RerunJob::rewind_feed(self, k)
+    }
+    fn parked_swap(&self) -> Option<Frame> {
+        self.swap.as_ref().map(|s| s.frame)
+    }
+    fn pin(&mut self, pin: Option<Frame>) {
+        self.pin = pin;
     }
     fn take_dry(&mut self) -> Option<crate::l4dry::DryReport> {
         self.dry.as_mut().and_then(crate::l4dry::Dry::take)
@@ -479,6 +504,18 @@ pub struct RerunCounts {
     /// backstop's known limit (a hang re-proposing the same cut), counted and never repaired. Nonzero is to
     /// look at, not proof of a bug: a view can last about 10 s on a very bad link.
     pub stranded_alone: u64,
+    /// A1: swaps parked above the live frame (after a roll-back, or during a replay) that waited for the live line to
+    /// reach them, and the longest such wait in live present frames (the running one included).
+    pub parked_waits: u64,
+    pub parked_wait_max: u64,
+    /// B1: follow-ups started, the frames from their bases to the live frame at their start (what they re-step), and
+    /// those that started below the newest handed-over state at or below their change, or with none (the pin missed).
+    pub followups: u64,
+    pub followup_frames: u64,
+    pub followup_unpinned: u64,
+    /// C(1): finalizes held back because a cut (below T or at or above it) was rooted by a running job's copy no swap
+    /// had handed over, waiting for its swap.
+    pub final_waits: u64,
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).
@@ -583,6 +620,8 @@ pub struct RerunJob<W: WorldModel + Clone> {
     swap_floor: Frame,
     swap: Option<Swap<W::Saved>>,
     swap_taken: bool,
+    /// B1: its newest state at or below this frame stays whatever the window ([`Job::pin`]).
+    pin: Option<Frame>,
     /// Times a wanted cut's frame was passed with another vector than its set's (it is kept for a restart below it,
     /// until the copy's oldest kept state passes it).
     pub unmatched: u64,
@@ -626,6 +665,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             swap_floor: Frame(0),
             swap: None,
             swap_taken: false,
+            pin: None,
             unmatched: 0,
             restarts: 0,
             frames: 0,
@@ -998,10 +1038,15 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let Some((world, image)) = self.copy.save_state() else { return };
         let vector = self.copy.replica().vector().clone();
         self.states.insert(self.copy.frame(), CopyState { world, image: Arc::new(image), vector });
-        while self.states.len() > self.window {
-            if let Some((k, _)) = self.states.pop_first() {
-                self.entries.retain(|f, _| *f >= k);
-            }
+        // The window's newest states, and the pinned one (B1) whatever its age.
+        let pinned = self.pin.and_then(|p| self.states.range(..=p).next_back().map(|(k, _)| *k));
+        let window = self.window + usize::from(pinned.is_some_and(|k| self.states.range(k..).count() > self.window));
+        while self.states.len() > window {
+            let Some(k) = self.states.keys().copied().find(|k| Some(*k) != pinned) else { break };
+            self.states.remove(&k);
+        }
+        if let Some(&oldest) = self.states.keys().next() {
+            self.entries.retain(|f, _| *f >= oldest);
         }
     }
 
