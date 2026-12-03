@@ -3842,3 +3842,66 @@ fn a_cut_over_a_floor_with_no_state_is_counted_stranded_not_pending_for_good() {
     assert!(counts.stranded >= 1, "the stranded run was counted: {counts:?}");
     assert!(seen.verdicts.iter().any(|(_, _, v)| *v == Finalized::Damaged), "and sent to rung 2: {:?}", seen.verdicts);
 }
+
+/// The freeze fix's B1 under L4 (@engine-architect's merge review): a follow-up queued while a masked chase runs, with
+/// swaps on. The lanes' late push at 100 starts a masked job from K; while its copy is past 104 and still below P0,
+/// member 3's push at 104 on a resting ball lands below the copy and waits as the follow-up. A masked copy is parked
+/// from its start (restored at K with its reach) and a parked world can't be saved, so the job keeps no whole state
+/// below P0, K included (@neon-reviewer): the swap hands none at or below 104, B1's pin misses (counted in
+/// `followup_unpinned`), and the follow-up's base comes from the base search. Correct, only farther back; L4 piece 7
+/// counts it (and may hand K's state over, which turns this count to 0). The root after both swaps is the one with
+/// masked jobs off.
+#[test]
+fn a_follow_up_queued_during_a_masked_chase_falls_back_to_the_base_search() {
+    let lane = lanes(true);
+    let second_at = 104;
+    let run = |masked: bool| {
+        let (live, mut s, late, balls) = lane_pit(masked, &lane);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, lane.late_at, Some(lane.lag), None);
+        s.add(late);
+        let push = Input::Push { object: balls[6], impulse: [0.0, 0.0, 0.004], at: None };
+        let second =
+            EntryBuilder::on_line(&keys(), 3, LINE).next(Class::Input, Frame(second_at), Bytes::from(push.encode()));
+        let mut present = lane.late_at;
+        while !live.rerun_frame().is_some_and(|f| f > Frame(second_at + 4)) {
+            present += 2;
+            assert!(present < lane.late_at + 40, "the job's copy passes {second_at}");
+            live.advance(Frame(present), &mut s);
+        }
+        let copy_at = live.rerun_frame().expect("the job runs");
+        assert_eq!(live.reruns().swaps, 0, "the first job still runs");
+        s.add(second);
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        let followup = live.rerun_reads().and_then(|(_, f)| f);
+        assert_eq!(followup, Some(Frame(second_at)), "the push below the copy waits as the follow-up");
+        let end = lane.late_at + 400;
+        while live.reruns().swaps < 2 && present < end - 20 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let counts = live.reruns();
+        assert_eq!((counts.swaps, counts.followups), (2, 1), "the job and its follow-up swapped in: {counts:?}");
+        assert_eq!(counts.followup_unpinned, u64::from(masked), "a masked chase hands no state below P0: {counts:?}");
+        let base = live.last_rerun().expect("the follow-up ran").base;
+        live.advance(Frame(end), &mut s);
+        let root = live.live_root(Frame(end / K * K - K));
+        (root, live.l4_masked_runs().to_vec(), live.faults(), copy_at, base)
+    };
+    let (whole, _, faults_off, ..) = run(false);
+    let (masked, reports, faults_on, copy_at, base) = run(true);
+    let r = reports.first().expect("the first job chased masked");
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    let p0 = r.end.as_ref().expect("handed over at P0").at;
+    assert!(
+        r.base < Frame(second_at) && copy_at < p0,
+        "the follow-up landed mid-chase: K {:?}, copy {copy_at:?}, P0 {p0:?}",
+        r.base
+    );
+    assert!(base <= Frame(second_at), "the follow-up's base {base:?} is at or below its change");
+    println!("K {:?} copy {copy_at:?} P0 {p0:?} follow-up base {base:?}, {} masked chases", r.base, reports.len());
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
