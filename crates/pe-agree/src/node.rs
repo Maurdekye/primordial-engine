@@ -721,8 +721,8 @@ pub struct Node {
     /// chain drains.
     cap_wait: BTreeMap<ChainKey, CapWait>,
     /// Since when each chain claimed ahead of what is held has had its held stamp more than the lag cap below the
-    /// parent frame (host ns), and its linked seq then (v0.1.3's far-below-the-parent rule in `backlog_cap`).
-    cap_below: BTreeMap<ChainKey, (i64, u64)>,
+    /// parent frame (host ns; v0.1.3's far-below-the-parent rule in `backlog_cap`).
+    cap_below: BTreeMap<ChainKey, i64>,
     /// Abstentions noted (a diagnostic: v0.1.3's far-below measurement).
     abstentions: u64,
     /// Per author, the halving memory (coordinator, after @fable-reviewer): its chains whose last wait ended with the
@@ -1167,8 +1167,7 @@ struct CapWait {
     advanced: i64,
     /// The claim it waits for, as bounded when it began: reached, the gap was filled.
     claim: u64,
-    /// It stopped holding with the gap unfilled (counted once in the author's halving memory, unless it lapsed far
-    /// below the parent with the chain advancing).
+    /// It stopped holding with the gap unfilled (counted once in the author's halving memory).
     lapsed: bool,
 }
 
@@ -4676,8 +4675,8 @@ impl Node {
     /// (`cut_lag_cap_s`) below `parent` (the frame of the block this member's highest certificate names, which a
     /// proposal of its builds on) is waited for at most `CAP_WAIT_EXTRA_NS` from when it is first seen there. The
     /// parent already passed what the chain lacks up to it, so a long wait to link it only stalls (a member back from a
-    /// long dark while a quorum went on). Such a lapse counts a halving only if the chain hasn't advanced since it was
-    /// first seen far below.
+    /// long dark while a quorum went on). The halving memory counts a wait as anywhere else, once the wait itself stops
+    /// holding.
     /// Within the lag cap (in flight, a slow link, a blackout of everyone, whose backlog lies above the parent) the
     /// wait is as before. Leader-local: no wire or hashed setting changes.
     fn backlog_cap(&mut self, parent: Frame) -> Option<Frame> {
@@ -4779,21 +4778,16 @@ impl Node {
             }
             let w = *w;
             let below = parent.0.saturating_sub(stamp.0) > far && !self.core.mutated(Mutation::CapHeldBelowParent);
-            let episode = if below { Some(*self.cap_below.entry(key).or_insert((now, held))) } else { None };
-            let since = episode.map(|(at, _)| at);
+            let since = if below { Some(*self.cap_below.entry(key).or_insert(now)) } else { None };
             let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
             let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
-            let holds = match since {
-                Some(since) => w.holds_below(now, since, bound, unbounded),
-                None => w.holds(now, bound, unbounded),
-            };
+            let base = w.holds(now, bound, unbounded);
+            let holds = since.map_or(base, |since| w.holds_below(now, since, bound, unbounded));
             if !holds {
-                // Far below the parent, a chain that advanced since it was first seen there is a return draining, not
-                // an unanswered claim, and counts no halving (@fable-reviewer); one that never moved still does.
-                // Judged over the episode, not the wait: a wait born after the 1 s has passed lapses at once. An
-                // uncounted lapse isn't marked lapsed, so the wait still counts if it later stops holding within the lag
-                // cap or ends unfilled (@fable-reviewer on 54256ffff).
-                if !w.lapsed && episode.is_none_or(|(_, linked)| held <= linked) {
+                // The halving is counted as anywhere else, once the wait itself stops holding: far below the parent
+                // only shortens how long the cap holds. A return still draining keeps `base` while it advances, so it
+                // isn't counted; a chain that advanced once and stopped is (@neon-reviewer, @fable-reviewer).
+                if !base && !w.lapsed {
                     if let Some(c) = self.cap_wait.get_mut(&key) {
                         c.lapsed = true;
                     }
@@ -5193,8 +5187,12 @@ impl Node {
         let per_s = budget.per_s.max(1.0);
         let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
         let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
+        let now = self.now.0;
         self.range_high(&key) > self.linked_seq(&key)
-            && self.cap_wait.get(&key).is_some_and(|w| w.holds(self.now.0, bound, unbounded))
+            && self.cap_wait.get(&key).is_some_and(|w| match self.cap_below.get(&key) {
+                Some(&since) => w.holds_below(now, since, bound, unbounded),
+                None => w.holds(now, bound, unbounded),
+            })
     }
 
     /// Abstentions noted (a diagnostic; read only by a measurement row behind the `mutants` feature).

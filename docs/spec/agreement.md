@@ -646,12 +646,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     (b'), coordinator). A chain whose held stamp is more than the lag cap (`cut_lag_cap_s`, 1 s) below the frame of the
     leader's parent (the block its highest certificate names) is waited for at most `CAP_WAIT_EXTRA_NS` (1 s) from when
     it was first seen there, across waits, and not at all past that. The time is forgotten once the chain is within the
-    lag cap of the parent or no longer claimed ahead of what is held. Such a lapse counts a halving only if the chain
-    hasn't advanced since it was first seen far below (judged over that episode, not one wait, since a wait born after
-    the 1 s lapses at once): one that advanced is a return draining, not an unanswered claim. Such an uncounted lapse
-    leaves the wait unmarked, so it still counts if the chain later stops short within the lag cap or the wait ends
-    unfilled (`a_wait_that_drains_far_below_then_stops_short_counts_a_halving`). Why: the parent
-    already passed what the chain lacks up to it, so a long wait to link that only stalls. Since admission keeps a dark
+    lag cap of the parent or no longer claimed ahead of what is held. The halving memory counts the wait as it does
+    anywhere else, once the wait itself stops holding: far below the parent only shortens how long the cap holds. A
+    return that keeps draining keeps its wait while it advances, so it isn't counted; a chain that advanced once and
+    stopped is counted about a second after its last advance (@neon-reviewer: a first form exempted any chain that had
+    advanced since it was first seen far below, so an author could open such chains one after another, each holding
+    the leaders about 1 s, never halved; `a_wait_that_advances_once_far_below_and_stops_counts_a_halving`,
+    `fresh_chains_stopped_far_below_run_out_of_waits`, `a_wait_that_drains_far_below_then_stops_short_counts_a_halving`).
+    Why: the parent already passed what the chain lacks up to it, so a long wait to link that only stalls. Since admission keeps a dark
     author's whole backlog (section 2, v0.1.3 part 2), a member back from 60 s dark at n = 3 brought about 14,400
     entries; every leader's cap sat at its last-held stamp (about 3 s) under a parent at about 63 s, so nobody proposed
     until the wait's bound lapsed, and members 0 and 2 stood still about 30 s [V, pe-agree sim, release,

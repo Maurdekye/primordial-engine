@@ -308,7 +308,7 @@ fn a_wait_that_advances_once_far_below_and_stops_counts_a_halving() {
 }
 
 /// @fable-reviewer's fresh-chain row: an author that opens chain after chain far below the parent, each advancing once
-/// and stopping, is halved on each, and from the sixth on its new chains get no wait at all.
+/// and stopping, is halved on each, and from the seventh on its new chains get no wait at all.
 #[test]
 fn fresh_chains_stopped_far_below_run_out_of_waits() {
     let mut s = Sim::new(3, 7);
