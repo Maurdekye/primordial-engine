@@ -1021,3 +1021,95 @@ fn after_a_whole_restore_the_next_key_is_grouped_once_enough_rests_and_the_one_a
     assert_eq!(kinds[0], (true, 0), "after the whole restore: grouped, every group afresh");
     assert!(kinds[1..].iter().all(|&(g, s)| g && s > 0), "then grouped and sharing: {kinds:?}");
 }
+
+/// A grouped keyframe at `k` resting on a whole one saved at step 0, before any step (a session's first key, whose
+/// world never stepped: Box3D's `inv_h` and `inv_dt` are still 0 there), with the live state at `k`.
+fn keyframe_on_a_step_0_base(
+    live: &mut PhysicsWorld,
+    k: u64,
+) -> (Keyframe, pe_physics::Transfer, pe_physics::CheckHash) {
+    let (base, _) = live.save_keyframe(None, 0.0).unwrap();
+    assert!(matches!(base, Keyframe::Whole { step: 0, .. }), "no prev: whole, at step 0");
+    for f in 0..k {
+        frame(live, f);
+    }
+    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
+    assert!(matches!(kf, Keyframe::Grouped(_)), "on a base: grouped");
+    (kf, live.save_transfer().unwrap(), live.check_hash().unwrap())
+}
+
+/// @neon-reviewer's High on L4: a grouped keyframe records the world's `inv_h` and `inv_dt` as they were at its step,
+/// which the id-free hash holds. A copy seeded from one resting on a step-0 base (a re-run's seed) is the live state
+/// at K by the hash, not the base's step-0 values with K's bodies.
+#[test]
+fn a_copy_seeded_from_a_grouped_keyframe_on_a_step_0_base_is_the_state_at_k() {
+    const K: u64 = 120;
+    let mut live = scene();
+    let (kf, whole, check) = keyframe_on_a_step_0_base(&mut live, K);
+    let mut copy = PhysicsWorld::from_keyframe_with(PhysicsConfig::engine(), &kf, &live.registry_snapshot()).unwrap();
+    steps_as(&mut copy, &whole, &check, K);
+}
+
+/// The same through a rollback past a static edit, which restores the step-0 base first.
+#[test]
+fn a_rollback_past_a_static_edit_to_a_grouped_keyframe_on_a_step_0_base_is_the_state_at_k() {
+    const K: u64 = 120;
+    let mut live = scene();
+    let (kf, whole, check) = keyframe_on_a_step_0_base(&mut live, K);
+    for f in K..K + 20 {
+        if f == K + 5 {
+            let shape = ShapeDesc::new(Geometry::Box { half_extents: [1.0, 1.0, 0.2] });
+            let wall = BodyDesc::new(BodyKind::Static, [0.0, 1.0, 12.0]).with_shape(shape);
+            live.add_body(ObjectId::from_u128(9300), &wall).unwrap();
+        }
+        frame(&mut live, f);
+    }
+    live.restore_keyframe(&kf).expect("through its base");
+    steps_as(&mut live, &whole, &check, K);
+}
+
+/// A restore in place after the sim rate changed (a rate change in force from a frame after K): the world's `inv_h`
+/// and `inv_dt` go back to K's with its bodies, by reassembly and by a restore of every group.
+#[test]
+fn a_restore_in_place_across_a_rate_change_is_the_state_at_k() {
+    const K: u64 = 300;
+    for every_group in [false, true] {
+        let mut live = scene();
+        let (_, kf, _, _) = based_keyframe_at(&mut live, K);
+        let at_k = live.physics_hash().unwrap();
+        for f in K..K + 20 {
+            stir(&mut live, f);
+            live.step(DT / 2.0).unwrap();
+        }
+        let Keyframe::Grouped(g) = &kf else { unreachable!() };
+        if every_group {
+            let leasts: Vec<ObjectId> = g.groups.keys().copied().collect();
+            live.restore_groups(g, &leasts).unwrap();
+        } else {
+            live.reassemble(g).unwrap();
+        }
+        assert_eq!(live.physics_hash().unwrap(), at_k, "every group {every_group}: the state at K");
+    }
+}
+
+/// A keyframe saved before any step since a static was added is whole, base or not: its statics still carry the
+/// broad phase's moved marks, which a grouped one couldn't restore ([`GroupedImage::statics_settled`]). After a step,
+/// on the same base, it is grouped.
+#[test]
+fn a_keyframe_before_any_step_since_a_static_was_added_is_whole() {
+    let mut live = scene();
+    let (base, _) = live.save_keyframe(None, 0.0).unwrap();
+    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
+    assert!(matches!(kf, Keyframe::Whole { step: 0, .. }), "no step yet: whole");
+    frame(&mut live, 0);
+    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
+    let Keyframe::Grouped(g) = &kf else { panic!("a step since: grouped") };
+    assert!(g.statics_settled);
+    let shape = ShapeDesc::new(Geometry::Box { half_extents: [1.0, 1.0, 0.2] });
+    live.add_body(ObjectId::from_u128(9300), &BodyDesc::new(BodyKind::Static, [0.0, 1.0, 12.0]).with_shape(shape))
+        .unwrap();
+    let (base, _) = live.save_keyframe(Some(&kf), 0.0).unwrap();
+    assert!(matches!(base, Keyframe::Whole { .. }), "a new statics generation: whole");
+    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
+    assert!(matches!(kf, Keyframe::Whole { .. }), "the added static's mark is still set: whole");
+}
