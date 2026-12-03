@@ -228,10 +228,10 @@ fn unanswered_waits_halve_and_a_filled_one_restores() {
     s.assert_same_final_log();
 }
 
-/// @fable-reviewer's row on the far-below rule (v0.1.3): a wait that lapses far below the parent while its chain
-/// advances counts no halving then, but it still counts one if the chain later comes within the lag cap and stops short
-/// of the claim. Red before: the far-below lapse marked the wait lapsed, so neither later check could count it, and an
-/// author could repeat such waits without ever being halved.
+/// @fable-reviewer's row on the far-below rule (v0.1.3): a wait whose chain keeps draining far below the parent counts
+/// no halving when the cap's 1 s there runs out, but it counts one if the chain later comes within the lag cap and
+/// stops short of the claim. Red before (on the first form): the far-below lapse marked the wait lapsed, so nothing
+/// could count it later.
 #[test]
 fn a_wait_that_drains_far_below_then_stops_short_counts_a_halving() {
     let mut s = Sim::new(3, 7);
@@ -241,38 +241,114 @@ fn a_wait_that_drains_far_below_then_stops_short_counts_a_halving() {
     let nonce = s.keys.nonce(1, 20);
     let chain = ChainId::new(LineId::origin(), author, nonce);
     let p = present(&s);
-    // Seqs 1-3 stamped 4 s back (far below any parent now), 4-40 a second ahead; 31-39 are never sent.
+    // Seqs 1-10 stamped 4 s back (far below any parent now), 11-40 a second ahead; 31-39 are never sent.
     let mut es = Vec::new();
     let mut prev = None;
     for seq in 1..=40u64 {
-        let stamp = if seq <= 3 { Frame(p.0 - 240) } else { Frame(p.0 + 60) };
+        let stamp = if seq <= 10 { Frame(p.0 - 240) } else { Frame(p.0 + 60) };
         let e = b.sign(entry(&s, 1, chain, nonce, seq, prev, stamp));
         prev = Some(e.id());
         es.push(e);
     }
-    let last = es.pop().unwrap();
-    let rest: Vec<SignedEntry> = es.drain(3..).collect();
-    let third = es.pop().unwrap();
-    push(&mut s, 1, es);
+    let by_seq = |seq: u64| es[seq as usize - 1].clone();
+    push(&mut s, 1, vec![by_seq(1), by_seq(2)]);
     s.run(s.now / MS + 200);
     // The claim to seq 40, seen beyond the hole: a wait begins, far below the parent.
-    push(&mut s, 1, vec![last]);
-    s.run(s.now / MS + 200);
-    // The chain advances once, still far below, and the wait lapses there after its 1 s: a return draining, uncounted.
-    push(&mut s, 1, vec![third]);
-    s.run(s.now / MS + 1_300);
+    push(&mut s, 1, vec![by_seq(40)]);
+    // The chain drains far below, an entry every 150 ms, past the cap's 1 s there: a return, uncounted.
+    for seq in 3..=10 {
+        s.run(s.now / MS + 150);
+        push(&mut s, 1, vec![by_seq(seq)]);
+    }
+    s.run(s.now / MS + 100);
     for i in [0, 2] {
         assert_eq!(s.nodes[i].wait_halvings(&author), 0, "member {i}: a draining chain far below counted a halving");
     }
-    // Seqs 4-30 bring the chain within the lag cap; it stops short of the claim, and the wait lapses unanswered.
-    let (sent, _never): (Vec<SignedEntry>, Vec<SignedEntry>) = rest.into_iter().partition(|e| e.entry.seq <= 30);
-    push(&mut s, 1, sent);
+    // Seqs 11-30 bring the chain within the lag cap; it stops short of the claim, and the wait lapses unanswered.
+    push(&mut s, 1, (11..=30).map(by_seq).collect());
     s.run(s.now / MS + 3_000);
     for i in [0, 2] {
         assert_eq!(s.nodes[i].wait_halvings(&author), 1, "member {i}: the wait that stopped short wasn't counted");
     }
     s.assert_same_final_log();
 }
+
+/// @neon-reviewer's row on the far-below rule: a claim far below the parent whose chain advances once and then stops,
+/// never coming within the lag cap, counts a halving once its wait stops holding. Red before: the far-below lapse
+/// counted nothing for a chain that had advanced, and nothing counted it later, so a hostile author could open such
+/// chains one after another and hold every leader's cuts back about 1 s each, never halved.
+#[test]
+fn a_wait_that_advances_once_far_below_and_stops_counts_a_halving() {
+    let mut s = Sim::new(3, 7);
+    s.run(6_000);
+    let b = EntryBuilder::new(&s.keys, 1);
+    let author = s.keys.key(1);
+    let nonce = s.keys.nonce(1, 21);
+    let chain = ChainId::new(LineId::origin(), author, nonce);
+    let p = present(&s);
+    // Seqs 1-3 stamped 4 s back, seq 4 at the present; seq 3 is never sent.
+    let mut es = Vec::new();
+    let mut prev = None;
+    for seq in 1..=4u64 {
+        let stamp = if seq <= 3 { Frame(p.0 - 240) } else { p };
+        let e = b.sign(entry(&s, 1, chain, nonce, seq, prev, stamp));
+        prev = Some(e.id());
+        es.push(e);
+    }
+    push(&mut s, 1, vec![es[0].clone()]);
+    s.run(s.now / MS + 200);
+    push(&mut s, 1, vec![es[3].clone()]);
+    s.run(s.now / MS + 100);
+    push(&mut s, 1, vec![es[1].clone()]);
+    s.run(s.now / MS + 3_000);
+    for i in [0, 2] {
+        assert_eq!(s.nodes[i].wait_halvings(&author), 1, "member {i}: a chain stopped far below wasn't counted");
+    }
+    s.assert_same_final_log();
+}
+
+/// @fable-reviewer's fresh-chain row: an author that opens chain after chain far below the parent, each advancing once
+/// and stopping, is halved on each, and from the sixth on its new chains get no wait at all.
+#[test]
+fn fresh_chains_stopped_far_below_run_out_of_waits() {
+    let mut s = Sim::new(3, 7);
+    s.run(6_000);
+    let b = EntryBuilder::new(&s.keys, 1);
+    let author = s.keys.key(1);
+    for k in 0..7u32 {
+        let nonce = s.keys.nonce(1, 30 + k);
+        let chain = ChainId::new(LineId::origin(), author, nonce);
+        let p = present(&s);
+        let mut es = Vec::new();
+        let mut prev = None;
+        for seq in 1..=4u64 {
+            let stamp = if seq <= 3 { Frame(p.0 - 240) } else { p };
+            let e = b.sign(entry(&s, 1, chain, nonce, seq, prev, stamp));
+            prev = Some(e.id());
+            es.push(e);
+        }
+        push(&mut s, 1, vec![es[0].clone()]);
+        s.run(s.now / MS + 200);
+        push(&mut s, 1, vec![es[3].clone()]);
+        s.run(s.now / MS + 50);
+        push(&mut s, 1, vec![es[1].clone()]);
+        s.run(s.now / MS + 50);
+        let key = pe_log::ChainKey { author, chain };
+        for i in [0, 2] {
+            let waited = s.nodes[i].cap_holds_for_test(key);
+            assert_eq!(waited, k < MAX_HALVINGS_FOR_TEST, "member {i}, chain {k}: waited {waited}");
+        }
+        s.run(s.now / MS + 3_000);
+        for i in [0, 2] {
+            let want = (k + 1).min(MAX_HALVINGS_FOR_TEST);
+            assert_eq!(s.nodes[i].wait_halvings(&author), want, "member {i}: halvings after chain {k}");
+        }
+    }
+    s.assert_same_final_log();
+}
+
+/// The halving memory's limit (node.rs `MAX_HALVINGS`).
+const MAX_HALVINGS_FOR_TEST: u32 = 6;
 
 /// The world's clock at 60 Hz until host time `t0`, then 120 Hz, frames continuous across the change. Each phase ticks
 /// through [`At`], which reads the phase's rate.
