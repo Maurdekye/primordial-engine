@@ -2639,6 +2639,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun.is_none() && self.rerun_pending.is_none() && self.rerun_followup.is_none()
     }
 
+    /// While a job runs: the first frame it hasn't been fed (it has read every frame below it), and the follow-up
+    /// queued, if any. Tests check the cap's invariant with it: what the job has read is at or below the live frame,
+    /// or a follow-up at or below the live frame will re-run it.
+    pub fn rerun_reads(&self) -> Option<(Frame, Option<Frame>)> {
+        self.rerun.as_ref().map(|_| (self.rerun_fed, self.rerun_followup))
+    }
+
     /// The running job's frame, if one runs.
     pub fn rerun_frame(&self) -> Option<Frame> {
         self.rerun.as_ref().map(|j| j.frame())

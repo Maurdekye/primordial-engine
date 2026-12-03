@@ -1830,6 +1830,54 @@ fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() 
     assert_eq!(live.faults(), faults);
 }
 
+/// The cap kept at a roll-back (@fable-reviewer's finding on the cap): the job reads no frame the live line hasn't
+/// stepped, but a roll-back with no reported change moves the live frame back below what it has read (a final cut that
+/// differs from the live line re-bases it on the floor; a preview's end and late modules replay too). The driver then
+/// withholds the changes at or past the lowered frame that the copy needs. Here a job runs with its copy past 256, and
+/// a final cut at 256 that leaves out the push the live line stepped at 252 re-bases the live line to 256: straight
+/// after, what the job has read must be at or below the live frame, or a follow-up at or below it must be queued.
+#[test]
+fn a_roll_back_below_what_the_job_has_read_keeps_the_cap() {
+    const C: u64 = 256;
+    // Member 3's entries from 60 on are the backlog, so a cut proposed before it came holds a prefix of its chain.
+    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 240, Some(0), None);
+    // The cut at 256 as proposed before the backlog came (its set below the floor is the live line's), leaving out
+    // member 1's push at 252: its chain's head goes back one entry.
+    let mut cut = cut_at(&s, 1000, C);
+    let left_out = s.entries[&Frame(252)][0].clone();
+    let i = cut.heads.iter().position(|h| h.chain == left_out.entry.chain).expect("its chain");
+    let before = s.entries.range(..Frame(252)).flat_map(|(_, es)| es).filter(|e| e.entry.chain == left_out.entry.chain);
+    match before.max_by_key(|e| e.entry.seq) {
+        Some(e) => {
+            cut.heads[i] = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() }
+        }
+        None => {
+            cut.heads.remove(i);
+        }
+    }
+    for e in backlog {
+        s.add(e);
+    }
+    let mut present = 240;
+    while live.rerun_frame().is_none_or(|f| f.0 <= C + 2) && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let (fed, _) = live.rerun_reads().expect("the job runs, its copy past 256");
+    assert!(fed.0 > C && live.frame().0 > C, "read past the cut: fed {fed:?}, live {:?}", live.frame());
+    let root = live.root_at_cut(&cut, &mut s).expect("the cut's root, re-stepped from the live line");
+    assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    assert_eq!(live.frame(), Frame(C), "re-based on the floor");
+    let (fed, followup) = live.rerun_reads().expect("the job runs on");
+    assert!(
+        fed <= live.frame() || followup.is_some_and(|f| f <= live.frame()),
+        "the job read up to {fed:?} with the live line at {:?} and no follow-up below it ({followup:?})",
+        live.frame()
+    );
+}
+
 /// P5 at the cap (@engine-architect, @fable-reviewer; ruled by @coordinator-opus): a live line that steps 2 frames an
 /// advance while the present moves 3 trails the present further each advance, and the job, capped at the live frame
 /// (here it never parks for a swap), sits within a grid step of it. Its gap to the real present grows, but it can go
