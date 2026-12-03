@@ -661,6 +661,14 @@ pub struct Node {
     offer_pushed: BTreeMap<PackageId, i64>,
     /// Votes cast again on a pinned re-proposal.
     recasts: u64,
+    /// Proposals whose frame the cut floor raised above the lagged one ([`plan_cut`]).
+    floored: u64,
+    /// Views spared that the lag alone also stopped (the old rule neither proposed nor spared them), and the last.
+    floor_spared: u64,
+    floor_spared_view: u64,
+    /// Per author, its entries made final by a cut after an earlier final cut had passed their stamp (each one a
+    /// change below every replica's floor: a late re-run).
+    late_finals: BTreeMap<MemberKey, u64>,
     /// Per author: the rate budget's tokens (thousandths of an entry) and when they were last topped up, and how many
     /// of its entries are held beyond the final cut.
     budget: BTreeMap<MemberKey, (u64, HostTime)>,
@@ -670,6 +678,9 @@ pub struct Node {
     /// The largest lateness sampled at each arrival frame over the last LATENESS_WINDOW_S, oldest first: one pair
     /// per frame, so at most the window's frames however many members send (`Node::cut_lag_frames`).
     late_window: std::collections::VecDeque<(Frame, u64)>,
+    /// The same samples per author (its last LATENESS_SAMPLES and its LATENESS_WINDOW_S window), for the quorum lag
+    /// that bounds the cut floor ([`Node::quorum_lag_frames`]).
+    author_late: BTreeMap<MemberKey, LateSamples>,
     /// The same samples per chain, signed (negative when an entry arrived before its stamp), with each entry's seq:
     /// the last CHAIN_LATENESS_SAMPLES of each other member's chain, which this member's votes and timeouts report
     /// (stamp-ahead, agreement.md 3).
@@ -1503,10 +1514,15 @@ impl Node {
             own_in_log: std::collections::BTreeSet::new(),
             offer_pushed: BTreeMap::new(),
             recasts: 0,
+            floored: 0,
+            floor_spared: 0,
+            floor_spared_view: 0,
+            late_finals: BTreeMap::new(),
             budget: BTreeMap::new(),
             pending_by_author: BTreeMap::new(),
             lateness: std::collections::VecDeque::new(),
             late_window: std::collections::VecDeque::new(),
+            author_late: BTreeMap::new(),
             chain_lateness: BTreeMap::new(),
             lateness_dirty: false,
             lateness_counts: BTreeMap::new(),
@@ -1606,9 +1622,34 @@ impl Node {
         (s * self.rate_hz as f64).ceil().max(0.0) as u64
     }
 
+    /// How many of this member's proposals the cut floor raised above the lagged frame ([`plan_cut`]).
+    pub fn floored(&self) -> u64 {
+        self.floored
+    }
+
+    /// How many views this member spared for a cap that its lag alone also stopped (spared since the cut floor; before
+    /// it, such a view was neither proposed nor spared).
+    pub fn floor_spared(&self) -> u64 {
+        self.floor_spared
+    }
+
+    /// How many of `author`'s entries became final below an earlier final cut's frame (late, applied by re-run).
+    pub fn late_finals(&self, author: &MemberKey) -> u64 {
+        self.late_finals.get(author).copied().unwrap_or(0)
+    }
+
     /// How far behind its present this member, as leader, names a cut's frame.
     pub fn cut_lag_frames(&self) -> u64 {
-        if self.lateness.len() < LATENESS_MIN {
+        self.lag_from(&self.lateness, &self.late_window)
+    }
+
+    /// The lag from one set of samples ([`Node::cut_lag_frames`]'s rule): `cut_lag_s` until there are LATENESS_MIN.
+    fn lag_from(
+        &self,
+        lateness: &std::collections::VecDeque<u64>,
+        late_window: &std::collections::VecDeque<(Frame, u64)>,
+    ) -> u64 {
+        if lateness.len() < LATENESS_MIN {
             return self.frames(self.cfg.cut_lag_s);
         }
         // The larger of the 95th percentile of the kept samples and the largest lateness sampled over the last
@@ -1616,24 +1657,43 @@ impl Node {
         // (input delay 0 by default, app.md 3.2) every entry arrives late by its whole delay: once a spike's first late
         // entry arrives, the cuts stay back for the window, however many members send. Never lower than the 95th
         // percentile alone, which also remembers a jittery link across a pause.
-        let mut v: Vec<u64> = self.lateness.iter().copied().collect();
+        let mut v: Vec<u64> = lateness.iter().copied().collect();
         v.sort_unstable();
         let p95 = v[(v.len() * 95 / 100).min(v.len() - 1)];
         let window = self.frames(LATENESS_WINDOW_S);
         let recent = self
             .present
             .map(|now| {
-                self.late_window
-                    .iter()
-                    .filter(|w| w.0.0.saturating_add(window) >= now.0)
-                    .map(|w| w.1)
-                    .max()
-                    .unwrap_or(0)
+                late_window.iter().filter(|w| w.0.0.saturating_add(window) >= now.0).map(|w| w.1).max().unwrap_or(0)
             })
             .unwrap_or(0);
         let p = p95.max(recent);
         let lag = p + self.frames(self.cfg.cut_lag_margin_s);
         lag.clamp(self.frames(self.cfg.cut_lag_floor_s), self.frames(self.cfg.cut_lag_cap_s))
+    }
+
+    /// The quorum lag (v0.1.3, bounding the cut floor): each other voter's lag from its own entries' lateness, by
+    /// [`Node::cut_lag_frames`]'s rule, and the q-1-th smallest of them, so that with this member's own entries a quorum
+    /// of authors' entries is in by then. One author's stale stamps move [`Node::cut_lag_frames`] but not this; at n = 2
+    /// it is the other member's lag, the same as `cut_lag_frames`, so the floor never moves a cut there.
+    pub fn quorum_lag_frames(&self) -> u64 {
+        let q = self.core.quorum();
+        let empty: LateSamples = (std::collections::VecDeque::new(), std::collections::VecDeque::new());
+        let mut lags: Vec<u64> = self
+            .cfg
+            .members
+            .iter()
+            .filter(|m| **m != self.me && !self.cfg.non_voters.contains(m))
+            .map(|m| {
+                let (samples, win) = self.author_late.get(m).unwrap_or(&empty);
+                self.lag_from(samples, win)
+            })
+            .collect();
+        lags.sort_unstable();
+        match q.checked_sub(2) {
+            Some(i) => lags.get(i).copied().unwrap_or_else(|| self.cut_lag_frames()),
+            None => self.frames(self.cfg.cut_lag_floor_s),
+        }
     }
 
     fn tolerance_frames(&self) -> u64 {
@@ -2467,6 +2527,7 @@ impl Node {
         self.lateness_dirty = false;
         let members = &self.cfg.members;
         self.chain_lateness.retain(|k, _| members.contains(&k.author));
+        self.author_late.retain(|k, _| members.contains(k));
         let silent_frames = (LATENESS_SILENT_S * self.rate_hz.max(1) as f64).ceil() as u64;
         let ff = self.final_frame().0;
         let final_high = &self.final_high;
@@ -2651,6 +2712,18 @@ impl Node {
                         let window = self.frames(LATENESS_WINDOW_S);
                         while self.late_window.front().is_some_and(|w| w.0.0.saturating_add(window) < p.0) {
                             self.late_window.pop_front();
+                        }
+                        let (samples, win) = self.author_late.entry(author).or_default();
+                        if samples.len() == LATENESS_SAMPLES {
+                            samples.pop_front();
+                        }
+                        samples.push_back(late_u);
+                        match win.back_mut() {
+                            Some(last) if last.0 == p => last.1 = last.1.max(late_u),
+                            _ => win.push_back((p, late_u)),
+                        }
+                        while win.front().is_some_and(|w| w.0.0.saturating_add(window) < p.0) {
+                            win.pop_front();
                         }
                         let w = self.chain_lateness.entry(key).or_default();
                         if w.len() == CHAIN_LATENESS_SAMPLES {
@@ -2967,6 +3040,7 @@ impl Node {
                 self.final_bytes += e.entry.payload.len() + 200;
                 self.final_at.insert(e.id(), at.height);
                 if e.entry.stamp < old_ff {
+                    *self.late_finals.entry(e.entry.author).or_default() += 1;
                     let row = self.late_low.entry(at.height).or_insert((at.frame, e.entry.stamp));
                     row.1 = row.1.min(e.entry.stamp);
                 }
@@ -5863,26 +5937,43 @@ impl Agreement for Node {
                 self.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref());
             }
         } else if let (Some(lead), Some(present)) = (lead, self.present) {
-            // On the grid: the latest grid frame at or below the present less the lag, and at or below the backlog
-            // cap (the outage rule) and the progress cap (F3 S2). A cap at or below the parent's frame proposes nothing
-            // yet.
-            let k = self.cfg.cut_every(self.rate_hz);
-            let below = cap.map_or(present.0.saturating_sub(lag), |c| c.0.min(present.0.saturating_sub(lag)));
-            let frame = Frame(below / k * k);
-            let uncapped = Frame(present.0.saturating_sub(lag) / k * k);
-            if now >= lead.not_before && frame > lead.parent.frame() {
+            // On the grid: the latest grid frame at or below the present less the lag, but not below the first grid
+            // frame above the parent (the cut floor), and at or below the backlog cap (the outage rule) and the
+            // progress cap (F3 S2). A cap at or below the parent's frame proposes nothing yet ([`plan_cut`]).
+            let plan = plan_cut(
+                present,
+                lag,
+                self.frames(self.cfg.cut_lag_floor_s).max(self.quorum_lag_frames().min(lag)),
+                lead.parent.frame(),
+                self.cfg.cut_every(self.rate_hz),
+                cap,
+                // At n < 4 (t = 0) the floor defends nothing and, at n = 3, moved cuts with one lossy member for mixed
+                // results (@engine-architect's condition): only where a faulty member is in the fault model.
+                !self.core.mutated(Mutation::NoCutFloor) && self.cfg.voters().len().saturating_sub(1) / 3 >= 1,
+            );
+            if let (true, CutPlan::Propose { frame, floored }) = (now >= lead.not_before, plan) {
                 let waiting = self.merges_waiting(frame);
                 let cut = cuts::build_until(&self.log, &lead.parent.cut, frame, &self.cfg.members, &|e| {
                     !waiting.is_empty() && waiting.contains(&(ChainKey::of(e), e.entry.seq))
                 });
                 self.note_led(&cut);
-                self.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref());
-            } else if now >= lead.not_before && uncapped > lead.parent.frame() {
+                if self.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref()).is_some() && floored {
+                    self.floored += 1;
+                }
+            } else if now >= lead.not_before && plan == CutPlan::Spare {
                 // Only the cap stops a cut (coordinator: "no cut possible" isn't a failed leader): if the
                 // view times out, its timeout doesn't grow the next one. The view isn't given up at once: the backlog
                 // may arrive within it, and then this member proposes (measured: giving it up at once tripled the
                 // final frame's longest stand-still on a 1.2 s one-way link).
                 self.core.spare_view();
+                // Counted when the lag alone would also have stopped it: before the floor such a view was neither
+                // proposed nor spared (@fable-reviewer's 4b).
+                let k = self.cfg.cut_every(self.rate_hz).max(1);
+                let view = self.core.view();
+                if present.0.saturating_sub(lag) / k * k <= lead.parent.frame().0 && self.floor_spared_view != view {
+                    self.floor_spared_view = view;
+                    self.floor_spared += 1;
+                }
             }
         }
         self.recast_pinned();
@@ -6142,6 +6233,144 @@ impl Agreement for Node {
 
     fn events(&mut self) -> Vec<AgreeEvent> {
         std::mem::take(&mut self.events)
+    }
+}
+
+/// One author's lateness samples: the last LATENESS_SAMPLES, and the largest per arrival frame over LATENESS_WINDOW_S.
+type LateSamples = (std::collections::VecDeque<u64>, std::collections::VecDeque<(Frame, u64)>);
+
+/// What a leader does with its view on the grid ([`plan_cut`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CutPlan {
+    /// Propose a cut at `frame`; `floored` when the cut floor raised it above the lagged frame.
+    Propose { frame: Frame, floored: bool },
+    /// Only a cap stops the cut: the view's timeout, if it comes, doesn't grow the next one.
+    Spare,
+    /// No cut above the parent yet, and no cap to blame: wait within the view.
+    Wait,
+}
+
+/// A leader's cut on the grid (`k` frames), on a parent at `parent`, at `present` with lag `lag`, under `cap` (the lower
+/// of the backlog and progress caps). `floor_lag` (frames) is how far behind the present the floor stays: the floor
+/// lag, or the quorum lag where that is more ([`Node::quorum_lag_frames`]).
+///
+/// The target is the present less the lag, on the grid. The lag follows how late entries reach this member, and one
+/// author's entries move it, so a member fed stale stamps by one author, or on a slow link, led views with no target
+/// above a low-lag leader's parent; its view timed out, and at n = 4 such views alternated with certified ones, so the
+/// two-chain rule committed nothing for up to 50 s [V, pe-agree-one-hostile-member-at-n-4-can-stall-the]. So the
+/// target is never below the first grid frame above the parent (the cut floor, v0.1.3), as long as that is at least
+/// `floor_lag` behind the present; until it is, the leader waits. With the quorum lag in `floor_lag`, the floor only
+/// overrides the lag that a minority of authors set: at n = 2 the floor never applies (two members on lossy links
+/// finalized later with it [V, pe-app's lossy rows]), and under one author's stale stamps it does. Entries stamped
+/// between the parent and the floor that haven't arrived go into a later cut. The caps apply after the floor: a cap at
+/// or below the parent proposes nothing and spares the view, as before (the outage rule's backlog cap, 10c8cd1ea; F3
+/// S2).
+pub(crate) fn plan_cut(
+    present: Frame,
+    lag: u64,
+    floor_lag: u64,
+    parent: Frame,
+    k: u64,
+    cap: Option<Frame>,
+    floor_on: bool,
+) -> CutPlan {
+    let k = k.max(1);
+    let lagged = present.0.saturating_sub(lag) / k * k;
+    let above = (parent.0 / k + 1) * k;
+    let (target, floored) = if lagged > parent.0 || !floor_on {
+        (lagged, false)
+    } else if above <= present.0.saturating_sub(floor_lag) {
+        (above, true)
+    } else {
+        (lagged, false)
+    };
+    let frame = cap.map_or(target, |c| c.0.min(target)) / k * k;
+    if frame > parent.0 {
+        CutPlan::Propose { frame: Frame(frame), floored: floored && frame == target }
+    } else if target > parent.0 {
+        CutPlan::Spare
+    } else {
+        CutPlan::Wait
+    }
+}
+
+#[cfg(test)]
+mod cut_floor_tests {
+    use super::{CutPlan, Frame, plan_cut};
+
+    // 60 Hz: the cut grid is 6 frames, the floor lag 3. A low-lag leader's parent at 438; this leader's lag is the 1 s
+    // cap (60), so its lagged target, (present - 60) on the grid, is below the parent (@engine-architect's rows a-d).
+    const K: u64 = 6;
+    const FLOOR: u64 = 3;
+    const PARENT: Frame = Frame(438);
+
+    #[test]
+    fn a_lagged_target_below_the_parent_proposes_the_first_grid_frame_above_it() {
+        // (a) caps above the floor, the floor reachable: the floor, marked floored.
+        for cap in [None, Some(Frame(450)), Some(Frame(1_000))] {
+            assert_eq!(
+                plan_cut(Frame(450), 60, FLOOR, PARENT, K, cap, true),
+                CutPlan::Propose { frame: Frame(444), floored: true },
+                "cap {cap:?}"
+            );
+        }
+        // A lag that leaves the target above the parent is unchanged by the floor.
+        assert_eq!(
+            plan_cut(Frame(460), 4, FLOOR, PARENT, K, None, true),
+            CutPlan::Propose { frame: Frame(456), floored: false }
+        );
+        // The floor off (the mutation, and the rule before v0.1.3): the view waits and times out.
+        assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, None, false), CutPlan::Wait);
+        // A quorum lag as high as the lag (n = 2, or most authors late): the floor stays that far back, so no floor.
+        assert_eq!(plan_cut(Frame(450), 60, 60, PARENT, K, None, true), CutPlan::Wait);
+        // A quorum lag between: the floor once it is that far behind the present.
+        assert_eq!(plan_cut(Frame(450), 60, 10, PARENT, K, None, true), CutPlan::Wait);
+        assert_eq!(
+            plan_cut(Frame(454), 60, 10, PARENT, K, None, true),
+            CutPlan::Propose { frame: Frame(444), floored: true }
+        );
+    }
+
+    #[test]
+    fn a_cap_at_or_below_the_parent_still_proposes_nothing_and_spares_the_view() {
+        // (b) the backlog cap and (c) the progress cap reach `plan_cut` as their lower one; either at or below the
+        // parent proposes nothing and spares the view, as before the floor (10c8cd1ea; F3 S2). The floor never lifts
+        // a cut above a cap.
+        for cap in [Frame(438), Frame(400), Frame(0)] {
+            assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, Some(cap), true), CutPlan::Spare, "cap {cap:?}");
+        }
+        // A cap between the parent and the floor rounds down to the grid: at most the parent, so spared too.
+        assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, Some(Frame(443)), true), CutPlan::Spare);
+        // The lower of the two caps binds (here the progress cap below, the backlog cap above).
+        let (backlog, progress) = (Frame(1_000), Frame(438));
+        assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, Some(backlog.min(progress)), true), CutPlan::Spare);
+    }
+
+    #[test]
+    fn a_floor_not_yet_reachable_waits_one_grid_step_well_inside_the_view() {
+        // (d) present - floor lag below the floor: no proposal and no spare; a grid step later, the floor.
+        assert_eq!(plan_cut(Frame(446), 60, FLOOR, PARENT, K, None, true), CutPlan::Wait);
+        assert_eq!(
+            plan_cut(Frame(447), 60, FLOOR, PARENT, K, None, true),
+            CutPlan::Propose { frame: Frame(444), floored: true }
+        );
+        // With the floor lag alone, the longest such wait is a grid step plus the floor lag from the parent's frame,
+        // well inside the shortest view timeout (the cadence plus the minimum timeout) at every rate, as below. With a
+        // quorum lag above the floor lag (`floor_lag` is the larger), it is a grid step plus the quorum lag: near the
+        // lag cap that can pass the view's timeout, and the view times out as it did before the floor, no worse
+        // (@engine-architect's Low).
+        let t = crate::core::Timing::default();
+        for rate in [60u32, 72, 90, 120] {
+            let line = pe_seams::LineId::origin();
+            let genesis = pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line, height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            };
+            let c = super::NodeConfig::new(line, Vec::new(), genesis);
+            let frames = c.cut_every(rate) + (c.cut_lag_floor_s * f64::from(rate)).ceil() as u64;
+            let wait_ns = frames as i64 * 1_000_000_000 / i64::from(rate);
+            assert!(wait_ns * 2 < t.cadence_ns + t.min_timeout_ns, "{rate} Hz: {wait_ns} ns");
+        }
     }
 }
 

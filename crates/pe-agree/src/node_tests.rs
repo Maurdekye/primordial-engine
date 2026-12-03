@@ -114,6 +114,12 @@ struct Sim {
     link_down: Option<(usize, usize, i64, i64)>,
     /// (from, to, extra ms, jitter ms): one direction of one link is slower by extra plus up to jitter ms.
     slow_link: Option<(usize, usize, i64, i64)>,
+    /// More slow directions, as `slow_link`.
+    slow_links: Vec<(usize, usize, i64, i64)>,
+    /// A joiner whose messages a member still in the old epoch may refuse as no member's ("not a member"): counted in
+    /// `early_refused`, not asserted against.
+    early_joiner: Option<usize>,
+    early_refused: u64,
     /// More links down, as `link_down` (scale fix 5.1's dead-link gates: both directions of a pair).
     links_down: Vec<(usize, usize, i64, i64)>,
     /// (member, per mille): each message to or from it is lost with this chance (no_relay.rs's lossy member).
@@ -287,6 +293,9 @@ impl Sim {
             down_from: vec![i64::MAX; n as usize],
             link_down: None,
             slow_link: None,
+            slow_links: Vec::new(),
+            early_joiner: None,
+            early_refused: 0,
             links_down: Vec::new(),
             loss: None,
             arrivals: None,
@@ -476,6 +485,11 @@ impl Sim {
                 && j == y
             {
                 at += (extra + self.rng.range(0, jitter)) * MS;
+            }
+            for (x, y, extra, jitter) in self.slow_links.clone() {
+                if i == x && j == y {
+                    at += (extra + self.rng.range(0, jitter)) * MS;
+                }
             }
             if let Some((k, rate)) = self.downlink
                 && j == k
@@ -873,8 +887,19 @@ impl Sim {
                     let fin = self.nodes[to].final_cut().map_or(0, |c| c.cut.at.frame.0);
                     log.push((to, present.saturating_sub(fin), lane, ns));
                 }
-                if let Some(h) = self.hostile.as_mut().filter(|h| h.who == from && r.is_err()) {
+                // A message an honest member relayed for the hostile member (scale fix 5.1's bridge) is charged to the
+                // relayer by design ("a relay can't get its origin blamed"), but it is the hostile member's bytes.
+                let relayed_hostile = r.is_err()
+                    && self.hostile.as_ref().is_some_and(|h| {
+                        matches!(crate::codec::decode(&bytes), Ok(crate::codec::Wire::Relayed { origin, .. })
+                            if origin == self.keys.key(h.who))
+                    });
+                let early_joiner = self.early_joiner == Some(from)
+                    && r.as_ref().is_err_and(|f| f.kind == pe_seams::agree::FaultKind::NotMember);
+                if let Some(h) = self.hostile.as_mut().filter(|h| (h.who == from || relayed_hostile) && r.is_err()) {
                     h.refused += 1;
+                } else if early_joiner {
+                    self.early_refused += 1;
                 } else if self.flooder.is_some() && r.is_err() {
                     self.refused += 1;
                 } else {
@@ -3434,6 +3459,29 @@ fn a_slow_link_above_the_lag_cap_still_finalizes() {
             }
             assert!(worst <= 8_000, "the final frame stood still {worst} ms");
         }
+    }
+}
+
+#[test]
+fn below_four_members_the_cut_floor_never_moves_a_cut() {
+    // v0.1.3's cut floor reaches only as far as the quorum lag ([`Node::quorum_lag_frames`]); at n = 2 that is the other
+    // member's lag, the same as the lag itself, so no cut is floored. Before that bound, two members on lossy links took
+    // the floor, 282 times over pe-app's two lossy rows, and finalized later: p95 trail 3.0 -> 3.5 s at 10 % loss,
+    // 9.5 -> 14.2 s over 120 s [V].
+    let (slow, _) = slow_link_run(1_200, 0, 103);
+    let mut lossy = Sim::new(2, 105);
+    lossy.per_frame = vec![Some((2, 0)); 2];
+    lossy.loss = Some((1, 100));
+    lossy.run(30_000);
+    // n = 3 (t = 0): the floor is off. With one lossy member it moved cuts 6-64 times a member in a minute, for mixed
+    // results (longest stand-still 0.5/1.1/1.3 s against 1.2/2.1/0.8 s off) [V], and defends nothing there.
+    let mut three = Sim::new(3, 1);
+    three.per_frame = vec![Some((2, 0)); 3];
+    three.loss = Some((2, 100));
+    three.run(30_000);
+    for (what, s) in [("slow link", &slow), ("lossy member", &lossy), ("n = 3, lossy member", &three)] {
+        let floored: Vec<u64> = s.nodes.iter().map(|n| n.floored()).collect();
+        assert!(floored.iter().all(|&f| f == 0), "{what}: floored proposals {floored:?}");
     }
 }
 

@@ -35,6 +35,9 @@ pub(super) struct Hostile {
     pub(super) crafted: usize,
     /// Which attacks it makes (diagnosis): bits 0-6 the crafted kinds, bit 7 altering its own messages.
     pub(super) kinds: u32,
+    /// The targeted lateness attack, instead of the rest: every `.2` ms it signs one entry of its own stamped `.1`
+    /// frames before the present and sends it to the members in `.0` only.
+    pub(super) late_to: Option<(Vec<usize>, u64, i64)>,
 }
 
 impl Hostile {
@@ -50,6 +53,7 @@ impl Hostile {
             altered: 0,
             crafted: 0,
             kinds: u32::MAX,
+            late_to: None,
         }
     }
 }
@@ -447,6 +451,17 @@ impl Sim {
             self.hostile = Some(h);
             return Vec::new();
         }
+        if let Some((_, back, every_ms)) = h.late_to.clone() {
+            if self.now - h.last_craft < every_ms * MS {
+                self.hostile = Some(h);
+                return Vec::new();
+            }
+            h.last_craft = self.now;
+            let e = h.builder.next(Class::Input, Frame(present.saturating_sub(back)), Bytes::from_static(b"late"));
+            h.crafted += 1;
+            self.hostile = Some(h);
+            return vec![e];
+        }
         h.last_craft = self.now;
         let mut out = Vec::new();
         let kind = self.rng.next() % 7;
@@ -521,7 +536,8 @@ impl Sim {
             let crafted = self.craft(i);
             if !crafted.is_empty() {
                 let bytes = Bytes::from(encode(&Wire::Entries(crafted)));
-                for j in (0..self.nodes.len()).filter(|&j| j != i) {
+                let only = self.hostile.as_ref().and_then(|h| h.late_to.as_ref().map(|t| t.0.clone()));
+                for j in (0..self.nodes.len()).filter(|&j| j != i && only.as_ref().is_none_or(|t| t.contains(&j))) {
                     v.push(Outgoing { to: self.keys.key(j), lane: Lane::Action, bytes: bytes.clone() });
                 }
             }
@@ -555,10 +571,16 @@ impl Sim {
 
 /// A sim of n members where member `h` is hostile at `rate` per mille, and is not an admin.
 fn hostile_sim(n: u32, seed: u64, h: usize, rate: u64) -> Sim {
+    hostile_sim_with(n, seed, h, rate, |_| {})
+}
+
+/// [`hostile_sim`] with each member's config changed by `f` as well.
+fn hostile_sim_with(n: u32, seed: u64, h: usize, rate: u64, f: impl Fn(&mut NodeConfig)) -> Sim {
     let keys = TestKeys::new(seed, n);
     let hk = keys.key(h);
     let mut s = Sim::with(n, seed, |c| {
         c.genesis_gov = GovState::genesis(c.members.iter().map(|m| (*m, if *m == hk { 0 } else { ROLE_ADMIN })));
+        f(c);
     });
     s.drive_protocol = true;
     s.hostile = Some(Hostile::new(&s.keys, h, rate));
@@ -658,6 +680,200 @@ fn hostile_progress_over_160_seeds() {
             worst.join(" ")
         );
         println!("n {n}: (seed, final at 8 s, longest stand-still ms) {}", rows.join(" "));
+    }
+}
+
+/// What the honest members `who` show over `ms`: their lowest final frame's longest stand-still, sampled every 100 ms
+/// from 1 s on (a first final cut comes well inside it), so a stall before any final cut counts; that frame at the
+/// end; and the p50 and p95 of (present - that frame), in frames, over the same samples.
+struct Progress {
+    longest_ms: i64,
+    last: u64,
+    p50: u64,
+    p95: u64,
+    /// Each member's floored proposals at 2 s (the start: lags begin at `cut_lag_s` before samples come).
+    floored_at_2s: Vec<u64>,
+    /// The longest stand-still from 6 s on, past the start.
+    longest_after_6s: i64,
+}
+
+fn progress(s: &mut Sim, who: &[usize], ms: i64) -> Progress {
+    let (mut last, mut since, mut longest, mut behind) = (0u64, 1_000i64, 0i64, Vec::new());
+    let mut floored_at_2s = Vec::new();
+    let mut after_6s = 0i64;
+    for t in (100..=ms).step_by(100) {
+        s.run(t);
+        if t == 2_000 {
+            floored_at_2s = s.nodes.iter().map(|n| n.floored()).collect();
+        }
+        let low = who.iter().map(|&i| s.final_frame(i).0).min().unwrap();
+        if low > last {
+            last = low;
+            since = t.max(1_000);
+        } else if t > since {
+            longest = longest.max(t - since);
+            if t > 6_000 {
+                after_6s = after_6s.max(t - since.max(6_000));
+            }
+        }
+        if t >= 1_000 {
+            let present = s.clock.frame_at(HostTime(s.now)).map_or(0, |f| f.0);
+            behind.push(present.saturating_sub(low));
+        }
+    }
+    behind.sort_unstable();
+    let at = |q: usize| behind.get((behind.len() * q / 100).min(behind.len().saturating_sub(1))).copied().unwrap_or(0);
+    Progress { longest_ms: longest, last, p50: at(50), p95: at(95), floored_at_2s, longest_after_6s: after_6s }
+}
+
+/// (v0.1.3) A member's cut lag follows how late the entries it receives arrive, and one author's entries move it. A
+/// member that sends entries stamped 1.5 s back to two of the three honest members only, four times a second, held
+/// their lag at the 1 s cap while the third stayed near none. Each high-lag leader after a low-lag one then had no cut
+/// above the parent and its view timed out; at n = 4 such views alternated with certified ones, and the two-chain rule
+/// committed nothing for up to 25 s in a minute (50 s in five) [V]. The leader's cut floor (agreement.md 3): lag moves
+/// a cut back no further than the first grid frame above its parent. With no attack the floor is taken only at the start
+/// (once a member, while its lag is still `cut_lag_s` before samples come), never after 2 s, and the honest members
+/// never stand still past 0.1 s. Under the attack as here (90 frames back), never past 2 s from 6 s on; at 60-75 frames
+/// back the backlog cap holds the targets far longer, floor or no floor (agreement.md 3), which this row doesn't cover.
+/// Before that, the attacker's stale chain,
+/// claimed ahead of what the targets hold, holds their cuts at the backlog cap until its halving memory lets the chain
+/// go (agreement.md 3, the outage rule): a wait at the start, 4.4-6.5 s [V], printed and left to that rule. The halving
+/// memory lapses after `halving_keep_s` (300 s), so an attacker gets that wait again about once per `halving_keep_s` [I]
+/// (@fable-reviewer). Printed beside it
+/// (the floor's cost, @engine-architect and @fable-reviewer): floored proposals, floor-spared views, honest entries
+/// made final late, and how far finality trails the present.
+#[test]
+fn stale_stamps_to_some_members_cannot_stall_finality() {
+    let (n, h, ms) = (4u32, 2usize, 30_000i64);
+    for (attack, seeds) in [(false, vec![1u64, 90]), (true, vec![1, 3, 4, 90])] {
+        for seed in seeds {
+            let mut s = hostile_sim(n, seed, h, 0);
+            {
+                let hs = s.hostile.as_mut().unwrap();
+                hs.kinds = 0;
+                if attack {
+                    hs.late_to = Some((vec![0, 1], 90, 250));
+                }
+            }
+            let who = honest(n, h);
+            let p = progress(&mut s, &who, ms);
+            let lags: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].cut_lag_frames()).collect();
+            let floored: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].floored()).collect();
+            let spared: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].floor_spared()).collect();
+            let late: u64 = who.iter().map(|&a| s.nodes[0].late_finals(&s.keys.key(a))).sum();
+            println!(
+                "attack {attack} seed {seed}: longest stand-still {} ms ({} ms from 6 s), final {} at {ms} ms, \
+                 behind p50 {} p95 {} frames, lags {lags:?}, floored {floored:?}, floor-spared {spared:?}, honest \
+                 entries final late at member 0: {late}",
+                p.longest_ms, p.longest_after_6s, p.last, p.p50, p.p95
+            );
+            if attack {
+                assert!(lags[0] > 3 * lags[3], "seed {seed}: the attack didn't move member 0's lag: {lags:?}");
+            } else {
+                assert_eq!(floored, p.floored_at_2s, "seed {seed}: the floor taken after 2 s with no attack");
+            }
+            // Under the attack the start-up wait is the backlog cap's (the outage rule), printed above, not bounded here.
+            if !attack {
+                assert!(p.longest_ms <= 2_000, "seed {seed}: stood still {} ms", p.longest_ms);
+            }
+            assert!(p.longest_after_6s <= 2_000, "attack {attack} seed {seed}: from 6 s, {} ms", p.longest_after_6s);
+            assert!(p.last >= 60 * 27, "attack {attack} seed {seed}: final only {} at {ms} ms", p.last);
+        }
+    }
+}
+
+/// The control: with the cut floor off, the same attack stalls the honest members again.
+#[cfg(feature = "mutants")]
+#[test]
+fn with_the_cut_floor_off_stale_stamps_stall_finality() {
+    let (n, h) = (4u32, 2usize);
+    let mut worst = Vec::new();
+    for seed in [1u64, 3, 4, 90] {
+        let mut s = hostile_sim_with(n, seed, h, 0, |c| c.mutation = Some(crate::core::Mutation::NoCutFloor));
+        let hs = s.hostile.as_mut().unwrap();
+        hs.kinds = 0;
+        hs.late_to = Some((vec![0, 1], 90, 250));
+        let p = progress(&mut s, &honest(n, h), 30_000);
+        worst.push((seed, p.longest_ms));
+    }
+    println!("floor off, (seed, longest stand-still ms): {worst:?}");
+    // Row 5's before: one member slow to everyone, printed only.
+    for seed in [1u64, 2, 3] {
+        let mut s = Sim::with(n, seed, |c| c.mutation = Some(crate::core::Mutation::NoCutFloor));
+        s.slow_links = (0..3).flat_map(|i| [(3, i, 250, 50), (i, 3, 250, 50)]).collect();
+        let who: Vec<usize> = (0..n as usize).collect();
+        let p = progress(&mut s, &who, 60_000);
+        let late: Vec<u64> = (0..n as usize).map(|a| s.nodes[0].late_finals(&s.keys.key(a))).collect();
+        let lags: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].cut_lag_frames()).collect();
+        println!(
+            "floor off, slow member seed {seed}: longest stand-still {} ms, behind p50 {} p95 {}, lags {lags:?}, \
+             late by author {late:?}",
+            p.longest_ms, p.p50, p.p95
+        );
+    }
+    // The honest slow-link row's before (@fable-reviewer's red 4), printed only.
+    for seed in [1u64, 2, 3] {
+        let mut s = Sim::with(n, seed, |c| c.mutation = Some(crate::core::Mutation::NoCutFloor));
+        s.slow_links = vec![(2, 0, 900, 100), (2, 1, 900, 100)];
+        let who: Vec<usize> = (0..n as usize).collect();
+        let p = progress(&mut s, &who, 30_000);
+        let late: Vec<u64> = (0..n as usize).map(|a| s.nodes[3].late_finals(&s.keys.key(a))).collect();
+        println!(
+            "floor off, slow links seed {seed}: longest stand-still {} ms, behind p50 {} p95 {}, late by author {late:?}",
+            p.longest_ms, p.p50, p.p95
+        );
+    }
+    assert!(worst.iter().any(|&(_, ms)| ms >= 5_000), "the stall didn't come back: {worst:?}");
+}
+
+/// One member slow to everyone, both ways (@fable-reviewer's row 5; the user's mixed connections): member 3's links to
+/// and from the other three are 250-300 ms slower. Its lag is genuinely high; when it leads after a low-lag leader the
+/// floor has it name a frame just above the parent with heads its whole delay old, so the others' entries in that
+/// stretch become final late. Bounded: the stand-still; printed: floored proposals, floor-spared views, entries final
+/// late by author, how far finality trails. The floor-off figures are in the mutants control.
+#[test]
+fn a_member_slow_to_everyone_keeps_finality_moving() {
+    let n = 4u32;
+    for seed in [1u64, 2, 3] {
+        let mut s = Sim::new(n, seed);
+        s.slow_links = (0..3).flat_map(|i| [(3, i, 250, 50), (i, 3, 250, 50)]).collect();
+        let who: Vec<usize> = (0..n as usize).collect();
+        let p = progress(&mut s, &who, 60_000);
+        let lags: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].cut_lag_frames()).collect();
+        let floored: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].floored()).collect();
+        let spared: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].floor_spared()).collect();
+        let late: Vec<u64> = (0..n as usize).map(|a| s.nodes[0].late_finals(&s.keys.key(a))).collect();
+        println!(
+            "slow member seed {seed}: longest stand-still {} ms, final {}, behind p50 {} p95 {} frames, lags \
+             {lags:?}, floored {floored:?}, floor-spared {spared:?}, entries final late at member 0 by author {late:?}",
+            p.longest_ms, p.last, p.p50, p.p95
+        );
+        assert!(p.longest_ms <= 2_000, "seed {seed}: stood still {} ms", p.longest_ms);
+    }
+}
+
+/// Honest slow links into some members only (@fable-reviewer's red 4): no attacker, but member 2's links to members 0
+/// and 1 are about a second slow one way. Their lag doesn't rise [V]: member 2's entries reach them sooner by fetch
+/// (heads in votes, from member 3), and a fetched entry is no lateness sample. So honest links don't reproduce the
+/// attack's alternation here, with or without the floor; the row bounds the stand-still and prints the floor's cost
+/// (floored proposals, entries final late, how far finality trails).
+#[test]
+fn slow_links_to_some_members_cannot_stall_finality() {
+    let n = 4u32;
+    for seed in [1u64, 2, 3] {
+        let mut s = Sim::new(n, seed);
+        s.slow_links = vec![(2, 0, 900, 100), (2, 1, 900, 100)];
+        let who: Vec<usize> = (0..n as usize).collect();
+        let p = progress(&mut s, &who, 30_000);
+        let lags: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].cut_lag_frames()).collect();
+        let floored: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].floored()).collect();
+        let late: Vec<u64> = (0..n as usize).map(|a| s.nodes[3].late_finals(&s.keys.key(a))).collect();
+        println!(
+            "slow links seed {seed}: longest stand-still {} ms, final {}, behind p50 {} p95 {} frames, lags {lags:?}, \
+             floored {floored:?}, entries final late at member 3 by author {late:?}",
+            p.longest_ms, p.last, p.p50, p.p95
+        );
+        assert!(p.longest_ms <= 2_000, "seed {seed}: stood still {} ms", p.longest_ms);
     }
 }
 
