@@ -858,8 +858,11 @@ pe-replica puts the physics into it in two places, both written at each cut fram
 (`write_physics`; 3, step 10):
 - **`BodyState`, per bound body** (2.3). Its digest is pe-physics's per-body digest [V
   `crates/pe-physics/src/digest.rs`]: the body's pose bits, its velocities, its awake flag and sleep timer, and the
-  touching contacts it shares with every body of a higher object id, manifold by manifold and point by point. Each
-  pair is covered once, by its lower id.
+  touching contacts it covers, manifold by manifold and point by point. Each touching pair is covered once: by its
+  lower object id between two non-static bodies, and by the non-static body when the other is static. A static
+  body's digest covers no contacts, so it never sums the contacts of every group resting on it (re-solve step 4's
+  masked root composes groups; @engine-architect's ruling). A difference in a contact with a static body shows in
+  the non-static body's digest.
 - **`physics_global`, in the domain's node:** pe-physics's id-free physics hash (`PhysicsWorld::physics_hash`,
   re-solve step 4's L1). It covers the whole physics world's content, the hands' bodies, the grab joints and a
   contact with a body that has no object id (a grab's anchor) included, which no per-body digest covers. It names
