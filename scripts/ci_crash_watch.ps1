@@ -73,6 +73,22 @@ function Get-StackShape([string[]]$Lines) {
     '{0} frames, {1:N0} bytes deep' -f $frames, ([uint64]$hi - [uint64]$lo)
 }
 
+# When the unwinder itself faults (run 47136341870: a pe-net thread jumped to 0x7ff7`00000000, and every attempt to
+# unwind from there faulted again until the stack was gone), the crashing thread's frames are all
+# KiUserExceptionDispatcher -> RtlVirtualUnwind2, and the deepest dispatcher frame sits on the first fault's CONTEXT
+# (its EXCEPTION_RECORD follows at +0x4f0). Its Child-SP, as 0x..., or '' when the stack has no dispatcher frame.
+function Get-FirstFaultSp([string[]]$Lines) {
+    $start = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -match '^\s*#\s+Child-SP') { $start = $i; break } }
+    if ($start -lt 0) { return '' }
+    $sp = ''
+    for ($i = $start + 1; $i -lt $Lines.Count -and $Lines[$i].Trim() -ne ''; $i++) {
+        $m = [regex]::Match($Lines[$i], '^[0-9a-f]+ (\S+)\s+\S+\s+ntdll!KiUserExceptionDispatcher')
+        if ($m.Success) { $sp = '0x' + ($m.Groups[1].Value -replace '`', '') }
+    }
+    $sp
+}
+
 function Write-Key([string]$Path) {
     if (Test-Path $Path) {
         $p = Get-ItemProperty -Path $Path
@@ -129,7 +145,8 @@ switch ($Action) {
     }
     'shape' {
         # A saved cdb text's frames and depth, as analyze prints them (for checking the parsing).
-        Write-Host "crash-watch: $Dumps : $(Get-StackShape (Get-Content $Dumps))"
+        $lines = Get-Content $Dumps
+        Write-Host "crash-watch: $Dumps : $(Get-StackShape $lines); first fault's CONTEXT at '$(Get-FirstFaultSp $lines)'"
     }
     'errmode' {
         Write-Host "crash-watch: error mode $(Format-ErrorMode ((Get-ErrorModeType)::GetErrorMode()))"
@@ -191,6 +208,20 @@ switch ($Action) {
             # The whole text: !analyze's FAULTING_THREAD part comes after a deep stack's frames.
             $all | ForEach-Object { Write-Host $_ }
             Write-Host "::error title=candidate windows-x64 crash dump::$($d.Name): $shape; the stack is in $text (the log artifact)"
+            $first = Get-FirstFaultSp $all
+            if ($first) {
+                # The first fault, before the dispatcher's own faults: its exception record and registers, the walk
+                # from its context, then its stack memory from just below rsp (a `ret` to a bad address leaves it at
+                # [rsp-8]) up 32 KB: the pe_app!... return addresses there are the real callers. Then every thread's
+                # top frames and the module list (a bad code address is in no module).
+                $exr = '0x{0:x}' -f ([Convert]::ToUInt64($first.Substring(2), 16) + 0x4f0)
+                $ftext = Join-Path $Out ("cdb-" + $d.BaseName + '-first-fault.txt')
+                & $cdb -z $d.FullName -y $syms -c ".cxr $first; .exr $exr; .fnent @rip; .kframes 0x100; kn; dps @rsp-0x40 L0x1000; ~*kn 0x30; lm; q" *> $ftext
+                Write-Host "crash-watch: $($d.Name): the stack is the dispatcher faulting on itself; the first fault (CONTEXT at $first) is in $ftext"
+                # The log leaves out stack words that name no symbol or lie past the stack's end (????); the artifact has all.
+                Get-Content $ftext | Where-Object { $_ -notmatch '^[0-9a-f]{8}`[0-9a-f]{8}\s+[0-9a-f?]{8}`[0-9a-f?]{8}\s*$' } |
+                    ForEach-Object { Write-Host $_ }
+            }
         }
     }
     'scan' {
