@@ -378,7 +378,7 @@ const LIVE_KEPT: usize = 16;
 /// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
 const SIG_HEADS_KEPT: usize = 300;
 
-/// (M2 F1) [`ReplicaImpl::sig_counts`], now S2's (v1.21).
+/// (M2 F1) [`ReplicaImpl::sig_counts`], now S2's (v1.22).
 pub use pe_seams::SigCounts;
 
 /// (M2 F1) A signature frame's state: its absolute heads, and its root where a re-run's copy took it.

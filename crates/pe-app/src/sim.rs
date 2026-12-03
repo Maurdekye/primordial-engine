@@ -354,7 +354,7 @@ pub struct SimStats {
     /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
     /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
-    /// signed (S2 v1.21's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
+    /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
     /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
     pub sig_signed: u64,
     pub sig_unrecorded: u64,
