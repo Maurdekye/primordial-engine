@@ -4283,6 +4283,9 @@ fn a_member_dark_across_a_leave_past_the_old_256_block_history_finalizes_again()
     // admit that backlog first (about 250-300 entries/s on the outage allowance): finality stands at E until about
     // 76 s and reaches the present at about 87 s [V, on the cap fix]. Hence 95 s; the recovery's length is admission's
     // (the "faster backlog admission at n = 2" ticket), not the cliff's.
+    // The wait for a final cut again is 20 s: over seeds 501-505 finality resumes 12-17 s after member 1 reaches
+    // epoch 1 on main 1d677198c (16, 14, 12, 15, 17 s; 503 drew the low end), and 14-17 s with B2's allowance for a
+    // backlog that comes first by another path (16, 14, 16, 14, 17 s) [V, release, whole seconds].
     let seed = 503;
     let mut s = Sim::new(3, seed);
     s.clock = Clock(120);
@@ -4300,7 +4303,7 @@ fn a_member_dark_across_a_leave_past_the_old_256_block_history_finalizes_again()
     let stood = s.final_frame(0);
     s.run_to_epoch(1, 1, 20_000);
     let reached = s.now / MS - 60_000;
-    let again = run_until_final(&mut s, 0, stood, 15_000);
+    let again = run_until_final(&mut s, 0, stood, 20_000);
     s.run(95_000);
     let n = s.assert_same_final_log_among(&[0, 1], Frame(0));
     let fin = s.final_frame(0).0 as f64 / 120.0;
@@ -4837,3 +4840,5 @@ mod stamps;
 mod admission;
 // v0.1.3 part 2, P2-4: delivery through loss, duplicates and reordering.
 mod delivery;
+// v0.1.3, the 40 s dark member's B2: the outage allowance is the author's.
+mod outage;

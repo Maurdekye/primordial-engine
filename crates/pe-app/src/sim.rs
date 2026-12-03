@@ -7760,6 +7760,8 @@ pub(crate) mod tests {
         agreed_frame: u64,
         /// Its replica's re-run readings at the end (S2 v1.23 included).
         rerun: pe_seams::RerunStatus,
+        /// Its agreement's pending entries at the end of each whole second (index 0 is second 1).
+        pending: Vec<usize>,
     }
 
     /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
@@ -7823,6 +7825,7 @@ pub(crate) mod tests {
             sims.push((sim, slot, log));
         }
         let (mut still, mut agreed, mut since) = ((0, 0), None, 0);
+        let mut pending: Vec<Vec<usize>> = vec![Vec::new(); 3];
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
@@ -7836,10 +7839,16 @@ pub(crate) mod tests {
             if f - since > still.0 {
                 still = (f - since, since);
             }
+            if f % 60 == 0 {
+                for (i, (sim, _, _)) in sims.iter().enumerate() {
+                    pending[i].push(sim.agree_stats().pending_entries);
+                }
+            }
         }
         let members = sims
             .iter()
-            .map(|(sim, slot, log)| {
+            .zip(pending)
+            .map(|((sim, slot, log), pending)| {
                 let d = sim.diverge_counters().expect("pe-diverge");
                 let voids =
                     log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
@@ -7858,6 +7867,7 @@ pub(crate) mod tests {
                     voids,
                     agreed_frame,
                     rerun: sim.replica.rerun_status(),
+                    pending,
                 }
             })
             .collect();
@@ -7927,6 +7937,36 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// B2 of the 40 s dark member (v0.1.3): both members that were never dark take the returning member's backlog in
+    /// within a few seconds of each other. Member 2's link to member 1 comes back 2 s after its link to member 0, so
+    /// member 1 gets the backlog relayed by member 0 first. Within 3 s of member 0's intake (43-44 s) member 1's
+    /// agreement holds as many pending entries as member 0's, within 2 %. Red before [V]: member 1 took it at the token
+    /// rate, its queue for member 2 holding 4,328 entries at 46 s and draining until 70 s.
+    #[test]
+    #[ignore = "release only: 48 s of three ball-pit members"]
+    fn both_on_time_members_take_in_a_40_s_dark_members_backlog_within_3_s() {
+        let keep_s = pe_agree::NodeConfig::new(
+            pe_world::preset::m1_line(),
+            Vec::new(),
+            pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line: pe_world::preset::m1_line(), height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            },
+        )
+        .keep_s;
+        let seen = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, 48 * 60, None).members;
+        let (m0, m1) = (&seen[0].pending, &seen[1].pending);
+        println!("pending at 42-48 s: member 0 {:?}, member 1 {:?}", &m0[41..48], &m1[41..48]);
+        // Second 46 is index 45 (3 s after member 0's intake at 43 s).
+        assert!(m0[45] > 4_000, "member 0 didn't take in member 2's backlog: {:?}", &m0[41..48]);
+        assert!(
+            m1[45] * 100 >= m0[45] * 98,
+            "member 1 hadn't taken member 2's backlog in 3 s after member 0: member 1 {} pending, member 0 {}",
+            m1[45],
+            m0[45]
+        );
     }
 
     /// The cliff row's strict form: no member but the dark one is damaged and none fails a rung. Member 1, never dark,
