@@ -81,6 +81,14 @@ pub trait Job: Send {
     fn set_swap_floor(&mut self, floor: Frame);
     /// The swap, once parked at its frame: a [`Swap`] of the world model's saved type.
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>>;
+    /// The live line went back to `k`, at or above the copy's frame, so what it was fed at or past `k` may be stale (a
+    /// change there withheld since): forget those sets and keep the present at or below `k`, so the copy steps none of
+    /// them, nor parks a swap past `k`, until they are fed again. False if this job can't (its copy already past `k`,
+    /// or a threaded job, whose thread may have stepped them already): the replica queues the follow-up from `k`
+    /// instead (@neon-reviewer's High on 96068a5e2).
+    fn rewind_feed(&mut self, _k: Frame) -> bool {
+        false
+    }
 }
 
 /// What builds a job, gathered on the live thread and run where the job steps ([`ThreadedJob`]): the copy's build is
@@ -328,6 +336,9 @@ where
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         RerunJob::take_swap(self).map(|s| Box::new(s) as Box<dyn std::any::Any + Send>)
     }
+    fn rewind_feed(&mut self, k: Frame) -> bool {
+        RerunJob::rewind_feed(self, k)
+    }
 }
 
 /// What the replica's re-runs did, for test 8's report (P3).
@@ -545,6 +556,18 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             }
             None => Ok(Fed::Missed(frame)),
         }
+    }
+
+    /// [`Job::rewind_feed`]: the sets fed at or past `k` go and the present comes down to `k`, so the copy steps none
+    /// of them until they are fed again. False, changing nothing, if the copy is already past `k`.
+    pub fn rewind_feed(&mut self, k: Frame) -> bool {
+        if self.copy.frame() > k {
+            return false;
+        }
+        drop(self.entries.split_off(&k));
+        self.present = self.present.min(k);
+        // A swap is parked only at the copy's frame, at or below `k`, from sets below it: it stands.
+        true
     }
 
     /// The live thread's present moved on with nothing new below it.

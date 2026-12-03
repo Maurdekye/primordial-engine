@@ -1769,6 +1769,9 @@ impl pe_replica::rerun::Job for StaleFirst {
     fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         self.job.take_swap()
     }
+    fn rewind_feed(&mut self, k: Frame) -> bool {
+        self.job.rewind_feed(k)
+    }
 }
 
 /// The raise check (@ticket:primordial-engine/finality-stops-for-good-after-an-8-s-dark-member; @engine-architect,

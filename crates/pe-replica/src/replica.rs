@@ -1440,8 +1440,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_pending = Some(self.rerun_pending.map_or(f, |p| p.min(f)));
             return;
         };
-        if f >= job.frame() {
-            // Fed again from there, as the feed reaches it.
+        // Fed again from there, as the feed reaches it, the job forgetting what it was fed at or past `f`; a threaded job
+        // can't (its thread may have stepped those sets and parked a swap from them), so the follow-up re-runs it
+        // (@neon-reviewer's High on 96068a5e2).
+        if f >= job.frame() && job.rewind_feed(f) {
             self.rerun_fed = self.rerun_fed.min(f);
             return;
         }
@@ -4090,11 +4092,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // The cap at a roll-back (@fable-reviewer): a running job may have read frames at or past k, which the live
         // line no longer has stepped, so a change there may now be withheld. As for a change reported at k: re-fed from
-        // k while its copy hasn't stepped k, else the follow-up from k re-runs them.
-        if let Some(job) = self.rerun.as_ref()
+        // k, the job forgetting what it was fed there (@neon-reviewer: else it steps those sets and parks a stale swap),
+        // while its copy hasn't stepped k; else, or for a job that can't forget (threaded), the follow-up from k.
+        if let Some(job) = self.rerun.as_mut()
             && k < self.rerun_fed
         {
-            if k >= job.frame() {
+            if k >= job.frame() && job.rewind_feed(k) {
                 self.rerun_fed = k;
             } else {
                 self.rerun_followup = Some(self.rerun_followup.map_or(k, |g| g.min(k)));
@@ -5392,11 +5395,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.publish();
         }
         debug_assert!(
-            self.rerun.is_none()
-                || self.rerun_fed <= self.frame
-                || self.rerun_followup.is_some_and(|f| f <= self.frame),
-            "the cap: the job read up to {:?} with the live line at {:?} and no follow-up below it ({:?})",
+            self.rerun_followup.is_some_and(|f| f <= self.frame)
+                || self.rerun.as_ref().is_none_or(|job| self.rerun_fed <= self.frame && job.frame() <= self.frame),
+            "the cap: the job read up to {:?}, its copy at {:?}, live at {:?}, no follow-up below it ({:?})",
             self.rerun_fed,
+            self.rerun.as_ref().map(|job| job.frame()),
             self.frame,
             self.rerun_followup
         );

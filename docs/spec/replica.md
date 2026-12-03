@@ -637,11 +637,17 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     roll-back too (@fable-reviewer's finding): three move the live frame back with no reported change, a final cut
     that differs from the live line re-basing it on the floor (`rebase_on_floor`), a preview's end replaying
     (`advance`) and late modules replaying (`replay_late_modules`). At a roll-back to k below what the job has read,
-    the job is treated as told of a change at k: re-fed from k if its copy hasn't stepped k, else the follow-up from k
-    re-runs it, counted as any follow-up (`RerunCounts::started` and `done`). A debug assertion at the end of every
-    advance checks it: what a running job has read is at or below the live frame, or a follow-up at or below it is
-    queued. Tests [V]: `restore.rs`'s `a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy`
-    and `a_roll_back_below_what_the_job_has_read_keeps_the_cap` (red at b26dba09f: read up to 288, live at 256).
+    the job is treated as told of a change at k: re-fed from k if its copy hasn't stepped k, the job first forgetting
+    the sets it was fed at or past k and bringing its present down to k (`Job::rewind_feed`; @neon-reviewer: else it
+    steps those sets, a withheld entry missing, and parks a stale swap); else, or for a threaded job, which can't
+    forget (its thread may have stepped them and published a swap), the follow-up from k re-runs it, counted as any
+    follow-up (`RerunCounts::started` and `done`). A reported change at or above the copy's frame takes the same
+    rule. A debug assertion at the end of every advance checks it: what a running job has read and its copy's frame
+    are at or below the live frame, or a follow-up at or below it is queued. Tests [V]: `restore.rs`'s
+    `a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy`,
+    `a_roll_back_below_what_the_job_has_read_keeps_the_cap` (red at b26dba09f: read up to 288, live at 256) and
+    `a_roll_back_above_the_copy_s_frame_drops_what_the_job_was_fed_past_it` (red at 667d197c9: the copy at 264, the
+    live line at 258).
   - **Under way** (S2 v1.21's `RerunStatus::under_way`; the raise check, 2026-12-03): true while a job runs, a start
     or a follow-up is pending, or a late entry the live line lacks waits for a final cut at or above the swap's T. A
     driver then reports a change at its own frame: pe-app's coalescer raises a held pose to the final cut's frame only
