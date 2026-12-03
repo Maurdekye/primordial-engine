@@ -2103,18 +2103,31 @@ struct StaleFirst {
     stale: bool,
     throttle: Option<u64>,
     no_swap: bool,
+    /// `racy`: a threaded job's take race on cue (@neon-reviewer's Low 3 on e3d5f5c16). For the one live tick after
+    /// the copy parks its swap, the job's frame reads as its base, as a threaded job's outbox reads when its thread
+    /// publishes a swap above the live line between the replica's frame check and its take. 0: not parked yet, 1: that
+    /// tick, 2: done.
+    race: Option<(Frame, u8)>,
 }
 
+/// Set once a [`racy`] job's frame has read low for its tick.
+static RACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn stale_first(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: true, throttle: None, no_swap: false })
+    Box::new(StaleFirst { job, stale: true, throttle: None, no_swap: false, race: None })
 }
 
 fn throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: false, throttle: Some(0), no_swap: false })
+    Box::new(StaleFirst { job, stale: false, throttle: Some(0), no_swap: false, race: None })
 }
 
 fn never_swaps(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: false, throttle: None, no_swap: true })
+    Box::new(StaleFirst { job, stale: false, throttle: None, no_swap: true, race: None })
+}
+
+fn racy(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+    let base = job.frame();
+    Box::new(StaleFirst { job, stale: false, throttle: None, no_swap: false, race: Some((base, 0)) })
 }
 
 impl pe_replica::rerun::Job for StaleFirst {
@@ -2146,10 +2159,23 @@ impl pe_replica::rerun::Job for StaleFirst {
             *n += 1;
             return self.job.step(budget.min(if *n % 8 == 0 { 3 } else { 2 }));
         }
-        self.job.step(budget)
+        if let Some((_, state @ 1)) = self.race.as_mut() {
+            *state = 2;
+        }
+        let report = self.job.step(budget);
+        if let Some((_, state @ 0)) = self.race.as_mut()
+            && self.job.parked_swap().is_some()
+        {
+            *state = 1;
+            RACED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        report
     }
     fn frame(&self) -> Frame {
-        self.job.frame()
+        match self.race {
+            Some((base, 1)) => base,
+            _ => self.job.frame(),
+        }
     }
     fn vector(&self) -> Vector {
         self.job.vector()
@@ -3474,6 +3500,13 @@ fn a_body_created_in_a_masked_chase_runs_the_job_whole() {
 /// the replica, its source, the present, and the other members' pushes stamped from 144 to below the floor, held back
 /// for the test to land.
 fn a_swap_parked_above_the_live_line() -> (ReplicaImpl<PeWorld>, Source, u64, Vec<Vec<SignedEntry>>) {
+    a_swap_parked_above_the_live_line_with(None)
+}
+
+/// [`a_swap_parked_above_the_live_line`], each job wrapped by `wrap`.
+fn a_swap_parked_above_the_live_line_with(
+    wrap: Option<pe_replica::replica::WrapJob>,
+) -> (ReplicaImpl<PeWorld>, Source, u64, Vec<Vec<SignedEntry>>) {
     let (live, mut s, backlog, _) = backlog_pit(600, 3, 60);
     let m3 = keys().key(3);
     let others = |es: &Vec<SignedEntry>| es.iter().all(|e| e.entry.author != m3);
@@ -3482,7 +3515,11 @@ fn a_swap_parked_above_the_live_line() -> (ReplicaImpl<PeWorld>, Source, u64, Ve
     let more: Vec<Frame> =
         s.entries.range(Frame(144)..Frame(236)).filter(|(_, es)| others(es)).map(|(f, _)| *f).collect();
     let more: Vec<Vec<SignedEntry>> = more.iter().map(|f| s.entries.remove(f).expect("checked")).collect();
-    let mut live = live.with_reruns().with_swaps(15);
+    let live = live.with_reruns().with_swaps(15);
+    let mut live = match wrap {
+        Some(w) => live.with_job_wrapper(w),
+        None => live,
+    };
     drive(&mut live, &mut s, 240, Some(0), None);
     for e in backlog {
         s.add(e);
@@ -3575,6 +3612,40 @@ fn a_swap_parked_above_a_rolled_back_live_line_is_installed_once_the_line_reache
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the backlog and the push");
     let g = present / K * K;
     assert_eq!(live.grid_root(Frame(g)), oracle.grid_root(Frame(g)));
+}
+
+/// @neon-reviewer's Low 3 on e3d5f5c16 (@ticket:primordial-engine/pe-replica-threadedjob-a-swap-published-between-r):
+/// a threaded job's thread can publish its swap above the live line between the replica's check of the job's frame
+/// and its take. Here the race comes on cue (`racy`: the frame reads as the job's base for the tick the copy parks) in
+/// A1's scene. The swap stays parked until the live line reaches it, then goes in: one job, one swap, nothing stale.
+/// Red before the take checked the swap's frame (`Job::take_swap_at_or_below`): taken above the live line, `Stale`,
+/// and a second job.
+#[test]
+fn a_swap_published_after_the_frame_check_is_not_taken_above_the_live_line() {
+    let (mut live, mut s, mut present, more) = a_swap_parked_above_the_live_line_with(Some(racy));
+    for e in more.into_iter().flatten() {
+        s.add(e);
+    }
+    for _ in 0..10 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        let counts = live.reruns();
+        assert_eq!(
+            (counts.started, counts.swaps, counts.install_failed),
+            (1, 0, 0),
+            "present {present}, live {:?}, copy {:?}: {counts:?}",
+            live.frame(),
+            live.rerun_frame()
+        );
+    }
+    assert!(RACED.load(std::sync::atomic::Ordering::Relaxed), "the copy parked, and its frame read low for a tick");
+    live.set_budget(Duration::from_millis(133));
+    while live.reruns().swaps == 0 && present < 800 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.started), (1, 0, 1), "{counts:?}");
 }
 
 /// B1's scene (the told row, 2026-12-03): member 3's backlog from 60 arrives oldest first, as pe-agree relays it, with
