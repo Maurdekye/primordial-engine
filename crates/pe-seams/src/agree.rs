@@ -359,6 +359,9 @@ pub enum AgreeEvent {
     Unconfirmed {
         since: Frame,
     },
+    /// This member lacks committed cuts that every other member says it no longer keeps: it can't catch up in this
+    /// session, and nothing it plays from here becomes final (v0.1.3, the block-fetch cliff). Reported once.
+    CannotCatchUp,
     /// Below quorum past the one-minute bound: the sides became separate lines (provisional: v1, M3).
     LineDiverged {
         line: LineId,

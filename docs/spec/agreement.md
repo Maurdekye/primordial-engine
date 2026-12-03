@@ -398,8 +398,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     (models/cuts, `two_leaders_in_one_view_at_n4`). That is not a bug: safety holds because each member votes once
     per view and quorums overlap, never because a view's leader is unique. At most one of the two proposals is
     certified.
-  - The consensus hash is v17: no new setting, but builds before and after it pick different leaders and window
-    sizes, so a build from before it and one from after refuse each other's genesis records.
+  - The consensus hash is v22: v17 changed no setting, but builds before and after it pick different leaders and
+    window sizes; v18 makes no entry late (P2-1), v19 adds the head announcements (P2-3, section 4), v20 makes
+    admission never refuse a signed entry (P2-2), v21 adds the frame signatures (M2 F1a) and v22 adds the ranged
+    catch-up's messages (section 4). A build
+    from before any of them and one from after refuse each other's genesis records.
 - **Cadence.** A proposer names any frame above its parent's (not a frame fixed by height), so one cut catches up
   after a stall and a link whose round trip exceeds the cadence doesn't fall behind without limit. Proposals come on a
   cadence that is a duration in the world's settings. A cut includes, for each author, its chain up to the head it
@@ -929,7 +932,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     timeout matters: its certificate moved this member on, and the others may lack it.
   - t + 1 timeouts for a later view show an honest member is there. A member joins that view and times out in it,
     which only gives up voting in it.
-  - A fetched block whose parent is missing too is kept, so a gap fills in one round trip per block.
+  - A fetched block whose parent is missing too is kept, so a short gap fills in one round trip per block. A longer
+    one is fetched by range (the ranged catch-up, below).
   - **A lost block fetch is asked again** (@item:primordial-engine/pe-agree-a-lost-block-fetch-is-never-re-sent-ord;
     @design-reviewer's Low 2 on 5d532552). A block fetch goes out once per block, and a fetch lost on a link that has
     just come back would otherwise leave the gap open for good: every later proposal's parent is a block the member
@@ -946,8 +950,60 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     - Tests (pe-agree): n = 3, one member cut off for 2 s, the first fetch it sends afterwards lost. It catches up,
       and the final logs match (without the re-send it stays at its last final frame for good). Runs with nothing lost
       (n = 2, 3 and 4, and 16 runs with blocks reaching members before their parents) re-send nothing.
-  - Members serve the proposals of their last 256 committed blocks to fetches. A member further behind than that
-    needs an import (join, section 8).
+  - **The ranged catch-up** (v0.1.3, the block-fetch cliff; @item:primordial-engine/v0-1-3-a-member-dark-for-25-s-never-finalizes-ag;
+    @world-chunks' and @fable-reviewer's rules). Walking a gap back one block per round trip falls behind for good once
+    the round trip is longer than the cadence (0.6 s a block at 300 ms each way, against 10 blocks a second made), and
+    holders used to keep only their last 256 committed blocks (about 25.6 s), so a member dark longer never finalized
+    again [V, pe-agree core sim]. So:
+    - Members keep the proposals of their committed blocks by encoded bytes, up to 64 MB (`BODY_BYTES`; about 1-2 h
+      at n = 3-8, 764-1,655 B a proposal [V, @world-chunks]), and serve them to block fetches. The last 256 headers
+      stay as before, for deriving leaders (section 7).
+    - While a gap stays open past 1 s, the member asks one holder at a time, in key order, for the committed blocks
+      after a block (`FetchAfter { after, height }`): first its committed block, then the last block it took in. The
+      next holder is asked on the re-send back-off (1 s doubling to 8 s) when an ask goes unanswered or brings
+      nothing. Block fetches and ranged asks go between two members only, never forwarded.
+    - The holder answers by `height`, oldest first, up to 64 KiB (`RANGE_BYTES`, at least one block; about 85 blocks at n = 3: each answer reaches the
+      node as one burst of finals to judge): `Blocks` with
+      its committed blocks after `after`; `Blocks` with none when `after` is its committed block or `height` is at or
+      above it (the asker is level or ahead), or when its block at `height` isn't `after` (not on its chain: the last
+      block taken in is only certified, and a holder's word is unsigned, so this is no fault); `NotKept` when
+      `height` is below the first body it keeps. The block just below its first body counts as kept. An answer carries
+      at least two blocks when there are two (the asker feeds all but the last). A holder sends one requester at most
+      four full answers' worth a second (`RANGE_SERVE_BYTES_PER_S`, 256 KiB), on the current epoch and ended ones
+      alike: a 41-byte ask brings up to 64 KiB back, and an honest asker asks once per answer or back-off
+      (@world-chunks' M2 and @fable-reviewer's M3 on b5f27d065). An ended epoch whose bodies are trimmed away, or that
+      was dropped past the 8 kept, answers `NotKept`.
+    - The asker takes an answer only from the holder asked, for the block asked from, and only whole: the chain starts
+      on that block, links at consecutive heights, and each block but the last is signed by its proposer (a member,
+      on this line), certified by the next one's `parent_qc`, and its timeout certificate, if any, checked. It feeds the blocks in oldest first as an epoch
+      certificate's are (marked fetched), all but the last, which nothing in the answer certifies; the last one's
+      `parent_qc` is taken in as any carried certificate. The two-chain rule commits as it goes, about one block
+      below the last block fed, and each commit prunes, so a long catch-up holds one range at a time and its finals
+      reach the node range by range. Progress (a higher block fed) asks on at once, from it, of the same holder.
+    - When every other member has answered `NotKept` to an ask from its committed block since the last progress, the
+      member can't catch up in this session: `AgreeEvent::CannotCatchUp`, once per session. Empty answers never count,
+      so a slow holder or a member that joined later never tells a healthy member that, and neither does an ask from a
+      block taken in but not committed (it may be off the holder's chain). pe-app puts it on the status line for the
+      rest of the session: "Your game fell too far behind to catch up: the other players no longer keep the part
+      you missed, so your game can't confirm it matches theirs. Leave and join again to keep playing with them."
+      Its entries still reach the others, who confirm and apply them. Shown at node level (pe-agree's node sim): the
+      others go on finalizing without it. Whether a member stuck this way can stall the others in pe-app is open (on
+      the red of this fix, two members of three stopped when the third returned stuck, cause not found).
+    - A block at or below the committed height is history: after the certificates it carries are taken in, it is
+      neither kept nor a reason to fetch its parent, or one old proposal delivered again would walk fetches down the
+      whole kept history (@fable-reviewer's M1 on b5f27d065).
+    - Orphans whose parent arrives are taken in from a work list, not by recursion, so a gap filled under a long
+      chain of them can't overflow the stack.
+    - Tests (pe-agree, core sim): one member dark 4 s behind a 300 ms link, 30 s on good links, and 100 s at 20 cuts
+      a second (about 2,000 blocks, several ranges) finalizes again with the others; an answer that doesn't start
+      where asked, doesn't link, or is for another block is refused whole, and the honest one taken; with holders
+      keeping about 2 s, a member 30 s dark is told it can't catch up once, only after all three said `NotKept`, and
+      the others go on; an old committed block delivered again fetches nothing; a member asking every tick gets at most
+      the serve budget. Node sim: a member dark across a `Leave` (about 320 blocks of the ended epoch) finalizes
+      again; an ended epoch trimmed or dropped answers `NotKept`; a member told it can't catch up leaves the others
+      finalizing; one of three dark 60 s is level within 4 s, its finals reaching the node range by range. pe-app:
+      one of three ball-pit members dark 40 s at the default `keep_s`, its links returning 2 s apart, finalizes to the
+      present with no divergence.
   - Tests (pe-agree): a 2 s partition at n = 4, once with one member crashed and once all honest, at core and node
     level. Messages sent during the partition are never delivered. The line resumes, and the final logs match.
 - **Hint shares.** Each voter gets its own share of the hint slots (256 / n), so one voter flooding heads can't
@@ -1260,10 +1316,11 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
       dropped. A member that missed several epochs fetches one certificate per epoch, the next from a member of the
       epoch it has reached.
     - **What a member keeps for it.** For each of the last 8 epochs it ended, the certificate and the proposals of the
-      committed blocks its core still held at E (the latest 256). It serves the certificate at most every 0.5 s per
-      requester and epoch, and a block per block fetch, in that epoch's envelope.
-    - **Limits.** A member more than 256 blocks behind E (about 25 s of cuts at the 0.1 s cadence) or more than 8
-      epochs behind can't catch up this way and needs an import, as section 4's catch-up does. The ask goes only to
+      committed blocks its core still kept at E (by bytes, section 4's ranged catch-up), within one 64 MB budget with
+      the current core's: the ended epochs' are dropped oldest first. It serves the certificate at most every 0.5 s per
+      requester and epoch, a block per block fetch, and ranged asks (section 4), in that epoch's envelope.
+    - **Limits.** A member behind E by more than the bodies kept, or more than 8 epochs behind, can't catch up this
+      way: it is told so (`CannotCatchUp`) when every other member says `NotKept`, a known limit until F5. The ask goes only to
       a member of the asker's own epoch, so a member that missed the epoch admitting a key still sees that key as a
       non-member (below, at a joiner). A leaver that missed E's finality past the old cores' 30 s never learns it, since
       nobody sends it a later epoch's traffic: it quits at pe-app's leave bound, harmless to the line, since its

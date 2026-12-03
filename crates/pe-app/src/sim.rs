@@ -817,6 +817,9 @@ pub struct Sim {
     status: Option<Arc<pe_render::notices::StatusLine>>,
     /// The status this simulation put up ([`Sim::set_status`]): it takes the line over the hand-feel pair.
     status_own: Option<String>,
+    /// Agreement said this member can't catch up (`AgreeEvent::CannotCatchUp`): the line says so for the rest of the
+    /// session ([`cant_catch_up_status`]).
+    cant_catch_up: bool,
     /// Who isn't responding here ([`crate::responding`]), and the status line's part about them, after this machine's
     /// own state.
     responding: crate::responding::Responding,
@@ -1073,6 +1076,13 @@ const STATUS_FLASH: Duration = Duration::from_secs(10);
 /// in the transport's bounded queue for the next one.
 pub const MAX_IN_PER_TICK: usize = 1024;
 
+/// What the status line says once agreement reports `AgreeEvent::CannotCatchUp` (the block-fetch cliff, v0.1.3;
+/// wording approved by @coordinator-opus): what happened, what it means, and what the player can do.
+pub(crate) fn cant_catch_up_status() -> String {
+    "Your game fell too far behind to catch up: the other players no longer keep the part you missed, so your game can't confirm it matches theirs. Leave and join again to keep playing with them."
+        .to_string()
+}
+
 /// The voids among `events`: this member's own (`me`'s) by reason, and how many of the other members'. With no local
 /// member, every void is another's.
 fn voids_by_author(events: &[AgreeEvent], me: Option<MemberKey>) -> (std::collections::BTreeMap<String, u64>, u64) {
@@ -1292,6 +1302,7 @@ impl Sim {
             lag: None,
             groups: None,
             status_own: None,
+            cant_catch_up: false,
             responding: Default::default(),
             status_others: None,
             quiet_published: Vec::new(),
@@ -2029,7 +2040,8 @@ impl Sim {
                         let job = reruns.job.filter(|j| j.stalled)?;
                         Some(crate::slow::rerun_stalled_status(job.gap as f64 / rate))
                     });
-                self.set_status(text);
+                // Can't catch up stays on the line: nothing else this member shows matters as much.
+                self.set_status(if self.cant_catch_up { Some(cant_catch_up_status()) } else { text });
             }
             Verdict::Run { .. } => {}
             Verdict::Freeze { behind_s } => self.start_resync(behind_s, now),
@@ -2819,6 +2831,10 @@ impl Sim {
         // routed in this tick, and its Repair-lane messages go to the outbox.
         let events = self.agree.events();
         self.stats.events += events.len() as u64;
+        if !self.cant_catch_up && events.iter().any(|e| matches!(e, AgreeEvent::CannotCatchUp)) {
+            self.cant_catch_up = true;
+            self.set_status(Some(cant_catch_up_status()));
+        }
         self.count_voids(&events);
         self.track_split(&events);
         self.note_rollback(&report.advance, stepped_before, p, now, &events);
@@ -4381,6 +4397,41 @@ pub(crate) mod tests {
         slow.set(0).expect("stopped");
         assert_eq!(run(&mut s), ["status: hidden"]);
         assert_eq!(status.get(), None);
+    }
+
+    /// The block-fetch cliff's told state (v0.1.3): once agreement reports that this member can't catch up, the
+    /// status line says so, with what to do, it is logged once, and it stays up.
+    #[test]
+    fn a_member_that_cannot_catch_up_is_told_on_the_status_line_and_it_stays() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let agree = SoloAgreement::new(LineId::origin());
+        let script = agree.script.clone();
+        let mut s = Sim::new(Box::new(agree), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_status(status.clone());
+        let mut f = 0;
+        let mut run = |s: &mut Sim, n: u64| {
+            for _ in 0..n {
+                f += 1;
+                s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+            }
+            s.take_notices().into_iter().filter(|n| n.starts_with("status: ")).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&mut s, 3), Vec::<String>::new());
+        script.lock().expect("the script").events.push(AgreeEvent::CannotCatchUp);
+        let text = cant_catch_up_status();
+        assert_eq!(
+            text,
+            "Your game fell too far behind to catch up: the other players no longer keep the part you missed, so your game can't confirm it matches theirs. Leave and join again to keep playing with them.",
+            "the approved wording, word for word"
+        );
+        assert!(!text.contains("  "), "no double space");
+        assert_eq!(run(&mut s, 3), [format!("status: shown: {text}")]);
+        assert_eq!(run(&mut s, 120), Vec::<String>::new(), "logged once");
+        assert_eq!(status.get().as_deref(), Some(text.as_str()), "it stays up");
     }
 
     /// P5: while a late entry's re-run is stalled (its copy at most 1.25x real time), the status line says how far
@@ -7693,6 +7744,163 @@ pub(crate) mod tests {
         assert!(b.bundles.iter().all(|(_, build)| build.contains(&bundled)), "{bundled}: {b:?}");
         // Rung 1's replay, or a root's re-step, stepped the fault's frame again with the fault.
         assert!(fault.steps() >= 2, "the fault's frame was stepped again with the fault: {}", fault.steps());
+    }
+
+    /// What one member of [`cliff_dark_run`] shows at the end (the cliff's copy of @world-chunks' P2-1 helper, with a
+    /// stagger and the frame agreement reported final).
+    #[derive(Debug)]
+    struct CliffSeen {
+        /// Its published final frame.
+        final_frame: u64,
+        diverged: u64,
+        damaged: u64,
+        rung_failures: u64,
+        voids: usize,
+        /// The highest cut agreement reported final to it (`CutFinal`), whatever the replica published.
+        agreed_frame: u64,
+    }
+
+    /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over
+    /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`.
+    /// What each member shows after `frames` frames.
+    fn cliff_dark_run(keep_s: f64, dark: (f64, f64), stagger_s: f64, frames: u64) -> Vec<CliffSeen> {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        const LINK_NS: i64 = 25_000_000;
+        let ns = |s: f64| (s * 1e9) as i64;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(13, 3);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let k: Vec<MemberKey> = (0..3).map(|i| keys.key(i)).collect();
+        for a in 0..3 {
+            for b in (0..3).filter(|&b| b != a) {
+                hub.delay.lock().expect("the delays").insert((k[a], k[b]), LINK_NS);
+                hub.in_order.lock().expect("the in-order links").insert((k[a], k[b]), 0);
+            }
+        }
+        // Member 2's link to member 1 comes back `stagger_s` after its link to member 0: links don't return together.
+        for a in 0..2 {
+            let w = (ns(dark.0), ns(dark.1 + if a == 1 { stagger_s } else { 0.0 }));
+            hub.dark.lock().expect("the dark windows").extend([((k[a], k[2]), w), ((k[2], k[a]), w)]);
+        }
+        let mut sims = Vec::new();
+        for i in 0..3 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let mut config = NodeConfig::new(line, members.clone(), genesis);
+            config.keep_s = keep_s;
+            // v0.1.3: a silent machine is never dropped (the 30 s silence tally is off; coordinator, 2026-12-01). With
+            // it on, member 2 is removed 30 s into a longer dark window, which isn't what these rows measure.
+            config.silence_s = f64::INFINITY;
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_event_log(log.clone())
+                .with_diverge(pe_diverge::Config::default(), None)
+                .expect("pe-diverge");
+            sims.push((sim, slot, log));
+        }
+        for f in 1..=frames {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (sim, _, _) in sims.iter_mut() {
+                sim.tick(now);
+            }
+        }
+        sims.iter()
+            .map(|(sim, slot, log)| {
+                let d = sim.diverge_counters().expect("pe-diverge");
+                let voids =
+                    log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
+                let agreed_frame = log
+                    .lock()
+                    .expect("the log")
+                    .iter()
+                    .filter_map(|e| if let AgreeEvent::CutFinal { cut, .. } = e { Some(cut.frame.0) } else { None })
+                    .max()
+                    .unwrap_or(0);
+                CliffSeen {
+                    final_frame: slot.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0),
+                    diverged: d.diverged,
+                    damaged: d.damaged,
+                    rung_failures: d.rung_failures,
+                    voids,
+                    agreed_frame,
+                }
+            })
+            .collect()
+    }
+
+    /// The cliff row's run: member 2 dark both ways from 3 s to 43 s at the default `keep_s`, 90 s in all: with the
+    /// re-run fold fix, member 1 repairs and is back at the present by about 73 s [V, release].
+    fn cliff_40s_run() -> (u64, Vec<CliffSeen>) {
+        let keep_s = pe_agree::NodeConfig::new(
+            pe_world::preset::m1_line(),
+            Vec::new(),
+            pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line: pe_world::preset::m1_line(), height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            },
+        )
+        .keep_s;
+        let frames: u64 = 90 * 60;
+        let seen = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, frames);
+        println!("keep_s {keep_s}, dark 3-43 s, {frames} frames: {seen:#?}");
+        for (i, m) in seen.iter().enumerate() {
+            println!(
+                "member {i}: final frame {} of {frames} (agreement's {}), {} voids",
+                m.final_frame, m.agreed_frame, m.voids
+            );
+        }
+        (frames, seen)
+    }
+
+    /// The block-fetch cliff in pe-app (v0.1.3; coordinator's gate): three ball-pit members on scripted time, member 2
+    /// dark both ways from 3 s to 43 s while it plays on, at the default `keep_s`. Before the ranged catch-up, holders
+    /// kept 256 committed blocks (about 25.6 s), so member 2's finality never came back. Every member must finalize to
+    /// the present with no divergence; members 0 and 2 also with no failed rung (member 2 may be damaged once: it
+    /// imports at rung 2). Member 1, never dark, is left free here;
+    /// [`a_member_dark_for_40_s_leaves_every_member_unrepaired`] holds the strict form, which binds it too. Since P2-1
+    /// no entry voids as `Late`, but voids aren't counted here.
+    #[test]
+    #[ignore = "release only: 90 s of three ball-pit members"]
+    fn a_member_dark_for_40_s_at_the_default_keep_s_finalizes_to_the_present_and_never_diverges() {
+        let (frames, seen) = cliff_40s_run();
+        for (i, m) in seen.iter().enumerate() {
+            assert!(m.final_frame + 60 >= frames, "member {i}: finality didn't reach the present: {m:?}");
+            assert!(m.diverged == 0, "member {i}: diverged: {m:?}");
+            if i != 1 {
+                assert!(
+                    m.rung_failures == 0 && m.damaged <= u64::from(i == 2),
+                    "member {i}: failed a rung or was damaged: {m:?}"
+                );
+            }
+        }
+    }
+
+    /// The cliff row's strict form: no member but the dark one is damaged and none fails a rung. Member 1, never dark,
+    /// takes member 2's backlog in chunks; it was damaged before the re-run tail rested only on a valid base and the
+    /// re-run job stopped reading past a slow live line (both on main now), and must not be any more.
+    #[test]
+    #[ignore = "release only: 90 s of three ball-pit members"]
+    fn a_member_dark_for_40_s_leaves_every_member_unrepaired() {
+        let (frames, seen) = cliff_40s_run();
+        for (i, m) in seen.iter().enumerate() {
+            assert!(m.final_frame + 60 >= frames, "member {i}: finality didn't reach the present: {m:?}");
+            assert!(
+                m.diverged == 0 && m.rung_failures == 0 && m.damaged <= u64::from(i == 2),
+                "member {i}: diverged, failed a rung or was damaged: {m:?}"
+            );
+        }
     }
 
     /// B's hands, closed (physical under the default `CLOSED_HAND` mode), circling 0.3 m around half a turn apart, a

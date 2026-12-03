@@ -18,6 +18,9 @@ pub const MAX_SIGNERS: usize = 256;
 pub const MAX_FETCH: usize = 256;
 /// Most package ids in one `Progress` hint (the coordinator's ruling B).
 pub const MAX_HOLDS: usize = 8;
+/// The most blocks one ranged answer may carry (its byte budget, `core::RANGE_BYTES`, holds far fewer).
+pub const MAX_RANGE_BLOCKS: usize = 4096;
+
 /// Most chains one head announcement names (v0.1.3 P2-3): the author's current chain and its latest few before it.
 pub const MAX_ANN_CHAINS: usize = 4;
 
@@ -133,6 +136,9 @@ const T_PACKAGE: u8 = 15;
 const T_RELAY_FOR: u8 = 16;
 const T_RELAY_REFUSED: u8 = 17;
 const T_RELAYED: u8 = 18;
+const T_FETCH_AFTER: u8 = 19;
+const T_BLOCKS: u8 = 20;
+const T_NOT_KEPT: u8 = 21;
 /// 22: 19-21 are the ranged catch-up's (the block-fetch cliff, agree/block-cliff).
 const T_HEADS: u8 = 22;
 const T_FRAME_SIG: u8 = 23;
@@ -635,6 +641,13 @@ impl R<'_> {
     }
 }
 
+/// A proposal's encoded length, as in a `Propose` message less its tag: what a holder's body budget counts.
+pub fn proposal_len(p: &Proposal) -> usize {
+    let mut w = W(Vec::with_capacity(1024));
+    w.proposal(p);
+    w.0.len()
+}
+
 pub fn encode(m: &Wire) -> Vec<u8> {
     if let Wire::Epoch(epoch, msg) = m {
         let inner = encode(&Wire::Core(msg.clone()));
@@ -685,6 +698,23 @@ pub fn encode(m: &Wire) -> Vec<u8> {
         Wire::Core(Msg::Fetch(id)) => {
             w.u8(T_FETCH_BLOCK);
             w.b32(&id.0.0);
+        }
+        Wire::Core(Msg::FetchAfter { after, height }) => {
+            w.u8(T_FETCH_AFTER);
+            w.b32(&after.0.0);
+            w.u64(*height);
+        }
+        Wire::Core(Msg::Blocks { after, chain }) => {
+            w.u8(T_BLOCKS);
+            w.b32(&after.0.0);
+            w.u32(chain.len() as u32);
+            for p in chain {
+                w.proposal(p);
+            }
+        }
+        Wire::Core(Msg::NotKept { after }) => {
+            w.u8(T_NOT_KEPT);
+            w.b32(&after.0.0);
         }
         Wire::FetchEntries(ids) => {
             w.u8(T_FETCH_ENTRIES);
@@ -845,6 +875,20 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
             Wire::Core(Msg::Report(Report { cut, verdict, voter, sig }))
         }
         T_FETCH_BLOCK => Wire::Core(Msg::Fetch(BlockId(r.hash()?))),
+        T_FETCH_AFTER => {
+            let after = BlockId(r.hash()?);
+            Wire::Core(Msg::FetchAfter { after, height: r.u64()? })
+        }
+        T_BLOCKS => {
+            let after = BlockId(r.hash()?);
+            let n = r.count(MAX_RANGE_BLOCKS)?;
+            let mut chain = Vec::with_capacity(n.min(64));
+            for _ in 0..n {
+                chain.push(r.proposal()?);
+            }
+            Wire::Core(Msg::Blocks { after, chain })
+        }
+        T_NOT_KEPT => Wire::Core(Msg::NotKept { after: BlockId(r.hash()?) }),
         T_EPOCH_FINAL => Wire::EpochFinal { epoch: r.u64()? },
         T_FETCH_EPOCH_CERT => Wire::FetchEpochCert { epoch: r.u64()? },
         T_PROGRESS => {
@@ -969,7 +1013,7 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
                 Wire::Core(m) | Wire::Epoch(_, m) => m,
                 _ => return Err(DecodeError),
             };
-            if matches!(core, Msg::Fetch(_)) {
+            if !core.forwardable() {
                 return Err(DecodeError);
             }
             Wire::Relayed { origin, inner }
