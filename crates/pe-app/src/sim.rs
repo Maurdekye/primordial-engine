@@ -8449,6 +8449,7 @@ pub(crate) mod tests {
         println!("keep_s {keep_s}, dark {dark:?}, cost {cost:?}: {seen:?}");
         let mut out = Vec::new();
         for (i, m) in seen.iter().enumerate() {
+            println!("member {i}: re-run stalls {}, capped samples {}", m.stalls, m.capped);
             let at = format!("keep_s {keep_s}, dark {dark:?}, member {i}: {m:?}");
             if m.final_frame + 60 < frames {
                 out.push(format!("{at}: finality didn't reach the present"));
