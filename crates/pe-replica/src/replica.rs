@@ -3474,6 +3474,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_states.keys().copied().collect()
     }
 
+    /// The running job's base, if one runs (tests).
+    pub fn rerun_base(&self) -> Option<Frame> {
+        self.rerun.as_ref().map(|_| self.rerun_base)
+    }
+
     /// The running job's frame, if one runs.
     pub fn rerun_frame(&self) -> Option<Frame> {
         self.rerun.as_ref().map(|j| j.frame())

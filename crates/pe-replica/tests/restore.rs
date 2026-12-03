@@ -2921,6 +2921,8 @@ struct Lane {
     guarded_move: Option<(usize, u64, usize)>,
     /// The late entry repaints its ball (its appearance row) instead of pushing it.
     late_paint: bool,
+    /// The kept cuts' spacing (16: every grid-aligned 16 frames).
+    kept_every: u64,
 }
 
 fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedEntry, Vec<ObjectId>) {
@@ -3030,7 +3032,7 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
     };
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
     config.cut_every = K;
-    config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
+    config.kept = KeptPolicy { every: lane.kept_every, window: 10_000, max_bytes: usize::MAX };
     config.masked_jobs = masked;
     config.masked_check = masked;
     config.keyframe_min_resting = pe_physics::GROUPED_MIN_RESTING;
@@ -3085,6 +3087,7 @@ fn lanes(drift: bool) -> Lane {
         tail_keys: true,
         guarded_move: None,
         late_paint: false,
+        kept_every: 16,
     }
 }
 
@@ -3128,6 +3131,7 @@ fn sliding_lanes(drift: bool) -> Lane {
         tail_keys: true,
         guarded_move: None,
         late_paint: false,
+        kept_every: 16,
     }
 }
 
@@ -4059,6 +4063,63 @@ fn a_follow_up_queued_during_a_masked_chase_keeps_b1_s_pin_on_k() {
     assert_eq!(r.k_state, (true, Some(true)), "the job kept K's whole state, the whole copy's there: {r:?}");
     assert!(r.base <= base && base <= Frame(second_at), "the follow-up's base {base:?} is in [K, {second_at}]");
     println!("K {:?} copy {copy_at:?} P0 {p0:?} follow-up base {base:?}, {} masked chases", r.base, reports.len());
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 piece 7 end to end (@engine-architect's condition): a follow-up based on the state at K that a masked job kept
+/// and its swap handed over. With no kept cuts past the start, the lanes' late push at 100 starts a masked job from a
+/// ring key K; while its copy is past K and below P0, member 3's push at K itself lands below the copy and waits as the
+/// follow-up. Its base search finds K, where the handed state outranks the ring key: the follow-up's copy is built from
+/// the adopted image, with the world, vector and registry the swap handed, and steps to the root the whole jobs give
+/// with masked jobs off. Red: the image not retagged to the copy's registry (the follow-up's build is refused).
+#[test]
+fn a_follow_up_at_k_starts_from_the_masked_job_s_handed_state_there() {
+    let mut lane = lanes(true);
+    lane.kept_every = 100_000;
+    let run = |masked: bool| {
+        let (live, mut s, late, balls) = lane_pit(masked, &lane);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, lane.late_at, Some(lane.lag), None);
+        s.add(late);
+        let mut present = lane.late_at;
+        let k = loop {
+            present += 2;
+            assert!(present < lane.late_at + 40, "the job starts and its copy passes K");
+            live.advance(Frame(present), &mut s);
+            if let (Some(k), Some(f)) = (live.rerun_base(), live.rerun_frame())
+                && f > k
+            {
+                break k;
+            }
+        };
+        let copy_at = live.rerun_frame().expect("the job runs");
+        let push = Input::Push { object: balls[6], impulse: [0.0, 0.0, 0.004], at: None };
+        s.add(EntryBuilder::on_line(&keys(), 3, LINE).next(Class::Input, k, Bytes::from(push.encode())));
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        assert_eq!(live.rerun_reads().and_then(|(_, f)| f), Some(k), "the push at K waits as the follow-up");
+        let end = lane.late_at + 400;
+        while live.reruns().swaps < 2 && present < end - 20 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let counts = live.reruns();
+        assert_eq!((counts.swaps, counts.followups, counts.failed), (2, 1, 0), "both swapped in: {counts:?}");
+        assert_eq!(counts.base_swapped, 1, "the follow-up's base is a handed state: {counts:?}");
+        assert_eq!(live.last_rerun().expect("the follow-up ran").base, k, "at K");
+        live.advance(Frame(end), &mut s);
+        (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults(), k, copy_at)
+    };
+    let (whole, _, faults_off, k_off, _) = run(false);
+    let (masked, reports, faults_on, k, copy_at) = run(true);
+    let r = reports.first().expect("the first job chased masked");
+    assert_eq!((r.refused, r.violation, r.base), (None, None, k), "{r:?}");
+    assert_eq!(r.k_state, (true, Some(true)), "K's whole state kept, the whole copy's there: {r:?}");
+    let p0 = r.end.as_ref().expect("handed over at P0").at;
+    assert!(copy_at < p0, "the follow-up landed mid-chase: K {k:?}, copy {copy_at:?}, P0 {p0:?}");
+    println!("K {k:?} (masked off: {k_off:?}) copy {copy_at:?} P0 {p0:?}, {} masked chases", reports.len());
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
     assert_eq!(faults_on, faults_off);

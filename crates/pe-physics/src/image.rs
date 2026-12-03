@@ -702,8 +702,6 @@ impl PhysicsWorld {
         Ok(pw)
     }
 
-    /// A copy of this world's geometry registry now ([`RegistrySnapshot`]), its id taken under the same borrow. Cheap:
-    /// only hulls, meshes, height fields and compounds are interned, deduplicated by content.
     /// `other`'s state as an image this world can restore (pe-replica's L4 piece 7: the base's whole state at K, which a
     /// masked copy, parked, can't save itself): `other`'s image, written against this world's geometry registry. Only
     /// when the two registries hold the same blobs in the same order after `other`'s save (two worlds built from one
@@ -723,6 +721,8 @@ impl PhysicsWorld {
         Ok(image)
     }
 
+    /// A copy of this world's geometry registry now ([`RegistrySnapshot`]), its id taken under the same borrow. Cheap:
+    /// only hulls, meshes, height fields and compounds are interned, deduplicated by content.
     pub fn registry_snapshot(&self) -> RegistrySnapshot {
         let registry = &self.images.registry;
         let entries = registry.entries.iter().map(|e| (e.kind, e.content_hash, e.bytes.clone())).collect();
