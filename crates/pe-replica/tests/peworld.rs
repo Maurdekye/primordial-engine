@@ -4795,6 +4795,22 @@ mod frame_sigs {
         );
     }
 
+    // F1c (pe-app's slow-member rows): a re-step through a signature frame takes its root, as the live step does, so
+    // the record has its own root when finality trails far behind; at other cut frames E3 still owes it.
+    #[test]
+    fn a_re_step_takes_the_root_at_signature_frames_and_owes_it_elsewhere() {
+        let entries = drops_at(&[3, N + 2, 2 * N + 4]);
+        let (on_time, late) = (vec![entries[0].clone(), entries[2].clone()], entries[1].clone());
+        let (mut r, mut s) = run(genesis(), &on_time, 3 * N + 4, true);
+        s.add(late);
+        r.advance(Frame(3 * N + 6), &mut s);
+        let (mut oracle, _) = run(genesis(), &entries, 4 * N, true);
+        for k in [2 * N, 3 * N] {
+            assert_eq!(r.live_root(Frame(k)), oracle.grid_root(Frame(k)), "the re-step's root at signature frame {k}");
+        }
+        assert_eq!(r.live_root(Frame(2 * N + K)), None, "owed at a cut frame that isn't a signature frame (E3)");
+    }
+
     // H1 (@neon-reviewer on F1b): a final cut on a signature frame that leaves out an entry the live history stepped
     // re-bases the live state on the cut there; the record at that frame becomes the cut's state, so the point signed
     // there pairs the cut's digest with the cut's root, as a member that never had the entry signs it.

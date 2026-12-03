@@ -3534,12 +3534,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // roots the cut from the keyframe saved here, kept until then (`Ring::owe`). A root's row write is a function
         // of the rows it is given, so a skipped one changes no later root. Scripts may read those `BodyState` rows
         // between cuts, so a scripted world keeps the root, as does a rung-1 replay, whose root at its cut is the point.
+        // (M2 F1c) Not at a signature frame: its record needs its own state's root, and the live root and the owed
+        // keyframe can both be gone before the floor reaches it when finality trails (a slow member's link: the floor
+        // 2.5 s behind, the 16 live roots and the ring's thinned keyframes newer), so the frame would go unsigned. One
+        // root each signature interval during a re-step.
         let owed = live
             && resimulated
             && self.config.skip_replay_roots
             && self.replay.is_none()
             && !self.world.scripted()
-            && self.is_cut_frame(next);
+            && self.is_cut_frame(next)
+            && !next.0.is_multiple_of(self.sig_interval());
         if owed {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
@@ -3551,8 +3556,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             [stage.root_rows, stage.root_write, stage.root_hash] = self.root_split;
             root
         });
-        // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state, unless it is
-        // owed (E3) or the state is a preview's (C4, a late pose's), which no cut's root may come from.
+        // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state (never owed, as
+        // above), unless the state is a preview's (C4, a late pose's), which no cut's root may come from.
         if live && next.0.is_multiple_of(self.sig_interval()) {
             let root = root.filter(|_| !self.preview_at_or_below(next));
             self.record_sig_heads(next, root);
