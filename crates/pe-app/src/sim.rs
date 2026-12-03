@@ -5653,9 +5653,10 @@ pub(crate) mod tests {
                 assert!(c.replays > 0 && c.replays <= st.phases.rollbacks, "member {i}: {c:?}; {:?}", st.phases);
                 assert_eq!(c.frames_replayed, st.phases.resimulated, "member {i}: every re-step is a replay's: {c:?}");
                 assert!(c.frames_before_change < c.frames_replayed, "member {i}: {c:?}");
-                // E3 (pe-replica's skip_replay_roots): no root in a replay of this unscripted world; the votes root
-                // those cuts from their keyframes instead.
-                assert!(c.roots_replayed == 0 && c.root_scratch_us > 0, "member {i}: {c:?}");
+                // E3 (pe-replica's skip_replay_roots): no root in a replay of this unscripted world but at a signature
+                // frame (M2 F1c), which a replay this short crosses at most once; the votes root the other cuts from
+                // their keyframes instead.
+                assert!(c.roots_replayed <= c.replays && c.root_scratch_us > 0, "member {i}: {c:?}");
                 assert!(c.root_live_us > 0 && c.scan_live_us >= c.scan_replayed_us, "member {i}: {c:?}");
                 assert!(c.replays_compared > 0 && c.replays_compared <= c.replays, "member {i}: {c:?}");
             }
