@@ -5197,8 +5197,8 @@ impl Node {
             && self.cap_wait.get(&key).is_some_and(|w| w.holds(self.now.0, bound, unbounded))
     }
 
-    /// Abstentions noted (a diagnostic).
-    #[cfg(test)]
+    /// Abstentions noted (a diagnostic; read only by a measurement row behind the `mutants` feature).
+    #[cfg(all(test, feature = "mutants"))]
     pub(crate) fn abstentions(&self) -> u64 {
         self.abstentions
     }
