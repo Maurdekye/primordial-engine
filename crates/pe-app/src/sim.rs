@@ -6343,6 +6343,15 @@ pub(crate) mod tests {
             assert!(c.windows(2).all(|w| w[0].height < w[1].height), "member {i}: each cut once, in order");
             // Final within a second of the present, as the network test above.
             assert!(st.final_lag.samples() > 0 && st.final_lag.max() <= 60, "member {i}: {:?}", st.final_lag);
+            // M2 F1 (@fable-reviewer's F1c ask; runs in debug, so tier 1 sees it): each member signs (its driver's
+            // frame signatures reach agreement through pe-app's replica wrapper), and no signature frame goes
+            // unrecorded, is dropped for want of a root, or has its set root refused.
+            assert!(st.sig_signed > 0, "member {i} passed no frame signature to agreement: {st:?}");
+            assert_eq!(
+                (st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set),
+                (0, 0, 0),
+                "member {i}'s signature counts"
+            );
         }
         let key = |l: &crate::cutlog::CutLine| (l.line.clone(), l.height, l.frame);
         let theirs: BTreeMap<_, _> = cuts[1].iter().map(|l| (key(l), l.root.clone())).collect();
@@ -7847,6 +7856,10 @@ pub(crate) mod tests {
         use pe_seams::{Pos, VoidReason};
         use pe_world::edit::{Actor, Op, Target, Transaction};
         const FRAMES: u64 = 720;
+        // (M2 F1c, @fable-reviewer's ask) The replay costs' probe, armed as main arms it, so the run reports the roots
+        // its re-steps took (now at signature frames). Process-wide: other tests running at once add to it.
+        let probe = crate::world::arm_cost_probe();
+        let before = probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).summary();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let keys = TestKeys::new(11, 2);
         let members = keys.sorted_keys();
@@ -7957,6 +7970,12 @@ pub(crate) mod tests {
                 st.sig_signed, st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set
             );
         }
+        let costs = probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).summary();
+        println!(
+            "MEASURED frame_sigs slow member {lo_ms}-{hi_ms} ms: roots taken in re-steps {} over {} replays (both machines)",
+            costs.roots_replayed - before.roots_replayed,
+            costs.replays - before.replays
+        );
         let signed = (sims.iter()).map(|(sim, _, _)| sim.stats().sig_signed).min().unwrap_or(0);
         let counts = (sims.iter())
             .map(|(sim, _, _)| sim.stats().sig_unrecorded + sim.stats().sig_dropped + sim.stats().sig_wrong_set)

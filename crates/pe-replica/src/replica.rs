@@ -1922,7 +1922,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.finals.retain(|f| f.0 != at);
         self.finals.push_back((at, mine));
         let held = self.held_here(&mine).is_some();
-        self.fill_preview_root(at.frame, &*source);
         let verdict = if mine == cut.root {
             if held {
                 self.cv = Some((cut.cut.clone(), mine));
@@ -4155,27 +4154,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// stay, and a root-less one would take the floor's root at the next fill, a digest paired with another state's
     /// root. Where the live state isn't at `at` (no keyframe restored), the record goes; the step through `at` records
     /// it again.
-    /// (M2 F1c; the slow-member rows' drops) A signature frame recorded without a root that a preview (a held pose's,
-    /// or my own code's) reaches gets none from the floor's fill, which takes no previewed state's root, and once the
-    /// floor passes it no root of its set can be had. So before the floor moves to `at`, the oldest such record below
-    /// `at` takes the root of exactly its set ([`Self::root_of_set`]: a re-step from an unflagged base, the scratch
-    /// kept). One per call, so a finalize runs at most one such re-step; signature frames cross the floor one per cut
-    /// at most, so another left over is dropped and counted as before.
-    fn fill_preview_root(&mut self, at: Frame, source: &dyn EntrySource) {
-        let low = self.floor_frame();
-        let Some((f, heads)) = (self.sig_heads.range(low..at))
-            .find(|(f, s)| s.root.is_none() && self.preview_at_or_below(**f))
-            .map(|(f, s)| (*f, s.heads.clone()))
-        else {
-            return;
-        };
-        if let Ok(root) = self.root_of_set(f, &heads, source)
-            && let Some(state) = self.sig_heads.get_mut(&f)
-        {
-            state.root = Some(root);
-        }
-    }
-
     fn record_floor_sig(&mut self, at: Frame, root: Hash) {
         if !at.0.is_multiple_of(self.sig_interval()) {
             return;
@@ -5538,7 +5516,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.repairing_since.get_or_insert(at.frame);
             Finalized::Diverged { mine }
         };
-        self.fill_preview_root(at.frame, &*source);
         self.move_floor(&cut.cut, mine, differs.is_none());
         // Agreement moved past the stranded cuts at or below this one, which this replica rooted on its live line (one
         // the swap doesn't cover, say): they leave the run, so a later run can't fire on two fresh cuts and a stale

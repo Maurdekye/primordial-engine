@@ -341,10 +341,8 @@ fn a_frame_signature_under_a_preview_is_the_plain_replay_s() {
     assert_eq!(mine, theirs, "every signature is the plain replay's");
 }
 
-/// M2 (@fable-reviewer on F1b) and F1c: two signature frames recorded under a preview, then passed by one final cut
-/// while the preview still stands. Before the floor moves, the older takes the root of exactly its set (F1c's
-/// `fill_preview_root`, one per finalize); the other's root can't be had any more, so it is dropped and counted, and
-/// holds no later frame back.
+/// M2 (@fable-reviewer on F1b): a signature frame whose root can't be had any more (recorded under a preview, then
+/// passed by a final cut while the preview still stands) is dropped and counted, and holds no later frame back.
 #[test]
 fn a_signature_frame_whose_root_is_gone_holds_no_later_one_back() {
     let sig_replica = |world: World| {
@@ -374,23 +372,19 @@ fn a_signature_frame_whose_root_is_gone_holds_no_later_one_back() {
         s_plain.put(e);
     }
     s_set.held = Some(Frame(26));
-    for f in 34..=57 {
+    for f in 34..=49 {
         set.advance(Frame(f), &mut s_set);
         plain.advance(Frame(f), &mut s_plain);
     }
-    // A final cut at 56 while the preview from 34 still stands: 40's and 48's records have no root.
-    let cut = cut_at(&on_time, 1, 56);
+    // A final cut at 48 while the preview from 34 still stands: 40's record has no root, and none can be had below it.
+    let cut = cut_at(&on_time, 1, 48);
     let theirs = plain.root_at_cut(&cut, &mut s_plain).expect("plain's root");
     assert_eq!(set.root_at_cut(&cut, &mut s_set).expect("set's root"), theirs);
     let fin = FinalCut { cut, root: theirs, voters: vec![] };
     assert!(matches!(set.finalize(&fin, &mut s_set), Finalized::Agreed));
-    let points = set.sig_points(Frame(57), None, 10, &s_set);
+    let points = set.sig_points(Frame(49), None, 10, &s_set);
     let frames: Vec<u64> = points.iter().map(|p| p.frame.0).collect();
-    let at40 = points.iter().find(|p| p.frame == Frame(40)).expect("40 is signed, rooted before the floor moved");
-    assert_eq!(Some(at40.digest), set.heads_at(Frame(40)).map(|(_, d)| d));
-    let of_set = plain.root_at_cut(&cut_at(&on_time, 2, 40), &mut s_plain).expect("plain's root of that set at 40");
-    assert_eq!(at40.root, of_set, "the root of exactly 40's set");
-    assert!(!frames.contains(&48), "48's root is gone: {frames:?}");
-    assert!(frames.contains(&56), "a later frame is signed in the same call: {frames:?}");
+    assert!(!frames.contains(&40), "40 isn't signed: {frames:?}");
+    assert!(frames.contains(&48), "a later frame is signed in the same call: {frames:?}");
     assert_eq!(set.sig_counts().dropped, 1);
 }

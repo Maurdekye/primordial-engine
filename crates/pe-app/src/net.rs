@@ -430,9 +430,14 @@ pub fn next_sig_boot(path: &Path) -> io::Result<u32> {
         Ok(text) => match text.trim().parse::<u32>() {
             Ok(old) => old.checked_add(1).ok_or_else(|| io::Error::other("the start counter is exhausted"))?,
             Err(_) => {
+                // The fallback is above any value the file could have held: a count bumped once per start stays far
+                // below the clock's seconds since 1970 (about 1.8e9 in 2027), and an earlier fallback was an older
+                // clock reading, which the clock has passed by more than the starts made since, unless a machine
+                // restarts more than once a second or its clock goes back. Reported in the log, never silent
+                // (@engine-architect's conditions).
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let fresh = u32::try_from(now).unwrap_or(u32::MAX - 1).max(1);
-                eprintln!(
+                crate::out!(
                     "frame signatures: the start counter {} was damaged; starting again from {fresh} (the clock's seconds), which no earlier start used",
                     path.display()
                 );
@@ -447,14 +452,7 @@ pub fn next_sig_boot(path: &Path) -> io::Result<u32> {
     let tmp = PathBuf::from(tmp);
     {
         let mut f = std::fs::File::create(&tmp)?;
-        io::Write::write_all(
-            &mut f,
-            format!(
-                "{next}
-"
-            )
-            .as_bytes(),
-        )?;
+        io::Write::write_all(&mut f, format!("{next}\n").as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
@@ -472,7 +470,7 @@ pub fn next_sig_boot(path: &Path) -> io::Result<u32> {
 fn sig_boot() -> u32 {
     let Some(path) = SIG_BOOT_FILE.get() else { return 0 };
     next_sig_boot(path).unwrap_or_else(|e| {
-        eprintln!("frame signatures: the start counter {}: {e}; signing under start 0", path.display());
+        crate::out!("frame signatures: the start counter {}: {e}; signing under start 0", path.display());
         0
     })
 }
