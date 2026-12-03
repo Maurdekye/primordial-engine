@@ -570,14 +570,14 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
                 }
             }
         }
-        // (M2 F1) The replica's next frame signature due goes to S3's `sign_frame`, at most one each
-        // `SIGN_EVERY_FRAMES`, as pe-replica's driver does. A replica without signatures has none due.
+        // (M2 F1) The replica's next frame signature due goes to S3's `sign_frame`, at most `SIGNS_PER_SECOND` a second
+        // at the session's rate, as pe-replica's driver does. A replica without signatures has none due.
         if self.next_sign.is_none_or(|n| present >= n)
             && let Some(point) = self.replica.sig_points_due(self.agree.horizon(), 1, &self.agree).into_iter().next()
         {
             self.agree.sign_frame(point);
             self.signed.push(point);
-            self.next_sign = Some(Frame(present.0 + pe_replica::drive::SIGN_EVERY_FRAMES));
+            self.next_sign = Some(Frame(present.0 + pe_replica::drive::sign_gap(self.clock.rate.hz())));
         }
         self.check_counter();
     }

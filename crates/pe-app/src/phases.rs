@@ -184,6 +184,19 @@ impl Replica for Timed<'_> {
         self.inner.rerun_status()
     }
 
+    fn sig_points_due(
+        &mut self,
+        horizon: Option<pe_seams::Frame>,
+        max: usize,
+        source: &dyn pe_seams::EntrySource,
+    ) -> Vec<pe_seams::SigPoint> {
+        self.inner.sig_points_due(horizon, max, source)
+    }
+
+    fn sig_counts(&self) -> pe_seams::SigCounts {
+        self.inner.sig_counts()
+    }
+
     fn refresh_wanted(&self) -> Option<Cut> {
         self.inner.refresh_wanted()
     }

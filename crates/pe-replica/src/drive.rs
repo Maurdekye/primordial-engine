@@ -17,8 +17,8 @@
 //!    waits, unasked, until the hold is released;
 //! 4. **finalizes:** when S3's final cut changed, or was not ready last time, it goes to `finalize`;
 //! 5. **signs** (M2 F1): the replica's next frame signature due ([`Replica::sig_points_due`]) goes to S3's
-//!    `sign_frame`, at most one every [`SIGN_EVERY_FRAMES`] frames, so a member catching up never outruns the
-//!    receivers' signature budget (@fable-reviewer's F1b Low).
+//!    `sign_frame`, at most [`SIGNS_PER_SECOND`] a second at the rate in force ([`Driver::set_rate`]), so a member
+//!    catching up never outruns the receivers' signature budget (@fable-reviewer's F1b Low and F1c M1).
 //!
 //! The driver keeps which cuts it voted on, which final cut it last finalized, and which holds it placed. The first
 //! two are loop state, not simulation state: dropping them costs at most one repeated vote or `finalize`, which both
@@ -29,10 +29,17 @@ use std::collections::BTreeSet;
 
 use pe_seams::{Advance, Agreement, CutRef, Finalized, Frame, Hash, Replica, RootError, SelfTest, SigPoint};
 
-/// (M2 F1) The fewest frames between two frame signatures this driver passes on: 4 a second at 60 Hz, pe-agree's
-/// refill rate for a sender's signature budget (`pe_agree::sigs::SIG_REFILL_NS`), so a member signing a re-run's or a
-/// settle's backlog spends its burst once and then keeps to the refill.
-pub const SIGN_EVERY_FRAMES: u64 = 15;
+/// (M2 F1) The most frame signatures this driver passes on a second: below pe-agree's refill for a sender's signature
+/// budget, 4 a second (`pe_agree::sigs::SIG_REFILL_NS`), with a margin for arrival jitter, which can bunch two inside
+/// one refill period. A member signing a re-run's or a settle's backlog spends its burst once, then keeps under the
+/// refill.
+pub const SIGNS_PER_SECOND: u64 = 3;
+
+/// (M2 F1) The fewest frames between two frame signatures at `rate_hz`: a third of a second, rounded up (20 at 60 Hz,
+/// 40 at 120 Hz, 10 at 30 Hz).
+pub fn sign_gap(rate_hz: u32) -> u64 {
+    u64::from(rate_hz.max(1)).div_ceil(SIGNS_PER_SECOND)
+}
 
 /// What one [`Driver::drive`] call did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,11 +68,19 @@ pub struct Driver {
     held: BTreeSet<Frame>,
     /// (M2 F1) The first present at which the next frame signature may be passed on.
     next_sign: Option<Frame>,
+    /// (M2 F1) The rate in force ([`Self::set_rate`]); 60 Hz until set.
+    rate_hz: Option<u32>,
 }
 
 impl Driver {
     pub fn new() -> Driver {
         Driver::default()
+    }
+
+    /// (M2 F1) The world's rate in force, which paces the frame signatures ([`sign_gap`]): the caller sets it before
+    /// each call, or once if the rate never changes.
+    pub fn set_rate(&mut self, rate_hz: u32) {
+        self.rate_hz = Some(rate_hz);
     }
 
     /// One tick's S2/S3 glue, in the order of this module's doc. `self_test` is the verdict to publish with this
@@ -129,7 +144,7 @@ impl Driver {
         {
             agree.sign_frame(point);
             report.signed = Some(point);
-            self.next_sign = Some(Frame(present.0 + SIGN_EVERY_FRAMES));
+            self.next_sign = Some(Frame(present.0 + sign_gap(self.rate_hz.unwrap_or(60))));
         }
         report
     }

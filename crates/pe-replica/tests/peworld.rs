@@ -4746,6 +4746,55 @@ mod frame_sigs {
         assert_eq!(r.sig_counts().dropped, 0);
     }
 
+    // (@fable-reviewer's F1c M2) What one `sig_points` call costs with a full window and nothing due, measured, not
+    // asserted: 300 signature frames recorded and signed, over 16 chains. The driver makes such a call on most ticks.
+    // Run in release: `cargo test -p pe-replica --release --test peworld measure_a_full_signature_window -- --ignored
+    // --nocapture`.
+    #[test]
+    #[ignore = "a measurement (release)"]
+    fn measure_a_full_signature_window() {
+        const CHAINS: u32 = 16;
+        let keys = TestKeys::new(9, CHAINS);
+        let mut world = genesis();
+        for i in 0..CHAINS {
+            world.set_member(keys.key(i), perm::EDIT);
+        }
+        let to = 300 * N + 8;
+        let mut s = Source::default();
+        // Each author creates an object with no body (nothing for the physics) every 200 frames, so all 16 chains move.
+        for i in 0..CHAINS {
+            let mut b = EntryBuilder::new(&keys, i);
+            for f in (3 + u64::from(i)..to).step_by(200) {
+                let rows = vec![row(Transform::at(pos(0.1 * f64::from(i), 2.0, 0.0)))];
+                let edit = tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
+                s.add(b.next(Class::Edit, Frame(f), Bytes::from(edit.encode())));
+            }
+        }
+        let mut r = sig_replica(world, true);
+        r.advance(Frame(to), &mut s);
+        let mut signed = 0;
+        loop {
+            let p = r.sig_points(Frame(to), None, 100, &s);
+            if p.is_empty() {
+                break;
+            }
+            signed += p.len();
+        }
+        let records = r.sig_heads(Frame(to)).count();
+        let chains = r.sig_heads(Frame(to)).last().map_or(0, |(_, h)| h.len());
+        assert_eq!(records, 300, "a full window");
+        assert_eq!(chains, CHAINS as usize, "16 chains in the newest record");
+        let calls = 1000;
+        let start = std::time::Instant::now();
+        for _ in 0..calls {
+            assert!(r.sig_points(Frame(to), None, 1, &s).is_empty(), "nothing due");
+        }
+        let each = start.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
+        println!(
+            "MEASURED frame_sigs full_window: {records} records over {chains} chains, {signed} signed; one call with              nothing due {each:.1} us"
+        );
+    }
+
     // H1 (@neon-reviewer on F1b): a final cut on a signature frame that leaves out an entry the live history stepped
     // re-bases the live state on the cut there; the record at that frame becomes the cut's state, so the point signed
     // there pairs the cut's digest with the cut's root, as a member that never had the entry signs it.

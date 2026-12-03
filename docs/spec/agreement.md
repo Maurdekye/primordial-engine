@@ -1076,7 +1076,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     that entry's id) and the root. The member signs (domain `pe.agree.framesig.v1`, with the line; the frame, digest,
     root and a revision) and sends it to every other member; the same frame, digest and root again sends nothing. A
     revision is `boot << 32 | n`, `boot` a start counter the driver keeps durable, so a restart never signs two roots
-    under one revision. A signature is taken only from its signer, a member of this epoch (F4 makes it "a member at
+    under one revision (pe-app keeps it beside the identity file, synced before use; a damaged file starts again from
+    the clock's seconds since 1970, above any count of starts, and counts on from there). A signature is taken only from its signer, a member of this epoch (F4 makes it "a member at
     the frame"), on the grid, from 300 signature frames behind the receiver's present to 10 ahead, within its sender's
     budget (32, one more each 250 ms), at most 8 digests per signer and frame (the lowest revision goes first); a bad
     signature is a fault. Per digest the highest revision's root is kept, and two roots under one revision are

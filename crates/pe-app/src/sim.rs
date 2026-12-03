@@ -353,6 +353,13 @@ pub struct SimStats {
     pub rerun_fold_fallbacks: u64,
     /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
+    /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
+    /// signed (S2 v1.20's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
+    /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
+    pub sig_signed: u64,
+    pub sig_unrecorded: u64,
+    pub sig_dropped: u64,
+    pub sig_wrong_set: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes
     /// no rollback line, so these and the log's `voids:` line are its only trace (@diverge-eng, K4's
@@ -2002,6 +2009,9 @@ impl Sim {
         (self.stats.rerun_stalls, self.stats.rerun_capped) = (reruns.stalls, reruns.capped);
         (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
         self.stats.rerun_stranded_alone = reruns.stranded_alone;
+        let sigs = self.replica.sig_counts();
+        (self.stats.sig_unrecorded, self.stats.sig_dropped, self.stats.sig_wrong_set) =
+            (sigs.unrecorded, sigs.dropped, sigs.wrong_set);
         let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
         self.stats.rerun_age_max_ms = self.stats.rerun_age_max_ms.max(age_ms);
         match verdict {
@@ -3062,9 +3072,12 @@ impl Sim {
                 #[cfg(test)]
                 entries: self.final_entries.as_deref(),
             };
+            // (M2 F1) Frame signatures are paced at the rate in force.
+            self.driver.set_rate(self.clock.rate_hz());
             self.driver.drive(&mut timed, &mut *self.agree, Frame(p.0 + 1), self.self_test)
         };
         self.stats.coalesce = self.coalesce.stats;
+        self.stats.sig_signed += u64::from(report.signed.is_some());
         let frames = report.advance.resimulated + report.advance.stepped;
         if let Some(b) = self.budget.observe(frames, started.elapsed()) {
             self.replica.set_budget(b);
@@ -6536,6 +6549,17 @@ pub(crate) mod tests {
         fn runner_identity(&self) -> Option<pe_seams::RunnerIdentity> {
             self.inner.runner_identity()
         }
+        fn sig_points_due(
+            &mut self,
+            horizon: Option<Frame>,
+            max: usize,
+            source: &dyn pe_seams::EntrySource,
+        ) -> Vec<pe_seams::SigPoint> {
+            self.inner.sig_points_due(horizon, max, source)
+        }
+        fn sig_counts(&self) -> pe_seams::SigCounts {
+            self.inner.sig_counts()
+        }
         fn module(&self, hash: &pe_seams::Hash) -> Option<bytes::Bytes> {
             self.inner.module(hash)
         }
@@ -7804,10 +7828,17 @@ pub(crate) mod tests {
     /// B's lead at the end, B's entries voided as late over the whole run (@design-reviewer counted none there
     /// either), the share of ticks past 6 s at which A's view was at the present, both final frames, and the edits B
     /// made.
-    /// The run's lead, late voids, current share, final frames and edits, and the most any member's re-run backstop
+    /// The run's lead, late voids, current share, final frames and edits, the most any member's re-run backstop
     /// counted (`SimStats::rerun_stranded`, `rerun_fold_fallbacks` and `rerun_stranded_alone` together; 0 here,
-    /// as a bug for the first two and to look at for the last).
-    fn a_slow_member_run(lo_ms: i64, hi_ms: i64, stamp_ahead: bool) -> (u64, usize, f64, [u64; 2], u64, u64) {
+    /// as a bug for the first two and to look at for the last), and the frame signatures (M2 F1): the fewest any
+    /// member passed to agreement, and the most any member's three signature counts add to (`SimStats::sig_unrecorded`,
+    /// `sig_dropped`, `sig_wrong_set`; 0 in an ordinary run).
+    #[allow(clippy::type_complexity)]
+    fn a_slow_member_run(
+        lo_ms: i64,
+        hi_ms: i64,
+        stamp_ahead: bool,
+    ) -> (u64, usize, f64, [u64; 2], u64, u64, (u64, u64)) {
         use crate::api::{Facts, Ports};
         use pe_agree::{Node, NodeConfig};
         use pe_api::queue::Submission;
@@ -7919,7 +7950,19 @@ pub(crate) mod tests {
             })
             .max();
         let edits = sims[1].0.stats().edits;
-        (lead, late, current as f64 / counted as f64, [fin(0), fin(1)], edits, backstop.unwrap_or(0))
+        for (i, (sim, _, _)) in sims.iter().enumerate() {
+            let st = sim.stats();
+            println!(
+                "MEASURED frame_sigs slow member {lo_ms}-{hi_ms} ms, machine {i}: signed {}, unrecorded {}, dropped {},                  wrong_set {}",
+                st.sig_signed, st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set
+            );
+        }
+        let signed = (sims.iter()).map(|(sim, _, _)| sim.stats().sig_signed).min().unwrap_or(0);
+        let counts = (sims.iter())
+            .map(|(sim, _, _)| sim.stats().sig_unrecorded + sim.stats().sig_dropped + sim.stats().sig_wrong_set)
+            .max()
+            .unwrap_or(0);
+        (lead, late, current as f64 / counted as f64, [fin(0), fin(1)], edits, backstop.unwrap_or(0), (signed, counts))
     }
 
     /// The acceptance on a fixed 1.2 s link: B's lead settles at the excess (72 - 6 + 3 = 69 frames, give or take the
@@ -7928,8 +7971,12 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "12 s of two members in the ball pit: release (--include-ignored)")]
     fn a_slow_member_stamps_ahead_and_none_of_its_entries_is_void_on_a_fixed_link() {
-        let (lead, late, current, fin, edits, backstop) = a_slow_member_run(1200, 1200, true);
+        let (lead, late, current, fin, edits, backstop, (signed, sig_counts)) = a_slow_member_run(1200, 1200, true);
         assert_eq!(backstop, 0, "a re-run backstop fired");
+        // M2 F1 (@fable-reviewer's F1c 3): an ordinary two-member run signs, and no signature frame of either member
+        // goes unrecorded, is dropped for want of a root, or has its set root refused.
+        assert!(signed > 0, "each member passed frame signatures to agreement");
+        assert_eq!(sig_counts, 0, "a member's signature counts");
         println!(
             "fixed 1.2 s: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}"
         );
@@ -7946,7 +7993,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "12 s of two members in the ball pit: release (--include-ignored)")]
     fn a_slow_member_stamps_ahead_and_none_of_its_entries_is_void_on_a_jittered_link() {
-        let (lead, late, current, fin, edits, backstop) = a_slow_member_run(900, 1500, true);
+        let (lead, late, current, fin, edits, backstop, _) = a_slow_member_run(900, 1500, true);
         assert_eq!(backstop, 0, "a re-run backstop fired");
         println!("0.9-1.5 s: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}");
         assert!((70..=93).contains(&lead), "B's lead {lead}");
@@ -7960,7 +8007,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "a control, in release: without stamp-ahead the slow member's entries void or finality stalls"]
     fn without_stamp_ahead_a_slow_member_s_entries_void_or_finality_stalls() {
-        let (lead, late, current, fin, edits, _) = a_slow_member_run(1200, 1200, false);
+        let (lead, late, current, fin, edits, _, _) = a_slow_member_run(1200, 1200, false);
         println!("no lead: lead {lead}, late voids {late}, A at present {current:.3}, finals {fin:?}, edits {edits}");
         assert!(late > 0 || fin.iter().any(|&f| f < 540), "late voids {late}, finals {fin:?}");
     }
@@ -8204,6 +8251,9 @@ pub(crate) mod tests {
         capped: u64,
         /// Changes reported below the replica's tail (`RerunStatus::horizon_violations`): 0, or a bug.
         horizon_violations: u64,
+        /// (M2 F1) Frame signatures passed to agreement, then the three signature counts (`SimStats::sig_*`):
+        /// reported here, not asserted, since a dark member is no ordinary run (@fable-reviewer's F1c 3).
+        sigs: [u64; 4],
     }
 
     /// P2-6' (v0.1.3's join guard, @fable-reviewer's M1/M2 on 7a8443a6c): member 0's inviter, driven as
@@ -8444,6 +8494,10 @@ pub(crate) mod tests {
                     stalls: reruns.stalls,
                     capped: reruns.capped,
                     horizon_violations: reruns.horizon_violations,
+                    sigs: {
+                        let st = sim.stats();
+                        [st.sig_signed, st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set]
+                    },
                 }
             })
             .collect()

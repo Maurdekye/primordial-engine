@@ -43,7 +43,7 @@ use bytes::Bytes;
 
 use crate::agree::{Cut, CutRef, FinalCut, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
-use crate::frames::SigPoint;
+use crate::frames::{SigCounts, SigPoint};
 use crate::ids::{EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
@@ -864,6 +864,13 @@ pub trait Replica: Send {
     fn sig_points_due(&mut self, horizon: Option<Frame>, max: usize, source: &dyn EntrySource) -> Vec<SigPoint> {
         let _ = (horizon, max, source);
         Vec::new()
+    }
+
+    /// (S2 v1.20; M2 F1) What kept this machine's own signature frames from being signed, counted since its start:
+    /// frames passed without a record, records dropped for a root that can't be had, set roots refused. 0 in an
+    /// ordinary session; pe-app reports them. Default: none (a replica without signatures).
+    fn sig_counts(&self) -> SigCounts {
+        SigCounts::default()
     }
 
     /// (S2 v1.16, v0.1.3 P5) This machine's late-entry re-runs (replica.md, P5): the running job's progress, if one

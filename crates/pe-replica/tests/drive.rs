@@ -376,25 +376,31 @@ fn a_rollback_or_a_rebuilt_replica_never_leaves_a_hold_behind() {
 }
 
 /// M2 F1: after the votes and `finalize`, the replica's next frame signature due goes to S3's `sign_frame`, one at a
-/// time and at most one every `SIGN_EVERY_FRAMES` frames, so a backlog (a re-run's, a settle's) is spread out within
-/// the receivers' signature budget (@fable-reviewer's F1b Low).
+/// time and at most `SIGNS_PER_SECOND` a second at the rate in force, so a backlog (a re-run's, a settle's) is spread
+/// out within the receivers' signature budget (@fable-reviewer's F1b Low and F1c M1): every 20 frames at 60 Hz, every
+/// 40 at 120 Hz.
 #[test]
-fn frame_signatures_are_signed_after_finalize_one_per_fifteen_frames() {
-    let mut n = node();
-    let point = |f: u64| pe_seams::SigPoint { frame: Frame(f), digest: Hash([f as u8; 32]), root: Hash([1; 32]) };
-    n.replica.due = (1..=3).map(|i| point(120 * i)).collect();
-    n.agree.final_cut = Some(final_cut(0, 4));
-    let r = n.tick(8, SelfTest::NotRun);
-    assert_eq!(
-        n.log(),
-        ["replica.advance 8", "replica.finalize h0", "replica.sig_points_due 120", "agree.sign_frame 120"]
-    );
-    assert_eq!(r.signed, Some(point(120)));
-    let gap = pe_replica::drive::SIGN_EVERY_FRAMES;
-    for present in 9..8 + gap {
-        assert_eq!(n.tick(present, SelfTest::NotRun).signed, None, "at {present}: within {gap} frames of the last");
+fn frame_signatures_are_signed_after_finalize_three_a_second_at_the_rate_in_force() {
+    for (rate, gap) in [(None, 20), (Some(60), 20), (Some(120), 40), (Some(30), 10)] {
+        let mut n = node();
+        if let Some(hz) = rate {
+            n.driver.set_rate(hz);
+        }
+        assert_eq!(gap, pe_replica::drive::sign_gap(rate.unwrap_or(60)));
+        let point = |f: u64| pe_seams::SigPoint { frame: Frame(f), digest: Hash([f as u8; 32]), root: Hash([1; 32]) };
+        n.replica.due = (1..=3).map(|i| point(120 * i)).collect();
+        n.agree.final_cut = Some(final_cut(0, 4));
+        let r = n.tick(8, SelfTest::NotRun);
+        assert_eq!(
+            n.log(),
+            ["replica.advance 8", "replica.finalize h0", "replica.sig_points_due 120", "agree.sign_frame 120"]
+        );
+        assert_eq!(r.signed, Some(point(120)));
+        for present in 9..8 + gap {
+            assert_eq!(n.tick(present, SelfTest::NotRun).signed, None, "{rate:?}: at {present}, within {gap} frames");
+        }
+        assert_eq!(n.tick(8 + gap, SelfTest::NotRun).signed, Some(point(240)));
+        assert_eq!(n.tick(8 + 2 * gap, SelfTest::NotRun).signed, Some(point(360)));
+        assert_eq!(n.tick(8 + 3 * gap, SelfTest::NotRun).signed, None, "nothing left due");
     }
-    assert_eq!(n.tick(8 + gap, SelfTest::NotRun).signed, Some(point(240)));
-    assert_eq!(n.tick(8 + 2 * gap, SelfTest::NotRun).signed, Some(point(360)));
-    assert_eq!(n.tick(8 + 3 * gap, SelfTest::NotRun).signed, None, "nothing left due");
 }

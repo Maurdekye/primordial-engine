@@ -409,9 +409,6 @@ pub fn default_identity_path() -> io::Result<PathBuf> {
     })
 }
 
-/// This machine's identity seed: read from `path` (64 hex digits), or made from the OS's randomness and written there
-/// on first use, readable by its owner only on Unix. The member key and pe-agree's signer both derive from it
-/// (app.md 4 step 2).
 /// (M2 F1) The file this machine's frame-signature start counter is kept in, beside its identity file: set once by main.
 static SIG_BOOT_FILE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -423,31 +420,55 @@ pub fn set_sig_boot_file(identity: &Path) {
 }
 
 /// (M2 F1, design note 2.3, engine-architect's L5) The next start counter for this machine's frame-signature
-/// revisions: the stored one plus one, written back durably (a new file, synced, then renamed over the old) before it
-/// is used, so a restart never signs two roots under one revision. A missing file counts as 0; an unreadable one, or
-/// none set (tests, local play), as 0 too, with nothing written.
+/// revisions: the stored one plus one, written back durably before it is used (a new file, synced, renamed over the
+/// old, and on Unix the folder synced too), so a restart never signs two roots under one revision. A missing file
+/// counts as 0. A damaged one (not a count) is replaced by a start that can't have been used: the wall clock's seconds
+/// since 1970, which is far above any count of starts, and every later start counts on from it (@fable-reviewer's
+/// F1c Low). An error is returned only where the file can't be read or written.
 pub fn next_sig_boot(path: &Path) -> io::Result<u32> {
-    let old = match std::fs::read_to_string(path) {
-        Ok(text) => {
-            text.trim().parse::<u32>().map_err(|_| io::Error::other(format!("{}: not a count", path.display())))?
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+    let next = match std::fs::read_to_string(path) {
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(old) => old.checked_add(1).ok_or_else(|| io::Error::other("the start counter is exhausted"))?,
+            Err(_) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let fresh = u32::try_from(now).unwrap_or(u32::MAX - 1).max(1);
+                eprintln!(
+                    "frame signatures: the start counter {} was damaged; starting again from {fresh} (the clock's                      seconds), which no earlier start used",
+                    path.display()
+                );
+                fresh
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 1,
         Err(e) => return Err(e),
     };
-    let next = old.checked_add(1).ok_or_else(|| io::Error::other("the start counter is exhausted"))?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     {
         let mut f = std::fs::File::create(&tmp)?;
-        io::Write::write_all(&mut f, format!("{next}\n").as_bytes())?;
+        io::Write::write_all(
+            &mut f,
+            format!(
+                "{next}
+"
+            )
+            .as_bytes(),
+        )?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    // On Unix a rename is durable only once its folder is synced: without it a power loss just after the start can
+    // bring the old count back.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?.sync_all()?;
+    }
     Ok(next)
 }
 
-/// (M2 F1) This start's counter for a new node, from [`set_sig_boot_file`]'s file; 0 without one.
+/// (M2 F1) This start's counter for a new node, from [`set_sig_boot_file`]'s file; 0 without one (tests, local play).
+/// A file that can't be read or written signs under start 0, said once.
 fn sig_boot() -> u32 {
     let Some(path) = SIG_BOOT_FILE.get() else { return 0 };
     next_sig_boot(path).unwrap_or_else(|e| {
@@ -456,6 +477,9 @@ fn sig_boot() -> u32 {
     })
 }
 
+/// This machine's identity seed: read from `path` (64 hex digits), or made from the OS's randomness and written there
+/// on first use, readable by its owner only on Unix. The member key and pe-agree's signer both derive from it
+/// (app.md 4 step 2).
 pub fn identity_seed(path: &Path) -> io::Result<[u8; 32]> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -3519,7 +3543,7 @@ B's console {notices_b:?}",
     }
 
     // M2 F1 (design note 2.3, engine-architect's L5): the frame signatures' start counter rises at each start and
-    // survives it, so a restarted member never reuses a revision; a damaged file is an error, never a silent 0.
+    // survives it, so a restarted member never reuses a revision.
     #[test]
     fn the_signature_start_counter_rises_at_each_start() {
         let dir = std::env::temp_dir().join(format!("pe-app-sigboot-test-{}", std::process::id()));
@@ -3529,8 +3553,12 @@ B's console {notices_b:?}",
         assert_eq!(next_sig_boot(&path).unwrap(), 1, "a first start");
         assert_eq!(next_sig_boot(&path).unwrap(), 2, "a restart");
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "2", "kept on disk");
+        // A damaged file starts again from a start no earlier one used (the clock's seconds), kept on disk, and counts
+        // on from there (@fable-reviewer's F1c Low).
         std::fs::write(&path, "garbled").unwrap();
-        assert!(next_sig_boot(&path).is_err());
+        let fresh = next_sig_boot(&path).unwrap();
+        assert!(fresh > 1_000_000_000, "a start above any count: {fresh}");
+        assert_eq!(next_sig_boot(&path).unwrap(), fresh + 1, "and counts on from it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

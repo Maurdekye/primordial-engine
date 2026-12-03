@@ -86,6 +86,18 @@ pub enum SigEvent {
     Misbehaviour { signer: MemberKey, frame: Frame, digest: Hash, revision: u64, roots: [Hash; 2] },
 }
 
+/// (S2 v1.20; M2 F1) What kept this machine's own signature frames from being signed, counted since its start
+/// (@fable-reviewer's reviews of F1b): this machine's figures, never world state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigCounts {
+    /// Signature frames passed without a record: the state's heads couldn't be made absolute.
+    pub unrecorded: u64,
+    /// Records dropped because no root of their state can be had any more.
+    pub dropped: u64,
+    /// Set roots refused because the state re-stepped didn't hold the set asked for.
+    pub wrong_set: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
