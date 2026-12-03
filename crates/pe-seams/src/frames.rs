@@ -86,7 +86,7 @@ pub enum SigEvent {
     Misbehaviour { signer: MemberKey, frame: Frame, digest: Hash, revision: u64, roots: [Hash; 2] },
 }
 
-/// (S2 v1.20; M2 F1) What kept this machine's own signature frames from being signed, counted since its start
+/// (S2 v1.21; M2 F1) What kept this machine's own signature frames from being signed, counted since its start
 /// (@fable-reviewer's reviews of F1b): this machine's figures, never world state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SigCounts {

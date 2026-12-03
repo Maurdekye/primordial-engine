@@ -856,7 +856,7 @@ pub trait Replica: Send {
         Vec::new()
     }
 
-    /// (S2 v1.20; M2 F1, @fable-reviewer's design note 2.3) The frame signatures due, at most `max`, oldest first:
+    /// (S2 v1.21; M2 F1, @fable-reviewer's design note 2.3) The frame signatures due, at most `max`, oldest first:
     /// this machine's own state at signature frames that no rollback can change any more (below its rollback floor,
     /// which while the vote runs is its newest final cut), each with the set digest of the entries it applied and its
     /// root. `horizon`: the source's h, below which a frame is settled (rule 3). What is returned counts as signed;
@@ -866,7 +866,7 @@ pub trait Replica: Send {
         Vec::new()
     }
 
-    /// (S2 v1.20; M2 F1) What kept this machine's own signature frames from being signed, counted since its start:
+    /// (S2 v1.21; M2 F1) What kept this machine's own signature frames from being signed, counted since its start:
     /// frames passed without a record, records dropped for a root that can't be had, set roots refused. 0 in an
     /// ordinary session; pe-app reports them. Default: none (a replica without signatures).
     fn sig_counts(&self) -> SigCounts {
