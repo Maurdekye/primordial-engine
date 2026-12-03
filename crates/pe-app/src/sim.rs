@@ -8517,6 +8517,10 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         for (i, m) in seen.iter().enumerate() {
             println!("member {i}: re-run stalls {}, capped samples {}", m.stalls, m.capped);
+            let [signed, unrecorded, dropped, wrong_set] = m.sigs;
+            println!(
+                "MEASURED frame_sigs dark {dark:?} keep_s {keep_s}, member {i}: signed {signed}, unrecorded {unrecorded},                  dropped {dropped}, wrong_set {wrong_set}"
+            );
             let at = format!("keep_s {keep_s}, dark {dark:?}, member {i}: {m:?}");
             if m.final_frame + 60 < frames {
                 out.push(format!("{at}: finality didn't reach the present"));

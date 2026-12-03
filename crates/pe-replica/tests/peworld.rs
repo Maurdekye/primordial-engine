@@ -4757,13 +4757,13 @@ mod frame_sigs {
         let keys = TestKeys::new(9, CHAINS);
         let mut world = genesis();
         for i in 0..CHAINS {
-            world.set_member(keys.key(i), perm::EDIT);
+            world.set_member(keys.key(i as usize), perm::EDIT);
         }
         let to = 300 * N + 8;
         let mut s = Source::default();
         // Each author creates an object with no body (nothing for the physics) every 200 frames, so all 16 chains move.
         for i in 0..CHAINS {
-            let mut b = EntryBuilder::new(&keys, i);
+            let mut b = EntryBuilder::new(&keys, i as usize);
             for f in (3 + u64::from(i)..to).step_by(200) {
                 let rows = vec![row(Transform::at(pos(0.1 * f64::from(i), 2.0, 0.0)))];
                 let edit = tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
