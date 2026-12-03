@@ -1103,6 +1103,9 @@ pub struct RerunStatus {
     pub followups: u64,
     pub followup_frames: u64,
     pub followup_unpinned: u64,
+    /// (S2 v1.23) Finalizes held back because my root at the cut came from a running job's copy no swap had handed
+    /// over yet, waiting for that swap (replica.md, P4, "A cut a running copy rooted").
+    pub final_waits: u64,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

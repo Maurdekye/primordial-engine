@@ -7889,7 +7889,7 @@ pub(crate) mod tests {
             let r = &m.rerun;
             println!(
                 "member {i}: final frame {} of {frames} (agreement's {}), {} voids; re-runs: {} parked waits \
-                 (longest {} frames), {} follow-ups ({} frames, {} unpinned), stranded {}",
+                 (longest {} frames), {} follow-ups ({} frames, {} unpinned), {} final waits, stranded {}",
                 m.final_frame,
                 m.agreed_frame,
                 m.voids,
@@ -7898,6 +7898,7 @@ pub(crate) mod tests {
                 r.followups,
                 r.followup_frames,
                 r.followup_unpinned,
+                r.final_waits,
                 r.stranded
             );
         }
@@ -7961,7 +7962,10 @@ pub(crate) mod tests {
             assert!(m.agreed_frame + 60 >= frames, "member {i}: agreement didn't reach the present: {m:?}");
             assert!(m.final_frame + 120 >= m.agreed_frame, "member {i}: published 2 s or more behind agreement: {m:?}");
             assert!(!m.rerun.under_way, "member {i}: a re-run still under way at the end: {m:?}");
-            assert!(m.diverged == 0 && m.rung_failures == 0, "member {i}: diverged or failed a rung: {m:?}");
+            assert!(
+                m.diverged == 0 && m.rung_failures == 0 && m.damaged == 0,
+                "member {i}: diverged, failed a rung or was repaired: {m:?}"
+            );
             assert!(m.rerun.stranded == 0 && m.rerun.horizon_violations == 0, "member {i}: {m:?}");
             assert!(m.rerun.parked_wait_max <= 120, "member {i}: a swap waited for the live line 2 s or more: {m:?}");
         }

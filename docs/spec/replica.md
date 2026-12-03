@@ -694,7 +694,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     rewinds the job's feed and one below T queues the follow-up, as for any running job. What bounds the wait: the live
     line's re-step from its roll-back floor to T between changes. A member whose live line is pinned below T by changes
     arriving faster than that re-step waits as long as they keep coming (no worse than the chain of restarts it
-    replaces). The waits are counted (S2 v1.23's `RerunStatus::parked_waits`, and `parked_wait_max`, the longest in
+    replaces). The floor can't pass a waiting T: it moves only by a final cut, whose root needs the live line at its
+    frame, and the swap waits only while T is above the live frame (or a replay runs, which a rung-1 replay ends by
+    cancelling the job). Only a threaded job's swap published between two advances can be passed in that gap; it is
+    stale as before A1, and A1 doesn't lengthen that gap. The waits are counted (S2 v1.23's `RerunStatus::parked_waits`, and `parked_wait_max`, the longest in
     live present frames, the running one included), and pe-app's cliff rows print and bound them. Tests [V]:
     `restore.rs`'s `a_swap_parked_above_the_live_line_is_not_installed_while_the_line_stays_below_it` (the control:
     further changes below the floor keep the live line below T; red on main: installed stale, a second job) and
@@ -743,7 +746,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     Finalized at once, it took the floor's vector from the last swap's copy below T, which lacks the late entry, and at
     or above T it moved the floor with no state, no vector and, past the clear at or above T, no re-run left to give
     one. So a floor with no state exists only below a standing T, which no roll-back goes below; debug assertions check
-    it at every such finalize. With nothing left to run, the swap never comes and the cut answers `Damaged` (rung 2). A
+    it at every such finalize. It waits only on a run that can still pass the cut (a job based at or below it, a
+    pending start or follow-up whose change is at or below it, the same test as the backstop's); with none, the swap
+    that would hand its root over never comes and the cut answers `Damaged` (rung 2). A
     root from T's held state whose snapshot `release` let go is re-stepped from T once. Test [V]: `restore.rs`'s
     `a_cut_a_follow_up_s_copy_rooted_goes_final_only_after_its_swap` (a push stamped just above the floor landing after
     the first swap, one more landing above the stateless floor after a waiting cut went final; asked one cut at a
@@ -813,7 +818,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     rest of it waits for a follow-up whose change is near the edge, while the copy keeps only its newest 8 states. The
     copy now pins its newest state at or below the queued follow-up's change, or, with none queued, at or below the
     source's horizon (the arrival edge: 406 of the told row's 407 changes landed at it), and keeps it whatever the
-    window (`Job::pin`); the swap hands it over and keeps it among `rerun_states` while that follow-up waits. A
+    window (`Job::pin`); the swap hands it over and keeps it among `rerun_states` while that follow-up waits. The copy
+    then keeps its fed entries from the pinned state on: at most the job's span, which the source holds for the same
+    span anyway (with the horizon held still by a silent member, that is the whole job's). A
     heuristic, not an invariant: the replica keeps the largest horizon it was given, a source can report a change below
     it above the tail (uncounted; `horizon_violations` counts only those below the tail), and a later change can land
     below a queued follow-up's. A follow-up that starts below its pinned state, or with none, is the base search's

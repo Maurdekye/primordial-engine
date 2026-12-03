@@ -1541,6 +1541,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             match job.feed(g, set, cap) {
                 Ok(crate::rerun::Fed::Missed(_)) => {
                     self.rerun = None;
+                    self.swap_wait = None;
                     self.reruns.missed += 1;
                     self.rerun_pending = Some(g);
                     return;
@@ -1551,6 +1552,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         if let Some(g) = job.take_missed() {
             self.rerun = None;
+            self.swap_wait = None;
             self.reruns.missed += 1;
             self.rerun_pending = Some(g);
             return;
@@ -1808,6 +1810,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     fn fail_rerun(&mut self) {
+        self.swap_wait = None;
         let lost = [Some(self.rerun_base), self.rerun_followup].into_iter().flatten().min();
         if let Some(l) = lost {
             self.lose_rerun(l);
@@ -2067,6 +2070,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// An import or a rung-1 replay replaces the history a job was re-running (fable's point 5).
     fn cancel_rerun(&mut self) {
         self.rerun = None;
+        self.swap_wait = None;
         self.rerun_pending = None;
         self.rerun_followup = None;
         self.rerun_states.clear();
@@ -2286,11 +2290,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn stranded_cut(&mut self, cut: CutRef, floor: Frame, runs_can_help: bool) -> Result<Hash, RootError> {
         let at = cut.frame;
         let fold_can = self.fold.as_ref().is_none_or(|(f, _)| *f <= floor) && !self.fold_marks.contains_key(&floor);
-        let can_change = runs_can_help
-            && ((self.rerun.is_some() && self.rerun_base <= at)
-                || self.rerun_pending.is_some_and(|p| p <= at)
-                || self.rerun_followup.is_some_and(|f| f <= at)
-                || fold_can);
+        let can_change = runs_can_help && (self.a_run_can_reach(at) || fold_can);
         if can_change {
             self.stranded_cuts.retain(|_, (_, counted)| *counted);
             return Err(RootError::Pending);
@@ -2313,6 +2313,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.reruns.stranded += 1;
         Err(RootError::Damaged)
+    }
+
+    /// Something that runs can still pass frame `at` (C(1), C(2); @fable-reviewer): the running job if its base is at
+    /// or below it (a copy from above it never passes it), a pending start or a follow-up if its change is at or below
+    /// it.
+    fn a_run_can_reach(&self, at: Frame) -> bool {
+        (self.rerun.is_some() && self.rerun_base <= at)
+            || self.rerun_pending.is_some_and(|p| p <= at)
+            || self.rerun_followup.is_some_and(|f| f <= at)
     }
 
     /// History below the floor that is stale from `f` up (P2): a change reported at `f`, or my own prediction ending
@@ -5746,10 +5755,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                         && self.held_here(&mine).is_none()
                         && (at.frame >= t || self.rerun_passed.get(&at.frame).map(|(_, r)| *r) != Some(mine)) =>
                 {
+                    // It waits only on a run that can still pass the cut: one based above it never hands its root
+                    // over (a missed job restarted above it, say), and the cut goes to rung 2 at once.
                     let from_copy = self.rerun_roots.get(&at) == Some(&mine);
-                    if from_copy
-                        && (self.rerun.is_some() || self.rerun_pending.is_some() || self.rerun_followup.is_some())
-                    {
+                    if from_copy && self.a_run_can_reach(at.frame) {
                         self.reruns.final_waits += 1;
                         return Finalized::NotReady;
                     }
@@ -6196,11 +6205,15 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             under_way: self.rerun_late || !self.rerun_idle() || self.rerun_floor.is_some(),
             horizon_violations: self.horizon_violations,
             parked_waits: self.reruns.parked_waits,
-            parked_wait_max: (self.reruns.parked_wait_max)
-                .max(self.swap_wait.map_or(0, |since| self.rerun_now.0.saturating_sub(since.0))),
+            parked_wait_max: (self.reruns.parked_wait_max).max(
+                self.swap_wait
+                    .filter(|_| self.rerun.is_some())
+                    .map_or(0, |since| self.rerun_now.0.saturating_sub(since.0)),
+            ),
             followups: self.reruns.followups,
             followup_frames: self.reruns.followup_frames,
             followup_unpinned: self.reruns.followup_unpinned,
+            final_waits: self.reruns.final_waits,
         }
     }
 
