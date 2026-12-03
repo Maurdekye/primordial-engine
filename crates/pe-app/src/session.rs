@@ -45,6 +45,15 @@ pub const WORLD_NAME: &str = "M1 ball pit";
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long an invite stays valid.
 pub const INVITE_VALID: Duration = Duration::from_secs(3600);
+/// A session's `T_join`, the age past which an opener fails a join that took no step: [`T_JOIN`].
+#[cfg(not(test))]
+const SESSION_T_JOIN: Duration = T_JOIN;
+/// In tests, [`T_JOIN`] plus 60 s, the margin net.rs's `scripted_join` calls `LOADED`: under pe-app's parallel release
+/// run on a loaded machine, a joiner's step took more than 30 s, and the opener refused it ("the join took no step for
+/// 30 s", @integrator-13's timing-l2-p2.log, two rows). No session test exercises the cut itself; join.rs and net.rs
+/// do, with their own `T_join` (@coordinator-opus's ruling (a), 2026-12-03).
+#[cfg(test)]
+const SESSION_T_JOIN: Duration = Duration::from_secs(T_JOIN.as_secs() + 60);
 
 /// The stop's bounds (design d3 section 2, M1): past one, the thread is left behind, named, and the stop goes on.
 pub const SPAWN_STOP: Duration = Duration::from_secs(6);
@@ -333,7 +342,7 @@ pub fn start_with(
                 home: content,
             };
             let opened = ep
-                .open_alone(&p, INVITE_VALID, T_JOIN, runner)
+                .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
             home_line = Some(opened.genesis.line());
             let mut s = opened.session;
@@ -384,7 +393,7 @@ pub fn start_with(
                 Some(b) => Box::new(builds::JoinBuilds(b.clone())),
                 None => Box::new(net::NoBuilds),
             };
-            let joined = ep.join_at_cut_with(invite, rate, JOIN_TIMEOUT, T_JOIN, cancel, ready, &*prebuild);
+            let joined = ep.join_at_cut_with(invite, rate, JOIN_TIMEOUT, SESSION_T_JOIN, cancel, ready, &*prebuild);
             // A join that ended mid-build (a cancel, a refusal) leaves no build running into the next session's.
             if let (Err(_), Some(b)) = (&joined, &builder) {
                 b.cancel();
@@ -2005,7 +2014,10 @@ mod tests {
         let md = manager(94, port_d);
         assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         at_rx.recv_timeout(Duration::from_secs(90)).expect("D welcomed and at its ready");
-        // C, by A's invite, builds beside D and takes the slot: its Admit moves A's session under D's welcome.
+        // C, by A's invite, builds beside D and takes the slot: its Admit moves A's session under D's welcome. D is held
+        // through C's whole join, so a loaded machine needs the session tests' `T_join` (SESSION_T_JOIN): with 30 s, C's
+        // join outlasted D's while D was held, and A refused D, "the join took no step for 30 s" (@integrator-13's
+        // timing-l2-p2.log).
         let mc = manager(93, free_port());
         assert!(mc.asker().ask(Want::Join(Invite::decode(a.invite().expect("A's invite")).unwrap())));
         joined(&mc.asker(), "C");
@@ -2039,8 +2051,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         let asked = Instant::now();
         assert!(ask.ask(Want::Cancel), "Cancel is taken before JoinReady");
+        // The cancel ends the join, never the join's timeout: its failure line comes well inside it. Then B opens a
+        // session of its own, a start a loaded machine slows (over 20 s in pe-app's parallel release run,
+        // @integrator-13's timing-l2-p2.log), so that wait is only a hang guard.
         assert!(
-            until(Duration::from_secs(20), || {
+            until(JOIN_TIMEOUT / 2, || ask.view().failure.is_some()),
+            "the join ended within half its timeout: {:?}",
+            ask.view()
+        );
+        let cancelled = asked.elapsed();
+        assert!(
+            until(JOIN_TIMEOUT / 2, || {
                 let v = ask.view();
                 v.step.is_none() && matches!(v.role, Some(Role::Opener { .. }))
             }),
@@ -2049,6 +2070,7 @@ mod tests {
         );
         let v = ask.view();
         assert!(v.failure.as_deref().is_some_and(|f| f.contains("cancelled")), "{:?}", v.failure);
+        crate::out!("cancel to the join's end: {} ms", cancelled.as_millis());
         let Some(Role::Opener { warning, .. }) = v.role else { unreachable!() };
         assert_eq!(warning, None, "the join's endpoint let the port go before the new session bound it");
         // The cancel itself is quick; the rest is the new session's start.
@@ -2131,14 +2153,14 @@ mod tests {
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
         assert!(ask.ask(Want::Join(invite)));
-        assert!(
-            until(Duration::from_secs(60), || {
-                let v = ask.view();
-                v.step.is_none() && matches!(v.role, Some(Role::Joiner { .. }))
-            }),
-            "B joined A: {:?}",
-            ask.view()
-        );
+        // Until the join ends, joined or failed: it has its own bounds, so the join's timeout is only a hang guard (a
+        // 60 s bound ran out under pe-app's parallel release run, @integrator-13's timing-l2-p2.log).
+        until(JOIN_TIMEOUT, || {
+            let v = ask.view();
+            v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+        });
+        let v = ask.view();
+        assert!(v.step.is_none() && matches!(v.role, Some(Role::Joiner { .. })), "B joined A: {v:?}");
         (m, ask, kept_b, dead, a, voice)
     }
 
@@ -2169,10 +2191,20 @@ mod tests {
     fn a_cancel_while_a_join_leaves_opens_a_session_of_your_own() {
         let _slot = crate::spawn::test_slot::opens_sessions();
         let (m, ask, _, dead, a, _) = joined_with_a_dead_invite();
+        let asked = Instant::now();
         assert!(ask.ask(Want::Join(dead)));
         assert!(ask.ask(Want::Cancel));
+        // As in the cancelled join above: the cancel shows within half the join's timeout (a join to the dead invite
+        // would wait all of it), and the session of B's own that follows has a hang guard, not a bound (it was still
+        // opening at 20 s in pe-app's parallel release run, @integrator-13's timing-l2-p2.log).
         assert!(
-            until(Duration::from_secs(20), || {
+            until(JOIN_TIMEOUT / 2, || ask.view().failure.as_deref().is_some_and(|f| f.contains("cancelled"))),
+            "the join was cancelled: {:?}",
+            ask.view()
+        );
+        crate::out!("cancel while leaving, to its failure line: {} ms", asked.elapsed().as_millis());
+        assert!(
+            until(JOIN_TIMEOUT / 2, || {
                 let v = ask.view();
                 v.step.is_none() && matches!(v.role, Some(Role::Opener { .. }))
             }),

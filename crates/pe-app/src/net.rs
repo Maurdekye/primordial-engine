@@ -3408,7 +3408,10 @@ B's console {notices_b:?}",
             Err(e) => assert!(e.to_string().contains("earlier session"), "{e}"),
             Ok(_) => panic!("an earlier session's invite joined"),
         }
-        assert!(asked.elapsed() < Duration::from_secs(3), "refused at once: {:?}", asked.elapsed());
+        // At once means not at the join's 20 s timeout, where a held join would end (and with another error than the
+        // one checked above): half of it leaves a loaded machine room, where 3 s was a wall-time bound of the class
+        // @ticket:primordial-engine/pe-app-timing-tests-fail-under-parallel-load-net removed (@engine-architect's Low).
+        assert!(asked.elapsed() < Duration::from_secs(10), "refused at once: {:?}", asked.elapsed());
         b.dial(&invite).unwrap();
         let theirs = invite.clone();
         let joiner = std::thread::spawn(move || b.join_at_cut(&theirs, RATE, Duration::from_secs(20), T_JOIN));
@@ -3668,18 +3671,38 @@ B's console {notices_b:?}",
         let resumed_after = back.elapsed();
         let views_to_resume: Vec<u64> =
             sims.iter().zip(&views_back).map(|((s, _), v)| s.agree_stats().view.saturating_sub(*v)).collect();
+        // Every entry final: bounded by progress, as the resume is by views. It fails only once a member's finality
+        // stood still for RESUME_VIEWS views; while it advances, a loaded machine is given the time. A 30 s wall-time
+        // bound ran out at 38.9 s with finality resumed in one view (@integrator-13's timing-l2-p2.log).
+        let all_in = |s: &Machines| {
+            s.iter().all(|(sim, _)| {
+                sim.final_cut().is_some_and(|c| heads.iter().all(|(chain, seq)| c.includes(chain, *seq)))
+            })
+        };
+        let mut moved: Vec<(u64, u64)> =
+            sims.iter().map(|(s, _)| (s.stats().finalized, s.agree_stats().view)).collect();
+        let mut stood_still = false;
         let all_final = run(
             &mut sims,
             &mut |s| {
-                s.iter().all(|(sim, _)| {
-                    sim.final_cut().is_some_and(|c| heads.iter().all(|(chain, seq)| c.includes(chain, *seq)))
-                })
+                if all_in(s) {
+                    return true;
+                }
+                for (i, (sim, _)) in s.iter().enumerate() {
+                    let (fin, view) = (sim.stats().finalized, sim.agree_stats().view);
+                    if fin > moved[i].0 {
+                        moved[i] = (fin, view);
+                    } else if view > moved[i].1 + RESUME_VIEWS {
+                        stood_still = true;
+                    }
+                }
+                stood_still
             },
-            // `PE_REDIAL_FINAL_WAIT_S` lengthens it, for the measurement of long blackouts.
+            // Only a hang guard. `PE_REDIAL_FINAL_WAIT_S` sets it, for the measurement of long blackouts.
             Duration::from_secs(
-                std::env::var("PE_REDIAL_FINAL_WAIT_S").ok().and_then(|s| s.parse().ok()).unwrap_or(30),
+                std::env::var("PE_REDIAL_FINAL_WAIT_S").ok().and_then(|s| s.parse().ok()).unwrap_or(HANG.as_secs()),
             ),
-        );
+        ) && all_in(&sims[..]);
         let all_final_after = back.elapsed();
         if std::env::var("PE_REDIAL_MEASURE").is_ok() {
             // A measurement only: past about 80 s of this test's entries pe-api no longer remembers the edits' fates
@@ -3701,7 +3724,9 @@ B's console {notices_b:?}",
         let done = |i: usize, j: usize| {
             fate(&ports[i], edits[j]).is_some_and(|f| settled(f.status, f.is_final) || (i != j && f.frame.is_some()))
         };
-        run(&mut sims, &mut |_| (0..2).all(|i| (0..2).all(|j| done(i, j))), Duration::from_secs(10));
+        // Once every entry is final the fates follow within ticks, so this wait needs no wall-time bound of its own
+        // (it had 10 s, the same class as the final wait above): HANG is only a hang guard.
+        run(&mut sims, &mut |_| (0..2).all(|i| (0..2).all(|j| done(i, j))), HANG);
         println!(
             "after the path came back: finality resumed {resumed} ({resumed_after:?}, views per machine {views_to_resume:?}); every entry final {all_final} ({all_final_after:?})"
         );
