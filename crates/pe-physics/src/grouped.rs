@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use box3d_rust::solver_set::{FIRST_SLEEPING_SET, STATIC_SET};
+use box3d_rust::types::BodyType;
 
 use pe_core::ids::ObjectId;
 
@@ -109,6 +110,19 @@ pub struct GroupedImage {
     pub step: u64,
     /// The world's static bodies' generation then ([`PhysicsWorld::reassemble`] needs the same).
     pub statics_gen: u64,
+    /// Box3D's `inv_h` and `inv_dt` then: the last step's substep and step rates (0 before any step), which the id-free
+    /// hash holds (box3d-fork `id_free`'s World class). A restore puts them back with the step, since neither the base
+    /// (saved at another step, possibly before any) nor the world restored into (stepping at another rate since) has
+    /// them (@neon-reviewer's High on L4).
+    pub inv_h: f32,
+    pub inv_dt: f32,
+    /// Whether no static shape's broad-phase leaf carried the moved mark then, which the id-free hash holds (a Shape
+    /// record's leaf flags). Box3D marks a proxy when it is made and the next step clears the static tree's marks, and
+    /// a static is never moved (every static added or removed starts a new statics generation), so under one
+    /// generation the marks only clear. A base saved before any step since its generation began carries them where the
+    /// state at this image's step had none: [`PhysicsWorld::reassemble`] clears them when this is set. Every grouped
+    /// keyframe has it set ([`PhysicsWorld::save_keyframe`] goes whole otherwise).
+    pub statics_settled: bool,
     /// Each group by its least member.
     pub groups: BTreeMap<ObjectId, Arc<SavedGroup>>,
     /// The newest whole image saved under the same statics generation (L3's ring, [`PhysicsWorld::save_keyframe`]):
@@ -167,7 +181,16 @@ impl GroupedImage {
         }
         let base =
             [&image.base, &rest.base].into_iter().flatten().find(|b| b.statics_gen() == image.statics_gen).cloned();
-        Ok(GroupedImage { step: image.step, statics_gen: image.statics_gen, groups, base })
+        let (inv_h, inv_dt, statics_settled) = (image.inv_h, image.inv_dt, image.statics_settled);
+        Ok(GroupedImage {
+            step: image.step,
+            statics_gen: image.statics_gen,
+            inv_h,
+            inv_dt,
+            statics_settled,
+            groups,
+            base,
+        })
     }
 }
 
@@ -305,6 +328,9 @@ impl PhysicsWorld {
         let mut image = GroupedImage {
             step: self.world.step_index,
             statics_gen: self.statics_gen,
+            inv_h: self.world.inv_h,
+            inv_dt: self.world.inv_dt,
+            statics_settled: self.statics_settled(),
             groups: BTreeMap::new(),
             base: None,
         };
@@ -388,7 +414,8 @@ then {}",
     /// Restores the groups of `image` keyed by `leasts` in place (E10, the restore L4 needs under either form): their
     /// members bound now are removed, and the groups as `image` holds them are inserted, in key order. The bodies
     /// coupled now to any member must all be members of these groups, or nothing changes and the call is refused. The
-    /// world's `step_index` becomes the image's, so stepping on from here re-steps from the keyframe's step.
+    /// world's `step_index` becomes the image's, so stepping on from here re-steps from the keyframe's step. The static
+    /// tree's moved marks stay the world's, so a hash before the next step can differ on them (`put_groups_back`).
     pub fn restore_groups(&mut self, image: &GroupedImage, leasts: &[ObjectId]) -> Result<(), PhysicsError> {
         self.usable()?;
         let groups: Vec<&BodyGroup> = leasts
@@ -397,14 +424,25 @@ then {}",
                 image.groups.get(l).map(|g| &g.group).ok_or(PhysicsError::InvalidValue("no such group in the image"))
             })
             .collect::<Result<_, _>>()?;
-        self.put_groups_back(&groups, &[], image.step)
+        self.put_groups_back(&groups, &[], image)
     }
 
     /// Replaces the bodies of `groups` bound now with the groups (in their order), removes `gone` (bodies bound now
-    /// that the keyframe didn't have), and rolls the world back to `step`: `step_index` (with the end-event index), and
-    /// every event list cleared, as a world rebuilt there would have none. Refused, with nothing changed, if a body
-    /// coupled now to any of them is in neither.
-    fn put_groups_back(&mut self, groups: &[&BodyGroup], gone: &[ObjectId], step: u64) -> Result<(), PhysicsError> {
+    /// that the keyframe didn't have), and rolls the world back to `image`'s step ([`Self::back_to`]), every event list
+    /// cleared, as a world rebuilt there would have none. Refused, with nothing changed, if a body coupled now to any
+    /// of them is in neither.
+    ///
+    /// The static tree's moved marks stay the world's ([`GroupedImage::statics_settled`]): a partial restore doesn't
+    /// check the statics generation, so a static added since may still have its pairs to find. So a hash taken at a
+    /// partially restored frame before the next step can differ on the Shape class from the state at the image's step
+    /// (statics added since aside, only while a static's mark is set: no step since it was added). The next step
+    /// clears the marks.
+    fn put_groups_back(
+        &mut self,
+        groups: &[&BodyGroup],
+        gone: &[ObjectId],
+        image: &GroupedImage,
+    ) -> Result<(), PhysicsError> {
         let mut all: BTreeSet<ObjectId> = groups.iter().flat_map(|g| g.objects.iter().copied()).collect();
         all.extend(gone.iter().copied());
         let live: Vec<ObjectId> = all.iter().copied().filter(|m| self.bodies.contains_key(m)).collect();
@@ -421,7 +459,7 @@ then {}",
         for g in groups {
             self.insert_group(g)?;
         }
-        self.step_back_to(step);
+        self.back_to(image);
         self.clear_events();
         Ok(())
     }
@@ -440,6 +478,34 @@ then {}",
             w.sensor_end_events[i].clear();
             w.contact_end_events[i].clear();
         }
+    }
+
+    /// Whether no static shape's broad-phase leaf carries the moved mark ([`GroupedImage::statics_settled`]).
+    fn statics_settled(&self) -> bool {
+        !self.world.broad_phase.trees[BodyType::Static as usize].has_tree_moved()
+    }
+
+    /// The world's step state at `image`'s step: the step counter ([`Self::step_back_to`]) and the last step's rates.
+    ///
+    /// What a grouped restore leaves of the world's records, field by field (@engine-architect's C1): every record the
+    /// id-free hash holds outside the groups is restored here, constant under one statics generation, or masked.
+    /// - World record: the settings (gravity, contact tuning, the enables and thresholds) are constant (pe-physics
+    ///   calls no Box3D setter after building the world); `step_index` and the end-event index are restored
+    ///   ([`Self::step_back_to`]); `inv_h` and `inv_dt` are restored; the split-island candidate is masked (engine
+    ///   worlds run the canonical rules, which grouped images need anyway); `compound_shape_count` is constant (0: no
+    ///   pe-physics geometry is a compound).
+    /// - A static's Body record: its sleep values, mass, flags and type are constant (its mass is updated when its
+    ///   last shape is added, and the step never touches a static); `contact_count` and `joint_count` follow the
+    ///   groups' contacts and joints, which the insert links again (and which the id-free record masks for a static).
+    ///   Its BodySim (transform, centres, mass, damping, forces) is constant: pe-physics refuses poses, velocities and
+    ///   pushes on statics, and the solver steps no static.
+    /// - A static's Shape record: its scalars, materials, filter, flags and geometry are constant (no setter is
+    ///   called); its box, fat box and leaf box are constant (a static never moves); its leaf's moved mark is restored
+    ///   by [`Self::reassemble`] when the image was settled ([`GroupedImage::statics_settled`]).
+    fn back_to(&mut self, image: &GroupedImage) {
+        self.step_back_to(image.step);
+        self.world.inv_h = image.inv_h;
+        self.world.inv_dt = image.inv_dt;
     }
 
     /// Sets the world's step counter to `step`, and Box3D's end-event buffer index with it: Box3D flips the index
@@ -478,7 +544,12 @@ then {}",
         for g in image.groups.values() {
             self.insert_group(&g.group)?;
         }
-        self.step_back_to(image.step);
+        self.back_to(image);
+        // The statics are the image's (same generation) but for their moved marks, which only clear under one
+        // generation: a world restored from a base saved before any step still has them (@neon-reviewer's High on L4).
+        if image.statics_settled {
+            self.world.broad_phase.trees[BodyType::Static as usize].clear_moved();
+        }
         self.clear_events();
         // Every moving body was inserted from `image`, so every sleeping set holding bodies was made by the insert.
         // At step 0 the stamp is 0, which is not below 0: nothing reassembled there is shared (harmless; a keyframe at
@@ -564,7 +635,13 @@ then {}",
     ) -> Result<(Keyframe, GroupedCounts), PhysicsError> {
         self.usable()?;
         let base = prev.and_then(Keyframe::base).filter(|b| b.statics_gen() == self.statics_gen).cloned();
-        if base.is_some() && self.not_parked().is_ok() && (!gate || self.resting_bodies_share() >= min_resting) {
+        // Unsettled statics (no step since a static was added) give a whole keyframe, so every grouped one restores
+        // its statics exactly ([`GroupedImage::statics_settled`]).
+        if base.is_some()
+            && self.not_parked().is_ok()
+            && self.statics_settled()
+            && (!gate || self.resting_bodies_share() >= min_resting)
+        {
             let moving = self.moving_bodies();
             // A grouped save this world refuses (a joint to the world anchor, which no group can name) falls back to
             // the whole image, so the ring keeps a key wherever `save_image` would (@design-reviewer's L1 on L3).
@@ -679,7 +756,7 @@ then {}",
         let groups: Vec<&BodyGroup> = leasts.iter().map(|l| &image.groups[l].group).collect();
         let gone: Vec<ObjectId> =
             reach.iter().copied().filter(|m| !least.contains_key(m) && self.bodies.contains_key(m)).collect();
-        self.put_groups_back(&groups, &gone, image.step)?;
+        self.put_groups_back(&groups, &gone, image)?;
         let mut members: Vec<ObjectId> = leasts.iter().flat_map(|l| image.groups[l].members.iter().copied()).collect();
         members.sort();
         Ok(ReachRestore::Restored { members, gone, awake, awake_reached })
