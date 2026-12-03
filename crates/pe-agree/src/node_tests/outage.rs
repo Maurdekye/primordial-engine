@@ -1,5 +1,5 @@
-//! The outage allowance (F3 K8, agreement.md 3) is the author's: the gap since any entry of its was checked against
-//! its budget, by any path, not one link's silence (v0.1.3, the 40 s dark member's B2).
+//! The outage allowance (F3 K8, agreement.md 3) when an author's backlog comes first by another path (relayed or
+//! fetched) while its own link is silent, and the authors it must leave alone (v0.1.3, the 40 s dark member's B2).
 
 use super::*;
 use crate::codec::{Wire, encode};
@@ -77,6 +77,141 @@ fn a_backlog_that_first_arrives_relayed_is_admitted_at_once() {
     let a_held = node.held_entries() - 402;
     let bound = (42.2 * budget.per_s) as usize + budget.burst as usize;
     assert!(a_held <= bound, "A's {a_held} held past its rate over the time, {bound}");
+}
+
+/// @fable-reviewer's and @neon-reviewer's must-fix on 26744ded6: A's backlog comes relayed in three bursts 0.4 s and
+/// 0.5 s apart (a stall on the relay, a fetch retry), while A's own link stays silent. Within that one silence the
+/// allowance only rises, so every burst is admitted at once.
+/// Red before: the second burst's gap (past `outage_silence_s`) set the allowance anew from that gap alone, about 0.
+#[test]
+fn a_relayed_backlog_in_bursts_keeps_its_allowance_through_the_silence() {
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
+    let (a_key, b_key) = (keys.key(1), keys.key(2));
+    let _ = node.tick(HostTime(0), &clock);
+    let mut a = EntryBuilder::new(&keys, 1);
+    let mut b = EntryBuilder::new(&keys, 2);
+    send(&mut node, a_key, a.next(Class::Input, Frame(0), Bytes::from_static(b"a")), HostTime(0));
+    send(&mut node, b_key, b.next(Class::Input, Frame(0), Bytes::from_static(b"b")), HostTime(0));
+    let mut backlog = Vec::new();
+    for f in 1..(40 * 60u64) {
+        for _ in 0..2 {
+            backlog.push(a.next(Class::Input, Frame(f), Bytes::from_static(b"a")));
+        }
+    }
+    for i in 1..=400i64 {
+        let at = HostTime(i * 100 * MS);
+        let _ = node.tick(at, &clock);
+        send(&mut node, b_key, b.next(Class::Input, clock.frame_at(at).unwrap(), Bytes::from_static(b"b")), at);
+    }
+    let third = backlog.len() / 3;
+    let first: Vec<_> = backlog.drain(..third).collect();
+    let second: Vec<_> = backlog.drain(..third).collect();
+    let mut deferred = Vec::new();
+    for (ms, burst) in [(0i64, first), (400, second), (900, backlog)] {
+        let at = HostTime(40 * SEC + ms * MS);
+        let _ = node.tick(at, &clock);
+        for e in burst {
+            send(&mut node, b_key, e, at);
+        }
+        deferred.push(node.deferred_entries());
+    }
+    let allowed = (40.0 * budget.per_s - budget.burst as f64).ceil() as u64;
+    eprintln!("deferred after each burst {deferred:?}; {} on the allowance (bound {allowed})", node.outage_admitted());
+    assert_eq!(deferred, vec![0, 0, 0], "a later burst of the same silence waited at the token rate");
+    assert!(node.outage_admitted() <= allowed, "past the gap's allowance: {}", node.outage_admitted());
+}
+
+/// @neon-reviewer's Medium on 26744ded6: A's own link breaks while B relays its entries, and a 0.4 s pause in A's input
+/// sets a small allowance (0) during that silence. Then A goes dark on every path for 40 s, and its own link comes back
+/// first with the backlog. That larger outage gets its allowance: within one silence the allowance rises to the larger.
+/// Red before: the link rule left any allowance set during the silence as it was, here 0.
+#[test]
+fn a_direct_return_after_a_relayed_pause_in_the_same_silence_gets_its_allowance() {
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
+    let (a_key, b_key) = (keys.key(1), keys.key(2));
+    let _ = node.tick(HostTime(0), &clock);
+    let mut a = EntryBuilder::new(&keys, 1);
+    let mut b = EntryBuilder::new(&keys, 2);
+    send(&mut node, a_key, a.next(Class::Input, Frame(0), Bytes::from_static(b"a")), HostTime(0));
+    // 0-10 s: A's own link is down; B relays A's entries (two a frame) every 50 ms, and its own, except for a 0.4 s
+    // pause in A's input at 5.0-5.4 s.
+    for i in 1..=200i64 {
+        let at = HostTime(i * 50 * MS);
+        let _ = node.tick(at, &clock);
+        let p = clock.frame_at(at).unwrap();
+        send(&mut node, b_key, b.next(Class::Input, p, Bytes::from_static(b"b")), at);
+        if (5_000..5_400).contains(&(i * 50)) {
+            continue;
+        }
+        for k in 0..6u64 {
+            let stamp = Frame(p.0.saturating_sub(2) + k / 2).min(p);
+            send(&mut node, b_key, a.next(Class::Input, stamp, Bytes::from_static(b"a")), at);
+        }
+    }
+    let before = node.outage_admitted();
+    // 10-50 s: A dark on every path, signing two entries a frame; B's link stays up.
+    let mut backlog = Vec::new();
+    for f in (10 * 60 + 1)..(50 * 60u64) {
+        for _ in 0..2 {
+            backlog.push(a.next(Class::Input, Frame(f), Bytes::from_static(b"a")));
+        }
+    }
+    for i in 101..=500i64 {
+        let at = HostTime(i * 100 * MS);
+        let _ = node.tick(at, &clock);
+        send(&mut node, b_key, b.next(Class::Input, clock.frame_at(at).unwrap(), Bytes::from_static(b"b")), at);
+    }
+    // 50 s: A's own link comes back first, with the whole backlog.
+    let at = HostTime(50 * SEC);
+    let n = backlog.len();
+    for e in backlog {
+        send(&mut node, a_key, e, at);
+    }
+    let _ = node.tick(HostTime(50 * SEC + 200 * MS), &clock);
+    let allowed = (50.0 * budget.per_s - budget.burst as f64).ceil() as u64;
+    eprintln!(
+        "{before} on the allowance before the dark; backlog {n}: {} deferred, {} on the allowance (bound {allowed})",
+        node.deferred_entries(),
+        node.outage_admitted()
+    );
+    assert_eq!(node.deferred_entries(), 0, "the direct return's backlog waited at the token rate");
+    assert!(node.outage_admitted() <= allowed, "past the silence's allowance: {}", node.outage_admitted());
+}
+
+/// @fable-reviewer's known limit, on record: an author that reaches this member only by relay (its own link never
+/// heard) counts as silent for the whole session, so each pause of more than `outage_silence_s` in its entries sets its
+/// mark, and its entries after it go unsampled for about a link delay. Sparse entries (one a second over a 0.5 s relay
+/// path) are then not sampled at all. It must still never defer them or pass the rate.
+#[test]
+fn a_relay_only_sparse_author_is_marked_after_each_pause_known_limit() {
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
+    let (a_key, b_key) = (keys.key(1), keys.key(2));
+    let mut a = EntryBuilder::new(&keys, 1);
+    let mut b = EntryBuilder::new(&keys, 2);
+    const DELAY: u64 = 30;
+    let mut sent = 0u64;
+    for f in 0..(50 * 60u64) {
+        let at = HostTime((f as i64) * SEC / 60);
+        let _ = node.tick(at, &clock);
+        if f.is_multiple_of(6) {
+            send(&mut node, b_key, b.next(Class::Input, Frame(f), Bytes::from_static(b"b")), at);
+        }
+        if f > 60 && (f - DELAY).is_multiple_of(60) {
+            send(&mut node, b_key, a.next(Class::Input, Frame(f - DELAY), Bytes::from_static(b"a")), at);
+            sent += 1;
+        }
+    }
+    let c = node.lateness_counts().get(&a_key).copied().unwrap_or_default();
+    let allowed = (50.0 * budget.per_s) as u64;
+    eprintln!("relay-only, sent {sent}: {c:?}; {} on the allowance", node.outage_admitted());
+    assert_eq!(node.deferred_entries(), 0, "a relay-only sparse author's entries waited");
+    assert!(node.outage_admitted() <= allowed, "past the rate over the time: {}", node.outage_admitted());
 }
 
 /// @fable-reviewer: the reverse order. A's direct link comes back first, with half its backlog, and B's relayed copies
