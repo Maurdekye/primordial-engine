@@ -1880,6 +1880,75 @@ fn a_roll_back_below_what_the_job_has_read_keeps_the_cap() {
     );
 }
 
+/// The cap kept at a roll-back above the copy's frame (@neon-reviewer's High on 96068a5e2): there the replica re-feeds
+/// the job from k, but the job still held the sets it was fed at or past k and its present above the cap, so it could
+/// step those frames on what it was fed before the roll-back (a withheld entry missing) and park a stale swap. Here a
+/// job runs with its copy just below a grid frame c; a final cut at c that leaves out a push the live line stepped
+/// re-bases the live line to c (at or above the copy's frame); from there the live line steps 2 frames an advance, and
+/// member 0's push at 270 lands, withheld. After the next advance the copy is at or below the live frame, or a
+/// follow-up at or below it is queued.
+#[test]
+fn a_roll_back_above_the_copy_s_frame_drops_what_the_job_was_fed_past_it() {
+    const H: u64 = 270;
+    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
+    let mut live = live.with_reruns().with_swaps(15);
+    let late = s.entries.remove(&Frame(H)).expect("member 0's push at 270");
+    drive(&mut live, &mut s, 240, Some(0), None);
+    // The entries before the backlog came, for a cut proposed then.
+    let before_backlog = Source { entries: s.entries.clone(), ..Source::default() };
+    for e in backlog {
+        s.add(e);
+    }
+    let mut present = 240;
+    while live.rerun_frame().is_none_or(|f| f.0 < 251) && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let copy = live.rerun_frame().expect("the job runs");
+    let c = copy.0.div_ceil(K) * K;
+    let (fed, _) = live.rerun_reads().expect("the job runs");
+    assert!(
+        c < H && fed.0 > H + 2 && live.frame().0 >= c,
+        "copy {copy:?}, c {c}, fed {fed:?}, live {:?}",
+        live.frame()
+    );
+    // The cut at c as proposed before the backlog came, leaving out the newest push below it that isn't member 3's.
+    let mut cut = cut_at(&before_backlog, 1000, c);
+    let m3 = keys().key(3);
+    let left_out = (s.entries.range(Frame(240)..Frame(c)).rev().flat_map(|(_, es)| es))
+        .find(|e| e.entry.author != m3)
+        .expect("a push above the floor")
+        .clone();
+    let i = cut.heads.iter().position(|h| h.chain == left_out.entry.chain).expect("its chain");
+    let before = (s.entries.range(..left_out.entry.stamp).flat_map(|(_, es)| es))
+        .filter(|e| e.entry.chain == left_out.entry.chain)
+        .max_by_key(|e| e.entry.seq);
+    match before {
+        Some(e) => {
+            cut.heads[i] = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() }
+        }
+        None => {
+            cut.heads.remove(i);
+        }
+    }
+    let root = live.root_at_cut(&cut, &mut s).expect("the cut's root, re-stepped from the live line");
+    assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    assert_eq!(live.frame(), Frame(c), "re-based on the floor, at or above the copy's frame");
+    // A slow live line from here; the push at 270 lands, withheld (at or past the replica's frame).
+    live.set_budget(Duration::from_millis(1));
+    for e in late {
+        s.add(e);
+    }
+    s.withhold = Some(live.frame());
+    live.advance(Frame(present + 2), &mut s);
+    let (frame, copy) = (live.frame(), live.rerun_frame().expect("the job runs on"));
+    let followup = live.rerun_reads().and_then(|(_, f)| f);
+    assert!(
+        copy <= frame || followup.is_some_and(|f| f <= frame),
+        "the copy at {copy:?} stepped past the live line at {frame:?} on what it was fed before the roll-back, no follow-up below it ({followup:?})"
+    );
+}
+
 /// P5 at the cap (@engine-architect, @fable-reviewer; ruled by @coordinator-opus): a live line that steps 2 frames an
 /// advance while the present moves 3 trails the present further each advance, and the job, capped at the live frame
 /// (here it never parks for a swap), sits within a grid step of it. Its gap to the real present grows, but it can go
