@@ -3600,12 +3600,23 @@ B's console {notices_b:?}",
         let run = |sims: &mut Vec<(Sim, MemberKey)>, until: &mut dyn FnMut(&Machines) -> bool, max: Duration| {
             run_pair(&host, sims, until, max)
         };
-        // Both finalize before the blackout.
-        assert!(
-            run(&mut sims, &mut |s| s.iter().all(|(sim, _)| sim.stats().finalized > 0), Duration::from_secs(20)),
-            "nothing final before the blackout: {:?}",
-            sims.iter().map(|(s, _)| s.stats().clone()).collect::<Vec<_>>()
+        // Both finalize before the blackout: bounded in views, as the resume is, with HANG as a hang guard. A first
+        // final cut takes about the resume's views (three times them is allowed, for a start's timeouts); a 20 s
+        // wall-time bound failed on main at 12 ms of stepping a frame (logic/load-rows-sim's PE_LOADSIM_FRAME_US).
+        run(
+            &mut sims,
+            &mut |s| {
+                s.iter().all(|(sim, _)| sim.stats().finalized > 0)
+                    || s.iter().any(|(sim, _)| sim.agree_stats().view > 3 * RESUME_VIEWS)
+            },
+            HANG,
         );
+        assert!(
+            sims.iter().all(|(sim, _)| sim.stats().finalized > 0),
+            "nothing final before the blackout: {:?}",
+            sims.iter().map(|(s, _)| (s.stats().clone(), s.agree_stats().view)).collect::<Vec<_>>()
+        );
+        println!("first final cuts at views {:?}", sims.iter().map(|(s, _)| s.agree_stats().view).collect::<Vec<_>>());
         dark.store(true, Ordering::Relaxed);
         let dark_since = Instant::now();
         run(&mut sims, &mut |_| false, EDIT_AT);
