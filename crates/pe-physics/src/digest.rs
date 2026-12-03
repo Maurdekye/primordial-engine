@@ -115,7 +115,8 @@ impl PhysicsWorld {
     /// Every bound body's [`BodyDigest`], in id order.
     ///
     /// The contacts a body's digest covers are its touching contacts with static bodies and with non-static bodies of
-    /// a higher id; a static body's covers none ([`covers`]). They are taken in a canonical order: the other body's id, then this body's shape position, then the other's. Each carries:
+    /// a higher id; a static body's covers none ([`covers`]). They are taken in a canonical order: the other body's
+    /// id, then this body's shape position, then the other's. Each carries:
     /// - which side this body is (Box3D's shape A or B);
     /// - per manifold: the normal and the friction, twist and rolling impulses;
     /// - per point: the anchors, separations, impulses, normal velocity, feature id, triangle index and the

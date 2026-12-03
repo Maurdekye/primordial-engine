@@ -1435,8 +1435,10 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
   outcomes.
 - **The physics state of a bound body** enters through `BodyState`, which pe-replica writes at cut frames. Its
   digest is BLAKE3 over the body's pose bits, velocities, awake flag and sleep timer, and the contact-cache entries
-  of every pair whose lower id is this body, in canonical order (agreed with @vdw-physics). Then one ball's
-  divergence shows in one leaf. This digest **localizes**; it does not by itself make the root complete.
+  of the touching pairs it covers, in canonical order (agreed with @vdw-physics): a pair of non-static bodies is
+  covered by its lower id, a contact with a static body by the non-static body, and a static body's digest covers
+  none, so it never sums the contacts of every group resting on it (replica.md 5.1). Then one ball's divergence shows
+  in one leaf. This digest **localizes**; it does not by itself make the root complete.
 - **`physics_global` makes it complete** (@vdw-physics). A step also reads state that belongs to no body or pair and
   cannot be split out of the fork: the id pools, the constraint graph's colours and order, joint colours, solver-set
   membership and order, islands, the broad-phase trees and move buffer, and sensor state [V as @vdw-physics cites:
