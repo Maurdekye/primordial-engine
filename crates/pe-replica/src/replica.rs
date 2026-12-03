@@ -202,7 +202,11 @@ impl ReplicaConfig {
 }
 
 /// `image`, of `physics` as it is now, as a whole keyframe (L3: held roots, an import's and a fork's first key).
-fn whole_key(image: WorldImage, physics: &PhysicsWorld) -> Arc<Keyframe> {
+///
+/// Such an image is held past the scratch-and-back, so it drops its sharing bookkeeping ([`WorldImage::forget_marks`]):
+/// restoring it marks everything written, and it pins no ring key's group images.
+fn whole_key(mut image: WorldImage, physics: &PhysicsWorld) -> Arc<Keyframe> {
+    image.forget_marks();
     Arc::new(Keyframe::Whole { image: Arc::new(image), step: physics.raw().step_index })
 }
 

@@ -64,8 +64,8 @@ pub struct SolverSet {
 
     /// Primordial Engine fork (re-solve step 4, E10): for a sleeping set, the `World::step_index` at which
     /// `try_sleep_island` made it. A woken island that falls asleep again gets a new set, so a body whose set's stamp
-    /// is at most `k` has slept, unstepped, since step `k`. 0 for a set made otherwise (a restore, which the caller
-    /// treats as a change of every body). Local: in no image or hash.
+    /// is at most `k` has slept, unstepped, since step `k`. 0 for a set a snapshot restore made; pe-physics sets it
+    /// below a grouped keyframe's step after reassembling one. Local: in no image or hash, and no step reads it.
     pub slept_at: u64,
 }
 

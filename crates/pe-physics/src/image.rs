@@ -117,6 +117,9 @@ pub struct WorldImage {
     /// takes as its own, so a grouped image saved under it still reassembles after a restore (L3's ring); 0 for an
     /// image decoded from bytes, which nothing tags (the world takes a fresh one). Not part of the bytes.
     statics_gen: u64,
+    /// The saving world's keyframe-sharing bookkeeping then (E10's write marks, [`crate::grouped::Marks`]), put back
+    /// by a restore in that world; `None` for a transfer's image. Not part of the bytes, not compared.
+    marks: Option<std::sync::Arc<crate::grouped::Marks>>,
 }
 
 impl PartialEq for WorldImage {
@@ -236,6 +239,14 @@ impl Reader<'_> {
 }
 
 impl WorldImage {
+    /// Drops the keyframe-sharing bookkeeping this image carries ([`crate::grouped::Marks`]): a restore of it then
+    /// marks every body written, as a transfer's does. For an image held past the saving world's scratch-and-back
+    /// (a held root, a kept snapshot, a first key): the marks pin the group images they refer to, which a held image
+    /// would keep alive after the ring dropped them, uncounted (@design-reviewer's Low on ring-marks).
+    pub fn forget_marks(&mut self) {
+        self.marks = None;
+    }
+
     /// Box3D's world bytes (the part the spikes hash).
     pub fn world_bytes(&self) -> &[u8] {
         &self.world
@@ -327,7 +338,7 @@ impl WorldImage {
             PlayerState::take(bytes).ok_or(PhysicsError::BadImage("a player's state no move can leave"))?;
             players.push((id, bytes.try_into().unwrap()));
         }
-        let image = WorldImage { world, bodies, joints, anchor, players, registry: None, statics_gen: 0 };
+        let image = WorldImage { world, bodies, joints, anchor, players, registry: None, statics_gen: 0, marks: None };
         image.check_tables()?;
         Ok(image)
     }
@@ -452,6 +463,14 @@ impl PhysicsWorld {
             // A transfer's image (no registry) is another world's to restore, here or on another machine: untagged,
             // as its bytes decoded would be (@engine-architect's rule (b) on L3).
             statics_gen: if registry.is_some() { self.statics_gen } else { 0 },
+            marks: registry.is_some().then(|| {
+                std::sync::Arc::new(crate::grouped::Marks {
+                    world: self.world_gen,
+                    written: self.written.clone(),
+                    refs: std::sync::Arc::clone(&self.marks_ref),
+                    slept: self.world.solver_sets.iter().map(|s| s.slept_at).collect(),
+                })
+            }),
         }
     }
 
@@ -729,10 +748,26 @@ impl PhysicsWorld {
         }
         self.bodies = image.bodies.iter().copied().collect();
         self.bodies_gen = crate::world::fresh_gen();
-        // Every body's state was replaced: no group image from before is this world's (E10). Its statics are the
-        // image's, so it takes the image's statics generation (L3: a grouped image saved under it still reassembles),
-        // or a fresh one for an untagged image.
-        self.written.all = true;
+        // Every body's state was replaced by the image's. An image this world saved carries the keyframe-sharing
+        // bookkeeping as it was then (E10's marks, their references, the sleep stamps), true again now, so it goes
+        // back: a scratch re-step and back leaves no trace (re-solve step 4's restore-marks follow-up). From any other
+        // (a transfer, another world's) no group image from before is this world's: everything is marked written.
+        // Its statics are the image's, so it takes the image's statics generation (L3: a grouped image saved under it
+        // still reassembles), or a fresh one for an untagged image.
+        let sets = self.world.solver_sets.len();
+        match image.marks.as_deref().filter(|m| m.world == self.world_gen && m.slept.len() == sets) {
+            Some(m) => {
+                self.written = m.written.clone();
+                self.marks_ref = std::sync::Arc::clone(&m.refs);
+                for (set, &t) in self.world.solver_sets.iter_mut().zip(&m.slept) {
+                    set.slept_at = t;
+                }
+            }
+            None => {
+                self.written = crate::grouped::Written { all: true, ..Default::default() };
+                self.marks_ref = Default::default();
+            }
+        }
         self.statics_gen = if image.statics_gen == 0 { crate::world::fresh_gen() } else { image.statics_gen };
         self.objects = self.bodies.iter().map(|(&id, &body)| (body.index1, id)).collect();
         // The latest step's events (hits included) were of the replaced state.

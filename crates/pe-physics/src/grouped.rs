@@ -2,12 +2,21 @@
 //!
 //! A grouped image holds each group's image once and shares a group's image with the previous keyframe's when the
 //! group can't have changed. Whether it changed hangs on two marks, never on a list of causes:
-//! - **written:** every write to a body at this crate's API marks the body ([`Written`]): poses, velocities, targets,
-//!   pushes, player moves, adds and removes, joints added, removed or moved (both ends), group inserts. A write that
-//!   reaches the whole world (a restore, raw access) marks everything;
+//! - **written:** every write to a body at this crate's API marks the body ([`Written`]), whether or not it wakes
+//!   it: poses, velocities, targets, pushes, player moves, adds and removes, joints added, removed or moved (both
+//!   ends), group inserts. Raw access marks everything;
 //! - **slept through:** Box3D steps no sleeping body, and a woken island that falls asleep again goes to a new
-//!   sleeping set, so a group whose bodies all sat in sleeping sets made before the previous keyframe was not touched
-//!   by the physics since (waking counts as a change).
+//!   sleeping set, so a group whose bodies all sat in sleeping sets made before the marks' reference was taken was
+//!   not touched by the physics since (waking counts as a change).
+//!
+//! The marks are relative to a **reference** per group ([`MarksRef`]): the group's image when its members' marks were
+//! last taken, by a grouped save or by a restore of a grouped keyframe ([`PhysicsWorld::reassemble`], which leaves the
+//! world at that image's state, so nothing is written relative to it). A save shares a group of `prev` only if it is
+//! that reference image itself (the same `Arc`), whichever keyframe `prev` is: an image is one fixed state, so a write
+//! a later save took can never be missed. A whole save leaves no reference. A whole image carries the bookkeeping
+//! ([`Marks`]: marks, references, sleep stamps) and a restore of it in the world that saved it puts it back, so a
+//! scratch re-step and back (a root's) leaves no trace; a transfer, a copy built from an image, and raw access mark
+//! everything (re-solve step 4's restore-marks follow-up, @engine-architect's rulings).
 //!
 //! Local: nothing here is in an image or a hash, and it changes no result.
 
@@ -36,6 +45,42 @@ impl Written {
     /// Whether `id` was written.
     pub fn has(&self, id: ObjectId) -> bool {
         self.all || self.ids.contains(&id)
+    }
+}
+
+/// What the write marks of a group's members are relative to ([module docs](self)): its image when they were last
+/// taken, and the world's step then. Local.
+#[derive(Clone, Debug)]
+pub(crate) struct MarksRef {
+    pub(crate) group: Arc<SavedGroup>,
+    pub(crate) step: u64,
+    /// Set by a restore by groups: the world holds the group in other slots than the image's.
+    pub(crate) from_restore: bool,
+}
+
+/// The write marks' whole bookkeeping as a world image carries it ([`PhysicsWorld::save_image`]): the marks, their
+/// reference by group, and every solver set's sleep stamp. A restore of the image into the world that saved it puts
+/// all three back, since the world is then that state; any other restore marks everything (module docs). Local: in
+/// no bytes, no hash, and not compared.
+#[derive(Clone)]
+pub(crate) struct Marks {
+    /// The saving world ([`PhysicsWorld::world_gen`]).
+    pub(crate) world: u64,
+    pub(crate) written: Written,
+    pub(crate) refs: Arc<BTreeMap<ObjectId, MarksRef>>,
+    /// By solver set index.
+    pub(crate) slept: Vec<u64>,
+}
+
+impl std::fmt::Debug for Marks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Marks {{ written: {}, refs: {}, sets: {} }}",
+            self.written.ids.len(),
+            self.refs.len(),
+            self.slept.len()
+        )
     }
 }
 
@@ -138,13 +183,8 @@ impl PhysicsWorld {
         })
     }
 
-    /// Saves every moving body by group (E10), sharing `prev`'s image of a group whose member set is the same, none of
-    /// whose members was written since ([`Self::take_written`], which this takes), and whose members all slept
-    /// through, unstepped, since `prev` was saved (and were asleep then). Every other group is saved afresh.
-    pub fn save_grouped(&mut self, prev: Option<&GroupedImage>) -> Result<(GroupedImage, GroupedCounts), PhysicsError> {
-        self.usable()?;
-        self.not_parked()?;
-        let written = self.take_written();
+    /// The moving (non-static) bodies bound now, in id order.
+    fn moving_bodies(&self) -> Vec<ObjectId> {
         let mut moving: Vec<ObjectId> = self
             .bodies
             .iter()
@@ -152,13 +192,47 @@ impl PhysicsWorld {
             .map(|(&id, _)| id)
             .collect();
         moving.sort();
-        self.save_groups_of(&moving, &written, prev)
+        moving
+    }
+
+    /// The groups of `moving` (sorted, non-static, closed under the couplings), each in id order, by least member.
+    fn groups_of(&self, moving: &[ObjectId]) -> Result<Vec<Vec<ObjectId>>, PhysicsError> {
+        let mut placed: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut groups = Vec::new();
+        for &seed in moving {
+            if placed.contains(&seed) {
+                continue;
+            }
+            let (members, _) = self.group_of(&[seed], false)?;
+            placed.extend(members.iter().copied());
+            groups.push(members);
+        }
+        Ok(groups)
+    }
+
+    /// The marks, taken, with the reference they were relative to left as it is (the save that takes them sets it).
+    pub(crate) fn take_marks(&mut self) -> Written {
+        std::mem::take(&mut self.written)
+    }
+
+    /// Saves every moving body by group (E10), sharing `prev`'s image of a group whose member set is the same, which
+    /// is the image its members' write marks are relative to ([module docs](self)), none of whose members was written
+    /// since, and whose members all slept through, unstepped, since then (and were asleep then). Every other group is
+    /// saved afresh. It takes the marks, and its groups become their reference.
+    pub fn save_grouped(&mut self, prev: Option<&GroupedImage>) -> Result<(GroupedImage, GroupedCounts), PhysicsError> {
+        self.usable()?;
+        self.not_parked()?;
+        let moving = self.moving_bodies();
+        let groups = self.groups_of(&moving)?;
+        let written = self.take_marks();
+        self.save_groups(groups, &written, prev, true)
     }
 
     /// [`Self::save_grouped`] of the groups holding `seeds` only (each bound now; an unbound one is skipped): the
     /// reach's per-group keyframe during a masked replay (L3; re-solve step 4's L4 in form (ii)), where the rest is
     /// parked and its state at this frame is the replaced history's ([`GroupedImage::compose`] makes the whole state).
-    /// Shares with `prev` as `save_grouped` does. The write marks of the bodies it doesn't save stay for the next save.
+    /// Shares with `prev` as `save_grouped` does. The write marks of the bodies it doesn't save stay for the next save,
+    /// with their reference.
     pub fn save_grouped_of(
         &mut self,
         seeds: &[ObjectId],
@@ -171,8 +245,9 @@ impl PhysicsWorld {
         moving.sort();
         // During a masked replay the reach is unparked and saved; a parked body is out of its place.
         self.none_parked(&moving)?;
-        let written = self.take_written();
-        let saved = self.save_groups_of(&moving, &written, prev);
+        let groups = self.groups_of(&moving)?;
+        let written = self.take_marks();
+        let saved = self.save_groups(groups, &written, prev, false);
         // The marks of the bodies not saved stay (the reach's own were taken).
         self.written.all |= written.all;
         if !self.written.all {
@@ -181,14 +256,52 @@ impl PhysicsWorld {
         saved
     }
 
-    /// The groups of `moving` (sorted, non-static), saved or shared with `prev` under `written`.
-    fn save_groups_of(
+    /// `groups` (from [`Self::groups_of`]), saved or shared with `prev` under `written` (the marks just taken), and made
+    /// the marks' reference: the only one when `every` group was saved, else in place of each saved group's old one. A
+    /// failed save leaves every body marked written, so nothing taken is lost.
+    fn save_groups(
         &mut self,
-        moving: &[ObjectId],
+        groups: Vec<Vec<ObjectId>>,
+        written: &Written,
+        prev: Option<&GroupedImage>,
+        every: bool,
+    ) -> Result<(GroupedImage, GroupedCounts), PhysicsError> {
+        let saved = self.save_groups_inner(groups, written, prev);
+        match &saved {
+            Ok((image, _)) => {
+                let step = image.step;
+                // A group shared from a restore's reference is still held in other slots than its image's.
+                let old = &self.marks_ref;
+                let reference = |l: &ObjectId, g: &Arc<SavedGroup>| MarksRef {
+                    group: Arc::clone(g),
+                    step,
+                    from_restore: old.get(l).is_some_and(|r| r.from_restore && Arc::ptr_eq(&r.group, g)),
+                };
+                let made: Vec<(ObjectId, MarksRef)> = image.groups.iter().map(|(l, g)| (*l, reference(l, g))).collect();
+                if every {
+                    self.marks_ref = Arc::new(made.into_iter().collect());
+                } else {
+                    // A partial save (a masked replay's reach) took the marks of every member it saved, so a
+                    // reference whose group holds any of them no longer has their writes since it: it goes, wherever
+                    // it is keyed (a group split or merged since included; @engine-architect's C1 on ring-marks).
+                    let taken: std::collections::BTreeSet<ObjectId> =
+                        made.iter().flat_map(|(_, r)| r.group.members.iter().copied()).collect();
+                    let refs = Arc::make_mut(&mut self.marks_ref);
+                    refs.retain(|_, r| !r.group.members.iter().any(|m| taken.contains(m)));
+                    refs.extend(made);
+                }
+            }
+            Err(_) => self.written.all = true,
+        }
+        saved
+    }
+
+    fn save_groups_inner(
+        &mut self,
+        groups: Vec<Vec<ObjectId>>,
         written: &Written,
         prev: Option<&GroupedImage>,
     ) -> Result<(GroupedImage, GroupedCounts), PhysicsError> {
-        let mut placed: BTreeSet<ObjectId> = BTreeSet::new();
         let mut image = GroupedImage {
             step: self.world.step_index,
             statics_gen: self.statics_gen,
@@ -196,29 +309,37 @@ impl PhysicsWorld {
             base: None,
         };
         let mut counts = GroupedCounts::default();
-        for &seed in moving {
-            if placed.contains(&seed) {
-                continue;
-            }
-            let (members, _) = self.group_of(&[seed], false)?;
-            placed.extend(members.iter().copied());
+        #[cfg(debug_assertions)]
+        let mut slots_differ: Vec<ObjectId> = Vec::new();
+        for members in groups {
             let least = members[0];
             let old = prev.and_then(|p| p.groups.get(&least).filter(|g| g.members == members && g.asleep));
+            // Only the image the marks are relative to can be shared: an older keyframe's misses the writes a later
+            // save took (module docs).
+            let reference = (self.marks_ref.get(&least))
+                .filter(|r| old.is_some_and(|g| Arc::ptr_eq(g, &r.group)))
+                .map(|r| (Arc::clone(&r.group), r.step, r.from_restore));
             let unwritten = !members.iter().any(|&m| written.has(m));
-            let shared = old.filter(|_| unwritten && self.slept_since(&members, prev.map(|p| p.step)));
+            let shared = reference.filter(|(_, step, _)| unwritten && self.slept_since(&members, Some(*step)));
             counts.groups += 1;
             counts.bodies += members.len();
             let saved = match shared {
-                Some(g) => {
+                Some((g, _, from_restore)) => {
+                    #[cfg(not(debug_assertions))]
+                    let _ = from_restore;
                     counts.shared += 1;
                     counts.shared_bodies += members.len();
                     // A wrongly shared image is a silent wrong restore: debug builds and tests check every shared
-                    // group against a fresh save of it (@engine-architect).
+                    // group against a fresh save of it (@engine-architect). After a restore by groups the world is
+                    // the image's up to slots, which the content holds: such a group is checked by putting it back
+                    // instead (`check_shared_up_to_ids`).
                     #[cfg(debug_assertions)]
                     {
                         let fresh = self.save_group(&members)?;
                         let (now, then) = (fresh.content(), g.group.content());
-                        if now != then {
+                        if now != then && from_restore {
+                            slots_differ.push(least);
+                        } else if now != then {
                             let at = now.bytes().zip(then.bytes()).take_while(|(x, y)| x == y).count();
                             let window = |t: &str| t[at.saturating_sub(120)..(at + 120).min(t.len())].to_string();
                             panic!(
@@ -230,7 +351,7 @@ then {}",
                             );
                         }
                     }
-                    Arc::clone(g)
+                    g
                 }
                 None => {
                     let asleep = self.slept_since(&members, None);
@@ -240,7 +361,28 @@ then {}",
             };
             image.groups.insert(least, saved);
         }
+        #[cfg(debug_assertions)]
+        if !slots_differ.is_empty() {
+            self.check_shared_up_to_ids(&image, &slots_differ)?;
+        }
         Ok((image, counts))
+    }
+
+    /// Debug builds: `image`'s groups keyed by `leasts`, shared from a reference a restore by groups set, put back in
+    /// a copy of this world in place of its own: the copy's id-free physics hash must not change. Skipped while
+    /// bodies are parked (a masked replay's save of the reach), where no whole image can be taken.
+    #[cfg(debug_assertions)]
+    fn check_shared_up_to_ids(&mut self, image: &GroupedImage, leasts: &[ObjectId]) -> Result<(), PhysicsError> {
+        if self.not_parked().is_err() {
+            return Ok(());
+        }
+        let snapshot = self.registry_snapshot();
+        let whole = self.save_image()?;
+        let mut copy = PhysicsWorld::from_image_with(*self.config(), &whole, &snapshot)?;
+        let now = copy.physics_hash()?;
+        copy.restore_groups(image, leasts)?;
+        assert_eq!(copy.physics_hash()?, now, "shared groups {leasts:?} put back give another state (up to ids)");
+        Ok(())
     }
 
     /// Restores the groups of `image` keyed by `leasts` in place (E10, the restore L4 needs under either form): their
@@ -314,30 +456,66 @@ then {}",
     /// order, onto the statics, which must be those it was saved with (or nothing changes and the call is refused).
     /// The world's `step_index` becomes the image's. Its slots differ from a whole restore's, so it equals one only up
     /// to ids: by the id-free hash ([`PhysicsWorld::physics_hash`]).
+    ///
+    /// The world is then `image`'s state, so nothing is written relative to `image`: the marks are cleared and its
+    /// groups become their reference ([module docs](self)), and each re-slept sleeping set's stamp goes back below the
+    /// image's step (the insert stamped the present, which is later). The next keyframe can then share the groups that
+    /// stay asleep and unwritten. The stamp is bookkeeping only: no step, image or hash reads it (box3d-fork's
+    /// `SolverSet::slept_at`).
     pub fn reassemble(&mut self, image: &GroupedImage) -> Result<(), PhysicsError> {
         self.usable()?;
         self.not_parked()?;
         if image.statics_gen != self.statics_gen {
             return Err(PhysicsError::InvalidValue("the static bodies changed since the grouped image"));
         }
-        let moving: Vec<ObjectId> = self
-            .bodies
-            .iter()
-            .filter(|(_, b)| self.world.bodies[(b.index1 - 1) as usize].set_index != STATIC_SET)
-            .map(|(&id, _)| id)
-            .collect();
+        let moving = self.moving_bodies();
         self.remove_group(&moving)?;
+        // The stamps below lean on this: no sleeping set holding bodies survives the remove (@engine-architect's L2).
+        debug_assert!(
+            self.world.solver_sets.iter().skip(FIRST_SLEEPING_SET as usize).all(|s| s.body_sims.is_empty()),
+            "a sleeping set kept bodies across reassemble's remove"
+        );
         for g in image.groups.values() {
             self.insert_group(&g.group)?;
         }
         self.step_back_to(image.step);
         self.clear_events();
+        // Every moving body was inserted from `image`, so every sleeping set holding bodies was made by the insert.
+        // At step 0 the stamp is 0, which is not below 0: nothing reassembled there is shared (harmless; a keyframe at
+        // step 0 has no keyframe before it).
+        let before = image.step.saturating_sub(1);
+        for set in self.world.solver_sets.iter_mut().skip(FIRST_SLEEPING_SET as usize) {
+            if !set.body_sims.is_empty() {
+                set.slept_at = before;
+            }
+        }
+        self.written = Written::default();
+        let step = image.step;
+        self.marks_ref = Arc::new(
+            image
+                .groups
+                .iter()
+                .map(|(&l, g)| (l, MarksRef { group: Arc::clone(g), step, from_restore: true }))
+                .collect(),
+        );
         Ok(())
     }
 
-    /// The share of moving bodies that are asleep and unwritten since the last keyframe: the bodies a grouped
-    /// keyframe can share now or from the next one on. [`Self::save_keyframe`]'s predictor.
-    pub fn resting_share(&self) -> f64 {
+    /// The share of moving bodies in groups whose members are all asleep and unwritten: the groups a grouped keyframe
+    /// shares now, or saves now and shares from the next keyframe on (an investment). [`Self::save_keyframe`]'s
+    /// predictor. A group is closed under the couplings, non-touching contacts included, so a pile whose islands sleep
+    /// apart but whose bodies still overlap a moving one counts as moving (the 850-ball pit, settling).
+    pub fn resting_share(&self) -> Result<f64, PhysicsError> {
+        let moving = self.moving_bodies();
+        let groups = self.groups_of(&moving)?;
+        Ok(self.resting_share_of(&groups, moving.len()))
+    }
+
+    /// The share of moving bodies asleep and unwritten, by body: O(bodies), no grouping. Every body of a group wholly
+    /// asleep and unwritten is one, so it bounds [`Self::resting_share`] from above: below `min_resting` the keyframe is
+    /// whole without grouping (@engine-architect's gate after @physics-2's run: the grouping pass cost about 0.46 ms a
+    /// frame in swat*4, all of it to conclude "whole").
+    fn resting_bodies_share(&self) -> f64 {
         let (mut moving, mut resting) = (0usize, 0usize);
         for (&id, b) in &self.bodies {
             let set = self.world.bodies[(b.index1 - 1) as usize].set_index;
@@ -351,9 +529,20 @@ then {}",
         if moving == 0 { 1.0 } else { resting as f64 / moving as f64 }
     }
 
-    /// A keyframe (E10): grouped, sharing with `prev` where it is grouped too, while at least `min_resting` of the
-    /// moving bodies rest ([`Self::resting_share`]); otherwise the whole image. Decided before saving, never by
-    /// saving both. A whole keyframe breaks the sharing chain: the next grouped one saves every group afresh.
+    fn resting_share_of(&self, groups: &[Vec<ObjectId>], moving: usize) -> f64 {
+        let resting: usize = groups
+            .iter()
+            .filter(|members| self.slept_since(members, None) && !members.iter().any(|&m| self.written.has(m)))
+            .map(Vec::len)
+            .sum();
+        if moving == 0 { 1.0 } else { resting as f64 / moving as f64 }
+    }
+
+    /// A keyframe (E10): grouped while at least `min_resting` of the moving bodies are in groups wholly asleep and
+    /// unwritten ([`Self::resting_share`]), sharing each such group with `prev` where `prev` holds the image its marks
+    /// are relative to, and saving it afresh otherwise, to be shared from the next keyframe on; otherwise the whole
+    /// image. Decided before saving, never by saving both. So a keyframe that could reuse nothing now or next time
+    /// is whole, and after a whole one (a whole restore included) the next is grouped as soon as enough groups rest.
     ///
     /// A grouped keyframe needs a base ([`GroupedImage::base`]): `prev`'s whole image, or `prev`'s own base, saved
     /// under this world's statics generation now. Without one (no `prev`, a static added or removed since, a
@@ -363,18 +552,34 @@ then {}",
         prev: Option<&Keyframe>,
         min_resting: f64,
     ) -> Result<(Keyframe, GroupedCounts), PhysicsError> {
+        self.save_keyframe_gated(prev, min_resting, true)
+    }
+
+    /// [`Self::save_keyframe`], with the by-body gate before the grouping pass on or off (tests: the kinds match).
+    fn save_keyframe_gated(
+        &mut self,
+        prev: Option<&Keyframe>,
+        min_resting: f64,
+        gate: bool,
+    ) -> Result<(Keyframe, GroupedCounts), PhysicsError> {
         self.usable()?;
         let base = prev.and_then(Keyframe::base).filter(|b| b.statics_gen() == self.statics_gen).cloned();
-        if base.is_some() && self.resting_share() >= min_resting {
-            let prev = match prev {
-                Some(Keyframe::Grouped(g)) => Some(g),
-                _ => None,
-            };
+        if base.is_some() && self.not_parked().is_ok() && (!gate || self.resting_bodies_share() >= min_resting) {
+            let moving = self.moving_bodies();
             // A grouped save this world refuses (a joint to the world anchor, which no group can name) falls back to
             // the whole image, so the ring keeps a key wherever `save_image` would (@design-reviewer's L1 on L3).
-            if let Ok((mut image, counts)) = self.save_grouped(prev) {
-                image.base = base;
-                return Ok((Keyframe::Grouped(image), counts));
+            if let Ok(groups) = self.groups_of(&moving)
+                && self.resting_share_of(&groups, moving.len()) >= min_resting
+            {
+                let prev = match prev {
+                    Some(Keyframe::Grouped(g)) => Some(g),
+                    _ => None,
+                };
+                let written = self.take_marks();
+                if let Ok((mut image, counts)) = self.save_groups(groups, &written, prev, true) {
+                    image.base = base;
+                    return Ok((Keyframe::Grouped(image), counts));
+                }
             }
         }
         self.take_written();
@@ -537,3 +742,123 @@ impl Keyframe {
 /// so grouped bytes stay at or below whole from a 15 % shared share; its save takes about 1.44 times as long (2,565
 /// against 1,783 us, a loaded machine), so time breaks even near 31 %. 35 % keeps both on the right side.
 pub const GROUPED_MIN_RESTING: f64 = 0.35;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodyDesc, BodyKind, Geometry, PhysicsConfig, ShapeDesc};
+
+    /// @engine-architect's C1 on ring-marks: a partial save (a masked replay's reach) takes the marks of the members it
+    /// saves, so every reference whose group holds one of them goes, wherever it is keyed. Before, only references keyed
+    /// by a saved member went, so one keyed by a body outside the reach (a group split since: {a, b, c} keyed a, the
+    /// reach saving {b, c}) stayed and missed b's write since. A sleeping group can't split in a running world without
+    /// waking or re-stamping (a closed save and `park_except` both refuse it), so the reference is planted by hand:
+    /// keyed by the lone body a, on the image of the stack {b, c}.
+    #[test]
+    fn a_partial_save_drops_every_reference_whose_group_it_took_marks_from() {
+        let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+        let ground = ShapeDesc::new(Geometry::Box { half_extents: [10.0, 1.0, 10.0] });
+        pw.add_body(ObjectId::from_u128(1), &BodyDesc::new(BodyKind::Static, [0.0, -1.0, 0.0]).with_shape(ground))
+            .unwrap();
+        let [a, b, c] = [10u128, 11, 12].map(ObjectId::from_u128);
+        for (id, at) in [(a, [-5.0, 0.4, 0.0]), (b, [0.0, 0.4, 0.0]), (c, [0.0, 1.2, 0.0])] {
+            let cube = ShapeDesc::new(Geometry::Box { half_extents: [0.4, 0.4, 0.4] }).with_density(1.0);
+            pw.add_body(id, &BodyDesc::new(BodyKind::Dynamic, at).with_shape(cube)).unwrap();
+        }
+        for _ in 0..300 {
+            pw.step(1.0 / 60.0).unwrap();
+        }
+        let (prev, _) = pw.save_grouped(None).unwrap();
+        let stack = Arc::clone(prev.groups.get(&b).expect("the stack, keyed b"));
+        assert!(
+            stack.asleep && stack.members == vec![b, c] && prev.groups.contains_key(&a),
+            "a alone, {{b, c}} asleep"
+        );
+        let planted = MarksRef { group: Arc::clone(&stack), step: prev.step, from_restore: false };
+        Arc::make_mut(&mut pw.marks_ref).insert(a, planted);
+
+        let mut pose = pw.pose(b).unwrap();
+        pose.position[0] += 0.001;
+        pw.set_pose(b, pose).unwrap();
+        assert!(!pw.is_awake(b).unwrap(), "the pose set left b asleep");
+        let written = pw.take_marks();
+        let (reach, _) = pw.save_groups(vec![vec![b, c]], &written, Some(&prev), false).unwrap();
+        assert!(!Arc::ptr_eq(reach.groups.get(&b).unwrap(), &stack), "b's write: the stack saved afresh");
+        assert!(pw.marks_ref.get(&a).is_none(), "the reference keyed a, whose group held b, went");
+        assert!(pw.marks_ref.get(&b).is_some_and(|r| Arc::ptr_eq(&r.group, reach.groups.get(&b).unwrap())));
+    }
+
+    /// @engine-architect's gate: the by-body share skips the grouping pass only where the group share would send the
+    /// key whole anyway, so every key's kind and counts are the same with the gate as without. A mixed scene: a pile
+    /// stirred awake, a pile asleep, and a ball bouncing beside the sleeping pile, with a rollback before every
+    /// fourth key; it must show both kinds, and keys the gate sends whole without grouping.
+    #[test]
+    fn the_by_body_gate_changes_no_keyframe_s_kind() {
+        let oid = |pile: u32, n: u32| ObjectId::from_u128(u128::from(1000 * (pile + 1) + n));
+        let scene = || {
+            let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+            let ground = ShapeDesc::new(Geometry::Box { half_extents: [40.0, 1.0, 40.0] });
+            pw.add_body(ObjectId::from_u128(1), &BodyDesc::new(BodyKind::Static, [0.0, -1.0, 0.0]).with_shape(ground))
+                .unwrap();
+            for pile in 0..2u32 {
+                let centre = if pile == 0 { -15.0 } else { 15.0 };
+                for n in 0..12u32 {
+                    let at =
+                        [centre + 1.1 * f64::from(n % 4) - 1.65, 0.45 + f64::from(n / 8), 1.1 * f64::from((n / 4) % 2)];
+                    let cube = ShapeDesc::new(Geometry::Box { half_extents: [0.4, 0.4, 0.4] }).with_density(1.0);
+                    pw.add_body(oid(pile, n), &BodyDesc::new(BodyKind::Dynamic, at).with_shape(cube)).unwrap();
+                }
+            }
+            let ball = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.3 }).with_density(1.0);
+            pw.add_body(oid(2, 0), &BodyDesc::new(BodyKind::Dynamic, [17.2, 0.3, 0.55]).with_shape(ball)).unwrap();
+            pw
+        };
+        let frame = |pw: &mut PhysicsWorld, f: u64| {
+            if f.is_multiple_of(15) {
+                let n = ((f / 15) * 7 % 12) as u32;
+                pw.push(oid(0, n), crate::Push::Impulse([0.3, 4.0, -0.2])).unwrap();
+            }
+            if f >= 200 && f.is_multiple_of(40) {
+                pw.push(oid(2, 0), crate::Push::Impulse([0.0, 0.6, 0.0])).unwrap();
+            }
+            pw.step(1.0 / 60.0).unwrap();
+        };
+        let run = |gate: bool| {
+            let mut pw = scene();
+            let mut prev: Option<Keyframe> = None;
+            let (mut kinds, mut skipped, mut grouped_whole) = (Vec::new(), 0usize, 0usize);
+            for f in 0..600u64 {
+                if f % 4 == 0 {
+                    if f % 16 == 0 && f >= 100 {
+                        pw.restore_keyframe(prev.as_ref().unwrap()).unwrap();
+                        for g in f - 4..f {
+                            frame(&mut pw, g);
+                        }
+                    }
+                    let (by_body, by_group) = (pw.resting_bodies_share(), pw.resting_share().unwrap());
+                    assert!(by_body >= by_group, "f {f}: the by-body share bounds the group share");
+                    let (kf, counts) = pw.save_keyframe_gated(prev.as_ref(), GROUPED_MIN_RESTING, gate).unwrap();
+                    let is_grouped = matches!(kf, Keyframe::Grouped(_));
+                    if prev.is_some() && by_body < GROUPED_MIN_RESTING {
+                        skipped += 1;
+                    } else if prev.is_some() && !is_grouped {
+                        grouped_whole += 1;
+                    }
+                    kinds.push((f, is_grouped, counts.shared, counts.groups));
+                    prev = Some(kf);
+                }
+                frame(&mut pw, f);
+            }
+            (kinds, skipped, grouped_whole)
+        };
+        let (on, skipped, grouped_whole) = run(true);
+        let (off, ..) = run(false);
+        assert_eq!(on, off, "the gate changes no key's kind or counts");
+        let grouped = on.iter().filter(|k| k.1).count();
+        eprintln!(
+            "GATE keys {} grouped {grouped} gate-skipped {skipped} whole after grouping {grouped_whole}",
+            on.len()
+        );
+        assert!(grouped > 0 && skipped > 0, "a mixed run: grouped keys, and keys the gate sends whole");
+    }
+}

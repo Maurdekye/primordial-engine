@@ -253,6 +253,11 @@ pub struct PhysicsWorld {
     /// The bodies written at the API since the last [`PhysicsWorld::take_written`] (E10's copy-on-write keyframes).
     /// Local, in no image.
     pub(crate) written: crate::grouped::Written,
+    /// What the marks are relative to, by group (its least member): the group's image when its members' marks were
+    /// last taken ([`crate::grouped`]'s module docs). Local, in no image.
+    pub(crate) marks_ref: std::sync::Arc<BTreeMap<ObjectId, crate::grouped::MarksRef>>,
+    /// This world's identity for the marks an image carries ([`crate::grouped::Marks`]): a fresh generation. Local.
+    pub(crate) world_gen: u64,
     /// A new generation ([`fresh_gen`]) whenever a static body may have been added or removed (statics can't move):
     /// a grouped image is reassembled only onto the statics it was saved with. Local, in no image.
     pub(crate) statics_gen: u64,
@@ -511,6 +516,8 @@ impl PhysicsWorld {
             couplings: None,
             bodies_gen: fresh_gen(),
             written: crate::grouped::Written { all: true, ..Default::default() },
+            marks_ref: Default::default(),
+            world_gen: fresh_gen(),
             statics_gen: fresh_gen(),
         })
     }
@@ -901,9 +908,11 @@ impl PhysicsWorld {
         }
     }
 
-    /// The bodies written since the last call ([`crate::grouped::Written`]), and the marks cleared.
+    /// The bodies written since the last call ([`crate::grouped::Written`]), and the marks cleared, relative to no
+    /// group image: the next grouped save shares nothing.
     pub fn take_written(&mut self) -> crate::grouped::Written {
-        std::mem::take(&mut self.written)
+        self.marks_ref = Default::default();
+        self.take_marks()
     }
 
     /// A bound kinematic or dynamic body, for a setter.

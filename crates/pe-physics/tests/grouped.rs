@@ -800,3 +800,224 @@ fn a_joint_to_the_world_anchor_gives_a_whole_keyframe_and_a_new_statics_generati
     let (kf, _) = pw.save_keyframe(Some(&base), 0.0).expect("a keyframe, not a refusal");
     assert!(matches!(kf, Keyframe::Whole { .. }), "a group can't name the anchor: whole");
 }
+
+// ---------------------------------------------------------------------------------------
+// Restores and the write marks (re-solve step 4's restore-marks follow-up, @engine-architect's rulings): a restore
+// from a grouped K leaves the marks relative to K, and a save shares only the image the marks are relative to.
+
+/// Keys every 4 frames to 600, each against the one before; from frame 300 on, the ring rolls back to the previous
+/// key and re-steps its 4 frames before each save (a session that rolls back before every key). Returns the keys
+/// from 300 on: (grouped, whole, groups shared).
+fn ring_rolling_back(rollback: bool) -> (usize, usize, usize) {
+    let mut pw = scene();
+    let mut prev: Option<(u64, Keyframe)> = None;
+    let (mut grouped, mut whole, mut shared) = (0, 0, 0);
+    for f in 0..600 {
+        if f % 4 == 0 {
+            if rollback && f >= 300 {
+                let (k, key) = prev.as_ref().unwrap();
+                pw.restore_keyframe(key).unwrap();
+                for g in *k..f {
+                    frame(&mut pw, g);
+                }
+            }
+            let (kf, counts) = pw.save_keyframe(prev.as_ref().map(|p| &p.1), GROUPED_MIN_RESTING).unwrap();
+            if f >= 300 {
+                match kf {
+                    Keyframe::Grouped(_) => grouped += 1,
+                    Keyframe::Whole { .. } => whole += 1,
+                }
+                shared += counts.shared;
+            }
+            prev = Some((f, kf));
+        }
+        frame(&mut pw, f);
+    }
+    (grouped, whole, shared)
+}
+
+/// A ring that rolls back before every key keeps grouped keys that share B's resting groups, as one that never rolls
+/// back does (before the follow-up: 0 of 75 grouped). Every shared group is checked against a fresh save (debug).
+#[test]
+fn a_ring_that_rolls_back_before_every_key_still_shares_the_resting_groups() {
+    let (g0, w0, s0) = ring_rolling_back(false);
+    let (g1, w1, s1) = ring_rolling_back(true);
+    assert_eq!((g0, w0), (75, 0), "no rollback: every key from 300 on is grouped");
+    assert_eq!((g1, w1), (g0, w0), "rolling back before each key changes no key's kind");
+    assert!(s1 > 0 && s1 == s0, "and shares as much ({s1} against {s0})");
+}
+
+/// After a restore of a grouped K, K's resting groups are shared by the next save: at once, and 4 frames on. A world
+/// restored from K by its groups steps on as one restored whole from K's transfer, frame by frame, with the lowered
+/// sleep stamps (they are bookkeeping only: no step reads them).
+#[test]
+fn a_restored_grouped_keyframe_s_resting_groups_are_shared_and_it_steps_as_a_whole_restore() {
+    const K: u64 = 400;
+    let mut pw = scene();
+    for f in 0..K {
+        frame(&mut pw, f);
+    }
+    let (whole, check) = (pw.save_transfer().unwrap(), pw.check_hash().unwrap());
+    let (k, _) = grouped_keyframe(&mut pw).unwrap();
+    let Keyframe::Grouped(kg) = &k else { panic!("K is grouped") };
+    let resting = kg.groups.values().filter(|g| g.asleep).count();
+    assert!(resting > 0, "B rests at K");
+    for f in K..K + 8 {
+        frame(&mut pw, f);
+    }
+    pw.restore_keyframe(&k).unwrap();
+    let (_, at_once) = pw.save_grouped(Some(kg)).unwrap();
+    assert_eq!(at_once.shared, resting, "right after the restore, every resting group of K is shared");
+    pw.restore_keyframe(&k).unwrap();
+    let mut full = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap();
+    assert_eq!(pw.physics_hash().unwrap(), full.physics_hash().unwrap(), "at K");
+    for f in K..K + 4 {
+        frame(&mut pw, f);
+        frame(&mut full, f);
+        assert_eq!(pw.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f}");
+    }
+    let (_, later) = pw.save_grouped(Some(kg)).unwrap();
+    assert!(later.shared > 0, "4 frames on, the groups still resting are shared");
+    for f in K + 4..K + 180 {
+        frame(&mut pw, f);
+        frame(&mut full, f);
+        assert_eq!(pw.physics_hash().unwrap(), full.physics_hash().unwrap(), "frame {f}: the futures diverge");
+    }
+}
+
+/// The identity guard, the older-keyframe case: K1 saved, a sleeping body of B posed (it stays asleep), K2 saved
+/// (taking the mark), then a save against K1, as the ring's set filter can ask. K1's image of B's group predates the
+/// pose, so it is not shared (before the follow-up it was, and the debug check panicked).
+#[test]
+fn a_save_against_an_older_keyframe_misses_no_write_a_later_save_took() {
+    let mut pw = scene();
+    let (images, _, _) = keyframes(&mut pw, 400);
+    let (k1, _) = pw.save_grouped(Some(&images.last().unwrap().1)).unwrap();
+    let b = oid(1, 0);
+    assert!(k1.group_of(b).unwrap().asleep, "B is asleep");
+    let mut pose = pw.pose(b).unwrap();
+    pose.position[1] += 0.001;
+    pw.set_pose(b, pose).unwrap();
+    assert!(!pw.is_awake(b).unwrap(), "the pose set left B asleep");
+    let (k2, _) = pw.save_grouped(Some(&k1)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(k1.group_of(b).unwrap(), k2.group_of(b).unwrap()), "K2 saved B's group afresh");
+    let (k3, _) = pw.save_grouped(Some(&k1)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(k1.group_of(b).unwrap(), k3.group_of(b).unwrap()), "K1's stale image isn't shared");
+    let (_, counts) = pw.save_grouped(Some(&k3)).unwrap();
+    assert!(counts.shared > 0, "against the reference itself, it is shared again");
+}
+
+/// The identity guard, the ways the marks lose their reference: a transfer restore, a world imported from a transfer
+/// and a copy built from an image each hold K1's state, yet the next save shares nothing with K1 (no bookkeeping comes
+/// with them: every body counts as written). Each such save becomes the reference, so the save after it shares.
+#[test]
+fn a_transfer_restore_or_a_copy_shares_nothing_until_the_next_save() {
+    let mut pw = scene();
+    let (images, _, _) = keyframes(&mut pw, 400);
+    let image = pw.save_image().unwrap();
+    let (whole, check) = (pw.save_transfer().unwrap(), pw.check_hash().unwrap());
+    let (k1, _) = pw.save_grouped(Some(&images.last().unwrap().1)).unwrap();
+    assert!(k1.groups.values().any(|g| g.asleep), "B is asleep");
+    let snapshot = pw.registry_snapshot();
+    let mut t = scene();
+    t.restore_transfer(&whole).unwrap();
+    let worlds = [
+        ("transfer restore", t),
+        ("import", PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap()),
+        ("copy from an image", PhysicsWorld::from_image_with(PhysicsConfig::engine(), &image, &snapshot).unwrap()),
+    ];
+    for (how, mut w) in worlds {
+        let (next, counts) = w.save_grouped(Some(&k1)).unwrap();
+        assert_eq!(counts.shared, 0, "{how}: nothing shared with K1");
+        let (_, again) = w.save_grouped(Some(&next)).unwrap();
+        assert!(again.shared > 0, "{how}: the save after it shares");
+    }
+}
+
+/// A root's scratch re-step and back (pe-replica's take_root at a cut frame): save the live image, restore the key
+/// before (by its groups), step on, restore the live image. The image puts the marks, their references and the sleep
+/// stamps back, so every key saved after it is as it is without the scratch, grouped and sharing alike
+/// (@physics-2's count: before this, every cut-frame key was whole).
+#[test]
+fn a_scratch_re_step_and_back_leaves_the_next_key_as_without_it() {
+    let run = |scratch: bool| {
+        let mut pw = scene();
+        let mut prev: Option<Keyframe> = None;
+        let mut keys = Vec::new();
+        for f in 0..480u64 {
+            if f % 4 == 0 {
+                if scratch && f >= 300 {
+                    let live = pw.save_image().unwrap();
+                    pw.restore_keyframe(prev.as_ref().unwrap()).unwrap();
+                    for g in f - 4..f + 2 {
+                        frame(&mut pw, g);
+                    }
+                    pw.restore_image(&live).unwrap();
+                }
+                let (kf, counts) = pw.save_keyframe(prev.as_ref(), GROUPED_MIN_RESTING).unwrap();
+                if f >= 300 {
+                    keys.push((matches!(kf, Keyframe::Grouped(_)), counts));
+                }
+                prev = Some(kf);
+            }
+            frame(&mut pw, f);
+        }
+        keys
+    };
+    let (plain, scratched) = (run(false), run(true));
+    assert!(plain.iter().all(|&(g, c)| g && c.shared > 0), "without the scratch: grouped and sharing");
+    assert_eq!(scratched, plain, "the scratch and back changes no key");
+}
+
+/// The bookkeeping an older image carries is that image's: restored, it shares only the groups that are still the
+/// image its marks are relative to. B posed (it stays asleep) and saved afresh in K2 after the image; a restore of the
+/// image (B back at its old pose) then a save against K2 doesn't share K2's image of B, whose pose is the new one.
+#[test]
+fn a_restore_of_an_older_image_shares_only_the_groups_its_marks_still_name() {
+    let mut pw = scene();
+    let (images, _, _) = keyframes(&mut pw, 400);
+    let (k1, _) = pw.save_grouped(Some(&images.last().unwrap().1)).unwrap();
+    let old = pw.save_image().unwrap();
+    let b = oid(1, 0);
+    let mut pose = pw.pose(b).unwrap();
+    pose.position[1] += 0.001;
+    pw.set_pose(b, pose).unwrap();
+    let (k2, _) = pw.save_grouped(Some(&k1)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(k1.group_of(b).unwrap(), k2.group_of(b).unwrap()), "K2 saved B afresh");
+    pw.restore_image(&old).unwrap();
+    let (k3, _) = pw.save_grouped(Some(&k2)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(k2.group_of(b).unwrap(), k3.group_of(b).unwrap()), "K2's B, posed, isn't shared");
+    pw.restore_image(&old).unwrap();
+    let (_, counts) = pw.save_grouped(Some(&k1)).unwrap();
+    assert!(counts.shared > 0, "against K1, whose images the old marks name, it shares");
+}
+
+/// The predictor after a whole restore (the investment): a whole key W, then the ring rolls back to the newest key
+/// before each save. The key after W is grouped, saving every group afresh (nothing to reuse yet), and every key
+/// after that shares B's, though each save follows a restore.
+#[test]
+fn after_a_whole_restore_the_next_key_is_grouped_once_enough_rests_and_the_one_after_shares() {
+    let mut pw = scene();
+    for f in 0..400 {
+        frame(&mut pw, f);
+    }
+    let (w, _) = pw.save_keyframe(None, GROUPED_MIN_RESTING).unwrap();
+    assert!(matches!(w, Keyframe::Whole { .. }), "no prev: whole");
+    let (mut prev, mut k) = (w, 400u64);
+    let mut kinds = Vec::new();
+    for _ in 0..10 {
+        let at = k + 4;
+        for f in k..at {
+            frame(&mut pw, f);
+        }
+        pw.restore_keyframe(&prev).unwrap();
+        for f in k..at {
+            frame(&mut pw, f);
+        }
+        let (kf, counts) = pw.save_keyframe(Some(&prev), GROUPED_MIN_RESTING).unwrap();
+        kinds.push((matches!(kf, Keyframe::Grouped(_)), counts.shared));
+        (prev, k) = (kf, at);
+    }
+    assert_eq!(kinds[0], (true, 0), "after the whole restore: grouped, every group afresh");
+    assert!(kinds[1..].iter().all(|&(g, s)| g && s > 0), "then grouped and sharing: {kinds:?}");
+}
