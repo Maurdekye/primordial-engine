@@ -1,0 +1,216 @@
+//! The outage allowance (F3 K8, agreement.md 3) is the author's: the gap since any entry of its was checked against
+//! its budget, by any path, not one link's silence (v0.1.3, the 40 s dark member's B2).
+
+use super::*;
+use crate::codec::{Wire, encode};
+
+/// Sends `e` to `node` from `from` at `at`, one entry a message.
+fn send(node: &mut Node, from: MemberKey, e: pe_seams::SignedEntry, at: HostTime) {
+    let _ = node.receive(from, Lane::Action, &encode(&Wire::Entries(vec![e])), at);
+}
+
+/// B2 [V, pe-app's ordinary 40 s row at 4 ms]: author A (member 1) is dark on every path for 40 s, while it goes on
+/// signing two entries a frame. Its backlog reaches this member R first relayed through B (member 2), whose own link
+/// to R never went silent, and A's direct link comes back 2 s later with the rest. R must take the whole backlog in at
+/// once, as it does when the backlog comes direct.
+/// Red before: the relayed entries set no outage mark (the mark came only from A's own link), so they waited at the
+/// token rate; and when A's link came back, the allowance was the shorter of the link's silence and A's budget's,
+/// which the relayed entries had just refreshed: 0 [V: member 1's queue drained for about 24 s].
+#[test]
+fn a_backlog_that_first_arrives_relayed_is_admitted_at_once() {
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
+    let (a_key, b_key) = (keys.key(1), keys.key(2));
+    let _ = node.tick(HostTime(0), &clock);
+    let mut a = EntryBuilder::new(&keys, 1);
+    let mut b = EntryBuilder::new(&keys, 2);
+    // A and B both heard at the start; A's budget is in use.
+    send(&mut node, a_key, a.next(Class::Input, Frame(0), Bytes::from_static(b"a")), HostTime(0));
+    send(&mut node, b_key, b.next(Class::Input, Frame(0), Bytes::from_static(b"b")), HostTime(0));
+    // A dark for 40 s: its entries are signed but don't arrive. B's link stays up (an entry of B's every 100 ms).
+    let mut backlog = Vec::new();
+    for f in 1..(40 * 60u64) {
+        for _ in 0..2 {
+            backlog.push(a.next(Class::Input, Frame(f), Bytes::from_static(b"a")));
+        }
+    }
+    for i in 1..=400i64 {
+        let at = HostTime(i * 100 * MS);
+        let _ = node.tick(at, &clock);
+        send(&mut node, b_key, b.next(Class::Input, clock.frame_at(at).unwrap(), Bytes::from_static(b"b")), at);
+    }
+    // At 40 s B relays the first half of A's backlog (stamps 0-20 s).
+    let at = HostTime(40 * SEC);
+    let half = backlog.len() / 2;
+    let rest = backlog.split_off(half);
+    let relayed = backlog.len();
+    for e in backlog {
+        send(&mut node, b_key, e, at);
+    }
+    let at = HostTime(40 * SEC + 200 * MS);
+    let _ = node.tick(at, &clock);
+    let held_relayed = node.held_entries();
+    let deferred_relayed = node.deferred_entries();
+    // At 42 s A's own link is back, with the second half (stamps 20-40 s).
+    let at = HostTime(42 * SEC);
+    let _ = node.tick(at, &clock);
+    let direct = rest.len();
+    for e in rest {
+        send(&mut node, a_key, e, at);
+    }
+    let at = HostTime(42 * SEC + 200 * MS);
+    let _ = node.tick(at, &clock);
+    let allowed = (40.0 * budget.per_s - budget.burst as f64) as u64;
+    eprintln!(
+        "relayed {relayed}: {deferred_relayed} deferred 0.2 s after; direct {direct}: {} deferred 0.2 s after; \
+         {} held, {} on the allowance (A's gap allows {allowed})",
+        node.deferred_entries(),
+        node.held_entries(),
+        node.outage_admitted()
+    );
+    assert_eq!(deferred_relayed, 0, "the relayed backlog waited at the token rate (held {held_relayed})");
+    assert_eq!(node.deferred_entries(), 0, "the rest, direct after the relayed start, waited at the token rate");
+    assert!(node.outage_admitted() <= allowed, "past the gap's allowance: {}", node.outage_admitted());
+    // @fable-reviewer: in all, A's entries held (on the allowance and on tokens) are within its rate over the row's
+    // 42.2 s, plus one burst. 402 of those held are B's.
+    let a_held = node.held_entries() - 402;
+    let bound = (42.2 * budget.per_s) as usize + budget.burst as usize;
+    assert!(a_held <= bound, "A's {a_held} held past its rate over the time, {bound}");
+}
+
+/// @fable-reviewer: the reverse order. A's direct link comes back first, with half its backlog, and B's relayed copies
+/// of the other half come after. A's outage is counted once: the relayed half takes what is left of the allowance the
+/// direct return set, and sets none of its own.
+#[test]
+fn a_backlog_relayed_after_the_direct_return_gets_no_second_allowance() {
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
+    let (a_key, b_key) = (keys.key(1), keys.key(2));
+    let _ = node.tick(HostTime(0), &clock);
+    let mut a = EntryBuilder::new(&keys, 1);
+    let mut b = EntryBuilder::new(&keys, 2);
+    send(&mut node, a_key, a.next(Class::Input, Frame(0), Bytes::from_static(b"a")), HostTime(0));
+    send(&mut node, b_key, b.next(Class::Input, Frame(0), Bytes::from_static(b"b")), HostTime(0));
+    let mut backlog = Vec::new();
+    for f in 1..(40 * 60u64) {
+        for _ in 0..2 {
+            backlog.push(a.next(Class::Input, Frame(f), Bytes::from_static(b"a")));
+        }
+    }
+    for i in 1..=400i64 {
+        let at = HostTime(i * 100 * MS);
+        let _ = node.tick(at, &clock);
+        send(&mut node, b_key, b.next(Class::Input, clock.frame_at(at).unwrap(), Bytes::from_static(b"b")), at);
+    }
+    let rest = backlog.split_off(backlog.len() / 2);
+    let at = HostTime(40 * SEC);
+    for e in backlog {
+        send(&mut node, a_key, e, at);
+    }
+    let after_direct = node.outage_admitted();
+    // A's link is live again: its progress every 100 ms, as its votes and progress would be.
+    for i in 1..=5i64 {
+        let at = HostTime(40 * SEC + i * 100 * MS);
+        let _ = node.tick(at, &clock);
+        let p = Wire::Progress { stepped: clock.frame_at(at).unwrap(), heads: Vec::new(), holds: Vec::new() };
+        let _ = node.receive(a_key, Lane::Protocol, &encode(&p), at);
+    }
+    let at = HostTime(40 * SEC + 500 * MS);
+    for e in rest {
+        send(&mut node, b_key, e, at);
+    }
+    let _ = node.tick(HostTime(40 * SEC + 700 * MS), &clock);
+    let allowed = (40.0 * budget.per_s - budget.burst as f64).ceil() as u64;
+    eprintln!(
+        "{after_direct} on the allowance after the direct half, {} after the relayed half (one gap allows {allowed}); \
+         {} deferred",
+        node.outage_admitted(),
+        node.deferred_entries()
+    );
+    assert!(node.outage_admitted() <= allowed, "a second allowance: {} > {allowed}", node.outage_admitted());
+    assert_eq!(node.deferred_entries(), 0, "the relayed half waited");
+}
+
+/// @fable-reviewer: a sparse author on a live, slow link (one entry a second, 0.5 s on the way, its progress every
+/// 100 ms) is sampled for every entry, and the cut lag follows its link. A per-author mark on each resume would leave
+/// all of them unsampled.
+#[test]
+fn a_sparse_author_on_a_live_link_is_sampled_for_every_entry() {
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let a_key = keys.key(1);
+    let mut a = EntryBuilder::new(&keys, 1);
+    const DELAY: u64 = 30;
+    let mut sent = 0u64;
+    for f in 0..(50 * 60u64) {
+        let at = HostTime((f as i64) * SEC / 60);
+        let _ = node.tick(at, &clock);
+        if f.is_multiple_of(6) {
+            let p = Wire::Progress { stepped: Frame(f.saturating_sub(DELAY)), heads: Vec::new(), holds: Vec::new() };
+            let _ = node.receive(a_key, Lane::Protocol, &encode(&p), at);
+        }
+        if f > 60 && (f - DELAY).is_multiple_of(60) {
+            send(&mut node, a_key, a.next(Class::Input, Frame(f - DELAY), Bytes::from_static(b"a")), at);
+            sent += 1;
+        }
+    }
+    let c = node.lateness_counts().get(&a_key).copied().unwrap_or_default();
+    eprintln!(
+        "sent {sent}: {c:?}; {} on the allowance; cut lag {} frames",
+        node.outage_admitted(),
+        node.cut_lag_frames()
+    );
+    assert_eq!(c.sampled, sent, "a sparse author's entries went unsampled: {c:?}");
+    assert_eq!(node.outage_admitted(), 0, "a live link's author drew on an outage allowance");
+    assert!(node.cut_lag_frames() >= DELAY, "the cut lag doesn't follow the link: {}", node.cut_lag_frames());
+}
+
+/// @engine-architect on B2's plan, in the form the coordinator ruled: an author whose entries pause for 0.5 s while its
+/// link stays up (an idle hand, an agent) gets no outage mark: it resumes with nothing deferred, nothing on the
+/// allowance, and its first entry after the pause sampled for lateness.
+#[test]
+fn an_author_that_pauses_on_a_live_link_resumes_unheld_and_sampled() {
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let a_key = keys.key(1);
+    let mut a = EntryBuilder::new(&keys, 1);
+    const DELAY_FRAMES: u64 = 3;
+    let sampled = |node: &Node| node.lateness_counts().get(&a_key).map_or(0, |c| c.sampled);
+    // Two entries a frame, each arriving DELAY_FRAMES after its stamp, for 2 s; then 0.5 s with entries paused but the
+    // link up (a Progress every frame); then 2 s of entries again.
+    let pause = 120..150u64;
+    let mut sampled_at_resume = 0;
+    let mut first_sampled_after = None;
+    for f in 0..270u64 {
+        let at = HostTime((f as i64) * SEC / 60);
+        let _ = node.tick(at, &clock);
+        if pause.contains(&f) {
+            let p = Wire::Progress { stepped: Frame(f), heads: Vec::new(), holds: Vec::new() };
+            let _ = node.receive(a_key, Lane::Protocol, &encode(&p), at);
+            continue;
+        }
+        if f == pause.end {
+            sampled_at_resume = sampled(&node);
+        }
+        if let Some(stamp) = f.checked_sub(DELAY_FRAMES).filter(|s| !pause.contains(s)) {
+            for _ in 0..2 {
+                send(&mut node, a_key, a.next(Class::Input, Frame(stamp), Bytes::from_static(b"a")), at);
+            }
+        }
+        if f > pause.end && first_sampled_after.is_none() && sampled(&node) > sampled_at_resume {
+            first_sampled_after = Some(f - pause.end);
+        }
+    }
+    eprintln!(
+        "deferred {}; sampled again {first_sampled_after:?} frames after the resume; {} on the allowance; {:?}",
+        node.deferred_entries(),
+        node.outage_admitted(),
+        node.lateness_counts().get(&a_key)
+    );
+    assert_eq!(node.deferred_entries(), 0, "a paused author's entries waited");
+    assert_eq!(node.outage_admitted(), 0, "a pause on a live link drew on an outage allowance");
+    // Entries resume stamped at the pause's end, arriving DELAY_FRAMES later: the first of them is sampled.
+    assert_eq!(first_sampled_after, Some(DELAY_FRAMES), "the first entry after the pause wasn't sampled");
+}

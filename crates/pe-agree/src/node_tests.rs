@@ -4837,3 +4837,5 @@ mod stamps;
 mod admission;
 // v0.1.3 part 2, P2-4: delivery through loss, duplicates and reordering.
 mod delivery;
+// v0.1.3, the 40 s dark member's B2: the outage allowance is the author's.
+mod outage;
