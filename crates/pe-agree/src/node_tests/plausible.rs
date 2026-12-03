@@ -228,6 +228,52 @@ fn unanswered_waits_halve_and_a_filled_one_restores() {
     s.assert_same_final_log();
 }
 
+/// @fable-reviewer's row on the far-below rule (v0.1.3): a wait that lapses far below the parent while its chain
+/// advances counts no halving then, but it still counts one if the chain later comes within the lag cap and stops short
+/// of the claim. Red before: the far-below lapse marked the wait lapsed, so neither later check could count it, and an
+/// author could repeat such waits without ever being halved.
+#[test]
+fn a_wait_that_drains_far_below_then_stops_short_counts_a_halving() {
+    let mut s = Sim::new(3, 7);
+    s.run(6_000);
+    let b = EntryBuilder::new(&s.keys, 1);
+    let author = s.keys.key(1);
+    let nonce = s.keys.nonce(1, 20);
+    let chain = ChainId::new(LineId::origin(), author, nonce);
+    let p = present(&s);
+    // Seqs 1-3 stamped 4 s back (far below any parent now), 4-40 a second ahead; 31-39 are never sent.
+    let mut es = Vec::new();
+    let mut prev = None;
+    for seq in 1..=40u64 {
+        let stamp = if seq <= 3 { Frame(p.0 - 240) } else { Frame(p.0 + 60) };
+        let e = b.sign(entry(&s, 1, chain, nonce, seq, prev, stamp));
+        prev = Some(e.id());
+        es.push(e);
+    }
+    let last = es.pop().unwrap();
+    let rest: Vec<SignedEntry> = es.drain(3..).collect();
+    let third = es.pop().unwrap();
+    push(&mut s, 1, es);
+    s.run(s.now / MS + 200);
+    // The claim to seq 40, seen beyond the hole: a wait begins, far below the parent.
+    push(&mut s, 1, vec![last]);
+    s.run(s.now / MS + 200);
+    // The chain advances once, still far below, and the wait lapses there after its 1 s: a return draining, uncounted.
+    push(&mut s, 1, vec![third]);
+    s.run(s.now / MS + 1_300);
+    for i in [0, 2] {
+        assert_eq!(s.nodes[i].wait_halvings(&author), 0, "member {i}: a draining chain far below counted a halving");
+    }
+    // Seqs 4-30 bring the chain within the lag cap; it stops short of the claim, and the wait lapses unanswered.
+    let (sent, _never): (Vec<SignedEntry>, Vec<SignedEntry>) = rest.into_iter().partition(|e| e.entry.seq <= 30);
+    push(&mut s, 1, sent);
+    s.run(s.now / MS + 3_000);
+    for i in [0, 2] {
+        assert_eq!(s.nodes[i].wait_halvings(&author), 1, "member {i}: the wait that stopped short wasn't counted");
+    }
+    s.assert_same_final_log();
+}
+
 /// The world's clock at 60 Hz until host time `t0`, then 120 Hz, frames continuous across the change. Each phase ticks
 /// through [`At`], which reads the phase's rate.
 struct StepClock {
