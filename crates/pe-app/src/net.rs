@@ -363,10 +363,6 @@ pub fn end_spills() {
     }
 }
 
-/// `node` with a spill in a new folder of its own under the spill root, if the app named one; a spill that can't
-/// start is reported and left out (the session runs on without it). Entries waiting for their author's budget go to
-/// disk in the same folder past memory (v0.1.3 P2-2, `pe_agree::defer_store`); the node drops that store before the
-/// spill, whose drop removes the folder.
 /// (M2 F1) Every agreement node this machine runs in a session, opened or joined: the frame signatures' start counter
 /// (`boot`, [`sig_boot`]) set, then the spill. A join goes through here as an opening does, so a restarted member that
 /// rejoins never signs under start 0 again (@neon-reviewer's H1 on F1c).
@@ -375,6 +371,10 @@ fn session_node(mut node: Node, boot: u32) -> Node {
     with_spill(node)
 }
 
+/// `node` with a spill in a new folder of its own under the spill root, if the app named one; a spill that can't
+/// start is reported and left out (the session runs on without it). Entries waiting for their author's budget go to
+/// disk in the same folder past memory (v0.1.3 P2-2, `pe_agree::defer_store`); the node drops that store before the
+/// spill, whose drop removes the folder.
 fn with_spill(node: Node) -> Node {
     let Some(root) = SPILL_ROOT.get() else { return node };
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
