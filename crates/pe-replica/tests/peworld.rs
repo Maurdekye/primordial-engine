@@ -4791,7 +4791,7 @@ mod frame_sigs {
         }
         let each = start.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
         println!(
-            "MEASURED frame_sigs full_window: {records} records over {chains} chains, {signed} signed; one call with              nothing due {each:.1} us"
+            "MEASURED frame_sigs full_window: {records} records over {chains} chains, {signed} signed; one call with nothing due {each:.1} us"
         );
     }
 

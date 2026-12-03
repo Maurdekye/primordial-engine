@@ -7953,7 +7953,7 @@ pub(crate) mod tests {
         for (i, (sim, _, _)) in sims.iter().enumerate() {
             let st = sim.stats();
             println!(
-                "MEASURED frame_sigs slow member {lo_ms}-{hi_ms} ms, machine {i}: signed {}, unrecorded {}, dropped {},                  wrong_set {}",
+                "MEASURED frame_sigs slow member {lo_ms}-{hi_ms} ms, machine {i}: signed {}, unrecorded {}, dropped {}, wrong_set {}",
                 st.sig_signed, st.sig_unrecorded, st.sig_dropped, st.sig_wrong_set
             );
         }
@@ -8519,7 +8519,7 @@ pub(crate) mod tests {
             println!("member {i}: re-run stalls {}, capped samples {}", m.stalls, m.capped);
             let [signed, unrecorded, dropped, wrong_set] = m.sigs;
             println!(
-                "MEASURED frame_sigs dark {dark:?} keep_s {keep_s}, member {i}: signed {signed}, unrecorded {unrecorded},                  dropped {dropped}, wrong_set {wrong_set}"
+                "MEASURED frame_sigs dark {dark:?} keep_s {keep_s}, member {i}: signed {signed}, unrecorded {unrecorded}, dropped {dropped}, wrong_set {wrong_set}"
             );
             let at = format!("keep_s {keep_s}, dark {dark:?}, member {i}: {m:?}");
             if m.final_frame + 60 < frames {

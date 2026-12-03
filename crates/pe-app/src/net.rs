@@ -433,7 +433,7 @@ pub fn next_sig_boot(path: &Path) -> io::Result<u32> {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let fresh = u32::try_from(now).unwrap_or(u32::MAX - 1).max(1);
                 eprintln!(
-                    "frame signatures: the start counter {} was damaged; starting again from {fresh} (the clock's                      seconds), which no earlier start used",
+                    "frame signatures: the start counter {} was damaged; starting again from {fresh} (the clock's seconds), which no earlier start used",
                     path.display()
                 );
                 fresh
