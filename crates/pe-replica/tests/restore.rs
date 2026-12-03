@@ -2201,6 +2201,9 @@ impl pe_replica::rerun::Job for StaleFirst {
     fn parked_swap(&self) -> Option<Frame> {
         self.job.parked_swap()
     }
+    fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
+        self.job.take_swap_at_or_below(max)
+    }
     fn pin(&mut self, pin: Option<Frame>) {
         self.job.pin(pin);
     }
@@ -3646,6 +3649,77 @@ fn a_swap_published_after_the_frame_check_is_not_taken_above_the_live_line() {
     }
     let counts = live.reruns();
     assert_eq!((counts.swaps, counts.install_failed, counts.started), (1, 0, 1), "{counts:?}");
+}
+
+/// A scripted job for [`ThreadedJob`]'s face: it parks a swap (the number 7) at 120 on its first step, from base 100.
+struct ParksAt120 {
+    frame: Frame,
+    swap: Option<u32>,
+}
+
+impl pe_replica::rerun::Job for ParksAt120 {
+    fn feed(
+        &mut self,
+        _: Frame,
+        _: Vec<SignedEntry>,
+        _: Frame,
+    ) -> Result<pe_replica::rerun::Fed, pe_replica::offloop::OffLoopError> {
+        Ok(pe_replica::rerun::Fed::Queued)
+    }
+    fn set_present(&mut self, _: Frame) {}
+    fn set_hold(&mut self, _: Option<Frame>) {}
+    fn want(&mut self, _: pe_seams::CutRef, _: Vector) {}
+    fn take_roots(&mut self) -> Vec<(pe_seams::CutRef, pe_seams::Hash)> {
+        vec![]
+    }
+    fn step(&mut self, _: u64) -> Result<pe_replica::rerun::Report, pe_replica::offloop::OffLoopError> {
+        let first = self.frame == Frame(100);
+        if first {
+            self.frame = Frame(120);
+            self.swap = Some(7);
+        }
+        Ok(pe_replica::rerun::Report { frame: self.frame, stepped: u64::from(first) * 20, parked: true })
+    }
+    fn frame(&self) -> Frame {
+        self.frame
+    }
+    fn vector(&self) -> Vector {
+        Vector::default()
+    }
+    fn root(&self) -> Option<(Frame, pe_seams::Hash)> {
+        None
+    }
+    fn counts(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
+    fn set_swap_within(&mut self, _: Option<u64>) {}
+    fn set_swap_floor(&mut self, _: Frame) {}
+    fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.swap.take().map(|n| Box::new(n) as Box<dyn std::any::Any + Send>)
+    }
+}
+
+/// [`ThreadedJob`]'s face (@neon-reviewer's Low 3 on e3d5f5c16): a swap its thread published at 120 is not taken for a
+/// live frame below 120 and stays parked; at 120 it is taken. The check and the take share the outbox lock.
+///
+/// [`ThreadedJob`]: pe_replica::rerun::ThreadedJob
+#[test]
+fn a_threaded_job_takes_its_swap_only_at_or_below_the_live_frame() {
+    use pe_replica::rerun::Job as _;
+    let seed: pe_replica::rerun::Seed =
+        Box::new(|_| Some(Box::new(ParksAt120 { frame: Frame(100), swap: None }) as Box<dyn pe_replica::rerun::Job>));
+    let mut job = pe_replica::rerun::ThreadedJob::spawn(seed, Frame(100), None, None).expect("spawned");
+    let t0 = Instant::now();
+    while job.parked_swap().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the thread parks its swap");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(job.parked_swap(), Some(Frame(120)));
+    assert!(job.take_swap_at_or_below(Frame(119)).is_none(), "not taken below its frame");
+    assert_eq!(job.parked_swap(), Some(Frame(120)), "still parked");
+    let swap = job.take_swap_at_or_below(Frame(120)).expect("taken at its frame");
+    assert_eq!(swap.downcast_ref::<u32>(), Some(&7));
+    assert_eq!(job.parked_swap(), None);
 }
 
 /// B1's scene (the told row, 2026-12-03): member 3's backlog from 60 arrives oldest first, as pe-agree relays it, with

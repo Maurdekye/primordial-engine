@@ -102,6 +102,16 @@ pub trait Job: Send {
     fn parked_swap(&self) -> Option<Frame> {
         None
     }
+    /// The swap, if one is parked at or below `max` (the live frame); one parked above it stays parked (A1). A threaded
+    /// job reads the parked frame and takes the swap under one outbox lock, so a swap its thread publishes above the
+    /// live line after the replica's frame check is never taken there (it was `Stale`, and the job restarted from the
+    /// lowest late entry). This default reads [`Job::parked_swap`], then takes.
+    fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
+        if self.parked_swap().is_some_and(|t| t > max) {
+            return None;
+        }
+        self.take_swap()
+    }
     /// B1: keep the newest of its own states at or below `pin` whatever the window, so the swap hands it over as the
     /// next follow-up's base; `None` pins nothing. Ignored by a job that can't.
     fn pin(&mut self, _pin: Option<Frame>) {}
@@ -328,6 +338,14 @@ impl Job for ThreadedJob {
     fn parked_swap(&self) -> Option<Frame> {
         let out = self.outbox();
         out.swap.is_some().then_some(out.frame)
+    }
+    fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
+        // One lock: the thread publishes a swap with its frame under it.
+        let mut out = self.outbox();
+        if out.frame > max {
+            return None;
+        }
+        out.swap.take()
     }
     fn pin(&mut self, pin: Option<Frame>) {
         self.inbox().pin = Some(pin);

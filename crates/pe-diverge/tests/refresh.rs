@@ -196,6 +196,9 @@ impl pe_replica::rerun::Job for Slow {
     fn parked_swap(&self) -> Option<Frame> {
         self.0.parked_swap()
     }
+    fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
+        self.0.take_swap_at_or_below(max)
+    }
     fn pin(&mut self, pin: Option<Frame>) {
         self.0.pin(pin);
     }

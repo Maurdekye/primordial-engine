@@ -1925,7 +1925,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // 4 ms: base 6 to 2700, twice). While it waits, a change at or above T rewinds its feed and one below T queues
         // the follow-up, as for any running job. What bounds the wait: the live line's re-step from its roll-back
         // floor to T, between changes; a member whose live line is pinned below T by changes arriving faster than that
-        // re-step waits as long as they do (counted: `parked_waits`, `parked_wait_max`).
+        // re-step waits as long as they do (counted: `parked_waits`, `parked_wait_max`). The take checks the swap's frame
+        // again, under a threaded job's outbox lock: its thread can publish a swap above the live line after the check
+        // here.
         let waits = job.frame() > self.frame || self.replay.is_some();
         if waits {
             if job.parked_swap().is_some() {
@@ -1935,7 +1937,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 });
                 self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
             }
-        } else if let Some(swap) = job.take_swap() {
+        } else if let Some(swap) = job.take_swap_at_or_below(self.frame) {
             if let Some(since) = self.swap_wait.take() {
                 self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
             }
