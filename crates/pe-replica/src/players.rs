@@ -49,6 +49,8 @@ pub fn sync(physics: &mut PhysicsWorld, rows: &[PlayerRow], origin: Pos) -> u64 
     let gone: Vec<ObjectId> = physics
         .objects()
         .filter(|&id| physics.is_player(id) && rows.binary_search_by_key(&id, |r| r.body).is_err())
+        // L4's masked chase: a parked player is the replaced history's, left out of `rows`, never gone.
+        .filter(|&id| !physics.is_parked(id))
         .collect();
     let mut faults = 0u64;
     for id in gone {

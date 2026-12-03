@@ -61,6 +61,20 @@ pub enum InPlace {
 }
 
 impl PhysicsWorld {
+    /// A body was added: counted while bodies are parked ([`Self::added_while_parked`]).
+    pub(crate) fn parked_add(&mut self) {
+        if self.world.park.is_some() {
+            self.parked_adds += 1;
+        }
+    }
+
+    /// How many bodies were added (players included) while bodies were parked, since the last
+    /// [`Self::park_except`]. A masked chase can't keep or rewind a body it created (L4), so its caller counts each
+    /// as a violation.
+    pub fn added_while_parked(&self) -> u64 {
+        self.parked_adds
+    }
+
     /// Refused while bodies are parked.
     pub(crate) fn not_parked(&self) -> Result<(), PhysicsError> {
         if self.world.park.is_some() {
@@ -116,9 +130,11 @@ impl PhysicsWorld {
                 kept[(b.index1 - 1) as usize] = true;
             }
         }
-        box3d_rust::park::park_except(&mut self.world, &kept).ok_or(PhysicsError::InvalidValue(
+        let parked = box3d_rust::park::park_except(&mut self.world, &kept).ok_or(PhysicsError::InvalidValue(
             "park refused: the canonical rules are off, or the keep set isn't closed (an island, sleeping set, contact or joint crosses it)",
-        ))
+        ))?;
+        self.parked_adds = 0;
+        Ok(parked)
     }
 
     /// Put the parked bodies back as they were. False if none were parked.

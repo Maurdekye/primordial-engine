@@ -79,6 +79,11 @@ pub struct Effects {
     /// The objects a `Grab` began holding, in op order (world-model.md 8.1). The physics acts on a hold through the
     /// hands (3.3), so this is only for the author's check after an interaction (3.4).
     pub grabs: Vec<ObjectId>,
+    /// Every object whose record the entry wrote, in id order: those its ops wrote, created or removed, and the
+    /// descendants whose world transforms followed a moved object (re-solve step 4, L4: a masked job's touches cover
+    /// writes the physics never sees). Empty from a model that doesn't report them ([`WorldModel::reports_writes`]).
+    /// Not a physics effect.
+    pub written: Vec<ObjectId>,
 }
 
 /// What one logic stage did, for the replica ([`WorldModel::logic_stage`]; logic.md 9.2a).
@@ -418,6 +423,19 @@ pub trait WorldModel: Send {
     /// Stage 1, once per entry in apply order ([`apply_order`]): the outcome, and for an applied entry its physics
     /// effects.
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects);
+    /// The objects applying `entry` may affect directly, read from the entry and this state without applying it: its
+    /// author's hand and player bodies, the objects those hands hold, and every object its payload names (re-solve
+    /// step 4, L4's seeds at a masked job's base). Optional and a hint for speed, never for correctness: the replica
+    /// checks each touch a step finds, and one outside the reach joins the reach (L4's growth) or makes the job whole.
+    /// Bodies a hand moves by contact are not declared; the couplings bring them. The default declares nothing.
+    fn declared_touches(&self, _entry: &SignedEntry) -> Vec<ObjectId> {
+        Vec::new()
+    }
+    /// Whether [`Effects::written`] lists every object an applied entry wrote (re-solve step 4, L4). Optional; a model
+    /// that doesn't (the default) runs every re-run job whole.
+    fn reports_writes(&self) -> bool {
+        false
+    }
     /// Claims and cooldowns expire at `frame + 1` (world-model.md 7.2). Returns what became of code commits at this
     /// frame's end (S5 v1.8's `FrameView.activations`; logic.md 6.2a), in asset order: activated, voided, or
     /// activated as the local member's prediction (option (i)).
@@ -587,6 +605,29 @@ pub trait WorldModel: Send {
 
     /// The root of the current state; at a cut frame, after `write_physics`.
     fn root(&self) -> Hash;
+    /// The objects whose leaves the last `write_physics` refreshed, each with its leaf hash then (`None`: gone), in id
+    /// order, taken once: every object written since the refresh before it (re-solve step 4, L4's live leaf log).
+    /// Optional with [`Self::root_with`]: `None` (the default) runs every re-run job whole.
+    fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+        None
+    }
+    /// [`Self::root`] with `leaves`' objects' leaf hashes given (`None`: absent), in id order: a masked job's root,
+    /// whose unreached objects' leaves are the replaced history's (L4). Optional; `None` (the default) runs every
+    /// re-run job whole.
+    fn root_with(&self, _leaves: &[(ObjectId, Option<Hash>)]) -> Option<Hash> {
+        None
+    }
+    /// Every object's leaf hash in `saved`, in id order (L4: a masked job compares its base's with the live history's
+    /// at K, and reads unreached leaves from the live history's). Optional with [`Self::root_with`].
+    fn leaves_of(_saved: &Self::Saved) -> Option<Vec<(ObjectId, Hash)>> {
+        None
+    }
+    /// `ids`' objects become `from`'s, each as `from` holds it or gone (L4: a masked job's unreached objects at P0,
+    /// from the live history's keyframe there); nothing else changes. Optional with [`Self::root_with`]: false (the
+    /// default, or a refusal) and nothing changed.
+    fn copy_objects_from(&mut self, _from: &Self::Saved, _ids: &[ObjectId]) -> bool {
+        false
+    }
     fn save(&self) -> Self::Saved;
     fn restore(&mut self, saved: &Self::Saved);
     /// The S2 tree calls on a saved root.

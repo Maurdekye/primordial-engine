@@ -137,6 +137,17 @@ pub struct ReplicaConfig {
     /// finalize, which roots the cut from the keyframe there (E3, re-solve step 2; diverge-eng/resolve-e3-design.md).
     /// The same roots either way. On by default; tests turn it off to compare.
     pub skip_replay_roots: bool,
+    /// Re-solve step 4's masked jobs (L4): a re-run job re-steps only the groups a change can reach. Off in the binary
+    /// until growth and the laptop runs say otherwise (@engine-architect); on, the live loop keeps each applied entry's
+    /// identity, outcome and touched bodies over the job horizon ([`ENTRY_LOG_BYTES`]) for the jobs' seeds.
+    pub masked_jobs: bool,
+    /// With masked jobs: a whole copy steps beside each masked one and every root and P0's state are compared
+    /// ([`crate::rerun::MaskReport`]). Tests only (it doubles a job's work).
+    pub masked_check: bool,
+    /// With masked jobs: the ring's tail keyframes a reported change drops above its frame (stale for the live line,
+    /// but the replaced history's states) go to the job that change starts, as rewind points (L4 piece 5,
+    /// @engine-architect). On by default; tests turn it off for the control.
+    pub masked_tail_keys: bool,
     /// Whether each step's stale-body pass runs only when its inputs changed, and its grab pass only over claimed and
     /// held objects (E4, re-solve step 2; [`hands::Passes`]): the same physics calls in the same order either way. On
     /// by default; tests turn it off to compare.
@@ -197,6 +208,9 @@ impl ReplicaConfig {
             local: None,
             reuse_live: true,
             skip_replay_roots: true,
+            masked_jobs: false,
+            masked_check: false,
+            masked_tail_keys: true,
             active_passes: true,
             check_active_passes: cfg!(debug_assertions),
             kept: KeptPolicy::at(rate),
@@ -277,6 +291,22 @@ struct Key<S> {
     set: bool,
 }
 
+impl<S> Key<S> {
+    /// Whether a masked job may take this key as a rewind point (L4 piece 5): a cut's state (no preview's) whose world
+    /// holds its rows (a joiner's records come from it, and lagging `BodyState` rows would enter the copy with them).
+    /// One rule for the keys over [K, P0] and the tail keys a change dropped (@engine-architect's M2).
+    fn handed(&self) -> bool {
+        !self.set && self.stale.is_none()
+    }
+}
+
+/// A rewind's restore must reach every joined body (@engine-architect's L1 on piece 5): one left out would join again
+/// at the same frame and rewind to the same state, forever. `Err` sends the job whole.
+fn reached_with(join: &BTreeSet<ObjectId>, reach: Vec<ObjectId>) -> Result<BTreeSet<ObjectId>, &'static str> {
+    let reach: BTreeSet<ObjectId> = reach.into_iter().collect();
+    if join.is_subset(&reach) { Ok(reach) } else { Err("join_unreached") }
+}
+
 /// What [`ReplicaImpl::step`]'s three parts carry between them for one frame ([`ReplicaImpl::begin_frame`],
 /// [`ReplicaImpl::apply_one`], [`ReplicaImpl::finish_frame`]).
 pub(crate) struct FrameStep {
@@ -301,6 +331,8 @@ pub(crate) struct FrameStep {
     /// Track R's observer (`ReplicaImpl::reach`): on for a live step with an observer, and whether it shadows.
     observe: bool,
     shadowing: bool,
+    /// With masked jobs on, a live step logs each entry ([`LiveEntryLog`]) as the observer sees it.
+    log_entries: bool,
     /// Each entry's identity, outcome and touched bodies, with the author whose hands and player it adds.
     seen: Vec<(reach_probe::Seen, Option<MemberKey>)>,
     /// The shadow's operations, as the physics takes them.
@@ -340,6 +372,11 @@ struct Kept<S> {
     valid: bool,
     transfer: Bytes,
     global: Hash,
+    /// The ring's keyframe at the cut's frame when it was grouped (L4 design 1.6): the image a masked job restores its
+    /// reach from, sharing its resting groups with the ring and the other kept cuts. Optional: the byte cap drops it
+    /// first, never the cut, which stays a whole base on its transfer. Restores only into this physics world
+    /// (`ReplicaImpl::epoch`): an import drops it.
+    image: Option<Arc<Keyframe>>,
 }
 
 /// What a held root's state was stepped from (5.3): the lineage it was computed on (`ReplicaImpl::lineage`) and the
@@ -492,9 +529,36 @@ where
 {
     let from = r.rerun_seed(k)?;
     let every = u64::from(r.rate.hz()).max(1);
+    let dry = r.pending_dry.clone();
+    let mask = dry.as_ref().map(|d| r.mask_start(k, d));
     Some(Box::new(move |cancel| {
-        let copy = crate::offloop::OffLoop::of_replica(from.build(cancel)?);
-        Some(Box::new(crate::rerun::RerunJob::new(copy, every, RERUN_STATES)) as Box<dyn Job>)
+        let logged = dry.is_some();
+        let offloop = move |r: ReplicaImpl<W>| {
+            let mut copy = crate::offloop::OffLoop::of_replica(r);
+            if logged {
+                copy.log_entries();
+            }
+            copy
+        };
+        // L4 piece 4: a masked chase, with the whole copy built only if a violation sends the job whole.
+        let mask = mask.map(|m| m.and_then(|m| m.build(cancel.clone())));
+        let refused = match mask {
+            Some(Err(why)) => Some(why),
+            _ => None,
+        };
+        if let Some(Ok((masked, twin, base, k_seeds, tail))) = mask {
+            let whole: Box<dyn FnOnce() -> Option<crate::offloop::OffLoop<W>> + Send> =
+                Box::new(move || from.build(cancel).map(offloop));
+            // The dry run reads the base's physics at K (the masked copy's is parked at P0).
+            let job = crate::rerun::RerunJob::new(offloop(masked), every, RERUN_STATES)
+                .with_mask(whole, twin.map(offloop), k_seeds, tail)
+                .with_dry_on(dry, &base);
+            return Some(Box::new(job) as Box<dyn Job>);
+        }
+        let job = crate::rerun::RerunJob::new(offloop(from.build(cancel)?), every, RERUN_STATES)
+            .with_dry(dry)
+            .with_mask_refused(k, refused);
+        Some(Box::new(job) as Box<dyn Job>)
     }))
 }
 
@@ -528,6 +592,17 @@ where
     let Ok(mut s) = swap.downcast::<crate::rerun::Swap<W::Saved>>() else { return Installed::Refused };
     s.root.0[0] ^= 1;
     r.install(*s)
+}
+
+/// The kind of state a re-run job starts from ([`ReplicaImpl::base_kind`], counted in [`RerunCounts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseKind {
+    KeptGrouped,
+    KeptWhole,
+    Swapped,
+    Derived,
+    First,
+    Ring,
 }
 
 /// Where a re-run's copy comes from ([`ReplicaImpl::rerun_seed`]): a kept final cut's transfer, or a keyframe's
@@ -596,6 +671,125 @@ impl<W: WorldModel> CopyFrom<W> {
     }
 }
 
+/// Every bound body's `BodyState` row in `physics`, but the hand bodies and players (`hands`, the replica's own: the
+/// world model has no `Body` for them, so no row either; `physics_global` still covers them).
+fn body_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId, BodyStateRow)>, PhysicsError> {
+    let digests = physics.body_digests()?;
+    let mut rows = Vec::with_capacity(digests.len());
+    let own = |id: ObjectId| hands::is_hand(hands, id) || physics.is_player(id);
+    for (id, digest) in digests.into_iter().filter(|(id, _)| !own(*id)) {
+        let (linear, angular) = physics.velocity(id)?;
+        let awake = physics.is_awake(id)?;
+        let sleep_time = sleep_time_of(physics, id);
+        rows.push((id, BodyStateRow { linear, angular, awake, sleep_time, digest: digest.0 }));
+    }
+    Ok(rows)
+}
+
+/// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
+fn sleep_time_of(physics: &PhysicsWorld, id: ObjectId) -> f32 {
+    let body = physics.body_id(id).and_then(|b| usize::try_from(b.index1 - 1).ok());
+    body.and_then(|i| physics.raw().bodies.get(i)).map_or(0.0, |b| b.sleep_time)
+}
+
+/// A masked job's copy, the check's whole copy, the base's physics at K (its dry run's), and the seeds the state at
+/// K added, by digest and by leaf ([`crate::l4mask::k_seeds`]).
+type MaskBuilt<W> = (ReplicaImpl<W>, Option<ReplicaImpl<W>>, PhysicsWorld, (usize, usize), (usize, usize));
+
+/// What a masked job starts from ([`ReplicaImpl::mask_start`]).
+struct MaskStart<W: WorldModel> {
+    masked: CopyFrom<W>,
+    twin: Option<CopyFrom<W>>,
+    p0: Frame,
+    p0_world: W::Saved,
+    live_k_world: W::Saved,
+    key_k: Arc<Keyframe>,
+    live_k: Arc<Keyframe>,
+    registry: Arc<pe_physics::RegistrySnapshot>,
+    physics: pe_physics::PhysicsConfig,
+    old: Arc<LiveEntryLog>,
+    roots: crate::rootlog::RootLog,
+    /// The live ring's keyframes at the cuts in (K, P0] with no record (owed, [`crate::l4mask`]).
+    owed: BTreeMap<Frame, (W::Saved, Arc<Keyframe>)>,
+    /// The live ring's keyframes over [K, P0] a joiner's rewind can restore from (L4 piece 5, [`crate::l4mask`]),
+    /// with the tail keys the change dropped ([`ReplicaConfig::masked_tail_keys`]).
+    keys: BTreeMap<Frame, (W::Saved, Arc<Keyframe>)>,
+    /// Of those, the dropped tail keys: how many, and their bytes as the ring counts them ([`capped_bytes`]).
+    tail: (usize, usize),
+    /// The live physics log's steps over [K, P0) (L4 piece 5, crate::physlog).
+    phys: Arc<crate::physlog::PhysLog>,
+    /// P0's keyframe (a rewind's fresh physics).
+    p0_key: Arc<Keyframe>,
+    /// The removed entries' old touches and the added entries' declared ones.
+    seeds: Vec<ObjectId>,
+}
+
+impl<W: WorldModel> MaskStart<W> {
+    /// On the job's thread: the seeds (groups whose digest at K differs between the base and the live history,
+    /// objects whose leaf there differs, and the entries' touches), the copy at P0 with its reach restored to K and
+    /// the rest parked, and its masked chase. `None`: the job runs whole (a whole keyframe, a reach too large, a
+    /// refusal).
+    fn build(self, cancel: Option<Arc<AtomicBool>>) -> Result<MaskBuilt<W>, &'static str> {
+        let refused = "refused";
+        let base = PhysicsWorld::from_keyframe_with(self.physics, &self.key_k, &self.registry).map_err(|_| refused)?;
+        let live = PhysicsWorld::from_keyframe_with(self.physics, &self.live_k, &self.registry).map_err(|_| refused)?;
+        let (ours, theirs) = (base.group_digests().map_err(|_| refused)?, live.group_digests().map_err(|_| refused)?);
+        let base_leaves = W::leaves_of(&self.masked.saved).ok_or("model_has_no_leaves")?;
+        let k_leaves = W::leaves_of(&self.live_k_world).ok_or("model_has_no_leaves")?;
+        let (digest, leaf) = crate::l4mask::k_seeds(&ours, &theirs, &base_leaves, &k_leaves);
+        let counts = (digest.len(), leaf.len());
+        let seeds: BTreeSet<ObjectId> = self.seeds.iter().copied().chain(digest).chain(leaf).collect();
+        let k = self.masked.frame;
+        let mut r = self.masked.build(cancel.clone()).ok_or("no_copy")?;
+        let seeds: Vec<ObjectId> = seeds.into_iter().filter(|&id| r.physics.has_body(id)).collect();
+        let reach = match r.physics.restore_in_place(&self.key_k, &seeds, crate::l4dry::WHOLE_ABOVE) {
+            Ok(pe_physics::InPlace::Restored { reach, .. }) => reach,
+            Ok(pe_physics::InPlace::Whole) => return Err("whole_key_at_k"),
+            Ok(pe_physics::InPlace::TooLarge { .. }) => return Err("too_large"),
+            Err(_) => return Err("restore_refused"),
+        };
+        // L4 piece 5's ghosts (@engine-architect's ruling A): every parked shape's ghost starts at its box in K's
+        // keyframe (the replaced history's pair test read it entering K's step), and the chase moves it on by the
+        // replaced history's move rows. A ghost needs its body in the copy (built at P0) for the whole window: a
+        // body the replaced history had at K but not at P0 (removed in between), or made after K, or any body its
+        // move log names that the copy lacks, has no ghost for part of the window, so the job runs whole.
+        let k_boxes = self.key_k.shape_tree_boxes().ok_or("whole_key_at_k")?;
+        let at_k: BTreeSet<ObjectId> = k_boxes.iter().map(|&(id, _, _)| id).collect();
+        let parked: Vec<ObjectId> = r.physics.objects().filter(|id| r.physics.is_parked(*id)).collect();
+        if parked.iter().any(|id| !at_k.contains(id))
+            || at_k.iter().any(|id| !reach.contains(id) && !r.physics.has_body(*id))
+        {
+            return Err("ghost_lifetime");
+        }
+        if self.phys.objects_moved().any(|id| !r.physics.has_body(id)) {
+            return Err("ghost_lifetime");
+        }
+        for (id, place, b) in k_boxes.into_iter().filter(|(id, _, _)| !reach.contains(id)) {
+            r.physics.set_parked_shape_bounds(id, place, b.lower, b.upper).map_err(|_| "ghost_refused")?;
+        }
+        let data = crate::l4mask::MaskData {
+            p0: self.p0,
+            p0_world: self.p0_world,
+            old: self.old,
+            roots: self.roots,
+            k_leaves,
+            owed: self.owed,
+            keys: self.keys,
+            phys: self.phys,
+            p0_key: self.p0_key,
+            registry: self.registry.clone(),
+        };
+        let tail = self.tail;
+        let bodies: Vec<ObjectId> = r.physics.objects().collect();
+        r.set_masked(crate::l4mask::Masked::new(k, data, &reach, bodies.into_iter()));
+        let twin = match self.twin {
+            Some(t) => Some(t.build(cancel).ok_or("no_copy")?),
+            None => None,
+        };
+        Ok((r, twin, base, counts, tail))
+    }
+}
+
 /// At most this many entries are held over (P4's item 0, L1): a removed author's leftovers, which no cut includes and
 /// S3 may never void, can't grow it without bound.
 const HELD_OVER_MAX: usize = 4096;
@@ -609,6 +803,62 @@ const OWED_KEPT: usize = 32;
 /// And at most this many bytes of them in all (@design-reviewer's L2 on 096fc0f2): at the 11-27 limits a keyframe can
 /// be ~160 MB, so 32 of them would pin ~5 GB in a stall. The newest is always kept.
 const OWED_BYTES: usize = 128 << 20;
+
+/// The live entry log's bytes at most ([`ReplicaConfig::masked_jobs`]): past it the oldest frames go, and a job whose
+/// base is below what the log still covers runs whole (counted).
+const ENTRY_LOG_BYTES: usize = 16 << 20;
+
+/// What a masked copy's chase did ([`ReplicaImpl::masked_end`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaskedEnd {
+    /// The frame it handed over at (P0), or the violation's frame.
+    pub at: Frame,
+    pub violation: Option<crate::l4mask::Violation>,
+    /// Reached bodies, leaf-sourced bodies, entries whose effects were skipped and applied.
+    pub reach: usize,
+    pub leafed: usize,
+    pub skipped: u64,
+    pub applied: u64,
+    /// Owed cuts whose record it derived from their keyframe ([`crate::l4mask`]).
+    pub derived: u64,
+}
+
+/// A masked copy's own state at a frame (piece 5's F1, [`ReplicaImpl::save_masked_state`]).
+pub(crate) struct MaskedState<S> {
+    /// The reach's groups, saved while the rest was parked.
+    image: Arc<pe_physics::GroupedImage>,
+    world: S,
+    vector: Vector,
+    masked: crate::l4mask::Masked<S>,
+}
+
+/// What a masked copy's rewind did ([`ReplicaImpl::rewind_masked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rewound {
+    /// Masked on from g, with this many bodies newly reached.
+    Masked(usize),
+    /// Whole from g.
+    Whole,
+}
+
+/// A taken root's group digests and refreshed leaves (crate::rootlog).
+type CutParts = (Vec<pe_physics::GroupDigest>, Vec<(ObjectId, Option<Hash>)>);
+
+/// The live physics log's bytes at most (crate::physlog): past it the oldest frames go, and the logs' coverage rises.
+const PHYS_LOG_BYTES: usize = 16 << 20;
+
+/// The live root log's bytes at most (crate::rootlog): past it the oldest cuts go, and the logs' coverage rises.
+const ROOT_LOG_BYTES: usize = 16 << 20;
+
+/// The live history's applied entries for masked jobs' seeds: each one's identity, outcome hash and touched bodies.
+pub(crate) type LiveEntryLog = crate::reach::EntryLog<EntryRef, u64, ObjectId>;
+
+/// A live entry log's bytes as charged: each record (its identity, outcome and set) and each touched body.
+fn entry_log_bytes(log: &LiveEntryLog) -> usize {
+    let (entries, touched) = log.sizes();
+    entries * std::mem::size_of::<crate::reach::Applied<EntryRef, u64, ObjectId>>()
+        + touched * std::mem::size_of::<ObjectId>() * 2
+}
 
 /// The digest of a cut's entries from the base up to a frame: for each frame in order, the count of the entries it
 /// steps, then their ids in apply order.
@@ -723,6 +973,44 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Kept final cuts whose live keyframe was gone at `move_floor` (a cap pushed its hold out), so the held whole
     /// snapshot was kept there: a lost chance for a grouped kept key, not a fault.
     kept_key_unheld: u64,
+    /// Kept cuts' images the byte cap dropped ([`Kept::image`]).
+    kept_images_dropped: u64,
+    /// With masked jobs on, the live history's applied entries by frame ([`LiveEntryLog`]), complete from
+    /// `entry_log_from` (raised by its byte cap, the tail's trim and an import).
+    entry_log: Option<LiveEntryLog>,
+    entry_log_from: Frame,
+    /// An off-loop copy's steps log their entries too (a masked job's dry run compares the copy's log with the live
+    /// one; [`crate::offloop::OffLoop::log_entries`]).
+    entry_log_off_loop: bool,
+    /// With masked jobs on, the live root log (crate::rootlog): each taken root's group digests and refreshed leaves,
+    /// complete from `entry_log_from` like the entry log, and kept under the same rules.
+    root_log: Option<crate::rootlog::RootLog>,
+    /// With masked jobs on, the live physics log (crate::physlog): each step's couplings and moves, complete from
+    /// `entry_log_from` like the entry log, and kept under the same rules.
+    phys_log: Option<crate::physlog::PhysLog>,
+    /// The physics log is complete from here (raised by its byte cap, a swap that handed none and an import).
+    phys_log_from: Frame,
+    /// Swaps that handed no physics log (a copy that chased masked, F3 (i)): its coverage rose to T.
+    phys_log_unspliced: u64,
+    /// The ring's tail keyframes the last reported change dropped above its frame, for the job it starts
+    /// ([`ReplicaConfig::masked_tail_keys`]); the job takes them (it owns them from then on), and the next start
+    /// attempt clears them either way.
+    dropped_tail: BTreeMap<Frame, (W::Saved, Arc<Keyframe>)>,
+    /// The last root's group digests and leaves (`take_root_at`), for the root log when that root is the line's.
+    last_cut: Option<CutParts>,
+    /// The group digests `physics_rows` composed, until `take_root_at` takes them.
+    cut_groups: Option<Vec<pe_physics::GroupDigest>>,
+    /// A masked job's copy, while it chases K..P0 (crate::l4mask); and what its chase did, once it ended at P0.
+    masked: Option<Box<crate::l4mask::Masked<W::Saved>>>,
+    masked_end: Option<MaskedEnd>,
+    /// The last root's `physics_global` (a masked job's check compares it).
+    last_global: Option<Hash>,
+    /// L4 piece 3: what the job about to start is handed for its dry run ([`crate::l4dry`]), and the reports of the
+    /// jobs that ran one.
+    pending_dry: Option<crate::l4dry::DryIn>,
+    /// The masked jobs' reports (L4 piece 4), oldest first.
+    l4_masked: Vec<crate::rerun::MaskReport>,
+    l4_dry: Vec<crate::l4dry::DryReport>,
     /// My roots at cuts not final yet, by cut.
     voted: BTreeMap<CutRef, Hash>,
     /// Final cuts within `T_keep`, oldest first, with my root at each.
@@ -1085,6 +1373,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// ([`AbsentBlobs`]).
     pub fn new(mut world: W, config: ReplicaConfig) -> Result<ReplicaImpl<W>, PhysicsError> {
         world.set_local(config.local);
+        let masked = config.masked_jobs;
         let settings = world.settings();
         let mut physics = PhysicsWorld::new(physics_config(config.physics, &settings, settings.rate)?)?;
         let mut unbuilt = 0;
@@ -1139,6 +1428,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
             kept: BTreeMap::new(),
             kept_bytes: 0,
             kept_key_unheld: 0,
+            kept_images_dropped: 0,
+            entry_log: masked.then(LiveEntryLog::default),
+            entry_log_from: Frame(0),
+            entry_log_off_loop: false,
+            root_log: masked.then(crate::rootlog::RootLog::default),
+            phys_log: masked.then(crate::physlog::PhysLog::default),
+            phys_log_from: Frame(0),
+            phys_log_unspliced: 0,
+            dropped_tail: BTreeMap::new(),
+            last_cut: None,
+            cut_groups: None,
+            masked: None,
+            masked_end: None,
+            last_global: None,
+            pending_dry: None,
+            l4_masked: Vec::new(),
+            l4_dry: Vec::new(),
             voted: BTreeMap::new(),
             finals: VecDeque::new(),
             diverged: None,
@@ -1301,6 +1607,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 (self.ring.get(at).map(|k| k.image.clone()))
                     .or_else(|| self.live_transfers.get(&at).and_then(|t| t.key.as_ref()).map(|k| k.image.clone()))
             });
+            // The ring's keyframe here, when grouped: the live one `move_floor` kept, or none.
+            let grouped = self.ring.get(at).map(|k| k.image.clone()).filter(|i| matches!(**i, Keyframe::Grouped(_)));
             let kept = Kept {
                 root,
                 world: h.world.clone(),
@@ -1308,6 +1616,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 valid,
                 transfer: h.transfer.clone(),
                 global: h.global,
+                image: grouped,
             };
             self.kept_bytes += kept.transfer.len();
             if let (Some(r), Some(image)) = (self.l4log.as_deref_mut(), image) {
@@ -1328,12 +1637,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let oldest = Frame(at.0.saturating_sub(policy.window));
         // While the horizon is `Some`, the newest state at or below it stays whatever the window and the cap say
         // (@fable-reviewer): a long silence pins it older than the window.
-        // Over the byte cap, the derived states go first: the certified ones serve votes, rung 1 and joins.
+        // Over the byte cap, the kept cuts' images go first, oldest first (a kept cut is worth more as a whole base than
+        // its image is for masking, @engine-architect), then the derived states: the certified ones serve votes, rung
+        // 1 and joins.
+        while self.kept_bytes + self.derived_bytes + self.kept_image_bytes() > policy.max_bytes {
+            let Some(k) = self.kept.values_mut().find(|k| k.image.is_some()) else { break };
+            k.image = None;
+            self.kept_images_dropped += 1;
+        }
         self.trim_derived();
         let tail = self.horizon.is_some().then(|| self.tail());
         while self.kept.len() > 1 {
             let Some(f) = self.kept.keys().copied().find(|f| Some(*f) != tail) else { break };
-            if f >= oldest && self.kept_bytes + self.derived_bytes <= policy.max_bytes {
+            if f >= oldest && self.kept_bytes + self.derived_bytes + self.kept_image_bytes() <= policy.max_bytes {
                 break;
             }
             let k = self.kept.remove(&f).expect("present");
@@ -1507,7 +1823,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             })
         {
             self.rerun_pending = None;
-            self.start_rerun_at(f);
+            self.start_rerun_at(f, source);
         }
         // The held set's vector at the floor, for the covered cuts' line ([`Self::rerun_root`]): the same fold, on to
         // the floor, within the same budget.
@@ -1529,6 +1845,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // change is reported.
         let cap = present.min(self.frame);
         let Some(job) = self.rerun.as_mut() else { return };
+        if let Some(d) = job.take_dry() {
+            self.l4_dry.push(d);
+        }
+        if let Some(m) = job.take_masked() {
+            self.l4_masked.push(m);
+        }
         let to = cap.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES));
         while self.rerun_fed < to {
             let g = self.rerun_fed;
@@ -1603,7 +1925,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // 4 ms: base 6 to 2700, twice). While it waits, a change at or above T rewinds its feed and one below T queues
         // the follow-up, as for any running job. What bounds the wait: the live line's re-step from its roll-back
         // floor to T, between changes; a member whose live line is pinned below T by changes arriving faster than that
-        // re-step waits as long as they do (counted: `parked_waits`, `parked_wait_max`).
+        // re-step waits as long as they do (counted: `parked_waits`, `parked_wait_max`). The take checks the swap's frame
+        // again, under a threaded job's outbox lock: its thread can publish a swap above the live line after the check
+        // here.
         let waits = job.frame() > self.frame || self.replay.is_some();
         if waits {
             if job.parked_swap().is_some() {
@@ -1613,11 +1937,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 });
                 self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
             }
-        } else if let Some(swap) = job.take_swap() {
+        } else if let Some(swap) = job.take_swap_at_or_below(self.frame) {
             if let Some(since) = self.swap_wait.take() {
                 self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
             }
-            let job = self.rerun.take().expect("running");
+            let mut job = self.rerun.take().expect("running");
+            self.l4_dry.extend(job.take_dry());
+            self.l4_masked.extend(job.take_masked());
             let (unmatched, restarts, frames) = job.counts();
             self.reruns.unmatched += unmatched;
             self.reruns.restarts += restarts;
@@ -1658,7 +1984,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Ok(report)
                 if report.parked && report.frame >= cap && self.rerun_fed >= cap && self.rerun_install.is_none() =>
             {
-                let job = self.rerun.take().expect("running");
+                let mut job = self.rerun.take().expect("running");
+                self.l4_dry.extend(job.take_dry());
+                self.l4_masked.extend(job.take_masked());
                 let (unmatched, restarts, frames) = job.counts();
                 self.reruns.unmatched += unmatched;
                 self.reruns.restarts += restarts;
@@ -1748,7 +2076,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Start a job for a change at `f` from the newest state at or below it that is a valid base for the set (the
     /// fold's marks), or count `no_base` and the protocol fault it was before P3.
-    fn start_rerun_at(&mut self, f: Frame) {
+    fn start_rerun_at(&mut self, f: Frame, source: &dyn EntrySource) {
         // A base below the tail the source was told can't be fed (it may have trimmed below it), and starting there
         // would send the tail back (@engine-architect's L1 on P2-1): a kept cut is held below the tail, and the newest
         // state at or below `f` may not be a valid base.
@@ -1758,6 +2086,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .into_iter()
             .find(|&k| k >= fed_from && self.fold_marks.get(&k).is_some_and(|set| self.valid_base(k, set)));
         let (Some(k), Some(start)) = (base, self.rerun_start) else {
+            self.dropped_tail.clear();
             self.lose_rerun(f);
             self.reruns.no_base += 1;
             self.followup_start = false;
@@ -1765,12 +2094,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return;
         };
         let stack = self.runner.as_deref().and_then(|r| r.stack_size());
+        // L4 piece 3: with masked jobs on, the job is handed what its dry run reads (`start` takes it).
+        self.pending_dry = self.config.masked_jobs.then(|| self.dry_input(k, source));
         let job = start(self, k).and_then(|seed| match self.rerun_thread {
             Some(on_start) => {
                 crate::rerun::ThreadedJob::spawn(seed, k, on_start, stack).ok().map(|j| Box::new(j) as Box<dyn Job>)
             }
             None => seed(None),
         });
+        self.pending_dry = None;
+        self.dropped_tail.clear();
         match job.map(|j| match self.rerun_wrap {
             Some(wrap) => wrap(j),
             None => j,
@@ -1804,6 +2137,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.cut_vectors.clear();
                 self.rerun_wanted.clear();
                 self.reruns.started += 1;
+                // The job's seed came from `rerun_seed`, which takes the base `base_kind` names: a started job has one.
+                let kind = self.base_kind(k);
+                debug_assert!(kind.is_some(), "a job started at {k:?} with no base");
+                match kind {
+                    Some(BaseKind::KeptGrouped) => self.reruns.base_kept_grouped += 1,
+                    Some(BaseKind::KeptWhole) => self.reruns.base_kept_whole += 1,
+                    Some(BaseKind::Swapped) => self.reruns.base_swapped += 1,
+                    Some(BaseKind::Derived) => self.reruns.base_derived += 1,
+                    Some(BaseKind::First) => self.reruns.base_first += 1,
+                    Some(BaseKind::Ring) => self.reruns.base_ring += 1,
+                    None => self.reruns.base_unknown += 1,
+                }
             }
             None => {
                 // `fail_rerun` keeps the job's base as lost: this one's, never the last job's.
@@ -1850,6 +2195,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if t < self.floor_frame() || t > self.frame || self.replay.is_some() {
             return Installed::Stale;
         }
+        // The stashed tail keys are the line this swap replaces, not the one a follow-up job will (@engine-architect's
+        // M1 on piece 5). Defence in depth today: a masked job can't span a swap, which installs the copy's physics
+        // under another statics generation (`statics_changed`) and whole states below T (`no_grouped_key_at_k`). If
+        // either guard is relaxed this clear carries the weight and needs a red of its own.
+        self.dropped_tail.clear();
         let Ok(image) = self.physics.save_image() else { return Installed::Refused };
         let backup = (self.world.save(), image, self.frame, self.vector.clone(), self.stale_rows);
         let put_back = |r: &mut ReplicaImpl<W>, b: (W::Saved, WorldImage, Frame, Vector, Option<Frame>)| {
@@ -1898,6 +2248,33 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // (@neon-reviewer's L4 on F1b) As the live step's records are.
         self.trim_sig_heads();
         self.vector = swap.vector.clone();
+        // C1 (@engine-architect): the live entry log is exactly the history it replaced. Below T that's now the
+        // copy's re-step from the job's base, so the copy's log goes in there; a copy that kept none leaves the log
+        // covering only from T, and a job based below it runs whole.
+        if let Some(log) = self.entry_log.as_mut() {
+            match swap.entry_log.as_ref() {
+                Some(copy) => log.splice(self.rerun_base, t, copy),
+                None => self.entry_log_from = self.entry_log_from.max(t),
+            }
+        }
+        // The physics log likewise, the steps below T.
+        if let Some(log) = self.phys_log.as_mut() {
+            match swap.phys_log.as_ref() {
+                Some(copy) => log.splice(self.rerun_base, t, copy),
+                None => {
+                    self.phys_log_from = self.phys_log_from.max(t);
+                    self.phys_log_unspliced += 1;
+                }
+            }
+        }
+        // The root log likewise, T's own root included (the copy took it; the live one there was the old line's).
+        if let Some(log) = self.root_log.as_mut() {
+            match swap.root_log.as_ref() {
+                // From above the base (@neon-reviewer): the copy took no root at K, where the live one still holds.
+                Some(copy) => log.splice(Frame(self.rerun_base.0 + 1), Frame(t.0 + 1), copy),
+                None => self.entry_log_from = self.entry_log_from.max(Frame(t.0 + 1)),
+            }
+        }
         self.ring.truncate_after(t);
         self.keyframe(t);
         self.forget_after(t);
@@ -2353,6 +2730,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         for k in gone {
             self.drop_derived(k);
         }
+        if reported && self.config.masked_jobs && self.config.masked_tail_keys {
+            // Stale for the live line, but the replaced history's states: a masked job's rewind points (piece 5).
+            // The same rule as the keys handed over [K, P0]: a preview's key is no cut's state, and a key with stale
+            // rows would bring lagging `BodyState` rows into the copy with a joiner's records (@engine-architect's M2).
+            let (from, to) = (Frame(f.0 + 1), self.floor_frame());
+            let tail: Vec<Frame> = self.ring.frames().filter(|&g| g >= from && g < to).collect();
+            for g in tail {
+                if let Some(key) = self.ring.get(g).filter(|key| key.handed()) {
+                    self.dropped_tail.insert(g, (key.world.clone(), key.image.clone()));
+                }
+            }
+        }
         self.ring.drop_range(Frame(f.0 + 1), self.floor_frame());
     }
 
@@ -2492,6 +2881,269 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.kept_key_unheld
     }
 
+    /// The kept cuts' images' bytes as the ring counts them ([`capped_bytes`]: groups in full, each base once).
+    fn kept_image_bytes(&self) -> usize {
+        capped_bytes(self.kept.values().filter_map(|k| k.image.as_deref()))
+    }
+
+    /// Whether the kept cut at `f` keeps a grouped image ([`Kept::image`]), if a cut is kept there: a diagnostic.
+    pub fn kept_image_grouped(&self, f: Frame) -> Option<bool> {
+        self.kept.get(&f).map(|k| k.image.is_some())
+    }
+
+    /// Kept cuts' images the byte cap dropped, the cuts staying.
+    pub fn kept_images_dropped(&self) -> u64 {
+        self.kept_images_dropped
+    }
+
+    /// The kind of base a re-run job at `k` starts from, and so the one [`Self::rerun_seed`] seeds from: the state at
+    /// `k` whose vector is the set's there (the base the fold found), by precedence a kept cut, a swapped-in copy's
+    /// state, a derived state, the first state, a ring keyframe; a kept cut split by whether it keeps its image.
+    fn base_kind(&self, k: Frame) -> Option<BaseKind> {
+        let set = self.fold_marks.get(&k);
+        let fits = |v: &Vector| set.is_none_or(|s| s == v);
+        if let Some(kept) = self.kept.get(&k).filter(|s| fits(&s.vector)) {
+            return Some(if kept.image.is_some() { BaseKind::KeptGrouped } else { BaseKind::KeptWhole });
+        }
+        if self.rerun_states.get(&k).is_some_and(|s| fits(&s.vector)) {
+            return Some(BaseKind::Swapped);
+        }
+        if self.derived.get(&k).is_some_and(|s| fits(&s.vector)) {
+            return Some(BaseKind::Derived);
+        }
+        if self.first.as_ref().is_some_and(|(f, s)| *f == k && fits(&s.vector)) {
+            return Some(BaseKind::First);
+        }
+        self.ring.get(k).filter(|s| fits(&s.vector)).map(|_| BaseKind::Ring)
+    }
+
+    /// What a job based at `k` is handed for its dry run ([`crate::l4dry::DryIn`]), read here once: K's keyframe as
+    /// its base holds it (a kept cut's grouped image, or a ring, derived or first state's keyframe; none for a whole
+    /// base), the live history's keyframe at K and at P0 (the ring's newest), the live entry log over K..P0 when it
+    /// covers them, and the seeds the entries alone name: the removed entries' touches in the replaced history and the
+    /// added entries' declared ones.
+    fn dry_input(&self, k: Frame, source: &dyn EntrySource) -> crate::l4dry::DryIn {
+        let key_k = match self.base_kind(k) {
+            Some(BaseKind::KeptGrouped) => self.kept.get(&k).and_then(|c| c.image.clone()),
+            Some(BaseKind::Derived) => self.derived.get(&k).map(|s| s.image.clone()),
+            Some(BaseKind::First) => self.first.as_ref().map(|(_, s)| s.image.clone()),
+            Some(BaseKind::Ring) => self.ring.get(k).map(|s| s.image.clone()),
+            Some(BaseKind::KeptWhole | BaseKind::Swapped) | None => None,
+        };
+        let live_k =
+            (self.ring.get(k).map(|s| s.image.clone())).or_else(|| self.kept.get(&k).and_then(|c| c.image.clone()));
+        let p0 = self.ring.frames().last().filter(|&p| p >= k).unwrap_or(k);
+        let key_p0 = self.ring.get(p0).map(|s| s.image.clone());
+        let log = self.entry_log.as_ref().filter(|_| self.entry_log_from <= k);
+        let (mut removed, mut declared) = (BTreeSet::new(), BTreeSet::new());
+        if let Some(log) = log {
+            for f in (k.0..p0.0).map(Frame) {
+                let held = source.entries_at(f).unwrap_or(&[]);
+                let old = log.at(f);
+                for a in old.iter().filter(|a| !held.iter().any(|e| e.id() == a.entry)) {
+                    removed.extend(a.touched.iter().copied());
+                }
+                for e in held.iter().filter(|e| !old.iter().any(|a| a.entry == e.id())) {
+                    declared.extend(self.world.declared_touches(e));
+                }
+            }
+        }
+        crate::l4dry::DryIn {
+            k,
+            p0,
+            key_k,
+            live_k,
+            key_p0,
+            registry: Arc::new(self.physics.registry_snapshot()),
+            config: *self.physics.config(),
+            old: log.map(|l| Arc::new(l.slice(k, p0))),
+            removed,
+            declared,
+        }
+    }
+
+    /// The masked jobs' reports (L4 piece 4), oldest first.
+    pub fn l4_masked_runs(&self) -> &[crate::rerun::MaskReport] {
+        &self.l4_masked
+    }
+
+    /// What a masked job is handed at its start (L4 piece 4), or `None` for a whole job: its masked copy's seed (the
+    /// base's world at K, the physics of P0's keyframe), a whole copy's for the check, and what its chase reads.
+    fn mask_start(&self, k: Frame, dry: &crate::l4dry::DryIn) -> Result<MaskStart<W>, &'static str>
+    where
+        W: Clone,
+    {
+        if !self.world.reports_writes() {
+            return Err("model_reports_no_writes");
+        }
+        if self.world.scripted() {
+            return Err("scripted");
+        }
+        if self.entry_log_from > k {
+            return Err("logs_short");
+        }
+        // The physics log covers from its own frame: a swap from a copy that chased masked hands none (F3 (i)), and
+        // only a masked chase needs it (the dry run reads the entry log alone).
+        if self.phys_log_from > k {
+            return Err("phys_log_short");
+        }
+        let key_k =
+            dry.key_k.clone().filter(|key| matches!(**key, Keyframe::Grouped(_))).ok_or("no_grouped_key_at_k")?;
+        let live_k = dry.live_k.clone().ok_or("no_live_key_at_k")?;
+        let old = dry.old.clone().ok_or("logs_short")?;
+        let roots = self.root_log.as_ref().ok_or("logs_short")?;
+        let phys = self.phys_log.as_ref().ok_or("logs_short")?;
+        // The live history's world at K, as the dry run reads its physics: the ring's key there, else the kept cut's.
+        let live_world = match self.ring.get(k) {
+            Some(key) if key.set => return Err("no_live_key_at_k"),
+            Some(key) => key.world.clone(),
+            None => self.kept.get(&k).map(|c| c.world.clone()).ok_or("no_live_key_at_k")?,
+        };
+        // P0: the ring's newest keyframe above K whose world holds its last cut's rows and no preview.
+        let p0 = (self.ring.frames())
+            .filter(|&f| f > k && self.ring.get(f).is_some_and(|key| key.stale.is_none() && !key.set))
+            .last()
+            .ok_or("no_p0")?;
+        let p0_key = self.ring.get(p0).ok_or("no_p0")?;
+        // The copy is P0's physics with the reach restored to K's groups, which checks no statics generation: a static
+        // added or removed in between would leave the copy's statics out of K's (@engine-architect).
+        if key_k.statics_gen() != p0_key.image.statics_gen() {
+            return Err("statics_changed");
+        }
+        let old = Arc::new(old.slice(k, p0));
+        let phys = Arc::new(phys.slice(k, p0));
+        let roots = roots.slice(Frame(k.0 + 1), Frame(p0.0 + 1));
+        // The owed cuts' keyframes (E3): a cut a re-step left to a vote no one has taken yet has no record, and the
+        // job derives one from the live ring's keyframe there. Not a preview's (`set`): that one is no cut's state.
+        // A `stale` key is taken here, unlike P0's filter above, and that is deliberate: the derivation writes every
+        // body row and the global from the keyframe's own physics, so rows lagging behind it don't matter.
+        let every = self.config.cut_every.max(1);
+        let owed = ((k.0 / every + 1)..=(p0.0 / every))
+            .map(|n| Frame(n * every))
+            .filter(|&c| roots.at(c).is_none())
+            .filter_map(|c| {
+                self.ring.get(c).filter(|key| !key.set).map(|key| (c, (key.world.clone(), key.image.clone())))
+            })
+            .collect();
+        // The keys a joiner's rewind can take (piece 5): every ring key over [K, P0] that is a cut's state with its
+        // rows written, neither a preview's (`set`) nor `stale` (its world, which gives the joiner's records, lags).
+        // Arc'd images and saved worlds, so handing them is cheap; the live side may drop them after.
+        let mut keys: BTreeMap<Frame, (W::Saved, Arc<Keyframe>)> = (self.ring.frames())
+            .filter(|&f| f >= k && f <= p0)
+            .filter_map(|f| {
+                let key = self.ring.get(f).filter(|key| key.handed())?;
+                Some((f, (key.world.clone(), key.image.clone())))
+            })
+            .collect();
+        // K always qualifies (the base: the live history's state there, grouped, with its world).
+        keys.insert(k, (live_world.clone(), key_k.clone()));
+        // The tail keys the change dropped above K (@engine-architect): the replaced history's states, as every handed
+        // key is. Arc'd worlds and images; the job owns them from here.
+        let mut handed: Vec<Arc<Keyframe>> = Vec::new();
+        for (f, v) in self.dropped_tail.range(Frame(k.0 + 1)..=p0) {
+            if !keys.contains_key(f) {
+                handed.push(v.1.clone());
+                keys.insert(*f, v.clone());
+            }
+        }
+        let tail = (handed.len(), capped_bytes(handed.iter().map(|k| &**k)));
+        let mut masked = self.rerun_seed(k).ok_or("no_seed")?;
+        masked.physics = SeedPhysics::Key(p0_key.image.clone(), Arc::new(self.physics.registry_snapshot()));
+        let twin = if self.config.masked_check { Some(self.rerun_seed(k).ok_or("no_seed")?) } else { None };
+        Ok(MaskStart {
+            masked,
+            twin,
+            p0,
+            p0_world: p0_key.world.clone(),
+            live_k_world: live_world,
+            key_k,
+            live_k,
+            registry: Arc::new(self.physics.registry_snapshot()),
+            physics: *self.physics.config(),
+            old,
+            roots,
+            owed,
+            keys,
+            phys,
+            p0_key: p0_key.image.clone(),
+            seeds: dry.removed.iter().chain(&dry.declared).copied().collect(),
+            tail,
+        })
+    }
+
+    /// The dry runs' reports of the jobs that ran one ([`crate::l4dry`]), oldest first.
+    pub fn l4_dry_runs(&self) -> &[crate::l4dry::DryReport] {
+        &self.l4_dry
+    }
+
+    /// The live entry log, with masked jobs on ([`LiveEntryLog`]).
+    pub(crate) fn entry_log(&self) -> Option<&LiveEntryLog> {
+        self.entry_log.as_ref()
+    }
+
+    /// The live physics log, with masked jobs on (crate::physlog).
+    pub(crate) fn phys_log(&self) -> Option<&crate::physlog::PhysLog> {
+        self.phys_log.as_ref()
+    }
+
+    /// Whether the live root log holds a record at cut `c` (`None` with no log): a test's view.
+    #[doc(hidden)]
+    pub fn root_log_has(&self, c: Frame) -> Option<bool> {
+        self.root_log.as_ref().map(|l| l.at(c).is_some())
+    }
+
+    /// Swaps that handed no physics log, so the logs' coverage rose to their frame (F3 (i); piece 7 reads it).
+    pub fn phys_log_unspliced(&self) -> u64 {
+        self.phys_log_unspliced
+    }
+
+    /// The live root log, with masked jobs on (crate::rootlog).
+    pub(crate) fn root_log(&self) -> Option<&crate::rootlog::RootLog> {
+        self.root_log.as_ref()
+    }
+
+    /// An off-loop copy's steps log their entries too ([`crate::offloop::OffLoop::log_entries`]).
+    pub(crate) fn log_entries_off_loop(&mut self) {
+        self.entry_log_off_loop = true;
+    }
+
+    /// The live entry log ([`LiveEntryLog`]) keeps the tail up (no job's base is below it) within its byte cap,
+    /// oldest frames first; `entry_log_from` rises past what the cap dropped.
+    fn trim_entry_log(&mut self, tail: Frame) {
+        if let Some(log) = self.phys_log.as_mut() {
+            log.trim_below(tail);
+            while log.bytes() > PHYS_LOG_BYTES
+                && let Some(first) = log.first_frame()
+            {
+                let next = Frame(first.0 + 1);
+                log.trim_below(next);
+                self.phys_log_from = self.phys_log_from.max(next);
+            }
+        }
+        if let Some(log) = self.root_log.as_mut() {
+            log.trim_below(tail);
+            while log.bytes() > ROOT_LOG_BYTES
+                && let Some(next) = log.pop_oldest()
+            {
+                self.entry_log_from = self.entry_log_from.max(next);
+            }
+        }
+        let Some(log) = self.entry_log.as_mut() else { return };
+        log.trim_below(tail);
+        while entry_log_bytes(log) > ENTRY_LOG_BYTES
+            && let Some(first) = log.first_frame()
+        {
+            let next = Frame(first.0 + 1);
+            log.trim_below(next);
+            self.entry_log_from = self.entry_log_from.max(next);
+        }
+    }
+
+    /// The live entry log's bytes ([`ENTRY_LOG_BYTES`]), and the frame it is complete from: a diagnostic.
+    pub fn entry_log_bytes(&self) -> Option<(usize, Frame)> {
+        self.entry_log.as_ref().map(|l| (entry_log_bytes(l), self.entry_log_from))
+    }
+
     /// The frame from which a final cut is kept ([`KeptPolicy::every`] past the newest kept cut; any frame before the
     /// first). A vote at or above it leaves the keyframe there owed until the floor passes it, so the kept cut keeps
     /// the live keyframe, grouped where the ring grouped it ((A)'s hold, @engine-architect).
@@ -2578,22 +3230,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         // The state at `k` whose vector is the set's there (the base the fold found, `valid_base`): several may be kept
         // at one frame, a kept final cut's and a swapped-in copy's (P6) on different lines, and only one is the base.
-        let set = self.fold_marks.get(&k);
-        let fits = |v: &Vector| set.is_none_or(|s| s == v);
-        if let Some(kept) = self.kept.get(&k).filter(|s| fits(&s.vector)) {
-            let physics = SeedPhysics::Transfer(kept.transfer.clone(), kept.global);
-            let (saved, vector) = (kept.world.clone(), kept.vector.clone());
-            return Some(CopyFrom { world, config, saved, physics, frame: k, stale: None, vector, runner });
-        }
-        // P6: a state a swapped-in copy saved, through that copy's registry.
-        if let Some(state) = self.rerun_states.get(&k).filter(|s| fits(&s.vector)) {
-            let physics = SeedPhysics::Image(state.image.clone(), state.registry.clone());
-            let (saved, vector) = (state.world.clone(), state.vector.clone());
-            return Some(CopyFrom { world, config, saved, physics, frame: k, stale: None, vector, runner });
-        }
-        let key = (self.derived.get(&k).filter(|s| fits(&s.vector)))
-            .or_else(|| self.first.as_ref().filter(|(f, s)| *f == k && fits(&s.vector)).map(|(_, s)| s))
-            .or_else(|| self.ring.get(k).filter(|s| fits(&s.vector)))?;
+        // The base is the one `base_kind` names, its precedence written once.
+        let key = match self.base_kind(k)? {
+            BaseKind::KeptGrouped | BaseKind::KeptWhole => {
+                let kept = self.kept.get(&k)?;
+                let physics = SeedPhysics::Transfer(kept.transfer.clone(), kept.global);
+                let (saved, vector) = (kept.world.clone(), kept.vector.clone());
+                return Some(CopyFrom { world, config, saved, physics, frame: k, stale: None, vector, runner });
+            }
+            // P6: a state a swapped-in copy saved, through that copy's registry.
+            BaseKind::Swapped => {
+                let state = self.rerun_states.get(&k)?;
+                let physics = SeedPhysics::Image(state.image.clone(), state.registry.clone());
+                let (saved, vector) = (state.world.clone(), state.vector.clone());
+                return Some(CopyFrom { world, config, saved, physics, frame: k, stale: None, vector, runner });
+            }
+            BaseKind::Derived => self.derived.get(&k)?,
+            BaseKind::First => self.first.as_ref().map(|(_, s)| s)?,
+            BaseKind::Ring => self.ring.get(k)?,
+        };
         let physics = SeedPhysics::Key(key.image.clone(), Arc::new(self.physics.registry_snapshot()));
         let (saved, stale, vector) = (key.world.clone(), key.stale, key.vector.clone());
         Some(CopyFrom { world, config, saved, physics, frame: k, stale, vector, runner })
@@ -3040,6 +3695,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let restored = self.physics.restore_keyframe(&key.image).is_ok();
         self.frame = frame;
         let root = restored.then(|| self.take_root());
+        // The line's root at an owed cut, now taken (L4's root log): its refresh is a delta from the line's last
+        // refresh at or below it, as a live root's is.
+        if root.is_some()
+            && let Some(((groups, leaves), log)) = self.last_cut.take().zip(self.root_log.as_mut())
+        {
+            log.record(frame, crate::rootlog::CutRecord { groups: Arc::new(groups), leaves: Arc::new(leaves) });
+        }
         self.world.restore(&live.0);
         // The live image goes back whatever the keyframe's restore did (@design-reviewer's L1 on 096fc0f2).
         let back = self.physics.restore_image(&live.1).is_ok();
@@ -3442,6 +4104,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             mine: Vec::new(),
             observe,
             shadowing,
+            log_entries: (live || self.entry_log_off_loop) && self.entry_log.is_some(),
             seen: Vec::new(),
             shadow_ops: Vec::new(),
         })
@@ -3466,14 +4129,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             let (outcome, fx) = self.world.apply(f, e);
             between(&mut self.world, &self.physics);
-            if acc.observe {
-                let mut touched: BTreeSet<ObjectId> = fx.changed.iter().map(|c| c.0).collect();
+            if acc.observe || acc.log_entries {
+                let mut touched: Vec<ObjectId> = fx.changed.iter().map(|c| c.0).collect();
                 touched.extend(fx.pushes.iter().map(|p| p.object));
                 touched.extend(fx.throws.iter().map(|t| t.object));
                 touched.extend(fx.grabs.iter().copied());
+                touched.extend(fx.written.iter().copied());
+                touched.sort_unstable();
+                touched.dedup();
                 let hands_of = (e.entry.class == pe_seams::Class::Input).then_some(e.entry.author);
-                let o = reach_probe::hash_of(&(&outcome, &fx));
+                let o = reach_probe::outcome_hash(&outcome, &fx);
                 acc.seen.push((reach_probe::Seen { entry: e.id(), outcome: o, touched }, hands_of));
+            }
+            if acc.observe {
                 // As the physics takes them below: the entry's body changes, then its pushes, then its throws.
                 if acc.shadowing && !fx.changed.is_empty() {
                     acc.shadow_ops.push(self.shadow_reconcile(&fx.changed));
@@ -3510,7 +4178,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 r.add(0, &fx);
                 acc.digest_ns += costs::since(t);
             }
-            if !fx.is_empty() {
+            // L4's masked chase: an entry the replaced history applied alike on unreached bodies only leaves them to
+            // the parked state; any other touch of them is a violation (crate::l4mask).
+            let apply_fx = match self.masked.as_deref_mut() {
+                Some(m) => {
+                    let physics: Vec<ObjectId> = (fx.changed.iter().map(|c| c.0))
+                        .chain(fx.pushes.iter().map(|p| p.object))
+                        .chain(fx.throws.iter().map(|t| t.object))
+                        .collect();
+                    match acc.seen.last() {
+                        Some((rec, _)) => m.entry(f, rec, &physics),
+                        None => {
+                            m.note(crate::l4mask::Violation::Refused, f);
+                            false
+                        }
+                    }
+                }
+                None => true,
+            };
+            if !fx.is_empty() && apply_fx {
                 let done = bodies::reconcile(&self.world, &mut self.physics, self.origin, &fx.changed);
                 self.reconciled(f, live, done);
                 for p in &fx.pushes {
@@ -3547,6 +4233,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             mine,
             observe,
             shadowing,
+            log_entries,
             mut seen,
             mut shadow_ops,
         } = acc;
@@ -3598,13 +4285,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
             }
         }
-        if observe {
+        if observe || log_entries {
             let players = self.world.players();
             for (s, author) in seen.iter_mut() {
                 let Some(author) = author else { continue };
                 s.touched.extend(hands.iter().filter(|h| h.owner == *author).map(|h| h.hand));
                 s.touched.extend(players.iter().filter(|p| p.owner == *author).map(|p| p.body));
+                s.touched.sort_unstable();
+                s.touched.dedup();
             }
+        }
+        if log_entries && let Some(log) = self.entry_log.as_mut() {
+            log.record(f, seen.iter().map(|(s, _)| s.clone()).collect());
+        }
+        if let Some(m) = self.masked.as_deref_mut() {
+            let recs: Vec<reach_probe::Seen> = seen.iter().map(|(s, _)| s.clone()).collect();
+            m.frame_end(f, &recs);
         }
         if let Some(r) = reads.as_mut() {
             let t = std::time::Instant::now();
@@ -3636,6 +4332,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let boxes_before = self.reach.as_ref().filter(|o| o.wants_boxes()).map(|_| self.physics.body_boxes());
         scan_ns += t.map_or(0, costs::since);
         let t = probe.then(std::time::Instant::now);
+        // L4 piece 5: a step whose entries are logged with masked jobs on logs its physics too (crate::physlog).
+        let phys_logged = log_entries && self.phys_log.is_some();
+        if phys_logged {
+            if self.physics.raw().couplings.is_none() {
+                self.physics.set_couplings(true);
+            }
+            if self.physics.raw().moves.is_none() {
+                self.physics.set_moves(true);
+            }
+        }
         if live && let Some(logs) = self.l4log.as_ref().map(|r| r.logs()) {
             // Whatever restore ran since, the logs are on for this step (L4 step 0).
             if logs.couplings && self.physics.raw().couplings.is_none() {
@@ -3645,7 +4351,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.physics.set_moves(true);
             }
         }
+        // L4 piece 5: a masked step's ghosts are where the replaced history's pair test saw the parked shapes in this
+        // step (its move rows at f: the boxes its step's end before enlarged).
+        if let Some(m) = self.masked.as_deref() {
+            let rows = m.ghost_rows(f);
+            let refused = rows.into_iter().any(|r| match r.bounds {
+                Some(b) => self.physics.set_parked_shape_bounds(r.object, r.place, b.lower, b.upper).is_err(),
+                None => true,
+            });
+            if refused {
+                self.masked.as_deref_mut().expect("checked").note(crate::l4mask::Violation::Refused, f);
+            }
+        }
         self.faults += u64::from(self.physics.step_holding(self.dt, &reaches).is_err());
+        if let Some(m) = self.masked.as_deref_mut() {
+            // Growth (piece 5): each parked body a would-link names, and each the replaced history coupled with the
+            // reach in this step, joins.
+            let links = self.physics.take_would_links();
+            m.join(f, links.iter().map(|l| l.parked));
+            m.slice_joins(f);
+        }
         // The swept move carried out the correction to the target; the body leaves the frame at the velocity a step of
         // its pose would have left it coasting at, as a re-step does (ruling @coordinator-opus after @fable-reviewer).
         // No turn: the target keeps the newest pose's rotation, so the body leaves the frame not turning (the swept
@@ -3675,11 +4400,27 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let acts = self.world.end_frame(f);
         stage.end = t_end.map_or(0, costs::since);
-        if live && let Some(logs) = self.l4log.as_ref().map(|r| r.logs()) {
-            let t = std::time::Instant::now();
-            let ch = if logs.couplings { self.physics.couplings_changed() } else { Default::default() };
-            let moves = if logs.moves { self.physics.take_moves() } else { Vec::new() };
-            let ns = costs::since(t);
+        // The step's couplings and moves, drained once for every log that reads them (the physics log, step 0's
+        // recorder and the reach observer).
+        let l4logs = self.l4log.as_ref().map(|r| r.logs()).filter(|_| live);
+        let t_drain = std::time::Instant::now();
+        let want_ch = phys_logged || l4logs.is_some_and(|l| l.couplings);
+        let mut drained_ch = want_ch.then(|| self.physics.couplings_changed());
+        let drained_moves =
+            if phys_logged || l4logs.is_some_and(|l| l.moves) { self.physics.take_moves() } else { Vec::new() };
+        if phys_logged {
+            let ch = drained_ch.as_ref().expect("drained");
+            let mut frame = crate::physlog::PhysFrame::of(ch, drained_moves.clone());
+            if let Some(m) = self.masked.as_deref() {
+                // A masked copy's parked bodies neither move nor couple: their part is the replaced history's.
+                m.merge_unreached(f, &mut frame);
+            }
+            self.phys_log.as_mut().expect("checked").record(f, frame);
+        }
+        if let Some(logs) = l4logs {
+            let ch = if logs.couplings { drained_ch.clone().unwrap_or_default() } else { Default::default() };
+            let moves = if logs.moves { drained_moves } else { Vec::new() };
+            let ns = costs::since(t_drain);
             self.l4log.as_deref_mut().expect("checked").stepped(f, ch, moves, ns);
             if logs.rows && self.is_cut_frame(Frame(f.0 + 1)) {
                 let t = std::time::Instant::now();
@@ -3689,7 +4430,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         if self.reach.is_some() {
-            let ch = self.physics.couplings_changed();
+            let ch = drained_ch.take().unwrap_or_else(|| self.physics.couplings_changed());
             if let Some(awake) = awake_seen {
                 let both = ch.began.iter().any(|p| ch.ended.contains(p));
                 let active_after = both.then(|| self.physics.couplings_active());
@@ -3765,6 +4506,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
             [stage.root_rows, stage.root_write, stage.root_hash] = self.root_split;
             root
         });
+        // A body created in a masked step (by an entry, a logic stage or a player's arrival) is in no kept masked state
+        // and no rewind's physics (@neon-reviewer): the job runs whole.
+        if self.physics.added_while_parked() > 0
+            && let Some(m) = self.masked.as_deref_mut()
+        {
+            m.note(crate::l4mask::Violation::Created, f);
+        }
+        // L4's masked chase ends at P0: the unreached objects' records become the live history's there, and the rest
+        // of the world is unparked (crate::l4mask). Not while a join is pending (@neon-reviewer): the job rewinds
+        // first, and a join on the last masked step would otherwise be handed over unseen.
+        if self.masked.as_ref().is_some_and(|m| next >= m.p0 && m.pending_join().is_none()) {
+            self.masked_handover(next);
+        }
+        // The root log (L4): the line's own roots, the live history's and a masked job's copy's.
+        if root.is_some()
+            && (live || self.entry_log_off_loop)
+            && let Some(((groups, leaves), log)) = self.last_cut.take().zip(self.root_log.as_mut())
+        {
+            log.record(next, crate::rootlog::CutRecord { groups: Arc::new(groups), leaves: Arc::new(leaves) });
+        }
         // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state (never owed, as
         // above), unless the state is a preview's (C4, a late pose's), which no cut's root may come from.
         if live && next.0.is_multiple_of(self.sig_interval()) {
@@ -4046,7 +4807,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// it is put back at the world's respawn point, at rest ([`players::respawn`]), in the same step on every replica.
     /// Returns the faults: refused physics calls and poses out of range.
     fn move_players(&mut self) -> u64 {
-        let rows = self.world.players();
+        let mut rows = self.world.players();
+        // L4's masked chase: a parked player is the replaced history's; only the reach's walk.
+        if self.physics.parked().is_some() {
+            rows.retain(|r| !self.physics.is_parked(r.body));
+        }
         let mut faults = players::sync(&mut self.physics, &rows, self.origin);
         if rows.is_empty() {
             return faults;
@@ -4064,7 +4829,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The awake bodies of world objects: hand bodies are the replica's own (3.3).
     fn awake(&self, hands: &[HandRow]) -> Vec<ObjectId> {
         let awake = |id: &ObjectId| self.physics.is_awake(*id).unwrap_or(false);
-        self.physics.objects().filter(|id| awake(id) && !hands::is_hand(hands, *id)).collect()
+        // L4's masked chase: a parked body (a held kinematic stays in the awake set) is never written back.
+        let masked = self.physics.parked().is_some();
+        let kept = |id: &ObjectId| !masked || !self.physics.is_parked(*id);
+        self.physics.objects().filter(|id| awake(id) && !hands::is_hand(hands, *id) && kept(id)).collect()
     }
 
     /// Step 7: every body that moved writes its pose into the world model, in id order. A body awake before or after
@@ -4114,11 +4882,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let probe = self.costs.is_some();
         let at = || probe.then(std::time::Instant::now);
         let (t_rows, mut t_write) = (at(), None);
-        let taken = match self.physics_rows() {
+        if self.masked.as_deref().is_some_and(|m| m.record_at(frame).is_none()) {
+            self.derive_owed(frame);
+        }
+        let rows = if self.masked.is_some() { self.masked_rows(frame) } else { self.physics_rows() };
+        let taken = match rows {
             Ok((rows, transfer, global)) => {
+                self.last_global = Some(global);
                 self.shadow_note(frame);
                 t_write = at();
                 self.world.write_physics(&rows, global);
+                if self.root_log.is_some() {
+                    let (groups, leaves) = (self.cut_groups.take(), self.world.take_cut_leaves());
+                    self.last_cut = groups.zip(leaves);
+                }
                 Some((transfer, global))
             }
             Err(_) => {
@@ -4127,7 +4904,31 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         };
         let t_hash = at();
-        let root = self.world.root();
+        let root = match self.masked.as_deref_mut().map(|m| (m.leaves_at(frame), m)) {
+            Some((Some(leaves), m)) => {
+                // The copy's own root log takes the leaf-sourced objects' listing from the live record there.
+                if let Some((_, l)) = self.last_cut.as_mut() {
+                    let leafed = m.leafed();
+                    l.retain(|(id, _)| !leafed.contains(id));
+                    if let Some(r) = m.record_at(frame) {
+                        l.extend(r.leaves.iter().filter(|(id, _)| leafed.contains(id)).copied());
+                    }
+                    l.sort_by_key(|(id, _)| *id);
+                }
+                match self.world.root_with(&leaves) {
+                    Some(root) => root,
+                    None => {
+                        self.masked.as_deref_mut().expect("masked").note(crate::l4mask::Violation::Refused, frame);
+                        self.world.root()
+                    }
+                }
+            }
+            Some((None, m)) => {
+                m.note(crate::l4mask::Violation::RowMissing, frame);
+                self.world.root()
+            }
+            None => self.world.root(),
+        };
         if let (Some(r), Some(h)) = (t_rows, t_hash) {
             let w = t_write.unwrap_or(h);
             self.root_split = [
@@ -4169,6 +4970,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Some((rows, _, global)) if back => self.world.write_physics(&rows, global),
             _ => self.faults += 1,
         }
+        // A row write outside a root (L4's root log): its refreshed leaves belong to no cut's delta, so the logs cover
+        // only from here (a masked job based below runs whole). Only a scripted world catches up rows.
+        if self.root_log.is_some() {
+            self.cut_groups = None;
+            let _ = self.world.take_cut_leaves();
+            self.entry_log_from = self.entry_log_from.max(self.frame);
+        }
     }
 
     /// The live history just took its root and then its keyframe at a grid frame: the transfer its take_root
@@ -4187,28 +4995,255 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Every bound body's `BodyState` row, and the physics check hash with the canonical transfer it hashes, whose
     /// bytes a snapshot of this state takes (5.4).
     fn physics_rows(&mut self) -> Result<PhysicsRows, PhysicsError> {
+        let rows = body_rows(&self.physics, &self.world.hands())?;
+        // L1's id-free `physics_hash` (replica.md 5.1), with the canonical transfer's bytes kept for snapshots.
+        let transfer = Bytes::from(self.physics.save_transfer()?.to_bytes());
+        let global = if self.root_log.is_some() {
+            // One encoding for the hash and the groups it composes (the root log's).
+            let (hash, _, groups) = self.physics.physics_hash_and_groups()?;
+            self.cut_groups = Some(groups);
+            Hash(hash)
+        } else {
+            Hash(self.physics.physics_hash()?)
+        };
+        Ok((rows, transfer, global))
+    }
+
+    /// A masked copy at owed cut `c` (no record, [`crate::l4mask`]): the record derived from the live history's
+    /// keyframe there, as a root there would have written it: the keyframe's physics restored aside gives the groups
+    /// and the rows, written into the keyframe's world (put back after) for every object's leaf. Nothing on a refusal
+    /// or with no keyframe: the cut stays a violation (row_missing).
+    fn derive_owed(&mut self, c: Frame) {
+        let Some(m) = self.masked.as_deref() else { return };
+        let Some((world, image, registry)) = m.owed_key(c) else { return };
+        let (world, image, registry) = (world.clone(), image.clone(), registry.clone());
+        let Ok(physics) = PhysicsWorld::from_keyframe_with(*self.physics.config(), &image, &registry) else { return };
+        let Ok((global, _, groups)) = physics.physics_hash_and_groups() else { return };
+        let mine = self.world.save();
+        self.world.restore(&world);
+        let rows = body_rows(&physics, &self.world.hands());
+        if let Ok(rows) = &rows {
+            self.world.write_physics(rows, Hash(global));
+        }
+        let leaves = W::leaves_of(&self.world.save());
+        // The write's refreshed leaves are the keyframe's, not this copy's next root's.
+        let _ = self.world.take_cut_leaves();
+        self.world.restore(&mine);
+        if let (Ok(_), Some(leaves)) = (rows, leaves) {
+            self.masked.as_deref_mut().expect("masked").derive_at(c, groups, leaves);
+        }
+    }
+
+    /// A masked chase reached P0 (`at`): the leaf-sourced objects take P0's records, the physics unparks, and the
+    /// copy steps whole from here.
+    fn masked_handover(&mut self, at: Frame) {
+        let Some(m) = self.masked.take() else { return };
+        debug_assert!(m.pending_join().is_none(), "a masked handover with a join pending at {at:?}");
+        let ids: Vec<ObjectId> = m.leafed().iter().copied().collect();
+        let mut violation = m.violation.map(|(v, _)| v);
+        if violation.is_none() && !self.world.copy_objects_from(&m.handed.p0_world, &ids) {
+            violation = Some(crate::l4mask::Violation::Refused);
+        }
+        if self.physics.unpark().is_err() {
+            violation = violation.or(Some(crate::l4mask::Violation::Refused));
+        }
+        self.masked_end = Some(MaskedEnd {
+            at,
+            violation,
+            reach: m.reach().len(),
+            leafed: ids.len(),
+            skipped: m.skipped,
+            applied: m.applied,
+            derived: m.derived,
+        });
+    }
+
+    /// A masked chase starts on this copy at its frame (K): its reach is unparked, the rest parked.
+    pub(crate) fn set_masked(&mut self, m: crate::l4mask::Masked<W::Saved>) {
+        self.masked = Some(Box::new(m));
+    }
+
+    /// Whether a masked chase was handed a grouped ring key at `f` (a rewind can start there; piece 5).
+    pub(crate) fn masked_key_at(&self, f: Frame) -> bool {
+        self.masked.as_ref().is_some_and(|m| m.grouped_key(f).is_some())
+    }
+
+    /// The masked chase's pending join, if any: its frame and the bodies to reach (piece 5).
+    pub(crate) fn masked_join(&self) -> Option<(Frame, BTreeSet<ObjectId>)> {
+        self.masked.as_ref().and_then(|m| m.pending_join().cloned())
+    }
+
+    /// A masked copy's own state between frames (piece 5's F1): its reach's groups (saved while the rest is parked),
+    /// its world and vector, and its masked state. `None` when not masked or the save is refused.
+    pub(crate) fn save_masked_state(&mut self) -> Option<MaskedState<W::Saved>> {
+        let m = self.masked.as_deref()?;
+        let reach: Vec<ObjectId> = m.reach().iter().copied().collect();
+        let (image, _) = self.physics.save_grouped_of(&reach, None).ok()?;
+        Some(MaskedState {
+            image: Arc::new(image),
+            world: self.world.save(),
+            vector: self.vector.clone(),
+            masked: m.clone(),
+        })
+    }
+
+    /// A masked copy's rewind to `g` (piece 5's F2): its state kept there, with `join` reached too. The reach's
+    /// groups come from that state (the replay's history), every other group from the handed ring key at `g`
+    /// (GroupedImage::compose; a straddling group is a missed join, refused). The physics is built afresh at P0, as at
+    /// the job's start, and the grown reach restored in place: the chase goes on masked from `g`. A reach the
+    /// restore won't take masked (a share past the fallback, or a whole decision) restores the composed state whole:
+    /// the job goes on unmasked from `g`, every unreached object's record from the ring key's world there (F2 (c)).
+    pub(crate) fn rewind_masked(
+        &mut self,
+        g: Frame,
+        state: &MaskedState<W::Saved>,
+        join: &BTreeSet<ObjectId>,
+    ) -> Result<Rewound, &'static str> {
+        let m = &state.masked;
+        let (key_world, key) = m.grouped_key(g).ok_or("no_grouped_key")?;
+        let Keyframe::Grouped(ring) = &**key else { return Err("no_grouped_key") };
+        let image = pe_physics::GroupedImage::compose(&state.image, m.reach(), ring).map_err(|_| "straddle")?;
+        let image = Keyframe::Grouped(image);
+        let (p0, registry) = m.p0_key();
+        let mut physics =
+            PhysicsWorld::from_keyframe_with(*self.physics.config(), p0, registry).map_err(|_| "refused")?;
+        let seeds: Vec<ObjectId> = m.reach().iter().chain(join).copied().filter(|&id| physics.has_body(id)).collect();
+        let key_world = key_world.clone();
+        let rewound = match physics.restore_in_place(&image, &seeds, crate::l4dry::WHOLE_ABOVE) {
+            Ok(pe_physics::InPlace::Restored { reach, .. }) => {
+                let reach = reached_with(join, reach)?;
+                // The ghosts at g: the ring key's boxes there (the replaced history's, entering g's step).
+                for (id, place, b) in key.shape_tree_boxes().ok_or("no_grouped_key")? {
+                    if !reach.contains(&id) && physics.is_parked(id) {
+                        physics.set_parked_shape_bounds(id, place, b.lower, b.upper).map_err(|_| "refused")?;
+                    }
+                }
+                let new: Vec<ObjectId> = reach.iter().filter(|id| !m.reach().contains(id)).copied().collect();
+                self.world.restore(&state.world);
+                if !self.world.copy_objects_from(&key_world, &new) {
+                    return Err("refused");
+                }
+                self.masked = Some(Box::new(m.clone().grown(&reach)));
+                Rewound::Masked(new.len())
+            }
+            Ok(pe_physics::InPlace::Whole | pe_physics::InPlace::TooLarge { .. }) => {
+                physics.restore_keyframe(&image).map_err(|_| "refused")?;
+                let ids: Vec<ObjectId> = m.leafed().iter().copied().collect();
+                self.world.restore(&state.world);
+                if !self.world.copy_objects_from(&key_world, &ids) {
+                    return Err("refused");
+                }
+                self.masked = None;
+                Rewound::Whole
+            }
+            Err(_) => return Err("refused"),
+        };
+        self.physics = physics;
+        self.frame = g;
+        self.vector = state.vector.clone();
+        self.stale_rows = None;
+        Ok(rewound)
+    }
+
+    /// The masked chase's violation so far, if any, with its frame.
+    pub(crate) fn masked_violation(&self) -> Option<(crate::l4mask::Violation, Frame)> {
+        self.masked.as_ref().and_then(|m| m.violation)
+    }
+
+    /// What a masked chase did, once it ended at P0.
+    pub fn masked_end(&self) -> Option<MaskedEnd> {
+        self.masked_end
+    }
+
+    /// A masked check's diagnostic at a root that differs from the whole copy's `whole`: which part differs.
+    pub(crate) fn masked_diff(&self, whole: &ReplicaImpl<W>) -> String {
+        let global = self.last_global == whole.last_global;
+        let Some(m) = self.masked.as_deref() else { return format!("global equal {global}; chase over") };
+        let ours: BTreeMap<ObjectId, Option<Hash>> = W::leaves_of(&self.world.save())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, h)| (id, Some(h)))
+            .chain(m.leaves_now())
+            .collect();
+        let theirs: BTreeMap<ObjectId, Option<Hash>> =
+            W::leaves_of(&whole.world.save()).unwrap_or_default().into_iter().map(|(id, h)| (id, Some(h))).collect();
+        let ids: BTreeSet<ObjectId> = ours.keys().chain(theirs.keys()).copied().collect();
+        let class = |id: &ObjectId| {
+            if m.reach().contains(id) {
+                "reach"
+            } else if m.leafed().contains(id) {
+                "leafed"
+            } else {
+                "other"
+            }
+        };
+        let differ: Vec<String> = (ids.iter())
+            .filter(|id| ours.get(id).copied().flatten() != theirs.get(id).copied().flatten())
+            .map(|id| {
+                let kind = if hands::is_hand(&whole.world.hands(), *id) {
+                    "hand"
+                } else if whole.physics.is_player(*id) {
+                    "player"
+                } else {
+                    "body or object"
+                };
+                format!("{}:{id:?} ({kind})", class(id))
+            })
+            .collect();
+        let groups = (self.physics.unparked_digests().ok(), whole.physics.group_digests().ok());
+        let reach_groups = match groups {
+            (Some((shared, mine)), Some(all)) => {
+                let theirs: Vec<_> = all.iter().filter(|g| g.members.iter().any(|x| m.reach().contains(x))).collect();
+                let same = mine.len() == theirs.len() && mine.iter().zip(&theirs).all(|(a, b)| a == *b);
+                let shared_eq = whole.physics.shared_records().ok() == self.physics.shared_records().ok();
+                format!(
+                    "reach groups equal {same} ({} vs {}), shared equal {shared_eq} {:?}",
+                    mine.len(),
+                    theirs.len(),
+                    &shared[..2]
+                )
+            }
+            _ => "groups refused".into(),
+        };
+        format!(
+            "global equal {global}; {reach_groups}; leaves differ {}: {:?}",
+            differ.len(),
+            &differ[..differ.len().min(8)]
+        )
+    }
+
+    /// [`Self::physics_rows`] in a masked chase (crate::l4mask): the reached bodies' rows only (a parked body is never
+    /// read), and `physics_global` composed from the copy's shared digest and unparked groups with the replaced
+    /// history's unreached groups at `frame`. No transfer (a copy keeps none). A violation refuses.
+    fn masked_rows(&mut self, frame: Frame) -> Result<PhysicsRows, PhysicsError> {
         let digests = self.physics.body_digests()?;
-        // Hand bodies and players are the replica's own: the world model has no `Body` for them, so no `BodyState`
-        // row either. `physics_global` still covers them.
         let hands = self.world.hands();
-        let mut rows = Vec::with_capacity(digests.len());
         let own = |id: ObjectId| hands::is_hand(&hands, id) || self.physics.is_player(id);
-        for (id, digest) in digests.into_iter().filter(|(id, _)| !own(*id)) {
+        let mut rows = Vec::with_capacity(digests.len());
+        for (id, digest) in digests.into_iter().filter(|(id, _)| !own(*id) && !self.physics.is_parked(*id)) {
             let (linear, angular) = self.physics.velocity(id)?;
             let awake = self.physics.is_awake(id)?;
             let sleep_time = self.sleep_time(id);
             rows.push((id, BodyStateRow { linear, angular, awake, sleep_time, digest: digest.0 }));
         }
-        // L1's id-free `physics_hash` (replica.md 5.1), with the canonical transfer's bytes kept for snapshots.
-        let transfer = Bytes::from(self.physics.save_transfer()?.to_bytes());
-        let global = Hash(self.physics.physics_hash()?);
-        Ok((rows, transfer, global))
+        let (shared, reached) = self.physics.unparked_digests()?;
+        debug_assert!(
+            reached.iter().flat_map(|g| &g.members).all(|m| !self.physics.is_parked(*m)),
+            "a masked root reads no parked body"
+        );
+        let m = self.masked.as_deref_mut().expect("masked");
+        let groups = m.groups_at(frame, reached).ok_or(PhysicsError::InvalidValue("a masked root's groups"))?;
+        let global = pe_physics::compose_physics_hash(&shared, &groups)
+            .ok_or(PhysicsError::InvalidValue("a masked root's groups out of order"))?;
+        if self.root_log.is_some() {
+            self.cut_groups = Some(groups);
+        }
+        Ok((rows, Bytes::new(), Hash(global)))
     }
 
     /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
     fn sleep_time(&self, id: ObjectId) -> f32 {
-        let body = self.physics.body_id(id).and_then(|b| usize::try_from(b.index1 - 1).ok());
-        body.and_then(|i| self.physics.raw().bodies.get(i)).map_or(0.0, |b| b.sleep_time)
+        sleep_time_of(&self.physics, id)
     }
 
     /// The ring's keyframe at `at` (E10, L3): grouped on the newest key before it, sharing what it can, or whole.
@@ -4382,6 +5417,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The live history after frame `k` is being replaced: its roots, stepped ids and outcomes go.
     fn forget_after(&mut self, k: Frame) {
+        if let Some(log) = self.root_log.as_mut() {
+            log.truncate_after(k);
+        }
         self.missing_from.retain(|_, f| *f < k);
         self.live.retain(|f, _| *f <= k);
         self.live_transfers.retain(|f, _| *f <= k);
@@ -5626,6 +6664,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             r.advanced(tail, self.frame);
             r.reseeds(self.physics.coupling_reseeds(), self.physics.coupling_costs());
         }
+        self.trim_entry_log(tail);
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
         self.derive(dropped);
         if self.horizon.is_some() {
@@ -5920,6 +6959,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.body_targets.clear();
         self.vector = held_vector.clone();
         self.ring.rewind_to(cv_frame);
+        self.dropped_tail.clear();
         self.drop_history_above(cv_frame, false);
         self.cancel_rerun();
         if let Some(active) = self.reach_restore() {
@@ -6088,8 +7128,24 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.stepped.retain(|f, _| *f < floor);
         self.outcomes.retain(|_, (f, _)| *f < floor);
         // A new physics world: the snapshots held from before keep their records and transfers for exports, but none
-        // of their images is restored again.
+        // of their images is restored again, and the kept cuts' images go. The live entry log starts over at the cut: the
+        // history below it isn't this world's.
         self.epoch += 1;
+        self.dropped_tail.clear();
+        if let Some(log) = self.entry_log.as_mut() {
+            *log = LiveEntryLog::default();
+            self.entry_log_from = c;
+        }
+        if let Some(log) = self.root_log.as_mut() {
+            *log = crate::rootlog::RootLog::default();
+        }
+        if let Some(log) = self.phys_log.as_mut() {
+            *log = crate::physlog::PhysLog::default();
+            self.phys_log_from = c;
+        }
+        for k in self.kept.values_mut() {
+            k.image = None;
+        }
         self.lineage += 1;
         let global = Hash(global);
         let transfer = Bytes::from(transfer.to_bytes());
@@ -6382,6 +7438,35 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn rekeyframe(&mut self) {
         self.keyframe(self.frame);
         self.live_transfers.remove(&self.frame);
+    }
+}
+
+#[cfg(test)]
+mod piece5_tests {
+    use super::*;
+
+    fn key(set: bool, stale: Option<Frame>) -> Key<()> {
+        let mut physics = PhysicsWorld::new(pe_physics::PhysicsConfig::default()).expect("a world");
+        let (image, _) = physics.save_keyframe(None, GROUPED_MIN_RESTING).expect("a keyframe");
+        Key { world: (), vector: Vector::default(), image: Arc::new(image), stale, set }
+    }
+
+    /// M2: a key with stale rows, or a preview's, is never a rewind point, in range or from the dropped tail.
+    #[test]
+    fn a_rewind_point_is_a_cut_state_with_its_rows() {
+        assert!(key(false, None).handed());
+        assert!(!key(true, None).handed(), "a preview's key");
+        assert!(!key(false, Some(Frame(8))).handed(), "a key whose rows lag");
+    }
+
+    /// L1: a restore that leaves a joined body out of the reach (here one with no body: the seeds skip it) is refused.
+    #[test]
+    fn a_rewind_must_reach_every_joined_body() {
+        let (a, b, ghost) = (ObjectId::from_u128(1), ObjectId::from_u128(2), ObjectId::from_u128(3));
+        let join: BTreeSet<ObjectId> = [b].into();
+        assert_eq!(reached_with(&join, vec![a, b]), Ok([a, b].into()));
+        let join: BTreeSet<ObjectId> = [b, ghost].into();
+        assert_eq!(reached_with(&join, vec![a, b]), Err("join_unreached"));
     }
 }
 

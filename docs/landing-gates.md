@@ -382,7 +382,11 @@ publishing rules.
   that dies on an unhandled exception) and samples the machine's commit charge every 5 s into
   `commit-samples.log` in the log artifact. On a failure, cdb (when the image has it) prints each dump's crashing
   stack, its frame count and its depth; without cdb, the dumps are kept 1 day, after a scan for token-shaped
-  strings. A shallow stack with commit near its limit is memory; a deep one is a runaway path. The runner's error
+  strings. A shallow stack with commit near its limit is memory; a deep one is a runaway path. A stack made only of
+  `KiUserExceptionDispatcher` -> `RtlVirtualUnwind2` frames is the unwinder faulting on itself after a jump to a bad
+  address (it then ends as "has overflowed its stack"): cdb then also reads the first fault, from the deepest
+  dispatcher frame's CONTEXT, and prints its exception record, its stack words that name a symbol (the real callers),
+  every thread's top frames and the module list, into `cdb-<dump>-first-fault.txt`. The runner's error
   mode turns WER off for a crash (SEM_NOGPFAULTERRORBOX, which children inherit, and Git bash sets it again for its
   own), so on Windows `candidate_checks.sh` runs every cargo call under `scripts/ci_crash_run.ps1`, which clears it.
 * **What stays public:** deleting `ci/batch-<n>` after landing or bouncing is cleanup, not a retraction: the commit

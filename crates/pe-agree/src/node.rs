@@ -710,7 +710,8 @@ pub struct Node {
     /// message's origin, and the origin's link isn't marked heard.
     relaying: Option<MemberKey>,
     /// Per author, the outage mark: this member's present frame at the first arrival after silence from that peer
-    /// longer than `NodeConfig::outage_silence_s`. Its entries stamped below the mark waited out the outage, so they are an outage's
+    /// longer than `NodeConfig::outage_silence_s`, or at the first of its entries to come by another path while that
+    /// peer's link is silent so long (v0.1.3 B2, `within_budget`). Its entries stamped below the mark waited out the outage, so they are an outage's
     /// backlog and go unsampled, whatever order they come in (@design-reviewer: a transport that queues
     /// through a dark path flushes the backlog, and the author's votes and timeouts from the outage with it, before any
     /// fresh claim; it was sampled with its whole outage age). Stamps rise, so once the backlog has drained no entry
@@ -722,6 +723,10 @@ pub struct Node {
     /// the tokens refill over it), at most the pending cap. So a member that goes quiet and then floods gets no more
     /// than it could have sent at its rate meanwhile, however often it does it.
     outage_allow: BTreeMap<MemberKey, u64>,
+    /// Per author, when its outage allowance was last set (host ns). Within one silence of the author's own link (an
+    /// allowance set after that link was last heard) the allowance only rises: see [`Node::set_outage_allow`]
+    /// (v0.1.3 B2).
+    outage_allow_at: BTreeMap<MemberKey, i64>,
     /// The other members' latest reports on this member's own chains: per reporter, the (epoch, view) of the vote or
     /// timeout that carried it (views restart in each epoch), the chain, frames and seq.
     reported: BTreeMap<MemberKey, ((u64, u64), ChainKey, i64, u64)>,
@@ -1537,6 +1542,7 @@ impl Node {
             relaying: None,
             outage_mark: BTreeMap::new(),
             outage_allow: BTreeMap::new(),
+            outage_allow_at: BTreeMap::new(),
             abstained: AbstainBook::default(),
             cap_wait: BTreeMap::new(),
             cap_below: BTreeMap::new(),
@@ -2789,6 +2795,20 @@ impl Node {
         Some(Frame((i128::from(p.0) + df).max(0) as u64))
     }
 
+    /// Sets `author`'s outage allowance to `allow`, measured at `at` (host ns). Within one silence of its own link (an
+    /// allowance already set after `link_since`, when that link was last heard) it only rises: a later, shorter gap in
+    /// the same silence (a relay's stall, a fetch retry, the link's own return) never cancels what is left, and a
+    /// longer one raises it (@fable-reviewer's and @neon-reviewer's must-fix on 26744ded6). A new silence replaces it,
+    /// as before. Either way the allowance is at most one silence's length at the author's rate, less the burst.
+    fn set_outage_allow(&mut self, author: MemberKey, allow: u64, at: i64, link_since: i64) {
+        let same_silence = self.outage_allow_at.get(&author).is_some_and(|t| *t > link_since);
+        if same_silence && self.outage_allow.get(&author).is_some_and(|cur| *cur >= allow) {
+            return;
+        }
+        self.outage_allow.insert(author, allow);
+        self.outage_allow_at.insert(author, at);
+    }
+
     /// Whether the author's budget admits one more entry; takes it if so.
     /// `stamp`: the entry's. One stamped below the author's outage mark takes its outage allowance when the tokens are
     /// out (F3 K8).
@@ -2801,6 +2821,26 @@ impl Node {
         let cap = budget.burst as u64 * 1000;
         let rate = (budget.per_s * 1000.0).round() as u128;
         let (tokens, last) = self.budget.get(&author).copied().unwrap_or((cap, at));
+        // An outage's backlog that comes first by another path (v0.1.3 B2): an entry of the author's, relayed or
+        // fetched, while its direct link is silent past `outage_silence_s`, and the first of its entries checked here
+        // for that long. Its mark and allowance are set as the link rule sets them when that link comes back, and
+        // within that silence the allowance only rises (`set_outage_allow`). An author that only pauses on a live
+        // link gets neither: its link carries its votes and progress, so it isn't silent, and its entries are sampled
+        // as ever (@fable-reviewer).
+        let quiet = outage_silence_ns(self.cfg.outage_silence_s);
+        let link_since = self.heard.get(&author).map(|t| t.0).or(self.started).unwrap_or(at.0);
+        if author != self.me
+            && self.budget.contains_key(&author)
+            && at.0.saturating_sub(last.0) > quiet
+            && at.0.saturating_sub(link_since) > quiet
+            && let Some(p) = self.frame_of(at)
+        {
+            let m = self.outage_mark.entry(author).or_insert(p);
+            *m = (*m).max(p);
+            let gap = at.0.saturating_sub(last.0);
+            let allow = (gap as f64 / 1e9 * budget.per_s - budget.burst as f64).max(0.0).ceil() as u64;
+            self.set_outage_allow(author, allow, at.0, link_since);
+        }
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
         let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
         // No pending cap (v0.1.3 P2-2): an author's entries beyond the final cut are never held back for their number,
@@ -5633,7 +5673,10 @@ impl Agreement for Node {
             // Less the burst: the tokens refill by up to that much over the silence, so the two together admit no
             // more than the silence at the author's rate, however often it goes quiet.
             let allow = (ns as f64 / 1e9 * b.per_s - b.burst as f64).max(0.0).ceil() as u64;
-            self.outage_allow.insert(from, allow);
+            // If this silence's backlog already came by another path and set the allowance (v0.1.3 B2), the budget's
+            // gap reads only the time since those entries: the allowance then only rises, never cancels what is left.
+            let since = at.0.saturating_sub(silence.unwrap_or(0));
+            self.set_outage_allow(from, allow, at.0, since);
         }
         // (B), scale fix 5.1: a core message another member forwarded from its origin, processed as the origin's (its
         // signature is checked as ever), once: a forwarded message is never forwarded again.

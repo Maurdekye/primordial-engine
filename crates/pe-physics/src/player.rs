@@ -481,6 +481,7 @@ impl PhysicsWorld {
         self.bodies_gen = crate::world::fresh_gen();
         self.key_added(id, body);
         self.wrote(id);
+        self.parked_add();
         Ok(())
     }
 

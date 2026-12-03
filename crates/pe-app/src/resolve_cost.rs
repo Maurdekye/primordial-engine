@@ -169,6 +169,8 @@ pub(crate) struct Scenario {
     /// `ReplicaConfig.skip_replay_roots` (E3): a replay takes no roots and leaves them to the cut's vote. On by default,
     /// as in the binary.
     pub skip_replay_roots: bool,
+    /// `ReplicaConfig.masked_jobs` (L4): the live entry log, and a re-run job's dry run.
+    pub masked_jobs: bool,
 }
 
 /// [`Scenario::replica_hook`]'s function.
@@ -239,6 +241,7 @@ impl Default for Scenario {
             replica_hook: None,
             flood: None,
             skip_replay_roots: true,
+            masked_jobs: false,
         }
     }
 }
@@ -562,11 +565,13 @@ pub(crate) fn run(s: &Scenario) -> Report {
         };
         let (workers, policy, reuse_live, skip_roots) =
             (s.workers, s.keyframes.policy(), s.reuse_live, s.skip_replay_roots);
+        let masked = s.masked_jobs;
         let replica = crate::world::ball_pit_replica_tuned(world, &members, me, RATE, clock.clone(), runner(), |c| {
             c.physics = c.physics.with_workers(workers);
             c.policy = policy;
             c.reuse_live = reuse_live;
             c.skip_replay_roots = skip_roots;
+            c.masked_jobs = masked;
         })
         .expect("a replica");
         let probe = s.probe.then(pe_replica::costs::probe);
@@ -947,10 +952,12 @@ fn l4_step0_runs() {
         vec![Track::Swat, Track::Open, Track::Open],
         vec![Track::Still; 4],
     ];
-    let modes: [(&str, Option<L4Logs>); 3] = [
+    // `masked`: L4 piece 3's live cost, the coupling log with masked jobs on (the entry log, and a job's dry input).
+    let modes: [(&str, Option<L4Logs>); 4] = [
         ("off", None),
         ("logs", Some(L4Logs { couplings: true, moves: true, rows: false })),
         ("rows", Some(L4Logs { couplings: false, moves: false, rows: true })),
+        ("masked", Some(L4Logs { couplings: true, moves: false, rows: false })),
     ];
     let mean =
         |v: &[u32]| if v.is_empty() { 0.0 } else { v.iter().map(|&x| f64::from(x)).sum::<f64>() / v.len() as f64 };
@@ -977,6 +984,7 @@ fn l4_step0_runs() {
                 let s = Scenario {
                     replica_hook: logs
                         .map(|logs| ReplicaHook(Arc::new(move |i, r| r.with_l4_logs(logs, held[i].clone())))),
+                    masked_jobs: mode == "masked",
                     ..s0.clone()
                 };
                 let r = run(&s);

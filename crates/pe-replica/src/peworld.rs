@@ -95,6 +95,8 @@ pub struct PeWorld {
     /// far. Set by [`Self::begin_recorded`] and taken by [`Self::end_recorded`]; recording stops before the apply's
     /// effects are derived, so only the entry's own reads are in it. Not state.
     recorded: Option<Vec<pe_world::Read>>,
+    /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state.
+    cut_leaves: Option<Vec<(ObjectId, Option<Hash>)>>,
 }
 
 /// The author's prediction of its own code commit (logic.md 6.2a's option (i); @coordinator-opus).
@@ -143,7 +145,8 @@ struct Prediction {
 
 impl PeWorld {
     pub fn new(world: World, domain: DomainId) -> PeWorld {
-        PeWorld { world, domain, predict: Predict::default(), shapes: BlobShapes::default(), recorded: None }
+        let shapes = BlobShapes::default();
+        PeWorld { world, domain, predict: Predict::default(), shapes, recorded: None, cut_leaves: None }
     }
 
     pub fn world(&self) -> &World {
@@ -410,6 +413,26 @@ impl WorldModel for PeWorld {
         self.pause_recording();
         self.watch(frame, entry, &done.0);
         done
+    }
+
+    fn reports_writes(&self) -> bool {
+        true
+    }
+
+    fn declared_touches(&self, entry: &SignedEntry) -> Vec<ObjectId> {
+        let e = &entry.entry;
+        if e.class != pe_seams::Class::Input {
+            return Vec::new();
+        }
+        let mut touches = pe_world::Input::decode(&e.payload).map(|i| i.named_objects()).unwrap_or_default();
+        touches.extend(self.hands().into_iter().filter(|h| h.owner == e.author).map(|h| h.hand));
+        touches.extend(self.players().into_iter().filter(|p| p.owner == e.author).map(|p| p.body));
+        // What the author's hands hold: a hand input drives them by its grip, not by contact (@world-model). Every
+        // claim of theirs, whatever its expiry: a superset, as the entry's frame isn't this state's.
+        touches.extend(self.claims().into_iter().filter(|c| c.member == e.author).map(|c| c.object));
+        touches.sort();
+        touches.dedup();
+        touches
     }
 
     fn end_frame(&mut self, frame: Frame) -> Vec<Activation> {
@@ -750,7 +773,23 @@ impl WorldModel for PeWorld {
         // The last write before a cut's root (the replica's take_root): store the leaf hash of every object written
         // since the last cut, so this root and later ones rehash only what changed (world-model.md 6.4;
         // @chunks-reviewer's Low on 5e7effd2). Roots are the same either way.
-        self.world.refresh_tree_cache();
+        self.cut_leaves = Some(self.world.refresh_tree_cache());
+    }
+
+    fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+        self.cut_leaves.take()
+    }
+
+    fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)]) -> Option<Hash> {
+        Some(self.world.root_hash_with(self.domain, leaves))
+    }
+
+    fn leaves_of(saved: &World) -> Option<Vec<(ObjectId, Hash)>> {
+        Some(saved.store().objects().iter().map(|&id| (id, saved.object_hash(id).expect("a live object"))).collect())
+    }
+
+    fn copy_objects_from(&mut self, from: &World, ids: &[ObjectId]) -> bool {
+        self.world.copy_objects_from(from, ids).is_ok()
     }
 
     fn root(&self) -> Hash {
@@ -1113,7 +1152,15 @@ fn effects(before: &World, after: &World, footprint: &Footprint, shapes: &BlobSh
     let pushes = footprint.pushes.iter().map(|p| PushFx { object: p.object, impulse: p.impulse, at: p.at }).collect();
     let throws =
         footprint.throws.iter().map(|t| ThrowFx { object: t.object, linear: t.linear, angular: t.angular }).collect();
-    Effects { changed, pushes, throws, grabs: footprint.grabs.clone() }
+    // Every record the entry wrote (L4): `touched` holds the objects its ops wrote, created and removed and the
+    // subtrees that moved with them; a `Move` writes its player's row; a stage's velocities and placements their
+    // bodies (each a `BodyState` or `Player` write the physics then makes).
+    let mut written = touched;
+    written.extend(&footprint.players);
+    written.extend(footprint.velocities.iter().map(|v| v.object));
+    written.extend(&footprint.placed);
+    let written = written.into_iter().collect();
+    Effects { changed, pushes, throws, grabs: footprint.grabs.clone(), written }
 }
 
 /// `id`'s body: itself if it has a `Body`, else its nearest ancestor with one.

@@ -195,6 +195,12 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         Ok(root)
     }
 
+    /// Its steps log their entries ([`crate::replica::LiveEntryLog`]) when its replica keeps one (masked jobs on): a
+    /// masked job's dry run compares the copy's log with the live history's.
+    pub(crate) fn log_entries(&mut self) {
+        self.r.log_entries_off_loop();
+    }
+
     /// The root of the latest cut frame this copy reached, with that frame.
     pub fn root(&self) -> Option<(Frame, Hash)> {
         self.root
@@ -234,6 +240,31 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         }
         self.acts.retain(|f, _| *f < k);
         Ok(())
+    }
+
+    /// A masked copy's own state, between frames (L4 piece 5).
+    pub(crate) fn save_masked_state(&mut self) -> Option<crate::replica::MaskedState<W::Saved>> {
+        if self.open.is_some() {
+            return None;
+        }
+        self.r.save_masked_state()
+    }
+
+    /// A masked copy's rewind to `g` ([`ReplicaImpl::rewind_masked`]): what it stepped from there on is replaced.
+    pub(crate) fn rewind_masked(
+        &mut self,
+        g: Frame,
+        state: &crate::replica::MaskedState<W::Saved>,
+        join: &std::collections::BTreeSet<ObjectId>,
+    ) -> Result<crate::replica::Rewound, &'static str> {
+        assert!(self.open.is_none(), "rewind between frames only");
+        let r = self.r.rewind_masked(g, state, join)?;
+        self.root = None;
+        if let Some(kept) = self.records.as_mut() {
+            kept.retain(|_, (r, _)| r.frame < g);
+        }
+        self.acts.retain(|f, _| *f < g);
+        Ok(r)
     }
 }
 

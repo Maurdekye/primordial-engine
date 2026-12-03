@@ -251,6 +251,9 @@ pub struct PhysicsWorld {
     pub(crate) coupling_cache: Option<std::sync::Arc<crate::coupling::CouplingState>>,
     /// Restores that seeded the coupling log afresh ([`PhysicsWorld::coupling_reseeds`]).
     pub(crate) coupling_reseeds: u64,
+    /// The bodies [`Self::remove_body`] destroyed while the proxy-move log is on, since the last `take_moves` (its
+    /// removal rows; L4's ghost lifetimes).
+    pub(crate) gone_moves: Vec<ObjectId>,
     /// Each Box3D body slot's object, for the bodies generation it was built at (the coupling snapshot's names).
     pub(crate) slot_objects: (u64, std::sync::Arc<Vec<Option<ObjectId>>>),
     /// The coupling log's snapshot and put-back costs ([`PhysicsWorld::coupling_costs`]).
@@ -269,6 +272,9 @@ pub struct PhysicsWorld {
     /// A new generation ([`fresh_gen`]) whenever a static body may have been added or removed (statics can't move):
     /// a grouped image is reassembled only onto the statics it was saved with. Local, in no image.
     pub(crate) statics_gen: u64,
+    /// Bodies added (players included) while bodies were parked, since the last park ([`Self::added_while_parked`]).
+    /// Local, in no image.
+    pub(crate) parked_adds: u64,
 }
 
 /// The source of [`PhysicsWorld::bodies_gen`]'s values: each is handed out once in the process.
@@ -524,6 +530,7 @@ impl PhysicsWorld {
             couplings: None,
             coupling_cache: None,
             coupling_reseeds: 0,
+            gone_moves: Vec::new(),
             slot_objects: (0, Default::default()),
             coupling_costs: Default::default(),
             bodies_gen: fresh_gen(),
@@ -531,6 +538,7 @@ impl PhysicsWorld {
             marks_ref: Default::default(),
             world_gen: fresh_gen(),
             statics_gen: fresh_gen(),
+            parked_adds: 0,
         })
     }
 
@@ -676,6 +684,7 @@ impl PhysicsWorld {
         if desc.kind == BodyKind::Static {
             self.statics_gen = fresh_gen();
         }
+        self.parked_add();
         Ok(())
     }
 
@@ -689,10 +698,15 @@ impl PhysicsWorld {
         self.contact_caps.remove(&id);
         self.players.remove(&id);
         self.grounds.remove(&id);
-        if body_get_type(&self.world, body) == BodyType::Static {
+        let is_static = body_get_type(&self.world, body) == BodyType::Static;
+        if is_static {
             self.statics_gen = fresh_gen();
         }
         destroy_body(&mut self.world, body);
+        // A removal row for a body the log carries boxes of (never a static's).
+        if self.world.moves.is_some() && !is_static {
+            self.gone_moves.push(id);
+        }
         // Its couplings' ends are named while it still has its object.
         self.drain_couplings();
         self.objects.remove(&body.index1);

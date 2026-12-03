@@ -5575,6 +5575,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Each final cut a run saw, by height: its frame, a digest of its heads ([`heads_digest`]) and its root.
+    type FinalCuts = BTreeMap<u64, (Frame, u64, pe_seams::Hash)>;
+
+    /// A digest of a cut's heads, to tell two runs' cuts at a height apart.
+    fn heads_digest(heads: &[pe_seams::agree::ChainHead]) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{heads:?}").hash(&mut h);
+        h.finish()
+    }
+
+    /// Two runs' roots where both finalized the same cut (frame and heads) at a height. A different cut roots different
+    /// entries, so its root may differ (two runs timed differently can cut differently), and isn't compared. `Ok`: how
+    /// many were compared; `Err`: the first height whose same cut has two roots.
+    fn same_cut_roots(a: &FinalCuts, b: &FinalCuts) -> Result<usize, u64> {
+        let mut compared = 0;
+        for (h, (frame, heads, root)) in a {
+            let Some((f, d, r)) = b.get(h) else { continue };
+            if (frame, heads) != (f, d) {
+                continue;
+            }
+            if root != r {
+                return Err(*h);
+            }
+            compared += 1;
+        }
+        Ok(compared)
+    }
+
+    /// The coalescer row's comparison: the same cut with two roots fails it; a different cut at a height, with another
+    /// root, is left out, and so is a height only one run finalized.
+    #[test]
+    fn same_cut_roots_fails_only_on_the_same_cut_with_two_roots() {
+        let (r1, r2) = (pe_seams::Hash([1; 32]), pe_seams::Hash([2; 32]));
+        let a: FinalCuts = [(3, (Frame(30), 7, r1)), (4, (Frame(42), 8, r1)), (5, (Frame(54), 9, r1))].into();
+        let same: FinalCuts = [(3, (Frame(30), 7, r1)), (4, (Frame(42), 8, r1))].into();
+        assert_eq!(same_cut_roots(&a, &same), Ok(2));
+        let other_cut: FinalCuts = [(3, (Frame(36), 7, r2)), (4, (Frame(42), 6, r2)), (5, (Frame(54), 9, r1))].into();
+        assert_eq!(same_cut_roots(&a, &other_cut), Ok(1));
+        let two_roots: FinalCuts = [(3, (Frame(30), 7, r1)), (4, (Frame(42), 8, r2))].into();
+        assert_eq!(same_cut_roots(&a, &two_roots), Err(4));
+    }
+
     /// The coalesced pose rollbacks on the friend test's 18:01Z pattern
     /// (@item:primordial-engine/friend-test-re-simulation-load-under-constant-co): two members on a 90 ms one-way link,
     /// both running the shown present 46 ms ahead (B), each moving a hand every frame. Member 0 grabs the top ball,
@@ -5592,7 +5635,7 @@ pub(crate) mod tests {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
-        type Run = (Vec<SimStats>, BTreeMap<u64, pe_seams::Hash>);
+        type Run = (Vec<SimStats>, FinalCuts);
         type Events = Arc<std::sync::Mutex<Vec<AgreeEvent>>>;
         type Member = (Sim, Arc<FrameSlot>, Puppet, Arc<crate::shown::DisplayLead>, Events);
         // `jitter`: each way's one-way delay drawn from the range (ms), links kept in order as pe-net's reliable
@@ -5633,7 +5676,10 @@ pub(crate) mod tests {
                 let feed: Arc<dyn pe_seams::HandFeed> = Arc::new(Moving(puppet.clone(), [2.0, 0.0, 0.0]));
                 let lead = Arc::new(crate::shown::DisplayLead::default());
                 let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
+                // A fixed cost a frame: the budget, and so how far each tick steps, how votes go and which cuts go
+                // final at which heights, as on an unloaded machine, whatever the load.
+                let budget = Budget::new(RATE).with_fixed_cost(Duration::from_millis(4));
+                let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
                     .with_local(me, keys.nonce(i, 0), feed)
                     .with_transport(Box::new(Port::new(me, hub.clone())), None)
                     .with_shown(lead.clone())
@@ -5646,6 +5692,8 @@ pub(crate) mod tests {
                 sims.push((sim, slot, puppet, lead, events));
             }
             let mut f = 0u64;
+            // Each final cut's frame and heads, by height, as the members see it newest after a tick.
+            let mut cuts: BTreeMap<u64, (Frame, u64)> = BTreeMap::new();
             // Each frame: both leads recorded, each hand where `at` puts it, then both ticks.
             let mut step = |sims: &mut Vec<Member>, n: u64, at: &dyn Fn(usize, u64) -> Option<([f32; 3], bool)>| {
                 for _ in 0..n {
@@ -5658,6 +5706,11 @@ pub(crate) mod tests {
                             puppet.set(p, closed);
                         }
                         s.tick(now).expect("ticked");
+                        if let Some(c) = s.final_cut() {
+                            let d = (c.at.frame, heads_digest(&c.heads));
+                            let was = cuts.insert(c.at.height, d);
+                            assert!(was.is_none_or(|w| w == d), "member {k}: the final cut at {}", c.at.height);
+                        }
                     }
                 }
             };
@@ -5694,6 +5747,10 @@ pub(crate) mod tests {
                     }
                 }
             }
+            // A final cut no tick saw newest has no heads here, and isn't compared across runs.
+            let finals: FinalCuts = (roots.iter())
+                .filter_map(|(h, root)| cuts.get(h).map(|&(frame, heads)| (*h, (frame, heads, *root))))
+                .collect();
             for (i, st) in stats.iter().enumerate() {
                 assert!(st.finalized > 30 && st.root_splits == 0, "window {window_ms} ms, member {i}: {st:?}");
                 assert_eq!(st.diverge.diverged, 0, "window {window_ms} ms, member {i}");
@@ -5725,15 +5782,13 @@ pub(crate) mod tests {
                 let read = c1.replays_compared - c1.replays_unread;
                 assert!(read >= 10, "member 0's held hand is read, beyond its grasp edges: {read} ({c1:?})");
             }
-            (stats, roots)
+            (stats, finals)
         };
-        let (off, off_roots) = run(Duration::ZERO, None);
-        let (on, on_roots) = run(crate::coalesce::WINDOW, None);
-        let shared: Vec<u64> = off_roots.keys().filter(|h| on_roots.contains_key(h)).copied().collect();
-        assert!(shared.len() > 30, "{} heights in common", shared.len());
-        for h in &shared {
-            assert_eq!(off_roots[h], on_roots[h], "the root at height {h} with the window off and on");
-        }
+        let (off, off_cuts) = run(Duration::ZERO, None);
+        let (on, on_cuts) = run(crate::coalesce::WINDOW, None);
+        let shared = same_cut_roots(&off_cuts, &on_cuts)
+            .unwrap_or_else(|h| panic!("the root at height {h} with the window off and on: the same cut, two roots"));
+        assert!(shared > 30, "{shared} final cuts in common");
         for (name, st) in [("off", &off), ("on", &on)] {
             for (i, s) in st.iter().enumerate() {
                 println!(
@@ -5752,7 +5807,7 @@ pub(crate) mod tests {
         }
         let resim = |st: &[SimStats]| st.iter().map(|s| s.phases.resimulated).sum::<u64>() as f64;
         let ratio = resim(&off) / resim(&on).max(1.0);
-        println!("re-simulated frames, window off over on: {ratio:.2}x over {} shared final heights", shared.len());
+        println!("re-simulated frames, window off over on: {ratio:.2}x over {shared} shared final cuts");
         assert!(ratio >= 1.5, "coalescing saved only {ratio:.2}x");
         // The conditions' own case (@design-reviewer's L1 on daf1e85f): member 0's close or open came while member 1's
         // poses were held, and let them go in that tick's advance. After the ratio, so a run without the coalescer
@@ -5766,14 +5821,11 @@ pub(crate) mod tests {
         let late = Some((55, 150));
         let runs = [Duration::ZERO, Duration::from_millis(34), crate::coalesce::WINDOW].map(|w| (w, run(w, late)));
         let secs = 604.0 / 60.0; // the run's frames at 60 Hz
-        for (w, (st, roots)) in &runs {
-            let shared = runs[0].1.1.keys().filter(|h| roots.contains_key(h)).count();
-            assert!(shared > 30, "window {} ms: {shared} heights in common with the window off", w.as_millis());
-            for (h, r) in roots {
-                if let Some(off) = runs[0].1.1.get(h) {
-                    assert_eq!(off, r, "window {} ms: the root at height {h}", w.as_millis());
-                }
-            }
+        for (w, (st, cuts)) in &runs {
+            let shared = same_cut_roots(&runs[0].1.1, cuts).unwrap_or_else(|h| {
+                panic!("window {} ms: the root at height {h}: the same cut, two roots", w.as_millis())
+            });
+            assert!(shared > 30, "window {} ms: {shared} final cuts in common with the window off", w.as_millis());
             for (i, s) in st.iter().enumerate() {
                 println!(
                     "late 55-150 ms, window {} ms, member {i}: {:.1} rollbacks/s, {:.0} re-simulated frames/s, \
@@ -7760,6 +7812,8 @@ pub(crate) mod tests {
         agreed_frame: u64,
         /// Its replica's re-run readings at the end (S2 v1.23 included).
         rerun: pe_seams::RerunStatus,
+        /// Its agreement's pending entries at the end of each whole second (index 0 is second 1).
+        pending: Vec<usize>,
     }
 
     /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
@@ -7823,6 +7877,7 @@ pub(crate) mod tests {
             sims.push((sim, slot, log));
         }
         let (mut still, mut agreed, mut since) = ((0, 0), None, 0);
+        let mut pending: Vec<Vec<usize>> = vec![Vec::new(); 3];
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
@@ -7836,10 +7891,16 @@ pub(crate) mod tests {
             if f - since > still.0 {
                 still = (f - since, since);
             }
+            if f % 60 == 0 {
+                for (i, (sim, _, _)) in sims.iter().enumerate() {
+                    pending[i].push(sim.agree_stats().pending_entries);
+                }
+            }
         }
         let members = sims
             .iter()
-            .map(|(sim, slot, log)| {
+            .zip(pending)
+            .map(|((sim, slot, log), pending)| {
                 let d = sim.diverge_counters().expect("pe-diverge");
                 let voids =
                     log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
@@ -7858,6 +7919,7 @@ pub(crate) mod tests {
                     voids,
                     agreed_frame,
                     rerun: sim.replica.rerun_status(),
+                    pending,
                 }
             })
             .collect();
@@ -7927,6 +7989,36 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// B2 of the 40 s dark member (v0.1.3): both members that were never dark take the returning member's backlog in
+    /// within a few seconds of each other. Member 2's link to member 1 comes back 2 s after its link to member 0, so
+    /// member 1 gets the backlog relayed by member 0 first. Within 3 s of member 0's intake (43-44 s) member 1's
+    /// agreement holds as many pending entries as member 0's, within 2 %. Red before [V]: member 1 took it at the token
+    /// rate, its queue for member 2 holding 4,328 entries at 46 s and draining until 70 s.
+    #[test]
+    #[ignore = "release only: 48 s of three ball-pit members"]
+    fn both_on_time_members_take_in_a_40_s_dark_members_backlog_within_3_s() {
+        let keep_s = pe_agree::NodeConfig::new(
+            pe_world::preset::m1_line(),
+            Vec::new(),
+            pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line: pe_world::preset::m1_line(), height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            },
+        )
+        .keep_s;
+        let seen = cliff_dark_run(keep_s, (3.0, 43.0), 2.0, 48 * 60, None).members;
+        let (m0, m1) = (&seen[0].pending, &seen[1].pending);
+        println!("pending at 42-48 s: member 0 {:?}, member 1 {:?}", &m0[41..48], &m1[41..48]);
+        // Second 46 is index 45 (3 s after member 0's intake at 43 s).
+        assert!(m0[45] > 4_000, "member 0 didn't take in member 2's backlog: {:?}", &m0[41..48]);
+        assert!(
+            m1[45] * 100 >= m0[45] * 98,
+            "member 1 hadn't taken member 2's backlog in 3 s after member 0: member 1 {} pending, member 0 {}",
+            m1[45],
+            m0[45]
+        );
     }
 
     /// The cliff row's strict form: no member but the dark one is damaged and none fails a rung. Member 1, never dark,

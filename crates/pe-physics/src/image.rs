@@ -544,6 +544,9 @@ impl PhysicsWorld {
         let log = box3d_rust::coupling::take_coupling_log(&mut self.world);
         let restored = self.restore_through_logless(image, slots);
         self.after_restore(log, restored.is_ok(), image.couplings.as_ref().filter(|_| own));
+        if restored.is_ok() {
+            self.restart_moves();
+        }
         restored
     }
 

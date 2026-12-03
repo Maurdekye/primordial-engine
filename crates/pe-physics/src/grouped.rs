@@ -466,6 +466,7 @@ then {}",
         }
         self.back_to(image);
         self.clear_events();
+        self.restart_moves();
         Ok(())
     }
 
@@ -574,6 +575,8 @@ then {}",
                 .map(|(&l, g)| (l, MarksRef { group: Arc::clone(g), step, from_restore: true }))
                 .collect(),
         );
+        // A restore of its own: the move log starts over (as restore_keyframe around it does), for any caller.
+        self.restart_moves();
         Ok(())
     }
 
@@ -688,6 +691,9 @@ then {}",
             Keyframe::Grouped(g) => g.couplings.as_ref(),
         };
         self.after_restore(log, restored.is_ok(), saved);
+        if restored.is_ok() {
+            self.restart_moves();
+        }
         restored
     }
 
@@ -747,8 +753,40 @@ then {}",
         seeds: &[ObjectId],
         whole_above: f64,
     ) -> Result<ReachRestore, PhysicsError> {
+        let (image, leasts, reach) = match self.reach_of(keyframe, seeds, whole_above)? {
+            ReachDecision::WholeKeyframe => return Ok(ReachRestore::WholeKeyframe),
+            ReachDecision::TooLarge { awake, awake_reached, reach } => {
+                return Ok(ReachRestore::TooLarge { awake, awake_reached, reach });
+            }
+            ReachDecision::Reach { leasts, reach, .. } => {
+                let Keyframe::Grouped(image) = keyframe else { unreachable!("a reach is decided on a grouped key") };
+                (image, leasts, reach)
+            }
+        };
+        let least: BTreeMap<ObjectId, ObjectId> =
+            image.groups.iter().flat_map(|(&l, g)| g.members.iter().map(move |&m| (m, l))).collect();
+        let (awake, awake_reached) = reach_shares(image, &leasts);
+        let groups: Vec<&BodyGroup> = leasts.iter().map(|l| &image.groups[l].group).collect();
+        let gone: Vec<ObjectId> =
+            reach.iter().copied().filter(|m| !least.contains_key(m) && self.bodies.contains_key(m)).collect();
+        self.put_groups_back(&groups, &gone, image)?;
+        let mut members: Vec<ObjectId> = leasts.iter().flat_map(|l| image.groups[l].members.iter().copied()).collect();
+        members.sort();
+        Ok(ReachRestore::Restored { members, gone, awake, awake_reached })
+    }
+
+    /// [`Self::restore_reach`]'s decision, changing nothing (L4's dry run, and its seeds' comparison): whole for a
+    /// whole keyframe; else the reach of `seeds` closed to a fixpoint over K's groups and this world's couplings, too
+    /// large past `whole_above` of K's awake bodies, or the groups of K it takes (by least member) and the closed
+    /// reach's bodies.
+    pub fn reach_of(
+        &self,
+        keyframe: &Keyframe,
+        seeds: &[ObjectId],
+        whole_above: f64,
+    ) -> Result<ReachDecision, PhysicsError> {
         self.usable()?;
-        let Keyframe::Grouped(image) = keyframe else { return Ok(ReachRestore::WholeKeyframe) };
+        let Keyframe::Grouped(image) = keyframe else { return Ok(ReachDecision::WholeKeyframe) };
         let least: BTreeMap<ObjectId, ObjectId> =
             image.groups.iter().flat_map(|(&l, g)| g.members.iter().map(move |&m| (m, l))).collect();
         let mut reach: BTreeSet<ObjectId> = seeds.iter().copied().collect();
@@ -768,20 +806,28 @@ then {}",
                 break;
             }
         }
-        let awake: usize = image.groups.values().filter(|g| !g.asleep).map(|g| g.members.len()).sum();
-        let awake_reached: usize =
-            leasts.iter().map(|l| &image.groups[l]).filter(|g| !g.asleep).map(|g| g.members.len()).sum();
+        let (awake, awake_reached) = reach_shares(image, &leasts);
         if awake_reached as f64 > whole_above * awake as f64 {
-            return Ok(ReachRestore::TooLarge { awake, awake_reached, reach: reach.len() });
+            return Ok(ReachDecision::TooLarge { awake, awake_reached, reach: reach.len() });
         }
-        let groups: Vec<&BodyGroup> = leasts.iter().map(|l| &image.groups[l].group).collect();
-        let gone: Vec<ObjectId> =
-            reach.iter().copied().filter(|m| !least.contains_key(m) && self.bodies.contains_key(m)).collect();
-        self.put_groups_back(&groups, &gone, image)?;
-        let mut members: Vec<ObjectId> = leasts.iter().flat_map(|l| image.groups[l].members.iter().copied()).collect();
-        members.sort();
-        Ok(ReachRestore::Restored { members, gone, awake, awake_reached })
+        Ok(ReachDecision::Reach { leasts, reach, awake, awake_reached })
     }
+}
+
+/// K's awake bodies (members of groups not asleep at K) and those of the groups `leasts` names.
+fn reach_shares(image: &GroupedImage, leasts: &BTreeSet<ObjectId>) -> (usize, usize) {
+    let awake = image.groups.values().filter(|g| !g.asleep).map(|g| g.members.len()).sum();
+    let awake_reached = leasts.iter().map(|l| &image.groups[l]).filter(|g| !g.asleep).map(|g| g.members.len()).sum();
+    (awake, awake_reached)
+}
+
+/// [`PhysicsWorld::reach_of`]'s decision: as [`ReachRestore`], with nothing changed; a reach names K's groups it takes
+/// by least member, and its closed bodies (some K may not have).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReachDecision {
+    WholeKeyframe,
+    TooLarge { awake: usize, awake_reached: usize, reach: usize },
+    Reach { leasts: BTreeSet<ObjectId>, reach: BTreeSet<ObjectId>, awake: usize, awake_reached: usize },
 }
 
 /// What [`PhysicsWorld::restore_reach`] did. `awake` is K's awake bodies (members of groups not asleep at K),
@@ -806,11 +852,30 @@ pub enum Keyframe {
 }
 
 impl Keyframe {
+    /// Each non-static shape's box in the broad-phase tree when saved, by (object, place on its body) in that order
+    /// (L4 piece 5's ghosts at K: where the replaced history's pair test saw a parked body's shapes then; the
+    /// proxy-move log's boxes). `None` for a whole keyframe.
+    pub fn shape_tree_boxes(&self) -> Option<Vec<(ObjectId, u32, crate::Bounds)>> {
+        let Keyframe::Grouped(g) = self else { return None };
+        let mut boxes: Vec<_> = g.groups.values().flat_map(|s| s.group.shape_tree_boxes()).collect();
+        boxes.sort_by_key(|&(id, place, _)| (id, place));
+        Some(boxes)
+    }
+
     /// The world's `step_index` when it was saved.
     pub fn step(&self) -> u64 {
         match self {
             Keyframe::Grouped(g) => g.step,
             Keyframe::Whole { step, .. } => *step,
+        }
+    }
+
+    /// The world's static bodies' generation when it was saved: a restore of part of it ([`PhysicsWorld::restore_groups`],
+    /// L4's in-place restore) into a world under another generation would mix statics (L4 refuses it).
+    pub fn statics_gen(&self) -> u64 {
+        match self {
+            Keyframe::Grouped(g) => g.statics_gen,
+            Keyframe::Whole { image, .. } => image.statics_gen(),
         }
     }
 

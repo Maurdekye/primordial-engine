@@ -74,6 +74,14 @@ pub trait Job: Send {
     fn take_missed(&mut self) -> Option<Frame> {
         None
     }
+    /// The job's dry run's report, once decided (L4 piece 3; [`crate::l4dry`]).
+    fn take_dry(&mut self) -> Option<crate::l4dry::DryReport> {
+        None
+    }
+    /// A masked job's report, once its chase ended (handed over at P0, or went whole) (L4 piece 4).
+    fn take_masked(&mut self) -> Option<MaskReport> {
+        None
+    }
     /// Park at the first cut-grid frame within `within` frames of the present and hand over a [`Swap`] (P4); `None`,
     /// never (P3's job, which runs to the present).
     fn set_swap_within(&mut self, within: Option<u64>);
@@ -93,6 +101,17 @@ pub trait Job: Send {
     /// reached it). `None` from a job that can't say: the replica then only waits, uncounted.
     fn parked_swap(&self) -> Option<Frame> {
         None
+    }
+    /// The swap, if one is parked at or below `max` (the live frame); one parked above it stays parked (A1). A threaded
+    /// job reads the parked frame and takes the swap under one outbox lock, so a swap its thread publishes above the
+    /// live line after the replica's frame check is never taken there (it was `Stale`, and the job restarted from the
+    /// lowest late entry). This default reads [`Job::parked_swap`], then takes, in two calls: a job whose swap is
+    /// published from another thread must override it to check and take at once, and a wrapper must forward it.
+    fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
+        if self.parked_swap().is_some_and(|t| t > max) {
+            return None;
+        }
+        self.take_swap()
     }
     /// B1: keep the newest of its own states at or below `pin` whatever the window, so the swap hands it over as the
     /// next follow-up's base; `None` pins nothing. Ignored by a job that can't.
@@ -127,6 +146,8 @@ struct Outbox {
     missed: Option<Frame>,
     failed: bool,
     swap: Option<Box<dyn std::any::Any + Send>>,
+    dry: Option<crate::l4dry::DryReport>,
+    masked: Option<MaskReport>,
 }
 
 #[derive(Default)]
@@ -231,6 +252,12 @@ fn run(mut job: Box<dyn Job>, shared: &Shared) {
             if let Some(s) = job.take_swap() {
                 out.swap = Some(s);
             }
+            if let Some(d) = job.take_dry() {
+                out.dry = Some(d);
+            }
+            if let Some(m) = job.take_masked() {
+                out.masked = Some(m);
+            }
             if let Some(g) = missed {
                 out.missed = Some(out.missed.map_or(g, |m| m.min(g)));
             }
@@ -294,6 +321,12 @@ impl Job for ThreadedJob {
     fn take_missed(&mut self) -> Option<Frame> {
         self.outbox().missed.take()
     }
+    fn take_dry(&mut self) -> Option<crate::l4dry::DryReport> {
+        self.outbox().dry.take()
+    }
+    fn take_masked(&mut self) -> Option<MaskReport> {
+        self.outbox().masked.take()
+    }
     fn set_swap_within(&mut self, within: Option<u64>) {
         self.inbox().swap_within = Some(within);
     }
@@ -306,6 +339,14 @@ impl Job for ThreadedJob {
     fn parked_swap(&self) -> Option<Frame> {
         let out = self.outbox();
         out.swap.is_some().then_some(out.frame)
+    }
+    fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
+        // One lock: the thread publishes a swap with its frame under it.
+        let mut out = self.outbox();
+        if out.frame > max {
+            return None;
+        }
+        out.swap.take()
     }
     fn pin(&mut self, pin: Option<Frame>) {
         self.inbox().pin = Some(pin);
@@ -364,6 +405,64 @@ where
     fn pin(&mut self, pin: Option<Frame>) {
         self.pin = pin;
     }
+    fn take_dry(&mut self) -> Option<crate::l4dry::DryReport> {
+        self.dry.as_mut().and_then(crate::l4dry::Dry::take)
+    }
+    fn take_masked(&mut self) -> Option<MaskReport> {
+        // Past a clean handover the check's whole copy still steps beside the copy, comparing physics logs (F3 (ii)):
+        // the report waits for the swap or the present.
+        let comparing = !self.masked
+            && self.twin.is_some()
+            && self.swap.is_none()
+            && !self.swap_taken
+            && self.copy.frame() < self.present;
+        if comparing {
+            return None;
+        }
+        self.mask_report.take()
+    }
+}
+
+/// What a masked job's chase did (L4 piece 4): handed over at P0, or went whole at a violation, and, with
+/// [`crate::ReplicaConfig::masked_check`], how its roots and P0 state compared with a whole copy beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskReport {
+    pub base: Frame,
+    /// The chase's end ([`crate::replica::MaskedEnd`]), or `None` for a violation before P0.
+    pub end: Option<crate::replica::MaskedEnd>,
+    pub violation: Option<(crate::l4mask::Violation, Frame)>,
+    /// Cut roots compared with the whole copy's, and those that differed (the first one's frame). A cut re-stepped
+    /// after a rewind is compared again, and counted again.
+    pub compared: u64,
+    pub mismatches: u64,
+    pub first_mismatch: Option<Frame>,
+    /// At P0: whether the copy's world root and physics hash equal the whole copy's (`None`: not compared).
+    pub p0_equal: Option<bool>,
+    /// Why the job didn't chase masked at all (it ran whole from the start), with masked jobs on.
+    pub refused: Option<&'static str>,
+    /// The first differing root's diagnostic (which part differs).
+    pub first_diff: Option<String>,
+    /// The seeds the state at K added, by digest and by leaf ([`crate::l4mask::k_seeds`]): 0 while every masked base
+    /// is the live history's state at K, so any other count is a finding.
+    pub digest_seeds: usize,
+    pub leaf_seeds: usize,
+    /// With the check on, the first frame whose physics log (crate::physlog) differs from the whole copy's, from K
+    /// and on past the P0 handover (@engine-architect's F3 (ii)): while a masked copy's log may differ, the swap
+    /// takes none from it.
+    pub first_phys_diff: Option<Frame>,
+    /// Its diagnostic: what only the copy logged there, and what only the whole copy did.
+    pub first_phys_detail: Option<String>,
+    /// Piece 5: each join's frame j, the frame g it rewound to, and the bodies it reached anew (0 for whole from g).
+    pub joins: Vec<(Frame, Frame, usize)>,
+    /// The frame the job went whole from after a join whose reach the restore wouldn't take masked.
+    pub whole_from: Option<Frame>,
+    /// Frames stepped again by rewinds.
+    pub restepped: u64,
+    /// The ring's tail keyframes the change dropped that the job was handed as rewind points
+    /// ([`crate::ReplicaConfig::masked_tail_keys`]), and their bytes as the ring counts them.
+    pub tail_keys: (usize, usize),
+    /// Rewinds that ended the check's comparison: its whole copy kept no state at g.
+    pub twin_lost: u64,
 }
 
 /// What the replica's re-runs did, for test 8's report (P3).
@@ -403,6 +502,16 @@ pub struct RerunCounts {
     /// (v0.1.3's base rule, the design note's 4): rung 2 imports instead. Counted apart from rung 2's other causes, so
     /// trials show how often a kept cut below `Cv` would have served (@engine-architect).
     pub rung1_no_base: u64,
+    /// Each started job's base (L4 design 1.6): a kept final cut with its grouped image, one without (a whole base on
+    /// its transfer), a swapped-in copy's state, a derived state, the first state, or a ring keyframe.
+    pub base_kept_grouped: u64,
+    pub base_kept_whole: u64,
+    pub base_swapped: u64,
+    pub base_derived: u64,
+    pub base_first: u64,
+    pub base_ring: u64,
+    /// A started job whose base `base_kind` couldn't name: never expected (a debug assertion), counted so a hole shows.
+    pub base_unknown: u64,
     /// Runs of covered cuts stranded at C1 or C2 sent to rung 2 (P4's backstop, [`crate::replica::STRANDED_RUN`]):
     /// cuts whose set can't match the swap's line, with nothing running that could change that, and no covered cut
     /// rooting between them. Nonzero is a bug.
@@ -457,6 +566,13 @@ pub struct Swap<S> {
     /// physics registry, which those images are written against: the follow-up's bases.
     pub(crate) states: Vec<(Frame, S, Arc<WorldImage>, Vector)>,
     pub(crate) registry: pe_physics::RegistrySnapshot,
+    /// With masked jobs on, the copy's entry log below T: the history it re-stepped, which replaces the live log's
+    /// there (L4's seeds read the replaced history exactly, @engine-architect's C1).
+    pub(crate) entry_log: Option<crate::replica::LiveEntryLog>,
+    /// Its root log up to T, T's root included (crate::rootlog), under the same rule.
+    pub(crate) root_log: Option<crate::rootlog::RootLog>,
+    /// The copy's physics log below T, which replaces the live one there (L4 piece 5, as the entry log).
+    pub(crate) phys_log: Option<crate::physlog::PhysLog>,
 }
 
 impl<S> Swap<S> {
@@ -487,6 +603,9 @@ impl<S> Swap<S> {
 }
 
 /// A state the copy kept as it passed a policy frame: a base for its own restarts.
+/// A masked copy's state kept at a frame, and the check's whole copy's state there (piece 5).
+type KeptMasked<S> = (crate::replica::MaskedState<S>, Option<CopyState<S>>);
+
 struct CopyState<S> {
     world: S,
     image: Arc<WorldImage>,
@@ -529,6 +648,20 @@ pub struct RerunJob<W: WorldModel + Clone> {
     pub restarts: u64,
     /// Frames stepped in all, restarts included.
     pub frames: u64,
+    /// L4 piece 3's dry run ([`crate::l4dry`]), with masked jobs on.
+    dry: Option<crate::l4dry::Dry>,
+    /// L4 piece 4: while the copy chases masked, the whole copy to rebuild at a violation, the whole copy stepping
+    /// beside it in a check, and the report so far.
+    whole: Option<Box<dyn FnOnce() -> Option<OffLoop<W>> + Send>>,
+    twin: Option<OffLoop<W>>,
+    masked: bool,
+    /// The copy chased masked at some point: its physics log isn't a whole re-step's, so its swap hands none (F3 (i)).
+    chased_masked: bool,
+    /// Piece 5: the masked copy's own states at the handed grouped ring-key frames (K first), each with the check's
+    /// whole copy's state there.
+    mstates: BTreeMap<Frame, KeptMasked<W::Saved>>,
+    mask: Option<MaskReport>,
+    mask_report: Option<MaskReport>,
 }
 
 impl<W: WorldModel + Clone> RerunJob<W> {
@@ -555,9 +688,123 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             unmatched: 0,
             restarts: 0,
             frames: 0,
+            dry: None,
+            whole: None,
+            twin: None,
+            masked: false,
+            chased_masked: false,
+            mstates: BTreeMap::new(),
+            mask: None,
+            mask_report: None,
         };
         job.keep_state();
         job
+    }
+
+    /// The dry run handed at its start (L4 piece 3), begun on the copy at its base.
+    pub(crate) fn with_dry(mut self, input: Option<crate::l4dry::DryIn>) -> Self {
+        self.dry = input.map(|i| crate::l4dry::Dry::start(i, self.copy.replica().physics()));
+        self
+    }
+
+    /// [`Self::with_dry`] begun on `base`, the base's physics at K (a masked copy's own is parked at P0).
+    pub(crate) fn with_dry_on(mut self, input: Option<crate::l4dry::DryIn>, base: &pe_physics::PhysicsWorld) -> Self {
+        self.dry = input.map(|i| crate::l4dry::Dry::start(i, base));
+        self
+    }
+
+    /// A masked chase (L4 piece 4): the copy chases K..P0 masked; `whole` builds the whole copy at its base, which
+    /// takes over at a violation; `twin`, a whole copy stepping beside it, compares every root and P0's state;
+    /// `k_seeds` counts the seeds the state at K added, by digest and by leaf.
+    pub(crate) fn with_mask(
+        mut self,
+        whole: Box<dyn FnOnce() -> Option<OffLoop<W>> + Send>,
+        twin: Option<OffLoop<W>>,
+        k_seeds: (usize, usize),
+        tail_keys: (usize, usize),
+    ) -> Self {
+        let base = self.copy.frame();
+        self.whole = Some(whole);
+        self.twin = twin;
+        self.masked = true;
+        self.chased_masked = true;
+        self.mask = Some(MaskReport {
+            base,
+            end: None,
+            violation: None,
+            compared: 0,
+            mismatches: 0,
+            first_mismatch: None,
+            p0_equal: None,
+            refused: None,
+            first_diff: None,
+            digest_seeds: k_seeds.0,
+            leaf_seeds: k_seeds.1,
+            first_phys_diff: None,
+            first_phys_detail: None,
+            joins: Vec::new(),
+            whole_from: None,
+            restepped: 0,
+            tail_keys,
+            twin_lost: 0,
+        });
+        self.keep_masked_state();
+        self
+    }
+
+    /// With masked jobs on, a job that runs whole from the start: why (reported once, as a [`MaskReport`]).
+    pub(crate) fn with_mask_refused(mut self, base: Frame, why: Option<&'static str>) -> Self {
+        self.mask_report = why.map(|why| MaskReport {
+            base,
+            end: None,
+            violation: None,
+            compared: 0,
+            mismatches: 0,
+            first_mismatch: None,
+            p0_equal: None,
+            refused: Some(why),
+            first_diff: None,
+            digest_seeds: 0,
+            leaf_seeds: 0,
+            first_phys_diff: None,
+            first_phys_detail: None,
+            joins: Vec::new(),
+            whole_from: None,
+            restepped: 0,
+            tail_keys: (0, 0),
+            twin_lost: 0,
+        });
+        self
+    }
+
+    /// The masked chase ends: `violation` sends the job whole from its base, the roots it passed below the
+    /// violation's frame standing (they were taken before it).
+    fn end_mask(&mut self, violation: Option<(crate::l4mask::Violation, Frame)>) -> Result<(), OffLoopError> {
+        self.masked = false;
+        let mut report = self.mask.take();
+        if let Some(r) = report.as_mut() {
+            r.violation = violation;
+            r.end = self.copy.replica().masked_end();
+        }
+        self.mask_report = report;
+        // The kept masked states are done with (@neon-reviewer's L5).
+        self.mstates.clear();
+        // A clean handover keeps the check's whole copy stepping beside it, comparing physics logs (F3 (ii)), and keeps
+        // the unparked copy's state here: the masked chase kept none (a parked copy can't save a whole image), so a
+        // feed below the copy's frame restarts from it rather than missing.
+        let Some((_, at)) = violation else {
+            self.keep_state();
+            return Ok(());
+        };
+        self.twin = None;
+        let whole = self.whole.take().and_then(|build| build()).ok_or(OffLoopError::NotStepped(at))?;
+        self.copy = whole;
+        self.copy.keep_records();
+        self.passed.retain(|f, _| *f <= at);
+        self.states.clear();
+        self.restarts += 1;
+        self.keep_state();
+        Ok(())
     }
 
     /// The frame the copy steps next.
@@ -588,6 +835,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.entries.insert(frame, set);
         if frame >= self.copy.frame() || !changed {
             return Ok(Fed::Queued);
+        }
+        if self.masked {
+            // L4 piece 4: no rewind in a masked chase yet (piece 6); the job goes whole from its base.
+            self.end_mask(Some((crate::l4mask::Violation::FedBelow, frame)))?;
+            return Ok(Fed::Restarted(self.copy.frame()));
         }
         match self.states.range(..=frame).next_back().map(|(k, _)| *k) {
             Some(k) => {
@@ -654,11 +906,64 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             let Some(set) = self.entries.get(&f) else { break };
             for e in apply_order(set.iter(), W::phase) {
                 self.copy.apply(e)?;
+                if let Some(t) = self.twin.as_mut() {
+                    t.apply(e)?;
+                }
             }
             let root = self.copy.end_frame()?;
             stepped += 1;
             self.frames += 1;
+            if !self.masked
+                && let Some(t) = self.twin.as_mut()
+            {
+                // Past the P0 handover: the whole copy steps on beside it for the physics-log comparison.
+                t.end_frame()?;
+                Self::compare_phys(self.copy.replica(), t.replica(), f, self.mask_report.as_mut());
+            }
+            if self.masked {
+                // Piece 5: a join at or before any violation rewinds (the frames from g on are stepped again).
+                let violation = self.copy.replica().masked_violation();
+                if let Some((j, joined)) = self.copy.replica().masked_join()
+                    && violation.is_none_or(|(_, at)| at >= j)
+                {
+                    self.rewind(j, &joined, f)?;
+                    continue;
+                }
+                if let Some(v) = violation {
+                    self.end_mask(Some(v))?;
+                    continue;
+                }
+                if let Some(t) = self.twin.as_mut() {
+                    let whole = t.end_frame()?;
+                    Self::compare_phys(self.copy.replica(), t.replica(), f, self.mask.as_mut());
+                    if let (Some(r), Some(m)) = (root, self.mask.as_mut()) {
+                        m.compared += 1;
+                        if whole != Some(r) {
+                            m.mismatches += 1;
+                            if m.first_mismatch.is_none() {
+                                m.first_diff = Some(self.copy.replica().masked_diff(t.replica()));
+                            }
+                            m.first_mismatch = m.first_mismatch.or(Some(f));
+                        }
+                    }
+                }
+                if self.copy.replica().masked_end().is_some() {
+                    if let (Some(t), Some(m)) = (self.twin.as_ref(), self.mask.as_mut()) {
+                        let (a, b) = (self.copy.replica(), t.replica());
+                        let physics = a.physics().physics_hash().ok().zip(b.physics().physics_hash().ok());
+                        m.p0_equal = Some(a.world().root() == b.world().root() && physics.is_some_and(|(x, y)| x == y));
+                    }
+                    let end = self.copy.replica().masked_end().and_then(|e| e.violation.map(|v| (v, e.at)));
+                    self.end_mask(end)?;
+                    if end.is_some() {
+                        continue;
+                    }
+                }
+            }
             let at = self.copy.frame();
+            if self.masked {
+                self.keep_masked_state();
+            }
             if let Some(root) = root {
                 self.passed(at, root);
                 let near = self.swap_within.is_some_and(|w| self.present.0.saturating_sub(at.0) <= w);
@@ -672,6 +977,9 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             }
         }
         let frame = self.copy.frame();
+        if let Some(d) = self.dry.as_mut() {
+            d.reached(frame, self.copy.replica().entry_log());
+        }
         let parked = frame >= self.present || self.swap.is_some() || self.swap_taken;
         Ok(Report { frame, stepped, parked })
     }
@@ -686,7 +994,26 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let states =
             (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
         let registry = self.copy.replica().physics().registry_snapshot();
-        Some(Swap { frame: at, world, transfer, vector, root, passed, records, acts, states, registry })
+        let entry_log = self.copy.replica().entry_log().map(|l| l.slice(Frame(0), at));
+        let root_log = self.copy.replica().root_log().map(|l| l.slice(Frame(0), Frame(at.0 + 1)));
+        // F3 (i): a copy that chased masked may have logged other couplings than a whole re-step (its restores put
+        // back no coupling state), so it hands none; the live logs' coverage then rises to T.
+        let phys_log = self.copy.replica().phys_log().filter(|_| !self.chased_masked).map(|l| l.slice(Frame(0), at));
+        Some(Swap {
+            frame: at,
+            world,
+            transfer,
+            vector,
+            root,
+            passed,
+            records,
+            acts,
+            states,
+            registry,
+            entry_log,
+            root_log,
+            phys_log,
+        })
     }
 
     /// Park at the first cut-grid frame within `within` frames of the present (P4).
@@ -742,8 +1069,114 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         }
     }
 
+    /// Piece 5: the masked copy's state at its frame, when the job was handed a grouped ring key there (F1).
+    fn keep_masked_state(&mut self) {
+        let at = self.copy.frame();
+        if self.mstates.contains_key(&at) {
+            return;
+        }
+        if !self.copy.replica().masked_key_at(at) {
+            return;
+        }
+        let Some(state) = self.copy.save_masked_state() else { return };
+        let twin = self.twin.as_mut().and_then(|t| {
+            let (world, image) = t.save_state()?;
+            Some(CopyState { world, image: Arc::new(image), vector: t.replica().vector().clone() })
+        });
+        self.mstates.insert(at, (state, twin));
+    }
+
+    /// Piece 5: a join of `joined` at `j`, found stepping `f`: rewind to the newest kept masked state at or below `j`
+    /// (K at worst), reach the joined bodies there, and step again (masked, or whole from g when the restore won't
+    /// take the reach masked). A refusal (a straddle: a missed join) sends the job whole from its base.
+    ///
+    /// Frames (@engine-architect): a kept state or ring key at `g` is the state entering step `g`, and a physics-log
+    /// row at `j` is what step `j` did, so a coupling logged at `j` began inside step `j` and the state at `j` doesn't
+    /// hold it. Hence `g <= j`, `g == j` included: the joined bodies are reached at `j` before the step that couples
+    /// them.
+    fn rewind(
+        &mut self,
+        j: Frame,
+        joined: &std::collections::BTreeSet<pe_core::ids::ObjectId>,
+        f: Frame,
+    ) -> Result<(), OffLoopError> {
+        // The check's whole copy applied frame `f`'s entries beside the masked copy, which found the join stepping
+        // `f`: it finishes the frame (a restore is between frames only), and is then taken back to g with the copy.
+        if let Some(t) = self.twin.as_mut() {
+            t.end_frame()?;
+        }
+        let Some((&g, _)) = self.mstates.range(..=j).next_back() else {
+            return self.end_mask(Some((crate::l4mask::Violation::Refused, j)));
+        };
+        let (state, twin) = self.mstates.remove(&g).expect("found");
+        let rewound = match self.copy.rewind_masked(g, &state, joined) {
+            Ok(rewound) => rewound,
+            Err(why) => {
+                // Only a straddle is a missed join (a bug to report); the rest say what refused (L2).
+                use crate::l4mask::Violation;
+                let v = match why {
+                    "straddle" => Violation::Straddle,
+                    "no_grouped_key" => Violation::RewindNoKey,
+                    "join_unreached" => Violation::JoinUnreached,
+                    _ => Violation::Refused,
+                };
+                return self.end_mask(Some((v, j)));
+            }
+        };
+        if let (Some(t), Some(s)) = (self.twin.as_mut(), twin.as_ref()) {
+            t.restore_state(g, &s.world, &s.image, &s.vector)?;
+        } else if self.twin.take().is_some() {
+            // The check's whole copy kept no state at g: its comparison ends here, counted (L5).
+            self.mask.as_mut().expect("masked").twin_lost += 1;
+        }
+        self.mstates.retain(|k, _| *k < g);
+        self.passed.retain(|k, _| *k <= g);
+        let m = self.mask.as_mut().expect("masked");
+        m.restepped += f.0 + 1 - g.0;
+        match rewound {
+            crate::replica::Rewound::Masked(n) => {
+                m.joins.push((j, g, n));
+                drop((state, twin));
+                // The grown state at g is kept (the copy is there now), for a later join.
+                self.keep_masked_state();
+            }
+            crate::replica::Rewound::Whole => {
+                m.joins.push((j, g, 0));
+                m.whole_from = Some(g);
+                self.end_mask(None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The check's comparison of the copy's physics log at `f` with the whole copy's (F3 (ii)): the first frame that
+    /// differs goes in the report.
+    fn compare_phys(
+        copy: &crate::ReplicaImpl<W>,
+        twin: &crate::ReplicaImpl<W>,
+        f: Frame,
+        report: Option<&mut MaskReport>,
+    ) {
+        let Some(r) = report.filter(|r| r.first_phys_diff.is_none()) else { return };
+        let (a, b) = (copy.phys_log().map(|l| l.at(f)), twin.phys_log().map(|l| l.at(f)));
+        if a != b {
+            r.first_phys_diff = Some(f);
+            let empty = crate::physlog::PhysFrame::default();
+            let (a, b) = (a.flatten().unwrap_or(&empty), b.flatten().unwrap_or(&empty));
+            let only = |x: &crate::physlog::PhysFrame, y: &crate::physlog::PhysFrame| {
+                let links: Vec<_> = x.links.iter().filter(|l| !y.links.contains(l)).collect();
+                let moves: Vec<_> =
+                    x.moves.iter().filter(|m| !y.moves.contains(m)).map(|m| (m.object, m.place)).collect();
+                format!("links {links:?} moves {moves:?}")
+            };
+            r.first_phys_detail = Some(format!("copy only: {}; whole only: {}", only(a, b), only(b, a)));
+        }
+    }
+
     /// Back to the copy's own state kept at `k`: what it stepped from there on is replaced.
     fn restart_at(&mut self, k: Frame) -> Result<(), OffLoopError> {
+        // The check's whole copy doesn't go back with it: its comparison ends here.
+        self.twin = None;
         let state = self.states.get(&k).expect("a kept state");
         self.copy.restore_state(k, &state.world, &state.image, &state.vector)?;
         self.states.retain(|f, _| *f <= k);

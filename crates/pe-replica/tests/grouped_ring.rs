@@ -146,7 +146,12 @@ type Finals = Vec<(u64, Option<bool>, bool, Option<bool>)>;
 /// is owed. The ring keeps a keyframe every 8 frames and thins fast (one young spacing), so a keyframe the vote
 /// settles is gone before its cut goes final. Each 8th frame's cut is voted `VOTE_BEHIND` frames later and goes final
 /// `FINAL_BEHIND` frames later, except the first kept-due one at or above `skip_from`, which never goes final.
-fn kept_pit(balls: usize, to: u64, skip_from: Option<u64>) -> (ReplicaImpl<PeWorld>, Finals, Option<u64>) {
+fn kept_pit(
+    balls: usize,
+    to: u64,
+    skip_from: Option<u64>,
+    max_bytes: usize,
+) -> (ReplicaImpl<PeWorld>, Finals, Option<u64>) {
     let keys = keys();
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, balls);
     world.set_member(keys.key(0), perm::EDIT);
@@ -155,7 +160,7 @@ fn kept_pit(balls: usize, to: u64, skip_from: Option<u64>) -> (ReplicaImpl<PeWor
     let mut b = EntryBuilder::new(&keys, 1);
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
     config.cut_every = K;
-    config.kept = KeptPolicy { every: KEPT_EVERY, window: 10_000, max_bytes: usize::MAX };
+    config.kept = KeptPolicy { every: KEPT_EVERY, window: 10_000, max_bytes };
     config.policy = pe_replica::ring::Policy { spacing: K, dense: 1 };
     let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
     let (mut s, mut known, mut finals) = (Source::default(), Vec::new(), Vec::new());
@@ -206,18 +211,35 @@ fn kept_pit(balls: usize, to: u64, skip_from: Option<u64>) -> (ReplicaImpl<PeWor
 /// kept cuts keep a whole snapshot (`kept_key_unheld` counts them).
 #[test]
 fn a_kept_cut_rooted_by_a_vote_keeps_the_live_grouped_keyframe() {
-    let (live, finals, _) = kept_pit(12, 640, None);
+    let (live, finals, _) = kept_pit(12, 640, None, usize::MAX);
     let kept: Vec<_> = finals.iter().filter(|(f, _, k, v)| *f > 380 && *k && *v == Some(true)).collect();
     assert!(kept.len() >= 2, "kept cuts after the pokes began, grouped at the vote: {finals:?}");
     assert!(kept.iter().all(|(_, g, ..)| *g == Some(true)), "a kept cut kept a whole snapshot: {kept:?}");
     assert_eq!(live.kept_key_unheld(), 0);
+    // Piece 2 (L4 design 1.6): each of them keeps that grouped keyframe as its image, beside its transfer.
+    for (f, ..) in &kept {
+        assert_eq!(live.kept_image_grouped(Frame(*f)), Some(true), "the kept cut at {f} keeps its image");
+    }
+    assert_eq!(live.kept_images_dropped(), 0);
+}
+
+/// Piece 2: a kept cut's image is optional. Under a byte cap the images go first, never a cut for its image: with a
+/// cap below one transfer every image is dropped and counted, and the newest kept cut stays, a whole base on its
+/// transfer.
+#[test]
+fn the_byte_cap_drops_kept_images_before_kept_cuts() {
+    let (live, finals, _) = kept_pit(12, 640, None, 1);
+    let kept = live.kept_cuts();
+    assert!(!kept.is_empty(), "the newest kept cut stays: {finals:?}");
+    assert!(kept.iter().all(|&f| live.kept_image_grouped(f) == Some(false)), "no image under the cap");
+    assert!(live.kept_images_dropped() > 0, "the images were dropped and counted");
 }
 
 /// The control: the first kept-due cut after the pokes begin never goes final; the later kept cuts, voted while it was
 /// due, keep their grouped keyframes too.
 #[test]
 fn a_later_kept_cut_after_an_unfinalized_due_one_keeps_its_grouped_keyframe() {
-    let (live, finals, skipped) = kept_pit(12, 640, Some(440));
+    let (live, finals, skipped) = kept_pit(12, 640, Some(440), usize::MAX);
     let skipped = skipped.expect("a due cut skipped");
     let later: Vec<_> = finals.iter().filter(|(f, _, k, v)| *f > skipped && *k && *v == Some(true)).collect();
     assert!(!later.is_empty(), "a later kept cut grouped at the vote: {finals:?}");

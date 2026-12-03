@@ -698,9 +698,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     frame, and the swap waits only while T is above the live frame (or a replay runs, which a rung-1 replay ends by
     cancelling the job). Only a threaded job's swap published between two advances can be passed in that gap; it is
     stale as before A1, and A1 doesn't lengthen that gap. The waits are counted (S2 v1.23's `RerunStatus::parked_waits`, and `parked_wait_max`, the longest in
-    live present frames, the running one included); pe-app's cliff rows print them and the 4 ms row bounds them. A
-    threaded job's swap published between the check against the live frame and its take can still be taken above the
-    live line and answered stale [I, @neon-reviewer: a narrow window, recovered by a new job]. Tests [V]:
+    live present frames, the running one included); pe-app's cliff rows print them and the 4 ms row bounds them. The
+    take checks the swap's frame against the live frame again (`Job::take_swap_at_or_below`): a threaded job's thread
+    can publish a swap above the live line after the check, and the threaded job checks and takes under its outbox
+    lock, so that swap stays parked (@neon-reviewer's Low 3; before, it was taken, answered stale, and the job
+    restarted from the lowest late entry). Tests [V]:
     `restore.rs`'s `a_swap_parked_above_the_live_line_is_not_installed_while_the_line_stays_below_it` (the control:
     further changes below the floor keep the live line below T; red on main: installed stale, a second job) and
     `a_swap_parked_above_a_rolled_back_live_line_is_installed_once_the_line_reaches_it` (red on main: two jobs, one
@@ -1474,7 +1476,14 @@ harness, without scripts [V `crates/pe-replica/src/mock.rs`].
     (`ThrowFx`, world-model.md 8.1); and the objects a grab began holding (`grabs`), for the author's check (3.4);
   - `logic_stage(frame, stage, runner) -> LogicFx` runs one logic stage (8.2): the physics effects of what the scripts
     changed, their events, and local counts (host faults, floating-point resets, missing modules);
-  - `end_frame(frame) -> Vec<Activation>` ends the frame (3, step 9), with its code commits' records (7).
+  - `end_frame(frame) -> Vec<Activation>` ends the frame (3, step 9), with its code commits' records (7);
+  - `declared_touches(&entry) -> Vec<ObjectId>` (optional; the default declares nothing) names, without applying the
+    entry, the objects applying it may affect directly: its author's hand and player bodies, the objects those hands
+    hold, and every object its payload names (pe-world's `Input::named_objects`). Re-solve step 4's masked jobs (L4)
+    seed a job's reach at its base with them. It is a hint for speed, never for correctness: the replica checks every
+    touch it steps, and one outside the reach joins the job's reach (L4 piece 5's growth) or makes the job whole;
+  - `reports_writes() -> bool` (optional; default false): whether `Effects::written` lists every object an applied
+    entry wrote. A model that doesn't runs every re-run job whole.
 - **What the physics reads:**
   - `body(id) -> Option<BodyRow>`: an object's body kind, fields, world pose and shapes (its own and its compound
     children's, each with its density; 2.1). `None` means it is not physical;
@@ -1494,7 +1503,12 @@ harness, without scripts [V `crates/pe-replica/src/mock.rs`].
   - `save()` and `restore(&saved)`: the copy-on-write snapshot (world-model.md 5.2), for keyframes and held roots;
   - `tree(&saved)` gives the S2 tree calls on a saved root;
   - `empty()` is the world a joiner imports into, and `import(&saved, &import)` is rung 2's and a joiner's world-model
-    part, checked against the target root before anything applies (6.2).
+    part, checked against the target root before anything applies (6.2);
+  - for re-solve step 4's masked jobs (L4), four optional calls, without which every re-run job runs whole:
+    `take_cut_leaves()`, the objects the last `write_physics` refreshed, each with its leaf then (the live root log's
+    leaves); `root_with(&leaves)`, `root()` with the given objects' leaves (a masked copy's unreached objects take the
+    replaced history's); `leaves_of(&saved)`, every object's leaf in a snapshot; and `copy_objects_from(&saved, &ids)`,
+    which makes `ids`' objects the snapshot's and changes nothing else (the unreached objects at the handover at P0).
 - **For the view and pe-api:** `view_objects()` (7), and `snapshot(final_frame)` and `snapshot_of(&saved,
   final_frame)`, the read-only snapshots behind `world_snapshot` and `agreed_snapshot` (8).
 - **For scripts** (8.2): `scripted()`, whether the world has module rows; `set_local(member)`, the local member, whose
