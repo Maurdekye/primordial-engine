@@ -488,15 +488,15 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       the three others only, four times a second: up to 25 s without a final cut in a minute, 50 s in five [V, pe-agree
       hostile sim]. With the floor, the honest members stand still at most 1.5 s past the first 6 s
       (`stale_stamps_to_some_members_cannot_stall_finality`; 9.3-15.7 s with it off), for entries stamped 90 frames back
-      on the node sim's default links (5-30 ms). That bound is the row's case, not the attack's in general: at 60-75
-      frames back on the default links, and at 60 or more at about 100 ms on every link, the backlog cap holds the
-      targets on the attacker's stale chain and nothing goes final for most or all of a 30 s run, floor on or off
+      on the node sim's default links (5-30 ms). That bound was the row's case, not the attack's in general: at 60-75
+      frames back on the default links, and at 60 or more at about 100 ms on every link, the backlog cap held the
+      targets on the attacker's stale chain and nothing went final for most or all of a 30 s run, floor on or off
       (8-23 s past 6 s on the default links; within 45 frames back the stand-still stays under 1 s) [V, a back-stamp
-      sweep over 20-120 frames]. That is the outage rule's leader side, an open item of its own. Four honest members at
-      100 ms, all active or one quiet, stand still at most 0.2 s [V], so it needs the attacker. Before that, the attacker's
-      stale chain holds the targets at the backlog cap until its halving memory drops it (4.4-6.5 s [V]), which is that
-      rule's wait, not the lag's; the halving memory lapses after `halving_keep_s` (300 s), so the attacker gets that
-      wait again about once per `halving_keep_s` [I]. Over the 160-seed hostile fuzzer the worst stand-still fell from 8.9 to 2.0 s at
+      sweep over 20-120 frames]. Four honest members at 100 ms, all active or one quiet, stand still at most 0.2 s [V],
+      so it needs the attacker. The backlog cap's hold bucket (v0.1.4, below) bounds the attack to one burst, measured
+      at node level for one hostile author attacking from the session's start: at 20-120 frames back, on the default
+      and ~100 ms links, the honest members stand still at most 8.5 s (start-up included) and at most a second once
+      the attacker's buckets have emptied (`stale_stamp_sweep_at_every_back_stamp_and_link`; 19.8-22.3 s without it). Over the 160-seed hostile fuzzer the worst stand-still fell from 8.9 to 2.0 s at
       n = 4 and from 3.2 to 1.8 s at n = 7, and no seed is under 6 s of frames at 8 s (5 of 120 and 3 of 40 before).
     - Why the quorum bound: without it, two members on lossy links took the floor (282 times over pe-app's two lossy
       rows), and their floored cuts left the other's late entries to later cuts: finality trailed further behind (pe-app's
@@ -741,6 +741,69 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     seeds 301-304, came out identical to main on stand-still, lag, abstentions and passed entries, so it shows no
     regression there but doesn't measure this cost]. The rule is leader-local: no wire format, hashed setting or consensus number changes, so builds
     with and without it mix. The returning member's own catch-up is the replica's (the cliff fix), not this rule's.
+  - **The hold bucket and its lockout** (v0.1.4; @fable-reviewer's direction, the coordinator's calls, seconded by
+    @engine-architect). Every bound above judges how a chain looks, and its author steers that: a wait that fills
+    starts afresh, a drip every 250 ms counts as draining, and a chain that the next delivery lifts back within the lag
+    cap of the parent forgets its time far below. So an author stamping entries 60-120 frames back and sending them
+    only to some members held those members' caps at the parent for as long as it kept sending, and with two targets
+    at n = 4 the views they led stayed empty and nothing went final: 8-23 s past 6 s of a 30 s run on the default
+    links, all of it at about 100 ms [V, @shader-lang's sweep; a trace showed one hold lasting 0.2-13.4 s]. The bucket
+    budgets the harm instead.
+    - *The bucket.* Per author, this member keeps a bucket of `cap_hold_s` (3 s, local), starting full. On every tick,
+      whether this member leads or not (the parent counts across views), it drains by the time any of the author's
+      chains alone stops a proposal: claimed ahead of what is held, still waited for, and its held stamp on the grid at
+      or below the parent. A tick drains at most 250 ms (@fable-reviewer: time this member wasn't looking, a hitch or a
+      laptop resuming, isn't time an author held it). It is defensive: in the node sim a held chain's wait itself
+      ends across a 5 s hitch, so the hitch empties nothing with or without the clamp [V, a trace;
+      `a_5_s_hitch_empties_no_hold_bucket` is a guard). It refills at `cap_hold_refill` (0.5 s a second, local), on draining ticks too. Once it is
+      empty, the author's claims hold the cap no more, in that same tick. A `cap_hold_s` of 0 means no author's claims
+      hold the cap at the parent at all.
+    - *Time to empty.* An author holding at the parent on a share f of the ticks empties its bucket after
+      `cap_hold_s` / (f - `cap_hold_refill`) of holding: 6 s only at f = 1, 7.6-8.5 s measured at back 60 on ~100 ms
+      links (seeds 1-4). Below f = 0.5 it never empties. Over the longest stand-still of every stalled cell of the sweep
+      without the bucket, f is 0.934-1.000 [V], so the refill keeps its margin there.
+    - *The lockout.* For `halving_keep_s` (300 s, local) after an empty, the author's claims hold nothing at or below
+      the parent, even once the bucket has refilled; its claims above the parent still hold, and they stop no
+      proposal and drain nothing. Without it the bucket alone made three cells worse than no bucket [V]: at 20 and 30
+      frames back the attacker's chain holds at the parent only now and then, so cuts trail without a stall, but those
+      holds drain its bucket; once a target's bucket refilled after its empty, its claim held the cut below a parent
+      that had passed the stale stamp meanwhile, and the honest members stood still 1.6-6 s at a time where with no
+      bucket nothing stood still (`after_an_empty_a_refilled_bucket_holds_nothing_at_the_parent` and its control
+      `NoLockout`). Resuming only once a chain is claimed ahead above the parent again was rejected: the author steers
+      that condition (the coordinator).
+    - *Kept and counted.* Buckets are kept by author across epochs, joins and leaves; a non-member's goes once it is
+      full and its lockout has run out. `AgreeStats::cap_empties` (S3 v1.29) is a running total of empties and
+      `AgreeStats::cap_locked` the authors locked out now, for the admin indicators (`Node::cap_empties` per author
+      while its bucket is kept); neither removes anybody. A count that keeps rising points at a member stamping stale
+      entries, or at one whose link is seconds behind. Past an empty, cuts pass the author's held stamp, so its
+      entries come late and every replica re-runs from their stamp (none void, section 2). Leader-local: no wire
+      format, hashed setting or consensus number changes, so builds with and without it mix.
+    - Measured [V, pe-agree node sim, release], one hostile author attacking from the session's start: at 20-120
+      frames back on the default and ~100 ms links (the sweep, `stale_stamp_sweep_at_every_back_stamp_and_link`, four
+      seeds) the honest members stand still for at most one burst, 8.5 s at the longest (start-up included), and at
+      most a second in all once every target's bucket has emptied (each does once, and never again). The rows bound
+      it at 10 s. `NoHoldBucket` (the control): 22.3 s.
+    - Guards, not tests of the refill: attackers that pause 6 s in every 13, whose stamps advance at a half or a tenth
+      of real time, and two hostile authors at n = 7, at once or taking turns. Without the bucket they stand nobody
+      still past the start, apart from one n = 7 shape (four of the five honest members targeted, 120 frames back on
+      ~100 ms links, seed 4: 15.9 s without the bucket, one burst with it).
+    - The design bound [I, untested]: an author that regains holds but stops short of an empty (each hold under the
+      time to empty, each rest as long) could stand a leader still up to half the time, and no empty is counted. No
+      attacker in the node sim regains a hold once cuts flow; whether one can is the coordinator's next diagnosis (an
+      attack starting at 20 s, then one latching on after a blackout of everyone).
+    - Size [V, `no_honest_row_empties_a_hold_bucket`, every row at 3 s and at 2 s]: no honest row empties a 3 s
+      bucket. The rows are blackouts of everyone (10 s at n = 2, 3 and 4, 60 s at n = 2 and 4, seeds 1-10), 10 % loss
+      with 5 % duplicates and 200 ms reorder at n = 2, 3 and 4, slow links into some members, one member 60 s dark,
+      repeated 10 s dark, the slow-link rows, and the user's named worst case: many players of varying connection
+      quality, all pushing stamps up to several seconds behind (n = 4 and 8 on mixed links of 0.2-3 s, seeds 1-3;
+      lowest level 2.70 s; those rows stand still 5.9-14.3 s at either size, with no empty, from the links alone). The
+      lowest level any bucket reached is 0.51 s, in the 60 s blackout at n = 4 (seed 2). A 2 s bucket empties in that
+      row and costs 816 entries final late, with the same stand-still, with or without the lockout. So the size is
+      3 s (the coordinator: 2 s only if it costs the honest rows nothing). pe-app's honest rows (dark, outage intake,
+      lossy links, a slow member, the outage mark) assert no empties.
+    - Scope: node level. Past an empty the replicas re-run the author's late entries, for up to `halving_keep_s` under
+      the lockout, which in pe-app can hold a member's votes (B3), so finality under this attacker with replicas waits
+      on pe-app's row (@ticket:primordial-engine/pe-app-row-finality-under-the-targeted-stale-sta).
   - **Claims count only as far as they are plausible** (the coordinator's ruling, options 1 and 3 with the halving
     memory, after @fable-reviewer). At n = 7 one hostile member stopped finality for about 40 s with one validly signed
     entry: seq 82,324 (then u64::MAX) on its own chain, seen beyond a hole while the others held seq 9. The leader
