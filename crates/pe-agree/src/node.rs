@@ -88,6 +88,13 @@ pub struct NodeConfig {
     /// Local: it only chooses how long this member, as leader, waits. Past it the halving lapses, so an honest member
     /// that restarted on new chains, whose old gaps can never fill, is waited for in full again (@fable-reviewer).
     pub halving_keep_s: f64,
+    /// The backlog cap's hold bucket (v0.1.4, agreement.md 3): how long one author's chains may hold this member's cut
+    /// at its parent from a full bucket, seconds, and how fast the bucket refills, seconds of hold per second. Local:
+    /// it only chooses how long this member, as leader, waits. 3 s and 0.5: no honest row measured empties it, and a
+    /// sustained hold lasts at most 3 / (1 - 0.5) = 6 s. A `cap_hold_s` of 0 means no author's claims hold the cap at
+    /// the parent at all, and nothing is counted.
+    pub cap_hold_s: f64,
+    pub cap_hold_refill: f64,
     /// Ask again for missing entries after this long, ns.
     pub fetch_retry_ns: i64,
     /// The time cap on final entries kept behind the final frame: `T_diverge` plus `T_keep`, seconds.
@@ -208,6 +215,8 @@ impl NodeConfig {
             cut_lag_margin_s: 0.05,
             outage_silence_s: 0.3,
             halving_keep_s: 300.0,
+            cap_hold_s: 3.0,
+            cap_hold_refill: 0.5,
             fetch_retry_ns: 500_000_000,
             keep_s: 60.0 + 10.0,
             keep_bytes: 64 << 20,
@@ -306,6 +315,8 @@ impl NodeConfig {
             cut_lag_margin_s: _,
             outage_silence_s: _,
             halving_keep_s: _,
+            cap_hold_s: _,
+            cap_hold_refill: _,
             fetch_retry_ns: _,
             keep_s: _,
             keep_bytes: _,
@@ -747,6 +758,24 @@ pub struct Node {
     /// Since when each chain claimed ahead of what is held has had its held stamp more than the lag cap below the
     /// parent frame (host ns; v0.1.3's far-below-the-parent rule in `backlog_cap`).
     cap_below: BTreeMap<ChainKey, i64>,
+    /// Per author, the backlog cap's hold bucket (v0.1.4, agreement.md 3; @fable-reviewer's direction): the time its
+    /// chains may still hold this member's cut at the parent. Every other rule of the cap judges how the chain looks,
+    /// which its author steers; this one budgets the harm. Kept across epochs, joins and leaves: a member that leaves
+    /// keeps its bucket here until it has refilled.
+    hold_bucket: BTreeMap<MemberKey, HoldBucket>,
+    /// Every bucket's empties, a running total (`AgreeStats::cap_empties`): it keeps counting past a pruned bucket.
+    cap_empties_total: u64,
+    /// When `backlog_cap` last ran (host ns): the buckets drain and refill over the time since.
+    hold_last: Option<i64>,
+    /// (Tests only) time the buckets drained while this member led no view, ns: the drain counts every tick.
+    #[cfg(test)]
+    hold_drained_unled: i64,
+    /// (Tests only) the authors whose chains made the last cap.
+    #[cfg(test)]
+    cap_last_authors: Vec<MemberKey>,
+    /// (Tests only) the lowest level any hold bucket reached, ns (the honest rows' margin).
+    #[cfg(test)]
+    hold_low: i64,
     /// Abstentions noted (a diagnostic: v0.1.3's far-below measurement).
     abstentions: u64,
     /// Per author, the halving memory (coordinator, after @fable-reviewer): its chains whose last wait ended with the
@@ -1147,6 +1176,11 @@ const OWN_TIMES_NS: i64 = 10_000_000_000;
 /// The leader's wait for a claimed backlog: its entries at the author's rate, plus this; and the longest it waits for a
 /// chain whose held stamp is more than the lag cap below its parent frame (v0.1.3).
 const CAP_WAIT_EXTRA_NS: i64 = 1_000_000_000;
+
+/// The most one tick drains an author's hold bucket (v0.1.4, @fable-reviewer): a few ticks' worth, so a member that
+/// didn't tick for seconds charges no author for the gap.
+const HOLD_DRAIN_MAX_NS: i64 = 250_000_000;
+
 /// After this many unanswered waits in a row, an author's claims are waited for no more (the halving memory).
 const MAX_HALVINGS: u32 = 6;
 
@@ -1221,6 +1255,17 @@ impl CapWait {
     fn holds_below(&self, now: i64, since: i64, bound: i64, unbounded: bool) -> bool {
         now.saturating_sub(since) <= CAP_WAIT_EXTRA_NS && self.holds(now, bound, unbounded)
     }
+}
+
+/// One author's hold bucket (v0.1.4, [`Node::backlog_cap`]): its level (ns), whether it emptied and waits to refill to
+/// full, how often it emptied, and when it last did (host ns): for `halving_keep_s` after an empty, the author's
+/// claims hold nothing at or below the parent (the lockout).
+#[derive(Clone, Copy, Debug)]
+struct HoldBucket {
+    level: i64,
+    empty: bool,
+    empties: u64,
+    last_empty: i64,
 }
 
 /// (B), scale fix 5.1: a relay this member holds for an author it hears nothing directly from.
@@ -1553,6 +1598,15 @@ impl Node {
             abstained: AbstainBook::default(),
             cap_wait: BTreeMap::new(),
             cap_below: BTreeMap::new(),
+            hold_bucket: BTreeMap::new(),
+            cap_empties_total: 0,
+            hold_last: None,
+            #[cfg(test)]
+            hold_drained_unled: 0,
+            #[cfg(test)]
+            cap_last_authors: Vec::new(),
+            #[cfg(test)]
+            hold_low: i64::MAX,
             abstentions: 0,
             wait_halvings: BTreeMap::new(),
             implausible: BTreeMap::new(),
@@ -2091,6 +2145,36 @@ impl Node {
     pub fn implausible_now(&self, author: &MemberKey) -> bool {
         let keep = (self.cfg.halving_keep_s.max(0.0) * 1e9) as i64;
         self.implausible_at.get(author).is_some_and(|at| self.now.0.saturating_sub(*at) <= keep)
+    }
+
+    /// How often `author`'s hold bucket emptied (see `backlog_cap`), while its bucket is kept: a non-member's goes once
+    /// it has refilled, and the running total (`stats().cap_empties`) keeps it.
+    pub fn cap_empties(&self, author: &MemberKey) -> u64 {
+        self.hold_bucket.get(author).map_or(0, |b| b.empties)
+    }
+
+    /// The hold bucket's level for `author` (seconds) and whether it is empty, waiting to refill to full.
+    #[cfg(test)]
+    pub(crate) fn hold_bucket_for_test(&self, author: &MemberKey) -> (f64, bool) {
+        self.hold_bucket.get(author).map_or((self.cfg.cap_hold_s, false), |b| (b.level as f64 / 1e9, b.empty))
+    }
+
+    /// Whether a chain of `author` made this member's last cap.
+    #[cfg(test)]
+    pub(crate) fn cap_held_by_for_test(&self, author: &MemberKey) -> bool {
+        self.cap_last_authors.contains(author)
+    }
+
+    /// The lowest level any hold bucket reached (s), or `None` if none ever drained.
+    #[cfg(test)]
+    pub(crate) fn hold_low_for_test(&self) -> Option<f64> {
+        (self.hold_low < i64::MAX).then(|| self.hold_low as f64 / 1e9)
+    }
+
+    /// Time the hold buckets drained while this member led no view (s).
+    #[cfg(test)]
+    pub(crate) fn hold_drained_unled_for_test(&self) -> f64 {
+        self.hold_drained_unled as f64 / 1e9
     }
 
     /// Implausible pairs found in `author`'s chains (see `implausible`).
@@ -4836,11 +4920,20 @@ impl Node {
     /// holding.
     /// Within the lag cap (in flight, a slow link, a blackout of everyone, whose backlog lies above the parent) the
     /// wait is as before. Leader-local: no wire or hashed setting changes.
+    ///
+    /// The hold bucket (v0.1.4, @fable-reviewer's direction, agreement.md 3): each author's time holding this member's
+    /// cut at the parent (its chain's cap alone stops the proposal) drains a bucket of `cap_hold_s`, which refills at
+    /// `cap_hold_refill` a second. Once it is empty, that author's claims hold nothing until it is full again. Every
+    /// other bound here can be renewed by the author (a filled wait starts afresh, a drip counts as draining, a chain
+    /// back within the lag cap forgets its time far below); this one can't.
     fn backlog_cap(&mut self, parent: Frame) -> Option<Frame> {
         if self.core.mutated(Mutation::NoBacklogCap) {
             return None;
         }
         let now = self.now.0;
+        let dt = self.hold_last.map_or(0, |t| now.saturating_sub(t).max(0));
+        self.hold_last = Some(now);
+        self.refill_buckets(dt);
         let budget = self.cfg.rate_budget(self.rate_hz);
         let per_s = budget.per_s.max(1.0);
         let (per_frame, burst) = self.plausible_budget();
@@ -4908,9 +5001,10 @@ impl Node {
             .map(|(key, ..)| *key)
             .collect();
         self.cap_below.retain(|key, _| below_now.contains(key));
-        let mut cap: Option<Frame> = None;
+        let k = self.cfg.cut_every(self.rate_hz).max(1);
+        let mut holding: Vec<(ChainKey, Frame)> = Vec::new();
         for (key, claim, held, stamp) in claims {
-            if claim <= held || self.implausible_now(&key.author) {
+            if claim <= held || self.implausible_now(&key.author) || self.bucket_empty(&key.author) {
                 continue;
             }
             let halvings = self.wait_halvings(&key.author);
@@ -4952,9 +5046,113 @@ impl Node {
                 }
                 continue;
             }
-            cap = Some(cap.map_or(stamp, |c: Frame| c.min(stamp)));
+            holding.push((key, stamp));
+        }
+        // Each author whose chain alone stops a proposal (its stamp on the grid at or below the parent) drains its
+        // bucket by the time since the last look, on every tick, whether this member leads or not: the parent counts
+        // across views. An author whose bucket this empties holds nothing from this tick on.
+        // The lockout (@fable-reviewer, the coordinator): an author whose bucket emptied within `halving_keep_s` holds
+        // nothing at or below the parent, even once its bucket has refilled. A resumed hold there would cap the cut
+        // below a parent that passed its stale stamp while it was out, and stop every proposal (at 20-30 frames back
+        // the bucket alone stood the honest members still 1.6-6 s at a time after each refill, where without it
+        // nothing stood still [V]). Its claims above the parent still hold: they stop no proposal and drain nothing.
+        let (now_ns, keep) = (self.now.0, self.lockout_ns());
+        let bucket = &self.hold_bucket;
+        let lockout = !self.core.mutated(Mutation::NoLockout);
+        holding.retain(|(key, stamp)| {
+            !(lockout
+                && stamp.0 / k * k <= parent.0
+                && bucket.get(&key.author).is_some_and(|b| Self::locked(b, now_ns, keep)))
+        });
+        let at_parent: std::collections::BTreeSet<MemberKey> =
+            holding.iter().filter(|(_, stamp)| stamp.0 / k * k <= parent.0).map(|(key, _)| key.author).collect();
+        for author in at_parent {
+            self.drain_bucket(author, dt);
+        }
+        let mut cap: Option<Frame> = None;
+        #[cfg(test)]
+        self.cap_last_authors.clear();
+        for (key, stamp) in holding {
+            if !self.bucket_empty(&key.author) {
+                cap = Some(cap.map_or(stamp, |c: Frame| c.min(stamp)));
+                #[cfg(test)]
+                self.cap_last_authors.push(key.author);
+            }
         }
         cap
+    }
+
+    /// The hold buckets refill by `dt` (ns) at `cap_hold_refill`; an empty one holds again once full. A bucket of an
+    /// author no longer a member goes once it is full (a fresh one is the same).
+    fn refill_buckets(&mut self, dt: i64) {
+        let full = self.hold_full();
+        let rate = if self.cfg.cap_hold_refill.is_finite() { self.cfg.cap_hold_refill.max(0.0) } else { 0.5 };
+        let more = (dt as f64 * rate) as i64;
+        for b in self.hold_bucket.values_mut() {
+            b.level = b.level.saturating_add(more).min(full);
+            if b.empty && b.level >= full {
+                b.empty = false;
+            }
+        }
+        let members = &self.cfg.members;
+        let (now, keep) = (self.now.0, self.lockout_ns());
+        self.hold_bucket.retain(|a, b| members.contains(a) || b.level < full || b.empty || Self::locked(b, now, keep));
+    }
+
+    /// `author`'s bucket drains by `dt` (ns) of holding at the parent, at most [`HOLD_DRAIN_MAX_NS`] a tick; at zero it
+    /// is empty (counted).
+    fn drain_bucket(&mut self, author: MemberKey, dt: i64) {
+        if self.core.mutated(Mutation::NoHoldBucket) || self.hold_full() == 0 {
+            return;
+        }
+        // Time this member wasn't looking (a hitch, a debugger, a laptop resuming) isn't time the author held it
+        // (@fable-reviewer): on the first tick back, every author with a backlog towards it is claimed ahead.
+        let dt = dt.min(HOLD_DRAIN_MAX_NS);
+        #[cfg(test)]
+        if self.core.lead().is_none() {
+            self.hold_drained_unled += dt;
+        }
+        let full = self.hold_full();
+        let b = self.hold_bucket.entry(author).or_insert(HoldBucket {
+            level: full,
+            empty: false,
+            empties: 0,
+            last_empty: i64::MIN / 2,
+        });
+        b.level = b.level.saturating_sub(dt);
+        #[cfg(test)]
+        {
+            self.hold_low = self.hold_low.min(b.level.max(0));
+        }
+        if b.level <= 0 && !b.empty {
+            b.level = 0;
+            b.empty = true;
+            b.empties += 1;
+            b.last_empty = self.now.0;
+            self.cap_empties_total += 1;
+        }
+    }
+
+    /// How long an empty locks its author's claims out of holding at or below the parent: `halving_keep_s`, ns.
+    fn lockout_ns(&self) -> i64 {
+        let s = if self.cfg.halving_keep_s.is_finite() { self.cfg.halving_keep_s.max(0.0) } else { 300.0 };
+        (s * 1e9) as i64
+    }
+
+    /// Whether `b`'s author is locked out at `now`: it emptied within `keep` ns.
+    fn locked(b: &HoldBucket, now: i64, keep: i64) -> bool {
+        b.empties > 0 && now.saturating_sub(b.last_empty) <= keep
+    }
+
+    /// Whether `author`'s hold bucket is empty, waiting to refill to full (always, for a bucket of 0 s).
+    fn bucket_empty(&self, author: &MemberKey) -> bool {
+        self.hold_full() == 0 || self.hold_bucket.get(author).is_some_and(|b| b.empty)
+    }
+
+    /// A full hold bucket, ns.
+    fn hold_full(&self) -> i64 {
+        let s = if self.cfg.cap_hold_s.is_finite() { self.cfg.cap_hold_s.max(0.0) } else { 3.0 };
+        (s * 1e9) as i64
     }
 
     /// The frame a proposal of this member's would build on: its highest certificate's block's (as `Core::lead`'s
@@ -5346,6 +5544,7 @@ impl Node {
         let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
         let now = self.now.0;
         self.range_high(&key) > self.linked_seq(&key)
+            && !self.bucket_empty(&key.author)
             && self.cap_wait.get(&key).is_some_and(|w| match self.cap_below.get(&key) {
                 Some(&since) => w.holds_below(now, since, bound, unbounded),
                 None => w.holds(now, bound, unbounded),
@@ -6275,6 +6474,11 @@ impl Agreement for Node {
             view: self.core.view(),
             recasts: self.recasts,
             implausible: self.implausible.values().sum(),
+            cap_empties: self.cap_empties_total,
+            cap_locked: {
+                let (now, keep) = (self.now.0, self.lockout_ns());
+                self.hold_bucket.values().filter(|b| Self::locked(b, now, keep)).count() as u64
+            },
             spill_misses: self.spill_misses.get(),
             defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
             defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),

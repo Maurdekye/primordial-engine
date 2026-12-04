@@ -159,6 +159,9 @@ struct Sim {
     /// (period ms, length ms, from ms, until ms, member): repeated stalls, each held and flushed at its end like
     /// `stall_all`; only that member's uplink when a member is given, else every member's.
     stall_every: Option<(i64, i64, i64, i64, Option<usize>)>,
+    /// (member, from ms, until ms): the member hitches, as a process that is paused does: it doesn't tick, and what is
+    /// sent to it in that window arrives at its end.
+    hitch: Option<(usize, i64, i64)>,
     /// A member whose entries peers may refuse as over the budget (the run counts the errors instead of failing).
     flooder: Option<usize>,
     /// Errors `receive` returned (only with a flooder).
@@ -222,6 +225,9 @@ struct Sim {
     second_chain: Option<(usize, pe_seams::ChainId, u64, Option<EntryRef>)>,
     /// A member whose outgoing messages are altered and padded with what it crafts (hostile.rs).
     hostile: Option<hostile::Hostile>,
+    /// A second hostile member (v0.1.4, two authors at n = 7): its messages go through the same hook, with it swapped
+    /// into `hostile` for the call.
+    hostile2: Option<hostile::Hostile>,
     /// v0.1.3 P2-4's delivery tests: loss, duplication, reordering and delay spikes on every link.
     impair: Impair,
     /// (author, receiver or every member, from ms, until ms): every `Wire::Entries` message that author sends holding
@@ -313,6 +319,7 @@ impl Sim {
             stall: None,
             stall_all: None,
             stall_every: None,
+            hitch: None,
             flooder: None,
             refused: 0,
             payload_bytes: 24,
@@ -342,6 +349,7 @@ impl Sim {
             reported: vec![None; n as usize],
             second_chain: None,
             hostile: None,
+            hostile2: None,
             impair: Impair::default(),
             lose_own: None,
             seq: 0,
@@ -361,7 +369,16 @@ impl Sim {
     }
 
     fn deliver_out(&mut self, i: usize, out: Vec<pe_seams::agree::Outgoing>) {
-        let out = if self.hostile.as_ref().is_some_and(|h| h.who == i) { self.corrupt_out(i, out) } else { out };
+        let out = if self.hostile.as_ref().is_some_and(|h| h.who == i) {
+            self.corrupt_out(i, out)
+        } else if self.hostile2.as_ref().is_some_and(|h| h.who == i) {
+            std::mem::swap(&mut self.hostile, &mut self.hostile2);
+            let out = self.corrupt_out(i, out);
+            std::mem::swap(&mut self.hostile, &mut self.hostile2);
+            out
+        } else {
+            out
+        };
         for o in out {
             if let Some(c) = self.count_ranges
                 && o.lane == Lane::Protocol
@@ -849,6 +866,15 @@ impl Sim {
                 if self.absent[to] {
                     continue;
                 }
+                if let Some((h, a, b)) = self.hitch
+                    && h == to
+                    && k.0 >= a * MS
+                    && k.0 < b * MS
+                {
+                    self.seq += 1;
+                    self.net.insert((b * MS, self.seq), (from, to, lane, bytes));
+                    continue;
+                }
                 if let Some((blocks, qcs, fwd)) = self.qcs.as_mut() {
                     use crate::codec::{Wire, decode};
                     let mut w = decode(&bytes).ok();
@@ -908,7 +934,8 @@ impl Sim {
             }
             self.now = step;
             for i in 0..self.nodes.len() {
-                if !self.absent[i] {
+                let hitched = self.hitch.is_some_and(|(h, a, b)| h == i && self.now >= a * MS && self.now < b * MS);
+                if !self.absent[i] && !hitched {
                     let t0 = std::time::Instant::now();
                     self.act(i);
                     self.cpu[i] += t0.elapsed().as_nanos() as u64;
@@ -4925,3 +4952,5 @@ mod admission;
 mod delivery;
 // v0.1.3, the 40 s dark member's B2: the outage allowance is the author's.
 mod outage;
+// v0.1.4: the honest rows' margin on the backlog cap's hold bucket.
+mod bucket_margin;

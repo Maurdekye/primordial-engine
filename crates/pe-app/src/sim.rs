@@ -7910,6 +7910,7 @@ pub(crate) mod tests {
                 }
             }
         }
+        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "the 40 s dark row");
         let members = sims
             .iter()
             .zip(pending)
@@ -8379,6 +8380,7 @@ pub(crate) mod tests {
                 current += u64::from(sims[0].1.newest().is_some_and(|v| v.frame == Frame(f + 1)));
             }
         }
+        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "a slow member");
         let late = sims
             .iter()
             .map(|(_, _, log)| {
@@ -8637,6 +8639,7 @@ pub(crate) mod tests {
         let voids = |log: &Arc<std::sync::Mutex<Vec<AgreeEvent>>>| {
             log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count()
         };
+        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "an outage");
         let stat = |g: fn(&SimStats) -> u64| [g(sims[0].0.stats()), g(sims[1].0.stats())];
         let behind =
             |i: usize| (frames + 1).saturating_sub(sims[i].1.newest().and_then(|v| v.final_frame).map_or(0, |x| x.0));
@@ -8941,6 +8944,7 @@ pub(crate) mod tests {
                 sim.tick(now);
             }
         }
+        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "a member dark for a while");
         sims.iter()
             .map(|(sim, slot, log)| {
                 let d = sim.diverge_counters().expect("pe-diverge");
@@ -8971,6 +8975,15 @@ pub(crate) mod tests {
     /// What's wrong with a [`dark_member_run`]'s outcome, if anything. Every member's finality should reach the
     /// present (within the cut lag), with no divergence, no failed rung and no void; only member 2 may be damaged, once
     /// (more than `keep_s` behind its final cut, it imports at rung 2).
+    /// v0.1.4 (agreement.md 3): no honest row empties a hold bucket of the backlog cap. A link seconds behind can;
+    /// none of these rows' links is.
+    fn assert_no_cap_empties<'a>(sims: impl IntoIterator<Item = &'a Sim>, what: &str) {
+        for (i, sim) in sims.into_iter().enumerate() {
+            let e = sim.agree_stats().cap_empties;
+            assert_eq!(e, 0, "{what}: member {i} emptied a hold bucket {e} times");
+        }
+    }
+
     fn dark_member_faults(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<String> {
         dark_member_faults_at(keep_s, dark, frames, None)
     }
@@ -9137,6 +9150,7 @@ pub(crate) mod tests {
             let p95 = t.get(t.len() * 95 / 100).copied().unwrap_or(0);
             (t.last().copied().unwrap_or(0) as f64 / hz, p95 as f64 / hz)
         };
+        assert_no_cap_empties(sims.iter().map(|(sim, _)| sim), "the lossy links");
         // Each member's final log below the lower final frame of the two, frame by frame, from memory or the spill.
         let low = sims.iter().map(|(sim, _)| sim.agree.final_cut().map_or(0, |c| c.cut.at.frame.0)).min().unwrap_or(0);
         let logs: Vec<Vec<Vec<pe_seams::SignedEntry>>> = sims

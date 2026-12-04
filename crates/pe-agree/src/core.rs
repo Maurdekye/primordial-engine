@@ -354,6 +354,11 @@ pub enum Mutation {
     /// The leader's cap before v0.1.3's far-below-the-parent rule: a chain whose held stamp is more than the lag cap
     /// below the parent frame is waited for as long as any other (the 30 s stand-still after a long dark at n = 3).
     CapHeldBelowParent,
+    /// The leader's cap before v0.1.4's hold bucket: an author's time holding the cut at the parent is never budgeted,
+    /// so a stale-stamped drip holds it for as long as it goes on.
+    NoHoldBucket,
+    /// The hold bucket without its lockout: once refilled, an author's claims hold at or below the parent again.
+    NoLockout,
     /// [`Mutation::NoProgressCap`] together with the leader rule before v0.1.3 (the gap since the parent folded into
     /// the window of the chain committed within the parent's, and a window of one at n = 3): the stand-still on a
     /// slow link that the near-cap pacing guard's control needs, which the v0.1.3 rule no longer produces.

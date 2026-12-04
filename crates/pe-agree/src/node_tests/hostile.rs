@@ -41,6 +41,8 @@ pub(super) struct Hostile {
     /// With `late_to`: it sends only for the first `.0` ms of every `.0 + .1` ms (v0.1.4, @engine-architect's attacker
     /// that pauses for a hold bucket to refill).
     pub(super) late_duty: Option<(i64, i64)>,
+    /// With `late_duty`: its cycle starts this many ms later (two attackers taking turns).
+    pub(super) late_phase: i64,
     /// With `late_to`: its stamps advance at 1/`.0` of real time from where they start (@fable-reviewer's slow-stamp
     /// attacker), and the stamp they started from.
     pub(super) late_slow: Option<u64>,
@@ -62,6 +64,7 @@ impl Hostile {
             kinds: u32::MAX,
             late_to: None,
             late_duty: None,
+            late_phase: 0,
             late_slow: None,
             late_s0: None,
         }
@@ -467,7 +470,7 @@ impl Sim {
                 return Vec::new();
             }
             if let Some((on, off)) = h.late_duty
-                && (self.now / MS).rem_euclid(on + off) >= on
+                && (self.now / MS - h.late_phase).rem_euclid(on + off) >= on
             {
                 self.hostile = Some(h);
                 return Vec::new();
@@ -722,15 +725,33 @@ struct Progress {
     /// From 6 s on, the time the lowest final frame had stood still for more than a second, summed (v0.1.4,
     /// @engine-architect's duty bound).
     still_total_after_6s: i64,
+    /// The 100 ms steps at which the lowest final frame had stood still for more than a second (ms).
+    still_steps: Vec<i64>,
+    /// v0.1.4: when the last of the attack's (target, attacker) hold buckets that emptied first did (ms).
+    released_at: Option<i64>,
+}
+
+impl Progress {
+    /// The time stood still past a second after `t0` (ms).
+    fn still_after(&self, t0: i64) -> i64 {
+        100 * self.still_steps.iter().filter(|&&t| t > t0).count() as i64
+    }
 }
 
 fn progress(s: &mut Sim, who: &[usize], ms: i64) -> Progress {
+    progress_watched(s, who, ms, |_, _| {})
+}
+
+/// [`progress`], with `watch` called after every 100 ms step (the sim and the time in ms).
+fn progress_watched(s: &mut Sim, who: &[usize], ms: i64, mut watch: impl FnMut(&Sim, i64)) -> Progress {
     let (mut last, mut since, mut longest, mut behind) = (0u64, 1_000i64, 0i64, Vec::new());
+    let mut still_steps = Vec::new();
     let mut floored_at_2s = Vec::new();
     let mut after_6s = 0i64;
     let mut still_total = 0i64;
     for t in (100..=ms).step_by(100) {
         s.run(t);
+        watch(s, t);
         if t == 2_000 {
             floored_at_2s = s.nodes.iter().map(|n| n.floored()).collect();
         }
@@ -740,6 +761,9 @@ fn progress(s: &mut Sim, who: &[usize], ms: i64) -> Progress {
             since = t.max(1_000);
         } else if t > since {
             longest = longest.max(t - since);
+            if t - since > 1_000 {
+                still_steps.push(t);
+            }
             if t > 6_000 {
                 after_6s = after_6s.max(t - since.max(6_000));
                 if t - since > 1_000 {
@@ -762,6 +786,8 @@ fn progress(s: &mut Sim, who: &[usize], ms: i64) -> Progress {
         floored_at_2s,
         longest_after_6s: after_6s,
         still_total_after_6s: still_total,
+        still_steps,
+        released_at: None,
     }
 }
 
@@ -822,8 +848,28 @@ fn stale_stamps_to_some_members_cannot_stall_finality() {
 }
 
 /// The longest the honest members may stand still under the targeted stale-stamp attack (v0.1.4, agreement.md 3, the
-/// hold bucket): the bucket's burst at its refill rate, size / (1 - refill), 6 s, plus a view and a grid step.
-const BUCKET_STILL_MS: i64 = 7_500;
+/// hold bucket): the measured worst, 8.5 s at back 60 on ~100 ms links, seed 4 [V], plus a margin. A bucket empties
+/// after size / (f - refill) of holding, where f is the share of ticks the author holds at the parent: 6 s only at
+/// f = 1 (@fable-reviewer).
+const BUCKET_STILL_MS: i64 = 10_000;
+
+/// [`progress`] under an attack by `attackers` on `targets`, noting when the last of their (target, attacker) hold buckets
+/// that emptied first did ([`Progress::released_at`]; `None` if none did: a pair that never empties never held long).
+fn progress_released(s: &mut Sim, who: &[usize], ms: i64, targets: &[usize], attackers: &[usize]) -> Progress {
+    let keys: Vec<MemberKey> = attackers.iter().map(|&a| s.keys.key(a)).collect();
+    let mut first: BTreeMap<(usize, usize), i64> = BTreeMap::new();
+    let mut p = progress_watched(s, who, ms, |s, t| {
+        for &i in targets {
+            for (j, k) in keys.iter().enumerate() {
+                if s.nodes[i].cap_empties(k) > 0 {
+                    first.entry((i, j)).or_insert(t);
+                }
+            }
+        }
+    });
+    p.released_at = first.values().max().copied();
+    p
+}
 
 /// One cell of the targeted stale-stamp attack (n = 4, member 2 sends one entry stamped `back` frames behind the
 /// present to members 0 and 1 only, every 250 ms): `slow` puts every link at about 100 ms, `edit` sets the attacker's
@@ -840,25 +886,28 @@ fn stale_cell(back: u64, slow: bool, seed: u64, ms: i64, edit: impl FnOnce(&mut 
     if slow {
         s.delay = vec![(95, 105); n as usize];
     }
-    progress(&mut s, &honest(n, h), ms)
+    progress_released(&mut s, &honest(n, h), ms, &[0, 1], &[h])
 }
 
 /// One bucket's burst and no more: the longest stand-still from the start (the start-up and the one burst) within
-/// [`BUCKET_STILL_MS`], and from 6 s on (after the first empty, at about 6.1 s) at most a second stood still in all, so
-/// a hold regained later shows.
+/// [`BUCKET_STILL_MS`], and after the attack's buckets have all emptied once (from 6 s if they never do), plus a
+/// second, at most a second stood still in all, so a hold regained later shows (@fable-reviewer).
 fn assert_one_burst(p: &Progress, what: &str) {
     assert!(p.longest_ms <= BUCKET_STILL_MS, "{what}: stood still {} ms", p.longest_ms);
-    assert!(p.still_total_after_6s <= 1_000, "{what}: stood still {} ms (past 1 s) from 6 s", p.still_total_after_6s);
+    let t0 = p.released_at.map_or(6_000, |t| t + 1_000);
+    let after = p.still_after(t0);
+    assert!(after <= 1_000, "{what}: stood still {after} ms (past 1 s) after {t0} ms (released {:?})", p.released_at);
 }
 
 fn print_cell(what: &str, back: u64, slow: bool, seed: u64, p: &Progress) {
     println!(
         "{what} back {back} links {} seed {seed}: longest stand-still {} ms, {} ms from 6 s, {} ms stood still (past \
-         1 s) from 6 s, final {}",
+         1 s) from 6 s, released {:?} ms, final {}",
         if slow { "~100 ms" } else { "default" },
         p.longest_ms,
         p.longest_after_6s,
         p.still_total_after_6s,
+        p.released_at,
         p.last
     );
 }
@@ -881,6 +930,37 @@ fn stale_stamps_at_any_back_stamp_hold_a_target_no_longer_than_its_bucket() {
             assert_one_burst(&p, &format!("back {back} slow {slow} seed {seed}"));
         }
     }
+}
+
+/// The cells the hold bucket alone made worse (the lockout's red): at 20 and 30 frames back the attacker's chain
+/// holds at the parent only now and then, so cuts trail without a stall, but those holds drain its bucket. Without the
+/// lockout, once a target's bucket refilled after its empty (about 13 s), its claim held the cut below a parent that
+/// had passed the stale stamp meanwhile, and the honest members stood still 1.6-6 s at a time (13-28 s), where with no
+/// bucket at all nothing stood still [V]. With the lockout, the refilled author holds nothing at the parent.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "three 30 s runs of four members: release (--include-ignored)")]
+fn after_an_empty_a_refilled_bucket_holds_nothing_at_the_parent() {
+    for (back, seed) in [(20u64, 1u64), (20, 3), (30, 1)] {
+        let p = stale_cell(back, false, seed, 30_000, |_| {});
+        print_cell("LOCKOUT", back, false, seed, &p);
+        assert_one_burst(&p, &format!("back {back} seed {seed}"));
+    }
+}
+
+/// The control: without the lockout (`NoLockout`), the refilled bucket's hold stands the honest members still again.
+#[cfg(feature = "mutants")]
+#[test]
+#[ignore = "a 30 s run of four members: release (--include-ignored)"]
+fn without_the_lockout_a_refilled_bucket_stalls_finality() {
+    let (n, h) = (4u32, 2usize);
+    let mut s = hostile_sim_with(n, 1, h, 0, |c| c.mutation = Some(crate::core::Mutation::NoLockout));
+    let hs = s.hostile.as_mut().unwrap();
+    hs.kinds = 0;
+    hs.late_to = Some((vec![0, 1], 20, 250));
+    let p = progress_released(&mut s, &honest(n, h), 30_000, &[0, 1], &[h]);
+    print_cell("NoLockout", 20, false, 1, &p);
+    let t0 = p.released_at.map_or(6_000, |t| t + 1_000);
+    assert!(p.still_after(t0) > 1_000, "the control didn't bite: {} ms after {t0} ms", p.still_after(t0));
 }
 
 /// The whole sweep (@shader-lang's back.log): back-stamps 20-120 frames, default and ~100 ms links, four seeds. The
@@ -931,6 +1011,151 @@ fn stamps_advancing_slower_than_real_time_regain_no_hold() {
             }
         }
     }
+}
+
+/// The hold bucket's unit rows (v0.1.4): the targeted attack at 75 frames back on the default links, seen from member
+/// 0, one of its targets.
+fn bucket_sim() -> Sim {
+    let mut s = hostile_sim(4, 1, 2, 0);
+    let hs = s.hostile.as_mut().unwrap();
+    hs.kinds = 0;
+    hs.late_to = Some((vec![0, 1], 75, 250));
+    s
+}
+
+/// The bucket drains on every tick its author holds the cut at the parent, whether this member leads or not, so a
+/// leader comes into its view with the drain already done (@engine-architect).
+#[test]
+fn the_hold_bucket_drains_while_this_member_leads_no_view() {
+    let mut s = bucket_sim();
+    s.run(4_000);
+    let (level, _) = s.nodes[0].hold_bucket_for_test(&s.keys.key(2));
+    let unled = s.nodes[0].hold_drained_unled_for_test();
+    eprintln!("member 0 at 4 s: the attacker's bucket at {level:.2} s; drained {unled:.2} s while leading no view");
+    assert!(level < 3.0, "the attacker's bucket never drained: {level} s");
+    assert!(unled >= 0.5, "the bucket drained only {unled} s while member 0 led no view");
+}
+
+/// Once the bucket empties, the attacker's chains are out of the cap in that same tick, and stay out until the bucket
+/// has refilled to full, 6 s at 0.5 a second (@fable-reviewer's resume level: refilling a little doesn't hold again).
+#[test]
+fn an_empty_hold_bucket_lets_the_author_go_at_once_and_holds_again_only_when_full() {
+    let mut s = bucket_sim();
+    let a = s.keys.key(2);
+    let mut t = 0i64;
+    while s.nodes[0].cap_empties(&a) == 0 {
+        t += 10;
+        assert!(t <= 20_000, "the attacker's bucket never emptied at member 0");
+        s.run(t);
+    }
+    let (level, empty) = s.nodes[0].hold_bucket_for_test(&a);
+    eprintln!("member 0: the attacker's bucket emptied at {t} ms");
+    assert!(empty && level < 0.05, "emptied: level {level}, empty {empty}");
+    assert!(!s.nodes[0].cap_held_by_for_test(&a), "the attacker still made the cap in the tick its bucket emptied");
+    for dt in [100i64, 3_000, 5_800] {
+        s.run(t + dt);
+        let (level, empty) = s.nodes[0].hold_bucket_for_test(&a);
+        assert!(empty, "at +{dt} ms the bucket holds again at {level} s, short of full");
+        assert!(!s.nodes[0].cap_held_by_for_test(&a), "at +{dt} ms the attacker made the cap");
+    }
+    s.run(t + 6_200);
+    let (level, empty) = s.nodes[0].hold_bucket_for_test(&a);
+    assert!(!empty, "at +6.2 s the bucket ({level} s) still hadn't resumed");
+}
+
+/// The control: without the hold bucket (`NoHoldBucket`), the attack at 75 frames back stalls the honest members past
+/// the bound again.
+#[cfg(feature = "mutants")]
+#[test]
+fn without_the_hold_bucket_stale_stamps_stall_finality() {
+    let p = {
+        let (n, h) = (4u32, 2usize);
+        let mut s = hostile_sim_with(n, 1, h, 0, |c| c.mutation = Some(crate::core::Mutation::NoHoldBucket));
+        let hs = s.hostile.as_mut().unwrap();
+        hs.kinds = 0;
+        hs.late_to = Some((vec![0, 1], 75, 250));
+        progress(&mut s, &honest(n, h), 30_000)
+    };
+    print_cell("NoHoldBucket", 75, false, 1, &p);
+    assert!(p.longest_after_6s > BUCKET_STILL_MS, "the control didn't bite: {} ms", p.longest_after_6s);
+}
+
+/// Two hostile members at n = 7 (5 and 6, neither an admin), each running the targeted stale-stamp attack at the same
+/// targets. With `period` set they take turns: 5 sends for `period` ms and goes quiet for `period` ms, and 6 does the
+/// opposite, so each could hold while the other's bucket refills (@fable-reviewer: at a refill of half, two authors
+/// could hold the cap between them all the time). Returns the progress over `ms` and, per honest member, each
+/// attacker's empties.
+fn two_hostile_cell(
+    seed: u64,
+    targets: &[usize],
+    back: u64,
+    slow: bool,
+    period: Option<i64>,
+    ms: i64,
+) -> (Progress, Vec<(u64, u64)>) {
+    let (n, a, b) = (7u32, 5usize, 6usize);
+    let keys = TestKeys::new(seed, n);
+    let (ka, kb) = (keys.key(a), keys.key(b));
+    let mut s = Sim::with(n, seed, |c| {
+        c.genesis_gov =
+            GovState::genesis(c.members.iter().map(|m| (*m, if *m == ka || *m == kb { 0 } else { ROLE_ADMIN })));
+    });
+    s.drive_protocol = true;
+    let attacker = |who: usize, phase: i64| {
+        let mut h = Hostile::new(&s.keys, who, 0);
+        h.kinds = 0;
+        h.late_to = Some((targets.to_vec(), back, 250));
+        if let Some(p) = period {
+            h.late_duty = Some((p, p));
+            h.late_phase = phase;
+        }
+        h
+    };
+    let (ha, hb) = (attacker(a, 0), attacker(b, period.unwrap_or(0)));
+    s.hostile = Some(ha);
+    s.hostile2 = Some(hb);
+    if slow {
+        s.delay = vec![(95, 105); n as usize];
+    }
+    let who: Vec<usize> = (0..5).collect();
+    let p = progress_released(&mut s, &who, ms, targets, &[a, b]);
+    let empties = who.iter().map(|&i| (s.nodes[i].cap_empties(&ka), s.nodes[i].cap_empties(&kb))).collect();
+    (p, empties)
+}
+
+/// Two hostile authors at n = 7, at once or taking turns (6.5 s and 8 s). Most shapes are guards: they don't stall
+/// n = 7 without the bucket either (at most 0.2 s from 6 s [V], a scan of 96 shapes). One does: four of the five
+/// honest members targeted, 120 frames back on ~100 ms links, seed 4 (15.9 s stood still without the bucket [V]).
+#[test]
+#[ignore = "n = 7, 60 s runs: release (--include-ignored)"]
+fn two_hostile_authors_at_n_7_from_the_start_stand_no_member_still() {
+    let mut worst = 0i64;
+    let mut shapes = Vec::new();
+    for targets in [&[0usize, 1][..], &[0, 1, 2]] {
+        for (back, slow) in [(75u64, false), (90, true)] {
+            for seed in [1u64, 3] {
+                shapes.push((targets, back, slow, seed));
+            }
+        }
+    }
+    shapes.push((&[0, 1, 2, 3], 120, true, 4));
+    for (targets, back, slow, seed) in shapes {
+        for period in [None, Some(6_500i64), Some(8_000)] {
+            let (p, empties) = two_hostile_cell(seed, targets, back, slow, period, 60_000);
+            println!(
+                "TWO targets {targets:?} back {back} links {} period {period:?} seed {seed}: longest {} ms, {} ms from 6 \
+                 s, released {:?} ms, final {}; empties (5, 6) per honest member {empties:?}",
+                if slow { "~100 ms" } else { "default" },
+                p.longest_ms,
+                p.longest_after_6s,
+                p.released_at,
+                p.last
+            );
+            assert_one_burst(&p, &format!("targets {targets:?} back {back} period {period:?} seed {seed}"));
+            worst = worst.max(p.longest_after_6s);
+        }
+    }
+    println!("TWO worst from 6 s: {worst} ms");
 }
 
 /// The control: with the cut floor off, the same attack stalls the honest members again.

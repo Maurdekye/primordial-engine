@@ -505,6 +505,16 @@ pub struct AgreeStats {
     /// is off the signature grid in force: the replica's grid is fixed at its start, so after a rate change it records
     /// the old interval's frames and they are refused here. 0 from a source without frame signatures.
     pub sig_own_off_grid: u64,
+    /// (S3 v1.29; v0.1.4, agreement.md 3, the hold bucket.) How often an author's hold bucket emptied at this member:
+    /// its chains held this member's cut at the parent past the budget, so its claims were let go until the bucket
+    /// refilled. A running total. Honest members don't empty it in the rows measured; a count that keeps rising points
+    /// at a member stamping stale entries, or at one whose link is seconds behind, for the admin indicators
+    /// (`Node::cap_empties` gives it per author). It removes nobody. 0 from a source without it.
+    pub cap_empties: u64,
+    /// (S3 v1.29; v0.1.4, agreement.md 3, the lockout.) How many authors are locked out now: their hold bucket emptied
+    /// within `halving_keep_s`, so their claims hold nothing at or below the parent at this member. 0 from a source
+    /// without it.
+    pub cap_locked: u64,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].
