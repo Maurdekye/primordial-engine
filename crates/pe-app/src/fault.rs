@@ -265,8 +265,11 @@ fn target(w: &PeWorld) -> Option<(ObjectId, Shape)> {
 }
 
 /// pe-replica's `PeWorld` with this machine's injected fault, if one is armed. Every call but `end_frame` is
-/// `PeWorld`'s own, the trait's defaulted ones included, and `end_frame` is too when no fault is armed or it is
-/// another frame.
+/// `PeWorld`'s own, and `end_frame` is too when no fault is armed or it is another frame. A trait method this impl
+/// doesn't name runs the trait's default, not `PeWorld`'s, so each one `PeWorld` implements is forwarded here, but
+/// for two sets left to their defaults: re-solve step 4's L4 hooks, which turn masked re-run jobs off in the app, and
+/// the script rows (`script_activations`, `module_sources`), which keep the app's script vote holds off
+/// (`tests/fault_world.rs` lists every method and fails on a new one).
 #[derive(Clone)]
 pub struct FaultWorld {
     inner: PeWorld,
@@ -351,6 +354,9 @@ impl WorldModel for FaultWorld {
     fn physical(&self) -> Vec<ObjectId> {
         self.inner.physical()
     }
+    fn physical_key(&self) -> Option<[u64; 4]> {
+        self.inner.physical_key()
+    }
     fn hands(&self) -> Vec<HandRow> {
         self.inner.hands()
     }
@@ -359,6 +365,9 @@ impl WorldModel for FaultWorld {
     }
     fn players(&self) -> Vec<PlayerRow> {
         self.inner.players()
+    }
+    fn respawn_point(&self) -> Option<Pos> {
+        self.inner.respawn_point()
     }
     fn settings(&self) -> PhysicsSettings {
         self.inner.settings()
