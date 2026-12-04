@@ -378,6 +378,9 @@ impl WorldModel for FaultWorld {
     fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId> {
         self.inner.write_poses(poses)
     }
+    fn write_grounds(&mut self, grounds: &[(ObjectId, Option<ObjectId>)]) {
+        self.inner.write_grounds(grounds)
+    }
     fn maintain_transforms(&mut self) -> u32 {
         self.inner.maintain_transforms()
     }
