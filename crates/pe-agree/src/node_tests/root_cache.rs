@@ -99,7 +99,8 @@ fn a_fork_of_an_entry_the_cut_includes_leaves_its_entries_as_they_were() {
     let before = answers(&s, 0, &cut);
     assert!(before.iter().flatten().flatten().any(|e| *e == original), "the cut includes the forked entry");
     let stamp = Clock(60).frame_at(HostTime(s.now)).unwrap();
-    let fork = twin.sign(twin.next_unsigned(Class::Input, stamp, Bytes::from(vec![9u8; 8])));
+    let unsigned = twin.next_unsigned(Class::Input, stamp, Bytes::from(vec![9u8; 8]));
+    let fork = twin.sign(unsigned);
     assert_ne!(fork.id(), original, "a fork, not the same entry");
     let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fork])));
     let key = s.keys.key(1);
