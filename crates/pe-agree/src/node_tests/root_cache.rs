@@ -227,6 +227,8 @@ struct FoldStats {
     unmemoized: u64,
     /// Folds that dropped kept blocks above a fork point (a sibling or an abandoned branch asked about).
     truncations: u64,
+    /// Of those, folds that kept blocks below the fork point and resumed there.
+    truncated_resumes: u64,
 }
 
 impl FoldStats {
@@ -239,6 +241,7 @@ impl FoldStats {
         self.judged += o.judged;
         self.unmemoized += o.unmemoized;
         self.truncations += o.truncations;
+        self.truncated_resumes += o.truncated_resumes;
     }
 }
 
@@ -261,6 +264,23 @@ fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
             "member {i}, cut {:?}: the memo serves other entries than a fresh fold",
             b.cut.at
         );
+        // Every fold resumes from the memo's last block in common with the ancestry, the fork point when it truncates
+        // (a sibling or an abandoned branch), and judges exactly the blocks above it, not the whole ancestry again.
+        if f.memo != Err(Vec::new()) {
+            assert_eq!(
+                f.judged as usize,
+                f.len - f.prefix,
+                "member {i}, cut {:?}: judged {} of {} with {} of the memo's {} blocks in common",
+                b.cut.at,
+                f.judged,
+                f.len,
+                f.prefix,
+                f.had
+            );
+        }
+        if f.prefix > 0 && f.prefix < f.had && f.prefix < f.len {
+            st.truncated_resumes += 1;
+        }
         st.checks += 1;
         st.judged += f.judged;
         st.unmemoized += f.len as u64;
@@ -396,6 +416,7 @@ fn the_fold_memo_never_keeps_a_block_with_a_missing_entry() {
     assert!(total.checks > 500, "only {} checks", total.checks);
     assert!(total.missing > 0, "no fold missed an entry: {total:?}");
     assert!(total.resumed > 0, "no fold resumed: {total:?}");
+    assert!(total.truncated_resumes > 0, "no fold truncated the memo above a fork point and resumed there: {total:?}");
     eprintln!("totals: {total:?}");
 }
 

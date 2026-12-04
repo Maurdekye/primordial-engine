@@ -517,6 +517,10 @@ pub(crate) struct FoldBoth {
     pub kept: usize,
     pub len: usize,
     pub judged: u64,
+    /// Before the fold: the memo's blocks still valid (same final block, epoch and rate), and how many of them lead
+    /// the ancestry (the fork point; blocks past it are truncated).
+    pub had: usize,
+    pub prefix: usize,
 }
 
 /// One block of the effective-set fold ([`Node::fold`]), fully judged (no entry missing).
@@ -5884,6 +5888,12 @@ impl Node {
             }
             out
         };
+        let (had, prefix) = self
+            .root_cache
+            .borrow()
+            .as_ref()
+            .filter(|m| m.final_block == self.final_block && m.epoch == self.core.epoch() && m.rate_hz == self.rate_hz)
+            .map_or((0, 0), |m| (m.blocks.len(), m.blocks.iter().zip(&ids).take_while(|(b, id)| b.id == **id).count()));
         let judged = self.fold_blocks_judged.get();
         let memo = as_cut(self.fold(&chain, &ids));
         let judged = self.fold_blocks_judged.get() - judged;
@@ -5894,7 +5904,7 @@ impl Node {
             let e = if r.is_ok() { served(n) } else { Vec::new() };
             (r, e)
         });
-        Some(FoldBoth { memo, fresh, memo_entries, fresh_entries, kept, len: chain.len(), judged })
+        Some(FoldBoth { memo, fresh, memo_entries, fresh_entries, kept, len: chain.len(), judged, had, prefix })
     }
 
     #[cfg(test)]
