@@ -9047,7 +9047,8 @@ pub(crate) mod tests {
     /// (P2-8, on SimFs), so at the end each member's whole final log is read back, from memory and the spill: a late
     /// entry is final at its stamp below frames already final, so the log can't be read frame by frame as it goes.
     /// Returns what each member saw, whether the members' final logs are the same, and whether the final cut's agreed
-    /// root equals an oracle's: a fresh replica stepped from genesis over member 0's final log, then finalized at that cut.
+    /// root equals an oracle's: a fresh replica stepped from genesis over the final log of the member whose final cut is
+    /// the lower, then finalized at that cut.
     fn lossy_link_run(heal_s: f64, secs: u64, seed: u64) -> (Vec<LossySeen>, bool, Option<(Frame, bool)>) {
         lossy_link_run_with(LossyLinks::DESIGN, heal_s, secs, seed)
     }
@@ -9172,11 +9173,14 @@ pub(crate) mod tests {
             log.iter().map(|v| v.iter().map(|e| e.id()).collect()).collect()
         };
         let same_logs = ids(&logs[0]) == ids(&logs[1]);
-        // The oracle: member 0's final cut at or below `low`, replayed from genesis over member 0's log.
-        let oracle = sims[0].0.agree.final_cut().cloned().filter(|fc| fc.cut.at.frame.0 <= low).map(|fc| {
-            let mut fresh = crate::world::ball_pit(world(), &members, keys.key(0), RATE, clock.clone(), runner())
+        // The oracle: the final cut of a member that ends at `low` (member 0 if both do), replayed from genesis over
+        // that member's log. Either member may end ahead, by where the run's last vote falls, so the oracle takes the
+        // one whose cut the logs above reach.
+        let behind = (0..2).find(|&i| sims[i].0.agree.final_cut().is_some_and(|c| c.cut.at.frame.0 == low));
+        let oracle = behind.and_then(|i| sims[i].0.agree.final_cut().cloned().map(|fc| (i, fc))).map(|(i, fc)| {
+            let mut fresh = crate::world::ball_pit(world(), &members, keys.key(i), RATE, clock.clone(), runner())
                 .expect("a replica");
-            let mut source = FinalLog { fin: fc.clone(), frames: logs[0].clone() };
+            let mut source = FinalLog { fin: fc.clone(), frames: logs[i].clone() };
             // Step it from genesis over the recorded log to the cut, then compare its root there with the agreed one.
             fresh.set_budget(Duration::from_secs(3_600));
             let mut verdict = pe_seams::Finalized::NotReady;
