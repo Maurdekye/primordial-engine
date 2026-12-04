@@ -721,6 +721,34 @@ fn orphans_over_one_gap_cost_a_tick_linear_steps_not_quadratic() {
     assert!(!gaps.is_empty() && steps <= 4 * orphans as u64 + 16, "{steps} steps for the gaps {gaps:?}");
 }
 
+#[test]
+fn an_orphan_chain_adopted_at_once_trims_its_fetches_once_not_per_block() {
+    // v0.1.3, the 5-minute absence (@shader-lang's split of pe-app's 6.6 s returner tick): a member held a long run of
+    // orphans above one gap; the block that filled it adopted them all in one message, and each adopted block's commit
+    // trimmed the fetch set, walking every orphan left: quadratic in the run (2,451 orphans, 6.6 s in pe-app). Here
+    // member 1's fetches are lost while its orphans pile up, then they get through, and the run is adopted in one step.
+    let mut s = Sim::new(4, 7, vec![Role::Honest; 4], fast());
+    s.partition = Some((1, 1_000, 2_000));
+    s.no_fetch = Some((1, 1_000));
+    s.run(8_000);
+    let orphans = s.nodes[1].orphan_count();
+    assert!(orphans >= 60, "only {orphans} orphans: the run doesn't test the cost");
+    s.no_fetch = None;
+    let (mut adopted, mut steps) = (0usize, 0u64);
+    for t in 8_001..=12_000 {
+        let (g, o) = (s.nodes[1].gap_steps(), s.nodes[1].orphan_count());
+        s.run(t);
+        let gone = o.saturating_sub(s.nodes[1].orphan_count());
+        if gone > adopted {
+            (adopted, steps) = (gone, s.nodes[1].gap_steps() - g);
+        }
+    }
+    eprintln!("{steps} gap-walk steps in the step that adopted {adopted} of {orphans} orphans");
+    assert!(adopted * 2 >= orphans, "the run wasn't adopted at once: at most {adopted} of {orphans} in one step");
+    // Measured: 15,884 steps adopting 127, trimmed per block.
+    assert!(steps <= 4 * adopted as u64 + 16, "{steps} gap-walk steps adopting {adopted} of {orphans} orphans");
+}
+
 /// The block-fetch cliff (v0.1.3; @shader-lang's sim of S1's S-slow): member 3 is dark from `dark.0` to `dark.1` ms,
 /// its links `lag` ms one way all along. Returns the sim after `until` ms, and how many finals member 3 was behind the
 /// least of the others at the end.
