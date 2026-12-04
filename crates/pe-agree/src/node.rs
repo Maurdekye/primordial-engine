@@ -460,6 +460,12 @@ fn entry_bytes(e: &SignedEntry) -> usize {
 /// and asked for again for good. One entry always goes, since a single entry fits `L_msg` (`MAX_PAYLOAD` is 1 MiB + 4 KiB).
 const ENTRIES_MSG_BYTES: usize = 1 << 20;
 
+/// How many final entries [`Node::trim`] moves out of memory per tick, at most (v0.1.3, the on-time ticks after a long
+/// return: one final cut of a 5-minute backlog trimmed 46,694 entries over 16,975 frames in one call, 68-69 ms with the
+/// log on disk [V]). The rest goes on the next ticks; until then `kept_from` stays at the first frame still in memory,
+/// so every read is served as before.
+const TRIM_PER_TICK: usize = 5_000;
+
 /// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
 /// cap's span, so the bucket is unchanged at the defaults.
 const CHECK_BURST_S: f64 = 40.0;
@@ -636,7 +642,9 @@ pub struct Node {
     ack_delay: BTreeMap<MemberKey, std::collections::VecDeque<i64>>,
     final_by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
     final_bytes: usize,
-    predicted: BTreeMap<Frame, Vec<SignedEntry>>,
+    /// Per stamp, the linked entries beyond the final cut, each with its id (hashed once, when predicted; finalize
+    /// takes the judged ones out by id, with no hashing).
+    predicted: BTreeMap<Frame, Vec<(EntryRef, SignedEntry)>>,
     pred_head: BTreeMap<ChainKey, (u64, EntryRef)>,
     view_by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
     /// The highest horizon given out (S2 v1.15): it never goes back.
@@ -717,6 +725,10 @@ pub struct Node {
     /// Trim passes (one per tick) that a pin stopped while the kept bytes were over `keep_bytes` (the coordinator's
     /// ruling C: kept, reported): how long a pin held over the cap, in ticks, not how many entries it kept.
     pinned_over_cap: u64,
+    /// [`TRIM_PER_TICK`] (a test may lower it), what this tick may still trim, and whether a trim stopped on it.
+    trim_per_tick: usize,
+    trim_budget: usize,
+    trim_pending: bool,
     /// (9.2, a deferred merge) The driver's held merges: each package's base, and the final frame past which the hold
     /// lapses (twice the window past the merge's final cut).
     held_merges: BTreeMap<PackageId, (Frame, Frame)>,
@@ -1631,6 +1643,9 @@ impl Node {
             landings: crate::ready::Landings::new(cfg.ready_age as u64),
             pins: BTreeMap::new(),
             pinned_over_cap: 0,
+            trim_per_tick: TRIM_PER_TICK,
+            trim_budget: TRIM_PER_TICK,
+            trim_pending: false,
             held_merges: BTreeMap::new(),
             merges_lapsed: 0,
             led_m: BTreeMap::new(),
@@ -3115,7 +3130,7 @@ impl Node {
         // never reorders a frame.
         let mut v: Vec<SignedEntry> = self.final_by_frame.get(&f).cloned().unwrap_or_default();
         if let Some(p) = self.predicted.get(&f) {
-            v.extend(p.iter().cloned());
+            v.extend(p.iter().map(|(_, e)| e.clone()));
         }
         self.order(&mut v);
         let old = self.view_by_frame.get(&f);
@@ -3150,7 +3165,8 @@ impl Node {
                 break;
             }
             let e = next[0].clone();
-            head = Some((e.entry.seq, e.id()));
+            let id = e.id();
+            head = Some((e.entry.seq, id));
             if self.before_admission(&e) {
                 // Void at its cut whatever comes (S3 v1.20): never served, so never applied and then taken back
                 // (@fable-reviewer's point 1 on the M3 plan).
@@ -3158,7 +3174,7 @@ impl Node {
             }
             // At any stamp: one below the final frame is pending, and applied at its stamp (S2 v1.15).
             touched.push(e.entry.stamp);
-            self.predicted.entry(e.entry.stamp).or_default().push(e);
+            self.predicted.entry(e.entry.stamp).or_default().push((id, e));
         }
         if let Some(h) = head {
             self.pred_head.insert(key, h);
@@ -3288,21 +3304,16 @@ impl Node {
             // and now void, changes nothing (@fable-reviewer's M1 on 67e61e31b: it was reported on arrival and again here).
             // A frame's view (final and predicted, in an order that depends on the set alone) changes only where a
             // judged entry was served and isn't final, or is final and wasn't served; elsewhere a predicted entry became
-            // final, so only the frame's final entries are put in order. One pass per stamp; an entry is hashed only
-            // where its place was judged.
+            // final, so only the frame's final entries are put in order. One pass per stamp, by the ids the prediction
+            // keeps: nothing is hashed here.
             let mut changed_below: HashSet<Frame> = HashSet::new();
             for (stamp, js) in judged {
                 let mut served: HashSet<EntryRef> = HashSet::new();
                 if let Some(v) = self.predicted.get_mut(&stamp) {
-                    let places: HashSet<ChainPlace> = js.iter().map(|j| j.0).collect();
                     let ids: HashSet<EntryRef> = js.iter().map(|j| j.1).collect();
-                    v.retain(|e| {
-                        if !places.contains(&place_of(e)) {
-                            return true;
-                        }
-                        let id = e.id();
-                        if ids.contains(&id) {
-                            served.insert(id);
+                    v.retain(|(id, _)| {
+                        if ids.contains(id) {
+                            served.insert(*id);
                             return false;
                         }
                         true
@@ -4458,6 +4469,8 @@ impl Node {
             // The log covers every frame trimmed from here on, empty ones too (L2 on d8f524ae0).
             spill.borrow_mut().start(self.kept_from);
         }
+        // The first frame left in memory for want of this tick's allowance.
+        let mut stopped = None;
         loop {
             let first = self.final_by_frame.keys().next().copied();
             match first {
@@ -4475,6 +4488,10 @@ impl Node {
                 _ => break,
             }
             let f = first.expect("matched above");
+            if self.trim_budget == 0 {
+                stopped = Some(f);
+                break;
+            }
             if let (Some(v), Some(spill)) = (self.final_by_frame.get(&f), &self.spill) {
                 // On disk before it leaves memory (P2-8): a re-run below `kept_from` reads it back.
                 spill.borrow_mut().append(f, v);
@@ -4484,9 +4501,16 @@ impl Node {
                 for e in &v {
                     self.final_at.remove(&place_of(e));
                 }
+                self.trim_budget = self.trim_budget.saturating_sub(v.len().max(1));
             }
             self.view_by_frame.remove(&f);
         }
+        // Stopped by the allowance: frames from the first one left are still served from memory.
+        let to = match stopped {
+            Some(f) => to.min(f),
+            None => to,
+        };
+        self.trim_pending = stopped.is_some();
         if to > self.kept_from {
             self.kept_from = to;
             self.late_low.retain(|_, (f, _)| *f >= to);
@@ -5483,9 +5507,15 @@ impl Node {
 
     /// `final_v` (a spilled frame's final entries) with the pending ones served at `frame`, in `entries_at`'s order.
     fn with_pending(&self, frame: Frame, mut v: Vec<SignedEntry>) -> Vec<SignedEntry> {
-        v.extend(self.predicted.get(&frame).into_iter().flatten().cloned());
+        // The final ones first, so a pending entry that is also final here is served once (the predicted ones carry
+        // their ids: only the final ones are hashed).
         let mut seen = std::collections::HashSet::new();
         v.retain(|e| seen.insert(e.id()));
+        for (id, e) in self.predicted.get(&frame).into_iter().flatten() {
+            if seen.insert(*id) {
+                v.push(e.clone());
+            }
+        }
         self.order(&mut v);
         v
     }
@@ -5910,6 +5940,34 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn fold_truncations(&self) -> u64 {
         self.fold_truncations.get()
+    }
+
+    /// Tests: how many final entries a tick may trim ([`TRIM_PER_TICK`]), from now on.
+    #[cfg(test)]
+    pub(crate) fn set_trim_per_tick(&mut self, n: usize) {
+        self.trim_per_tick = n;
+        self.trim_budget = n;
+    }
+
+    /// Tests: whether a trim stopped on the tick's allowance and goes on next tick.
+    #[cfg(test)]
+    pub(crate) fn trim_pending(&self) -> bool {
+        self.trim_pending
+    }
+
+    /// Tests: every predicted entry keeps its own id, and none is also final at its frame. The predicted entries.
+    #[cfg(test)]
+    pub(crate) fn check_predicted(&self) -> usize {
+        let mut n = 0;
+        for (f, v) in &self.predicted {
+            let finals: HashSet<EntryRef> = self.final_by_frame.get(f).into_iter().flatten().map(|e| e.id()).collect();
+            for (id, e) in v {
+                assert_eq!(*id, e.id(), "frame {f:?}: a predicted entry keeps another id");
+                assert!(!finals.contains(id), "frame {f:?}: an entry both final and predicted");
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Tests: empty the fold's memo (its answers are a cache: a fresh fold gives the same).
@@ -6452,6 +6510,10 @@ impl Agreement for Node {
         // (M2 F1, 4d) The signature interval at this rate: sig_every rounded to the cut grid.
         self.sigs.set_every(pe_seams::sig_interval(self.cfg.sig_every, self.cfg.cut_every(rate)));
         self.ticked = true;
+        self.trim_budget = self.trim_per_tick;
+        if self.trim_pending {
+            self.trim();
+        }
         self.present = clock.frame_at(now);
         if let Some(p) = self.present {
             for k in &self.cfg.members {

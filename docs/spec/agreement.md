@@ -1357,6 +1357,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     2-6 % of them with a few hand entries a frame [I] (96 KiB for 3,600 frames of 4 entries, 5.1 MB on disk [V],
     `tests/spill_std.rs`). A frame is read with one read per run, through a handle per segment kept open (about 4 us
     a frame in release on the development PC, the first read of a segment up to a few ms [V]).
+  - *A trim per tick* (v0.1.3, the on-time ticks after a long return). A trim moves at most `TRIM_PER_TICK` (5,000)
+    final entries out of memory a tick; the rest goes on the next ticks (`tick` resumes it). Until then `kept_from`
+    stays at the first frame still in memory, so every read is served as before, from memory or the log, and
+    `kept_from` reaches the value an unbounded trim gives. A 5-minute backlog made final at once trimmed 46,694 entries
+    over 16,975 frames in one call: 68-69 ms with the log on disk, 50-52 ms of it the appends [V, one run]. The range
+    index's prune (`prune_by_seq`) isn't bounded: it drops every final row stamped below `kept_from` when it moves,
+    about 8 ms for those 46,694 rows [V], linear in the backlog. Rows (node_tests/staged.rs): a trim bounded to one
+    entry a tick reads as an unbounded member's, also across an epoch switch.
   - *A miss* (`AgreeStats::spill_misses`): `entries_spilled` below `kept_from` with nothing to give: past the cap,
     a failed disk, or no log. Only that read counts, since it is a late entry's re-run (`entries_for_cut` below
     `kept_from` doesn't). The replica then fails the job and repairs from the other members; pe-app tells the player
@@ -1908,7 +1916,8 @@ that range, past the usual time cap (`keep_s`) and byte cap (`keep_bytes`).
 - **The driver's pins.** `Agreement::pin_history(key, from)` keeps from `from` under a key of the driver's choice
   until `unpin_history(key)`, or until `from` falls out of the window. B pins its base from the trigger.
 - **Over the cap** (the coordinator's ruling C): a pin holds past `keep_bytes`. Each trim it stops is counted
-  (`Node::pinned_over_cap`, a count of trim passes, one per tick, not of entries; not yet in `AgreeStats`, whose
+  (`Node::pinned_over_cap`, a count of trim passes, about one per tick (a tick that resumes a trim under way and then
+  publishes a cut runs two), not of entries; not yet in `AgreeStats`, whose
   literals other crates spell out). The window, and so
   `history_budget_bytes`, bounds how much a pin keeps.
 - **Held merges** (divergence.md 9.2, "A merge across an earlier landing"; the coordinator's go, 2026-11-28). A

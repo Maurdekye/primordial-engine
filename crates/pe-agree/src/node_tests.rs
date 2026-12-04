@@ -4994,3 +4994,5 @@ mod outage;
 mod bucket_margin;
 // v0.1.3 (5-min absence, C): the root cache survives inserts and answers as a fresh build does.
 mod root_cache;
+// v0.1.3 (the on-time ticks after a 5-min return, (i)): a trim bounded per tick serves every frame as before.
+mod staged;

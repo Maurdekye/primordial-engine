@@ -297,7 +297,7 @@ fn a_joiners_entry_stamped_below_its_admission_frame_has_no_effect_anywhere() {
 }
 
 /// Give every member of `s` a spill on an in-memory file system (P2-8).
-fn spill_all(s: &mut Sim) {
+pub(super) fn spill_all(s: &mut Sim) {
     let nodes = std::mem::take(&mut s.nodes);
     s.nodes = nodes
         .into_iter()
