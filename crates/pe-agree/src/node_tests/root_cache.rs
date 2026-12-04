@@ -218,6 +218,8 @@ struct FoldStats {
     resumed: u64,
     /// Folds that resumed above the block making a membership change effective (the change was in the kept prefix).
     resumed_over_change: u64,
+    /// Folds that resumed below it (the change became effective in a judged block, after a kept prefix).
+    resumed_into_change: u64,
     /// Folds that answered entries missing.
     missing: u64,
     /// Blocks judged, and blocks a fold with no memo would have judged.
@@ -232,6 +234,7 @@ impl FoldStats {
         self.checks += o.checks;
         self.resumed += o.resumed;
         self.resumed_over_change += o.resumed_over_change;
+        self.resumed_into_change += o.resumed_into_change;
         self.missing += o.missing;
         self.judged += o.judged;
         self.unmemoized += o.unmemoized;
@@ -264,10 +267,12 @@ fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
         let kept_before = f.len - f.judged as usize;
         if f.judged > 0 && kept_before > 0 {
             st.resumed += 1;
-            if let Ok(Some(e)) = &f.memo
-                && ((e.at.height - fin - 1) as usize) < kept_before
-            {
-                st.resumed_over_change += 1;
+            if let Ok(Some(e)) = &f.memo {
+                if ((e.at.height - fin - 1) as usize) < kept_before {
+                    st.resumed_over_change += 1;
+                } else {
+                    st.resumed_into_change += 1;
+                }
             }
         }
         if let Err(m) = &f.memo
@@ -293,9 +298,10 @@ fn run_checking(s: &mut Sim, who: &[usize], until_ms: i64, st: &mut FoldStats) {
     }
 }
 
-/// A Leave inside the kept prefix: member 2 of 3 leaves, and an entry it signs after its Leave (by hand) reaches the
-/// others, so blocks above the Leave's judge it against the change. The links are slow, so several blocks wait above
-/// the final one.
+/// A Leave inside the kept prefix: member 2 of 3 leaves, and keeps signing entries after its Leave (by hand, one each
+/// 25 ms for 1.2 s), which reach the others, so blocks above the Leave's carry them and judge them against the change
+/// (void as `AfterLeave`; a fold resuming without the kept changes would serve them). The links are slow, so several
+/// blocks wait above the final one.
 #[test]
 fn the_fold_memo_equals_a_fresh_fold_across_a_leave_in_a_kept_block() {
     let mut total = FoldStats::default();
@@ -306,11 +312,15 @@ fn the_fold_memo_equals_a_fresh_fold_across_a_leave_in_a_kept_block() {
         run_checking(&mut s, &[0, 1], 1_500, &mut st);
         let present = s.clock.frame_at(HostTime(s.now)).unwrap();
         super::leave(&mut s, 2);
-        let late = s.builders[2].next(Class::Input, present, Bytes::from_static(b"after"));
-        let bytes = crate::codec::encode(&crate::codec::Wire::Entries(vec![late.clone()]));
         let from = s.keys.key(2);
-        for i in 0..2 {
-            s.nodes[i].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("a signed entry, held");
+        for k in 0..48 {
+            let at = s.clock.frame_at(HostTime(s.now)).unwrap().max(present);
+            let late = s.builders[2].next(Class::Input, at, Bytes::from_static(b"after"));
+            let bytes = crate::codec::encode(&crate::codec::Wire::Entries(vec![late]));
+            for i in 0..2 {
+                s.nodes[i].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("a signed entry, held");
+            }
+            run_checking(&mut s, &[0, 1], 1_500 + 25 * (k + 1), &mut st);
         }
         run_checking(&mut s, &[0, 1], 6_000, &mut st);
         eprintln!("seed {seed}: {st:?}");
@@ -321,20 +331,35 @@ fn the_fold_memo_equals_a_fresh_fold_across_a_leave_in_a_kept_block() {
     }
     assert!(total.checks > 500, "only {} checks", total.checks);
     assert!(total.resumed_over_change > 0, "no fold resumed above the Leave's block: {total:?}");
-    assert!(total.judged * 2 < total.unmemoized, "the memo saved little: {total:?}");
+    // The checker empties the memo before each pass, so each fold here judges about one block; what the memo saves a
+    // tick is a_block_above_the_final_one_is_judged_once_whichever_cut_is_asked's.
+    assert!(total.judged < total.unmemoized, "no fold resumed: {total:?}");
+    eprintln!("totals: {total:?}");
 }
 
-/// A silence tally that reaches quorum across blocks: member 3 of 4 goes down, and the others' `Remove{3, Silent}`
-/// votes land in different blocks, the first kept when the next is judged.
+/// A silence tally that reaches quorum across blocks: member 3 of 4 goes down at 1 s, and members 0, 1 and 2 sign
+/// `Remove{3, Silent}` by hand, `gap` ms apart from 1.5 s (before their own drivers would, at 4 s), so the votes land in
+/// different blocks: the first ones kept when the one reaching quorum is judged (a fold resuming from the epoch's base
+/// tally would miss them).
 #[test]
 fn the_fold_memo_equals_a_fresh_fold_across_a_silence_tally_over_two_blocks() {
     let mut total = FoldStats::default();
-    for seed in [611u64, 612] {
+    for (seed, gap) in [(611u64, 150i64), (612, 250), (613, 350), (614, 200)] {
         let mut s = Sim::with(4, seed, |c| c.silence_s = 3.0);
         s.drive_protocol = true;
         s.delay = vec![(60, 140); 4];
         s.down_from[3] = 1_000;
         let mut st = FoldStats::default();
+        run_checking(&mut s, &[0, 1, 2], 1_500, &mut st);
+        for i in 0..3 {
+            let p = s.clock.frame_at(HostTime(s.now)).unwrap();
+            let payload = pe_seams::Remove { key: s.keys.key(3), reason: pe_seams::RemoveReason::Silent }.encode();
+            let e = s.builders[i].next_unsigned(Class::Protocol, p, payload);
+            let e = s.nodes[i].submit(e).expect("own Remove refused");
+            s.submitted[i].push(e.id());
+            s.submitted_at[i].push(p);
+            run_checking(&mut s, &[0, 1, 2], 1_500 + gap * (i as i64 + 1), &mut st);
+        }
         run_checking(&mut s, &[0, 1, 2], 8_000, &mut st);
         eprintln!("seed {seed}: {st:?}");
         for i in 0..3 {
@@ -344,9 +369,12 @@ fn the_fold_memo_equals_a_fresh_fold_across_a_silence_tally_over_two_blocks() {
     }
     assert!(total.checks > 500, "only {} checks", total.checks);
     assert!(total.resumed_over_change > 0, "no fold resumed above the tally's block: {total:?}");
+    assert!(total.resumed_into_change > 0, "no fold resumed below the tally's block: {total:?}");
+    eprintln!("totals: {total:?}");
 }
 
-/// Missing entries: a member partitioned for half a second, and a slow link, so blocks arrive before their entries.
+/// Missing entries: a member partitioned for half a second, and slow directions (3 to 0, 2 to 1, 0 to 2: 250-300 ms
+/// more), so a leader's proposal reaches a member before an entry it names that comes the slow way.
 /// The memo never keeps a partly judged block, its missing ids equal a fresh fold's, and once the entries arrive its
 /// answers equal a fresh fold's again.
 #[test]
@@ -358,6 +386,8 @@ fn the_fold_memo_never_keeps_a_block_with_a_missing_entry() {
         s.stamp_lag[3] = 4;
         let start = 900 + 37 * seed as i64;
         s.partition = Some(((seed % 4) as usize, start, start + 500));
+        s.slow_link = Some((3, 0, 250, 50));
+        s.slow_links = vec![(2, 1, 250, 50), (0, 2, 250, 50)];
         let mut st = FoldStats::default();
         run_checking(&mut s, &[0, 1, 2, 3], 3_000, &mut st);
         eprintln!("seed {seed}: {st:?}");
