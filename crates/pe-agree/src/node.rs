@@ -598,8 +598,10 @@ pub struct Node {
     admitted_at: BTreeMap<MemberKey, Frame>,
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
-    /// Per final entry kept: the height of the cut that made it final (`final_entries` between two cuts, S3 v1.20).
-    final_at: HashMap<EntryRef, u64>,
+    /// Per final entry kept: the height of the cut that made it final (`final_entries` between two cuts, S3 v1.20). Keyed
+    /// by the entry's place on its chain (author, chain, seq): only one entry is final there (a fork of it is void), so
+    /// no entry is hashed to find it.
+    final_at: HashMap<ChainPlace, u64>,
     /// Per final cut that made an entry final below its parent's frame: the cut's frame and the lowest such stamp, by
     /// height. `final_entries` reads it to know how far below `from` its range reaches. Kept for cuts at or above
     /// `kept_from`.
@@ -1289,6 +1291,13 @@ struct RelayAsk {
     clean_since: Option<i64>,
     /// A head of the author's that others' votes claim and this member hasn't linked yet, and since when.
     waiting: Option<(ChainId, u64, i64)>,
+}
+
+/// An entry's place on its chain: (author, chain, seq). Only one entry is final at a place; forks share it.
+type ChainPlace = (MemberKey, pe_seams::ChainId, u64);
+
+fn place_of(e: &SignedEntry) -> ChainPlace {
+    (e.entry.author, e.entry.chain, e.entry.seq)
 }
 
 fn tie_rank(line: LineId, frame: Frame, author: &MemberKey) -> u64 {
@@ -3017,13 +3026,18 @@ impl Node {
     /// Tests: the height of the final cut that made `id` final here, while it is kept.
     #[cfg(test)]
     pub(crate) fn final_height(&self, id: &EntryRef) -> Option<u64> {
-        self.final_at.get(id).copied()
+        let e = self.final_by_frame.values().flatten().find(|e| e.id() == *id)?;
+        self.final_at.get(&place_of(e)).copied()
     }
 
     fn order(&self, v: &mut [SignedEntry]) {
         let line = self.cfg.line;
+        // tie_rank depends on the stamp and the author alone: one hash per pair, not per entry.
+        let mut ranks: HashMap<(Frame, MemberKey), u64> = HashMap::new();
         v.sort_by_cached_key(|e| {
-            (tie_rank(line, e.entry.stamp, &e.entry.author), e.entry.author, e.entry.chain, e.entry.seq)
+            let (f, a) = (e.entry.stamp, e.entry.author);
+            let r = *ranks.entry((f, a)).or_insert_with(|| tie_rank(line, f, &a));
+            (r, a, e.entry.chain, e.entry.seq)
         });
     }
 
@@ -3152,10 +3166,12 @@ impl Node {
             let old_ff = parent.at.frame;
             let mut touched: Vec<Frame> = Vec::new();
             let mut effective: Vec<SignedEntry> = Vec::new();
-            let mut judged: Vec<(Frame, EntryRef)> = Vec::new();
+            // Per stamp, each judged entry: its place, id, and whether it is a fork (never final).
+            let mut judged: BTreeMap<Frame, Vec<(ChainPlace, EntryRef, bool)>> = BTreeMap::new();
             for (key, id, v) in verdicts {
                 let Some(e) = self.log.get(&key, &id).cloned() else { continue };
-                judged.push((e.entry.stamp, id));
+                let fork = v == Verdict::Void(pe_log::VoidReason::Fork);
+                judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork));
                 if let Some(c) = self.pending_by_author.get_mut(&key.author) {
                     *c = c.saturating_sub(1);
                 }
@@ -3174,7 +3190,8 @@ impl Node {
             let (effective, mut after) = self.membership_rules(effective, &mut changes, &mut tally);
             self.tally = tally;
             let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
-            let finals: HashSet<EntryRef> = effective.iter().map(|e| e.id()).collect();
+            // Final entries by place: a judged entry is final iff it isn't a fork and its place is here.
+            let finals: HashSet<ChainPlace> = effective.iter().map(place_of).collect();
             for e in effective {
                 if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
                     pe_seams::Remove::of(&e)
@@ -3184,7 +3201,7 @@ impl Node {
                 }
                 touched.push(e.entry.stamp);
                 self.final_bytes += e.entry.payload.len() + 200;
-                self.final_at.insert(e.id(), at.height);
+                self.final_at.insert(place_of(&e), at.height);
                 if e.entry.stamp < old_ff {
                     *self.late_finals.entry(e.entry.author).or_default() += 1;
                     let row = self.late_low.entry(at.height).or_insert((at.frame, e.entry.stamp));
@@ -3217,18 +3234,32 @@ impl Node {
             // stamps, pending ones below the new final frame included (S2 v1.15). Below `kept_from` no view is kept to
             // compare, so a frame is reported only if its set changed: an entry served and now final, or never served
             // and now void, changes nothing (@fable-reviewer's M1 on 67e61e31b: it was reported on arrival and again here).
+            // A frame's view (final and predicted, in an order that depends on the set alone) changes only where a
+            // judged entry was served and isn't final, or is final and wasn't served; elsewhere a predicted entry became
+            // final, so only the frame's final entries are put in order. One pass per stamp; an entry is hashed only
+            // where its place was judged.
             let mut changed_below: HashSet<Frame> = HashSet::new();
-            for (stamp, id) in judged {
-                let mut served = false;
+            for (stamp, js) in judged {
+                let mut served: HashSet<EntryRef> = HashSet::new();
                 if let Some(v) = self.predicted.get_mut(&stamp) {
-                    let n = v.len();
-                    v.retain(|e| e.id() != id);
-                    served = v.len() != n;
+                    let places: HashSet<ChainPlace> = js.iter().map(|j| j.0).collect();
+                    let ids: HashSet<EntryRef> = js.iter().map(|j| j.1).collect();
+                    v.retain(|e| {
+                        if !places.contains(&place_of(e)) {
+                            return true;
+                        }
+                        let id = e.id();
+                        if ids.contains(&id) {
+                            served.insert(id);
+                            return false;
+                        }
+                        true
+                    });
                     if v.is_empty() {
                         self.predicted.remove(&stamp);
                     }
                 }
-                if served != finals.contains(&id) {
+                if js.iter().any(|(place, id, fork)| served.contains(id) != (!fork && finals.contains(place))) {
                     changed_below.insert(stamp);
                 }
                 touched.push(stamp);
@@ -3236,7 +3267,12 @@ impl Node {
             touched.sort();
             touched.dedup();
             for f in touched {
-                self.rebuild_reporting(f, changed_below.contains(&f));
+                if changed_below.contains(&f) {
+                    self.rebuild_reporting(f, true);
+                } else if let Some(mut fv) = self.final_by_frame.remove(&f) {
+                    self.order(&mut fv);
+                    self.final_by_frame.insert(f, fv);
+                }
             }
             let keys: Vec<ChainKey> =
                 block.cut.heads.iter().map(|h| ChainKey { author: h.author, chain: h.chain }).collect();
@@ -3823,7 +3859,7 @@ impl Node {
         let mut keep = Vec::with_capacity(effective.len());
         let mut ms: Vec<(Place, SignedEntry, MergePayload)> = Vec::new();
         for e in effective {
-            if let Some(reason) = ready_void.get(&e.id()) {
+            if let Some(reason) = (!ready_void.is_empty()).then(|| ready_void.get(&e.id())).flatten() {
                 after.push((e, *reason));
                 continue;
             }
@@ -4394,7 +4430,7 @@ impl Node {
             if let Some(v) = self.final_by_frame.remove(&f) {
                 self.final_bytes = self.final_bytes.saturating_sub(v.iter().map(entry_bytes).sum());
                 for e in &v {
-                    self.final_at.remove(&e.id());
+                    self.final_at.remove(&place_of(e));
                 }
             }
             self.view_by_frame.remove(&f);
@@ -6416,7 +6452,7 @@ impl Agreement for Node {
         }
         let low = low.map_or(from.frame, |l| l.min(from.frame));
         let in_range =
-            |e: &&SignedEntry| self.final_at.get(&e.id()).is_some_and(|h| *h > from.height && *h <= to.height);
+            |e: &&SignedEntry| self.final_at.get(&place_of(e)).is_some_and(|h| *h > from.height && *h <= to.height);
         Some(self.final_by_frame.range(low..to.frame).flat_map(|(_, v)| v.iter().filter(in_range).cloned()).collect())
     }
 
