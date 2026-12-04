@@ -1664,9 +1664,6 @@ impl Node {
     fn recast_pinned(&mut self) {
         let committed = self.core.committed().1;
         self.pinned_roots.retain(|c, _| c.height > committed);
-        if self.kept_missing() {
-            return;
-        }
         let Some((p, Check::Ok)) = self.candidate() else { return };
         let (id, parent, cut) = (p.block.id(), p.block.parent, p.block.cut.clone());
         if self.held(cut.at.frame) || self.core.split_cut_on(&parent).as_ref() != Some(&cut) {
@@ -4555,9 +4552,6 @@ impl Node {
     /// Record an abstention from the current proposal, if this member abstains from it: time out its view at once,
     /// carrying this member's heads, and push the omitted entries (lost in the outage, or still in flight).
     fn note_abstention(&mut self) {
-        if self.kept_missing() {
-            return;
-        }
         let Some((p, Check::Ok)) = self.checked_candidate() else { return };
         let Some(seq) = self.abstains(p) else { return };
         let view = p.block.view;
@@ -4648,7 +4642,7 @@ impl Node {
         }
     }
 
-    /// Whether the per-message abstention and re-cast may take the votable proposal as not `Ok` with no walk and no
+    /// Whether `receive`'s per-message abstention and re-cast may take the votable proposal as not `Ok` with no walk and no
     /// copy of the names: a `Missing` kept for it or an ancestor ([`Node::missing_carries`]) that still names an
     /// absent entry, or any `Missing` walked since this tick began. The second bounds a returner's walks on this path
     /// to one a tick: as it catches up, each message can bring the one entry the last walk named, or move its final
@@ -6183,12 +6177,17 @@ impl Agreement for Node {
                 first_err.map_or(Ok(()), Err)
             }
         };
-        // Both act only on an `Ok` check: while a kept `Missing` waits for entries they return at once, with no walk
-        // and no copy (a returner takes in about 1,000 messages a tick in pe-app). Running them per message, not once a
-        // tick, keeps the outage rule's reaction: once a tick, the hostile fuzzer's worst stand-still at n = 4 went from
-        // 2.0 to 2.7 s.
-        self.note_abstention();
-        self.recast_pinned();
+        // Both act only on an `Ok` check: while a kept `Missing` holds (`kept_missing`) they are skipped here, with no
+        // walk and no copy (a returner takes in about 1,000 messages a tick in pe-app); the tick's own calls check
+        // afresh. Running them per message, not once a tick, keeps the outage rule's reaction: once a tick, the hostile
+        // fuzzer's worst stand-still at n = 4 went from 2.0 to 2.7 s.
+        if self.kept_missing() {
+            let committed = self.core.committed().1;
+            self.pinned_roots.retain(|c, _| c.height > committed);
+        } else {
+            self.note_abstention();
+            self.recast_pinned();
+        }
         self.pump();
         r
     }

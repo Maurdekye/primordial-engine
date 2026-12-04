@@ -4915,7 +4915,7 @@ fn a_returning_member_checks_its_missing_proposal_on_arrivals_not_per_message() 
     let received = s.receive_cost.take().unwrap().iter().filter(|(to, ..)| *to == 1).count() as u64;
     let checks = s.nodes[1].candidate_checks() - checks0;
     println!("member 1 after its return: {checks} fresh checks for {received} messages; final {:?}", s.final_frame(1));
-    // Measured: 2,703 for 10,424 checked afresh per message; 114 for 10,446 with a kept `Missing`.
+    // Measured: 2,703 for 10,424 checked afresh per message; 119 for 10,424 with a kept `Missing`.
     assert!(checks * 20 < received, "{checks} fresh checks for {received} messages");
     assert!(s.final_frame(1).0 + 240 >= s.final_frame(0).0, "member 1 level again: {:?}", s.final_frame(1));
     s.assert_same_final_log();
