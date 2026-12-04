@@ -684,6 +684,10 @@ pub struct Core {
     /// Orphans whose parent just arrived, taken in one by one (see `on_proposal`).
     adopting: Vec<Proposal>,
     adopting_now: bool,
+    /// While above 0, blocks come in as a batch (orphans adopted, a range taken in): a commit leaves the fetch set's
+    /// trim to the batch's end (`trim_due`), which is the same set once the batch is in ([`Core::trim_fetches`]).
+    batching: u32,
+    trim_due: bool,
     ranges_taken: u64,
     /// Self-test verdicts per split cut and member (S3 v1.3).
     verdicts: BTreeMap<CutRef, BTreeMap<MemberKey, Verdict>>,
@@ -799,6 +803,8 @@ impl Core {
             range_served: ServeBudget::default(),
             adopting: Vec::new(),
             adopting_now: false,
+            batching: 0,
+            trim_due: false,
             ranges_taken: 0,
             verdicts: BTreeMap::new(),
             out: Vec::new(),
@@ -1289,16 +1295,19 @@ impl Core {
         let last = &chain[fed - 1];
         let next_from = (last.block.id(), last.block.height());
         let top_qc = chain[fed].parent_qc.clone();
+        self.batching += 1;
         for p in chain.into_iter().take(fed) {
             let id = p.block.id();
             if !self.blocks.contains_key(&id) {
                 self.requested.insert(id);
             }
             if let Err(f) = self.on_proposal(p, now, verifier) {
+                self.end_batch();
                 self.catch_up = Some(cu);
                 return Err(f);
             }
         }
+        self.end_batch();
         self.note_qc(&top_qc, now);
         if self.commit_target.is_some() {
             self.advance_commit();
@@ -1752,17 +1761,40 @@ impl Core {
         self.quick_views.retain(|sv| *sv + 1 >= v);
         self.spared_views.retain(|sv| *sv + 1 >= v);
         self.orphans.retain(|(pv, _), _| *pv >= cv);
-        // Fetches only while still needed: a gap below the commit target or an orphan, or an orphan itself (a block
-        // fetched whose parent is still missing). The rest (blocks committed meanwhile, ids nobody serves) would only
-        // grow the set.
+        self.pending_votes.retain(|_, pv| pv.view >= cv);
+        self.verdicts.retain(|c, _| c.height >= h);
+        if self.batching > 0 {
+            self.trim_due = true;
+        } else {
+            self.trim_fetches();
+        }
+    }
+
+    /// Fetches only while still needed: a gap below the commit target or an orphan, or an orphan itself (a block
+    /// fetched whose parent is still missing). The rest (blocks committed meanwhile, ids nobody serves) would only grow
+    /// the set. It walks every orphan down to its gap, so a batch runs it once at its end, not once per commit: a run
+    /// of orphans adopted at once, each committing, made it quadratic in the run (2,451 orphans, 6.6 s in pe-app after
+    /// a 5-minute absence). Within a batch the set may still hold ids a trim would have dropped. Two things read it
+    /// then. `on_proposal`'s `wanted`, for the block being fed: a range marks each block just before feeding it, and an
+    /// adopted orphan's mark is kept anyway as the gap below the next orphan, but the last block of an adopted run keeps
+    /// its mark to the batch's end, so a fetched block is kept where a trim between could have left it unmarked and
+    /// dropped it (a view other than the current one). And `request`, which sends a fetch only for an id not in the
+    /// set: one dropped and asked for again within a batch waits for the next re-send.
+    fn trim_fetches(&mut self) {
         let mut needed: BTreeSet<BlockId> = self.orphans.values().map(|o| o.block.id()).collect();
         let parents = self.orphan_parents();
         let mut memo = HashMap::new();
         needed.extend(self.orphans.values().filter_map(|o| self.gap_below_in(&parents, &mut memo, o.block.parent)));
         needed.extend(self.target_gap_in(&parents, &mut memo));
         self.requested.retain(|id| needed.contains(id));
-        self.pending_votes.retain(|_, pv| pv.view >= cv);
-        self.verdicts.retain(|c, _| c.height >= h);
+    }
+
+    /// The end of a batch of blocks (see `batching`): the fetch set's trim, if a commit put it off.
+    fn end_batch(&mut self) {
+        self.batching -= 1;
+        if self.batching == 0 && std::mem::take(&mut self.trim_due) {
+            self.trim_fetches();
+        }
     }
 
     // ---- receiving ----
@@ -2012,9 +2044,11 @@ impl Core {
         }
         if !self.adopting_now {
             self.adopting_now = true;
+            self.batching += 1;
             while let Some(o) = self.adopting.pop() {
                 let _ = self.on_proposal(o, now, verifier);
             }
+            self.end_batch();
             self.adopting_now = false;
         }
         // Votes that came before the block.
