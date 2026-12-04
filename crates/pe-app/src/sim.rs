@@ -8972,9 +8972,6 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// What's wrong with a [`dark_member_run`]'s outcome, if anything. Every member's finality should reach the
-    /// present (within the cut lag), with no divergence, no failed rung and no void; only member 2 may be damaged, once
-    /// (more than `keep_s` behind its final cut, it imports at rung 2).
     /// v0.1.4 (agreement.md 3): no honest row empties a hold bucket of the backlog cap. A link seconds behind can;
     /// none of these rows' links is.
     fn assert_no_cap_empties<'a>(sims: impl IntoIterator<Item = &'a Sim>, what: &str) {
@@ -8984,6 +8981,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// What's wrong with a [`dark_member_run`]'s outcome, if anything. Every member's finality should reach the
+    /// present (within the cut lag), with no divergence, no failed rung and no void; only member 2 may be damaged, once
+    /// (more than `keep_s` behind its final cut, it imports at rung 2).
     fn dark_member_faults(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<String> {
         dark_member_faults_at(keep_s, dark, frames, None)
     }

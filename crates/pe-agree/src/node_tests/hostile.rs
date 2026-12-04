@@ -963,6 +963,65 @@ fn without_the_lockout_a_refilled_bucket_stalls_finality() {
     assert!(p.still_after(t0) > 1_000, "the control didn't bite: {} ms after {t0} ms", p.still_after(t0));
 }
 
+/// The end of a lockout (@fable-reviewer): after `halving_keep_s` the author's claims hold at or below the parent
+/// again, with a full bucket, so an attacker that persists gets one episode per `halving_keep_s`, not one in all. An
+/// episode is two or three short stand-stills while the resumed hold flaps and the bucket drains to its next empty
+/// (1.2-2.1 s each [V]). With `halving_keep_s` set to 10 s, the back-20 attacker for 60 s (the coordinator's bounds):
+/// at most one empty per target per lockout period, each stand-still within [`BUCKET_STILL_MS`], and at most 3 s stood
+/// still past a second in each lockout period.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a 60 s run of four members: release (--include-ignored)")]
+fn a_persistent_attacker_gets_one_episode_per_lockout() {
+    let (n, h) = (4u32, 2usize);
+    let mut s = hostile_sim_with(n, 1, h, 0, |c| c.halving_keep_s = 10.0);
+    let hs = s.hostile.as_mut().unwrap();
+    hs.kinds = 0;
+    hs.late_to = Some((vec![0, 1], 20, 250));
+    let a = s.keys.key(h);
+    // Each target's empties, at the 100 ms step they happened.
+    let mut at: [Vec<i64>; 2] = [Vec::new(), Vec::new()];
+    let p = progress_watched(&mut s, &honest(n, h), 60_000, |s, t| {
+        for (i, v) in at.iter_mut().enumerate() {
+            while (v.len() as u64) < s.nodes[i].cap_empties(&a) {
+                v.push(t);
+            }
+        }
+    });
+    // Episodes: runs of consecutive 100 ms steps stood still past a second.
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for &t in &p.still_steps {
+        match runs.last_mut() {
+            Some((_, end)) if t - *end <= 100 => *end = t,
+            _ => runs.push((t, t)),
+        }
+    }
+    println!(
+        "LOCKOUT END back 20 seed 1, halving_keep_s 10 s, 60 s: longest {} ms; stand-stills past 1 s (from, until ms) \
+         {runs:?}; empties at targets 0 and 1 (ms) {at:?}",
+        p.longest_ms
+    );
+    assert!(p.longest_ms <= BUCKET_STILL_MS, "a stand-still of {} ms", p.longest_ms);
+    // Lockout periods from the first empty: at most one empty per target in each, and at most 3 s stood still past a
+    // second in each.
+    let first = at.iter().filter_map(|v| v.first()).copied().max().expect("both targets' buckets empty");
+    let periods = (60_000 - first) / 10_000 + 1;
+    assert!(at.iter().all(|v| v.len() as i64 <= periods), "empties {at:?} in {periods} lockout periods");
+    for k in 0..periods {
+        let (from, until) = (first + k * 10_000, first + (k + 1) * 10_000);
+        let still = 100 * p.still_steps.iter().filter(|&&t| t > from && t <= until).count() as i64;
+        assert!(still <= 3_000, "{still} ms stood still past a second in the lockout period from {from} ms");
+    }
+    // @fable-reviewer: nothing stands still past a second while both targets are locked out (from a second after the
+    // later of two empties to the earlier lockout's end).
+    for &e0 in &at[0] {
+        for &e1 in &at[1] {
+            let (from, until) = (e0.max(e1) + 1_000, (e0 + 10_000).min(e1 + 10_000));
+            let inside: Vec<i64> = p.still_steps.iter().copied().filter(|&t| t > from && t <= until).collect();
+            assert!(inside.is_empty(), "stood still at {inside:?} ms with both targets locked out ({e0}, {e1} ms)");
+        }
+    }
+}
+
 /// The whole sweep (@shader-lang's back.log): back-stamps 20-120 frames, default and ~100 ms links, four seeds. The
 /// integration job runs it.
 #[test]
@@ -1128,7 +1187,7 @@ fn two_hostile_cell(
 /// honest members targeted, 120 frames back on ~100 ms links, seed 4 (15.9 s stood still without the bucket [V]).
 #[test]
 #[ignore = "n = 7, 60 s runs: release (--include-ignored)"]
-fn two_hostile_authors_at_n_7_from_the_start_stand_no_member_still() {
+fn two_hostile_authors_at_n_7_from_the_start_stand_members_still_one_burst_at_most() {
     let mut worst = 0i64;
     let mut shapes = Vec::new();
     for targets in [&[0usize, 1][..], &[0, 1, 2]] {

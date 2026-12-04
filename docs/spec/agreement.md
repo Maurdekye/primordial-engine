@@ -757,7 +757,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       ends across a 5 s hitch, so the hitch empties nothing with or without the clamp [V, a trace;
       `a_5_s_hitch_empties_no_hold_bucket` is a guard). It refills at `cap_hold_refill` (0.5 s a second, local), on draining ticks too. Once it is
       empty, the author's claims hold the cap no more, in that same tick. A `cap_hold_s` of 0 means no author's claims
-      hold the cap at the parent at all.
+      hold the cap at all, above the parent too.
     - *Time to empty.* An author holding at the parent on a share f of the ticks empties its bucket after
       `cap_hold_s` / (f - `cap_hold_refill`) of holding: 6 s only at f = 1, 7.6-8.5 s measured at back 60 on ~100 ms
       links (seeds 1-4). Below f = 0.5 it never empties. Over the longest stand-still of every stalled cell of the sweep
@@ -787,6 +787,13 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       of real time, and two hostile authors at n = 7, at once or taking turns. Without the bucket they stand nobody
       still past the start, apart from one n = 7 shape (four of the five honest members targeted, 120 frames back on
       ~100 ms links, seed 4: 15.9 s without the bucket, one burst with it).
+    - *The end of a lockout.* After `halving_keep_s` the author's claims hold at or below the parent again with a full
+      bucket, so an attacker that persists gets one episode per `halving_keep_s` (300 s), not one in all: two or three
+      stand-stills of 1.2-2.1 s each while the resumed hold flaps and the bucket drains to its next empty, 3-5 s in all
+      [I, scaled from a run with `halving_keep_s` at 10 s: 4 empties per target in 60 s, and nothing stood still while
+      both targets were locked out; `a_persistent_attacker_gets_one_episode_per_lockout`]. At 20-30 frames
+      back, where no bucket stood nobody still, that is the price (the coordinator accepted the trade). An admin sees it in `cap_locked` and the
+      empties count, and a kick ends it.
     - The design bound [I, untested]: an author that regains holds but stops short of an empty (each hold under the
       time to empty, each rest as long) could stand a leader still up to half the time, and no empty is counted. No
       attacker in the node sim regains a hold once cuts flow; whether one can is the coordinator's next diagnosis (an
@@ -798,7 +805,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       quality, all pushing stamps up to several seconds behind (n = 4 and 8 on mixed links of 0.2-3 s, seeds 1-3;
       lowest level 2.70 s; those rows stand still 5.9-14.3 s at either size, with no empty, from the links alone). The
       lowest level any bucket reached is 0.51 s, in the 60 s blackout at n = 4 (seed 2). A 2 s bucket empties in that
-      row and costs 816 entries final late, with the same stand-still, with or without the lockout. So the size is
+      row and costs 816 entries final late, with the same stand-still, with or without the lockout (over the 20 s the
+      row runs after the empty; what a locked honest author pays over the rest of `halving_keep_s`, at a second
+      blackout for instance, isn't measured). So the size is
       3 s (the coordinator: 2 s only if it costs the honest rows nothing). pe-app's honest rows (dark, outage intake,
       lossy links, a slow member, the outage mark) assert no empties.
     - Scope: node level. Past an empty the replicas re-run the author's late entries, for up to `halving_keep_s` under
