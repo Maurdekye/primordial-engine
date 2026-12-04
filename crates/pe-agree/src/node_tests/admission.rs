@@ -361,11 +361,16 @@ fn a_quorum_keeps_finalizing_when_a_member_returns_from_a_long_dark() {
 }
 
 /// The control: with the cap held far below the parent as before v0.1.3 (`CapHeldBelowParent`), the same return
-/// stands still for most of the window.
+/// stands still for most of the window. The hold bucket (v0.1.4) is made too large to empty here: on its own it bounds
+/// this stand-still too, at about 6 s (3 s of hold refilling at 0.5 a second) [V, release, seed 504: 6,000 ms, against
+/// 16,900 ms without it], so with it the control would no longer show the far-below rule's effect.
 #[cfg(feature = "mutants")]
 #[test]
 fn held_below_the_parent_the_cap_stands_a_quorum_still_after_a_long_dark() {
-    let (still, finals, _) = long_dark_return(|c| c.mutation = Some(crate::core::Mutation::CapHeldBelowParent));
+    let (still, finals, _) = long_dark_return(|c| {
+        c.mutation = Some(crate::core::Mutation::CapHeldBelowParent);
+        c.cap_hold_s = 1e6;
+    });
     eprintln!("CapHeldBelowParent: member 0's longest stand-still {still} ms; final frames {finals:?} at 80 s");
     assert!(still >= 10_000, "the control stood still only {still} ms");
 }

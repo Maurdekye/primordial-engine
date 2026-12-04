@@ -2342,8 +2342,9 @@ fn a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame() {
     // pe-app keeps making hand entries past the pending cap (F3 S1: hands are never held), so a receiver whose
     // finality stands still long enough holds the cap and a full queue of an honest author's entries. n = 2 at 60 Hz,
     // two hands a frame, member 0 never paced; everything member 1 sends is held for 25 s from 3 s (its votes too),
-    // while member 0's entries keep reaching it: they pass 2,040 beyond its final cut (cap plus queue). Member 1 drops
-    // the overflow with no fault, and finality resumes once its messages flow.
+    // while member 0's entries keep reaching it: they pass 2,040 beyond its final cut (cap plus queue). Then member 1
+    // dropped the overflow with no fault; since P2-2 (no pending cap) it holds them all. Finality resumes once its
+    // messages flow.
     // [V, release, seed 61] Before: 2,060 blame events (member 1 refused the overflow as RateExceeded). Now: none, and
     // 994 stall drops. In both, 2,584 of member 0's entries (stamps from 14.8 s on; 2,503 with K8 too) end void as
     // Late: the overflow's entries come back by range only after the cuts have passed their stamps. That is not this
@@ -2353,8 +2354,15 @@ fn a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame() {
     s.run(3_000);
     s.holding = Some(1);
     s.run(28_000);
-    // v0.1.3 P2-2: the backlog past the old cap waits (memory here, no disk store); nothing of an honest author is
-    // shed or refused.
+    // v0.1.3 P2-2: there is no pending cap any more, so member 0's entries past the old cap plus queue (2,040 beyond the
+    // final cut) are simply held, within its rate budget: nothing of an honest author waits, is shed or is refused.
+    // The premise is that member 1 holds more than that many beyond its final cut when the stall ends.
+    let key0 = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+    let fin0 = s.nodes[1]
+        .final_cut()
+        .and_then(|c| c.cut.heads.iter().find(|h| h.chain == key0.chain).map(|h| h.seq))
+        .unwrap_or(0);
+    let beyond = s.nodes[1].linked_seq(&key0).saturating_sub(fin0);
     let waiting = s.nodes[1].deferred_entries();
     s.release();
     s.run(48_000);
@@ -2366,8 +2374,11 @@ fn a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame() {
     s.assert_same_final_log();
     let low = (0..2).map(|i| s.final_frame(i)).min().unwrap();
     let late = s.passed(1).len();
-    eprintln!("member 1: {waiting} waiting in the stall; final {low:?}; {late} entries passed late");
-    assert!(waiting > 0, "member 1's queue never filled: the test doesn't bite");
+    eprintln!("member 1: {beyond} beyond its final cut, {waiting} waiting; final {low:?}; {late} entries passed late");
+    assert!(
+        beyond > 2_040,
+        "member 1 held only {beyond} beyond its final cut, within the old cap: the test doesn't bite"
+    );
     assert_eq!(s.nodes[1].shed_entries(), 0, "an honest author's backlog was shed");
     assert!(low.0 > 45 * 60, "finality didn't resume: {low:?}");
 }
