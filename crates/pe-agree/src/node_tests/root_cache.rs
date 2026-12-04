@@ -204,3 +204,215 @@ fn the_cached_answers_equal_fresh_builds_through_abandoned_cuts_and_orphans() {
     }
     assert!(checked > 500, "only {checked} checks");
 }
+
+// The fold's per-block memo (v0.1.3, the on-time pump ticks after a 5-min return): `entries_for_cut`, the candidate
+// check and the leader's reconfiguring-cut check share one fold over the blocks above the final one, kept block by
+// block, so a big block waiting there is judged once, whichever cut above it is asked about (@fable-reviewer's (a) and
+// its widening). Whatever the memo answers equals a fresh fold.
+
+/// What [`check_folds`] saw.
+#[derive(Default, Debug)]
+struct FoldStats {
+    checks: u64,
+    /// Folds that resumed from a kept block.
+    resumed: u64,
+    /// Folds that resumed above the block making a membership change effective (the change was in the kept prefix).
+    resumed_over_change: u64,
+    /// Folds that answered entries missing.
+    missing: u64,
+    /// Blocks judged, and blocks a fold with no memo would have judged.
+    judged: u64,
+    unmemoized: u64,
+}
+
+impl FoldStats {
+    fn add(&mut self, o: &FoldStats) {
+        self.checks += o.checks;
+        self.resumed += o.resumed;
+        self.resumed_over_change += o.resumed_over_change;
+        self.missing += o.missing;
+        self.judged += o.judged;
+        self.unmemoized += o.unmemoized;
+    }
+}
+
+/// At member `i`, the fold over each held block above its final cut, lowest first (so children resume from their
+/// parents): the memo's answer equals a fresh fold's, missing ids included, and a fold that misses entries keeps no
+/// block from the first one missing on.
+fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
+    let fin = s.nodes[i].final_cut().map_or(0, |c| c.cut.at.height);
+    let mut held: Vec<crate::core::Block> =
+        s.nodes[i].core().held_blocks().into_iter().map(|(_, b)| b).filter(|b| b.cut.at.height > fin).collect();
+    held.sort_by_key(|b| (b.cut.at.height, b.id()));
+    for b in held {
+        let Some(f) = s.nodes[i].fold_both(&b.cut) else { continue };
+        assert_eq!(f.memo, f.fresh, "member {i}, cut {:?}: the memo's fold differs from a fresh one", b.cut.at);
+        st.checks += 1;
+        st.judged += f.judged;
+        st.unmemoized += f.len as u64;
+        let kept_before = f.len - f.judged as usize;
+        if f.judged > 0 && kept_before > 0 {
+            st.resumed += 1;
+            if let Ok(Some(e)) = &f.memo {
+                if ((e.at.height - fin - 1) as usize) < kept_before {
+                    st.resumed_over_change += 1;
+                }
+            }
+        }
+        if let Err(m) = &f.memo {
+            if !m.is_empty() {
+                st.missing += 1;
+                assert!(f.kept < f.len, "member {i}, cut {:?}: a partly judged block was kept", b.cut.at);
+            }
+        }
+    }
+}
+
+/// Runs `s` to `until_ms`, checking the folds of members `who` every 5 ms.
+fn run_checking(s: &mut Sim, who: &[usize], until_ms: i64, st: &mut FoldStats) {
+    while s.now < until_ms * MS {
+        let next = s.now / MS + 1;
+        s.run(next);
+        if next % 5 == 0 {
+            for &i in who {
+                check_folds(s, i, st);
+            }
+        }
+    }
+}
+
+/// A Leave inside the kept prefix: member 2 of 3 leaves, and an entry it signs after its Leave (by hand) reaches the
+/// others, so blocks above the Leave's judge it against the change. The links are slow, so several blocks wait above
+/// the final one.
+#[test]
+fn the_fold_memo_equals_a_fresh_fold_across_a_leave_in_a_kept_block() {
+    let mut total = FoldStats::default();
+    for seed in [601u64, 602] {
+        let mut s = Sim::new(3, seed);
+        s.delay = vec![(60, 140); 3];
+        let mut st = FoldStats::default();
+        run_checking(&mut s, &[0, 1], 1_500, &mut st);
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        super::leave(&mut s, 2);
+        let late = s.builders[2].next(Class::Input, present, Bytes::from_static(b"after"));
+        let bytes = crate::codec::encode(&crate::codec::Wire::Entries(vec![late.clone()]));
+        let from = s.keys.key(2);
+        for i in 0..2 {
+            s.nodes[i].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("a signed entry, held");
+        }
+        run_checking(&mut s, &[0, 1], 6_000, &mut st);
+        eprintln!("seed {seed}: {st:?}");
+        for i in 0..2 {
+            assert_eq!(s.nodes[i].epoch(), 1, "seed {seed}: member {i} didn't reach epoch 1");
+        }
+        total.add(&st);
+    }
+    assert!(total.checks > 500, "only {} checks", total.checks);
+    assert!(total.resumed_over_change > 0, "no fold resumed above the Leave's block: {total:?}");
+    assert!(total.judged * 2 < total.unmemoized, "the memo saved little: {total:?}");
+}
+
+/// A silence tally that reaches quorum across blocks: member 3 of 4 goes down, and the others' `Remove{3, Silent}`
+/// votes land in different blocks, the first kept when the next is judged.
+#[test]
+fn the_fold_memo_equals_a_fresh_fold_across_a_silence_tally_over_two_blocks() {
+    let mut total = FoldStats::default();
+    for seed in [611u64, 612] {
+        let mut s = Sim::with(4, seed, |c| c.silence_s = 3.0);
+        s.drive_protocol = true;
+        s.delay = vec![(60, 140); 4];
+        s.down_from[3] = 1_000;
+        let mut st = FoldStats::default();
+        run_checking(&mut s, &[0, 1, 2], 8_000, &mut st);
+        eprintln!("seed {seed}: {st:?}");
+        for i in 0..3 {
+            assert_eq!(s.nodes[i].epoch(), 1, "seed {seed}: member {i} didn't remove the silent member");
+        }
+        total.add(&st);
+    }
+    assert!(total.checks > 500, "only {} checks", total.checks);
+    assert!(total.resumed_over_change > 0, "no fold resumed above the tally's block: {total:?}");
+}
+
+/// Missing entries: a member partitioned for half a second, and a slow link, so blocks arrive before their entries.
+/// The memo never keeps a partly judged block, its missing ids equal a fresh fold's, and once the entries arrive its
+/// answers equal a fresh fold's again.
+#[test]
+fn the_fold_memo_never_keeps_a_block_with_a_missing_entry() {
+    let mut total = FoldStats::default();
+    for seed in 1..=4u64 {
+        let mut s = Sim::new(4, 620 + seed);
+        s.delay[1] = (2, 180);
+        s.stamp_lag[3] = 4;
+        let start = 900 + 37 * seed as i64;
+        s.partition = Some(((seed % 4) as usize, start, start + 500));
+        let mut st = FoldStats::default();
+        run_checking(&mut s, &[0, 1, 2, 3], 3_000, &mut st);
+        eprintln!("seed {seed}: {st:?}");
+        total.add(&st);
+    }
+    assert!(total.checks > 500, "only {} checks", total.checks);
+    assert!(total.missing > 0, "no fold missed an entry: {total:?}");
+    assert!(total.resumed > 0, "no fold resumed: {total:?}");
+}
+
+/// The grid's rate is part of what the fold reads (`silence_frames`): a rate change empties the memo, and the next
+/// fold judges every block again; with the rate unchanged, it judges none.
+#[test]
+fn a_rate_change_empties_the_fold_memo() {
+    let mut s = Sim::new(3, 631);
+    s.delay = vec![(60, 140); 3];
+    s.run(1_000);
+    let cut = next_wanted(&mut s, 0);
+    let f = s.nodes[0].fold_both(&cut).expect("an ancestry");
+    assert!(f.len > 0 && f.memo.is_ok(), "{f:?}");
+    let again = s.nodes[0].fold_both(&cut).unwrap();
+    assert_eq!(again.judged, 0, "the same rate: judged again");
+    s.nodes[0].set_rate_hz(120);
+    let at_120 = s.nodes[0].fold_both(&cut).unwrap();
+    assert_eq!(at_120.judged as usize, at_120.len, "a rate change: not judged afresh");
+    assert_eq!(at_120.memo, at_120.fresh);
+    s.nodes[0].set_rate_hz(60);
+    assert_eq!(s.nodes[0].fold_both(&cut).unwrap().judged as usize, at_120.len, "back to 60: not judged afresh");
+}
+
+/// A block above the final one is judged once: with two or more blocks held in a line above the final one, once the
+/// highest has been folded, 20 more folds and `entries_for_cut` reads of any of them judge nothing.
+#[test]
+fn a_block_above_the_final_one_is_judged_once_whichever_cut_is_asked() {
+    let mut s = Sim::new(3, 641);
+    s.delay = vec![(60, 140); 3];
+    s.run(1_000);
+    let line = loop {
+        let fin = s.nodes[0].final_cut().map_or(0, |c| c.cut.at.height);
+        let held: std::collections::BTreeMap<crate::core::BlockId, crate::core::Block> =
+            s.nodes[0].core().held_blocks().into_iter().filter(|(_, b)| b.cut.at.height > fin).collect();
+        let top = held
+            .values()
+            .filter(|b| s.nodes[0].fold_both(&b.cut).is_some_and(|f| f.memo.is_ok()))
+            .max_by_key(|b| b.cut.at.height)
+            .cloned();
+        // The top block and its held ancestors above the final one.
+        let mut line = Vec::new();
+        let mut at = top;
+        while let Some(b) = at {
+            at = held.get(&b.parent).cloned();
+            line.push(b);
+        }
+        if line.len() >= 2 {
+            break line;
+        }
+        assert!(s.now < 6_000 * MS, "never two blocks in a line above the final one");
+        let next = s.now / MS + 1;
+        s.run(next);
+    };
+    let _ = s.nodes[0].fold_both(&line[0].cut);
+    let before = s.nodes[0].fold_blocks_judged();
+    for k in 0..20 {
+        let b = &line[k % line.len()];
+        let f = s.nodes[0].fold_both(&b.cut).unwrap();
+        assert_eq!(f.memo, f.fresh);
+        let _ = s.nodes[0].entries_for_cut(&b.cut, Frame(b.cut.at.frame.0.saturating_sub(1)));
+    }
+    assert_eq!(s.nodes[0].fold_blocks_judged(), before, "a block above the final one was judged again");
+}

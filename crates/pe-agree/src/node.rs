@@ -491,13 +491,46 @@ fn within_msg_bytes(mut es: Vec<SignedEntry>) -> Vec<SignedEntry> {
 /// nothing final for minutes, that rebuilt the whole unconfirmed span on every entry, and pe-replica's walk read
 /// about a frame a tick: the 5-minute absence, v0.1.3).
 struct RootCache {
-    cut: Cut,
-    /// The final block it was built on.
+    /// What the fold reads besides the blocks: the final block it starts from, the epoch, and the grid's rate
+    /// (`silence_frames` is in frames). Any change empties the memo.
     final_block: BlockId,
-    /// The ancestry it was built from, oldest first: each block's parent, then the cut's own block. A commit that
-    /// abandons the cut's branch, or a second block carrying the same cut under another parent, changes or ends it.
-    blocks: Vec<BlockId>,
+    epoch: u64,
+    rate_hz: u32,
+    /// The last ancestry folded, oldest first: the block above `final_block`, then each child. A block's id commits to
+    /// its parent and its cut, so a later ancestry with the same ids up to some block folds the same up to there.
+    blocks: Vec<FoldBlock>,
+}
+
+/// Tests: [`Node::fold_both`]'s answer: the reconfiguring cut or the missing ids, from the memo and afresh; the blocks
+/// the memo keeps after it; the ancestry's length; the blocks the memo's fold judged.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FoldBoth {
+    pub memo: Result<Option<Cut>, Vec<EntryRef>>,
+    pub fresh: Result<Option<Cut>, Vec<EntryRef>>,
+    pub kept: usize,
+    pub len: usize,
+    pub judged: u64,
+}
+
+/// One block of the effective-set fold ([`Node::fold`]), fully judged (no entry missing).
+struct FoldBlock {
+    id: BlockId,
+    /// Its effective entries (after the membership rules), by stamp.
     by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
+    /// Whether the membership changes grew in it (the epoch's reconfiguring cut E is the first such block).
+    reconfig: bool,
+    /// The fold's state after it.
+    after: FoldState,
+}
+
+/// The fold's running state: per chain, the highest stamp through the heads so far; the membership changes; the
+/// silence tally.
+#[derive(Clone)]
+struct FoldState {
+    highs: BTreeMap<ChainKey, Frame>,
+    changes: Changes,
+    tally: Tally,
 }
 
 pub struct Node {
@@ -519,9 +552,13 @@ pub struct Node {
     /// The last cut reported final (the genesis cut before any), and its block.
     final_heads: Cut,
     final_block: BlockId,
+    /// The effective-set fold's per-block memo ([`Node::fold`]), read by `entries_for_cut`, the candidate check and the
+    /// leader's reconfiguring-cut check.
     root_cache: std::cell::RefCell<Option<RootCache>>,
-    /// How many times `entries_for_cut` built the root cache (tests: it survives inserts).
+    /// How many folds judged at least one block (tests: the memo survives inserts).
     root_cache_builds: std::cell::Cell<u64>,
+    /// How many blocks the fold judged (tests: a waiting block is judged once).
+    fold_blocks_judged: std::cell::Cell<u64>,
     /// The last kept check of the votable proposal ([`Node::checked_candidate`]): an `Ok`, a reject that held entries
     /// can't undo (M1 redo F4), or a `Missing` until every entry it names has arrived.
     check_cache: std::cell::RefCell<Option<CheckMemo>>,
@@ -945,7 +982,7 @@ type Place = (Frame, u64, MemberKey, pe_seams::ChainId, u64);
 
 /// The membership changes made effective in an epoch so far (agreement.md 8), each key to its change's place in the
 /// final log's order ([`Place`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Changes {
     leaves: BTreeMap<MemberKey, Place>,
     /// Each admitted key's place and the role its verdict names.
@@ -1515,6 +1552,7 @@ impl Node {
             final_block,
             root_cache: std::cell::RefCell::new(None),
             root_cache_builds: std::cell::Cell::new(0),
+            fold_blocks_judged: std::cell::Cell::new(0),
             check_cache: std::cell::RefCell::new(None),
             candidate_checks: std::cell::Cell::new(0),
             deferred: BTreeMap::new(),
@@ -4379,8 +4417,8 @@ impl Node {
     /// block that makes a membership change (a `Leave` or an `Admit`) effective. Its descendants in this epoch must be
     /// suffix cuts.
     fn reconfig_of(&self, cut: &Cut) -> Result<Option<Cut>, Vec<EntryRef>> {
-        let Some(chain) = self.ancestry(cut) else { return Ok(None) };
-        let (_, at) = self.effective_by_block(&chain)?;
+        let Some(chain) = self.ancestry_refs(cut) else { return Ok(None) };
+        let at = self.fold(&chain)?;
         Ok(at.map(|i| chain[i].cut.clone()))
     }
 
@@ -4638,7 +4676,7 @@ impl Node {
     ///   needs an `Ok`.
     ///
     /// `None` is checked again each time: before the walk it is cheap (no parent block or no present yet), and after it
-    /// (`effective_in` answering an empty error) a certified chain doesn't link, which takes more than t faulty voters.
+    /// (the fold answering an empty error) a certified chain doesn't link, which takes more than t faulty voters.
     /// A kept `Ok` assumes the present never moves back past the frame tolerance: pe-net's clock is steered gradually,
     /// and the cut was checked once at an honest present (@chunks-reviewer's note on 02bdd909).
     fn checked_candidate(&self) -> Option<(&core::Proposal, Check)> {
@@ -4733,8 +4771,8 @@ impl Node {
         // The d1 rule counts from the previous final cut, not the parent: every entry the cut's uncommitted ancestry
         // includes must be held too, or the root can't be the final log's (the pipelined-void fix).
         if matches!(c, Check::Ok) {
-            let chain = self.ancestry(&p.block.cut)?;
-            if let Err(missing) = self.effective_in(&chain) {
+            let chain = self.ancestry_refs(&p.block.cut)?;
+            if let Err(missing) = self.fold(&chain) {
                 if missing.is_empty() {
                     return None;
                 }
@@ -5312,23 +5350,38 @@ impl Node {
         out
     }
 
-    /// The entries `chain` (oldest first, from just above the final cut) makes effective, each block judged against
-    /// its parent as at finalization; or every entry missing for that.
-    fn effective_in(&self, chain: &[Block]) -> Result<Vec<SignedEntry>, Vec<EntryRef>> {
-        self.effective_by_block(chain).map(|(out, _)| out)
-    }
-
-    /// As [`Node::effective_in`], with the `Leave` rules applied block by block, and the index of the first block that
-    /// makes a `Leave` effective (the epoch's reconfiguring cut E), if any.
-    fn effective_by_block(&self, chain: &[Block]) -> Result<(Vec<SignedEntry>, Option<usize>), Vec<EntryRef>> {
-        let mut parent = &self.final_heads;
-        let mut highs = self.final_high.clone();
-        let mut out = Vec::new();
+    /// The effective-set fold over `chain` (an ancestry from [`Node::ancestry_refs`], oldest first): each block's
+    /// effective entries above its parent, with the `Leave` rules applied block by block. Returns the index of the first
+    /// block that makes a membership change effective (the epoch's reconfiguring cut E), if any, or the entries missing
+    /// to judge the ancestry (empty: a certified chain that doesn't link, more than t faulty voters).
+    ///
+    /// Each fully judged block is kept in `root_cache` with the fold's state after it, so a later fold over an ancestry
+    /// with the same blocks up to some point resumes there: a big block waiting above the final one is judged once,
+    /// whichever cut above it is asked about. From the first block with a missing entry on, nothing is kept, but the
+    /// missing ids of every block above it are still collected, as a full fold does.
+    fn fold(&self, chain: &[&Block]) -> Result<Option<usize>, Vec<EntryRef>> {
+        let mut memo = self.root_cache.borrow_mut();
+        let (epoch, rate_hz) = (self.core.epoch(), self.rate_hz);
+        if !memo.as_ref().is_some_and(|m| m.final_block == self.final_block && m.epoch == epoch && m.rate_hz == rate_hz) {
+            *memo = Some(RootCache { final_block: self.final_block, epoch, rate_hz, blocks: Vec::new() });
+        }
+        let memo = memo.as_mut().expect("set above");
+        let ids: Vec<BlockId> = chain.iter().map(|b| b.id()).collect();
+        let kept = memo.blocks.iter().zip(&ids).take_while(|(m, id)| m.id == **id).count();
+        let reconfig_in = |blocks: &[FoldBlock]| blocks.iter().position(|b| b.reconfig);
+        if kept == chain.len() {
+            return Ok(reconfig_in(&memo.blocks[..kept]));
+        }
+        memo.blocks.truncate(kept);
+        let mut st = match memo.blocks.last() {
+            Some(b) => b.after.clone(),
+            None => FoldState { highs: self.final_high.clone(), changes: Changes::default(), tally: self.tally.clone() },
+        };
+        let mut parent = if kept == 0 { &self.final_heads } else { &chain[kept - 1].cut };
         let mut missing = Vec::new();
-        let mut changes = Changes::default();
-        let mut tally = self.tally.clone();
-        let mut reconfig = None;
-        for (i, b) in chain.iter().enumerate() {
+        self.root_cache_builds.set(self.root_cache_builds.get() + 1);
+        for (b, id) in chain[kept..].iter().zip(&ids[kept..]) {
+            self.fold_blocks_judged.set(self.fold_blocks_judged.get() + 1);
             let mut block_out = Vec::new();
             for h in &b.cut.heads {
                 let key = ChainKey { author: h.author, chain: h.chain };
@@ -5336,14 +5389,16 @@ impl Node {
                 if from == Some(h.entry) {
                     continue;
                 }
-                match self.log.judge(&key, from, h.entry, highs.get(&key).copied()) {
+                match self.log.judge(&key, from, h.entry, st.highs.get(&key).copied()) {
                     Ok((verdicts, high)) => {
                         if let Some(f) = high {
-                            highs.insert(key, f);
+                            st.highs.insert(key, f);
                         }
-                        for (id, v) in verdicts {
-                            if v == Verdict::Effective {
-                                block_out.extend(self.log.get(&key, &id).cloned());
+                        if missing.is_empty() {
+                            for (id, v) in verdicts {
+                                if v == Verdict::Effective {
+                                    block_out.extend(self.log.get(&key, &id).cloned());
+                                }
                             }
                         }
                     }
@@ -5352,15 +5407,21 @@ impl Node {
                     Err(_) => return Err(Vec::new()),
                 }
             }
-            let had = changes.len();
-            let (eff, _) = self.membership_rules(block_out, &mut changes, &mut tally);
-            out.extend(eff);
-            if changes.len() > had && reconfig.is_none() {
-                reconfig = Some(i);
-            }
             parent = &b.cut;
+            if !missing.is_empty() {
+                // Partial: neither kept nor folded on; only the missing ids above it matter now.
+                continue;
+            }
+            let had = st.changes.len();
+            let (eff, _) = self.membership_rules(block_out, &mut st.changes, &mut st.tally);
+            let mut by_frame: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
+            for e in eff {
+                by_frame.entry(e.entry.stamp).or_default().push(e);
+            }
+            let reconfig = st.changes.len() > had;
+            memo.blocks.push(FoldBlock { id: *id, by_frame, reconfig, after: st.clone() });
         }
-        if missing.is_empty() { Ok((out, reconfig)) } else { Err(missing) }
+        if missing.is_empty() { Ok(reconfig_in(&memo.blocks[..chain.len()])) } else { Err(missing) }
     }
 
     /// The epoch this member is in (agreement.md 8; 0 from genesis).
@@ -5750,16 +5811,44 @@ impl Node {
 
     #[cfg(test)]
     pub(crate) fn root_cache_cut(&self) -> Option<Cut> {
-        self.root_cache.borrow().as_ref().map(|c| c.cut.clone())
+        let id = self.root_cache.borrow().as_ref()?.blocks.last()?.id;
+        self.core.block(&id).map(|b| b.cut.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fold_blocks_judged(&self) -> u64 {
+        self.fold_blocks_judged.get()
+    }
+
+    /// Tests: the fold over `cut`'s ancestry as the memo answers it, then afresh (the memo left as the first left it).
+    /// `None` where `cut` has no ancestry.
+    #[cfg(test)]
+    pub(crate) fn fold_both(&self, cut: &Cut) -> Option<FoldBoth> {
+        let chain = self.ancestry_refs(cut)?;
+        let as_cut = |r: Result<Option<usize>, Vec<EntryRef>>| r.map(|at| at.map(|i| chain[i].cut.clone()));
+        let judged = self.fold_blocks_judged.get();
+        let memo = as_cut(self.fold(&chain));
+        let judged = self.fold_blocks_judged.get() - judged;
+        let kept = self.root_cache.borrow().as_ref().map_or(0, |m| m.blocks.len());
+        let fresh = self.with_fresh_root_cache(|n| as_cut(n.fold(&chain)));
+        Some(FoldBoth { memo, fresh, kept, len: chain.len(), judged })
+    }
+
+    /// Tests: the grid's rate as if the clock had changed it (no tick).
+    #[cfg(test)]
+    pub(crate) fn set_rate_hz(&mut self, rate: u32) {
+        self.rate_hz = rate;
     }
 
     /// Tests: `f` run with nothing cached, as a fresh build sees it; the cache and its count are then put back.
     #[cfg(test)]
     pub(crate) fn with_fresh_root_cache<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
-        let (saved, builds) = (self.root_cache.take(), self.root_cache_builds.get());
+        let (saved, builds, judged) =
+            (self.root_cache.take(), self.root_cache_builds.get(), self.fold_blocks_judged.get());
         let out = f(self);
         *self.root_cache.borrow_mut() = saved;
         self.root_cache_builds.set(builds);
+        self.fold_blocks_judged.set(judged);
         out
     }
 
@@ -5805,24 +5894,10 @@ impl EntrySource for Node {
         // The ancestry, as a fresh build would take it: `None` here is `None` there (a cut under two parents, or one
         // whose branch a commit abandoned).
         let chain = self.ancestry_refs(cut)?;
-        let blocks: Vec<BlockId> = chain.iter().map(|b| b.parent).chain(chain.last().map(|b| b.id())).collect();
-        let cached = self
-            .root_cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|c| c.cut == *cut && c.final_block == self.final_block && c.blocks == blocks);
-        if !cached {
-            let chain: Vec<Block> = chain.into_iter().cloned().collect();
-            let mut by_frame: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
-            for e in self.effective_in(&chain).ok()? {
-                by_frame.entry(e.entry.stamp).or_default().push(e);
-            }
-            self.root_cache_builds.set(self.root_cache_builds.get() + 1);
-            *self.root_cache.borrow_mut() =
-                Some(RootCache { cut: cut.clone(), final_block: self.final_block, blocks, by_frame });
-        }
-        let cache = self.root_cache.borrow();
-        let more = cache.as_ref().and_then(|c| c.by_frame.get(&frame));
+        self.fold(&chain).ok()?;
+        let memo = self.root_cache.borrow();
+        let blocks = &memo.as_ref().expect("the fold keeps it").blocks[..chain.len()];
+        let more = blocks.iter().filter_map(|b| b.by_frame.get(&frame));
         let mut out: Vec<SignedEntry> = fin.into_iter().chain(more).flatten().cloned().collect();
         self.order(&mut out);
         Some(out)
