@@ -275,7 +275,9 @@ impl Sim {
         let mut members: Vec<MemberKey> = (0..present as usize).map(|i| keys.key(i)).collect();
         members.sort();
         let mut cfg = NodeConfig::new(line, members, genesis);
-        cfg.timing = Timing { cadence_ns: 100 * MS, min_timeout_ns: 300 * MS, max_timeout_ns: 5_000 * MS };
+        // The product's timing (pe-app runs `NodeConfig`'s default): never a copy of its numbers. The sims capped the
+        // view timeout at 5 s where the product caps it at 10 s, which flattered every row whose views time out.
+        cfg.timing = Timing::default();
         let nodes = (0..n as usize)
             .map(|i| {
                 let mut cfg = cfg.clone();

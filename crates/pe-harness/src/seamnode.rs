@@ -61,12 +61,13 @@ pub fn agree_entries(bytes: &[u8]) -> Vec<SignedEntry> {
 }
 
 /// A pe-agree configuration for a harness session over `keys`: line origin, genesis at frame 0, a cut every
-/// `cadence_ns`, view timeouts from 300 ms to 5 s (as pe-agree's own node tests), everything else pe-agree's default.
+/// `cadence_ns`, everything else pe-agree's default, the view timeouts included (the product's, as pe-agree's own node
+/// tests use).
 pub fn agree_config(keys: &TestKeys, cadence_ns: i64) -> pe_agree::NodeConfig {
     let line = pe_seams::LineId::origin();
     let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
     let mut cfg = pe_agree::NodeConfig::new(line, keys.sorted_keys(), genesis);
-    cfg.timing = pe_agree::core::Timing { cadence_ns, min_timeout_ns: 300_000_000, max_timeout_ns: 5_000_000_000 };
+    cfg.timing = pe_agree::core::Timing { cadence_ns, ..pe_agree::core::Timing::default() };
     cfg
 }
 
