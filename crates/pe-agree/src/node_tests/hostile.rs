@@ -38,6 +38,13 @@ pub(super) struct Hostile {
     /// The targeted lateness attack, instead of the rest: every `.2` ms it signs one entry of its own stamped `.1`
     /// frames before the present and sends it to the members in `.0` only.
     pub(super) late_to: Option<(Vec<usize>, u64, i64)>,
+    /// With `late_to`: it sends only for the first `.0` ms of every `.0 + .1` ms (v0.1.4, @engine-architect's attacker
+    /// that pauses for a hold bucket to refill).
+    pub(super) late_duty: Option<(i64, i64)>,
+    /// With `late_to`: its stamps advance at 1/`.0` of real time from where they start (@fable-reviewer's slow-stamp
+    /// attacker), and the stamp they started from.
+    pub(super) late_slow: Option<u64>,
+    late_s0: Option<u64>,
 }
 
 impl Hostile {
@@ -54,6 +61,9 @@ impl Hostile {
             crafted: 0,
             kinds: u32::MAX,
             late_to: None,
+            late_duty: None,
+            late_slow: None,
+            late_s0: None,
         }
     }
 }
@@ -456,8 +466,22 @@ impl Sim {
                 self.hostile = Some(h);
                 return Vec::new();
             }
+            if let Some((on, off)) = h.late_duty
+                && (self.now / MS).rem_euclid(on + off) >= on
+            {
+                self.hostile = Some(h);
+                return Vec::new();
+            }
             h.last_craft = self.now;
-            let e = h.builder.next(Class::Input, Frame(present.saturating_sub(back)), Bytes::from_static(b"late"));
+            let base = present.saturating_sub(back);
+            let stamp = match h.late_slow {
+                Some(d) => {
+                    let s0 = *h.late_s0.get_or_insert(base);
+                    s0 + base.saturating_sub(s0) / d.max(1)
+                }
+                None => base,
+            };
+            let e = h.builder.next(Class::Input, Frame(stamp), Bytes::from_static(b"late"));
             h.crafted += 1;
             self.hostile = Some(h);
             return vec![e];
@@ -695,12 +719,16 @@ struct Progress {
     floored_at_2s: Vec<u64>,
     /// The longest stand-still from 6 s on, past the start.
     longest_after_6s: i64,
+    /// From 6 s on, the time the lowest final frame had stood still for more than a second, summed (v0.1.4,
+    /// @engine-architect's duty bound).
+    still_total_after_6s: i64,
 }
 
 fn progress(s: &mut Sim, who: &[usize], ms: i64) -> Progress {
     let (mut last, mut since, mut longest, mut behind) = (0u64, 1_000i64, 0i64, Vec::new());
     let mut floored_at_2s = Vec::new();
     let mut after_6s = 0i64;
+    let mut still_total = 0i64;
     for t in (100..=ms).step_by(100) {
         s.run(t);
         if t == 2_000 {
@@ -714,6 +742,9 @@ fn progress(s: &mut Sim, who: &[usize], ms: i64) -> Progress {
             longest = longest.max(t - since);
             if t > 6_000 {
                 after_6s = after_6s.max(t - since.max(6_000));
+                if t - since > 1_000 {
+                    still_total += 100;
+                }
             }
         }
         if t >= 1_000 {
@@ -723,7 +754,15 @@ fn progress(s: &mut Sim, who: &[usize], ms: i64) -> Progress {
     }
     behind.sort_unstable();
     let at = |q: usize| behind.get((behind.len() * q / 100).min(behind.len().saturating_sub(1))).copied().unwrap_or(0);
-    Progress { longest_ms: longest, last, p50: at(50), p95: at(95), floored_at_2s, longest_after_6s: after_6s }
+    Progress {
+        longest_ms: longest,
+        last,
+        p50: at(50),
+        p95: at(95),
+        floored_at_2s,
+        longest_after_6s: after_6s,
+        still_total_after_6s: still_total,
+    }
 }
 
 /// (v0.1.3) A member's cut lag follows how late the entries it receives arrive, and one author's entries move it. A
@@ -778,6 +817,118 @@ fn stale_stamps_to_some_members_cannot_stall_finality() {
             }
             assert!(p.longest_after_6s <= 2_000, "attack {attack} seed {seed}: from 6 s, {} ms", p.longest_after_6s);
             assert!(p.last >= 60 * 27, "attack {attack} seed {seed}: final only {} at {ms} ms", p.last);
+        }
+    }
+}
+
+/// The longest the honest members may stand still under the targeted stale-stamp attack (v0.1.4, agreement.md 3, the
+/// hold bucket): the bucket's burst at its refill rate, size / (1 - refill), 6 s, plus a view and a grid step.
+const BUCKET_STILL_MS: i64 = 7_500;
+
+/// One cell of the targeted stale-stamp attack (n = 4, member 2 sends one entry stamped `back` frames behind the
+/// present to members 0 and 1 only, every 250 ms): `slow` puts every link at about 100 ms, `edit` sets the attacker's
+/// other modes. Returns the honest members' progress over `ms`.
+fn stale_cell(back: u64, slow: bool, seed: u64, ms: i64, edit: impl FnOnce(&mut Hostile)) -> Progress {
+    let (n, h) = (4u32, 2usize);
+    let mut s = hostile_sim(n, seed, h, 0);
+    {
+        let hs = s.hostile.as_mut().unwrap();
+        hs.kinds = 0;
+        hs.late_to = Some((vec![0, 1], back, 250));
+        edit(hs);
+    }
+    if slow {
+        s.delay = vec![(95, 105); n as usize];
+    }
+    progress(&mut s, &honest(n, h), ms)
+}
+
+/// One bucket's burst and no more: the longest stand-still from the start (the start-up and the one burst) within
+/// [`BUCKET_STILL_MS`], and from 6 s on (after the first empty, at about 6.1 s) at most a second stood still in all, so
+/// a hold regained later shows.
+fn assert_one_burst(p: &Progress, what: &str) {
+    assert!(p.longest_ms <= BUCKET_STILL_MS, "{what}: stood still {} ms", p.longest_ms);
+    assert!(p.still_total_after_6s <= 1_000, "{what}: stood still {} ms (past 1 s) from 6 s", p.still_total_after_6s);
+}
+
+fn print_cell(what: &str, back: u64, slow: bool, seed: u64, p: &Progress) {
+    println!(
+        "{what} back {back} links {} seed {seed}: longest stand-still {} ms, {} ms from 6 s, {} ms stood still (past \
+         1 s) from 6 s, final {}",
+        if slow { "~100 ms" } else { "default" },
+        p.longest_ms,
+        p.longest_after_6s,
+        p.still_total_after_6s,
+        p.last
+    );
+}
+
+/// v0.1.4 (@shader-lang's back-stamp sweep, @fable-reviewer's prediction): the targeted stale-stamp attack at the
+/// back-stamps that stalled the honest members longest. Before the hold bucket, the attacker's chain, claimed ahead of
+/// what the targets hold, held their backlog cap at the parent for as long as it kept sending: each delivery filled the
+/// wait (so no halving), counted as draining, and lifted the chain back within the lag cap of the parent (so the
+/// far-below clock was forgotten) [V, world-chunks' trace: 0.2-13.4 s at 120 frames on ~100 ms links]. From 6 s on the
+/// honest members stood still 8-24 s at 60-75 frames on the default links, and at 90 frames on ~100 ms links nothing
+/// went final at all. Now each author's time holding a leader's cap at the parent comes from a bucket. One hostile
+/// author, attacking from the session's start.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "eight 30 s runs of four members: release (--include-ignored)")]
+fn stale_stamps_at_any_back_stamp_hold_a_target_no_longer_than_its_bucket() {
+    for (back, slow) in [(60u64, false), (75, false), (90, true), (120, true)] {
+        for seed in [1u64, 3] {
+            let p = stale_cell(back, slow, seed, 30_000, |_| {});
+            print_cell("STALE", back, slow, seed, &p);
+            assert_one_burst(&p, &format!("back {back} slow {slow} seed {seed}"));
+        }
+    }
+}
+
+/// The whole sweep (@shader-lang's back.log): back-stamps 20-120 frames, default and ~100 ms links, four seeds. The
+/// integration job runs it.
+#[test]
+#[ignore = "56 runs of 30 s: run with --include-ignored in release"]
+fn stale_stamp_sweep_at_every_back_stamp_and_link() {
+    for slow in [false, true] {
+        for back in [20u64, 30, 45, 60, 75, 90, 120] {
+            for seed in [1u64, 3, 4, 90] {
+                let p = stale_cell(back, slow, seed, 30_000, |_| {});
+                print_cell("SWEEP", back, slow, seed, &p);
+                assert_one_burst(&p, &format!("back {back} slow {slow} seed {seed}"));
+            }
+        }
+    }
+}
+
+/// @engine-architect's attacker that pauses for the bucket to refill: it sends for 7 s, goes quiet for 6 s and
+/// repeats, for 60 s. It stands the honest members still for one burst at the start and regains no hold after. What
+/// it shows is narrower than its design: without the bucket it too stalls only at the start (1.8-2.2 s from 6 s, then
+/// nothing [V]), since no attacker in the node sim regains a hold once cuts flow. So it guards the start-up burst and a
+/// regained hold, and doesn't test the refill.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "four 60 s runs of four members: release (--include-ignored)")]
+fn an_attacker_that_pauses_and_resumes_regains_no_hold() {
+    for (back, slow) in [(75u64, false), (90, true)] {
+        for seed in [1u64, 3] {
+            let p = stale_cell(back, slow, seed, 60_000, |h| h.late_duty = Some((7_000, 6_000)));
+            print_cell("PAUSING", back, slow, seed, &p);
+            assert_one_burst(&p, &format!("back {back} slow {slow} seed {seed}"));
+        }
+    }
+}
+
+/// @fable-reviewer's slow-stamp attacker: its stamps start 30 frames back and advance at a half and a tenth of real
+/// time, so its chain falls ever further behind. A guard: it stands nobody still with or without the bucket (at most
+/// 0.2 s from 6 s [V]).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "eight 30 s runs of four members: release (--include-ignored)")]
+fn stamps_advancing_slower_than_real_time_regain_no_hold() {
+    for d in [2u64, 10] {
+        for slow in [false, true] {
+            for seed in [1u64, 3] {
+                let p = stale_cell(30, slow, seed, 30_000, |h| h.late_slow = Some(d));
+                print_cell(&format!("SLOW 1/{d}"), 30, slow, seed, &p);
+                assert_one_burst(&p, &format!("1/{d} slow {slow} seed {seed}"));
+            }
         }
     }
 }
