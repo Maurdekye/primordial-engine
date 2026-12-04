@@ -1113,3 +1113,42 @@ fn a_keyframe_before_any_step_since_a_static_was_added_is_whole() {
     let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
     assert!(matches!(kf, Keyframe::Whole { .. }), "the added static's mark is still set: whole");
 }
+
+/// pe-replica's L4 piece 7: a world built from a grouped keyframe hands its state to another world built from the same
+/// registry snapshot (a masked copy, which can't save its base itself) as an image written against that world's
+/// registry. The image restores with that world's registry snapshot, to the same state, stepping the same future; it
+/// does not with the saving world's; and a world whose registry holds other blobs refuses to adopt.
+#[test]
+fn an_adopted_image_restores_against_the_adopting_world_s_registry() {
+    const K: u64 = 400;
+    let mut live = scene();
+    keyframes(&mut live, K);
+    let (grouped, _) = grouped_keyframe(&mut live).unwrap();
+    assert!(matches!(grouped, Keyframe::Grouped(_)));
+    let snapshot = live.registry_snapshot();
+    let config = PhysicsConfig::engine();
+    let mut base = PhysicsWorld::from_keyframe_with(config, &grouped, &snapshot).unwrap();
+    for f in K..K + 30 {
+        frame(&mut live, f);
+    }
+    let (later, _) = live.save_keyframe(None, 0.0).unwrap();
+    let host = PhysicsWorld::from_keyframe_with(config, &later, &live.registry_snapshot()).unwrap();
+    let image = host.adopt_image(&mut base).unwrap();
+    assert!(PhysicsWorld::from_image_with(config, &image, &base.registry_snapshot()).is_err());
+    let mut back = PhysicsWorld::from_image_with(config, &image, &host.registry_snapshot()).unwrap();
+    assert_eq!(back.physics_hash().unwrap(), base.physics_hash().unwrap(), "at K");
+    for f in K..K + 120 {
+        frame(&mut back, f);
+        frame(&mut base, f);
+        assert_eq!(back.physics_hash().unwrap(), base.physics_hash().unwrap(), "frame {f}: the futures diverge");
+    }
+    let mut stranger = scene();
+    stranger.save_image().unwrap();
+    let mut other = scene();
+    let tetra = vec![[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [0.0, 0.9, 0.0], [0.0, 0.0, 0.9]];
+    let hull = ShapeDesc::new(Geometry::Hull { points: tetra }).with_density(1.0);
+    other
+        .add_body(ObjectId::from_u128(9100), &BodyDesc::new(BodyKind::Dynamic, [0.0, 5.0, 0.0]).with_shape(hull))
+        .unwrap();
+    assert!(stranger.adopt_image(&mut other).is_err(), "other blobs: refused");
+}
