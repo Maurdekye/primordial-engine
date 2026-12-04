@@ -5374,7 +5374,8 @@ impl Node {
         // borrow would panic).
         let mut memo = self.root_cache.borrow_mut();
         let (epoch, rate_hz) = (self.core.epoch(), self.rate_hz);
-        if !memo.as_ref().is_some_and(|m| m.final_block == self.final_block && m.epoch == epoch && m.rate_hz == rate_hz) {
+        if !memo.as_ref().is_some_and(|m| m.final_block == self.final_block && m.epoch == epoch && m.rate_hz == rate_hz)
+        {
             *memo = Some(RootCache {
                 final_block: self.final_block,
                 epoch,
@@ -5406,7 +5407,9 @@ impl Node {
         }
         let mut st = match memo.blocks.last() {
             Some(b) => b.after.clone(),
-            None => FoldState { highs: self.final_high.clone(), changes: Changes::default(), tally: self.tally.clone() },
+            None => {
+                FoldState { highs: self.final_high.clone(), changes: Changes::default(), tally: self.tally.clone() }
+            }
         };
         let mut parent = if kept == 0 { &self.final_heads } else { &chain[kept - 1].cut };
         let mut missing = Vec::new();
