@@ -253,17 +253,17 @@ fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
         let kept_before = f.len - f.judged as usize;
         if f.judged > 0 && kept_before > 0 {
             st.resumed += 1;
-            if let Ok(Some(e)) = &f.memo {
-                if ((e.at.height - fin - 1) as usize) < kept_before {
-                    st.resumed_over_change += 1;
-                }
+            if let Ok(Some(e)) = &f.memo
+                && ((e.at.height - fin - 1) as usize) < kept_before
+            {
+                st.resumed_over_change += 1;
             }
         }
-        if let Err(m) = &f.memo {
-            if !m.is_empty() {
-                st.missing += 1;
-                assert!(f.kept < f.len, "member {i}, cut {:?}: a partly judged block was kept", b.cut.at);
-            }
+        if let Err(m) = &f.memo
+            && !m.is_empty()
+        {
+            st.missing += 1;
+            assert!(f.kept < f.len, "member {i}, cut {:?}: a partly judged block was kept", b.cut.at);
         }
     }
 }
