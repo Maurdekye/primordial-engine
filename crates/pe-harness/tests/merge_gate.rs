@@ -42,14 +42,15 @@ fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
 #[test]
 fn a_chase_against_a_loop_that_always_leads_never_converges() {
     // The chase's own control: an A that steps one frame after each of the merge's chase rounds always leads, so the
-    // merged state never reaches it, and the run says so at its bound instead of hanging. No clock decides it.
+    // merged state never reaches it, and the run says so at its bound instead of hanging. No clock decides it. A's
+    // 90 frames alone are more than one call of the gate's step budget, so the first round takes several calls.
     let g = Gate {
         seed: 5,
         balls: 12,
         base: 30,
         span: 60,
         every: 100 * 1_000_000,
-        live: 12,
+        live: 90,
         pace: Pace::Lead,
         chase_frames: 240,
     };

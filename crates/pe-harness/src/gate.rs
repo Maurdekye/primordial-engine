@@ -351,7 +351,7 @@ impl Actions {
 pub const STEP_BUDGET: Duration = Duration::from_secs(1);
 
 /// Steps `r` to `to` (exclusive) with `src`, whatever it takes, in calls of [`STEP_BUDGET`]; returns the frames
-/// re-stepped and stepped.
+/// re-stepped, the frames stepped, and the most of both one call took.
 fn step_to(r: &mut Rep, to: u64, src: &mut Static) -> (u64, u64, u64) {
     let (mut resim, mut stepped, mut most) = (0, 0, 0);
     for _ in 0..100_000 {
@@ -477,9 +477,14 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                 if a_stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                let a = m_rep.advance(Frame(target), &mut m_src);
-                most = most.max(a.resimulated + a.stepped);
-                if lead {
+                if !lead {
+                    let a = m_rep.advance(Frame(target), &mut m_src);
+                    most = most.max(a.resimulated + a.stepped);
+                } else {
+                    // A waits for the merge, so the merge reaches A's frame before it hands A a step, in as many
+                    // calls of the budget as that takes: one call stops a gap over a second short (@neon-reviewer).
+                    let (_, _, m) = step_to(&mut m_rep, target, &mut m_src);
+                    most = most.max(m);
                     // Hand A its step, and wait for it (or for the bound).
                     rounds.fetch_add(1, Ordering::SeqCst);
                     let at = m_rep.frame().0;
