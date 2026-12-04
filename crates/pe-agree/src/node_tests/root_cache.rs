@@ -223,6 +223,8 @@ struct FoldStats {
     /// Blocks judged, and blocks a fold with no memo would have judged.
     judged: u64,
     unmemoized: u64,
+    /// Folds that dropped kept blocks above a fork point (a sibling or an abandoned branch asked about).
+    truncations: u64,
 }
 
 impl FoldStats {
@@ -233,6 +235,7 @@ impl FoldStats {
         self.missing += o.missing;
         self.judged += o.judged;
         self.unmemoized += o.unmemoized;
+        self.truncations += o.truncations;
     }
 }
 
@@ -242,6 +245,7 @@ impl FoldStats {
 /// block from the first one missing on.
 fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
     s.nodes[i].clear_fold_memo();
+    let cuts = s.nodes[i].fold_truncations();
     let fin = s.nodes[i].final_cut().map_or(0, |c| c.cut.at.height);
     let mut held: Vec<crate::core::Block> =
         s.nodes[i].core().held_blocks().into_iter().map(|(_, b)| b).filter(|b| b.cut.at.height > fin).collect();
@@ -249,6 +253,11 @@ fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
     for b in held {
         let Some(f) = s.nodes[i].fold_both(&b.cut) else { continue };
         assert_eq!(f.memo, f.fresh, "member {i}, cut {:?}: the memo's fold differs from a fresh one", b.cut.at);
+        assert_eq!(
+            f.memo_entries, f.fresh_entries,
+            "member {i}, cut {:?}: the memo serves other entries than a fresh fold",
+            b.cut.at
+        );
         st.checks += 1;
         st.judged += f.judged;
         st.unmemoized += f.len as u64;
@@ -268,6 +277,7 @@ fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
             assert!(f.kept < f.len, "member {i}, cut {:?}: a partly judged block was kept", b.cut.at);
         }
     }
+    st.truncations += s.nodes[i].fold_truncations() - cuts;
 }
 
 /// Runs `s` to `until_ms`, checking the folds of members `who` every 5 ms.
@@ -356,6 +366,7 @@ fn the_fold_memo_never_keeps_a_block_with_a_missing_entry() {
     assert!(total.checks > 500, "only {} checks", total.checks);
     assert!(total.missing > 0, "no fold missed an entry: {total:?}");
     assert!(total.resumed > 0, "no fold resumed: {total:?}");
+    eprintln!("totals: {total:?}");
 }
 
 /// The grid's rate is part of what the fold reads (`silence_frames`): a rate change empties the memo, and the next
