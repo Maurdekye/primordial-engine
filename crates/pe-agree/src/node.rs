@@ -92,7 +92,7 @@ pub struct NodeConfig {
     /// at its parent from a full bucket, seconds, and how fast the bucket refills, seconds of hold per second. Local:
     /// it only chooses how long this member, as leader, waits. 3 s and 0.5: no honest row measured empties it, and a
     /// sustained hold lasts at most 3 / (1 - 0.5) = 6 s. A `cap_hold_s` of 0 means no author's claims hold the cap at
-    /// the parent at all, and nothing is counted.
+    /// all, above the parent too, and nothing is counted.
     pub cap_hold_s: f64,
     pub cap_hold_refill: f64,
     /// Ask again for missing entries after this long, ns.
@@ -761,7 +761,7 @@ pub struct Node {
     /// Per author, the backlog cap's hold bucket (v0.1.4, agreement.md 3; @fable-reviewer's direction): the time its
     /// chains may still hold this member's cut at the parent. Every other rule of the cap judges how the chain looks,
     /// which its author steers; this one budgets the harm. Kept across epochs, joins and leaves: a member that leaves
-    /// keeps its bucket here until it has refilled.
+    /// keeps its bucket here until it has refilled and its lockout has run out.
     hold_bucket: BTreeMap<MemberKey, HoldBucket>,
     /// Every bucket's empties, a running total (`AgreeStats::cap_empties`): it keeps counting past a pruned bucket.
     cap_empties_total: u64,
@@ -2151,7 +2151,7 @@ impl Node {
     }
 
     /// How often `author`'s hold bucket emptied (see `backlog_cap`), while its bucket is kept: a non-member's goes once
-    /// it has refilled, and the running total (`stats().cap_empties`) keeps it.
+    /// it has refilled and its lockout has run out, and the running total (`stats().cap_empties`) keeps it.
     pub fn cap_empties(&self, author: &MemberKey) -> u64 {
         self.hold_bucket.get(author).map_or(0, |b| b.empties)
     }
@@ -5155,7 +5155,7 @@ impl Node {
     }
 
     /// The hold buckets refill by `dt` (ns) at `cap_hold_refill`; an empty one holds again once full. A bucket of an
-    /// author no longer a member goes once it is full (a fresh one is the same).
+    /// author no longer a member goes once it is full and its lockout has run out (a fresh one is the same).
     fn refill_buckets(&mut self, dt: i64) {
         let full = self.hold_full();
         let rate = if self.cfg.cap_hold_refill.is_finite() { self.cfg.cap_hold_refill.max(0.0) } else { 0.5 };

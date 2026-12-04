@@ -488,11 +488,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       the three others only, four times a second: up to 25 s without a final cut in a minute, 50 s in five [V, pe-agree
       hostile sim]. With the floor, the honest members stand still at most 1.5 s past the first 6 s
       (`stale_stamps_to_some_members_cannot_stall_finality`; 9.3-15.7 s with it off), for entries stamped 90 frames back
-      on the node sim's default links (5-30 ms). That bound was the row's case, not the attack's in general: at 60-75
-      frames back on the default links, and at 60 or more at about 100 ms on every link, the backlog cap held the
-      targets on the attacker's stale chain and nothing went final for most or all of a 30 s run, floor on or off
-      (8-23 s past 6 s on the default links; within 45 frames back the stand-still stays under 1 s) [V, a back-stamp
-      sweep over 20-120 frames]. Four honest members at 100 ms, all active or one quiet, stand still at most 0.2 s [V],
+      on the node sim's default links (5-30 ms). That bound was the row's case, not the attack's in general [V, a
+      back-stamp sweep over 20-120 frames, seeds 1, 3, 4 and 90, floor on or off]: at 60-75 frames back on the default
+      links the backlog cap held the targets on the attacker's stale chain for 8-23.5 s past 6 s of a 30 s run, and at
+      60-90 at about 100 ms on every link nothing went final in the run (seed 90 at 60 aside: 0.1 s). At 120 at about
+      100 ms it was 6.8-7.6 s past 6 s; at 90-120 on the default links at most 1.5 s; within 45 frames back under 1 s. Four honest members at 100 ms, all active or one quiet, stand still at most 0.2 s [V],
       so it needs the attacker. The backlog cap's hold bucket (v0.1.4, below) bounds the attack to one burst, measured
       at node level for one hostile author attacking from the session's start: at 20-120 frames back, on the default
       and ~100 ms links, the honest members stand still at most 8.5 s (start-up included) and at most a second once
@@ -744,10 +744,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   - **The hold bucket and its lockout** (v0.1.4; @fable-reviewer's direction, the coordinator's calls, seconded by
     @engine-architect). Every bound above judges how a chain looks, and its author steers that: a wait that fills
     starts afresh, a drip every 250 ms counts as draining, and a chain that the next delivery lifts back within the lag
-    cap of the parent forgets its time far below. So an author stamping entries 60-120 frames back and sending them
-    only to some members held those members' caps at the parent for as long as it kept sending, and with two targets
-    at n = 4 the views they led stayed empty and nothing went final: 8-23 s past 6 s of a 30 s run on the default
-    links, all of it at about 100 ms [V, @shader-lang's sweep; a trace showed one hold lasting 0.2-13.4 s]. The bucket
+    cap of the parent forgets its time far below. So an author stamping entries back and sending them only to some
+    members held those members' caps at the parent for as long as it kept sending, and with two targets at n = 4 the
+    views they led stayed empty: 8-23.5 s past 6 s of a 30 s run at 60-75 frames back on the default links, nothing
+    final at 60-90 frames at about 100 ms (seed 90 at 60 aside), and 6.8-7.6 s at 120 frames at about 100 ms [V,
+    @shader-lang's sweep; a trace showed one hold lasting 0.2-13.4 s]. The bucket
     budgets the harm instead.
     - *The bucket.* Per author, this member keeps a bucket of `cap_hold_s` (3 s, local), starting full. On every tick,
       whether this member leads or not (the parent counts across views), it drains by the time any of the author's

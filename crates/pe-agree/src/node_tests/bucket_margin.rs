@@ -232,7 +232,7 @@ fn a_5_s_hitch_empties_no_hold_bucket() {
     assert_eq!(empties, 0, "a hitch emptied a hold bucket");
 }
 
-/// A bucket of 0 s: no author's claims hold the cap at the parent, and nothing is counted.
+/// A bucket of 0 s: no author's claims hold the cap at all, above the parent too, and nothing is counted.
 #[test]
 fn a_hold_bucket_of_0_s_holds_nothing_and_counts_nothing() {
     let (empties, low) = hitch_run(|c| c.cap_hold_s = 0.0);

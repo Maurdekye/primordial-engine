@@ -1003,6 +1003,9 @@ fn a_persistent_attacker_gets_one_episode_per_lockout() {
     assert!(p.longest_ms <= BUCKET_STILL_MS, "a stand-still of {} ms", p.longest_ms);
     // Lockout periods from the first empty: at most one empty per target in each, and at most 3 s stood still past a
     // second in each.
+    // Both targets' buckets must empty, or the check of the time both are locked out below would pass vacuously
+    // (@neon-reviewer).
+    assert!(at.iter().all(|v| !v.is_empty()), "a target's bucket never emptied: {at:?}");
     let first = at.iter().filter_map(|v| v.first()).copied().max().expect("both targets' buckets empty");
     let periods = (60_000 - first) / 10_000 + 1;
     assert!(at.iter().all(|v| v.len() as i64 <= periods), "empties {at:?} in {periods} lockout periods");
