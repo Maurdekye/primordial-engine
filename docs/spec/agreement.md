@@ -469,6 +469,50 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   after the user's thin-link rulings). Its input lags by the lead but is never voided, up to the lead's clamp
   (app.md). Past the clamp its hand entries void as late and its edits go to pe-api's re-send backstop. Harness
   property: no honest entry is voided while every link's delay is below the lag minus the margin.
+  - **The cut floor** (v0.1.3; coordinator after @fable-reviewer and @engine-architect,
+    @item:primordial-engine/pe-agree-one-hostile-member-at-n-4-can-stall-the). The lag moves a leader's cut back no
+    further than the first grid frame above its parent, as long as a quorum of authors' entries are in by then. When the
+    present less the lag, on the grid, is at or below the parent's frame, the leader names the first grid frame above
+    the parent instead, once that is at least the floor lag and the quorum lag behind its present (until then it waits
+    within the view: a grid step plus the larger of the two lags from the parent's frame; with a quorum lag near the lag
+    cap the view can time out first, as it did before the floor, no worse). The quorum lag is each other voter's lag, by the same rule from its own entries' lateness, and
+    the (q - 1)-th smallest of them: with the leader's own entries, a quorum of authors. One author's stale stamps move
+    the lag but not the quorum lag. The floor applies only where the fault model holds a faulty member (t >= 1, n >= 4).
+    At n = 2 the quorum lag is the other member's lag anyway; at n = 3 (t = 0) it defends nothing, and with one lossy
+    member it moved cuts for mixed results (longest stand-still 0.5/1.1/1.3 s against 1.2/2.1/0.8 s off [V],
+    @engine-architect's condition). The backlog and progress caps apply after the floor, as before: a cap at or below the parent proposes
+    nothing and spares the view.
+    - Why: without the floor, a leader whose lag is higher than the previous leader's had no cut above that leader's
+      block, and its view timed out. At n = 4, with a window of one, such views alternated with certified ones and the
+      two-chain rule committed nothing. A member could do this at will by sending entries stamped 1.5 s back to two of
+      the three others only, four times a second: up to 25 s without a final cut in a minute, 50 s in five [V, pe-agree
+      hostile sim]. With the floor, the honest members stand still at most 1.5 s past the first 6 s
+      (`stale_stamps_to_some_members_cannot_stall_finality`; 9.3-15.7 s with it off), for entries stamped 90 frames back
+      on the node sim's default links (5-30 ms). That bound is the row's case, not the attack's in general: at 60-75
+      frames back on the default links, and at 60 or more at about 100 ms on every link, the backlog cap holds the
+      targets on the attacker's stale chain and nothing goes final for most or all of a 30 s run, floor on or off
+      (8-23 s past 6 s on the default links; within 45 frames back the stand-still stays under 1 s) [V, a back-stamp
+      sweep over 20-120 frames]. That is the outage rule's leader side, an open item of its own. Four honest members at
+      100 ms, all active or one quiet, stand still at most 0.2 s [V], so it needs the attacker. Before that, the attacker's
+      stale chain holds the targets at the backlog cap until its halving memory drops it (4.4-6.5 s [V]), which is that
+      rule's wait, not the lag's; the halving memory lapses after `halving_keep_s` (300 s), so the attacker gets that
+      wait again about once per `halving_keep_s` [I]. Over the 160-seed hostile fuzzer the worst stand-still fell from 8.9 to 2.0 s at
+      n = 4 and from 3.2 to 1.8 s at n = 7, and no seed is under 6 s of frames at 8 s (5 of 120 and 3 of 40 before).
+    - Why the quorum bound: without it, two members on lossy links took the floor (282 times over pe-app's two lossy
+      rows), and their floored cuts left the other's late entries to later cuts: finality trailed further behind (pe-app's
+      lossy rows: p95 3.0 -> 3.5 s at 10 % loss, 9.5 -> 14.2 s over 120 s [V]). With it, those rows are as before.
+    - Cost [V, the rows' printouts]: once a low-lag leader has led, the working lag is the quorum's, not each leader's.
+      Entries stamped between the parent and the floor that haven't arrived go into a later cut, so they are final
+      late, and every replica re-runs from their stamp; since P2-1 none of them void. In 30 s, two slow links into
+      two members (`slow_links_to_some_members_cannot_stall_finality`): 8, 9 and 14 of the slow author's entries final
+      late with the floor, 8, 9 and 11 without, the same stand-stills; one member 250-300 ms slow to everyone
+      (`a_member_slow_to_everyone_keeps_finality_moving`, 60 s): 0-1 with or without. Honest slow links into some members only didn't raise their lag in the node
+      sim, because the slow author's entries reach them sooner by fetch, and a fetched entry is no lateness sample.
+    - Left open: one author sending stale stamps to every member raises every leader's lag, and a quorum's, to the
+      cap. That is no stall, but finality then trails the present by up to `cut_lag_cap_s` (1 s) while it lasts. A cut
+      lag from a quorum of authors would close that; it is a design item after v0.1.3. With cuts no longer stalling,
+      the parent moves on sooner, so a slow chain falls "far below the parent" (the backlog cap's short wait,
+      section 3) sooner too, as that rule intends.
   - **The measured delay comes from the receivers** (@engine-architect's plan, option (a) of
     @item:primordial-engine/pe-app-stamps-a-slow-member-s-entries-ahead-by-i). The author can't see a one-way delay:
     its round trips halve an asymmetric one, and the clock offset folds the rest in. Each member keeps the lag's

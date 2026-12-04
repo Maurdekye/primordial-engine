@@ -253,11 +253,20 @@ fn a_joiners_entry_stamped_below_its_admission_frame_has_no_effect_anywhere() {
     // @fable-reviewer's M3 on 67e61e31b (v0.1.3 note 2.3): before P2-1, `Late` voided it at the first cut after E.
     // Now `BeforeAdmission` does, from the start record at the joiner. Strictly below: one stamped at E's frame applies.
     use pe_seams::agree::VoidReason as Why;
-    for seed in [1791u64, 1792] {
+    // Twice: once with every member in the new epoch before the joiner speaks, and once as pe-app does it, once only
+    // the inviter is (pe-app admits a joiner's link to the others on its introduction, before their agreement names
+    // it). A member still in the old epoch refuses the joiner's messages as no member's (a fault, which nothing in
+    // pe-app acts on); what it refused comes back by fetch, so the outcome is the same (@fable-reviewer's 4a).
+    for (seed, all) in [(1791u64, true), (1792, true), (1791, false), (1792, false)] {
         let mut s = Sim::with_joiners(4, 3, seed);
         s.run(1_500);
         admit(&mut s, 0, 3, 3);
-        s.run_to_epoch(0, 1, 3_000);
+        for i in if all { 0..3 } else { 0..1 } {
+            s.run_to_epoch(i, 1, 3_000);
+        }
+        if !all {
+            s.early_joiner = Some(3);
+        }
         s.join(3, 0, &[0, 1, 2], None);
         let e_frame = s.nodes[3].final_cut().expect("E").cut.at.frame;
         assert!(e_frame.0 > 1, "seed {seed}: E at {e_frame:?}");
@@ -283,6 +292,7 @@ fn a_joiners_entry_stamped_below_its_admission_frame_has_no_effect_anywhere() {
             assert!(s.voids(i).iter().all(|v| v.0 != at.id()), "seed {seed}: member {i} voided the entry at E");
             assert!(final_ids(&s, i, e_frame).contains(&at.id()), "seed {seed}: member {i}: not final at E's frame");
         }
+        println!("seed {seed}, every member switched first: {all}; joiner messages refused early: {}", s.early_refused);
     }
 }
 

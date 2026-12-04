@@ -346,6 +346,8 @@ pub enum Mutation {
     NoBacklogCap,
     /// F3 S2's leader side off: name a cut's frame whatever the members report having stepped.
     NoProgressCap,
+    /// v0.1.3's cut floor off: a leader's lag may hold its cut at or below the parent's frame, and its view times out.
+    NoCutFloor,
     /// Scale fix 5.1's (b) without its bound: the leader's cap holds a chain that keeps advancing for as long as it
     /// does.
     CapWaitUnbounded,
