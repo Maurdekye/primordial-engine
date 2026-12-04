@@ -95,7 +95,8 @@ fn check(st: &mut Staged, kept: &mut Frame) {
     for f in 60..k0.0 {
         let f = Frame(f);
         let mine = s.nodes[0].entries_spilled(f).map(|v| ids(&v));
-        let theirs = s.nodes[1].entries_spilled(f).map(|v| ids(&v));
+        // Member 1 serves it from memory if it keeps the frame there, else from its spill.
+        let theirs = s.nodes[1].entries_at(f).map(ids).or_else(|| s.nodes[1].entries_spilled(f).map(|v| ids(&v)));
         assert_eq!(mine, theirs, "frame {f:?}, below member 0's kept_from {k0:?} mid-trim: members 0 and 1 differ");
         st.compared_below += 1;
     }
