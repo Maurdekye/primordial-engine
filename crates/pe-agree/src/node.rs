@@ -3023,11 +3023,12 @@ impl Node {
 
     // ---- the log the replica reads ----
 
-    /// Tests: the height of the final cut that made `id` final here, while it is kept.
+    /// Tests: per final entry kept here, the height of the final cut that made it final (one pass, each entry hashed
+    /// once: `final_at` is keyed by place).
     #[cfg(test)]
-    pub(crate) fn final_height(&self, id: &EntryRef) -> Option<u64> {
-        let e = self.final_by_frame.values().flatten().find(|e| e.id() == *id)?;
-        self.final_at.get(&place_of(e)).copied()
+    pub(crate) fn final_heights(&self) -> HashMap<EntryRef, u64> {
+        let kept = self.final_by_frame.values().flatten();
+        kept.filter_map(|e| Some((e.id(), *self.final_at.get(&place_of(e))?))).collect()
     }
 
     fn order(&self, v: &mut [SignedEntry]) {

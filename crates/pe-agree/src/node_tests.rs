@@ -1018,10 +1018,11 @@ impl Sim {
             .iter()
             .filter_map(|e| if let AgreeEvent::CutFinal { cut, .. } = e { Some((cut.height, *cut)) } else { None })
             .collect();
+        let heights = self.nodes[i].final_heights();
         let mut out = Vec::new();
         for a in 0..self.nodes.len() {
             for (id, f) in self.submitted[a].iter().zip(&self.submitted_at[a]) {
-                let Some(h) = self.nodes[i].final_height(id) else { continue };
+                let Some(&h) = heights.get(id) else { continue };
                 let Some(at) = finals.get(&h) else { continue };
                 let prev = finals.range(..h).next_back().map_or(Frame(0), |(_, c)| c.frame);
                 if *f < prev {
