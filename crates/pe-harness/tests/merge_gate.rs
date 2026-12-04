@@ -74,7 +74,9 @@ fn a_tiny_lagging_voter_measures_two_simulations() {
 fn merge_cost_gate() {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     if var("PE_MERGE_GATE_TRIAL").as_deref() != Some("1") {
-        println!("merge_cost_gate: skipped (set PE_MERGE_GATE_TRIAL=1 to run the trial; it needs several GB of memory)");
+        println!(
+            "merge_cost_gate: skipped (set PE_MERGE_GATE_TRIAL=1 to run the trial; it needs several GB of memory)"
+        );
         return;
     }
     let list = |k: &str, d: &str| -> Vec<u64> {
