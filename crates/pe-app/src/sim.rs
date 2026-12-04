@@ -9074,6 +9074,11 @@ pub(crate) mod tests {
             LossyLinks { loss_dup: (0, 0), jitter: (25_000_000, 25_000_000), spikes: false, lane: None };
     }
 
+    /// The lossy runs' fixed cost of a frame ([`Budget::with_fixed_cost`]), so the machine's load can't move a run. At
+    /// 300 us member 0's final cut ends ahead of member 1's (7182 against 7176 on main f7fca2462, as 200-400 us do), so
+    /// the oracle replays member 1's cut: the case an oracle of member 0's alone skipped.
+    const LOSSY_FRAME_COST: Duration = Duration::from_micros(300);
+
     /// [`lossy_link_run`] on `links` until `heal_s`.
     fn lossy_link_run_with(
         links: LossyLinks,
@@ -9117,7 +9122,10 @@ pub(crate) mod tests {
             let replica =
                 crate::world::ball_pit(world(), &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let sim = Sim::new(Box::new(node), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            // The stepping budget at a fixed cost a frame, not the measured wall time: a measured budget makes how far
+            // each tick steps, and so when each vote goes, depend on the machine's load, and the run with it.
+            let budget = Budget::new(RATE).with_fixed_cost(LOSSY_FRAME_COST);
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), Arc::new(FrameSlot::new()), budget)
                 .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_event_log(log.clone())
