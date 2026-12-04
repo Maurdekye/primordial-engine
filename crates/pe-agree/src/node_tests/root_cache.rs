@@ -23,14 +23,22 @@ fn fresh(s: &Sim, i: usize, cut: &Cut) -> Vec<Option<Vec<EntryRef>>> {
     })
 }
 
-/// Runs `s` a millisecond at a time until member `i` wants a root for a cut above its final cut, and returns it.
+/// Runs `s` a millisecond at a time until member `i` holds a block above its final cut whose entries it holds (the
+/// highest such), and returns its cut. (The simulated driver votes as soon as a root is wanted, so `wants_roots` is
+/// empty between ticks.)
 fn next_wanted(s: &mut Sim, i: usize) -> Cut {
     let until = s.now + 3_000 * MS;
     loop {
-        if let Some(c) = s.nodes[i].wants_roots().pop() {
+        let fin = s.nodes[i].final_cut().map_or(0, |c| c.cut.at.height);
+        let mut held: Vec<Cut> = (s.nodes[i].core().held_blocks().into_iter())
+            .map(|(_, b)| b.cut)
+            .filter(|c| c.at.height > fin)
+            .collect();
+        held.sort_by_key(|c| std::cmp::Reverse(c.at.height));
+        if let Some(c) = held.into_iter().find(|c| answers(s, i, c).iter().all(Option::is_some)) {
             return c;
         }
-        assert!(s.now < until, "member {i} wanted no root for 3 s");
+        assert!(s.now < until, "member {i} held no block above its final cut for 3 s");
         let next = s.now / MS + 1;
         s.run(next);
     }
