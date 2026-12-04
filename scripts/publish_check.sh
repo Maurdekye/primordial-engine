@@ -52,33 +52,64 @@ case "${1:-}" in
 esac
 git rev-parse -q --verify "$ref^{tree}" > /dev/null || { echo "publish_check: $ref is not a commit or tree here"; exit 2; }
 
-n=0 hits=0 allowed=0
+# The terms are folded into one git grep per kind (fixed, word, start), not one per term: run per term,
+# a check started about five processes per term, ~470 a run, and each process exit leaked kernel memory
+# on the user's PC (2026-12-04, coordinator). A line that matches several terms is one hit.
+n=0 fixed=() word=() start=()
 while IFS= read -r line || [ -n "$line" ]; do
   line=${line%$'\r'}
   case "$line" in ''|'#'*) continue ;; esac
   kind=${line%% *} text=${line#* }
   case "$kind" in
-    fixed) how="-F" pat=$text ;;
-    word) how="-F -w" pat=$text ;;
+    fixed) fixed+=(-e "$text") ;;
+    word) word+=(-e "$text") ;;
     start)
       case "$text" in *[]\[\\^]*) echo "publish_check: a start term can't hold [ ] \\ or ^: $line"; exit 2 ;; esac
-      how="-E" pat="(^|[^A-Za-z])$(printf '%s' "$text" | sed 's/[.*+?(){}|$]/[&]/g')" ;;
+      # Each of . * + ? ( ) { } | $ goes in brackets, as a literal (in bash, without a sed per term).
+      esc='' i=0
+      while [ $i -lt ${#text} ]; do
+        c=${text:i:1}
+        case "$c" in '.'|'*'|'+'|'?'|'('|')'|'{'|'}'|'|'|'$') esc+="[$c]" ;; *) esc+=$c ;; esac
+        i=$((i + 1))
+      done
+      start+=(-e "(^|[^A-Za-z])$esc") ;;
     *) echo "publish_check: bad line in $terms: $line"; exit 2 ;;
   esac
   n=$((n + 1))
-  # rc is git grep's status (0 hits, 1 none); a failing filter makes it 2, so the check fails closed.
-  out=$(git grep -z -n -i $how -e "$pat" "$ref" -- | python -I scripts/publish_allow.py filter "$ref"
-        s=("${PIPESTATUS[@]}"); [ "${s[1]}" = 0 ] || exit 2; exit "${s[0]}"); rc=$?
-  case $rc in
-    0) printf '%s\n' "$out"
-       a=$(printf '%s\n' "$out" | grep -c '^allowed: ')
-       allowed=$((allowed + a)); hits=$((hits + $(printf '%s\n' "$out" | wc -l) - a)) ;;
-    1) ;;
-    *) echo "publish_check: git grep or the allowlist filter failed (exit $rc) for a term of $terms"; exit 2 ;;
-  esac
 done < "$terms"
-
 [ $n -gt 0 ] || { echo "publish_check: $terms lists no terms"; exit 2; }
+
+# One kind's git grep (its flags, then its -e patterns) through the allowlist filter. The status is git grep's
+# (0 hits, 1 none); a failing filter makes it 2, so the check fails closed.
+grep_kind() {
+  local how=$1; shift
+  git grep -z -n -i $how "$@" "$ref" -- | python -I scripts/publish_allow.py filter "$ref"
+  local s=("${PIPESTATUS[@]}"); [ "${s[1]}" = 0 ] || return 2; return "${s[0]}"
+}
+all=''
+for k in fixed word start; do
+  case $k in
+    fixed) [ ${#fixed[@]} -gt 0 ] || continue; out=$(grep_kind -F "${fixed[@]}"); rc=$? ;;
+    word) [ ${#word[@]} -gt 0 ] || continue; out=$(grep_kind "-F -w" "${word[@]}"); rc=$? ;;
+    start) [ ${#start[@]} -gt 0 ] || continue; out=$(grep_kind -E "${start[@]}"); rc=$? ;;
+  esac
+  case $rc in
+    0) all+=$out$'\n' ;;
+    1) ;;
+    *) echo "publish_check: git grep or the allowlist filter failed (exit $rc) for the $k terms of $terms"; exit 2 ;;
+  esac
+done
+
+hits=0 allowed=0
+if [ -n "$all" ]; then
+  # A line found by two kinds (a fixed and a word term, say) is printed and counted once.
+  all=$(printf '%s' "$all" | awk '!seen[$0]++')
+  printf '%s\n' "$all"
+  while IFS= read -r l; do
+    case "$l" in 'allowed: '*) allowed=$((allowed + 1)) ;; *) hits=$((hits + 1)) ;; esac
+  done <<< "$all"
+fi
+
 if [ $hits -gt 0 ]; then
   echo "publish_check: FAIL, $hits line(s) of $ref match one of $n terms ($allowed allowlisted)"
   exit 1
