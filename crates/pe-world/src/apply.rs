@@ -58,6 +58,13 @@ pub struct Footprint {
     pub velocities: Vec<crate::acts::Launch>,
     /// Player bodies a logic stage placed (8.2's `place_player`), in order, each once.
     pub placed: Vec<ObjectId>,
+    /// Objects whose `Node` record an edit wrote, in id order (L4 (b), re-solve step 4): its own objects' version
+    /// stamps, a parent whose versions an op stamped ([`World::touch`]: a create, delete, copy, undelete or reparent
+    /// under it), and every object whose links a hierarchy op rewrote (the moved object's old and new neighbours, its
+    /// old and new parent), as pe-sim's node log lists them. Objects in `created` are left out; any other object may
+    /// also be in `rows`. Filled by [`World::apply_edit`] only: inputs never change the hierarchy, a leave reports its
+    /// own ([`crate::leave::LeaveReport::touched`]), and put-backs and logic stages leave it empty.
+    pub touched: Vec<ObjectId>,
 }
 
 /// An applied throw (8.1): the velocity its author's hand gave the object as it let go, in the world frame, `linear`
@@ -471,6 +478,7 @@ impl World {
             declared: Vec::new(),
         };
         let mut work = self.clone_recording();
+        work.store.begin_node_log();
         for (i, op) in tx.ops.iter().enumerate() {
             let i = i as u32;
             work.op(&mut cx, i, op).map_err(|r| (Some(i), r))?;
@@ -584,6 +592,8 @@ impl World {
         regrouped.sort();
         regrouped.dedup();
         cx.fp.regrouped = regrouped;
+        let created: std::collections::BTreeSet<ObjectId> = cx.fp.created.iter().copied().collect();
+        cx.fp.touched = work.store.take_node_log().into_iter().filter(|id| !created.contains(id)).collect();
         *self = work;
         // An applied edit's inline blobs go into the machine's store, on every machine that applies it (3.4). A
         // refused one stores nothing.

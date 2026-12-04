@@ -59,6 +59,11 @@ struct Row {
 #[derive(Clone, Debug, Default)]
 pub struct L4LogReport {
     pub logs: L4Logs,
+    /// L4 (b), ruling E: per root the line recorded, its object-keyed table rows, their bytes, and the time to diff
+    /// and keep the state (ns).
+    pub root_rows: Vec<u32>,
+    pub root_rows_bytes: Vec<u32>,
+    pub root_rows_ns: Vec<u32>,
     /// Wall time of each live step's drain and store, in nanoseconds (the coupling and move logs' cost outside the
     /// physics step; their cost inside it shows only against a run without them).
     pub drain_ns: Vec<u32>,
@@ -219,6 +224,14 @@ impl L4Recorder {
         r.peak_rows = r.peak_rows.max(rows);
         r.peak_row_bytes = r.peak_row_bytes.max(row_bytes);
         r.peak_row_bytes_members = r.peak_row_bytes_members.max(row_bytes_members);
+    }
+
+    /// L4 (b), ruling E: a root's table rows recorded.
+    pub(crate) fn root_rows(&mut self, rows: usize, bytes: usize, ns: u32) {
+        let mut r = self.sink();
+        r.root_rows.push(u32::try_from(rows).unwrap_or(u32::MAX));
+        r.root_rows_bytes.push(u32::try_from(bytes).unwrap_or(u32::MAX));
+        r.root_rows_ns.push(ns);
     }
 
     pub(crate) fn report(&self) -> L4LogReport {

@@ -179,6 +179,10 @@ pub struct World {
     /// The store as a logic stage started (9.2a), for its removed objects' tombstones. Not state: taken by
     /// `after_logic`.
     pub(crate) stage_start: Option<SimStore>,
+    /// The object-keyed tables' rows at this history's last cut ([`World::take_cut_rows`], L4 (b) ruling E). Not
+    /// state: no root, save or import takes it, and a fresh or imported world has none. A clone carries it, so a
+    /// save restored later diffs against its own history's last cut.
+    pub(crate) cut_base: Option<Arc<crate::tree::CutBase>>,
     /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
     pub(crate) per_player: Arc<crate::per_player::Tables>,
     /// The pinned cycle breaks (logic.md 3.5): where a cycle of script reads is cut.
@@ -218,6 +222,7 @@ impl World {
             pending: Arc::new(BTreeMap::new()),
             script_ids: Arc::new(BTreeMap::new()),
             stage_start: None,
+            cut_base: None,
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
             caps: crate::apply::Caps::Judge,

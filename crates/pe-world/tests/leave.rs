@@ -150,6 +150,7 @@ fn a_hands_children_move_to_its_parent_keeping_their_world_pose() {
     let pose = f.w.store().world_transform(oid(BOX)).unwrap();
     let r = f.w.leave(f.kb, leave_entry()).unwrap();
     assert_eq!(r.moved, vec![oid(BOX)]);
+    assert_eq!(r.touched, vec![oid(BOX)], "the moved child's record; the removed hand isn't listed");
     assert_eq!(f.w.store().parent(oid(BOX)), None, "M1's hands are roots, so it becomes one");
     assert_eq!(f.w.store().world_transform(oid(BOX)).unwrap(), pose);
     assert!(f.w.verify_tree_cache(D).is_ok());

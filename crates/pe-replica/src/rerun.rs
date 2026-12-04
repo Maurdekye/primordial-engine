@@ -446,6 +446,9 @@ pub struct MaskReport {
     /// is the live history's state at K, so any other count is a finding.
     pub digest_seeds: usize,
     pub leaf_seeds: usize,
+    /// L4 (b), ruling E: the objects reached from K because an object-keyed table row of theirs differs there between
+    /// the base and the live history ([`crate::l4mask::row_seeds`]); 0 while the base is the live history's state.
+    pub row_seeds: usize,
     /// With the check on, the first frame whose physics log (crate::physlog) differs from the whole copy's, from K
     /// and on past the P0 handover (@engine-architect's F3 (ii)): while a masked copy's log may differ, the swap
     /// takes none from it.
@@ -723,7 +726,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         mut self,
         whole: Box<dyn FnOnce() -> Option<OffLoop<W>> + Send>,
         twin: Option<OffLoop<W>>,
-        k_seeds: (usize, usize),
+        k_seeds: (usize, usize, usize),
         tail_keys: (usize, usize),
         (k_state, k_equal): (Option<crate::replica::KState<W>>, Option<bool>),
     ) -> Self {
@@ -751,6 +754,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             first_diff: None,
             digest_seeds: k_seeds.0,
             leaf_seeds: k_seeds.1,
+            row_seeds: k_seeds.2,
             first_phys_diff: None,
             first_phys_detail: None,
             joins: Vec::new(),
@@ -777,6 +781,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             refused: Some(why),
             first_diff: None,
             digest_seeds: 0,
+            row_seeds: 0,
             leaf_seeds: 0,
             first_phys_diff: None,
             first_phys_detail: None,

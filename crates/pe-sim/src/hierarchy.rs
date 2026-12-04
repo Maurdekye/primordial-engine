@@ -104,6 +104,7 @@ impl SimStore {
 
     fn set_node(&mut self, id: ObjectId, n: Node) {
         self.put_row(ComponentId::NODE, id, bytemuck::bytes_of(&n));
+        self.log_node(id);
     }
 
     /// Sets an object's record fields (creator, versions, `born_on`) from `record`, keeping its links. Returns whether

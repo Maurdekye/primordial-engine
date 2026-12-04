@@ -63,6 +63,194 @@ pub mod table {
 /// One table: its entries as (key bytes, value bytes), in key order.
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Which object, if any, a world table's row names by its key (L4 (b), re-solve step 4). A masked job takes every
+/// piece of root state keyed by a leaf-side object from the replaced history: its record, its links, and the table
+/// rows its key names. Every table declares its side in [`TABLE_SIDES`], so a new table can't be copy-side by
+/// omission. A row belongs to the object its key names, never to one its value names (a claim's hand, a ground's
+/// body, a tombstone's parent): a coupling a value implies is the masked job's join rules' to carry.
+#[derive(Clone, Copy, Debug)]
+pub enum TableSide {
+    /// Rows keyed by an object: the object a row's key names, or `None` for a row that names none (a mode on a whole
+    /// component) or a key of another shape.
+    Object(fn(&[u8]) -> Option<ObjectId>),
+    /// No row of the table names an object.
+    NoObject,
+}
+
+/// Each world table's side, by its index ([`table`]). The keys are those [`World::table_entries`] writes.
+pub const TABLE_SIDES: [TableSide; table::COUNT] = [
+    // REGISTRY: a component id.
+    TableSide::NoObject,
+    // LINES: the branch record.
+    TableSide::NoObject,
+    // MODULES: a script asset.
+    TableSide::NoObject,
+    // GOVERNANCE: a member.
+    TableSide::NoObject,
+    // CLAIMS: the held object.
+    TableSide::Object(key_object),
+    // COOLDOWNS: member (32) ‖ object.
+    TableSide::Object(cooldown_object),
+    // TOMBSTONES: the deleted object.
+    TableSide::Object(key_object),
+    // HAND_PACKS: the hand (a hand pack), or the hand or body then a tag (a body-hand pack, a move, a ground).
+    TableSide::Object(key_object),
+    // PUSH_WINDOWS: a member.
+    TableSide::NoObject,
+    // FIELD_MODES: component ‖ field ‖ flag ‖ object: an object's mode when the flag is 1.
+    TableSide::Object(mode_object),
+    // FEED: object ‖ component ‖ field ‖ member.
+    TableSide::Object(key_object),
+    // CYCLE_PINS: script asset ‖ component ‖ system and field names.
+    TableSide::NoObject,
+];
+
+/// The object id in the 16 bytes at `at`, if the key has them.
+fn object_at(k: &[u8], at: usize) -> Option<ObjectId> {
+    let b: [u8; 16] = k.get(at..at + 16)?.try_into().ok()?;
+    Some(ObjectId::from_u128(u128::from_be_bytes(b)))
+}
+
+/// A key that starts with the object: claims, tombstones, hand packs (16 bytes, or 17 with a tag) and feed rows.
+fn key_object(k: &[u8]) -> Option<ObjectId> {
+    object_at(k, 0)
+}
+
+/// A cooldown's key: member (32) ‖ object (16).
+fn cooldown_object(k: &[u8]) -> Option<ObjectId> {
+    if k.len() != 48 {
+        return None;
+    }
+    object_at(k, 32)
+}
+
+/// A field mode's key: component (16) ‖ field (2) ‖ flag ‖ object (16); the flag is 1 for an object's mode.
+fn mode_object(k: &[u8]) -> Option<ObjectId> {
+    if k.len() != 35 || k[18] != 1 {
+        return None;
+    }
+    object_at(k, 19)
+}
+
+/// The object a row of table `index` names by its key, if any ([`TABLE_SIDES`]).
+pub fn row_object(index: u8, key: &[u8]) -> Option<ObjectId> {
+    match TABLE_SIDES.get(index as usize)? {
+        TableSide::Object(f) => f(key),
+        TableSide::NoObject => None,
+    }
+}
+
+/// One table row as the root hashes it (L4 (b)'s masked root): the table, the row's key bytes and its value bytes as
+/// [`World::table_entries`] gives them, or `None` for a row that isn't there. A table's hash takes every row's key
+/// and value bytes, so this is what a substitution needs: a hash of the row wouldn't do.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TableRow {
+    pub table: u8,
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+}
+
+/// What a take's rows ([`World::take_cut_rows`]) are a delta from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowsBase {
+    /// Nothing: the rows are every object-keyed row (a fresh or imported world, no take before).
+    Full,
+    /// The take `take` at cut `frame`. A frame alone doesn't name a take: a rollback takes at the same cut frames
+    /// again, with other state.
+    Since { frame: Frame, take: u64 },
+}
+
+/// One take of a history's object-keyed rows at a cut ([`World::take_cut_rows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutRows {
+    /// This take's id: unique in this process, never state.
+    pub take: u64,
+    /// What `rows` are a delta from.
+    pub base: RowsBase,
+    /// The rows, by table then key: a changed or added row with its value, a removed one as `None`.
+    pub rows: Vec<TableRow>,
+}
+
+/// A history's base ([`World::cut_base_rows`]): the take it came from and every object-keyed row it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseRows {
+    pub frame: Frame,
+    pub take: u64,
+    /// By table then key, each with its value.
+    pub rows: Vec<TableRow>,
+}
+
+/// The next take's id ([`CutRows::take`]).
+static NEXT_TAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The object-keyed tables at a history's last cut (L4 (b) ruling E): the cut's frame, the tables' shared copies
+/// (so a table unwritten since is skipped without listing it) and their rows as the root hashed them then. Not state.
+#[derive(Clone, Debug)]
+pub(crate) struct CutBase {
+    at: Frame,
+    take: u64,
+    claims: Arc<BTreeMap<ObjectId, crate::world::Claim>>,
+    tombstones: Arc<BTreeMap<ObjectId, crate::world::Tombstone>>,
+    inputs: Arc<crate::input::InputTables>,
+    per_player: Arc<crate::per_player::Tables>,
+    /// A tombstone's rows encode through the registry.
+    registry: Arc<pe_sim::Registry>,
+    /// Each object-keyed table's rows that name an object, by table index.
+    tables: BTreeMap<u8, Arc<Entries>>,
+}
+
+impl CutBase {
+    /// Whether table `t` is the base's shared copy in `w`, so unchanged. False whenever unsure.
+    fn unchanged_in(&self, w: &World, t: u8) -> bool {
+        match t {
+            table::CLAIMS => Arc::ptr_eq(&self.claims, &w.claims),
+            table::COOLDOWNS | table::HAND_PACKS => Arc::ptr_eq(&self.inputs, &w.inputs),
+            table::TOMBSTONES => {
+                Arc::ptr_eq(&self.tombstones, &w.tombstones) && Arc::ptr_eq(&self.registry, w.store.registry())
+            }
+            table::FIELD_MODES | table::FEED => Arc::ptr_eq(&self.per_player, &w.per_player),
+            _ => false,
+        }
+    }
+}
+
+/// Table `t`'s rows in `w` whose key names an object (`f`, its side), in key order.
+fn named_rows(w: &World, t: u8, f: fn(&[u8]) -> Option<ObjectId>) -> Entries {
+    w.table_entries(t).into_iter().filter(|(k, _)| f(k).is_some()).collect()
+}
+
+/// The rows of table `t` that differ from `then` to `now` (both in key order): each with its value in `now`, `None`
+/// for one only `then` has. In key order.
+fn rows_between(t: u8, then: &[(Vec<u8>, Vec<u8>)], now: &[(Vec<u8>, Vec<u8>)]) -> Vec<TableRow> {
+    let then_map: BTreeMap<&[u8], &[u8]> = then.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    let now_keys: BTreeSet<&[u8]> = now.iter().map(|(k, _)| k.as_slice()).collect();
+    let mut rows = Vec::new();
+    for (k, v) in now {
+        if then_map.get(k.as_slice()) != Some(&v.as_slice()) {
+            rows.push(TableRow { table: t, key: k.clone(), value: Some(v.clone()) });
+        }
+    }
+    for (k, _) in then {
+        if !now_keys.contains(k.as_slice()) {
+            rows.push(TableRow { table: t, key: k.clone(), value: None });
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// `entries` with `rows` of `table` put in: each row's value replaces its key's, `None` removes it. In key order.
+fn with_rows(entries: Entries, table: u8, rows: &[TableRow]) -> Entries {
+    let mut m: BTreeMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
+    for r in rows.iter().filter(|r| r.table == table) {
+        match &r.value {
+            Some(v) => m.insert(r.key.clone(), v.clone()),
+            None => m.remove(&r.key),
+        };
+    }
+    m.into_iter().collect()
+}
+
 fn lp(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u64).to_le_bytes());
     out.extend_from_slice(b);
@@ -324,6 +512,19 @@ impl World {
     /// (in id order, no repeats) is that object's leaf hash, or its absence for `None`, whatever this world holds for
     /// it; every other object's leaf is this world's.
     pub fn root_hash_with(&self, domain: DomainId, leaves: &[(ObjectId, Option<Hash>)]) -> Hash {
+        self.root_hash_with_rows(domain, leaves, &[])
+    }
+
+    /// [`World::root_hash_with`] with some table rows given too (L4 (b)): each of `rows` is that row's key and value
+    /// bytes, or its absence for `None`, whatever this world's table holds for the key; every other row is this
+    /// world's. Only the tables a row names are rebuilt, and each hashes as it always does, so with no rows (or rows
+    /// equal to this world's) the root is [`World::root_hash`]'s.
+    pub fn root_hash_with_rows(
+        &self,
+        domain: DomainId,
+        leaves: &[(ObjectId, Option<Hash>)],
+        rows: &[TableRow],
+    ) -> Hash {
         debug_assert!(leaves.windows(2).all(|w| w[0].0 < w[1].0), "leaves in id order, no repeats");
         let mut items: BTreeMap<ObjectId, Hash> = (self.store.objects().iter())
             .map(|&id| (id, self.object_hash(id).expect("a live object has a record")))
@@ -337,7 +538,122 @@ impl World {
         let items: Vec<(ObjectId, Nibbles, Hash)> =
             items.into_iter().map(|(id, h)| (id, Nibbles::of_id(id), h)).collect();
         let trie = (!items.is_empty()).then(|| Trie::build(&items, 0));
-        WorldTree::with_trie(self, domain, trie).root
+        WorldTree::with_trie_rows(self, domain, trie, rows).root
+    }
+
+    /// Every row of the object-keyed tables ([`TABLE_SIDES`]) whose key names one of `ids`, with its value, by table
+    /// then key (L4 (b): a leaf-side object's rows at K).
+    pub fn table_rows_of(&self, ids: &BTreeSet<ObjectId>) -> Vec<TableRow> {
+        let mut out = Vec::new();
+        for (t, side) in TABLE_SIDES.iter().enumerate() {
+            let TableSide::Object(f) = side else { continue };
+            for (key, value) in self.table_entries(t as u8) {
+                if f(&key).is_some_and(|o| ids.contains(&o)) {
+                    out.push(TableRow { table: t as u8, key, value: Some(value) });
+                }
+            }
+        }
+        out
+    }
+
+    /// The rows of the object-keyed tables that differ between `prev` and this world, two states of one world (L4
+    /// (b)'s live log, per cut): each row this world has with another value or `prev` lacks, with its value, and each
+    /// row only `prev` has, as `None`. By table then key. Rows that name no object (a whole component's mode) are left
+    /// out: they are no leaf-side object's. A table both states still share is skipped without listing it.
+    pub fn object_rows_changed_since(&self, prev: &World) -> Vec<TableRow> {
+        let mut out = Vec::new();
+        for (t, side) in TABLE_SIDES.iter().enumerate() {
+            let TableSide::Object(f) = side else { continue };
+            let t = t as u8;
+            if self.table_shared_with(prev, t) {
+                continue;
+            }
+            let (now, then) = (named_rows(self, t, *f), named_rows(prev, t, *f));
+            out.extend(rows_between(t, &then, &now));
+        }
+        out
+    }
+
+    /// Every row of the object-keyed tables ([`TABLE_SIDES`]) whose key names an object, with its value, by table then
+    /// key: a full listing, as a take with no base gives.
+    pub fn object_rows(&self) -> Vec<TableRow> {
+        let mut out = Vec::new();
+        for (t, side) in TABLE_SIDES.iter().enumerate() {
+            let TableSide::Object(f) = side else { continue };
+            let rows = named_rows(self, t as u8, *f).into_iter();
+            out.extend(rows.map(|(key, value)| TableRow { table: t as u8, key, value: Some(value) }));
+        }
+        out
+    }
+
+    /// Takes this history's object-keyed rows at cut `at` (L4 (b) ruling E: the live root log's rows per cut): the
+    /// rows that changed since the last take, then the base becomes the rows now. Each listed row is one whose value
+    /// differs from the base's, with its value now, or one only the base has, as `None`; by table then key. A row
+    /// written and written back between the takes isn't listed. A world with no base (fresh, imported) lists every
+    /// row, as [`RowsBase::Full`]. The base is no state: the root, save bytes and imports don't see it.
+    ///
+    /// The base travels with the world: a save carries the base of its last take, so after a rollback to it the next
+    /// take is a delta from that one, which `base` names by frame and take id. Records may be taken out of frame
+    /// order (an owed cut), so a reader rebuilds a row from the record that lists it, else from the take its base
+    /// names, never from the record below it in the log.
+    pub fn take_cut_rows(&mut self, at: Frame) -> CutRows {
+        let old = self.cut_base.take();
+        let mut rows = Vec::new();
+        let mut tables = BTreeMap::new();
+        for (t, side) in TABLE_SIDES.iter().enumerate() {
+            let TableSide::Object(f) = side else { continue };
+            let t = t as u8;
+            if let Some(b) = old.as_deref().filter(|b| b.unchanged_in(self, t)) {
+                tables.insert(t, b.tables[&t].clone());
+                continue;
+            }
+            let now = named_rows(self, t, *f);
+            let then = old.as_deref().map_or(&[][..], |b| b.tables[&t].as_slice());
+            rows.extend(rows_between(t, then, &now));
+            tables.insert(t, Arc::new(now));
+        }
+        let take = NEXT_TAKE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cut_base = Some(Arc::new(CutBase {
+            at,
+            take,
+            claims: self.claims.clone(),
+            tombstones: self.tombstones.clone(),
+            inputs: self.inputs.clone(),
+            per_player: self.per_player.clone(),
+            registry: self.store.registry().clone(),
+            tables,
+        }));
+        let base = old.map_or(RowsBase::Full, |b| RowsBase::Since { frame: b.at, take: b.take });
+        CutRows { take, base, rows }
+    }
+
+    /// This history's base: the last take's frame and id and every object-keyed row as it held them, or `None` with
+    /// no take since the world was made or imported. L4 (b)'s seed: a masked job takes a leaf-side row's value at K
+    /// from the base of the live history's world at K (the newest take at or below K), not from that world's live
+    /// tables, which may hold a value written after that take and written back before the next.
+    pub fn cut_base_rows(&self) -> Option<BaseRows> {
+        let b = self.cut_base.as_deref()?;
+        let mut rows = Vec::new();
+        for (&t, entries) in &b.tables {
+            rows.extend(entries.iter().map(|(k, v)| TableRow { table: t, key: k.clone(), value: Some(v.clone()) }));
+        }
+        Some(BaseRows { frame: b.at, take: b.take, rows })
+    }
+
+    /// Whether table `t` is the same shared table in both worlds (copy-on-write: an unwritten table stays shared), so
+    /// equal without comparing rows. False whenever unsure.
+    fn table_shared_with(&self, other: &World, t: u8) -> bool {
+        match t {
+            table::CLAIMS => Arc::ptr_eq(&self.claims, &other.claims),
+            table::COOLDOWNS | table::HAND_PACKS => Arc::ptr_eq(&self.inputs, &other.inputs),
+            // A tombstone's rows are written canonically through the registry.
+            table::TOMBSTONES => {
+                Arc::ptr_eq(&self.tombstones, &other.tombstones)
+                    && Arc::ptr_eq(self.store.registry(), other.store.registry())
+            }
+            table::FIELD_MODES | table::FEED => Arc::ptr_eq(&self.per_player, &other.per_player),
+            _ => false,
+        }
     }
 
     /// Rehashes every object from its rows alone and compares it with its cached leaf (@diverge-eng's R-H3): the
@@ -662,8 +978,18 @@ impl<'a> WorldTree<'a> {
 
     /// The tree with `trie` as its objects part ([`World::root_hash_with`]).
     fn with_trie(world: &'a World, domain: DomainId, trie: Option<Trie>) -> WorldTree<'a> {
-        let tables: Vec<Hash> =
-            (0..table::COUNT as u8).map(|i| table_hash(i, &table_record(&world.table_entries(i)))).collect();
+        WorldTree::with_trie_rows(world, domain, trie, &[])
+    }
+
+    /// The tree with `trie` as its objects part and `rows` put into its tables ([`World::root_hash_with_rows`]).
+    fn with_trie_rows(world: &'a World, domain: DomainId, trie: Option<Trie>, rows: &[TableRow]) -> WorldTree<'a> {
+        let tables: Vec<Hash> = (0..table::COUNT as u8)
+            .map(|i| {
+                let entries = world.table_entries(i);
+                let entries = if rows.iter().any(|r| r.table == i) { with_rows(entries, i, rows) } else { entries };
+                table_hash(i, &table_record(&entries))
+            })
+            .collect();
         let config = Hash::of("pe.config", &world.config_bytes());
         let mut t = WorldTree { world, domain, trie, tables, config, root: Hash::ZERO };
         t.root = t.world_node().hash().expect("one domain is in order");
@@ -852,7 +1178,7 @@ impl World {
             }
             let mut whole = false;
             for key in changed_keys(&a, &b) {
-                if let Some(o) = table_object(i, key) {
+                if let Some(o) = row_object(i, key) {
                     objects.insert(o);
                 }
                 match table_read(i, key) {
@@ -942,24 +1268,6 @@ fn table_read(index: u8, key: &[u8]) -> Option<Read> {
         }),
         _ => return None,
     })
-}
-
-/// The object an entry of table `index` is keyed by, from its 6.6 key bytes; `None` for a table or entry no object
-/// keys.
-fn table_object(index: u8, key: &[u8]) -> Option<ObjectId> {
-    let id = |b: &[u8]| -> Option<ObjectId> { Some(ObjectId::from_u128(u128::from_be_bytes(b.try_into().ok()?))) };
-    match index {
-        // `id`, a hand or body pack's `id ‖ tag`, and a feed value's `id ‖ component ‖ field ‖ member`.
-        table::CLAIMS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => id(key.get(..16)?),
-        // `member (32) ‖ id`.
-        table::COOLDOWNS => id(key.get(key.len().checked_sub(16)?..)?),
-        // `component (16) ‖ field (2) ‖ 1 ‖ id`, or `‖ 0 ‖ zeros` for a whole component's mode.
-        table::FIELD_MODES => match key.get(18)? {
-            1 => id(key.get(19..35)?),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 impl Trie {
@@ -1065,6 +1373,314 @@ mod tests {
             assert_eq!(kind_code(k), i as u8, "{k:?}");
             assert_eq!(k as u8, i as u8, "pe-sim's FieldKind order moved: {k:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod table_row_tests {
+    //! L4 (b): table sides, a leaf-side object's rows, rows changed between two states, rows copied from another state
+    //! and the root with rows given.
+    use super::*;
+    use crate::input::{HandPose, Pack};
+    use crate::per_player::{FeedKey, FeedValue, Mode, ModeKey, ModeRow, Selector};
+    use crate::player::{BodyHandPose, MoveSample, Pending};
+    use crate::{BlobStore, Claim};
+    use pe_core::{EntryRef, Frame, MemberKey};
+
+    const D: DomainId = DomainId(7);
+    const M: MemberKey = MemberKey([3; 32]);
+
+    /// A ball pit, and three of its balls.
+    fn pit() -> (World, [ObjectId; 3]) {
+        let w = crate::preset::ball_pit(5, BlobStore::default(), Pos::ORIGIN);
+        let balls = ["Ball 0", "Ball 1", "Ball 2"].map(|n| crate::preset::find(&w, n).unwrap());
+        (w, balls)
+    }
+
+    /// A row in every object-keyed table naming `o` (a ground on `on`), and a whole component's mode, which names none.
+    fn rows_for(w: &mut World, o: ObjectId, on: ObjectId, n: u64) {
+        let claim = Claim { hand: ObjectId::NONE, member: M, since: Frame(n), until: Frame(n + 30) };
+        w.set_claim(o, claim).unwrap();
+        let t = Arc::make_mut(&mut w.inputs);
+        t.cooldowns.insert((M, o), Frame(n + 40));
+        let pose = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true };
+        t.packs.insert(o, Pack { stamp: Frame(n), poses: vec![pose], hold: 2 });
+        t.grounds.insert(o, (on, Frame(n + 9)));
+        let hand = BodyHandPose {
+            offset: pe_core::Offset([0.1, 0.0, 0.0]),
+            rot: [0.0, 0.0, 0.0, 1.0],
+            grip: 0.5,
+            engaged: true,
+        };
+        t.body_packs.insert(o, Pending { stamp: Frame(n), items: vec![hand], hold: 1 });
+        let sample = MoveSample { head_rot: [0.0, 0.0, 0.0, 1.0], tracked: true, ..MoveSample::default() };
+        t.moves.insert(o, Pending { stamp: Frame(n), items: vec![sample], hold: 1 });
+        let stone =
+            crate::apply::tombstone_of(&w.store, o, EntryRef(Hash([n as u8; 32])), Frame(n), Frame(n + 99), None, 0);
+        Arc::make_mut(&mut w.tombstones).insert(o, stone);
+        let pp = Arc::make_mut(&mut w.per_player);
+        let c = crate::components::ids::APPEARANCE;
+        pp.modes.insert(
+            ModeKey { component: c, field: 0, object: Some(o) },
+            ModeRow { mode: Mode::Decoupled, selector: Selector::Latest },
+        );
+        pp.modes.insert(
+            ModeKey { component: c, field: 1, object: None },
+            ModeRow { mode: Mode::Decoupled, selector: Selector::Any },
+        );
+        pp.feed.insert(
+            FeedKey { object: o, component: c, field: 0, member: M },
+            FeedValue { value: vec![n as u8; 16], frame: Frame(n), index: 1 },
+        );
+    }
+
+    fn ids(v: &[ObjectId]) -> BTreeSet<ObjectId> {
+        v.iter().copied().collect()
+    }
+
+    /// `rows` naming `of` only.
+    fn naming(rows: Vec<TableRow>, of: ObjectId) -> Vec<TableRow> {
+        rows.into_iter().filter(|r| row_object(r.table, &r.key) == Some(of)).collect()
+    }
+
+    /// A take with no base lists every row; then each take lists what changed since the last one, names that take, and
+    /// leaves the root alone. A row written and written back between two takes isn't listed; a removed row is `None`.
+    #[test]
+    fn cut_rows_list_every_row_first_then_what_changed_since_the_last_take() {
+        let (mut w, [a, b, c]) = pit();
+        rows_for(&mut w, a, b, 1);
+        let root = w.root_hash(D);
+        let first = w.take_cut_rows(Frame(8));
+        assert_eq!(first.base, RowsBase::Full, "no base: every row");
+        assert_eq!(first.rows, w.object_rows());
+        assert_eq!(first.rows, w.table_rows_of(&ids(&[a])), "a's rows are the pit's only object-keyed rows");
+        assert_eq!(w.root_hash(D), root, "the base is no state");
+        let second = w.take_cut_rows(Frame(16));
+        assert_eq!((second.base, second.rows), (RowsBase::Since { frame: Frame(8), take: first.take }, vec![]));
+        assert_ne!(second.take, first.take);
+        // Written and written back: the table is a new copy, its rows are the last take's.
+        Arc::make_mut(&mut w.inputs).cooldowns.insert((M, c), Frame(99));
+        Arc::make_mut(&mut w.inputs).cooldowns.remove(&(M, c));
+        let third = w.take_cut_rows(Frame(24));
+        assert_eq!((third.base, third.rows), (RowsBase::Since { frame: Frame(16), take: second.take }, vec![]));
+        // c's rows added, a's claim removed.
+        let before = w.clone();
+        rows_for(&mut w, c, b, 2);
+        Arc::make_mut(&mut w.claims).remove(&a);
+        let mut want = w.table_rows_of(&ids(&[c]));
+        let claim = before.table_rows_of(&ids(&[a])).into_iter().find(|r| r.table == table::CLAIMS).unwrap();
+        want.push(TableRow { value: None, ..claim });
+        want.sort();
+        let fourth = w.take_cut_rows(Frame(32));
+        assert_eq!(fourth.base, RowsBase::Since { frame: Frame(24), take: third.take });
+        assert_eq!(fourth.rows, want);
+        assert_eq!(w.object_rows_changed_since(&before), want, "the same rows as the diff between the two states");
+        let base = w.cut_base_rows().unwrap();
+        assert_eq!((base.frame, base.take, base.rows), (Frame(32), fourth.take, w.object_rows()));
+    }
+
+    /// A save carries its history's base: after a rollback to it, the next take is a delta from the save's last take,
+    /// with none of the abandoned history's rows. A save made at a cut frame before that cut's take names the take
+    /// before, and its rows really are the delta from that one; the take there again gets an id of its own.
+    #[test]
+    fn a_rollback_takes_its_own_history_s_delta_and_names_its_base() {
+        let (mut w, [a, b, c]) = pit();
+        let t0 = w.take_cut_rows(Frame(0));
+        assert_eq!((t0.base, t0.rows.len()), (RowsBase::Full, 0));
+        rows_for(&mut w, a, b, 1);
+        let before_take = w.clone();
+        let at8 = w.take_cut_rows(Frame(8));
+        assert_eq!(at8.base, RowsBase::Since { frame: Frame(0), take: t0.take });
+        assert_eq!(at8.rows, w.table_rows_of(&ids(&[a])));
+        let saved = w.clone();
+        rows_for(&mut w, b, a, 2);
+        assert_eq!(naming(w.take_cut_rows(Frame(16)).rows, a), vec![], "the abandoned history writes b only");
+        // Roll back to the save at 8 (made after 8's take) and take another history.
+        let mut w = saved.clone();
+        rows_for(&mut w, c, a, 3);
+        let other = w.take_cut_rows(Frame(16));
+        assert_eq!(other.base, RowsBase::Since { frame: Frame(8), take: at8.take });
+        assert_eq!(other.rows, w.table_rows_of(&ids(&[c])), "none of b's rows");
+        // Roll back to a save at 8 made before 8's take: the take there names 0's and lists a's rows again.
+        let mut w = before_take.clone();
+        let again = w.take_cut_rows(Frame(8));
+        assert_eq!((again.base, again.rows), (at8.base, at8.rows));
+        assert_ne!(again.take, at8.take, "another take at the same frame");
+    }
+
+    /// An imported world has no base, even when the world it was imported into had one: its first take lists every row.
+    #[test]
+    fn an_imported_world_lists_every_row_at_its_first_take() {
+        let (mut w, [a, b, _]) = pit();
+        rows_for(&mut w, a, b, 1);
+        let _ = w.take_cut_rows(Frame(8));
+        let t = w.tree(D);
+        let mut keys: Vec<LeafKey> = w.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+        keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
+        keys.push(LeafKey::Config);
+        let imp = pe_seams::CutImport {
+            cut: pe_seams::Cut {
+                at: pe_seams::CutRef { line: w.line(), height: 0, frame: w.frame() },
+                heads: Vec::new(),
+            },
+            target_root: t.root(),
+            records: t.export(&keys),
+            absent: Vec::new(),
+            physics: Some(pe_seams::PhysicsImage {
+                domain: D,
+                frame: w.frame(),
+                global: w.physics_global(),
+                bytes: bytes::Bytes::new(),
+            }),
+            blobs: t.export_blobs(&keys),
+        };
+        let mut got = w.import(D, &imp).expect("the import");
+        assert_eq!(got.root_hash(D), w.root_hash(D));
+        assert_eq!(got.cut_base_rows(), None, "no base after an import");
+        let first = got.take_cut_rows(Frame(8));
+        assert_eq!((first.base, first.rows), (RowsBase::Full, w.object_rows()));
+    }
+
+    /// The seed (ruling E): a row changed after one take and back before the next, with K between them. The world at K
+    /// holds the changed value live, but its base holds the value at the take below K, which is what the next take
+    /// diffs against: that take lists nothing, so seeding from K's live tables would leave the changed value in place.
+    #[test]
+    fn the_seed_at_k_is_the_base_s_row_not_k_s_live_row() {
+        let (mut w, [a, b, _]) = pit();
+        rows_for(&mut w, a, b, 1);
+        let t8 = w.take_cut_rows(Frame(8)).take;
+        let at_take = w.table_rows_of(&ids(&[a]));
+        Arc::make_mut(&mut w.inputs).cooldowns.insert((M, a), Frame(77));
+        let k = w.clone();
+        assert_ne!(k.table_rows_of(&ids(&[a])), at_take, "K's live row is the changed one");
+        let seed = k.cut_base_rows().unwrap();
+        assert_eq!((seed.frame, seed.take, naming(seed.rows, a)), (Frame(8), t8, at_take.clone()), "K's base");
+        Arc::make_mut(&mut w.inputs).cooldowns.insert((M, a), Frame(41));
+        assert_eq!(w.table_rows_of(&ids(&[a])), at_take, "written back");
+        let t16 = w.take_cut_rows(Frame(16));
+        assert_eq!((t16.base, t16.rows), (RowsBase::Since { frame: Frame(8), take: t8 }, vec![]));
+        assert_eq!(naming(w.cut_base_rows().unwrap().rows, a), at_take);
+    }
+
+    /// A tombstone's rows encode through the registry, so a take re-reads the tombstones when the registry changed,
+    /// though the tombstones table didn't: a component registered between two takes gives a row of it held in a
+    /// tombstone its canonical bytes, and the take lists that tombstone (fable's Low on de77bfb00).
+    #[test]
+    fn a_registry_change_relists_the_tombstones_it_re_encodes() {
+        let (mut w, [a, b, _]) = pit();
+        rows_for(&mut w, a, b, 1);
+        let spot = ComponentId(0x5907_7E57);
+        let at = Pos::ORIGIN.checked_add(pe_core::Offset([1.0, 2.0, 3.0])).unwrap().to_row();
+        let row = (spot, bytemuck::bytes_of(&at).to_vec(), RowVersion::default());
+        Arc::make_mut(&mut w.tombstones).get_mut(&a).unwrap().rows.push(row);
+        let _ = w.take_cut_rows(Frame(8));
+        let stone = |w: &World| w.table_rows_of(&ids(&[a])).into_iter().find(|r| r.table == table::TOMBSTONES);
+        let before = (stone(&w).unwrap(), w.tombstones.clone());
+        let desc = ComponentDesc::new(spot, "Spot", vec![pe_sim::FieldDesc::new("at", FieldKind::Pos, 0, 1)]);
+        w.store.register(desc.unwrap()).unwrap();
+        assert!(Arc::ptr_eq(&before.1, &w.tombstones), "the tombstones table is untouched");
+        let now = stone(&w).unwrap();
+        assert_ne!(now, before.0, "the registry gives the held row its canonical bytes");
+        let t = w.take_cut_rows(Frame(16));
+        assert_eq!(t.rows, vec![now]);
+    }
+
+    /// Every table declares a side, and an object-keyed table's real keys name the object the read sets say.
+    #[test]
+    fn every_object_keyed_row_names_its_object() {
+        let (mut w, [a, b, _]) = pit();
+        rows_for(&mut w, a, b, 1);
+        let mut seen = BTreeSet::new();
+        for t in 0..table::COUNT as u8 {
+            for (k, _) in w.table_entries(t) {
+                let named = row_object(t, &k);
+                let read = table_read(t, &k).and_then(|r| r.object());
+                assert_eq!(named, read, "table {t}: the side and the read set agree");
+                if let Some(o) = named {
+                    assert_eq!(o, a);
+                    seen.insert(t);
+                }
+            }
+        }
+        let object_keyed: BTreeSet<u8> =
+            (0..table::COUNT as u8).filter(|&t| matches!(TABLE_SIDES[t as usize], TableSide::Object(_))).collect();
+        assert_eq!(seen, object_keyed, "every object-keyed table has a row naming the object");
+        assert_eq!(
+            object_keyed,
+            [table::CLAIMS, table::COOLDOWNS, table::TOMBSTONES, table::HAND_PACKS, table::FIELD_MODES, table::FEED]
+                .into_iter()
+                .collect()
+        );
+        // The whole component's mode names nothing.
+        let whole = w
+            .table_entries(table::FIELD_MODES)
+            .into_iter()
+            .filter(|(k, _)| row_object(table::FIELD_MODES, k).is_none());
+        assert_eq!(whole.count(), 1);
+    }
+
+    /// No rows given, or rows equal to the world's own, give the root bit for bit; another state's rows give its.
+    #[test]
+    fn the_root_with_rows_is_the_root_until_a_row_differs() {
+        let (mut w, [a, b, c]) = pit();
+        rows_for(&mut w, a, b, 1);
+        rows_for(&mut w, c, b, 2);
+        let r = w.root_hash(D);
+        assert_eq!(w.root_hash_with(D, &[]), r);
+        assert_eq!(w.root_hash_with_rows(D, &[], &[]), r);
+        let own = w.table_rows_of(&[a, c].into_iter().collect());
+        assert_eq!(
+            own.len(),
+            2 * 9,
+            "a row in each of five object-keyed tables and four in the hand packs (a hand pack, a body-hand pack, a move, a ground), each object"
+        );
+        assert_eq!(w.root_hash_with_rows(D, &[], &own), r, "its own rows: the same root");
+
+        // Another state: a's rows rewritten, c's gone. Its rows given to the first state give its root.
+        let mut x = w.clone();
+        Arc::make_mut(&mut x.claims).remove(&c);
+        Arc::make_mut(&mut x.inputs).grounds.remove(&c);
+        rows_for(&mut x, a, c, 7);
+        let changed = x.object_rows_changed_since(&w);
+        assert!(changed.iter().all(|r| row_object(r.table, &r.key).is_some()), "only object-keyed rows");
+        assert!(changed.iter().any(|r| r.value.is_none()), "the removed rows, as None");
+        assert_ne!(x.root_hash(D), r);
+        assert_eq!(w.root_hash_with_rows(D, &[], &changed), x.root_hash(D), "the changed rows give the other root");
+        assert_ne!(w.root_hash_with_rows(D, &[], &changed[1..]), x.root_hash(D), "one row short: not its root");
+        assert!(w.object_rows_changed_since(&w.clone()).is_empty(), "a state shares its tables with its clone");
+        assert!(x.object_rows_changed_since(&x).is_empty());
+    }
+
+    /// Copying some objects' rows from another state gives that state's rows for them and keeps every other row.
+    #[test]
+    fn copied_rows_are_the_other_states_for_those_objects_only() {
+        let (mut w, [a, b, c]) = pit();
+        rows_for(&mut w, a, b, 1);
+        rows_for(&mut w, c, b, 2);
+        let mut x = w.clone();
+        rows_for(&mut x, a, c, 7);
+        Arc::make_mut(&mut x.claims).remove(&c);
+        rows_for(&mut x, b, a, 8);
+        let mut y = w.clone();
+        y.copy_table_rows_from(&x, &[a, c]).unwrap();
+        let ac: BTreeSet<ObjectId> = [a, c].into_iter().collect();
+        assert_eq!(y.table_rows_of(&ac), x.table_rows_of(&ac), "a's and c's rows are the other state's");
+        let bset: BTreeSet<ObjectId> = [b].into_iter().collect();
+        assert_eq!(y.table_rows_of(&bset), w.table_rows_of(&bset), "b's rows stay");
+        // Every row that names no object is untouched.
+        for t in 0..table::COUNT as u8 {
+            let other = |v: Vec<(Vec<u8>, Vec<u8>)>| {
+                v.into_iter().filter(|(k, _)| row_object(t, k).is_none()).collect::<Vec<_>>()
+            };
+            assert_eq!(other(y.table_entries(t)), other(w.table_entries(t)), "table {t}");
+        }
+        // With b copied too, it is the other state's root (records equal, tables now equal).
+        y.copy_table_rows_from(&x, &[b]).unwrap();
+        assert_eq!(y.root_hash(D), x.root_hash(D));
+        // Nothing to copy changes nothing.
+        let before = y.root_hash(D);
+        y.copy_table_rows_from(&x, &[]).unwrap();
+        assert_eq!(y.root_hash(D), before);
     }
 }
 

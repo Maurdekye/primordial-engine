@@ -32,6 +32,12 @@ pub struct SimStore {
     /// and existence check, and the keyed table entries pe-world notes. Not state: no hash, save or restore sees it.
     /// A plain clone drops it; [`SimStore::clone_recording`] shares it. Off, the usual case, costs a branch per read.
     pub(crate) reads: Recorder,
+    /// The objects whose `Node` row was written since [`SimStore::begin_node_log`] (L4 (b): a record an apply changed
+    /// must be in its footprint), or `None` while off, the usual case. A write to the same value counts too. A hierarchy op rewrites its
+    /// neighbours' links and pe-world stamps versions through [`SimStore::set_node_record`]; both come through here.
+    /// Not state: no hash, save or restore sees it. A clone carries it, so a work copy made while it is on keeps
+    /// logging; pe-world turns it on on the work copy and takes it before the copy becomes the world.
+    pub(crate) node_log: Option<BTreeSet<ObjectId>>,
 }
 
 /// One record a read consulted (the single-pass merge's read sets, divergence.md 9.3), in a fixed order.
@@ -86,6 +92,28 @@ impl SimStore {
             columns: BTreeMap::new(),
             hashes: HashCache::default(),
             reads: Recorder::default(),
+            node_log: None,
+        }
+    }
+
+    /// Starts the node log ([`SimStore::take_node_log`]), empty.
+    pub fn begin_node_log(&mut self) {
+        self.node_log = Some(BTreeSet::new());
+    }
+
+    /// The objects whose `Node` row was written since [`SimStore::begin_node_log`], in id order: created objects,
+    /// objects a hierarchy op relinked (the moved object, its old and new parent, its old and new neighbours) and
+    /// objects whose record fields were set. Destroyed objects are left out. Stops the log; empty if it was off.
+    pub fn take_node_log(&mut self) -> Vec<ObjectId> {
+        let log = self.node_log.take().unwrap_or_default();
+        log.into_iter().filter(|&id| self.objects.binary_search(&id).is_ok()).collect()
+    }
+
+    /// Notes a write of `id`'s `Node` row in the node log, if it is on.
+    #[inline]
+    pub(crate) fn log_node(&mut self, id: ObjectId) {
+        if let Some(l) = &mut self.node_log {
+            l.insert(id);
         }
     }
 
@@ -230,6 +258,7 @@ impl SimStore {
         };
         Arc::make_mut(&mut self.objects).insert(at, id);
         self.put_row(ComponentId::NODE, id, bytemuck::bytes_of(&Node::ROOT));
+        self.log_node(id);
         Ok(())
     }
 
@@ -389,6 +418,7 @@ impl SimStore {
             self.drop_row(c, id);
         }
         self.put_row(ComponentId::NODE, id, bytemuck::bytes_of(node));
+        self.log_node(id);
         for &(c, row, v) in rows {
             self.put_row(c, id, row);
             self.set_row_version(c, id, v);

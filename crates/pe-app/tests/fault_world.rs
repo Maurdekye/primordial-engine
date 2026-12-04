@@ -4,46 +4,63 @@
 //! forwarded, or named as left to its default. (The ground rule's row is `tests/grounds.rs`.)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use pe_app::fault::FaultWorld;
+use pe_replica::l4log::{L4LogReport, L4Logs};
 use pe_replica::mock::MockClock;
-use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
-use pe_seams::test_util::TestKeys;
+use pe_replica::rerun::{MaskReport, RerunDone};
+use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
+use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, Offset, Pos, Replica, SignedEntry,
+    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId,
+    MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry,
 };
 use pe_sim::Transform;
+use pe_world::components::{Body, body_kind};
 use pe_world::preset::{Preset, Session, m1_session};
-use pe_world::{BlobStore, World, perm};
+use pe_world::{BlobStore, Input, World, perm};
 
 const LINE: LineId = LineId(Hash([7; 32]));
 const K: u64 = 8;
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
 
 /// Every `WorldModel` method, as pe-replica's `world.rs` declares them.
-const METHODS: [&str; 42] = [
+const METHODS: [&str; 55] = [
+    "ancestry",
+    "ancestry_in",
     "apply",
+    "begin_reads",
     "body",
     "claims",
     "copy_objects_from",
+    "copy_table_rows_from",
+    "cut_base_rows_of",
     "declared_touches",
     "domain",
     "empty",
     "end_frame",
+    "end_reads",
     "hands",
     "import",
     "leaves_of",
     "logic_stage",
     "maintain_transforms",
     "module_sources",
+    "nesting_of",
+    "object_rows_of",
+    "object_ids",
+    "objects_in",
     "phase",
     "physical",
     "physical_key",
     "players",
     "predicted_from",
     "preview_pose",
+    "reports_owners",
+    "reports_reads",
     "reports_writes",
     "respawn_point",
     "restore",
@@ -61,28 +78,12 @@ const METHODS: [&str; 42] = [
     "snapshot_of",
     "take_cut_leaves",
     "take_replay_from",
+    "take_cut_rows",
     "tree",
     "view_objects",
     "write_grounds",
     "write_physics",
     "write_poses",
-];
-
-/// The methods `FaultWorld` leaves to the trait's defaults:
-/// - re-solve step 4's L4 hooks. Their defaults refuse a masked re-run job, which then runs whole, so in the app every
-///   job runs whole until L4 forwards them.
-/// - the script rows (`script_activations`, S2 v1.7's vote holds and replay from an activation; `module_sources`,
-///   S2 v1.18). Their defaults (no modules) keep the app's script vote holds off, as they have always been there;
-///   switching them on is its own change, with the joins that hold a script tested holding it.
-const LEFT_TO_DEFAULTS: [&str; 8] = [
-    "copy_objects_from",
-    "declared_touches",
-    "leaves_of",
-    "module_sources",
-    "reports_writes",
-    "root_with",
-    "script_activations",
-    "take_cut_leaves",
 ];
 
 /// The names of the `fn`s declared at one indent in the block of `src` that opens with the line `open`.
@@ -96,8 +97,14 @@ fn fns_in(src: &str, open: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The guard: the trait declares exactly `METHODS`, and `FaultWorld` names every one of them but `LEFT_TO_DEFAULTS`.
-/// Red: `FaultWorld` without a forward (on 8837a2061 it lacked write_grounds, respawn_point and physical_key).
+/// The methods `FaultWorld` leaves to the trait's defaults: the script rows (`script_activations`, S2 v1.7's vote
+/// holds and replay from an activation; `module_sources`, S2 v1.18). Their defaults (no modules) keep the app's script
+/// vote holds off, as they have always been there; switching them on is its own change, with the joins that hold a
+/// script tested holding it.
+const LEFT_TO_DEFAULTS: [&str; 2] = ["module_sources", "script_activations"];
+
+/// The guard: the trait declares exactly `METHODS`, and `FaultWorld` names every one of them but `LEFT_TO_DEFAULTS`,
+/// so no other runs the trait's default in place of `PeWorld`'s. Red: `FaultWorld` without a forward.
 #[test]
 fn fault_world_names_every_world_model_method_but_those_left_to_defaults() {
     let declared = fns_in(include_str!("../../pe-replica/src/world.rs"), "pub trait WorldModel");
@@ -146,6 +153,11 @@ fn config() -> ReplicaConfig {
 
 /// The friend test's plane with two members.
 fn plane() -> World {
+    plane_of(&[(0, perm::ADMIN | perm::EDIT), (1, perm::EDIT)])
+}
+
+/// The friend test's plane with `members` (each a test key's index and its permissions).
+fn plane_of(members: &[(usize, u32)]) -> World {
     let s = Session {
         seed: 5,
         origin: Pos::ORIGIN,
@@ -154,7 +166,7 @@ fn plane() -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(member(0), perm::ADMIN | perm::EDIT), (member(1), perm::EDIT)],
+        members: members.iter().map(|&(i, p)| (member(i), p)).collect(),
     };
     m1_session(&s, BlobStore::default()).expect("the plane")
 }
@@ -206,4 +218,147 @@ fn through_pe_app_s_world_a_body_that_falls_into_the_void_is_put_back_at_the_spa
     assert!((0..3).all(|i| (end[i] - spawn[i]).abs() < 0.01), "put back at the spawn {spawn:?}: {end:?}");
     assert_eq!(r.grid_root(Frame(240)), p.grid_root(Frame(240)));
     assert_eq!((r.faults(), p.faults()), (0, 0));
+}
+
+/// The pit's source: entries by frame, the changes it reports, and the history horizon it gives (P2).
+#[derive(Default)]
+struct PitSource {
+    entries: BTreeMap<Frame, Vec<SignedEntry>>,
+    changed: Option<Frame>,
+}
+
+impl PitSource {
+    fn add(&mut self, e: SignedEntry) {
+        let f = e.entry.stamp;
+        let at = self.entries.entry(f).or_default();
+        at.push(e);
+        at.sort_by_key(|e| (e.entry.chain, e.entry.seq));
+        self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
+    }
+}
+
+impl EntrySource for PitSource {
+    fn final_cut(&self) -> Option<&FinalCut> {
+        None
+    }
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(0)
+    }
+    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        self.changed.take()
+    }
+    fn horizon(&self) -> Option<Frame> {
+        Some(Frame(0))
+    }
+}
+
+/// A 24-ball pit with four members. Every 6 frames one member, in turn, pushes a ball a fixed LCG picks, to frame
+/// 400; the push stamped at 60 is held back and returned.
+fn pushed_pit() -> (World, PitSource, SignedEntry) {
+    let keys = TestKeys::new(9, 4);
+    let session = Session {
+        seed: 11,
+        origin: Pos::ORIGIN,
+        preset: Preset::BallPit { balls: 24 },
+        line: LINE,
+        rate: pe_seams::SimRate::DEFAULT,
+        gravity: pe_world::GRAVITY,
+        agree: b"pe-agree's settings".to_vec(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+    };
+    let world = m1_session(&session, BlobStore::default()).expect("the pit");
+    let balls: Vec<ObjectId> =
+        world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
+    let mut builders: Vec<EntryBuilder> = (0..4).map(|i| EntryBuilder::on_line(&keys, i, LINE)).collect();
+    let (mut s, mut late) = (PitSource::default(), None);
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    for (n, f) in (6..416).step_by(6).enumerate() {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let ball = balls[(x >> 33) as usize % balls.len()];
+        let side = if (x >> 13) & 1 == 0 { 1.0 } else { -1.0 };
+        let input = Input::Push { object: ball, impulse: [0.3 * side, 0.4, 0.2], at: None };
+        let e = builders[n % 4].next(Class::Input, Frame(f), Bytes::from(input.encode()));
+        if f == 60 {
+            late = Some(e);
+        } else {
+            s.add(e);
+        }
+    }
+    (world, s, late.expect("the push at 60"))
+}
+
+/// The cut at `frame`, at `height`: every chain's last entry stamped below it.
+fn cut_at(s: &PitSource, height: u64, frame: u64) -> Cut {
+    let mut heads: BTreeMap<_, ChainHead> = BTreeMap::new();
+    for e in s.entries.range(..Frame(frame)).flat_map(|(_, es)| es) {
+        let h = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() };
+        if heads.get(&h.chain).is_none_or(|old| old.seq < h.seq) {
+            heads.insert(h.chain, h);
+        }
+    }
+    Cut { at: CutRef { line: LINE, height, frame: Frame(frame) }, heads: heads.into_values().collect() }
+}
+
+/// What a masked re-run job did on the pushed pit over `world`: every cut to 160 final at once, then the push stamped
+/// at 60 arrives, below the floor, and its job runs (masked, with the whole copy beside it as the check) until it
+/// reaches the present. Its end, the masked chases' reports, every final root, the root log's rows per cut and the
+/// faults.
+type MaskedRun = (RerunDone, Vec<MaskReport>, Vec<Hash>, Vec<u32>, u64);
+
+fn masked_job<W>(wrap: impl FnOnce(PeWorld) -> W) -> MaskedRun
+where
+    W: WorldModel<Saved = World> + Clone + Send + 'static,
+{
+    let (world, mut s, late) = pushed_pit();
+    let mut config = config();
+    config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
+    config.masked_jobs = true;
+    config.masked_check = true;
+    let sink = Arc::new(Mutex::new(L4LogReport::default()));
+    let logs = L4Logs { couplings: true, moves: false, rows: false };
+    let mut live = ReplicaImpl::new(wrap(PeWorld::new(world, DomainId(0))), config)
+        .expect("a replica")
+        .with_reruns()
+        .with_l4_logs(logs, sink.clone());
+    let mut roots = Vec::new();
+    for (height, f) in (K..=160).step_by(K as usize).enumerate() {
+        live.advance(Frame(f), &mut s);
+        let cut = cut_at(&s, height as u64 + 1, f);
+        let root = live.root_at_cut(&cut, &mut s).expect("a root");
+        roots.push(root);
+        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    s.add(late);
+    let mut present = 160;
+    while live.last_rerun().is_none() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let done = live.last_rerun().cloned().expect("the job reached the present");
+    let rows = sink.lock().unwrap_or_else(|e| e.into_inner()).root_rows.clone();
+    (done, live.l4_masked_runs().to_vec(), roots, rows, live.faults())
+}
+
+/// Re-solve step 4's L4 through pe-app's world model: the pushed pit's late push re-runs masked over `FaultWorld` as
+/// over `PeWorld`. The same chase report (its reach, its end at P0, every masked root the whole copy's), the same job
+/// end, roots and faults, and the live root log records the same rows at each cut (`reports_writes`,
+/// `take_cut_leaves`, `root_with`, `take_cut_rows` and the rest are `PeWorld`'s). Red: `FaultWorld` without the L4
+/// hooks, whose defaults refuse the masked job (it runs whole) and record no root.
+#[test]
+fn through_pe_app_s_world_a_late_push_re_runs_masked_as_over_pe_world() {
+    let pe = masked_job(|w| w);
+    let fault = masked_job(|w| FaultWorld::new(w, None));
+    let [r] = pe.1.as_slice() else { panic!("one masked chase over PeWorld: {:?}", pe.1) };
+    assert!(r.end.is_some() && r.refused.is_none(), "it chased to P0: {r:?}");
+    assert_eq!((r.mismatches, r.p0_equal), (0, Some(true)), "every masked root is the whole copy's: {r:?}");
+    assert!(!pe.3.is_empty(), "the root log recorded");
+    assert_eq!(fault.1, pe.1, "the same masked chase");
+    assert_eq!(fault.0, pe.0, "the same job end");
+    assert_eq!(fault.2, pe.2, "the same final roots");
+    assert_eq!(fault.3, pe.3, "the same root log rows");
+    assert_eq!(fault.4, pe.4, "the same faults");
 }

@@ -687,6 +687,21 @@ fn body_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId,
 }
 
 /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
+/// A root log record from a root's groups and leaves and its table rows' take (L4, and L4 (b)'s ruling E).
+fn cut_record(
+    groups: Vec<pe_physics::GroupDigest>,
+    leaves: Vec<(ObjectId, Option<Hash>)>,
+    rows: crate::world::CutRowsRec,
+) -> crate::rootlog::CutRecord {
+    crate::rootlog::CutRecord {
+        groups: Arc::new(groups),
+        leaves: Arc::new(leaves),
+        rows: Arc::new(rows.rows),
+        take: rows.take,
+        base: rows.base,
+    }
+}
+
 fn sleep_time_of(physics: &PhysicsWorld, id: ObjectId) -> f32 {
     let body = physics.body_id(id).and_then(|b| usize::try_from(b.index1 - 1).ok());
     body.and_then(|i| physics.raw().bodies.get(i)).map_or(0.0, |b| b.sleep_time)
@@ -701,7 +716,7 @@ type MaskBuilt<W> = (
     ReplicaImpl<W>,
     Option<ReplicaImpl<W>>,
     PhysicsWorld,
-    (usize, usize),
+    (usize, usize, usize),
     (usize, usize),
     (Option<KState<W>>, Option<bool>),
 );
@@ -753,13 +768,27 @@ impl<W: WorldModel> MaskStart<W> {
         let base_leaves = W::leaves_of(&self.masked.saved).ok_or("model_has_no_leaves")?;
         let k_leaves = W::leaves_of(&self.live_k_world).ok_or("model_has_no_leaves")?;
         let (digest, leaf) = crate::l4mask::k_seeds(&ours, &theirs, &base_leaves, &k_leaves);
-        let counts = (digest.len(), leaf.len());
-        let seeds: BTreeSet<ObjectId> = self.seeds.iter().copied().chain(digest).chain(leaf).collect();
+        // L4 (b), ruling E: a table row differing at K between the base and the live history seeds the object its key
+        // names (@fable-reviewer's change 1), and the rows' seed is the live history's cut base at K.
+        let base_rows = W::object_rows_of(&self.masked.saved).ok_or("model_reports_no_rows")?;
+        let live_rows = W::object_rows_of(&self.live_k_world).ok_or("model_reports_no_rows")?;
+        let rowed = crate::l4mask::row_seeds(&base_rows, &live_rows);
+        let k_rows = W::cut_base_rows_of(&self.live_k_world);
+        // A parked player's ground row (red C), which lapses in the copy, comes from the root log at every cut (ruling E
+        // replaced the interim rule that reached every grounded player from K).
+        let counts = (digest.len(), leaf.len(), rowed.len());
+        let seeds: BTreeSet<ObjectId> = self.seeds.iter().copied().chain(digest).chain(leaf).chain(rowed).collect();
         let k = self.masked.frame;
         // Piece 7: the base's world and vector at K (the copy's world is the base's at K; its physics, below).
         let k_world = self.masked.stale.is_none().then(|| (self.masked.saved.clone(), self.masked.vector.clone()));
         let mut r = self.masked.build(cancel.clone()).ok_or("no_copy")?;
-        let seeds: Vec<ObjectId> = seeds.into_iter().filter(|&id| r.physics.has_body(id)).collect();
+        // L4 (b): the seeds closed under body nesting in the world at K (@fable-reviewer), so the chase doesn't open
+        // with a join and a rewind; each step's nesting join is the net for what the restore's groups add.
+        let seeds: Vec<ObjectId> = seeds.into_iter().collect();
+        let kin = r.world.nesting_of(&seeds).ok_or("model_reports_no_nesting")?;
+        let seeds: Vec<ObjectId> = (seeds.into_iter().chain(kin).collect::<BTreeSet<_>>().into_iter())
+            .filter(|&id| r.physics.has_body(id))
+            .collect();
         let reach = match r.physics.restore_in_place(&self.key_k, &seeds, crate::l4dry::WHOLE_ABOVE) {
             Ok(pe_physics::InPlace::Restored { reach, .. }) => reach,
             Ok(pe_physics::InPlace::Whole) => return Err("whole_key_at_k"),
@@ -791,6 +820,7 @@ impl<W: WorldModel> MaskStart<W> {
             old: self.old,
             roots: self.roots,
             k_leaves,
+            k_rows,
             owed: self.owed,
             keys: self.keys,
             phys: self.phys,
@@ -847,6 +877,14 @@ pub struct MaskedEnd {
     pub applied: u64,
     /// Owed cuts whose record it derived from their keyframe ([`crate::l4mask`]).
     pub derived: u64,
+    /// L4 (b): entries that read a leaf-sourced object's stale-capable record, and the distinct objects so read; of
+    /// those entries, the ones the exemption test let stand, and the ones whose reads joined.
+    pub stale_reads: (u64, usize),
+    pub read_exempt: u64,
+    pub read_joined: u64,
+    /// L4 (b), ruling E: the bytes of the replaced history's table rows it held over the cuts it read
+    /// (@fable-reviewer's Low: a feed-heavy scene's measure).
+    pub row_state_bytes: usize,
 }
 
 /// A masked copy's own state at a frame (piece 5's F1, [`ReplicaImpl::save_masked_state`]).
@@ -3002,8 +3040,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if !self.world.reports_writes() {
             return Err("model_reports_no_writes");
         }
+        if self.world.nesting_of(&[]).is_none() {
+            return Err("model_reports_no_nesting");
+        }
+        if !self.world.reports_reads() {
+            return Err("model_reports_no_reads");
+        }
+        if !self.world.reports_owners() || self.world.object_ids().is_empty() {
+            return Err("model_reports_no_owners");
+        }
         if self.world.scripted() {
             return Err("scripted");
+        }
+        // Below a standing swap's T the ring's keys and kept cuts are the replaced line's (kept for the cuts that lack
+        // the late entries): a job based there would read its K world, handed keys and owed keys from the old line.
+        // It runs whole, by name (@engine-architect's L1 on L4 (b)), not only because a restore moves the statics.
+        if self.rerun_floor.is_some_and(|(t, _)| k < t) {
+            return Err("old_line_keys");
         }
         if self.entry_log_from > k {
             return Err("logs_short");
@@ -3116,6 +3169,31 @@ impl<W: WorldModel> ReplicaImpl<W> {
     #[doc(hidden)]
     pub fn root_log_has(&self, c: Frame) -> Option<bool> {
         self.root_log.as_ref().map(|l| l.at(c).is_some())
+    }
+
+    /// L4 (b), ruling E, a test's view of the live root log: each record's cut, its take, the base it names and its
+    /// table rows, in frame order.
+    #[doc(hidden)]
+    pub fn root_log_rows(
+        &self,
+    ) -> Vec<(Frame, Option<u64>, crate::world::RowsBaseRec, Vec<crate::world::TableRowRec>)> {
+        let Some(log) = self.root_log.as_ref() else { return Vec::new() };
+        // `between` starts above its first frame: the record at 0 goes first (@neon-reviewer's L4).
+        (log.at(Frame(0)).map(|r| (Frame(0), r.take, r.base, r.rows.to_vec())).into_iter())
+            .chain(log.between(Frame(0), Frame(u64::MAX - 1)).map(|(c, r)| (c, r.take, r.base, r.rows.to_vec())))
+            .collect()
+    }
+
+    /// A test's view of the root log's record at `c`, whole (its digests, leaves, rows, take and base), as text.
+    #[doc(hidden)]
+    pub fn root_log_record(&self, c: Frame) -> Option<String> {
+        self.root_log.as_ref()?.at(c).map(|r| format!("{r:?}"))
+    }
+
+    /// A test's view of the ring: the world saved with the keyframe at `f`.
+    #[doc(hidden)]
+    pub fn ring_world(&self, f: Frame) -> Option<W::Saved> {
+        self.ring.get(f).map(|k| k.world.clone())
     }
 
     /// Swaps that handed no physics log, so the logs' coverage rose to their frame (F3 (i); piece 7 reads it).
@@ -3731,12 +3809,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let restored = self.physics.restore_keyframe(&key.image).is_ok();
         self.frame = frame;
         let root = restored.then(|| self.take_root());
+        // Below a standing swap's T the ring's keys are the replaced line's, kept for the cuts that lack the late
+        // entries, while the root log there is the copy's (spliced at the swap): the root still serves such a cut, but
+        // its record would put the old line's leaves and digests into the new line's log, where a later job's
+        // `leaves_at` would take them (@fable-reviewer). So none is written there.
+        let old_line = self.rerun_floor.is_some_and(|(t, _)| frame < t);
+        let parts = self.last_cut.take();
         // The line's root at an owed cut, now taken (L4's root log): its refresh is a delta from the line's last
         // refresh at or below it, as a live root's is.
         if root.is_some()
-            && let Some(((groups, leaves), log)) = self.last_cut.take().zip(self.root_log.as_mut())
+            && !old_line
+            && self.root_log.is_some()
+            && let Some((groups, leaves)) = parts
         {
-            log.record(frame, crate::rootlog::CutRecord { groups: Arc::new(groups), leaves: Arc::new(leaves) });
+            // Its table rows are a take on the keyframe's world, so they name that world's own base (@fable-reviewer's
+            // late owed root: the record above, taken earlier, names the same base, never this one).
+            let rows = self.cut_rows_at(frame);
+            let log = self.root_log.as_mut().expect("checked");
+            log.record(frame, cut_record(groups, leaves, rows));
         }
         self.world.restore(&live.0);
         // The live image goes back whatever the keyframe's restore did (@design-reviewer's L1 on 096fc0f2).
@@ -4163,7 +4253,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     ) -> Outcome {
         let f = acc.f;
         {
+            // L4 (b): a masked copy records what each entry reads, and walks owners before the apply as well as after
+            // it (ruling C (3)), so it keeps the world as it was: the model's copy-on-write save (pe-world's tables and
+            // pe-sim's columns are `Arc`s), the same clone `PeWorld::apply_entry` already takes of every entry's
+            // world, so a masked entry takes two instead of one.
+            let recording = self.masked.is_some() && self.world.begin_reads();
+            let pre = self.masked.is_some().then(|| self.world.save());
             let (outcome, fx) = self.world.apply(f, e);
+            let reads = if recording { self.world.end_reads() } else { None };
             between(&mut self.world, &self.physics);
             if acc.observe || acc.log_entries {
                 let mut touched: Vec<ObjectId> = fx.changed.iter().map(|c| c.0).collect();
@@ -4222,9 +4319,38 @@ impl<W: WorldModel> ReplicaImpl<W> {
                         .chain(fx.pushes.iter().map(|p| p.object))
                         .chain(fx.throws.iter().map(|t| t.object))
                         .collect();
-                    match acc.seen.last() {
-                        Some((rec, _)) => m.entry(f, rec, &physics),
-                        None => {
+                    let author = (e.entry.author, e.entry.class == pe_seams::Class::Edit);
+                    // L4 (b)'s ruling C: every object tested walks to its owning body (none: itself, copy-side), in
+                    // the world before the apply and in the world after it (C (3), @neon-reviewer's High 2): both
+                    // owners count. `None` for an object that isn't there (made by this entry, or gone).
+                    let (world, bodies) = (&self.world, &self.physics);
+                    let walk =
+                        |id: ObjectId| crate::l4mask::owner_walk(world, pre.as_ref(), |a| bodies.has_body(a), id);
+                    let own = |v: &[ObjectId]| -> Vec<ObjectId> {
+                        let mut o: Vec<ObjectId> = v.iter().flat_map(|&id| walk(id).owners()).collect();
+                        o.sort_unstable();
+                        o.dedup();
+                        o
+                    };
+                    let crossed: Vec<ObjectId> = acc.seen.last().map_or_else(Vec::new, |(rec, _)| {
+                        rec.touched.iter().flat_map(|&id| walk(id).crossed()).collect()
+                    });
+                    m.join(f, crossed);
+                    let owned = acc.seen.last().map(|(rec, _)| reach_probe::Seen {
+                        entry: rec.entry,
+                        outcome: rec.outcome,
+                        touched: own(&rec.touched),
+                    });
+                    let reads = reads.as_ref().map(|r| crate::world::EntryReads {
+                        stale: own(&r.stale),
+                        keyed: own(&r.keyed),
+                        tables: r.tables.clone(),
+                        wrote: r.wrote.as_deref().map(own),
+                    });
+                    let physics = own(&physics);
+                    match (owned.as_ref(), reads.as_ref()) {
+                        (Some(rec), Some(reads)) => m.entry(f, rec, &physics, reads, author),
+                        _ => {
                             m.note(crate::l4mask::Violation::Refused, f);
                             false
                         }
@@ -4336,7 +4462,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         if let Some(m) = self.masked.as_deref_mut() {
             let recs: Vec<reach_probe::Seen> = seen.iter().map(|(s, _)| s.clone()).collect();
-            m.frame_end(f, &recs);
+            let (world, physics) = (&self.world, &self.physics);
+            m.frame_end(f, &recs, |id| world.ancestry(id).into_iter().find(|&a| physics.has_body(a)).unwrap_or(id));
         }
         if let Some(r) = reads.as_mut() {
             let t = std::time::Instant::now();
@@ -4406,6 +4533,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let links = self.physics.take_would_links();
             m.join(f, links.iter().map(|l| l.parked));
             m.slice_joins(f);
+        }
+        // L4's stale-read audit: a reached body's pose composes with its ancestors' and descendants' (the write-back's
+        // conversion to a local transform, an entry's placing): each parked one joins, so none is read at its K-era
+        // pose. And a copy with scripts goes whole: a logic stage may read any object's pose.
+        if let Some(m) = self.masked.as_deref() {
+            let reach: Vec<ObjectId> = m.reach().iter().copied().collect();
+            let kin = self.world.nesting_of(&reach);
+            let scripted = self.world.scripted();
+            let m = self.masked.as_deref_mut().expect("checked");
+            match kin {
+                Some(kin) => m.join(f, kin),
+                None => m.note(crate::l4mask::Violation::Refused, f),
+            }
+            if scripted {
+                m.note(crate::l4mask::Violation::Scripted, f);
+            }
         }
         // The swept move carried out the correction to the target; the body leaves the frame at the velocity a step of
         // its pose would have left it coasting at, as a re-step does (ruling @coordinator-opus after @fable-reviewer).
@@ -4558,9 +4701,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // The root log (L4): the line's own roots, the live history's and a masked job's copy's.
         if root.is_some()
             && (live || self.entry_log_off_loop)
-            && let Some(((groups, leaves), log)) = self.last_cut.take().zip(self.root_log.as_mut())
+            && self.root_log.is_some()
+            && let Some((groups, leaves)) = self.last_cut.take()
         {
-            log.record(next, crate::rootlog::CutRecord { groups: Arc::new(groups), leaves: Arc::new(leaves) });
+            let rows = self.cut_rows_at(next);
+            let log = self.root_log.as_mut().expect("checked");
+            log.record(next, cut_record(groups, leaves, rows));
         }
         // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state (never owed, as
         // above), unless the state is a preview's (C4, a late pose's), which no cut's root may come from.
@@ -4940,18 +5086,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         };
         let t_hash = at();
-        let root = match self.masked.as_deref_mut().map(|m| (m.leaves_at(frame), m)) {
+        let side = self.masked.as_deref().map(|m| self.leaf_side(m.leafed())).unwrap_or_default();
+        // L4 (b), ruling E: the copy's own object-keyed rows, whose leaf-side ones the replaced history's replace.
+        let copy_rows = if self.masked.is_some() { W::object_rows_of(&self.world.save()) } else { None };
+        let root = match self.masked.as_deref_mut().map(|m| (m.leaves_at(frame, &side), m)) {
             Some((Some(leaves), m)) => {
-                // The copy's own root log takes the leaf-sourced objects' listing from the live record there.
+                let rows = match &copy_rows {
+                    Some(copy) => m.rows_at(frame, &side, copy),
+                    None => {
+                        m.note(crate::l4mask::Violation::Refused, frame);
+                        None
+                    }
+                };
+                // The copy's own root log takes the leaf-side objects' listing from the live record there.
                 if let Some((_, l)) = self.last_cut.as_mut() {
-                    let leafed = m.leafed();
-                    l.retain(|(id, _)| !leafed.contains(id));
+                    let on = |id: &ObjectId| side.binary_search(id).is_ok();
+                    l.retain(|(id, _)| !on(id));
                     if let Some(r) = m.record_at(frame) {
-                        l.extend(r.leaves.iter().filter(|(id, _)| leafed.contains(id)).copied());
+                        l.extend(r.leaves.iter().filter(|(id, _)| on(id)).copied());
                     }
                     l.sort_by_key(|(id, _)| *id);
                 }
-                match self.world.root_with(&leaves) {
+                match rows.and_then(|rows| self.world.root_with(&leaves, &rows)) {
                     Some(root) => root,
                     None => {
                         self.masked.as_deref_mut().expect("masked").note(crate::l4mask::Violation::Refused, frame);
@@ -5062,12 +5218,67 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.world.write_physics(rows, Hash(global));
         }
         let leaves = W::leaves_of(&self.world.save());
+        // Every object-keyed row there (L4 (b), ruling E): a full listing, so the derived record names no base.
+        let table_rows = W::object_rows_of(&world);
         // The write's refreshed leaves are the keyframe's, not this copy's next root's.
         let _ = self.world.take_cut_leaves();
         self.world.restore(&mine);
         if let (Ok(_), Some(leaves)) = (rows, leaves) {
-            self.masked.as_deref_mut().expect("masked").derive_at(c, groups, leaves);
+            self.masked.as_deref_mut().expect("masked").derive_at(c, groups, leaves, table_rows);
         }
+    }
+
+    /// L4 (b), ruling E: the record's object-keyed table rows at cut `at`. A masked copy's are the ones its root there
+    /// made ([`crate::l4mask::Masked::rows_at`]): it never takes, so its base stays K's (@fable-reviewer's change 2).
+    /// Any other state takes: the rows that differ from its cut base, which become the base. `Unknown` when neither
+    /// gives rows. Timed and sized for the L4 log.
+    fn cut_rows_at(&mut self, at: Frame) -> crate::world::CutRowsRec {
+        let t = std::time::Instant::now();
+        let unknown =
+            || crate::world::CutRowsRec { take: None, base: crate::world::RowsBaseRec::Unknown, rows: Vec::new() };
+        let rows = match self.masked.as_deref_mut() {
+            Some(m) => m.take_copy_rows(at).unwrap_or_else(unknown),
+            None => self.world.take_cut_rows(at).unwrap_or_else(unknown),
+        };
+        let ns = costs::since(t);
+        if let Some(l) = self.l4log.as_deref_mut() {
+            l.root_rows(
+                rows.rows.len(),
+                rows.rows.iter().map(crate::world::TableRowRec::bytes).sum(),
+                u32::try_from(ns).unwrap_or(u32::MAX),
+            );
+        }
+        rows
+    }
+
+    /// L4 (b), ruling C: the copy's leaf-side objects (an object whose owning body, the first of its ancestors the
+    /// physics has a body for, is parked), in id order.
+    fn leaf_side(&self, leafed: &BTreeSet<ObjectId>) -> Vec<ObjectId> {
+        let owner = |anc: Vec<ObjectId>| anc.into_iter().find(|&a| self.physics.has_body(a));
+        (self.world.object_ids().into_iter())
+            .filter(|&id| owner(self.world.ancestry(id)).is_some_and(|b| leafed.contains(&b)))
+            .collect()
+    }
+
+    /// [`Self::leaf_side`] with `other`'s leaf-side objects (walked in `other`'s own tree), in id order.
+    fn leaf_side_with(&self, leafed: &BTreeSet<ObjectId>, other: &W::Saved) -> Vec<ObjectId> {
+        let owner = |anc: Vec<ObjectId>| anc.into_iter().find(|&a| self.physics.has_body(a));
+        let theirs = (W::objects_in(other).into_iter())
+            .filter(|&id| owner(W::ancestry_in(other, id)).is_some_and(|b| leafed.contains(&b)));
+        let all: BTreeSet<ObjectId> = self.leaf_side(leafed).into_iter().chain(theirs).collect();
+        all.into_iter().collect()
+    }
+
+    /// The objects `bodies` own in this copy and in `other` (each walked in its own tree), `bodies` among them, in id
+    /// order (ruling C (2): a join refreshes them).
+    fn owned_by(&self, bodies: &BTreeSet<ObjectId>, other: &W::Saved) -> Vec<ObjectId> {
+        let owner = |anc: Vec<ObjectId>| anc.into_iter().find(|&a| self.physics.has_body(a));
+        let ours = (self.world.object_ids().into_iter())
+            .filter(|&id| owner(self.world.ancestry(id)).is_some_and(|b| bodies.contains(&b)));
+        let theirs = (W::objects_in(other).into_iter())
+            .filter(|&id| owner(W::ancestry_in(other, id)).is_some_and(|b| bodies.contains(&b)));
+        let all: BTreeSet<ObjectId> = ours.chain(theirs).chain(bodies.iter().copied()).collect();
+        all.into_iter().collect()
     }
 
     /// A masked chase reached P0 (`at`): the leaf-sourced objects take P0's records, the physics unparks, and the
@@ -5075,9 +5286,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn masked_handover(&mut self, at: Frame) {
         let Some(m) = self.masked.take() else { return };
         debug_assert!(m.pending_join().is_none(), "a masked handover with a join pending at {at:?}");
-        let ids: Vec<ObjectId> = m.leafed().iter().copied().collect();
+        // L4 (b), ruling C (4) and E: every leaf-side object, of the copy and of P0's world (each walked in its own
+        // tree), takes P0's record and the table rows keyed by it.
+        let ids = self.leaf_side_with(m.leafed(), &m.handed.p0_world);
         let mut violation = m.violation.map(|(v, _)| v);
-        if violation.is_none() && !self.world.copy_objects_from(&m.handed.p0_world, &ids) {
+        if violation.is_none()
+            && !(self.world.copy_objects_from(&m.handed.p0_world, &ids)
+                && self.world.copy_table_rows_from(&m.handed.p0_world, &ids))
+        {
             violation = Some(crate::l4mask::Violation::Refused);
         }
         if self.physics.unpark().is_err() {
@@ -5090,7 +5306,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             leafed: ids.len(),
             skipped: m.skipped,
             applied: m.applied,
+            stale_reads: (m.stale_read_entries, m.stale_read_objects.len()),
+            read_exempt: m.read_exempt,
+            read_joined: m.read_joined,
             derived: m.derived,
+            row_state_bytes: m.row_state_bytes(),
         });
     }
 
@@ -5156,7 +5376,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
                 let new: Vec<ObjectId> = reach.iter().filter(|id| !m.reach().contains(id)).copied().collect();
                 self.world.restore(&state.world);
-                if !self.world.copy_objects_from(&key_world, &new) {
+                // Ruling C (2): the joined bodies' owned objects and their table rows come from the key too.
+                let owned = self.owned_by(&new.iter().copied().collect(), &key_world);
+                if !(self.world.copy_objects_from(&key_world, &owned)
+                    && self.world.copy_table_rows_from(&key_world, &owned))
+                {
                     return Err("refused");
                 }
                 self.masked = Some(Box::new(m.clone().grown(&reach)));
@@ -5164,9 +5388,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             Ok(pe_physics::InPlace::Whole | pe_physics::InPlace::TooLarge { .. }) => {
                 physics.restore_keyframe(&image).map_err(|_| "refused")?;
-                let ids: Vec<ObjectId> = m.leafed().iter().copied().collect();
                 self.world.restore(&state.world);
-                if !self.world.copy_objects_from(&key_world, &ids) {
+                let ids = self.leaf_side_with(m.leafed(), &key_world);
+                if !(self.world.copy_objects_from(&key_world, &ids)
+                    && self.world.copy_table_rows_from(&key_world, &ids))
+                {
                     return Err("refused");
                 }
                 self.masked = None;
@@ -5199,7 +5425,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .unwrap_or_default()
             .into_iter()
             .map(|(id, h)| (id, Some(h)))
-            .chain(m.leaves_now())
+            .chain(m.leaves_now(&self.leaf_side(m.leafed())))
             .collect();
         let theirs: BTreeMap<ObjectId, Option<Hash>> =
             W::leaves_of(&whole.world.save()).unwrap_or_default().into_iter().map(|(id, h)| (id, Some(h))).collect();

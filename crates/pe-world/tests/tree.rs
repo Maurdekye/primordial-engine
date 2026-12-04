@@ -211,6 +211,28 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
     }
 }
 
+/// L4 (b): roots don't move. These fixture roots were computed on 763d951db, before the masked root learned to take
+/// table rows; the root, and the root with nothing given (no leaves, no rows), are still those bytes.
+#[test]
+fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
+    let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
+    let ball = find(&pit, "Ball 0").unwrap();
+    pit.set_member(MemberKey([3; 32]), perm::EDIT);
+    let claim = Claim { hand: ObjectId::NONE, member: MemberKey([3; 32]), since: Frame(0), until: Frame(30) };
+    pit.set_claim(ball, claim).unwrap();
+    let five = pe_world::test_util::five_kinds();
+    let plane = pe_world::preset::plane_on(pe_world::preset::m1_line(), 3, BlobStore::default(), Pos::ORIGIN);
+    for (name, w, pinned) in [
+        ("ball pit", &pit, "35c7d8f6928daeb06189d898fd39dbfb3cef458051f7f13bd870a5211bf1a249"),
+        ("five kinds", &five, "d7a6e38c4e029e7f5affaa22763ee6b137aba49cc78f8438f5873de87a3c4812"),
+        ("plane", &plane, "d0e673d48aa13822f1566e3a792f4f275ec13590a60270c8a4e91d15fd8dcbde"),
+    ] {
+        assert_eq!(w.root_hash(D).to_string(), pinned, "{name}");
+        assert_eq!(w.root_hash_with(D, &[]), w.root_hash(D), "{name}");
+        assert_eq!(w.root_hash_with_rows(D, &[], &[]), w.root_hash(D), "{name}");
+    }
+}
+
 /// Rough cost of the root from scratch (11 item 15, "measured, not gated"), for deciding on 6.4's leaf cache. Run with
 /// `cargo test --release -p pe-world --test tree -- --ignored --nocapture root_cost`; not a clean timing run.
 #[test]

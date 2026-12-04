@@ -75,6 +75,12 @@ impl World {
     /// stood on, so `grab_check` refuses a claim of it ([`pe_seams::Reason::Supports`], 8.1) through a jump or a wobble;
     /// one on a newer ground replaces it. A body without a `Player` row is skipped. A trusted write, in the hand-packs
     /// table only while some ground counts.
+    /// The ground row of player body `body` (8.1's `Supports`): the dynamic body it last stood on and the last frame
+    /// that still counts, if one counts. What [`World::write_grounds`] wrote; for tests and diagnostics.
+    pub fn ground_of(&self, body: ObjectId) -> Option<(ObjectId, pe_core::Frame)> {
+        self.inputs.grounds.get(&body).copied()
+    }
+
     pub fn write_grounds(&mut self, grounds: &[(ObjectId, Option<ObjectId>)]) {
         let set: Vec<(ObjectId, ObjectId)> = grounds
             .iter()

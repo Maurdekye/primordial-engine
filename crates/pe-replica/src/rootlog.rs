@@ -31,12 +31,21 @@ pub(crate) struct CutRecord {
     /// The objects written since the root before on this line, each with its leaf at the cut (`None`: gone), in id
     /// order.
     pub leaves: Arc<Vec<(ObjectId, Option<Hash>)>>,
+    /// L4 (b), ruling E: the table rows keyed by an object that differ from `base`'s, as the root hashes them (a
+    /// removed row as `None`), in table and key order.
+    pub rows: Arc<Vec<crate::world::TableRowRec>>,
+    /// The take these rows are (`None`: no take, a record the replica made itself, which nothing names), and the take
+    /// they are a delta from (@fable-reviewer: records don't always arrive in frame order, so a record names its base
+    /// rather than chaining on the one below it).
+    pub take: Option<u64>,
+    pub base: crate::world::RowsBaseRec,
 }
 
 impl CutRecord {
     fn bytes(&self) -> usize {
         let groups: usize = self.groups.iter().map(|g| 16 + 32 + 16 * g.members.len()).sum();
-        groups + self.leaves.len() * (16 + 33) + 64
+        let rows: usize = self.rows.iter().map(crate::world::TableRowRec::bytes).sum();
+        groups + self.leaves.len() * (16 + 33) + rows + 64 + 32
     }
 }
 
@@ -122,6 +131,9 @@ mod tests {
         CutRecord {
             groups: Arc::new(vec![GroupDigest { key: id, members: vec![id], hash: [n; 32] }]),
             leaves: Arc::new(vec![(id, Some(Hash([n; 32])))]),
+            rows: Arc::default(),
+            take: Some(u64::from(n) + 1),
+            base: crate::world::RowsBaseRec::Full,
         }
     }
 

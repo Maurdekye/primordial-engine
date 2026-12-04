@@ -993,6 +993,11 @@ fn l4_step0_runs() {
                         let l = sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         let c = m.stats.replay_costs.as_ref();
                         let stepped = m.stats.phases.stepped.max(1) as f64;
+                        let root_rows = serde_json::json!({ "n": l.root_rows.len(), "rows_mean": mean(&l.root_rows),
+                                "rows_max": q(&l.root_rows, 1.0), "bytes_mean": mean(&l.root_rows_bytes),
+                                "bytes_max": q(&l.root_rows_bytes, 1.0), "us_mean": mean(&l.root_rows_ns) / 1e3,
+                                "us_p95": f64::from(q(&l.root_rows_ns, 0.95)) / 1e3,
+                                "us_max": f64::from(q(&l.root_rows_ns, 1.0)) / 1e3 });
                         serde_json::json!({
                             "tick_ms": m.tick_ms.json(),
                             "stepped": m.stats.phases.stepped,
@@ -1034,6 +1039,7 @@ fn l4_step0_runs() {
                             "put_backs_remapped": l.coupling_costs.remapped,
                             "put_back_map_ms": l.coupling_costs.put_back_map_ns as f64 / 1e6,
                             "put_back_set_ms": l.coupling_costs.put_back_set_ns as f64 / 1e6,
+                            "root_rows": root_rows,
                         })
                     })
                     .collect();

@@ -4847,3 +4847,85 @@ mod frame_sigs {
         assert_eq!((at.digest, Some(at.root)), (digest, oracle.grid_root(Frame(2 * N))), "the cut's digest and root");
     }
 }
+
+/// L4 (b), @neon-reviewer's High 1: an entry's write of an object-keyed table row is a write of that object, in its
+/// effects (`Effects::written`, the record a masked chase compares) and in its reads' `wrote` (the exemption test).
+/// Member B's `Publish` to a lamp's decoupled field writes only B's feed row, keyed by the lamp: no component row, no
+/// `touch`. Red: the writes taken from the footprint alone (the lamp is in neither).
+#[test]
+fn a_publish_s_feed_row_is_a_write_of_its_object() {
+    use pe_world::components::{Light, light_kind};
+    use pe_world::per_player::{Mode, ModeRow, Selector};
+    let keys = TestKeys::new(1, 3);
+    let (ka, kb) = (keys.key(0), keys.key(1));
+    let mut w = World::new(1, BlobStore::default());
+    w.admit(pe_world::preset::m1_line(), ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(pe_world::preset::m1_line(), kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    let lamp = oid(10);
+    w.create(lamp, None, ka, GENESIS).unwrap();
+    w.insert(lamp, Transform::at(pos(0.0, 2.0, 0.0))).unwrap();
+    let light = Light {
+        kind: light_kind::POINT,
+        intensity: 1.0,
+        range: 5.0,
+        color: [1.0; 3],
+        inner_angle: 0.0,
+        outer_angle: 0.0,
+    };
+    w.insert(lamp, light).unwrap();
+    let light_id = <Light as pe_sim::Component>::ID;
+    let mode = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+    let mut a = EntryBuilder::new(&keys, 0);
+    let set = Op::SetFieldMode { id: Target::Existing(lamp), component: light_id, field: 1, mode };
+    let e = a.next(Class::Edit, Frame(1), Bytes::from(tx(vec![set]).encode()));
+    assert!(matches!(w.apply_edit(Frame(1), &e).0, Outcome::Applied { .. }), "the field is decoupled");
+    let mut pw = PeWorld::new(w, DomainId(0));
+    let mut b = EntryBuilder::new(&keys, 1);
+    let publish = Input::Publish { object: lamp, component: light_id, field: 1, value: 3.0f32.to_le_bytes().to_vec() };
+    let e = b.next(Class::Input, Frame(2), Bytes::from(publish.encode()));
+    assert!(pw.begin_reads());
+    let (outcome, fx) = pw.apply(Frame(2), &e);
+    let reads = pw.end_reads().expect("reads recorded");
+    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+    assert!(fx.written.contains(&lamp), "the feed row's object is written: {:?}", fx.written);
+    assert!(reads.wrote.as_ref().is_some_and(|w| w.contains(&lamp)), "and in what it wrote: {:?}", reads.wrote);
+}
+
+/// L4 (b), @neon-reviewer's High 2 (ruling C (3)), on the walk itself: a masked chase tests an entry's objects as
+/// their owners before the apply and after it. Body P (a dynamic ball) holds bodiless nodes X and Y. One edit moves
+/// X to the root and deletes Y. X's owners are P (before) and X (after), and it crossed; Y's is P (before), gone
+/// after, and it crossed. Red: owners walked after the apply only (P is in neither's owners).
+#[test]
+fn owner_walk_tests() {
+    use pe_replica::l4mask::owner_walk;
+    let keys = keys();
+    let (p, x, y) = (oid(20), oid(21), oid(22));
+    let mut w = World::new(1, BlobStore::default());
+    let a = keys.key(0);
+    w.admit(pe_world::preset::m1_line(), a, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.create(p, None, a, GENESIS).unwrap();
+    w.create(x, Some(p), a, GENESIS).unwrap();
+    w.create(y, Some(p), a, GENESIS).unwrap();
+    let mut pw = PeWorld::new(w, DomainId(0));
+    let pre = pw.save();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let ops = vec![
+        Op::Reparent { id: Target::Existing(x), parent: Target::Root, index: None, keep_world: false },
+        Op::Delete { id: Target::Existing(y) },
+    ];
+    let e = b.next(Class::Edit, Frame(1), Bytes::from(tx(ops).encode()));
+    let (outcome, _) = pw.apply(Frame(1), &e);
+    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+    let has_body = |o: ObjectId| o == p;
+    let out = owner_walk(&pw, Some(&pre), has_body, x);
+    assert_eq!((out.before, out.after), (Some(p), Some(x)), "X moved out from under P");
+    assert_eq!(out.owners(), vec![p, x]);
+    assert_eq!(out.crossed(), vec![p, x], "X crossed: both owners join");
+    let gone = owner_walk(&pw, Some(&pre), has_body, y);
+    assert_eq!((gone.before, gone.after), (Some(p), None), "Y deleted from under P");
+    assert_eq!(gone.owners(), vec![p]);
+    assert_eq!(gone.crossed(), vec![p], "Y's owner before joins");
+    // Unmoved, P is its own owner on both sides, and nothing crosses.
+    let stays = owner_walk(&pw, Some(&pre), has_body, p);
+    assert_eq!((stays.owners(), stays.crossed()), (vec![p], Vec::new()));
+}

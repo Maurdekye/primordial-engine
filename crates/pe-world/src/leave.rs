@@ -23,6 +23,9 @@ pub struct LeaveReport {
     /// The leaver's player bodies (8.2), removed outright after its hands, with their Move packs: each body and then
     /// the rest of its subtree (its drawn shape), as `SimStore::subtree` lists them.
     pub bodies: Vec<ObjectId>,
+    /// Objects still live whose `Node` record the leave wrote (L4 (b)), in id order: the moved children, their new
+    /// parents and the removed hands' and bodies' parents and neighbours, as pe-sim's node log lists them.
+    pub touched: Vec<ObjectId>,
 }
 
 impl World {
@@ -50,6 +53,7 @@ impl World {
         }
         let v = Version { entry, op: 0 };
         let mut w = self.clone();
+        w.store.begin_node_log();
         let mut report = LeaveReport::default();
         let hands: Vec<ObjectId> = w
             .store
@@ -137,6 +141,7 @@ impl World {
         // Its published values stay (logic.md 7.4, Q-A2): gathers count only members, so they stop counting it, but
         // `Latest` may still read it. They go with their object, or when the field stops being decoupled.
         w.set_member(member, 0);
+        report.touched = w.store.take_node_log();
         *self = w;
         Ok(report)
     }

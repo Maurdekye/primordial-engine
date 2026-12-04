@@ -509,6 +509,8 @@ impl World {
             w.blobs().put(b);
         }
         w.store.set_frame(import.cut.at.frame);
+        // An imported world starts a history of its own: its first cut lists every row (L4 (b) ruling E).
+        w.cut_base = None;
         Ok(w)
     }
 
@@ -541,6 +543,41 @@ impl World {
                 None => {
                     w.store.import_remove(id);
                 }
+            }
+        }
+        *self = w;
+        Ok(())
+    }
+
+    /// The table rows keyed by `ids` become `from`'s (L4 (b): a masked job's handover, and a join's refresh, take a
+    /// leaf-side object's table rows from P0's world or the rewind's keyframe along with its record). For each table
+    /// whose rows name objects ([`crate::tree::TABLE_SIDES`]): this world's rows naming one of `ids` go, `from`'s
+    /// rows naming one of them come in, and every other row stays. Each changed table is rebuilt from its entries
+    /// through the import decoder, so it holds exactly what `from`'s rows say. `from` must be another state of the
+    /// same world, as for [`World::copy_objects_from`]; refused, with this world unchanged, for another registry
+    /// (`RootMismatch`) or a table that doesn't decode (`BadProof`, the table's index).
+    pub fn copy_table_rows_from(&mut self, from: &World, ids: &[ObjectId]) -> Result<(), ImportError> {
+        if self.store.registry().iter().map(|d| d.id()).ne(from.store.registry().iter().map(|d| d.id())) {
+            return Err(mismatch());
+        }
+        let ids: std::collections::BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let mut w = self.clone();
+        for (t, side) in crate::tree::TABLE_SIDES.iter().enumerate() {
+            let crate::tree::TableSide::Object(f) = side else { continue };
+            let t = t as u8;
+            let named = |k: &[u8]| f(k).is_some_and(|o| ids.contains(&o));
+            let ours = self.table_entries(t);
+            let theirs = from.table_entries(t);
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = ours.iter().filter(|(k, _)| !named(k)).cloned().collect();
+            entries.extend(theirs.into_iter().filter(|(k, _)| named(k)));
+            entries.sort();
+            if entries == ours {
+                continue;
+            }
+            match w.import_table(t, &crate::tree::table_record(&entries)) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(e),
+                None => return Err(ImportError::BadProof(t as usize)),
             }
         }
         *self = w;

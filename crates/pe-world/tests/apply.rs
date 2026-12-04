@@ -74,6 +74,57 @@ fn table_and_ball(f: &mut Fx) -> (ObjectId, ObjectId, SignedEntry) {
     (ids[0], ids[1], e)
 }
 
+/// L4 (b): an edit lists in `Footprint::touched` every object whose `Node` record it wrote: the parent whose versions
+/// an op stamped and the neighbours whose links it rewrote. An object it left alone isn't listed.
+#[test]
+fn touched_lists_the_records_an_edit_writes_beyond_its_rows() {
+    let mut f = fx();
+    let local = |x: f64| row(Transform::local([x, 0.0, 0.0]));
+    let t = tx(vec![
+        Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![row(Transform::at(at(0.0)))] },
+        Op::Create { new: 1, parent: Target::New(0), index: None, rows: vec![local(1.0)] },
+        Op::Create { new: 2, parent: Target::New(0), index: None, rows: vec![local(2.0)] },
+        Op::Create { new: 3, parent: Target::New(0), index: None, rows: vec![local(3.0)] },
+        Op::Create { new: 4, parent: Target::Root, index: None, rows: vec![row(Transform::at(at(9.0)))] },
+    ]);
+    let ids = created(&apply(&mut f.w, &entry(&mut f.a, &t)).0);
+    let [g, a, b, c, q] = [ids[0], ids[1], ids[2], ids[3], ids[4]];
+    let sorted = |mut v: Vec<ObjectId>| {
+        v.sort();
+        v
+    };
+
+    // A create between a and b: the parent and both neighbours; the new object is in `created` only.
+    let t = tx(vec![Op::Create { new: 0, parent: Target::Existing(g), index: Some(1), rows: vec![local(1.5)] }]);
+    let (o, fp) = apply(&mut f.w, &entry(&mut f.a, &t));
+    let d = created(&o)[0];
+    assert_eq!(f.w.store().children(g).collect::<Vec<_>>(), [a, d, b, c]);
+    assert_eq!(fp.touched, sorted(vec![g, a, b]), "not c, not the new object");
+
+    // A delete of b: the parent and b's neighbours, not b.
+    let (_, fp) = apply(&mut f.w, &entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(b) }])));
+    assert_eq!(fp.removed, [b]);
+    assert_eq!(fp.touched, sorted(vec![g, d, c]), "not a, not the deleted b");
+
+    // A reparent of c to q: the moved object, its old neighbour, both parents.
+    let t =
+        tx(vec![Op::Reparent { id: Target::Existing(c), parent: Target::Existing(q), index: None, keep_world: false }]);
+    let (_, fp) = apply(&mut f.w, &entry(&mut f.a, &t));
+    assert_eq!(fp.reparented, [(c, false)]);
+    assert_eq!(fp.touched, sorted(vec![g, d, c, q]), "not a");
+
+    // A row write stamps only its own object's version.
+    let t = tx(vec![Op::SetRow { id: Target::Existing(a), row: local(1.25) }]);
+    let (_, fp) = apply(&mut f.w, &entry(&mut f.a, &t));
+    assert_eq!(fp.touched, [a]);
+
+    // A refused edit lists nothing.
+    let t = tx(vec![Op::Delete { id: Target::Existing(d) }, Op::SetRow { id: Target::Existing(b), row: local(0.0) }]);
+    let (o, fp) = apply(&mut f.w, &entry(&mut f.a, &t));
+    assert!(matches!(o, Outcome::Refused { .. }), "{o:?}");
+    assert!(fp.touched.is_empty());
+}
+
 fn ver(e: &SignedEntry, op: u32) -> Version {
     Version { entry: e.id(), op }
 }

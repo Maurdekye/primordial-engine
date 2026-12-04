@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use pe_replica::world::{
-    BodyKind, BodyRow, BodyStateRow, ClaimRow, Effects, HandRow, LogicFx, PhysicsSettings, PlayerRow, Unbuildable,
+    BaseRowsRec, BodyKind, BodyRow, BodyStateRow, ClaimRow, CutRowsRec, Effects, EntryReads, HandRow, LogicFx,
+    PhysicsSettings, PlayerRow, TableRowRec, Unbuildable,
 };
 use pe_replica::{PeWorld, Phase, ScriptRunner, WorldModel};
 use pe_seams::{
@@ -267,9 +268,8 @@ fn target(w: &PeWorld) -> Option<(ObjectId, Shape)> {
 /// pe-replica's `PeWorld` with this machine's injected fault, if one is armed. Every call but `end_frame` is
 /// `PeWorld`'s own, and `end_frame` is too when no fault is armed or it is another frame. A trait method this impl
 /// doesn't name runs the trait's default, not `PeWorld`'s, so each one `PeWorld` implements is forwarded here, but
-/// for two sets left to their defaults: re-solve step 4's L4 hooks, which turn masked re-run jobs off in the app, and
-/// the script rows (`script_activations`, `module_sources`), which keep the app's script vote holds off
-/// (`tests/fault_world.rs` lists every method and fails on a new one).
+/// for the script rows (`script_activations`, `module_sources`), left to their defaults, which keep the app's script
+/// vote holds off (`tests/fault_world.rs` lists every method and fails on a new one).
 #[derive(Clone)]
 pub struct FaultWorld {
     inner: PeWorld,
@@ -413,6 +413,65 @@ impl WorldModel for FaultWorld {
     }
     fn import(&self, saved: &World, import: &CutImport) -> Result<World, ImportError> {
         self.inner.import(saved, import)
+    }
+
+    // Re-solve step 4's L4 hooks (masked re-run jobs and the live root log): `PeWorld`'s, as every other method.
+    fn declared_touches(&self, entry: &SignedEntry) -> Vec<ObjectId> {
+        self.inner.declared_touches(entry)
+    }
+    fn nesting_of(&self, bodies: &[ObjectId]) -> Option<Vec<ObjectId>> {
+        self.inner.nesting_of(bodies)
+    }
+    fn ancestry(&self, id: ObjectId) -> Vec<ObjectId> {
+        self.inner.ancestry(id)
+    }
+    fn reports_owners(&self) -> bool {
+        self.inner.reports_owners()
+    }
+    fn begin_reads(&mut self) -> bool {
+        self.inner.begin_reads()
+    }
+    fn reports_reads(&self) -> bool {
+        self.inner.reports_reads()
+    }
+    fn end_reads(&mut self) -> Option<EntryReads> {
+        self.inner.end_reads()
+    }
+    fn reports_writes(&self) -> bool {
+        self.inner.reports_writes()
+    }
+    fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+        self.inner.take_cut_leaves()
+    }
+    fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[TableRowRec]) -> Option<Hash> {
+        self.inner.root_with(leaves, rows)
+    }
+    fn leaves_of(saved: &World) -> Option<Vec<(ObjectId, Hash)>> {
+        PeWorld::leaves_of(saved)
+    }
+    fn copy_objects_from(&mut self, from: &World, ids: &[ObjectId]) -> bool {
+        self.inner.copy_objects_from(from, ids)
+    }
+    fn copy_table_rows_from(&mut self, from: &World, ids: &[ObjectId]) -> bool {
+        self.inner.copy_table_rows_from(from, ids)
+    }
+    fn take_cut_rows(&mut self, at: Frame) -> Option<CutRowsRec> {
+        self.inner.take_cut_rows(at)
+    }
+    fn cut_base_rows_of(saved: &World) -> Option<BaseRowsRec> {
+        PeWorld::cut_base_rows_of(saved)
+    }
+    fn object_rows_of(saved: &World) -> Option<Vec<TableRowRec>> {
+        PeWorld::object_rows_of(saved)
+    }
+    fn object_ids(&self) -> Vec<ObjectId> {
+        self.inner.object_ids()
+    }
+    fn objects_in(saved: &World) -> Vec<ObjectId> {
+        PeWorld::objects_in(saved)
+    }
+    fn ancestry_in(saved: &World, id: ObjectId) -> Vec<ObjectId> {
+        PeWorld::ancestry_in(saved, id)
     }
 }
 

@@ -1533,6 +1533,40 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
 
   The per-body digest still localizes the fault: the fault bundle names the ball, even when the repair restores
   more than the ball. The lasting fix is a history-free physics state, which the plan keeps for later.
+- **What a masked replay takes from elsewhere** (re-solve step 4, L4 (b); replica.md has the replay). A masked job
+  re-steps only the reach and takes every piece of root state keyed by a leaf-side object (a parked body, or what one
+  owns) from the replaced history: at a cut from the root log, at the handover from P0's world. pe-world gives it
+  that state by key:
+  - **Records:** `World::root_hash_with(domain, leaves)` is the root with some objects' leaves given (or absent), and
+    `copy_objects_from(from, ids)` takes those objects' records, links included, from another state of the world.
+  - **Table rows:** every world table declares in `tree::TABLE_SIDES` which object, if any, its row keys name
+    (claims, cooldowns, tombstones, hand packs with body-hand packs, moves and grounds, per-object field modes and
+    feed rows do; the registry, lines, modules, governance, push windows and cycle pins don't). A new table must
+    declare one, or it doesn't compile. A row belongs to the object its key names, never to one its value names (a
+    claim's hand, a ground's body, a tombstone's parent); the masked job's joins carry what a value couples.
+    `table_rows_of(ids)` lists the rows naming `ids`;
+    `object_rows_changed_since(prev)` lists the object-keyed rows that differ between two states (a removed one as
+    absent; the replica takes it around each entry's apply, so an entry's row writes count among its writes, and the
+    live side's per-cut log is `take_cut_rows`, below); `root_hash_with_rows(domain, leaves, rows)` is the root with
+    those rows put in; `copy_table_rows_from(from, ids)` takes the rows naming `ids` from another state. A row is
+    given as its key and value bytes, never a hash: a table hashes whole over every row's bytes (6.6), so only the
+    bytes let a substitution rebuild it, and tables hash as before. With nothing given the root is the root, pinned
+    on fixtures [V `fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root`].
+  - **Rows per cut (ruling E):** the world carries a base, its object-keyed rows as the last take saw them, with
+    that take's frame and a process-wide take id. `take_cut_rows(at)` lists the rows that differ from the base (a
+    removed one as absent), names the base it diffed against (`Since { frame, take }`, or `Full`, every row, for a
+    world with no base: fresh or imported), and makes the rows now the base. A table still shared with the base
+    (copy-on-write) is skipped unread. The base is not state: no root, save bytes or import takes it, but a clone
+    carries it, so a save restored by a rollback diffs against its own history's last take. A frame alone doesn't
+    name a take (a rollback takes at the same frames again), hence the id. Records can arrive out of frame order
+    (an owed cut's root taken late), so a reader takes a row from the record that lists it, else from the take that
+    record names. `cut_base_rows()` is the base itself, the masked job's seed at K: a row written after a take and
+    written back before the next is the base's value at K, not the live one. `object_rows()` lists every
+    object-keyed row [V `tree::table_row_tests`: first take, rollback, import, the seed at K].
+  - **Records written beside an edit's rows:** `Footprint::touched` (and a leave's `LeaveReport::touched`) lists
+    every object whose `Node` record the edit wrote: the version stamps on parents, and the links a hierarchy op
+    rewrote on neighbours and parents, from pe-sim's node log. A write to a leaf-side record is a join, so a sibling
+    created beside a parked body is caught by its rewritten link.
 
 ### 6.6 The byte-level definitions (slice C) [I, for review]
 

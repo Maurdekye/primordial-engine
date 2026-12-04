@@ -53,6 +53,138 @@ use crate::physlog::{PhysFrame, PhysLog};
 use crate::reach_probe::Seen;
 use crate::replica::LiveEntryLog;
 use crate::rootlog::{CutRecord, RootLog};
+use crate::world::{BaseRowsRec, CutRowsRec, RowsBaseRec, TableRowRec};
+
+/// A cut's object-keyed table rows (L4 (b), ruling E): by table and key, each with the object its key names and its
+/// value.
+pub(crate) type RowMap = BTreeMap<(u8, Vec<u8>), (ObjectId, Vec<u8>)>;
+
+/// `rows`' present rows as a map (a listing's; a `None` row adds nothing).
+fn row_map(rows: &[TableRowRec]) -> RowMap {
+    let present = rows.iter().filter_map(|r| Some(((r.table, r.key.clone()), (r.object, r.value.clone()?))));
+    present.collect()
+}
+
+/// `base` with `rows` laid over it: each row's value replaces its key's, `None` removes it.
+fn overlay(base: &RowMap, rows: &[TableRowRec]) -> RowMap {
+    let mut m = base.clone();
+    for r in rows {
+        match &r.value {
+            Some(v) => m.insert((r.table, r.key.clone()), (r.object, v.clone())),
+            None => m.remove(&(r.table, r.key.clone())),
+        };
+    }
+    m
+}
+
+/// The rows that take `prev` to `now`: a changed or added row with its value, a removed one as `None`, in table and
+/// key order.
+fn row_diff(prev: &RowMap, now: &RowMap) -> Vec<TableRowRec> {
+    let rec = |(t, k): &(u8, Vec<u8>), object: ObjectId, value: Option<Vec<u8>>| TableRowRec {
+        object,
+        table: *t,
+        key: k.clone(),
+        value,
+    };
+    let mut out: Vec<TableRowRec> =
+        (now.iter()).filter(|(k, v)| prev.get(*k) != Some(*v)).map(|(k, (o, v))| rec(k, *o, Some(v.clone()))).collect();
+    out.extend(prev.iter().filter(|(k, _)| !now.contains_key(*k)).map(|(k, (o, _))| rec(k, *o, None)));
+    out.sort_by(|a, b| (a.table, &a.key).cmp(&(b.table, &b.key)));
+    out
+}
+
+/// The objects whose object-keyed table rows differ between the base's state at K (`base`) and the live history's
+/// (`live`), listings both: L4 (b)'s ruling E seeds them, as [`k_seeds`] does a differing leaf (@fable-reviewer).
+pub(crate) fn row_seeds(base: &[TableRowRec], live: &[TableRowRec]) -> BTreeSet<ObjectId> {
+    row_diff(&row_map(base), &row_map(live)).into_iter().map(|r| r.object).collect()
+}
+
+/// A masked job's view of the replaced history's object-keyed table rows (L4 (b), ruling E): the seed (the live
+/// history's cut base at K: its frame, take and rows) and the rows at each cut read so far.
+#[derive(Clone, Default)]
+pub(crate) struct RowStates {
+    seed: Option<(Frame, u64, Arc<RowMap>)>,
+    states: BTreeMap<Frame, Arc<RowMap>>,
+}
+
+impl RowStates {
+    pub fn new(seed: Option<BaseRowsRec>) -> Self {
+        let seed = seed.map(|b| (b.frame, b.take, Arc::new(row_map(&b.rows))));
+        RowStates { seed, states: BTreeMap::new() }
+    }
+
+    /// The rows at cut `c`: `roots`' record there laid over the take it names, which is the seed or a record of
+    /// `roots` below `c` with that take, resolved the same way. Never the record below on trust: records don't always
+    /// arrive in frame order (@fable-reviewer). `None` with no record at `c`, or one naming a base it doesn't hold, or
+    /// with no rows (`Unknown`).
+    pub fn at(&mut self, roots: &RootLog, c: Frame) -> Option<Arc<RowMap>> {
+        if let Some(s) = self.states.get(&c) {
+            return Some(s.clone());
+        }
+        let r = roots.at(c)?;
+        let state = match r.base {
+            RowsBaseRec::Full => row_map(&r.rows),
+            RowsBaseRec::Since { frame, take } => {
+                let seeded =
+                    self.seed.as_ref().filter(|(f, t, _)| (*f, *t) == (frame, take)).map(|(_, _, m)| m.clone());
+                let held = frame < c && roots.at(frame).is_some_and(|b| b.take == Some(take));
+                let base = match seeded {
+                    Some(m) => m,
+                    None if held => self.at(roots, frame)?,
+                    None => return None,
+                };
+                overlay(&base, &r.rows)
+            }
+            RowsBaseRec::Unknown => return None,
+        };
+        let state = Arc::new(state);
+        self.states.insert(c, state.clone());
+        Some(state)
+    }
+
+    /// A masked root's table rows from the replaced history's `state` at a cut: each of its rows keyed by an object of
+    /// `side` (the leaf side, in id order), and `None` for each of `copy`'s rows (the copy's own listing) keyed by one
+    /// that `state` lacks; every other row is the copy's. With them, the copy's own record there: that substituted
+    /// state as a delta from the seed (a full listing with none), and no take.
+    pub fn substitute(
+        &self,
+        state: &RowMap,
+        side: &[ObjectId],
+        copy: &[TableRowRec],
+    ) -> (Vec<TableRowRec>, CutRowsRec) {
+        let on = |id: &ObjectId| side.binary_search(id).is_ok();
+        let mut sub: RowMap = BTreeMap::new();
+        let mut out = Vec::new();
+        for r in copy {
+            let key = (r.table, r.key.clone());
+            if !on(&r.object) {
+                if let Some(v) = &r.value {
+                    sub.insert(key, (r.object, v.clone()));
+                }
+            } else if !state.contains_key(&key) {
+                out.push(TableRowRec { value: None, ..r.clone() });
+            }
+        }
+        for ((t, k), (o, v)) in state.iter().filter(|(_, (o, _))| on(o)) {
+            out.push(TableRowRec { object: *o, table: *t, key: k.clone(), value: Some(v.clone()) });
+            sub.insert((*t, k.clone()), (*o, v.clone()));
+        }
+        out.sort_by(|a, b| (a.table, &a.key).cmp(&(b.table, &b.key)));
+        let rec = match &self.seed {
+            Some((f, t, seed)) => {
+                CutRowsRec { take: None, base: RowsBaseRec::Since { frame: *f, take: *t }, rows: row_diff(seed, &sub) }
+            }
+            None => CutRowsRec { take: None, base: RowsBaseRec::Full, rows: row_diff(&RowMap::new(), &sub) },
+        };
+        (out, rec)
+    }
+
+    /// The bytes of the rows held over the cuts read (the cost row's measure, @fable-reviewer's Low).
+    pub fn bytes(&self) -> usize {
+        let one = |m: &RowMap| m.iter().map(|((_, k), (_, v))| 16 + 1 + k.len() + v.len()).sum::<usize>();
+        self.states.values().map(|m| one(m)).sum()
+    }
+}
 
 /// The seeds the state at K adds ([module docs](self)): the members of every group whose digest differs between the
 /// base's groups `ours` and the live history's `theirs` (by members and hash), and every object whose leaf differs
@@ -89,8 +221,16 @@ pub enum Violation {
     Refused,
     /// A rewind found no grouped key at its kept state's frame (piece 5).
     RewindNoKey,
+    /// L4 (b), ruling E: a cut's record names a table-row base the job doesn't hold (neither the seed, the live
+    /// history's cut base at K, nor a record in (K, P0] with that take), or gave no rows.
+    RowBase,
     /// A rewind's restore left a joined body out of the reach (piece 5's progress guard).
     JoinUnreached,
+    /// The copy's world had scripts while masked (L4's stale-read audit): a logic stage may read any object's pose
+    /// (pe-logic's `pe.Pose` and `query_near`), parked ones' at K included. A job from a scripted live world never
+    /// starts masked; this covers scripts only the copy has (a module the live history removed after K, or one the
+    /// job's own change commits that activates before P0). The job runs whole from K.
+    Scripted,
 }
 
 /// What a masked job is handed for its chase, gathered on the live thread at its start.
@@ -104,6 +244,8 @@ pub(crate) struct MaskData<S> {
     pub roots: RootLog,
     /// The live history's leaves at K, every object, in id order.
     pub k_leaves: Vec<(ObjectId, Hash)>,
+    /// L4 (b), ruling E: the live history's cut base at K, the rows' seed (`None`: no take there yet).
+    pub k_rows: Option<BaseRowsRec>,
     /// The live ring's keyframes (world and physics) at the cuts in (K, P0] the root log has no record for (owed).
     pub owed: BTreeMap<Frame, (S, Arc<Keyframe>)>,
     /// The live ring's keyframes (world and physics) over [K, P0] a joiner's rewind restores from (piece 5): neither a
@@ -147,12 +289,28 @@ pub(crate) struct Masked<S> {
     /// Entries whose physics effects were skipped, and applied.
     pub skipped: u64,
     pub applied: u64,
+    /// L4 (b), measured before its rule is built (@fable-reviewer's B6): the entries that read a leaf-sourced object's
+    /// stale-capable record ([`crate::world::EntryReads::stale`]), and the distinct objects so read.
+    pub stale_read_entries: u64,
+    pub stale_read_objects: BTreeSet<ObjectId>,
+    /// Of those, the entries whose stale reads the exemption test let stand, and those whose reads joined.
+    pub read_exempt: u64,
+    pub read_joined: u64,
+    /// The job's dirty set (@fable-reviewer's (c)): what the entries that failed the exemption test wrote, by object
+    /// and by table (a member's push window; `dirty_tables` for every other table: any failing edit may write one).
+    dirty: BTreeSet<ObjectId>,
+    dirty_push: BTreeSet<pe_seams::MemberKey>,
+    dirty_tables: bool,
     owed: BTreeMap<Frame, (S, Arc<Keyframe>)>,
     /// A join (piece 5): the leaf-sourced bodies the chase found it must reach, and the frame of the first step that
     /// reached them (the job rewinds to a frame at or below it).
     join: Option<(Frame, BTreeSet<ObjectId>)>,
     /// Owed cuts whose record was derived from their keyframe.
     pub derived: u64,
+    /// L4 (b), ruling E: the replaced history's table rows ([`RowStates`]), and the copy's own record that its last
+    /// root made, which the copy's root log takes.
+    rows: RowStates,
+    copy_rec: Option<(Frame, CutRowsRec)>,
 }
 
 impl<S> Masked<S> {
@@ -161,7 +319,9 @@ impl<S> Masked<S> {
         let reach: BTreeSet<ObjectId> = reach.iter().copied().collect();
         let leafed: BTreeSet<ObjectId> = bodies.filter(|b| !reach.contains(b)).collect();
         let k_leaves: BTreeMap<ObjectId, Hash> = data.k_leaves.into_iter().collect();
-        let cur = leafed.iter().map(|&id| (id, k_leaves.get(&id).copied())).collect();
+        // The replaced history's leaf of every object as of `upto` (L4 (b), ruling C: the leaf-side objects at a cut,
+        // parked bodies and the bodiless objects they own, are listed by the copy from this).
+        let cur = k_leaves.iter().map(|(&id, &h)| (id, Some(h))).collect();
         Masked {
             k,
             p0: data.p0,
@@ -180,10 +340,19 @@ impl<S> Masked<S> {
             upto: k,
             violation: None,
             skipped: 0,
+            stale_read_entries: 0,
+            stale_read_objects: BTreeSet::new(),
+            read_exempt: 0,
+            read_joined: 0,
+            dirty: BTreeSet::new(),
+            dirty_push: BTreeSet::new(),
+            dirty_tables: false,
             applied: 0,
             owed: data.owed,
             join: None,
             derived: 0,
+            rows: RowStates::new(data.k_rows),
+            copy_rec: None,
         }
     }
 
@@ -242,7 +411,6 @@ impl<S> Masked<S> {
         let new: Vec<ObjectId> = reach.iter().filter(|id| !self.reach.contains(id)).copied().collect();
         for id in &new {
             self.leafed.remove(id);
-            self.cur.remove(id);
         }
         self.reach.extend(new);
         self.join = None;
@@ -274,21 +442,63 @@ impl<S> Masked<S> {
         frame.moves.sort_by_key(|m| (m.object, m.place));
     }
 
-    /// Owed cut `c`'s record, derived from the live history's keyframe there: its `groups`, and every object's
-    /// `leaves` (a full listing; a leaf-sourced object it lacks is gone there).
-    pub fn derive_at(&mut self, c: Frame, groups: Vec<GroupDigest>, leaves: Vec<(ObjectId, Hash)>) {
+    /// Owed cut `c`'s record, derived from the live history's keyframe there: its `groups`, every object's `leaves`
+    /// (a full listing; a leaf-sourced object it lacks is gone there), and every object-keyed table row (`rows`, a
+    /// full listing, so its base is `Full`; `None`: the model gave none, and a read of the record runs whole). It is no
+    /// take, and the job's alone.
+    pub fn derive_at(
+        &mut self,
+        c: Frame,
+        groups: Vec<GroupDigest>,
+        leaves: Vec<(ObjectId, Hash)>,
+        rows: Option<Vec<TableRowRec>>,
+    ) {
         let listed: BTreeSet<ObjectId> = leaves.iter().map(|(id, _)| *id).collect();
         let mut all: Vec<(ObjectId, Option<Hash>)> = leaves.into_iter().map(|(id, h)| (id, Some(h))).collect();
         all.extend(self.leafed.iter().filter(|id| !listed.contains(id)).map(|&id| (id, None)));
         all.sort_by_key(|(id, _)| *id);
-        self.roots.record(c, CutRecord { groups: Arc::new(groups), leaves: Arc::new(all) });
+        let base = if rows.is_some() { RowsBaseRec::Full } else { RowsBaseRec::Unknown };
+        let record = CutRecord {
+            groups: Arc::new(groups),
+            leaves: Arc::new(all),
+            rows: Arc::new(rows.unwrap_or_default()),
+            take: None,
+            base,
+        };
+        self.roots.record(c, record);
         self.owed.remove(&c);
         self.derived += 1;
     }
 
-    /// The leaf-sourced objects' leaves as of the last cut read (a check's diagnostic).
-    pub fn leaves_now(&self) -> Vec<(ObjectId, Option<Hash>)> {
-        self.cur.iter().map(|(&id, &h)| (id, h)).collect()
+    /// `side`'s leaves (the leaf-side objects, in id order) as of the last cut read (a check's diagnostic).
+    pub fn leaves_now(&self, side: &[ObjectId]) -> Vec<(ObjectId, Option<Hash>)> {
+        side.iter().map(|id| (*id, self.cur.get(id).copied().flatten())).collect()
+    }
+
+    /// A masked root's table rows at cut `c` (L4 (b), ruling E; [`RowStates::substitute`]), `side` the leaf side in id
+    /// order and `copy` the copy's own listing. The copy's own record at `c` is made here too
+    /// ([`Self::take_copy_rows`]). The copy never takes its own rows: its tables hold its own values for the side, and
+    /// its base stays K's, which its first take after the handover names (@fable-reviewer's change 2). `None`: the
+    /// replaced history's rows at `c` can't be read, a violation.
+    pub fn rows_at(&mut self, c: Frame, side: &[ObjectId], copy: &[TableRowRec]) -> Option<Vec<TableRowRec>> {
+        let Some(state) = self.rows.at(&self.roots, c) else {
+            self.violate(Violation::RowBase, c);
+            return None;
+        };
+        let (out, rec) = self.rows.substitute(&state, side, copy);
+        self.copy_rec = Some((c, rec));
+        Some(out)
+    }
+
+    /// The copy's own record's rows at cut `c`, made by its root there ([`Self::rows_at`]); `None` if that root made
+    /// none.
+    pub fn take_copy_rows(&mut self, c: Frame) -> Option<CutRowsRec> {
+        self.copy_rec.take().filter(|(f, _)| *f == c).map(|(_, r)| r)
+    }
+
+    /// [`RowStates::bytes`].
+    pub fn row_state_bytes(&self) -> usize {
+        self.rows.bytes()
     }
 
     pub fn reach(&self) -> &BTreeSet<ObjectId> {
@@ -307,9 +517,17 @@ impl<S> Masked<S> {
 
     /// An entry applied at `f` in the copy, with its record so far (its touches without its author's hands and
     /// players, which the frame's end adds) and the bodies its physics effects act on: whether to apply them.
-    pub fn entry(&mut self, f: Frame, rec: &Seen, physics: &[ObjectId]) -> bool {
+    pub fn entry(
+        &mut self,
+        f: Frame,
+        rec: &Seen,
+        physics: &[ObjectId],
+        reads: &crate::world::EntryReads,
+        author: (pe_seams::MemberKey, bool),
+    ) -> bool {
         let old = self.handed.old.at(f).iter().find(|o| o.entry == rec.entry);
         let same = old.is_some_and(|o| o.outcome == rec.outcome);
+        self.reads(f, rec, same, reads, author);
         let unreached = physics.iter().filter(|b| self.leafed.contains(b)).count();
         if same {
             if unreached == 0 {
@@ -333,9 +551,54 @@ impl<S> Masked<S> {
         true
     }
 
+    /// L4 (b), an applied entry's reads (@fable-reviewer's exemption test): in the copy, a leaf-sourced object's
+    /// physics-written records are the replaced history's at K. An entry may ignore its stale reads only when (a) its
+    /// record is the replaced history's (`same`), (b) everything it wrote is leaf-sourced (its result is thrown away
+    /// at P0, and the table rows it writes are a function of the entry, its frame and its outcome), and (c) it read
+    /// nothing the job changed: no reached object, nothing a failing entry wrote, and no table a failing entry may
+    /// have written. Any other entry joins every leaf-sourced object it read off the model's entry-only list, and
+    /// what it wrote is dirty from then on. `author`: the entry's author and whether it is an edit (which may write
+    /// any table).
+    fn reads(
+        &mut self,
+        f: Frame,
+        rec: &Seen,
+        same: bool,
+        reads: &crate::world::EntryReads,
+        (author, edit): (pe_seams::MemberKey, bool),
+    ) {
+        use crate::world::TableRead;
+        let stale: Vec<ObjectId> = reads.stale.iter().copied().filter(|o| self.leafed.contains(o)).collect();
+        if !stale.is_empty() {
+            self.stale_read_entries += 1;
+            self.stale_read_objects.extend(stale.iter().copied());
+        }
+        let wrote_leafed = reads.wrote.as_ref().is_some_and(|w| w.iter().all(|t| self.leafed.contains(t)));
+        let table_dirty = |t: &TableRead| match t {
+            TableRead::Push(m) => self.dirty_tables || self.dirty_push.contains(m),
+            TableRead::Member(_) | TableRead::Other => self.dirty_tables,
+        };
+        let clean = reads.keyed.iter().all(|o| !self.reach.contains(o) && !self.dirty.contains(o))
+            && !reads.tables.iter().any(table_dirty);
+        if same && wrote_leafed && clean {
+            self.read_exempt += u64::from(!stale.is_empty());
+            return;
+        }
+        self.dirty.extend(rec.touched.iter().copied());
+        if edit {
+            self.dirty_tables = true;
+        } else {
+            self.dirty_push.insert(author);
+        }
+        if !stale.is_empty() {
+            self.read_joined += 1;
+            self.join(f, stale);
+        }
+    }
+
     /// The frame `f`'s end, with the copy's full records (its author's hands and players added): every record that
     /// differs from the replaced history's, and every removed one, touches nothing leaf-sourced.
-    pub fn frame_end(&mut self, f: Frame, recs: &[Seen]) {
+    pub fn frame_end(&mut self, f: Frame, recs: &[Seen], own: impl Fn(ObjectId) -> ObjectId) {
         let log = self.handed.old.clone();
         let old = log.at(f);
         let mut joined = Vec::new();
@@ -353,24 +616,24 @@ impl<S> Masked<S> {
                 joined.extend(o.touched.iter().copied());
             }
         }
-        // Every record that differs from the replaced history's, and every removed one: its unreached touches join.
-        self.join(f, joined);
+        // Every record that differs from the replaced history's, and every removed one: its unreached touches join,
+        // each walked to its owning body (L4 (b)'s ruling C: a bodiless object under a parked body is leaf-side).
+        self.join(f, joined.into_iter().map(own));
     }
 
-    /// The leaf-sourced objects' leaves at cut `c` (in id order), or `None` with no record at `c`.
-    pub fn leaves_at(&mut self, c: Frame) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+    /// `side`'s leaves at cut `c` (the leaf-side objects, in id order), or `None` with no record at `c`.
+    pub fn leaves_at(&mut self, c: Frame, side: &[ObjectId]) -> Option<Vec<(ObjectId, Option<Hash>)>> {
         if c > self.upto {
             for (_, r) in self.roots.between(self.upto, c) {
                 for &(id, h) in r.leaves.iter() {
-                    if let Some(slot) = self.cur.get_mut(&id) {
-                        *slot = h;
-                    }
+                    self.cur.insert(id, h);
                 }
             }
             self.upto = c;
         }
         self.roots.at(c)?;
-        Some(self.cur.iter().map(|(&id, &h)| (id, h)).collect())
+        // An object the replaced history has no leaf for (made after K, never listed) is absent (ruling C (4)).
+        Some(self.leaves_now(side))
     }
 
     /// The groups `physics_global` composes at cut `c`: `reached` (the copy's unparked groups) and the replaced
@@ -407,6 +670,62 @@ impl<S> Masked<S> {
     pub fn note(&mut self, v: Violation, f: Frame) {
         self.violate(v, f);
     }
+}
+
+/// An object's owners around one entry's apply (L4 (b)'s ruling C (3)): the first of its ancestors (itself first) the
+/// copy's physics has a body for, else itself, in the world before the apply and in the world after it; `None` where
+/// it isn't there (made by the entry, or gone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerWalk {
+    pub id: ObjectId,
+    pub before: Option<ObjectId>,
+    pub after: Option<ObjectId>,
+}
+
+impl OwnerWalk {
+    /// The owners an entry's touches, reads and writes are tested as: both, or the object itself if it is in
+    /// neither world.
+    pub fn owners(&self) -> Vec<ObjectId> {
+        match (self.before, self.after) {
+            (None, None) => vec![self.id],
+            (Some(b), Some(a)) if a == b => vec![a],
+            (b, a) => b.into_iter().chain(a).collect(),
+        }
+    }
+
+    /// The owners that join because the entry moved the object across the boundary, same record or not: both, when
+    /// its owner before isn't its owner after; its owner before, for a bodiless object it deleted from under a body.
+    /// The leaf side's records come from the replaced history and the copy side's from the copy, so one crossing
+    /// over carries the other side's state with it. An object the entry made has no owner before: it follows the log
+    /// (ruling C's row 3).
+    ///
+    /// No op reaches this today without joining by another route (@engine-architect, on @neon-reviewer's High 2): a
+    /// hierarchy op's link report stamps the old and new parents' `Node` records (or their siblings', which walk to
+    /// the same owners) into `Footprint::touched`; a move keeping the world pose reads the parent's stale pose; and a
+    /// node a failing entry dirtied carries a different record in its later edits. This is the fail-closed form, for
+    /// an op that moves ownership without any of those (its test: `owner_walk_tests`).
+    pub fn crossed(&self) -> Vec<ObjectId> {
+        match (self.before, self.after) {
+            (Some(b), Some(a)) if a != b => vec![b, a],
+            (Some(b), None) if b != self.id => vec![b],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// [`OwnerWalk`] of `id`: in `pre`, the world saved before the entry applied (`None`: no owners before), and in
+/// `world`, the world after it; `has_body` says which objects the copy's physics has a body for.
+pub fn owner_walk<W: crate::world::WorldModel>(
+    world: &W,
+    pre: Option<&W::Saved>,
+    has_body: impl Fn(ObjectId) -> bool,
+    id: ObjectId,
+) -> OwnerWalk {
+    let walk = |chain: Vec<ObjectId>| {
+        let first = *chain.first()?;
+        Some(chain.into_iter().find(|&a| has_body(a)).unwrap_or(first))
+    };
+    OwnerWalk { id, before: pre.and_then(|p| walk(W::ancestry_in(p, id))), after: walk(world.ancestry(id)) }
 }
 
 #[cfg(test)]
@@ -455,5 +774,92 @@ mod tests {
         assert_eq!(leaf, [id(2), id(9), id(10)].into());
         let (_, none) = k_seeds(&groups, &groups, &live, &live);
         assert!(none.is_empty());
+    }
+
+    /// A table row keyed by object `o` (table 7, one key byte) with value byte `v`, or gone.
+    fn row(o: u128, k: u8, v: Option<u8>) -> TableRowRec {
+        TableRowRec { object: id(o), table: 7, key: vec![k], value: v.map(|v| vec![v]) }
+    }
+
+    fn record(take: Option<u64>, base: RowsBaseRec, rows: Vec<TableRowRec>) -> CutRecord {
+        CutRecord { groups: Arc::default(), leaves: Arc::default(), rows: Arc::new(rows), take, base }
+    }
+
+    fn values(m: &RowMap) -> Vec<(u8, u8)> {
+        m.iter().map(|((_, k), (_, v))| (k[0], v[0])).collect()
+    }
+
+    /// L4 (b), ruling E (@fable-reviewer's late owed root): cuts P = 8 (the seed's take 1), F = 16 and N = 24. N's
+    /// record, made live first, is a delta from P; F's, its root taken late from the ring keyframe there, is a delta
+    /// from P too. A row that is 1 at P, 2 at F and 1 again at N is listed at F only. N resolves through P, the base it
+    /// names, to 1; through the record below it (F) it would be 2.
+    #[test]
+    fn a_cut_s_rows_resolve_through_the_base_its_record_names_not_the_record_below() {
+        let seed = BaseRowsRec { frame: Frame(8), take: 1, rows: vec![row(1, 0, Some(1)), row(2, 1, Some(5))] };
+        let mut roots = RootLog::default();
+        let since_p = RowsBaseRec::Since { frame: Frame(8), take: 1 };
+        roots.record(Frame(24), record(Some(3), since_p, vec![row(2, 1, Some(6))]));
+        roots.record(Frame(16), record(Some(2), since_p, vec![row(1, 0, Some(2))]));
+        let mut states = RowStates::new(Some(seed));
+        assert_eq!(values(&states.at(&roots, Frame(24)).expect("N")), [(0, 1), (1, 6)]);
+        assert_eq!(values(&states.at(&roots, Frame(16)).expect("F")), [(0, 2), (1, 5)]);
+        // A chain through a held record with its take: 32 names F's take 2 and removes key 1's row.
+        roots.record(
+            Frame(32),
+            record(Some(4), RowsBaseRec::Since { frame: Frame(16), take: 2 }, vec![row(2, 1, None)]),
+        );
+        assert_eq!(values(&states.at(&roots, Frame(32)).expect("a chain")), [(0, 2)]);
+    }
+
+    /// A record naming a base the job doesn't hold reads nothing (the job runs whole, `RowBase`): another take at the
+    /// seed's frame (a rollback's), another take at a held record's frame, a base above the record, and no rows. A
+    /// full listing needs no base.
+    #[test]
+    fn a_record_naming_a_base_the_job_doesn_t_hold_reads_nothing() {
+        let seed = BaseRowsRec { frame: Frame(8), take: 1, rows: vec![row(1, 0, Some(1))] };
+        let mut roots = RootLog::default();
+        roots.record(Frame(16), record(Some(2), RowsBaseRec::Since { frame: Frame(8), take: 9 }, vec![]));
+        roots.record(Frame(24), record(Some(3), RowsBaseRec::Since { frame: Frame(8), take: 1 }, vec![]));
+        roots.record(Frame(32), record(Some(4), RowsBaseRec::Since { frame: Frame(24), take: 7 }, vec![]));
+        roots.record(Frame(40), record(Some(5), RowsBaseRec::Since { frame: Frame(48), take: 6 }, vec![]));
+        roots.record(Frame(48), record(Some(6), RowsBaseRec::Unknown, vec![]));
+        roots.record(Frame(56), record(None, RowsBaseRec::Full, vec![row(3, 2, Some(4))]));
+        let mut states = RowStates::new(Some(seed));
+        assert!(states.at(&roots, Frame(16)).is_none(), "another take at the seed's frame");
+        assert!(states.at(&roots, Frame(24)).is_some());
+        assert!(states.at(&roots, Frame(32)).is_none(), "another take at a held record's frame");
+        assert!(states.at(&roots, Frame(40)).is_none(), "a base above the record");
+        assert!(states.at(&roots, Frame(48)).is_none(), "no rows");
+        assert_eq!(values(&states.at(&roots, Frame(56)).expect("a listing")), [(2, 4)]);
+        assert!(states.at(&roots, Frame(64)).is_none(), "no record");
+        let mut unseeded = RowStates::new(None);
+        assert!(unseeded.at(&roots, Frame(24)).is_none(), "no seed to name");
+    }
+
+    /// The masked root's rows: the leaf side's (objects 1 and 2) are the replaced history's, a row the copy holds for a
+    /// side object that the history lacks goes as `None`, and object 3's (reached) stay the copy's. The copy's record
+    /// is that substituted state as a delta from the seed, or a full listing without one, and no take.
+    #[test]
+    fn a_masked_root_takes_the_leaf_side_s_rows_from_the_replaced_history() {
+        let state = row_map(&[row(1, 0, Some(1)), row(3, 2, Some(9))]);
+        let copy = [row(1, 0, Some(7)), row(2, 1, Some(7)), row(3, 2, Some(3))];
+        let side = [id(1), id(2)];
+        let seed = BaseRowsRec { frame: Frame(8), take: 1, rows: vec![row(1, 0, Some(1)), row(2, 1, Some(5))] };
+        let (out, rec) = RowStates::new(Some(seed)).substitute(&state, &side, &copy);
+        assert_eq!(out, [row(1, 0, Some(1)), row(2, 1, None)]);
+        assert_eq!((rec.take, rec.base), (None, RowsBaseRec::Since { frame: Frame(8), take: 1 }));
+        assert_eq!(rec.rows, [row(2, 1, None), row(3, 2, Some(3))]);
+        let (_, full) = RowStates::new(None).substitute(&state, &side, &copy);
+        assert_eq!((full.base, full.rows), (RowsBaseRec::Full, vec![row(1, 0, Some(1)), row(3, 2, Some(3))]));
+    }
+
+    /// A row that differs at K between the base and the live history (another value, or in one alone) seeds the object
+    /// its key names (@fable-reviewer's change 1).
+    #[test]
+    fn an_object_whose_table_row_differs_at_k_seeds_it() {
+        let live = [row(1, 0, Some(1)), row(2, 1, Some(2)), row(4, 3, Some(4))];
+        let base = [row(1, 0, Some(1)), row(2, 1, Some(5)), row(3, 2, Some(3))];
+        assert_eq!(row_seeds(&base, &live), [id(2), id(3), id(4)].into());
+        assert!(row_seeds(&live, &live).is_empty());
     }
 }

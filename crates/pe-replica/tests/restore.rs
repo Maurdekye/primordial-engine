@@ -805,10 +805,12 @@ fn a_swapped_in_entry_that_then_goes_seeds_its_touches() {
     assert!(!matches!(d.b, Decided::Whole(_)), "the live log covers the second job's base: {d:?}");
     assert!(d.removed_seeds > 0, "the swapped-in push's touches are removed seeds: {d:?}");
     // L4 piece 5's F3 (i): the first job chased masked, so its swap handed no physics log, and the second job, based
-    // below the swap, runs whole for it (its dry run, which reads the entry log alone, still ran).
+    // below the swap, runs whole (its dry run, which reads the entry log alone, still ran). Based below the standing
+    // swap's T, it is refused first for reading the replaced line's keys (old_line_keys, @engine-architect's L1),
+    // before its short physics log.
     assert_eq!(live.phys_log_unspliced(), 1, "the masked copy's swap handed no physics log");
     let [.., last] = live.l4_masked_runs() else { panic!("the masked jobs' reports") };
-    assert_eq!(last.refused, Some("phys_log_short"), "the second job runs whole: {last:?}");
+    assert_eq!(last.refused, Some("old_line_keys"), "the second job runs whole: {last:?}");
     assert_eq!(live.faults(), 0);
 }
 
@@ -2923,6 +2925,14 @@ struct Lane {
     late_paint: bool,
     /// The kept cuts' spacing (16: every grid-aligned 16 frames).
     kept_every: u64,
+    /// An on-time edit (by member 2) at frame 1 that puts one ball under another, its world pose kept: (child,
+    /// parent). Two bodies with no link between them, the child's record a local transform in the parent's frame.
+    nest: Option<(usize, usize)>,
+    /// The late entry commits a script module instead of pushing (its quorum: two attestations at 104).
+    late_commit: bool,
+    /// Members whose hands move throughout, on time: each sends a `Hand` input every 4 frames from 4 on, each hand
+    /// bobbing 1 cm about where it began.
+    hands_moving: Vec<usize>,
 }
 
 fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedEntry, Vec<ObjectId>) {
@@ -3006,8 +3016,99 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         e.nonce = Some(nonce);
         s.add(b.sign(e));
     }
+    for &m in &lane.hands_moving {
+        let mut b = EntryBuilder::on_line(&keys, m, LINE);
+        let mut hands: Vec<(ObjectId, Pos)> = (world.store().iter::<pe_world::components::Hand>())
+            .filter(|(_, h)| h.owner == keys.key(m))
+            .filter_map(|(id, _)| world.store().world_transform(id).map(|t| (id, t.pos)))
+            .collect();
+        hands.sort_by_key(|&(id, _)| id);
+        let mut inputs = Vec::new();
+        for f in (4..600).step_by(4) {
+            for &(hand, at) in &hands {
+                let poses = (0..4)
+                    .map(|k| {
+                        let dy = 0.01 * (((f + k) as f64) * 0.2).sin();
+                        pe_world::input::HandPose {
+                            pos: at.checked_add(pe_seams::Offset([0.0, dy, 0.0])).expect("in range"),
+                            rot: [0.0, 0.0, 0.0, 1.0],
+                            grip: 0.0,
+                            engaged: false,
+                        }
+                    })
+                    .collect();
+                inputs.push((f, Input::Hand { hand, poses, hold: 0 }));
+            }
+        }
+        for (f, i) in inputs {
+            s.add(b.next(Class::Input, Frame(f), Bytes::from(i.encode())));
+        }
+    }
+    if let Some((child, parent)) = lane.nest {
+        let ops = vec![Op::Reparent {
+            id: Target::Existing(balls[child]),
+            parent: Target::Existing(balls[parent]),
+            index: None,
+            keep_world: true,
+        }];
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        let b = EntryBuilder::on_line(&keys, 2, LINE);
+        let mut e = b.clone().next_unsigned(Class::Edit, Frame(1), Bytes::from(tx.encode()));
+        let nonce = keys.nonce(2, 3);
+        e.chain = pe_seams::ChainId::new(LINE, keys.key(2), nonce);
+        e.nonce = Some(nonce);
+        s.add(b.sign(e));
+    }
     let (i, f, impulse) = lane.late;
-    let late = if lane.late_paint {
+    let late = if lane.late_commit {
+        use pe_world::edit::AssetTarget;
+        let archive: Bytes = pe_world::script::pack_source(&[(
+            "src/lib.rs",
+            b"// a module
+"
+            .as_slice(),
+        )])
+        .expect("an archive")
+        .into();
+        let version = Hash(pe_world::BlobRef::of(&archive).hash);
+        let ops = vec![
+            Op::Register { components: vec![pe_world::script::tag_desc(&version)], modes: vec![] },
+            Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), f),
+        ];
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        let late = EntryBuilder::on_line(&keys, 1, LINE).next(Class::Edit, Frame(f), Bytes::from(tx.encode()));
+        // Two more attestations make the quorum of four voters (3, the author's commit among them): members 0 and 3
+        // attest at 104, on time, so the module activates at 104's end in the copy alone. In the replaced history
+        // they name no asset and are refused.
+        let e = &late.entry;
+        let script = pe_world::script::asset_created(e.line, e.author, e.chain, e.seq, 0);
+        let attest = vec![Op::AttestBuild { script, version, module: Hash([3; 32]) }];
+        let attest = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: attest,
+            blobs: vec![],
+        };
+        s.add(b0.next(Class::Edit, Frame(104), Bytes::from(attest.encode())));
+        s.add(EntryBuilder::on_line(&keys, 3, LINE).next(Class::Edit, Frame(104), Bytes::from(attest.encode())));
+        late
+    } else if lane.late_paint {
         use pe_world::components::Appearance;
         use pe_world::edit::Row;
         let paint = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() };
@@ -3041,6 +3142,7 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
     }
     config.masked_tail_keys = lane.tail_keys;
     let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    let live = if lane.late_commit { live.with_runner(Box::new(Idle)) } else { live };
     (live, s, late, balls)
 }
 
@@ -3088,6 +3190,9 @@ fn lanes(drift: bool) -> Lane {
         guarded_move: None,
         late_paint: false,
         kept_every: 16,
+        nest: None,
+        late_commit: false,
+        hands_moving: Vec::new(),
     }
 }
 
@@ -3132,6 +3237,9 @@ fn sliding_lanes(drift: bool) -> Lane {
         guarded_move: None,
         late_paint: false,
         kept_every: 16,
+        nest: None,
+        late_commit: false,
+        hands_moving: Vec::new(),
     }
 }
 
@@ -3391,7 +3499,7 @@ fn a_follow_up_job_across_a_swap_runs_whole() {
     }
     let [first, r] = reports.as_slice() else { panic!("two jobs: {reports:?}") };
     assert_eq!(first.refused, Some("too_large"), "the first job runs whole: {first:?}");
-    assert_eq!((r.base, r.refused), (Frame(96), Some("statics_changed")), "the follow-up runs whole: {r:?}");
+    assert_eq!((r.base, r.refused), (Frame(96), Some("old_line_keys")), "the follow-up runs whole: {r:?}");
     assert_eq!(r.tail_keys, (0, 0), "no tail key: {r:?}");
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
@@ -4123,4 +4231,1171 @@ fn a_follow_up_at_k_starts_from_the_masked_job_s_handed_state_there() {
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
     assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), the reach closed under body nesting upward (@fable-reviewer's red 4): ball A, nested at 1 under drifter D1
+/// (two bodies with no link, A's record a local transform in D1's frame), is reached by the late push; D1, awake and
+/// rising, is leaf-sourced. A's write-back converts its pose against its frame's: D1's K-era pose in the copy, unless
+/// D1 is reached: the seeds are closed under nesting at K, so it is from the start. Every root is the whole copy's, and the end is the masked-off run's. Red: no nesting join.
+#[test]
+fn a_reached_ball_nested_under_a_moving_parked_ball_joins_it() {
+    let mut lane = lanes(true);
+    lane.late = (0, 100, [0.0, 0.0, 0.004]);
+    lane.nest = Some((0, 2));
+    let r = masked_equals_whole(&lane);
+    assert!(r.joins.iter().all(|&(j, _, _)| j > r.base), "D1 reached from K (closed there), no opening join: {r:?}");
+}
+
+/// L4 (b), the closure downward (@fable-reviewer's red 4): drifter D1 nested at 1 under ball A, which the late push
+/// reaches. D1 stays where its own motion takes it, but its record is its pose in A's frame, and A moves otherwise
+/// in the new history: the replaced history's leaf for D1 is wrong though nothing reads it. D1 joins; every root is
+/// the whole copy's. Red: no nesting join.
+#[test]
+fn a_parked_ball_nested_under_a_reached_ball_joins_it() {
+    let mut lane = lanes(true);
+    lane.late = (0, 100, [0.0, 0.0, 0.004]);
+    lane.nest = Some((2, 0));
+    let r = masked_equals_whole(&lane);
+    assert!(r.joins.iter().all(|&(j, _, _)| j > r.base), "D1 reached from K (closed there), no opening join: {r:?}");
+}
+
+/// L4 (b), a module only the copy has (@fable-reviewer's red 6): the late entry commits a script module at 100, and two
+/// on-time attestations at 104 make its quorum in the copy (in the replaced history they name no asset). The live world
+/// has no module, so the job starts masked; the copy's module activates at 104's end, and from then a logic stage may
+/// read any object's pose, parked ones' at K included. The job goes whole there, counted `Scripted`, and ends as with
+/// masked jobs off. Red: no check on the copy.
+#[test]
+fn a_late_module_commit_sends_its_masked_job_whole() {
+    let mut lane = lanes(true);
+    lane.late_commit = true;
+    let (whole, _, faults_off) = run_lane(false, &lane);
+    let (masked, reports, faults_on) = run_lane(true, &lane);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    assert_eq!(r.refused, None, "it started masked: {r:?}");
+    let at = r.violation.and_then(|(v, f)| (v == pe_replica::l4mask::Violation::Scripted).then_some(f));
+    assert!(at.is_some_and(|f| f > Frame(104) && f < Frame(160)), "whole from the activation on: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// A script runner that holds the lanes' late module and runs nothing (L4 (b)'s scripted row): the world may step
+/// once the module activates, and a job's copy gets one of its own.
+struct Idle;
+
+impl pe_replica::ScriptRunner for Idle {
+    fn identity(&self) -> Bytes {
+        Bytes::from_static(b"the idle runner")
+    }
+
+    fn holds(&self, module: &Hash) -> bool {
+        *module == Hash([3; 32])
+    }
+
+    fn module(&self, module: &Hash) -> Option<Bytes> {
+        self.holds(module).then(|| Bytes::from_static(b"idle"))
+    }
+
+    fn run_stage(
+        &mut self,
+        _stage: pe_seams::Stage,
+        _scripts: &[pe_replica::logic::ScriptRow],
+        _store: &mut pe_sim::SimStore,
+        _world: &pe_replica::logic::StageWorld<'_>,
+    ) -> pe_replica::logic::StageOutcome {
+        pe_replica::logic::StageOutcome::default()
+    }
+
+    fn fork_runner(&self) -> Option<Box<dyn pe_replica::ScriptRunner>> {
+        Some(Box::new(Idle))
+    }
+}
+
+thread_local! {
+    /// Member 3's first hand in the last [`plane_pit`] built on this thread (a row's late edit names it).
+    static PLANE_HAND: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
+    /// `ReplicaConfig::sig_every` for the next [`plane_pit`] built on this thread (`None`: the default).
+    static PLANE_SIG_EVERY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// A plane with four members' player bodies (each with two hand bodies under it), 40 resting boxes on a grid (so the
+/// ring's keys stay grouped), member 1's push of box 0 at `late_at` (late, at 100); `moving` members bob their hands
+/// with on-time `BodyHand` inputs every 4 frames. With `aim` a member, that member's hands are engaged (each has a
+/// body) and box 0 floats, gravity off, 1 m along +x from its first hand, so the push (3 m/s along -x) sends it
+/// into the hand. With `on_box` a member, its player body stands on a heavy dynamic platform from the start (its
+/// ground row renewed every frame by the physics' `player_ground`). `walking` members walk slowly along -z throughout
+/// (a `Move` every 4 frames, a third of the stick). With `grab` a member, box 1 floats, gravity off, 0.15 m along +x
+/// from that member's first hand (in its reach). L4 (b)'s player scene.
+fn plane_pit(
+    masked: bool,
+    moving: &[usize],
+    aim: Option<usize>,
+    on_box: Option<usize>,
+    walking: &[usize],
+    grab: Option<usize>,
+) -> (ReplicaImpl<PeWorld>, Source, SignedEntry, Vec<ObjectId>) {
+    let keys = keys();
+    let session = Session {
+        seed: 5,
+        origin: Pos::ORIGIN,
+        preset: Preset::Plane,
+        line: LINE,
+        rate: pe_seams::SimRate::DEFAULT,
+        gravity: pe_world::GRAVITY,
+        agree: b"pe-agree's settings".to_vec(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+    };
+    let mut world = m1_session(&session, BlobStore::default()).expect("the plane");
+    // The player bodies apart (4 m along x): the genesis row stands them side by side, and a reached player's body
+    // would otherwise touch its neighbours'.
+    for m in 0..4 {
+        let body = world.body_of(keys.key(m)).expect("the plane gives each member a body");
+        let mut t = *world.store().get::<pe_sim::Transform>(body).expect("the body's transform");
+        t.pos[0] += 4.0 * m as f64 - 6.0;
+        world.insert(body, t).expect("the body moved");
+    }
+    let hand_of = |w: &pe_world::World, m: usize| {
+        let mut hands: Vec<ObjectId> = (w.store().iter::<pe_world::components::Hand>())
+            .filter(|(_, h)| h.owner == keys.key(m))
+            .map(|(id, _)| id)
+            .collect();
+        hands.sort();
+        let at = w.store().world_transform(hands[0]).expect("a placed hand").pos;
+        (at - Pos::ORIGIN).0
+    };
+    let aimed = aim.map(|m| hand_of(&world, m));
+    let grabbed = grab.map(|m| hand_of(&world, m));
+    if let Some(m) = on_box {
+        let body = world.body_of(keys.key(m)).expect("the plane gives each member a body");
+        let mut t = *world.store().get::<pe_sim::Transform>(body).expect("the body's transform");
+        let feet = t.pos;
+        t.pos[1] += 0.25;
+        world.insert(body, t).expect("the body raised");
+        let id = ObjectId::from_u128(0x6000);
+        world.create(id, None, pe_seams::MemberKey::LOGIC, pe_world::GENESIS).expect("a platform");
+        let at = [feet[0], feet[1] + 0.1, feet[2]];
+        world.insert(id, pe_sim::Transform::local(at)).expect("its place");
+        let body =
+            Body { kind: body_kind::DYNAMIC, friction: 0.8, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+        world.insert(id, body).expect("its body");
+        let shape = pe_world::components::Shape {
+            kind: pe_world::components::shape_kind::BOX,
+            // Heavy enough to stand on (pe-physics' `heavy_mass`, 40 kg): 144 kg.
+            density: 500.0,
+            size: [0.6, 0.1, 0.6],
+            ..pe_world::components::Shape::default()
+        };
+        world.insert(id, shape).expect("its shape");
+    }
+    let mut boxes = Vec::new();
+    for n in 0..40u128 {
+        let id = ObjectId::from_u128(0x5000 + n);
+        let at = [-6.0 + 1.5 * (n % 8) as f64, 0.2, 4.0 + 1.5 * (n / 8) as f64];
+        let (at, gravity_scale) =
+            match aimed.filter(|_| n == 0).or(grabbed.filter(|_| n == 1).map(|h| [h[0] - 0.85, h[1], h[2]])) {
+                Some(h) => ([h[0] + 1.0, h[1], h[2]], 0.0),
+                // With `on_box` or `aim`, boxes 30 to 39 float and drift up from 2 (awake throughout), so the reach stays a small
+                // share of what steps.
+                None if (on_box.is_some() || aim.is_some() || grab.is_some() || !walking.is_empty()) && n >= 30 => {
+                    ([at[0], 1.0, at[2]], 0.0)
+                }
+                None => (at, 1.0),
+            };
+        world.create(id, None, pe_seams::MemberKey::LOGIC, pe_world::GENESIS).expect("a box");
+        world
+            .insert(id, pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset(at)).unwrap()))
+            .expect("a place");
+        let body = Body {
+            kind: body_kind::DYNAMIC,
+            friction: 0.6,
+            gravity_scale,
+            may_sleep: 1,
+            grabbable: 1,
+            ..Body::default()
+        };
+        world.insert(id, body).expect("a body");
+        let shape = pe_world::components::Shape {
+            kind: pe_world::components::shape_kind::BOX,
+            density: 10.0,
+            size: [0.2; 3],
+            ..pe_world::components::Shape::default()
+        };
+        world.insert(id, shape).expect("a shape");
+        boxes.push(id);
+    }
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    for (m, stick) in on_box.map(|m| (m, 0i8)).into_iter().chain(walking.iter().map(|&m| (m, 42i8))) {
+        // It stands (its stick centred, so the step moves it each frame and renews its ground row), or walks.
+        let body = world.body_of(keys.key(m)).expect("its body");
+        let mut b = EntryBuilder::on_line(&keys, m, LINE);
+        for f in (4..600).step_by(4) {
+            let sample = pe_world::MoveSample {
+                stick: [0, stick],
+                stick_yaw: 0,
+                heading: 0,
+                jumps: 0,
+                head_pos: [0.0, 1.6, 0.0],
+                head_rot: [0.0, 0.0, 0.0, 1.0],
+                tracked: true,
+            };
+            let i = Input::Move { body, samples: vec![sample], hold: 3 };
+            s.add(b.next(Class::Input, Frame(f), Bytes::from(i.encode())));
+        }
+    }
+    for &m in moving {
+        let mut b = EntryBuilder::on_line(&keys, m, LINE);
+        let mut hands: Vec<(ObjectId, [f64; 3], Pos)> = (world.store().iter::<pe_world::components::Hand>())
+            .filter(|(_, h)| h.owner == keys.key(m))
+            .filter_map(|(id, _)| {
+                let local = world.store().get::<pe_sim::Transform>(id)?.pos;
+                Some((id, local, world.store().world_transform(id)?.pos))
+            })
+            .collect();
+        hands.sort_by_key(|&(id, ..)| id);
+        assert_eq!(hands.len(), 2, "member {m}'s hands");
+        for f in (4..600).step_by(4) {
+            for &(hand, at, wat) in &hands {
+                // A walking member's hands take world-frame `Hand` inputs: each pose is placed against its walking
+                // body at every frame's end (a parked body's K-era pose in a masked copy).
+                if walking.contains(&m) {
+                    let poses = (0..4)
+                        .map(|k| {
+                            let dy = 0.01 * (((f + k) as f64) * 0.2).sin();
+                            pe_world::HandPose {
+                                pos: wat.checked_add(pe_seams::Offset([0.0, dy, 0.0])).expect("in range"),
+                                rot: [0.0, 0.0, 0.0, 1.0],
+                                grip: 0.0,
+                                engaged: false,
+                            }
+                        })
+                        .collect();
+                    let i = Input::Hand { hand, poses, hold: 0 };
+                    s.add(b.next(Class::Input, Frame(f), Bytes::from(i.encode())));
+                    continue;
+                }
+                let poses = (0..4)
+                    .map(|k| {
+                        let dy = 0.01 * (((f + k) as f64) * 0.2).sin();
+                        pe_world::BodyHandPose {
+                            offset: pe_seams::Offset([at[0], at[1] + dy, at[2]]),
+                            rot: [0.0, 0.0, 0.0, 1.0],
+                            grip: 0.0,
+                            engaged: aim == Some(m),
+                        }
+                    })
+                    .collect();
+                let i = Input::BodyHand { hand, poses, hold: 0 };
+                s.add(b.next(Class::Input, Frame(f), Bytes::from(i.encode())));
+            }
+        }
+    }
+    if on_box.is_some() || aim.is_some() || grab.is_some() || !walking.is_empty() {
+        let mut b = EntryBuilder::on_line(&keys, 2, LINE);
+        for &id in &boxes[30..40] {
+            let up = Input::Push { object: id, impulse: [0.0, 0.05, 0.0], at: None };
+            s.add(b.next(Class::Input, Frame(2), Bytes::from(up.encode())));
+        }
+    }
+    let impulse = if aim.is_some() { [-2.0, 0.0, 0.0] } else { [0.0, 0.0, 0.3] };
+    let push = Input::Push { object: boxes[0], impulse, at: None };
+    let late = EntryBuilder::on_line(&keys, 1, LINE).next(Class::Input, Frame(100), Bytes::from(push.encode()));
+    PLANE_HAND.with(|h| {
+        let mut hands: Vec<ObjectId> = (world.store().iter::<pe_world::components::Hand>())
+            .filter(|(_, x)| x.owner == keys.key(3))
+            .map(|(id, _)| id)
+            .collect();
+        hands.sort();
+        h.set(hands.first().copied());
+    });
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
+    config.masked_jobs = masked;
+    config.masked_check = masked;
+    config.keyframe_min_resting = pe_physics::GROUPED_MIN_RESTING;
+    if let Some(every) = PLANE_SIG_EVERY.with(std::cell::Cell::get) {
+        config.sig_every = every;
+    }
+    let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    (live, s, late, boxes)
+}
+
+/// L4 (b)'s cost row (@fable-reviewer): the plane with four players, three of them unaffected and bobbing their hands
+/// throughout (hand bodies under player bodies, all parked), and member 1's late push of a box. Each unaffected hand
+/// input reads its player body's pose, a parked body's record at K in the copy (B6: the naive rule would have joined
+/// all three players). Under the exemption test (an unchanged entry that wrote only parked records and read nothing
+/// the job changed), none of those reads joins, and the masked root is the masked-off one. Red: no exemption test.
+#[test]
+fn three_unaffected_players_moving_their_hands_join_nothing_by_their_reads() {
+    let run = |masked: bool| {
+        let (live, mut s, late, _) = plane_pit(masked, &[0, 2, 3], None, None, &[], None);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+        live.advance(Frame(420), &mut s);
+        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+    };
+    let (whole, _, faults_off) = run(false);
+    let (masked, reports, faults_on) = run(true);
+    let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
+    let end = r.end.as_ref().expect("handed over at P0");
+    println!(
+        "cost row: stale reads {:?}, exempt {}, joined {}, joins {:?}",
+        end.stale_reads, end.read_exempt, end.read_joined, r.joins
+    );
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(end.stale_reads.0 > 0, "the unaffected hands read their parked bodies: {r:?}");
+    assert_eq!((end.read_exempt, end.read_joined), (end.stale_reads.0, 0), "every such read let stand: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), a hand reached through physics whose player body is parked (@fable-reviewer's red 5): member 2's hands are
+/// engaged (bodies) and bob throughout; the late push sends box 0 into its first hand. The hand joins by the would-link
+/// and its player body by the nesting closure: a hand's pose is placed in its body's frame, the body's K-era pose in the
+/// copy if parked. Every root is the whole copy's, and the end is the masked-off run's. Red: no nesting closure.
+#[test]
+fn a_hand_reached_through_physics_brings_its_player_body() {
+    let run = |masked: bool| {
+        let (live, mut s, late, _) = plane_pit(masked, &[0, 2, 3], Some(2), None, &[], None);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+        live.advance(Frame(420), &mut s);
+        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+    };
+    let (whole, _, faults_off) = run(false);
+    let (masked, reports, faults_on) = run(true);
+    let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
+    println!("R5: joins {:?} end {:?} whole_from {:?}", r.joins, r.end, r.whole_from);
+    assert!(r.end.is_some() && r.whole_from.is_none(), "masked through P0: {r:?}");
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(!r.joins.is_empty(), "the hand joined: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), ruling E: red C's scene (@world-model's grounds; member 3 stands on a 144 kg platform throughout, member 1's
+/// late push hits a box away from it), so the standing player stays parked. Its ground row (`write_grounds`, from the
+/// physics), renewed every frame in the replaced history, lapses in the copy, whose physics never moves it; every cut
+/// root takes the row from the root log instead, so each equals the whole copy's, and the handover takes it at P0. Red:
+/// no table rows in the masked root (8/8 cut roots mismatch from the first cut the row lapses at, as red C's did).
+#[test]
+fn a_parked_player_s_ground_row_comes_from_the_root_log_at_every_cut() {
+    let run = |masked: bool| {
+        let (live, mut s, late, _) = plane_pit(masked, &[], None, Some(3), &[], None);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+        live.advance(Frame(420), &mut s);
+        let checked = if masked { rows_chain_checked(&live, false) } else { 0 };
+        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults(), checked)
+    };
+    let (whole, _, faults_off, _) = run(false);
+    let (masked, reports, faults_on, checked) = run(true);
+    let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
+    println!(
+        "ruling E ground: joins {:?} end {:?} whole_from {:?} refused {:?} compared {} row seeds {}",
+        r.joins, r.end, r.whole_from, r.refused, r.compared, r.row_seeds
+    );
+    assert_eq!(r.row_seeds, 0, "the base is the live history's: {r:?}");
+    assert!(r.end.is_some() && r.whole_from.is_none() && r.joins.is_empty(), "masked through P0: {r:?}");
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(r.compared >= 4, "cut roots compared: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+    assert!(checked >= 4, "records after the swap checked against their named bases: {checked}");
+}
+
+/// L4 (b), ruling E: object-keyed table rows, `(table, key)` to value.
+type ObjRows = BTreeMap<(u8, Vec<u8>), Vec<u8>>;
+
+/// L4 (b), ruling E: the object-keyed rows at take `take` of cut `frame`: its ring keyframe's base when that is the
+/// take, else the root log's record there with that take laid over the base it names, resolved the same way.
+fn rows_at_take(
+    live: &ReplicaImpl<PeWorld>,
+    log: &BTreeMap<Frame, (Option<u64>, pe_replica::world::RowsBaseRec, Vec<pe_replica::world::TableRowRec>)>,
+    frame: Frame,
+    take: u64,
+) -> Option<ObjRows> {
+    use pe_replica::world::RowsBaseRec;
+    let key = live.ring_world(frame).and_then(|w| w.cut_base_rows()).filter(|b| (b.frame, b.take) == (frame, take));
+    if let Some(b) = key {
+        return Some(b.rows.into_iter().filter_map(|r| Some(((r.table, r.key), r.value?))).collect());
+    }
+    let (t, base, rows) = log.get(&frame)?;
+    if *t != Some(take) {
+        return None;
+    }
+    let mut m = match *base {
+        RowsBaseRec::Full => BTreeMap::new(),
+        RowsBaseRec::Since { frame: f, take: b } if f < frame => rows_at_take(live, log, f, b)?,
+        _ => return None,
+    };
+    for r in rows {
+        match &r.value {
+            Some(v) => m.insert((r.table, r.key.clone()), v.clone()),
+            None => m.remove(&(r.table, r.key.clone())),
+        };
+    }
+    Some(m)
+}
+
+/// L4 (b), ruling E: each root-log record with a ring keyframe of its history at its cut, laid over the base it names
+/// (that take's rows, resolved through the log's records by the bases they name, [`rows_at_take`]), gives the
+/// keyframe's own listing. With `one_line` (no swap: the ring and the log are one history), a take made at a cut is
+/// the base its keyframe there carries. After a swap at T the ring keeps the replaced history's keyframes in (K, T),
+/// whose own takes differ from the copy's records there, so they're skipped. Returns how many records it checked.
+fn rows_chain_checked(live: &ReplicaImpl<PeWorld>, one_line: bool) -> usize {
+    use pe_replica::world::RowsBaseRec;
+    type Rows = ObjRows;
+    let listing = |rows: Vec<pe_world::tree::TableRow>| -> Rows {
+        rows.into_iter().filter_map(|r| Some(((r.table, r.key), r.value?))).collect()
+    };
+    let log: BTreeMap<_, _> = live.root_log_rows().into_iter().map(|(c, t, b, r)| (c, (t, b, r))).collect();
+    let mut n = 0;
+    for (&c, (take, base, rows)) in &log {
+        let Some(at) = live.ring_world(c) else { continue };
+        if let Some(b) = at.cut_base_rows().filter(|b| b.frame == c)
+            && Some(b.take) != *take
+        {
+            assert!(!one_line, "the keyframe at {c:?} carries the take recorded there: {} against {take:?}", b.take);
+            continue;
+        }
+        let mut m = match *base {
+            RowsBaseRec::Full => Rows::new(),
+            RowsBaseRec::Since { frame, take } => {
+                let Some(m) = rows_at_take(live, &log, frame, take) else { continue };
+                m
+            }
+            RowsBaseRec::Unknown => panic!("a record with no rows at {c:?}"),
+        };
+        for r in rows {
+            match &r.value {
+                Some(v) => m.insert((r.table, r.key.clone()), v.clone()),
+                None => m.remove(&(r.table, r.key.clone())),
+            };
+        }
+        assert_eq!(m, listing(at.object_rows()), "the record at {c:?} is its delta from the base it names, {base:?}");
+        n += 1;
+    }
+    n
+}
+
+/// L4 (b), ruling E (@fable-reviewer's rows, on the live line): red C's scene, member 3 standing on a platform (its
+/// ground row renewed every frame, so every cut's rows differ), and member 1's late push at 100 arriving at 160 with
+/// no re-run jobs: the live line rolls back to a cut and re-steps, taking no root at the cuts it re-steps (owed).
+/// Its next live record names the take the restored keyframe carried, the cut it rolled back to. Then each owed cut's
+/// root is taken late (`grid_root`): its record names its own keyframe's base, below it, and the live record above
+/// it, made earlier, still names its own. Every record is the delta from the base it names.
+#[test]
+fn records_name_the_take_they_diff_against_across_a_rollback_and_late_owed_roots() {
+    use pe_replica::world::RowsBaseRec;
+    // Signatures rarely (a re-step owes no root at a signature frame), so the re-step leaves its cuts owed.
+    PLANE_SIG_EVERY.with(|e| e.set(Some(1_000)));
+    let (live, mut s, late, _) = plane_pit(true, &[], None, Some(3), &[], None);
+    PLANE_SIG_EVERY.with(|e| e.set(None));
+    let mut live = live;
+    // No cut finalizes, so the floor stays at genesis and the late push rolls the live line back.
+    let steps = drive(&mut live, &mut s, 240, None, Some((160, late)));
+    let rolled: Vec<Frame> = steps.iter().filter_map(|st| st.1).collect();
+    assert!(!rolled.is_empty(), "the live line rolled back");
+    let owed: Vec<Frame> = (13..=19).map(|n| Frame(n * K)).filter(|&c| live.root_log_has(c) == Some(false)).collect();
+    assert!(
+        !owed.is_empty(),
+        "the re-step left owed cuts: {:?}",
+        live.root_log_rows().iter().map(|r| r.0).collect::<Vec<_>>()
+    );
+    for &c in &owed {
+        assert!(live.grid_root(c).is_some(), "an owed root at {c:?} taken late");
+    }
+    let rows = live.root_log_rows();
+    let base_of = |c: Frame| rows.iter().find(|r| r.0 == c).map(|r| r.2);
+    for &c in &owed {
+        let Some(RowsBaseRec::Since { frame, .. }) = base_of(c) else {
+            panic!("the late record at {c:?} names a take")
+        };
+        assert!(frame < c, "a late record's base is below it: {frame:?} at {c:?}");
+        let above = rows.iter().find(|r| r.0 > c && r.1.is_some()).expect("a live record above");
+        assert!(
+            !matches!(above.2, RowsBaseRec::Since { frame, .. } if frame == c),
+            "the live record at {:?} names a take made before it, never the late one at {c:?}",
+            above.0
+        );
+    }
+    let checked = rows_chain_checked(&live, true);
+    println!("ruling E chain: owed {owed:?}, {checked} records checked of {}", rows.len());
+    assert!(checked >= owed.len() + 4, "records checked: {checked}");
+}
+
+/// L4 (b), @fable-reviewer's Grab row (the coordinator's ruling dropping the interim ground rule): red C's scene,
+/// member 3 standing still on the 144 kg platform throughout, and member 1's late push at 100 hitting a box away from
+/// it. At 140, past `GROUND_MS` (15 frames) after K, member 3 grabs the platform it stands on: by its hand, and
+/// hand-less (an API claim). The whole run refuses it (`Supports`: its own ground). In the masked copy member 3 stays
+/// parked and its ground row has lapsed from the copy's own tables (ruling E carries the row into the roots, not the
+/// tables), so the grab must still read that row, never take. Every cut root and P0 equal the whole copy's.
+#[test]
+fn a_parked_player_s_grab_of_its_own_ground_stays_refused_in_the_masked_copy() {
+    for by_hand in [true, false] {
+        let run = |masked: bool| {
+            let (live, mut s, late, _) = plane_pit(masked, &[], None, Some(3), &[], None);
+            let hand = PLANE_HAND.with(|h| h.get()).expect("member 3's hand");
+            let grab = Input::Grab { object: ObjectId::from_u128(0x6000), hand: by_hand.then_some(hand) };
+            // On a chain of its own: member 3's moves hold its line chain.
+            let b = EntryBuilder::on_line(&keys(), 3, LINE);
+            let mut e = b.clone().next_unsigned(Class::Input, Frame(140), Bytes::from(grab.encode()));
+            let nonce = keys().nonce(3, 9);
+            e.chain = pe_seams::ChainId::new(LINE, keys().key(3), nonce);
+            e.nonce = Some(nonce);
+            let grab = b.sign(e);
+            let id = grab.id();
+            s.add(grab);
+            let mut live = live.with_reruns().with_swaps(15);
+            drive(&mut live, &mut s, 160, Some(0), None);
+            s.add(late);
+            let mut present = 160;
+            while live.reruns().swaps == 0 && present < 400 {
+                present += 2;
+                live.advance(Frame(present), &mut s);
+            }
+            assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+            live.advance(Frame(420), &mut s);
+            let refused = matches!(live.outcome(&id), Some((_, pe_seams::Outcome::Refused { .. })));
+            let claimed = live.world().world().claims().any(|(o, _)| o == ObjectId::from_u128(0x6000));
+            (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults(), refused, claimed)
+        };
+        let (whole, _, faults_off, refused_off, claimed_off) = run(false);
+        assert!(refused_off && !claimed_off, "the whole run refuses the grab of its own ground (by hand {by_hand})");
+        let (masked, reports, faults_on, refused_on, claimed_on) = run(true);
+        let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
+        println!(
+            "grab own ground (by hand {by_hand}): joins {:?} end {:?} whole_from {:?} refused {:?} p0 {:?}",
+            r.joins, r.end, r.whole_from, r.refused, r.p0_equal
+        );
+        assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+        assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+        assert_ne!(r.p0_equal, Some(false), "P0's state is the whole copy's: {r:?}");
+        assert!(refused_on && !claimed_on, "refused with masked jobs on too (by hand {by_hand})");
+        assert!(whole.is_some());
+        assert_eq!(masked, whole, "the same root as with masked jobs off");
+        assert_eq!(faults_on, faults_off);
+    }
+}
+
+/// L4 (b), @fable-reviewer's fix (the coordinator's ruling on the replaced line's keys after a swap): red C's scene,
+/// member 1's push at 100 arriving with the floor at 160, so a job re-runs it; while it runs, member 3's input at 164
+/// arrives at 174, above the floor, and the live line rolls back and re-steps, leaving its cut at 168 owed (signatures
+/// rare). The job parks within 6 frames of the present, so its T is above 168. The swap at T splices the copy's
+/// records into the root log below T, and the ring keeps the replaced line's keys there. Each owed cut below T asked
+/// afterwards (`grid_root`) still gives the old line's root, and the log's record there stays the copy's. Red: the
+/// record written as any owed root's is (the old line's in the new line's log).
+#[test]
+fn an_owed_cut_below_t_asked_after_a_swap_leaves_the_copy_s_record() {
+    PLANE_SIG_EVERY.with(|e| e.set(Some(1_000)));
+    let (live, mut s, late, _) = plane_pit(true, &[], None, Some(3), &[], None);
+    PLANE_SIG_EVERY.with(|e| e.set(None));
+    let mut live = live.with_reruns().with_swaps(6);
+    let shove = s.entries.remove(&Frame(164)).expect("member 3's input at 164");
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late);
+    let mut present = 160;
+    while present < 174 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().swaps, 0, "the job still runs at 174: {:?}", live.reruns());
+    for e in shove {
+        s.add(e);
+    }
+    let mut rolled = false;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        rolled |= live.advance(Frame(present), &mut s).rolled_back_to.is_some();
+    }
+    assert!(rolled, "the live line rolled back for member 3's input");
+    assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+    let t = live.rerun_floor().expect("a standing swap");
+    assert!(t > Frame(168), "the job parks above the owed cut at 168: T {t:?}");
+    let mut owed = Vec::new();
+    for c in (1..=t.0.div_ceil(K)).map(|n| Frame(n * K)).filter(|&c| c < t) {
+        let before = live.root_log_record(c);
+        if live.live_root(c).is_none() && live.grid_root(c).is_some() {
+            owed.push(c);
+            assert_eq!(live.root_log_record(c), before, "the record at {c:?}, below T {t:?}, stays the copy's");
+        }
+    }
+    println!("owed below T {t:?}: {owed:?}");
+    assert!(!owed.is_empty(), "an owed cut below T was asked");
+}
+
+/// L4 (b), ruling C's first row (@fable-reviewer): members 0 and 3 walk throughout while bobbing their hands (bodiless
+/// hands under walking player bodies), and member 1's late push hits a box away from them. Both players are parked:
+/// their hands' records, placed against their bodies, are leaf-side with them, so the copy never composes a hand with
+/// its body's K-era pose, and their hand inputs' stale reads are let stand. Every root equals the whole run's, and no
+/// read joins.
+#[test]
+fn unaffected_players_walking_with_their_hands_moving_stay_parked() {
+    let run = |masked: bool| {
+        let (live, mut s, late, _) = plane_pit(masked, &[0, 3], None, None, &[0, 3], None);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+        live.advance(Frame(420), &mut s);
+        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+    };
+    let (whole, _, faults_off) = run(false);
+    let (masked, reports, faults_on) = run(true);
+    let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
+    println!("walking: joins {:?} end {:?} whole_from {:?}", r.joins, r.end, r.whole_from);
+    assert!(r.end.is_some() && r.whole_from.is_none(), "masked through P0: {r:?}");
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    let end = r.end.as_ref().expect("checked");
+    assert!(end.stale_reads.0 > 0 && end.read_joined == 0, "their stale reads let stand: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), ruling C's fourth row (@fable-reviewer): a failing entry writes a parked player's hand. Member 3 walks with
+/// its hands moving (parked: the late push hits a box elsewhere at 100), and a second late entry, member 1's repaint of
+/// member 3's first hand at 110 (an edit the replaced history lacks), touches that bodiless, leaf-side hand. Its owner,
+/// member 3's player body, joins; the rewind takes the hand's record from the keyframe, and the repaint applies on it.
+/// Every root equals the whole run's.
+#[test]
+fn a_failing_entry_writing_a_parked_player_s_hand_joins_the_player() {
+    use pe_world::components::Appearance;
+    use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+    let run = |masked: bool| {
+        let (live, mut s, late, _) = plane_pit(masked, &[3], None, None, &[3], None);
+        let hand = PLANE_HAND.with(|h| h.get()).expect("member 3's hand");
+        let paint = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() };
+        let row = Row {
+            component: <Appearance as pe_sim::Component>::ID,
+            instance: 0,
+            bytes: bytemuck::bytes_of(&paint).to_vec(),
+        };
+        let ops = vec![Op::SetRow { id: Target::Existing(hand), row }];
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        let b = EntryBuilder::on_line(&keys(), 1, LINE);
+        let mut e = b.clone().next_unsigned(Class::Edit, Frame(110), Bytes::from(tx.encode()));
+        let nonce = keys().nonce(1, 4);
+        e.chain = pe_seams::ChainId::new(LINE, keys().key(1), nonce);
+        e.nonce = Some(nonce);
+        let repaint = b.sign(e);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late);
+        s.add(repaint);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(live.reruns().swaps >= 1, "the job swapped in");
+        live.advance(Frame(420), &mut s);
+        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+    };
+    let (whole, _, faults_off) = run(false);
+    let (masked, reports, faults_on) = run(true);
+    let r = reports.first().expect("a masked chase");
+    println!("row 4: {} reports; joins {:?} end {:?} whole_from {:?}", reports.len(), r.joins, r.end, r.whole_from);
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(r.joins.iter().any(|&(j, _, _)| j >= Frame(110)), "the hand's owner joined at the repaint: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), ruling C's third row (@fable-reviewer): an exempt Create and Delete of a bodiless child under a parked body.
+/// Member 3 walks with its hands moving (parked; the late push hits a box elsewhere). On time, member 2 creates a
+/// bodiless child (a transform and an appearance) under member 3's first hand at 110, and deletes it at 130: entries
+/// both histories hold alike, touching only leaf-side objects (the hand's Node header, the child's records). The create
+/// is let stand, and the child's existence at each cut follows the replaced history's log; the delete's tombstone
+/// holds a stale-capable world pose, so the hand's owner joins there (fail-closed, @fable-reviewer). Every root, the
+/// end too, equals the whole run's. A guard with no red: the child's own record doesn't depend on a pose, so taking it
+/// from the copy or from the log gives the same leaf.
+#[test]
+fn an_exempt_create_and_delete_under_a_parked_body_follow_the_log() {
+    use pe_world::components::Appearance;
+    use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+    let edit = |b: &EntryBuilder, f: u64, n: u32, ops: Vec<Op>| {
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        let mut e = b.clone().next_unsigned(Class::Edit, Frame(f), Bytes::from(tx.encode()));
+        let nonce = keys().nonce(2, n);
+        e.chain = pe_seams::ChainId::new(LINE, keys().key(2), nonce);
+        e.nonce = Some(nonce);
+        b.sign(e)
+    };
+    let run = |masked: bool| {
+        let (live, mut s, late, _) = plane_pit(masked, &[3], None, None, &[3], None);
+        let hand = PLANE_HAND.with(|h| h.get()).expect("member 3's hand");
+        let b = EntryBuilder::on_line(&keys(), 2, LINE);
+        let rows = vec![
+            Row {
+                component: <pe_sim::Transform as pe_sim::Component>::ID,
+                instance: 0,
+                bytes: bytemuck::bytes_of(&pe_sim::Transform::local([0.0, 0.1, 0.0])).to_vec(),
+            },
+            Row {
+                component: <Appearance as pe_sim::Component>::ID,
+                instance: 0,
+                bytes: bytemuck::bytes_of(&Appearance::default()).to_vec(),
+            },
+        ];
+        let create = edit(&b, 110, 5, vec![Op::Create { new: 0, parent: Target::Existing(hand), index: None, rows }]);
+        let c = &create.entry;
+        let child = ObjectId::created(c.line, c.author, c.chain, c.seq, 0);
+        let delete = edit(&b, 130, 6, vec![Op::Delete { id: Target::Existing(child) }]);
+        s.add(create);
+        s.add(delete);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+        live.advance(Frame(420), &mut s);
+        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+    };
+    let (whole, _, faults_off) = run(false);
+    let (masked, reports, faults_on) = run(true);
+    let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
+    println!("row 3: joins {:?} end {:?} whole_from {:?}", r.joins, r.end, r.whole_from);
+    assert!(r.end.is_some() && r.whole_from.is_none(), "masked through P0: {r:?}");
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    // The create is let stand. The delete is not: its tombstone records the child's world pose, composed with the
+    // parked body's K-era pose in the copy (@world-model's purity table: TOMBSTONES), so its owner joins there.
+    assert!(r.joins.iter().all(|&(j, _, _)| j == Frame(130)), "only the delete joins: {r:?}");
+    assert_eq!(r.joins.len(), 1, "the hand's owner joins at the delete: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), ruling C's second row (@fable-reviewer): an unaffected player grabs and releases a box inside (K, P0].
+/// Member 0's first hand has box 1 floating in its reach; member 0 grabs it at 110 and releases it at 130, on time,
+/// while member 1's late push at 100 hits box 0 elsewhere. The grab claims box 1 and makes the hand hold it (a hand
+/// body, a joint): the row prints how the masked job ended, and every root and the end equal the whole run's.
+#[test]
+fn an_unaffected_grab_and_release_inside_the_window() {
+    let run = |masked: bool| {
+        let (live, mut s, late, boxes) = plane_pit(masked, &[], None, None, &[], Some(0));
+        let hand = {
+            let w = live.world().world();
+            let mut hands: Vec<ObjectId> = (w.store().iter::<pe_world::components::Hand>())
+                .filter(|(_, h)| h.owner == keys().key(0))
+                .map(|(id, _)| id)
+                .collect();
+            hands.sort();
+            hands[0]
+        };
+        let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+        let grab = Input::Grab { object: boxes[1], hand: Some(hand) };
+        s.add(b.next(Class::Input, Frame(110), Bytes::from(grab.encode())));
+        let release = Input::Release { object: boxes[1] };
+        s.add(b.next(Class::Input, Frame(130), Bytes::from(release.encode())));
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        let claimed = live.world().world().claims().count();
+        s.add(late);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
+        live.advance(Frame(420), &mut s);
+        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults(), claimed)
+    };
+    let (whole, _, faults_off, _) = run(false);
+    let (masked, reports, faults_on, claimed) = run(true);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    println!(
+        "row 2: claims at 160 {claimed}; refused {:?} violation {:?} joins {:?} whole_from {:?} end {:?}",
+        r.refused, r.violation, r.joins, r.whole_from, r.end
+    );
+    assert!(whole.is_some());
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), red D (@world-model's sibling links): resting ball 6 (parked) sits under a bodiless group (copy-side: no body
+/// owns it), made on time by member 2 at 1 and 2. The late entry is member 1's Create of a bodiless node as the group's
+/// last child, at 100: it links the node after ball 6, rewriting ball 6's Node record (its next sibling) with no
+/// `touch` of it. That leaf-side record is written by a failing entry, so ball 6 joins (Footprint::touched lists it).
+/// Every root and the end equal the whole run's. Red: an entry's writes without `touched`.
+#[test]
+fn a_late_create_beside_a_parked_ball_under_a_group_joins_the_ball() {
+    use pe_world::edit::{Actor, Op, Target, Transaction};
+    let tx = |ops: Vec<Op>| Transaction {
+        inline: vec![],
+        actor: Actor::Person,
+        label: None,
+        preconditions: vec![],
+        ops,
+        blobs: vec![],
+    };
+    let run = |masked: bool| {
+        let lane = lanes(true);
+        let (live, mut s, _, balls) = lane_pit(masked, &lane);
+        let b2 = EntryBuilder::on_line(&keys(), 2, LINE);
+        let edit = |f: u64, n: u32, ops: Vec<Op>| {
+            let mut e = b2.clone().next_unsigned(Class::Edit, Frame(f), Bytes::from(tx(ops).encode()));
+            let nonce = keys().nonce(2, n);
+            e.chain = pe_seams::ChainId::new(LINE, keys().key(2), nonce);
+            e.nonce = Some(nonce);
+            b2.sign(e)
+        };
+        let group = edit(1, 7, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }]);
+        let g = &group.entry;
+        let group_id = ObjectId::created(g.line, g.author, g.chain, g.seq, 0);
+        let moved = edit(
+            2,
+            8,
+            vec![Op::Reparent {
+                id: Target::Existing(balls[6]),
+                parent: Target::Existing(group_id),
+                index: None,
+                keep_world: true,
+            }],
+        );
+        s.add(group);
+        s.add(moved);
+        let late = EntryBuilder::on_line(&keys(), 1, LINE).next(
+            Class::Edit,
+            Frame(100),
+            Bytes::from(
+                tx(vec![Op::Create { new: 0, parent: Target::Existing(group_id), index: None, rows: vec![] }]).encode(),
+            ),
+        );
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, lane.late_at, Some(lane.lag), None);
+        s.add(late);
+        let mut present = lane.late_at;
+        while live.reruns().swaps == 0 && present < lane.late_at + 240 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the late create's job swapped in");
+        live.advance(Frame(lane.late_at + 260), &mut s);
+        let end = lane.late_at + 260;
+        (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults())
+    };
+    let (whole, _, faults_off) = run(false);
+    let (masked, reports, faults_on) = run(true);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    println!(
+        "red D: refused {:?} violation {:?} joins {:?} whole_from {:?} end {:?}",
+        r.refused, r.violation, r.joins, r.whole_from, r.end
+    );
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(!r.joins.is_empty(), "ball 6 joined: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// The lane scene with member 2's on-time edits (`on_time`, each `(frame, ops)`, built against the ball ids and the
+/// edits made before it) and member 1's late edit at 100 (`late`), driven past the job's swap. Gives the root near the
+/// end, the masked reports, the faults and, for the late edit and then each on-time edit, whether it wasn't refused.
+type Edits<'a> = &'a dyn Fn(&[ObjectId], &[SignedEntry]) -> Vec<(u64, Vec<pe_world::edit::Op>)>;
+type LateEdit<'a> = &'a dyn Fn(&[ObjectId], &[SignedEntry]) -> Vec<pe_world::edit::Op>;
+type EditsRun = (Option<pe_seams::Hash>, Vec<pe_replica::rerun::MaskReport>, u64, Vec<bool>);
+
+fn lane_edits(masked: bool, on_time: Edits, late: LateEdit) -> EditsRun {
+    use pe_world::edit::{Actor, Op, Transaction};
+    let tx = |ops: Vec<Op>| Transaction {
+        inline: vec![],
+        actor: Actor::Person,
+        label: None,
+        preconditions: vec![],
+        ops,
+        blobs: vec![],
+    };
+    let lane = lanes(true);
+    let (live, mut s, _, balls) = lane_pit(masked, &lane);
+    let b2 = EntryBuilder::on_line(&keys(), 2, LINE);
+    let mut made: Vec<SignedEntry> = Vec::new();
+    // Each built against the ones before it (a Create's id is its entry's).
+    let mut n = 7;
+    while let Some((f, ops)) = on_time(&balls, &made).into_iter().nth(made.len()) {
+        let mut e = b2.clone().next_unsigned(Class::Edit, Frame(f), Bytes::from(tx(ops).encode()));
+        let nonce = keys().nonce(2, n);
+        n += 1;
+        e.chain = pe_seams::ChainId::new(LINE, keys().key(2), nonce);
+        e.nonce = Some(nonce);
+        made.push(b2.sign(e));
+    }
+    let ids: Vec<_> = made.iter().map(|e| e.id()).collect();
+    for e in &made {
+        s.add(e.clone());
+    }
+    let late = EntryBuilder::on_line(&keys(), 1, LINE).next(
+        Class::Edit,
+        Frame(100),
+        Bytes::from(tx(late(&balls, &made)).encode()),
+    );
+    let late_id = late.id();
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, lane.late_at, Some(lane.lag), None);
+    s.add(late);
+    let mut present = lane.late_at;
+    while live.reruns().swaps == 0 && present < lane.late_at + 240 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().swaps, 1, "the late edit's job swapped in");
+    live.advance(Frame(lane.late_at + 260), &mut s);
+    let end = lane.late_at + 260;
+    // Not refused (an outcome this old may be trimmed: none).
+    let applied = |id| !matches!(live.outcome(id), Some((_, pe_seams::Outcome::Refused { .. })));
+    let outcomes = std::iter::once(&late_id).chain(&ids).map(applied).collect();
+    (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults(), outcomes)
+}
+
+/// L4 (b), beside @neon-reviewer's High 1: member 1's late `SetFieldMode` at 100 decouples a `Light` field on resting
+/// ball 6, which the push never reaches (parked). Its record is new in the copy, so what it wrote joins: ball 6, or
+/// ruling E's substitution would put the replaced history's rows (no mode row) into every masked root from 100. An
+/// edit stamps its target's version, so ball 6 is among its writes with or without its table write (the table-write
+/// path itself: tests/peworld.rs, `a_publish_s_feed_row_is_a_write_of_its_object`). Every root and the end equal the
+/// whole run's.
+#[test]
+fn a_late_field_mode_on_a_parked_ball_joins_the_ball() {
+    use pe_world::components::Light;
+    use pe_world::edit::{Op, Target};
+    use pe_world::per_player::{Mode, ModeRow, Selector};
+    let none = |_: &[ObjectId], _: &[SignedEntry]| Vec::new();
+    let late = |balls: &[ObjectId], _: &[SignedEntry]| {
+        let mode = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+        vec![Op::SetFieldMode {
+            id: Target::Existing(balls[6]),
+            component: <Light as pe_sim::Component>::ID,
+            field: 1,
+            mode,
+        }]
+    };
+    let (whole, _, faults_off, applied_off) = lane_edits(false, &none, &late);
+    let (masked, reports, faults_on, applied_on) = lane_edits(true, &none, &late);
+    assert_eq!(applied_off, vec![true], "the late SetFieldMode applies");
+    assert_eq!(applied_on, applied_off);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    println!(
+        "table write: refused {:?} violation {:?} joins {:?} whole_from {:?} end {:?}",
+        r.refused, r.violation, r.joins, r.whole_from, r.end
+    );
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(!r.joins.is_empty(), "ball 6 joined: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), @neon-reviewer's High 2 on the squash: ownership is walked before and after an entry applies. Member 2
+/// makes a bodiless node at the root on time (copy-side: no body owns it). Member 1's late edit at 100 moves it, so it
+/// is dirty. Member 2's on-time `Reparent` at 112 puts it under resting ball 6 (parked) with the same record in both
+/// histories. It crosses into the leaf side, where ruling C's leaves and E's rows come from the replaced history, which
+/// lacks the late move: ball 6 joins at 112. Every root and the end equal the whole run's. Red: owners walked after
+/// apply only.
+#[test]
+fn a_dirty_node_reparented_under_a_parked_ball_joins_the_ball() {
+    use pe_world::edit::{Op, Target};
+    let row = |v: pe_sim::Transform| pe_world::edit::Row {
+        component: <pe_sim::Transform as pe_sim::Component>::ID,
+        instance: 0,
+        bytes: bytemuck::bytes_of(&v).to_vec(),
+    };
+    let node = |made: &[SignedEntry]| {
+        let g = &made[0].entry;
+        ObjectId::created(g.line, g.author, g.chain, g.seq, 0)
+    };
+    let on_time = |balls: &[ObjectId], made: &[SignedEntry]| {
+        let mut v = vec![(1, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }])];
+        if !made.is_empty() {
+            let (id, parent) = (Target::Existing(node(made)), Target::Existing(balls[6]));
+            v.push((112, vec![Op::Reparent { id, parent, index: None, keep_world: false }]));
+        }
+        v
+    };
+    let late = |_: &[ObjectId], made: &[SignedEntry]| {
+        vec![Op::SetRow { id: Target::Existing(node(made)), row: row(pe_sim::Transform::local([0.25, 0.5, 0.75])) }]
+    };
+    let (whole, _, faults_off, applied_off) = lane_edits(false, &on_time, &late);
+    let (masked, reports, faults_on, applied_on) = lane_edits(true, &on_time, &late);
+    assert_eq!(applied_off, vec![true; 3], "the late move, the create and the reparent apply");
+    assert_eq!(applied_on, applied_off);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    println!(
+        "crossing: refused {:?} violation {:?} joins {:?} whole_from {:?} end {:?}",
+        r.refused, r.violation, r.joins, r.whole_from, r.end
+    );
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(!r.joins.is_empty(), "ball 6 joined at the reparent: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), @neon-reviewer's High 2, out from under a parked body: member 2 makes a bodiless node under ball 2 at 1
+/// (drifting, parked: its pose in the copy stays K's). At 104 it moves it under resting ball 6 keeping its world pose,
+/// so the copy derives its local pose from ball 2's stale pose: the same record, on the leaf side both before and
+/// after, so let stand (the leaf side's records come from the replaced history). At 112 it moves it to the root with
+/// its local pose kept: the node leaves the leaf side carrying the copy's stale pose, so ball 6 (its owner before the
+/// apply) joins. Every root and the end equal the whole run's. Red: owners walked after apply only.
+#[test]
+fn a_node_reparented_out_from_under_a_parked_ball_joins_the_ball() {
+    use pe_world::edit::{Op, Target};
+    let node = |made: &[SignedEntry]| {
+        let g = &made[0].entry;
+        ObjectId::created(g.line, g.author, g.chain, g.seq, 0)
+    };
+    let on_time = |balls: &[ObjectId], made: &[SignedEntry]| {
+        let mut v =
+            vec![(1, vec![Op::Create { new: 0, parent: Target::Existing(balls[2]), index: None, rows: vec![] }])];
+        if !made.is_empty() {
+            let id = Target::Existing(node(made));
+            v.push((104, vec![Op::Reparent { id, parent: Target::Existing(balls[6]), index: None, keep_world: true }]));
+            v.push((112, vec![Op::Reparent { id, parent: Target::Root, index: None, keep_world: false }]));
+        }
+        v
+    };
+    let late = |_: &[ObjectId], _: &[SignedEntry]| {
+        vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }]
+    };
+    let (whole, _, faults_off, applied_off) = lane_edits(false, &on_time, &late);
+    let (masked, reports, faults_on, applied_on) = lane_edits(true, &on_time, &late);
+    assert_eq!(applied_off, vec![true; 4], "the late create, the create and both reparents apply");
+    assert_eq!(applied_on, applied_off);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    println!(
+        "out: refused {:?} violation {:?} joins {:?} whole_from {:?} end {:?}",
+        r.refused, r.violation, r.joins, r.whole_from, r.end
+    );
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(!r.joins.is_empty(), "ball 6 joined at the reparent out: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4 (b), @neon-reviewer's High 2, a deleted bodiless object: as the row above to 104 (the node under parked ball 6
+/// with a local pose the copy derived from ball 2's stale pose), then member 2 deletes it at 112. Gone after the apply,
+/// its owner is the one before it: ball 6 joins. Every root and the end equal the whole run's.
+#[test]
+fn a_deleted_node_under_a_parked_ball_joins_the_ball() {
+    use pe_world::edit::{Op, Target};
+    let node = |made: &[SignedEntry]| {
+        let g = &made[0].entry;
+        ObjectId::created(g.line, g.author, g.chain, g.seq, 0)
+    };
+    let on_time = |balls: &[ObjectId], made: &[SignedEntry]| {
+        let mut v =
+            vec![(1, vec![Op::Create { new: 0, parent: Target::Existing(balls[2]), index: None, rows: vec![] }])];
+        if !made.is_empty() {
+            let id = Target::Existing(node(made));
+            v.push((104, vec![Op::Reparent { id, parent: Target::Existing(balls[6]), index: None, keep_world: true }]));
+            v.push((112, vec![Op::Delete { id }]));
+        }
+        v
+    };
+    let late = |_: &[ObjectId], _: &[SignedEntry]| {
+        vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }]
+    };
+    let (whole, _, faults_off, applied_off) = lane_edits(false, &on_time, &late);
+    let (masked, reports, faults_on, applied_on) = lane_edits(true, &on_time, &late);
+    assert_eq!(applied_off, vec![true; 4], "the late create, the create, the reparent and the delete apply");
+    assert_eq!(applied_on, applied_off);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    println!(
+        "deleted: refused {:?} violation {:?} joins {:?} whole_from {:?} end {:?}",
+        r.refused, r.violation, r.joins, r.whole_from, r.end
+    );
+    assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
+    assert!(!r.joins.is_empty(), "ball 6 joined at the delete: {r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// Ruling E's size (a measurement, not a check): the live root log's object-keyed table rows per cut in the plane
+/// scene at its busiest. All four members move their hands, three walk, one stands on a heavy platform, and member 0
+/// has a box in reach. Prints rows and bytes per cut.
+#[test]
+#[ignore = "a measurement: run on purpose"]
+fn ruling_e_s_cut_record_rows_in_the_busy_plane_scene() {
+    let (live, mut s, _late, _) = plane_pit(true, &[0, 1, 2, 3], None, Some(3), &[0, 1, 2], Some(0));
+    let sink = Arc::new(std::sync::Mutex::new(pe_replica::l4log::L4LogReport::default()));
+    let logs = pe_replica::l4log::L4Logs { couplings: true, moves: false, rows: false };
+    let mut live = live.with_l4_logs(logs, sink.clone());
+    for f in (2..=480).step_by(2) {
+        live.advance(Frame(f), &mut s);
+    }
+    let r = sink.lock().unwrap().clone();
+    let n = r.root_rows.len().max(1);
+    let mean = |v: &[u32]| v.iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
+    println!(
+        "cuts {} rows/cut mean {:.1} max {} bytes/cut mean {:.0} max {} us mean {:.1} max {:.1}",
+        r.root_rows.len(),
+        mean(&r.root_rows),
+        r.root_rows.iter().max().unwrap_or(&0),
+        mean(&r.root_rows_bytes),
+        r.root_rows_bytes.iter().max().unwrap_or(&0),
+        mean(&r.root_rows_ns) / 1e3,
+        f64::from(*r.root_rows_ns.iter().max().unwrap_or(&0)) / 1e3
+    );
 }

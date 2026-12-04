@@ -431,6 +431,40 @@ pub trait WorldModel: Send {
     fn declared_touches(&self, _entry: &SignedEntry) -> Vec<ObjectId> {
         Vec::new()
     }
+    /// The objects whose world pose composes with one of `bodies`' (re-solve step 4, L4's nesting closure): every
+    /// ancestor of each (its pose is read wherever the body's world pose is: the write-back converting the body's
+    /// pose into its local transform, an entry placing or measuring it) and every descendant (whose local transform
+    /// and world pose follow the body's). In any order, `bodies` themselves left out. A masked chase joins each of
+    /// these it doesn't reach, every step, so no reached body's pose is composed with a parked one's K-era pose.
+    /// Optional; a model that doesn't say (`None`, the default) runs every re-run job whole.
+    fn nesting_of(&self, _bodies: &[ObjectId]) -> Option<Vec<ObjectId>> {
+        None
+    }
+    /// `id` and its ancestors, nearest first (L4 (b)'s ruling C): a masked chase walks every object it tests to its
+    /// owner, the first of these the physics has a body for, so a bodiless hand under a parked player body is
+    /// leaf-side. Empty for an object that is gone.
+    fn ancestry(&self, _id: ObjectId) -> Vec<ObjectId> {
+        Vec::new()
+    }
+    /// Whether [`Self::ancestry`] answers (L4 (b)): a masked chase needs it, so without it a job runs whole.
+    fn reports_owners(&self) -> bool {
+        false
+    }
+    /// L4 (b): record what the next [`Self::apply`] reads (the model's read set), until [`Self::end_reads`]. False,
+    /// the default, when the model can't: a masked chase then can't tell an entry's stale reads, and its job runs
+    /// whole.
+    fn begin_reads(&mut self) -> bool {
+        false
+    }
+    /// Whether [`Self::begin_reads`] records (L4 (b)): a masked chase needs it, so without it a job runs whole.
+    fn reports_reads(&self) -> bool {
+        false
+    }
+    /// The reads recorded since [`Self::begin_reads`] ([`EntryReads`]); recording ends. `None`, the default, when
+    /// nothing was recorded.
+    fn end_reads(&mut self) -> Option<EntryReads> {
+        None
+    }
     /// Whether [`Effects::written`] lists every object an applied entry wrote (re-solve step 4, L4). Optional; a model
     /// that doesn't (the default) runs every re-run job whole.
     fn reports_writes(&self) -> bool {
@@ -611,10 +645,11 @@ pub trait WorldModel: Send {
     fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
         None
     }
-    /// [`Self::root`] with `leaves`' objects' leaf hashes given (`None`: absent), in id order: a masked job's root,
-    /// whose unreached objects' leaves are the replaced history's (L4). Optional; `None` (the default) runs every
-    /// re-run job whole.
-    fn root_with(&self, _leaves: &[(ObjectId, Option<Hash>)]) -> Option<Hash> {
+    /// [`Self::root`] with `leaves`' objects' leaf hashes given (`None`: absent), in id order, and `rows`' table rows
+    /// given (`None`: absent; every other row this state's): a masked job's root, whose unreached objects' leaves and
+    /// object-keyed table rows are the replaced history's (L4, and L4 (b)'s ruling E). Optional; `None` (the default)
+    /// runs every re-run job whole.
+    fn root_with(&self, _leaves: &[(ObjectId, Option<Hash>)], _rows: &[TableRowRec]) -> Option<Hash> {
         None
     }
     /// Every object's leaf hash in `saved`, in id order (L4: a masked job compares its base's with the live history's
@@ -627,6 +662,40 @@ pub trait WorldModel: Send {
     /// default, or a refusal) and nothing changed.
     fn copy_objects_from(&mut self, _from: &Self::Saved, _ids: &[ObjectId]) -> bool {
         false
+    }
+    /// The table rows keyed by `ids` become `from`'s (L4 (b), ruling E: a table row keyed by a leaf-side object is
+    /// that object's state, taken with its record at the handover and at a join's refresh). False, the default, and
+    /// nothing changed: a model without it runs masked jobs whole.
+    fn copy_table_rows_from(&mut self, _from: &Self::Saved, _ids: &[ObjectId]) -> bool {
+        false
+    }
+    /// L4 (b), ruling E: a cut's take of the object-keyed table rows, at cut `at`: the rows that differ from the
+    /// state's cut base (the take before it in this state's history), and that base, named by its frame and take id;
+    /// the rows now become the base. The root log's record carries them. `None`, the default: the model can't say,
+    /// and a masked job that needs the record runs whole.
+    fn take_cut_rows(&mut self, _at: Frame) -> Option<CutRowsRec> {
+        None
+    }
+    /// `saved`'s cut base (its last take), with every object-keyed row in it: a masked job's seed, read on the live
+    /// history's world at K. `None`: no take yet, or the model can't say.
+    fn cut_base_rows_of(_saved: &Self::Saved) -> Option<BaseRowsRec> {
+        None
+    }
+    /// Every object-keyed table row of `saved`, in table and key order (a full listing). `None`, the default: the
+    /// model can't say.
+    fn object_rows_of(_saved: &Self::Saved) -> Option<Vec<TableRowRec>> {
+        None
+    }
+    /// Every object, in id order (L4 (b): a masked copy lists its leaf-side objects at each cut). Empty, the default.
+    fn object_ids(&self) -> Vec<ObjectId> {
+        Vec::new()
+    }
+    /// [`Self::object_ids`] and [`Self::ancestry`] of a saved world (the handover's P0 world, walked in its own tree).
+    fn objects_in(_saved: &Self::Saved) -> Vec<ObjectId> {
+        Vec::new()
+    }
+    fn ancestry_in(_saved: &Self::Saved, _id: ObjectId) -> Vec<ObjectId> {
+        Vec::new()
     }
     fn save(&self) -> Self::Saved;
     fn restore(&mut self, saved: &Self::Saved);
@@ -642,4 +711,81 @@ pub trait WorldModel: Send {
     /// `absent` removes, without the physics image (`NeedsPhysicsImage`): either changes the physics. It refuses an
     /// image whose `global` is not the cut's `physics_global` record (`PhysicsCheck`; @world-model).
     fn import(&self, saved: &Self::Saved, import: &pe_seams::CutImport) -> Result<Self::Saved, ImportError>;
+}
+
+/// What one applied entry read (re-solve step 4, L4 (b); [`WorldModel::end_reads`]), for a masked chase: in its copy, a
+/// leaf-sourced (parked) object's physics-written records are the replaced history's at K, so an entry that read one
+/// may come out otherwise than in the new history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryReads {
+    /// The objects one of whose records it read that are not on the model's list of records only entries write (any
+    /// record a physics step or a frame's end writes or derives, and any the model doesn't know: fail-closed), in id
+    /// order.
+    pub stale: Vec<ObjectId>,
+    /// Every object any record it read is keyed by, in id order.
+    pub keyed: Vec<ObjectId>,
+    /// The records keyed by no object it read.
+    pub tables: Vec<TableRead>,
+    /// The objects whose records it wrote itself, in id order, not the subtrees that move with them (whose records
+    /// don't change), with the bodies its pushes, throws and grabs act on. `None` when the model can't say (a
+    /// protocol entry): the exemption test then fails.
+    pub wrote: Option<Vec<ObjectId>>,
+}
+
+/// A record keyed by no object that an entry read ([`EntryReads::tables`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TableRead {
+    /// A member's role (the governance table's row).
+    Member(pe_seams::MemberKey),
+    /// A member's push window.
+    Push(pe_seams::MemberKey),
+    /// Any other: a module, a whole component's field mode, a registered component.
+    Other,
+}
+
+/// A table row keyed by an object (re-solve step 4, L4 (b), ruling E), as a root's table hash consumes it: the table,
+/// the row's full key and value bytes (`None`: the row is gone), and the object its key names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableRowRec {
+    pub object: ObjectId,
+    pub table: u8,
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+}
+
+impl TableRowRec {
+    /// Its charged size in bytes.
+    pub fn bytes(&self) -> usize {
+        16 + 1 + 16 + self.key.len() + self.value.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// What a cut's table rows ([`TableRowRec`]) are a delta from (L4 (b), ruling E).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsBaseRec {
+    /// Nothing: the rows are every object-keyed row (a fresh or imported state's first take, or a listing).
+    Full,
+    /// The take `take` at cut `frame`. A frame alone doesn't name a take: a rollback takes at the same cut frames
+    /// again, with other state (@fable-reviewer).
+    Since { frame: Frame, take: u64 },
+    /// The model gave no rows: a job reading this record runs whole.
+    Unknown,
+}
+
+/// A cut's take ([`WorldModel::take_cut_rows`]): its id, its base, and the rows that differ from the base (a removed
+/// row as `None`), in table and key order. A record the replica makes itself (a masked copy's, a job's derived owed
+/// cut) is no take (`take` `None`), so nothing names it as a base (@fable-reviewer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutRowsRec {
+    pub take: Option<u64>,
+    pub base: RowsBaseRec,
+    pub rows: Vec<TableRowRec>,
+}
+
+/// A state's cut base ([`WorldModel::cut_base_rows_of`]): the take's frame and id, and every object-keyed row in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseRowsRec {
+    pub frame: Frame,
+    pub take: u64,
+    pub rows: Vec<TableRowRec>,
 }

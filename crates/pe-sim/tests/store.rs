@@ -113,6 +113,54 @@ fn hierarchy_order_cycles_and_destroy() {
 }
 
 #[test]
+fn node_log_lists_every_record_a_hierarchy_op_writes() {
+    // L4 (b): a reparent, a destroy or a create rewrites its neighbours' links, which are part of their records, so
+    // the log lists them; an object the op leaves alone isn't listed.
+    let mut s = new_store();
+    let [p, q, a, b, c, x] = [0; 6].map(|_| s.mk(1));
+    for o in [a, b, c] {
+        s.set_parent(o, Some(p), None).unwrap();
+    }
+    s.set_parent(x, Some(b), None).unwrap();
+    assert!(s.take_node_log().is_empty(), "off by default");
+
+    s.begin_node_log();
+    s.set_parent(b, Some(q), None).unwrap();
+    let mut want = vec![b, a, c, p, q];
+    want.sort();
+    assert_eq!(s.take_node_log(), want, "the moved object, both neighbours, old and new parent; not its child x");
+    s.set_parent(b, Some(p), Some(1)).unwrap();
+    assert!(s.take_node_log().is_empty(), "taking the log stops it");
+
+    s.begin_node_log();
+    s.destroy(c).unwrap();
+    let mut want = vec![b, p];
+    want.sort();
+    assert_eq!(s.take_node_log(), want, "a destroy lists its neighbour and parent, not the destroyed");
+
+    s.begin_node_log();
+    let n = s.mk(1);
+    s.set_parent(n, Some(p), Some(0)).unwrap();
+    let mut want = vec![n, a, p];
+    want.sort();
+    assert_eq!(s.take_node_log(), want, "a create under a parent lists the new object, its next sibling, the parent");
+
+    s.begin_node_log();
+    let record = Node { version_op: 7, ..s.node(x) };
+    assert!(s.set_node_record(x, &record));
+    assert_eq!(s.take_node_log(), vec![x], "a record field set");
+
+    // A clone made while the log is on keeps logging (pe-world's work copy).
+    s.begin_node_log();
+    let mut w = s.clone();
+    w.set_parent(x, None, None).unwrap();
+    let mut want = vec![x, b];
+    want.sort();
+    assert_eq!(w.take_node_log(), want);
+    assert!(s.take_node_log().is_empty(), "the original's log saw nothing");
+}
+
+#[test]
 fn world_transforms_compose() {
     let mut s = new_store();
     let [root, mid, leaf, plain, under] = [0; 5].map(|_| s.mk(1));

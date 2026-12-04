@@ -95,6 +95,8 @@ pub struct PeWorld {
     /// far. Set by [`Self::begin_recorded`] and taken by [`Self::end_recorded`]; recording stops before the apply's
     /// effects are derived, so only the entry's own reads are in it. Not state.
     recorded: Option<Vec<pe_world::Read>>,
+    /// L4 (b): the objects the last applied entry wrote itself ([`crate::world::EntryReads::wrote`]).
+    wrote: Option<Vec<ObjectId>>,
     /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state.
     cut_leaves: Option<Vec<(ObjectId, Option<Hash>)>>,
 }
@@ -146,7 +148,7 @@ struct Prediction {
 impl PeWorld {
     pub fn new(world: World, domain: DomainId) -> PeWorld {
         let shapes = BlobShapes::default();
-        PeWorld { world, domain, predict: Predict::default(), shapes, recorded: None, cut_leaves: None }
+        PeWorld { world, domain, predict: Predict::default(), shapes, recorded: None, wrote: None, cut_leaves: None }
     }
 
     pub fn world(&self) -> &World {
@@ -207,9 +209,11 @@ impl PeWorld {
                 let footprint = Footprint {
                     removed: report.hands.into_iter().chain(report.bodies).collect(),
                     reparented: report.moved.into_iter().map(|id| (id, true)).collect(),
+                    touched: report.touched,
                     ..Footprint::default()
                 };
-                (applied(), effects(&before, &self.world, &footprint, &self.shapes))
+                let tables = table_writes(&before, &self.world);
+                (applied(), effects(&before, &self.world, &footprint, &tables, &self.shapes))
             }
             // A key with no permission bits: S3 admits no such author, and pe-world changed nothing.
             Err(_) => (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default()),
@@ -218,6 +222,7 @@ impl PeWorld {
 
     /// Stage 1 for one entry, by its class (module doc).
     fn apply_entry(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
+        self.wrote = None;
         match entry.entry.class {
             class @ (Class::Edit | Class::Input) => {
                 let before = self.world.clone();
@@ -227,10 +232,18 @@ impl PeWorld {
                     self.world.apply_input(frame, entry)
                 };
                 self.pause_recording();
+                let tables = match outcome {
+                    Outcome::Applied { .. } => table_writes(&before, &self.world),
+                    _ => Vec::new(),
+                };
                 let effects = match outcome {
-                    Outcome::Applied { .. } => effects(&before, &self.world, &footprint, &self.shapes),
+                    Outcome::Applied { .. } => effects(&before, &self.world, &footprint, &tables, &self.shapes),
                     _ => Effects::default(),
                 };
+                self.wrote = Some(match outcome {
+                    Outcome::Applied { .. } => wrote(&footprint, &tables),
+                    _ => Vec::new(),
+                });
                 (outcome, effects)
             }
             Class::Protocol if pe_seams::is_leave(entry) => self.leave(entry),
@@ -396,6 +409,17 @@ fn applied() -> Outcome {
     Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes: Vec::new(), inverse: None }
 }
 
+/// pe-world's object-keyed table rows as the replica's records, each with the object its key names. `None` if a row
+/// names none (pe-world lists only rows of tables keyed by an object, so that would be a model error).
+fn row_recs(rows: Vec<pe_world::tree::TableRow>) -> Option<Vec<crate::world::TableRowRec>> {
+    (rows.into_iter())
+        .map(|r| {
+            let object = pe_world::tree::row_object(r.table, &r.key)?;
+            Some(crate::world::TableRowRec { object, table: r.table, key: r.key, value: r.value })
+        })
+        .collect()
+}
+
 impl WorldModel for PeWorld {
     type Saved = World;
 
@@ -417,6 +441,87 @@ impl WorldModel for PeWorld {
 
     fn reports_writes(&self) -> bool {
         true
+    }
+
+    fn begin_reads(&mut self) -> bool {
+        self.begin_recorded();
+        true
+    }
+
+    fn reports_reads(&self) -> bool {
+        true
+    }
+
+    fn ancestry(&self, id: ObjectId) -> Vec<ObjectId> {
+        ancestry(&self.world, id)
+    }
+
+    fn reports_owners(&self) -> bool {
+        true
+    }
+
+    fn end_reads(&mut self) -> Option<crate::world::EntryReads> {
+        use pe_world::Read;
+        use pe_world::components::ids;
+        // Records only entries write (@world-model's review of L4 (b)): Body, Shape, Name, Folder and Protection
+        // (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key),
+        // Appearance and Light (script-writable: on this list only because a scripted copy goes whole, so they leave
+        // it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
+        // end from its pack, and a pack is dropped when its pose can't be placed against the (possibly stale) parent.
+        // Packs: a hand's (0), a body hand's (1) and a move (2); not a ground (3, `write_grounds`). Everything else,
+        // `Transform`, `BodyState`, `Player` and any component added later, is stale-capable (fail-closed).
+        const ENTRY_ONLY: [pe_sim::ComponentId; 8] = [
+            pe_sim::ComponentId::NODE,
+            ids::NAME,
+            ids::SHAPE,
+            ids::BODY,
+            ids::APPEARANCE,
+            ids::LIGHT,
+            ids::PROTECTION,
+            ids::FOLDER,
+        ];
+        self.recorded.as_ref()?;
+        let reads = self.end_recorded();
+        let mut out = crate::world::EntryReads::default();
+        for r in &reads {
+            match *r {
+                Read::Row(o, c) if !ENTRY_ONLY.contains(&c) => out.stale.push(o),
+                Read::Pack(o, key) if key > 2 => out.stale.push(o),
+                _ => {}
+            }
+            match (r, r.object()) {
+                (_, Some(o)) => out.keyed.push(o),
+                (Read::Member(m), None) => out.tables.push(crate::world::TableRead::Member(*m)),
+                (Read::Push(m), None) => out.tables.push(crate::world::TableRead::Push(*m)),
+                (_, None) => out.tables.push(crate::world::TableRead::Other),
+            }
+        }
+        for v in [&mut out.stale, &mut out.keyed] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        out.tables.sort_unstable();
+        out.tables.dedup();
+        out.wrote = self.wrote.take();
+        Some(out)
+    }
+
+    fn nesting_of(&self, bodies: &[ObjectId]) -> Option<Vec<ObjectId>> {
+        let store = self.world.store();
+        let mut kin = BTreeSet::new();
+        for &b in bodies {
+            let mut at = b;
+            for _ in 0..=pe_world::DEPTH_LIMIT_MAX {
+                let Some(p) = store.parent(at) else { break };
+                kin.insert(p);
+                at = p;
+            }
+            kin.extend(subtree(&self.world, b).into_iter().skip(1));
+        }
+        for b in bodies {
+            kin.remove(b);
+        }
+        Some(kin.into_iter().collect())
     }
 
     fn declared_touches(&self, entry: &SignedEntry) -> Vec<ObjectId> {
@@ -576,7 +681,9 @@ impl WorldModel for PeWorld {
                 footprint.removed.push(o);
             }
         }
-        let effects = effects(&before, &self.world, &footprint, &self.shapes);
+        // A stage's table-row writes too (@neon-reviewer's High 1), as an entry's.
+        let tables = table_writes(&before, &self.world);
+        let effects = effects(&before, &self.world, &footprint, &tables, &self.shapes);
         let (now, then) = (self.world.store(), before.store());
         let events = (out.events.into_iter())
             .map(|e| {
@@ -780,8 +887,11 @@ impl WorldModel for PeWorld {
         self.cut_leaves.take()
     }
 
-    fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)]) -> Option<Hash> {
-        Some(self.world.root_hash_with(self.domain, leaves))
+    fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[crate::world::TableRowRec]) -> Option<Hash> {
+        let rows: Vec<pe_world::tree::TableRow> = (rows.iter())
+            .map(|r| pe_world::tree::TableRow { table: r.table, key: r.key.clone(), value: r.value.clone() })
+            .collect();
+        Some(self.world.root_hash_with_rows(self.domain, leaves, &rows))
     }
 
     fn leaves_of(saved: &World) -> Option<Vec<(ObjectId, Hash)>> {
@@ -790,6 +900,40 @@ impl WorldModel for PeWorld {
 
     fn copy_objects_from(&mut self, from: &World, ids: &[ObjectId]) -> bool {
         self.world.copy_objects_from(from, ids).is_ok()
+    }
+
+    fn copy_table_rows_from(&mut self, from: &World, ids: &[ObjectId]) -> bool {
+        self.world.copy_table_rows_from(from, ids).is_ok()
+    }
+
+    fn take_cut_rows(&mut self, at: Frame) -> Option<crate::world::CutRowsRec> {
+        let t = self.world.take_cut_rows(at);
+        let base = match t.base {
+            pe_world::tree::RowsBase::Full => crate::world::RowsBaseRec::Full,
+            pe_world::tree::RowsBase::Since { frame, take } => crate::world::RowsBaseRec::Since { frame, take },
+        };
+        Some(crate::world::CutRowsRec { take: Some(t.take), base, rows: row_recs(t.rows)? })
+    }
+
+    fn cut_base_rows_of(saved: &World) -> Option<crate::world::BaseRowsRec> {
+        let b = saved.cut_base_rows()?;
+        Some(crate::world::BaseRowsRec { frame: b.frame, take: b.take, rows: row_recs(b.rows)? })
+    }
+
+    fn object_rows_of(saved: &World) -> Option<Vec<crate::world::TableRowRec>> {
+        row_recs(saved.object_rows())
+    }
+
+    fn object_ids(&self) -> Vec<ObjectId> {
+        self.world.store().objects().to_vec()
+    }
+
+    fn objects_in(saved: &World) -> Vec<ObjectId> {
+        saved.store().objects().to_vec()
+    }
+
+    fn ancestry_in(saved: &World, id: ObjectId) -> Vec<ObjectId> {
+        ancestry(saved, id)
     }
 
     fn root(&self) -> Hash {
@@ -1082,10 +1226,44 @@ fn blob_part(
     }
 }
 
+/// The objects whose object-keyed table rows (claims, cooldowns, field modes, feeds, ...) an applied entry changed,
+/// in id order (@neon-reviewer's High 1 on L4 (b)): such a row is a write of its object as much as a component row
+/// is, since ruling E's masked roots take a leaf-side object's rows from the replaced history. A removed row counts;
+/// a same-value rewrite changes no root and drops out. Per entry: `before` is the world before this entry applied.
+fn table_writes(before: &World, after: &World) -> Vec<ObjectId> {
+    let rows = after.object_rows_changed_since(before);
+    let mut w: Vec<ObjectId> = rows.iter().filter_map(|r| pe_world::tree::row_object(r.table, &r.key)).collect();
+    w.sort_unstable();
+    w.dedup();
+    w
+}
+
+/// The objects an applied entry wrote itself (L4 (b)'s exemption test): created, removed, the rows its ops wrote,
+/// reparented, its hands and player bodies, a stage's velocities and placements, the bodies its pushes, throws and
+/// grabs act on, and the objects whose table rows it changed (`tables`, [`table_writes`]); not the subtrees that move
+/// with them, whose records stay as they were. In id order.
+fn wrote(footprint: &Footprint, tables: &[ObjectId]) -> Vec<ObjectId> {
+    let mut w: Vec<ObjectId> = (footprint.created.iter().chain(&footprint.removed).copied())
+        .chain(footprint.rows.iter().map(|r| r.0))
+        .chain(footprint.reparented.iter().map(|r| r.0))
+        .chain(footprint.hands.iter().chain(&footprint.players).chain(&footprint.placed).copied())
+        .chain(footprint.velocities.iter().map(|v| v.object))
+        .chain(footprint.pushes.iter().map(|p| p.object))
+        .chain(footprint.throws.iter().map(|t| t.object))
+        .chain(footprint.grabs.iter().copied())
+        .chain(footprint.regrouped.iter().copied())
+        .chain(footprint.touched.iter().copied())
+        .chain(tables.iter().copied())
+        .collect();
+    w.sort_unstable();
+    w.dedup();
+    w
+}
+
 // ---- effects --------------------------------------------------------------------------------------------------------
 
 /// An applied entry's physics effects, from the bodies it affected (module doc), in id order.
-fn effects(before: &World, after: &World, footprint: &Footprint, shapes: &BlobShapes) -> Effects {
+fn effects(before: &World, after: &World, footprint: &Footprint, tables: &[ObjectId], shapes: &BlobShapes) -> Effects {
     let mut touched: BTreeSet<ObjectId> = BTreeSet::new();
     let mut moved: Vec<ObjectId> = Vec::new();
     touched.extend(&footprint.created);
@@ -1157,6 +1335,10 @@ fn effects(before: &World, after: &World, footprint: &Footprint, shapes: &BlobSh
     // bodies (each a `BodyState` or `Player` write the physics then makes).
     let mut written = touched;
     written.extend(&footprint.players);
+    // L4 (b): records a hierarchy op rewrote beyond its rows (parents' versions, siblings' and parents' links).
+    written.extend(&footprint.touched);
+    // L4 (b), @neon-reviewer's High 1: the objects whose table rows it changed.
+    written.extend(tables);
     written.extend(footprint.velocities.iter().map(|v| v.object));
     written.extend(&footprint.placed);
     let written = written.into_iter().collect();
@@ -1177,6 +1359,18 @@ fn owner(world: &World, id: ObjectId) -> Option<ObjectId> {
         at = store.parent(at)?;
     }
     None
+}
+
+/// `id` and its ancestors, nearest first (L4 (b)'s owner walk); empty for an object `world` lacks.
+fn ancestry(world: &World, id: ObjectId) -> Vec<ObjectId> {
+    let store = world.store();
+    let mut out = Vec::new();
+    let mut at = Some(id).filter(|&id| store.exists(id));
+    while let Some(x) = at.filter(|_| out.len() <= pe_world::DEPTH_LIMIT_MAX as usize) {
+        out.push(x);
+        at = store.parent(x);
+    }
+    out
 }
 
 /// `top` and every descendant of it.
