@@ -180,6 +180,9 @@ pub struct GateReport {
     /// The most frames any of the run's replicas re-stepped and stepped in one `advance` call: at most
     /// [`STEP_BUDGET`]'s, so no call holds more than that many frames' keyframes at once.
     pub max_call_frames: u64,
+    /// Under [`Pace::Lead`], the chase rounds that handed A its step before the merge reached A's frame: 0 when each
+    /// round catches up as it should, however far ahead A is.
+    pub lead_short_rounds: u64,
     pub replay_wall: Duration,
     /// From the package's arrival to the merged state reaching A's frame, if it did within the bound; and the frames
     /// it stepped past `F_M` meanwhile.
@@ -468,6 +471,7 @@ pub fn run(g: &Gate) -> Option<GateReport> {
             let (resim, _, mut most) = step_to(&mut m_rep, f_m, &mut m_src);
             let replay_wall = started.elapsed();
             let mut converged = None;
+            let mut short = 0;
             loop {
                 let target = a_frame.load(Ordering::SeqCst);
                 if m_rep.frame().0 >= target {
@@ -485,6 +489,7 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                     // calls of the budget as that takes: one call stops a gap over a second short (@neon-reviewer).
                     let (_, _, m) = step_to(&mut m_rep, target, &mut m_src);
                     most = most.max(m);
+                    short += u64::from(m_rep.frame().0 < target);
                     // Hand A its step, and wait for it (or for the bound).
                     rounds.fetch_add(1, Ordering::SeqCst);
                     let at = m_rep.frame().0;
@@ -500,7 +505,7 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                 }
             }
             done.store(true, Ordering::SeqCst);
-            (resim, replay_wall, converged, m_rep.frame().0.saturating_sub(f_m), most)
+            (resim, replay_wall, converged, m_rep.frame().0.saturating_sub(f_m), most, short)
         });
         let frame = Duration::from_nanos(SEC / u64::from(HZ));
         let (live, paced, cap) = (g.live, g.pace == Pace::RealTime, g.chase_frames);
@@ -561,13 +566,15 @@ pub fn run(g: &Gate) -> Option<GateReport> {
             (Ticks::of(alone), Ticks::of(during))
         });
         let (a_alone, a_during) = live.ok()?.join().ok()?;
-        let (replay_frames, replay_wall, converged, chase_frames, merge_most) = merge.ok()?.join().ok()?;
+        let (replay_frames, replay_wall, converged, chase_frames, merge_most, lead_short_rounds) =
+            merge.ok()?.join().ok()?;
         Some(GateReport {
             gate: g.clone(),
             a_entries,
             b_entries,
             replay_frames,
             max_call_frames: set_up_most.max(merge_most),
+            lead_short_rounds,
             replay_wall,
             converged,
             chase_frames,

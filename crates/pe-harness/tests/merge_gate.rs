@@ -61,6 +61,8 @@ fn a_chase_against_a_loop_that_always_leads_never_converges() {
     // the round before, until A's bound, `chase_frames` steps in.
     assert_eq!(r.chase_frames, g.live + g.chase_frames - 1, "{r:?}");
     assert_eq!(r.a_alone.n as u64, g.live, "{r:?}");
+    // Every round reached A's frame before A stepped, the first one too, in more than one call.
+    assert_eq!(r.lead_short_rounds, 0, "{r:?}");
     assert_eq!(r.a_during.n as u64, g.chase_frames, "{r:?}");
 }
 
