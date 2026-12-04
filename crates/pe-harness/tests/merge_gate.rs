@@ -2,7 +2,7 @@
 //! harness keeps compiling and computing; the trial measures, and runs alone, in release, at normal priority, by the
 //! coordinator's clean-run procedure for figures.
 
-use pe_harness::gate::{self, Gate};
+use pe_harness::gate::{self, Gate, Pace};
 use std::time::Duration;
 
 #[test]
@@ -14,7 +14,7 @@ fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
         span: 60,
         every: 100 * 1_000_000,
         live: 12,
-        paced: true,
+        pace: Pace::RealTime,
         chase_frames: 600,
     };
     let r = gate::run(&g).expect("a gate run");
@@ -31,10 +31,9 @@ fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
 }
 
 #[test]
-#[ignore = "a timing control: run alone, release, by the clean-run procedure (a loaded machine slows the unpaced A until the merge catches it)"]
-fn a_chase_against_a_flat_out_loop_never_converges() {
-    // The chase's own control: an unpaced A steps as fast as the merge does, so the merged state never reaches it,
-    // and the run says so at its bound instead of hanging.
+fn a_chase_against_a_loop_that_always_leads_never_converges() {
+    // The chase's own control: an A that steps one frame after each of the merge's chase rounds always leads, so the
+    // merged state never reaches it, and the run says so at its bound instead of hanging. No clock decides it.
     let g = Gate {
         seed: 5,
         balls: 12,
@@ -42,12 +41,17 @@ fn a_chase_against_a_flat_out_loop_never_converges() {
         span: 60,
         every: 100 * 1_000_000,
         live: 12,
-        paced: false,
+        pace: Pace::Lead,
         chase_frames: 240,
     };
     let r = gate::run(&g).expect("a gate run");
     println!("{}", r.line());
     assert!(r.converged.is_none(), "{r:?}");
+    // The first round catches the merge up to A's `live` frames alone; each later one to the frame A stepped after
+    // the round before, until A's bound, `chase_frames` steps in.
+    assert_eq!(r.chase_frames, g.live + g.chase_frames - 1, "{r:?}");
+    assert_eq!(r.a_alone.n as u64, g.live, "{r:?}");
+    assert_eq!(r.a_during.n as u64, g.chase_frames, "{r:?}");
 }
 
 #[test]
@@ -60,12 +64,19 @@ fn a_tiny_lagging_voter_measures_two_simulations() {
     assert!(v.one > Duration::ZERO && v.two > Duration::ZERO, "both runs are timed: {v:?}");
 }
 
-/// The gate's figures. `PE_GATE_BALLS` (default "200,500"), `PE_GATE_SPANS` (seconds, default "3,10,60,120") and
-/// `PE_GATE_SEED` (default 7) set the runs; `PE_GATE_VOTER_SECS` (default 20) sets the lagging-voter run.
+/// The gate's figures. It runs only with `PE_MERGE_GATE_TRIAL=1`, so `--include-ignored` skips it: the merge_gate
+/// binary under `--include-ignored` peaked at about 20 GB of private memory and starved the PC [V, 2026-12-04], and
+/// this is its only large row [I; the cause isn't known yet]. `PE_GATE_BALLS` (default "200,500"), `PE_GATE_SPANS` (seconds,
+/// default "3,10,60,120") and `PE_GATE_SEED` (default 7) set the runs; `PE_GATE_VOTER_SECS` (default 20) sets the
+/// lagging-voter run.
 #[test]
-#[ignore = "a timing trial: run alone, release, normal priority, by the clean-run procedure"]
+#[ignore = "a timing trial: run alone, release, normal priority, by the clean-run procedure, with PE_MERGE_GATE_TRIAL=1"]
 fn merge_cost_gate() {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    if var("PE_MERGE_GATE_TRIAL").as_deref() != Some("1") {
+        println!("merge_cost_gate: skipped (set PE_MERGE_GATE_TRIAL=1 to run the trial; it needs several GB of memory)");
+        return;
+    }
     let list = |k: &str, d: &str| -> Vec<u64> {
         var(k).unwrap_or_else(|| d.into()).split(',').filter_map(|x| x.trim().parse().ok()).collect()
     };

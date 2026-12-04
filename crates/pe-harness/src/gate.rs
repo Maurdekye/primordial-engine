@@ -72,10 +72,22 @@ pub struct Gate {
     pub every: Nanos,
     /// How many frames A's live loop runs before the replay starts (the control), and at least while it runs.
     pub live: u64,
-    /// Pace A's live loop to real time, as a member's frame loop is. Off, it steps flat out, and the chase can't end.
-    pub paced: bool,
+    /// How A's live loop keeps time.
+    pub pace: Pace,
     /// The chase gives up after this many frames of A's loop past the replay's start.
     pub chase_frames: u64,
+}
+
+/// How A's live loop keeps time ([`Gate::pace`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Paced to real time, as a member's frame loop is: the measured run.
+    RealTime,
+    /// The chase's control, without a clock: after its `live` frames alone, A steps exactly one frame after each of
+    /// the merge's chase rounds, so it always leads, and the run ends at its bound, `chase_frames` rounds in, as it
+    /// does when a merge can't catch up. (A flat-out A raced the merge on wall time instead, and a loaded machine
+    /// slowed it until the merge caught it: the control flaked, converging once in 155 frames.)
+    Lead,
 }
 
 impl Gate {
@@ -91,7 +103,7 @@ impl Gate {
             span: span_s * hz,
             every: 125 * MS,
             live: 2 * hz,
-            paced: true,
+            pace: Pace::RealTime,
             chase_frames: 600 * hz,
         }
     }
@@ -401,8 +413,8 @@ pub fn run(g: &Gate) -> Option<GateReport> {
     let package: Vec<SignedEntry> = acts.of(1, base, f_m).cloned().collect();
     let (a_entries, b_entries) = (acts.of(0, base, f_m).count(), package.len());
     let (go, done, a_stopped) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
-    let a_frame = AtomicU64::new(0);
-    let (go, done, a_stopped, a_frame) = (&go, &done, &a_stopped, &a_frame);
+    let (a_frame, rounds) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (go, done, a_stopped, a_frame, rounds) = (&go, &done, &a_stopped, &a_frame, &rounds);
     let (balls, world, package) = (&balls, &world, &package);
 
     let stack = stack();
@@ -430,6 +442,7 @@ pub fn run(g: &Gate) -> Option<GateReport> {
 
         // The timed part: A's loop alone for `live` frames; then B's package arrives at the merge replica, which
         // re-steps from Cb and chases A's frame, while A's loop goes on until the chase ends and `live` frames more.
+        let lead = g.pace == Pace::Lead;
         let merge = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, move || {
             while !go.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
@@ -449,21 +462,40 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                     break;
                 }
                 m_rep.advance(Frame(target), &mut m_src);
+                if lead {
+                    // Hand A its step, and wait for it (or for the bound).
+                    rounds.fetch_add(1, Ordering::SeqCst);
+                    let at = m_rep.frame().0;
+                    while a_frame.load(Ordering::SeqCst) <= at && !a_stopped.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
             }
             done.store(true, Ordering::SeqCst);
             (resim, replay_wall, converged, m_rep.frame().0.saturating_sub(f_m))
         });
         let frame = Duration::from_nanos(SEC / u64::from(HZ));
-        let (live, paced, cap) = (g.live, g.paced, g.chase_frames);
+        let (live, paced, cap) = (g.live, g.pace == Pace::RealTime, g.chase_frames);
         let live = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, move || {
             let (mut alone, mut during) = (Vec::new(), Vec::new());
             let mut f = a_rep.frame().0;
             a_frame.store(f, Ordering::SeqCst);
             let t0 = Instant::now();
             let mut k = 0u32;
+            let mut taken = 0u64;
             loop {
                 if paced && let Some(wait) = (frame * k).checked_sub(t0.elapsed()) {
                     std::thread::sleep(wait);
+                }
+                if lead && alone.len() as u64 >= live {
+                    // One step per chase round of the merge's; none once it has ended.
+                    while rounds.load(Ordering::SeqCst) <= taken && !done.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    taken += 1;
                 }
                 let t = Instant::now();
                 a_rep.advance(Frame(f + 1), &mut a_src);
