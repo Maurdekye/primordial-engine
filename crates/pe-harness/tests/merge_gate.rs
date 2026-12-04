@@ -28,10 +28,15 @@ fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
     // B's own state lacks A's span, and A's lacks B's: with both acting, the merge changes something on each side.
     assert!(r.corrections.by_hash > 0 && r.overwrites.by_hash > 0, "{r:?}");
     assert!(r.overwrites.visible > 0 && r.overwrites.max_m > gate::VISIBLE_M, "{r:?}");
-    // No replica call steps more than the gate's budget: a call holds every keyframe it takes until it returns, and
-    // one call over a whole span is what took the 500-ball trial to about 20 GB. Here the set-up alone is 90 frames.
-    let budget = gate::STEP_BUDGET.as_secs() * u64::from(pe_harness::ballpit::HZ);
-    assert!(r.max_call_frames > 0 && r.max_call_frames <= budget, "{} frames in one call: {r:?}", r.max_call_frames);
+    // No replica call steps more than one second: a call holds every keyframe it takes until it returns, and one call
+    // over a whole span is what took the 500-ball trial to about 20 GB. Here the set-up alone is 90 frames. The limit
+    // is fixed rather than read from `gate::STEP_BUDGET`, so raising the budget fails here.
+    let one_second = u64::from(pe_harness::ballpit::HZ);
+    assert!(
+        r.max_call_frames > 0 && r.max_call_frames <= one_second,
+        "{} frames in one call: {r:?}",
+        r.max_call_frames
+    );
 }
 
 #[test]
