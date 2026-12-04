@@ -28,6 +28,10 @@ fn a_tiny_gate_run_re_steps_the_span_chases_a_and_compares_every_ball() {
     // B's own state lacks A's span, and A's lacks B's: with both acting, the merge changes something on each side.
     assert!(r.corrections.by_hash > 0 && r.overwrites.by_hash > 0, "{r:?}");
     assert!(r.overwrites.visible > 0 && r.overwrites.max_m > gate::VISIBLE_M, "{r:?}");
+    // No replica call steps more than the gate's budget: a call holds every keyframe it takes until it returns, and
+    // one call over a whole span is what took the 500-ball trial to about 20 GB. Here the set-up alone is 90 frames.
+    let budget = gate::STEP_BUDGET.as_secs() * u64::from(pe_harness::ballpit::HZ);
+    assert!(r.max_call_frames > 0 && r.max_call_frames <= budget, "{} frames in one call: {r:?}", r.max_call_frames);
 }
 
 #[test]
@@ -64,9 +68,9 @@ fn a_tiny_lagging_voter_measures_two_simulations() {
     assert!(v.one > Duration::ZERO && v.two > Duration::ZERO, "both runs are timed: {v:?}");
 }
 
-/// The gate's figures. It runs only with `PE_MERGE_GATE_TRIAL=1`, so `--include-ignored` skips it: the merge_gate
-/// binary under `--include-ignored` peaked at about 20 GB of private memory and starved the PC [V, 2026-12-04], and
-/// this is its only large row [I; the cause isn't known yet]. `PE_GATE_BALLS` (default "200,500"), `PE_GATE_SPANS` (seconds,
+/// The gate's figures. It runs only with `PE_MERGE_GATE_TRIAL=1`, so `--include-ignored` skips it: it is a timing trial
+/// of several minutes, and before the gate's step budget (`gate::STEP_BUDGET`) it held about 20 GB of private memory
+/// and starved the PC [V, 2026-12-04]. With the budget a 500-ball, 120 s run peaks near 0.5 GB. `PE_GATE_BALLS` (default "200,500"), `PE_GATE_SPANS` (seconds,
 /// default "3,10,60,120") and `PE_GATE_SEED` (default 7) set the runs; `PE_GATE_VOTER_SECS` (default 20) sets the
 /// lagging-voter run.
 #[test]
@@ -75,7 +79,7 @@ fn merge_cost_gate() {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     if var("PE_MERGE_GATE_TRIAL").as_deref() != Some("1") {
         println!(
-            "merge_cost_gate: skipped (set PE_MERGE_GATE_TRIAL=1 to run the trial; it needs several GB of memory)"
+            "merge_cost_gate: skipped (set PE_MERGE_GATE_TRIAL=1 to run the timing trial, alone, by the clean-run procedure)"
         );
         return;
     }

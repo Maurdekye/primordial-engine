@@ -177,6 +177,9 @@ pub struct GateReport {
     pub b_entries: usize,
     /// The replay: frames re-stepped to `F_M`, and its wall time on its own thread.
     pub replay_frames: u64,
+    /// The most frames any of the run's replicas re-stepped and stepped in one `advance` call: at most
+    /// [`STEP_BUDGET`]'s, so no call holds more than that many frames' keyframes at once.
+    pub max_call_frames: u64,
     pub replay_wall: Duration,
     /// From the package's arrival to the merged state reaching A's frame, if it did within the bound; and the frames
     /// it stepped past `F_M` meanwhile.
@@ -213,7 +216,7 @@ impl GateReport {
         let below = self.replay_frames.saturating_sub(self.gate.span);
         format!(
             "gate balls {} span {:.0} s: entries A {} B {}; re-step {} frames ({below} below Cb, from the keyframe) in \
-             {:.0} ms ({:.2} ms/frame, rho {:.1}); {conv}; A alone [{}]; A during [{}]; corrections {}; overwrites {} \
+             {:.0} ms ({:.2} ms/frame, rho {:.1}); at most {} frames a call; {conv}; A alone [{}]; A during [{}]; corrections {}; overwrites {} \
              (of {})",
             self.gate.balls,
             self.gate.span as f64 / f64::from(HZ),
@@ -223,6 +226,7 @@ impl GateReport {
             self.replay_wall.as_secs_f64() * 1e3,
             self.replay_ms_per_frame(),
             self.rho(),
+            self.max_call_frames,
             self.a_alone.line(),
             self.a_during.line(),
             c(&self.corrections),
@@ -337,18 +341,29 @@ impl Actions {
     }
 }
 
-/// Steps `r` to `to` (exclusive) with `src`, whatever it takes; returns the frames re-stepped and stepped.
-fn step_to(r: &mut Rep, to: u64, src: &mut Static) -> (u64, u64) {
-    let (mut resim, mut stepped) = (0, 0);
+/// The simulated time one `advance` of a gate replica may step or re-step: one second, as pe-app's frame loop
+/// budgets each call. The replica keeps a keyframe every few frames within a call and trims them only when the call
+/// ends, so an unbounded call over a long span (the set-up to `F_M`, the merge's re-step from `Cb`) held every
+/// keyframe of it at once: with 3,600 s, the 200-ball, 60 s run peaked at +2.58 GB of private memory with four
+/// replicas stepping [V, 2026-12-04], and the trial's binary at about 20 GB. With one second, the same run peaks at
+/// +0.18 GB and the 500-ball, 120 s run at +0.54 GB [V, 2026-12-04, release]. The budget changes how many calls a span
+/// takes, never what the replica computes (S2, `Replica::set_budget`).
+pub const STEP_BUDGET: Duration = Duration::from_secs(1);
+
+/// Steps `r` to `to` (exclusive) with `src`, whatever it takes, in calls of [`STEP_BUDGET`]; returns the frames
+/// re-stepped and stepped.
+fn step_to(r: &mut Rep, to: u64, src: &mut Static) -> (u64, u64, u64) {
+    let (mut resim, mut stepped, mut most) = (0, 0, 0);
     for _ in 0..100_000 {
         let a = r.advance(Frame(to), src);
         resim += a.resimulated;
         stepped += a.stepped;
+        most = most.max(a.resimulated + a.stepped);
         if a.caught_up {
             break;
         }
     }
-    (resim, stepped)
+    (resim, stepped, most)
 }
 
 /// What one side looks like at `F_M`: each ball's hash, and its position in the view there.
@@ -424,20 +439,21 @@ pub fn run(g: &Gate) -> Option<GateReport> {
         let setup = |key, mut src: Static, seen: bool| {
             move || {
                 let mut r = ballpit::replica(world.clone(), key)?;
-                r.set_budget(Duration::from_secs(3_600));
-                step_to(&mut r, f_m, &mut src);
+                r.set_budget(STEP_BUDGET);
+                let (_, _, most) = step_to(&mut r, f_m, &mut src);
                 let seen = if seen { Some(seen_at(&mut r, f_m, &mut src, balls)?) } else { None };
-                Some((r, src, seen))
+                Some((r, src, seen, most))
             }
         };
         let a = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, setup(sorted[0], a_src, true));
         let b = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, setup(sorted[1], b_src, true));
         let m = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, setup(sorted[0], m_src, false));
         let r = std::thread::Builder::new().stack_size(stack).spawn_scoped(s, setup(sorted[0], r_src, true));
-        let (mut a_rep, mut a_src, a_seen) = a.ok()?.join().ok()??;
-        let (_, _, b_seen) = b.ok()?.join().ok()??;
-        let (mut m_rep, mut m_src, _) = m.ok()?.join().ok()??;
-        let (_, _, r_seen) = r.ok()?.join().ok()??;
+        let (mut a_rep, mut a_src, a_seen, a_most) = a.ok()?.join().ok()??;
+        let (_, _, b_seen, b_most) = b.ok()?.join().ok()??;
+        let (mut m_rep, mut m_src, _, m_most) = m.ok()?.join().ok()??;
+        let (_, _, r_seen, r_most) = r.ok()?.join().ok()??;
+        let set_up_most = a_most.max(b_most).max(m_most).max(r_most);
         let (a_seen, b_seen, r_seen) = (a_seen?, b_seen?, r_seen?);
 
         // The timed part: A's loop alone for `live` frames; then B's package arrives at the merge replica, which
@@ -449,7 +465,7 @@ pub fn run(g: &Gate) -> Option<GateReport> {
             }
             let started = Instant::now();
             m_src.add(package.iter(), Frame(base));
-            let (resim, _) = step_to(&mut m_rep, f_m, &mut m_src);
+            let (resim, _, mut most) = step_to(&mut m_rep, f_m, &mut m_src);
             let replay_wall = started.elapsed();
             let mut converged = None;
             loop {
@@ -461,7 +477,8 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                 if a_stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                m_rep.advance(Frame(target), &mut m_src);
+                let a = m_rep.advance(Frame(target), &mut m_src);
+                most = most.max(a.resimulated + a.stepped);
                 if lead {
                     // Hand A its step, and wait for it (or for the bound).
                     rounds.fetch_add(1, Ordering::SeqCst);
@@ -478,7 +495,7 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                 }
             }
             done.store(true, Ordering::SeqCst);
-            (resim, replay_wall, converged, m_rep.frame().0.saturating_sub(f_m))
+            (resim, replay_wall, converged, m_rep.frame().0.saturating_sub(f_m), most)
         });
         let frame = Duration::from_nanos(SEC / u64::from(HZ));
         let (live, paced, cap) = (g.live, g.pace == Pace::RealTime, g.chase_frames);
@@ -539,12 +556,13 @@ pub fn run(g: &Gate) -> Option<GateReport> {
             (Ticks::of(alone), Ticks::of(during))
         });
         let (a_alone, a_during) = live.ok()?.join().ok()?;
-        let (replay_frames, replay_wall, converged, chase_frames) = merge.ok()?.join().ok()?;
+        let (replay_frames, replay_wall, converged, chase_frames, merge_most) = merge.ok()?.join().ok()?;
         Some(GateReport {
             gate: g.clone(),
             a_entries,
             b_entries,
             replay_frames,
+            max_call_frames: set_up_most.max(merge_most),
             replay_wall,
             converged,
             chase_frames,
@@ -619,7 +637,7 @@ pub fn lagging_voter(seed: u64, balls: usize, base: u64, frames: u64) -> Option<
             let mut reps = Vec::new();
             for _ in 0..3 {
                 let mut r = ballpit::replica(world.clone(), sorted[1])?;
-                r.set_budget(Duration::from_secs(3_600));
+                r.set_budget(STEP_BUDGET);
                 step_to(&mut r, base, &mut src);
                 reps.push(r);
             }
