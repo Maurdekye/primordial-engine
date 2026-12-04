@@ -484,11 +484,19 @@ fn within_msg_bytes(mut es: Vec<SignedEntry>) -> Vec<SignedEntry> {
     es
 }
 
-/// [`EntrySource::entries_for_cut`]'s verdicts for one cut, valid while the final block and the entries held are
-/// unchanged.
+/// [`EntrySource::entries_for_cut`]'s verdicts for one cut, valid while the final block and the cut's ancestry are
+/// the ones it was built from. Built only from a complete ancestry, whose verdicts later entries can't change: an
+/// entry's verdict depends on its segment's entries and the final block's state, and a fork adds only a void for the
+/// fork (@shader-lang, @fable-reviewer, 2026-12-04). So it isn't dropped when an entry arrives (at two players with
+/// nothing final for minutes, that rebuilt the whole unconfirmed span on every entry, and pe-replica's walk read
+/// about a frame a tick: the 5-minute absence, v0.1.3).
 struct RootCache {
     cut: Cut,
-    version: (BlockId, u64),
+    /// The final block it was built on.
+    final_block: BlockId,
+    /// The ancestry it was built from, oldest first: each block's parent, then the cut's own block. A commit that
+    /// abandons the cut's branch, or a second block carrying the same cut under another parent, changes or ends it.
+    blocks: Vec<BlockId>,
     by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
 }
 
@@ -577,8 +585,6 @@ pub struct Node {
     /// in ns, its latest [`ACK_SAMPLES`] samples. Pacing allows each member the least of them, so a slow link that
     /// keeps flowing isn't read as a backlog; a stall takes no samples, and its flush's outsized one is outvoted.
     ack_delay: BTreeMap<MemberKey, std::collections::VecDeque<i64>>,
-    /// Entries inserted into the log so far (never decreases, whatever is pruned): the root cache's version.
-    inserted: u64,
     final_by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
     final_bytes: usize,
     predicted: BTreeMap<Frame, Vec<SignedEntry>>,
@@ -1502,7 +1508,6 @@ impl Node {
             root_cache_builds: std::cell::Cell::new(0),
             check_cache: std::cell::RefCell::new(None),
             candidate_checks: std::cell::Cell::new(0),
-            inserted: 0,
             deferred: BTreeMap::new(),
             defer_store: None,
             shed_from: BTreeMap::new(),
@@ -2850,7 +2855,6 @@ impl Node {
                 self.by_ref.insert(id, key);
                 self.by_seq.entry(key).or_default().entry(e_seq).or_insert(id);
                 self.note_merge(&key, &id);
-                self.inserted += 1;
                 self.arrived.entry(id).or_insert(at);
                 self.wanted.remove(&id);
                 self.hinted.remove(&id);
@@ -5667,12 +5671,17 @@ impl Node {
     /// blocks, then, below the core's committed block (it prunes there), the final blocks still waiting here for
     /// their entries. `None` if `cut` doesn't descend from the final cut, or a block between is not held.
     fn ancestry(&self, cut: &Cut) -> Option<Vec<Block>> {
+        self.ancestry_refs(cut).map(|chain| chain.into_iter().cloned().collect())
+    }
+
+    /// [`Node::ancestry`], borrowed.
+    fn ancestry_refs(&self, cut: &Cut) -> Option<Vec<&Block>> {
         let fin = &self.final_heads;
         if *cut == *fin {
             return Some(Vec::new());
         }
         let queued: Vec<BlockId> = self.final_queue.iter().map(|(b, _)| b.id()).collect();
-        let mut chain = vec![self.core.block_with_cut(cut)?.clone()];
+        let mut chain = vec![self.core.block_with_cut(cut)?];
         loop {
             let b = chain.last().expect("never empty");
             if b.cut.at.height <= fin.at.height + 1 {
@@ -5680,11 +5689,10 @@ impl Node {
             }
             let parent = b.parent;
             if let Some(i) = queued.iter().position(|id| *id == parent) {
-                chain.extend(self.final_queue[..=i].iter().rev().map(|(b, _)| b.clone()));
+                chain.extend(self.final_queue[..=i].iter().rev().map(|(b, _)| b));
                 break;
             }
-            let p = self.core.block(&parent)?.clone();
-            chain.push(p);
+            chain.push(self.core.block(&parent)?);
         }
         let oldest = chain.last().expect("never empty");
         if oldest.cut.at.height != fin.at.height + 1 {
@@ -5731,8 +5739,9 @@ impl EntrySource for Node {
     /// A cut's own final log (pe-seams v1.6; the pipelined-void fix, coordinator): exactly what the final
     /// log would hold at `frame` were `cut` final, with the same entries, verdicts and order. Computed from the cut's
     /// own ancestry, never from local in-flight state: each block from just above the final cut up to the cut's is
-    /// judged against its parent, as at finalization. The verdicts are computed once per cut, and kept until the final
-    /// cut moves or an entry arrives (pe-replica asks for every frame up to the cut; @design-reviewer).
+    /// judged against its parent, as at finalization. The verdicts are computed once per cut, and kept while the final
+    /// block and the cut's ancestry stand (pe-replica asks for every frame up to the cut; @design-reviewer): each call
+    /// walks the ancestry again, which judges nothing, and an entry arriving keeps them ([`RootCache`]).
     /// (S2 v1.15) Below the cut's frame, at any depth: the final entries the cut includes (for the final cut or an
     /// older one, those its heads include, so an entry made final only by a later cut is not in an older cut's log),
     /// plus, for a cut above the final one, the entries its blocks make effective. `None` below `kept_from`, or for a
@@ -5756,16 +5765,23 @@ impl EntrySource for Node {
             let all = fin.map(|v| v.as_slice()).unwrap_or(&[]);
             return Some(all.iter().filter(|e| cut.includes(&e.entry.chain, e.entry.seq)).cloned().collect());
         }
-        let version = (self.final_block, self.inserted);
-        let cached = self.root_cache.borrow().as_ref().filter(|c| c.cut == *cut && c.version == version).is_some();
+        // The ancestry, as a fresh build would take it: `None` here is `None` there (a cut under two parents, or one
+        // whose branch a commit abandoned).
+        let chain = self.ancestry_refs(cut)?;
+        let blocks: Vec<BlockId> =
+            chain.iter().map(|b| b.parent).chain(chain.last().map(|b| b.id())).collect();
+        let cached = self.root_cache.borrow().as_ref().is_some_and(|c| {
+            c.cut == *cut && c.final_block == self.final_block && c.blocks == blocks
+        });
         if !cached {
-            let chain = self.ancestry(cut)?;
+            let chain: Vec<Block> = chain.into_iter().cloned().collect();
             let mut by_frame: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
             for e in self.effective_in(&chain).ok()? {
                 by_frame.entry(e.entry.stamp).or_default().push(e);
             }
             self.root_cache_builds.set(self.root_cache_builds.get() + 1);
-            *self.root_cache.borrow_mut() = Some(RootCache { cut: cut.clone(), version, by_frame });
+            *self.root_cache.borrow_mut() =
+                Some(RootCache { cut: cut.clone(), final_block: self.final_block, blocks, by_frame });
         }
         let cache = self.root_cache.borrow();
         let more = cache.as_ref().and_then(|c| c.by_frame.get(&frame));
