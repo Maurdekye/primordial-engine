@@ -647,11 +647,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     at 2 s. Stamp-ahead keeps links up to its clamp (about 4 s) out of this regime.
   - **The limit on links of several seconds** (v0.1.4; the user's named case, many players of varying connection
     quality all stamping seconds behind; @fable-reviewer and @engine-architect, coordinator). Confirmations start
-    after three to five round trips (about five on links of 3 s or more) and then trail by about three; above about
-    5 s one-way they never start. Until M2, which removes views and their timeouts. Measured [V, pe-agree node sim,
-    release, the product's `Timing::default()`, n = 2, both members on symmetric one-way links, seeds 1-3, 60 s]:
-    the first cut is final at 6, 16, 31 and 46 s for 1, 2, 3 and 5 s one-way, then one cut per round trip (2, 4, 6
-    and 10 s); at 6 s one-way nothing is final in 60 s. At n = 4 and 8 on mixed 0.2-3 s links the first final comes
+    after three to five round trips (about five on links of 3 s or more) and then trail the present by about three
+    round trips; at 6 s one-way none started within 60 s. Until M2, which removes views and their timeouts. Measured
+    [V, pe-agree node sim, release, the product's `Timing::default()`, n = 2, both members on symmetric one-way
+    links, seeds 1-3, 60 s]: the first cut is final at 6, 16, 31 and 46 s for 1, 2, 3 and 5 s one-way, then one cut
+    per round trip (2, 4, 6 and 10 s); at 60 s the final frame trails the present by 5.1-5.2, 10.0-14.0, 19.8-19.9
+    and 29.2-29.3 s (2.5-3.5 round trips); at 6 s one-way nothing is final in 60 s, and each member ran 6 views, so
+    every view ended at the 10 s timeout ceiling. [I] Past about 5 s one-way they never start: a view needs a round
+    trip, and the round trip (12 s) is longer than the ceiling. At n = 4 and 8 on mixed 0.2-3 s links the first final comes
     at 5-14 s and the final frame trails the present by 6-11 s. The start-up's cause: each view's timeout starts at
     about 1 s and climbs by backoff (at n = 2 the other member's timeout ends a view at once, and such a view doesn't
     grow it). A rule that let it climb faster while cold (quick views counting toward the backoff, and the proposal

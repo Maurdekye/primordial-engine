@@ -243,6 +243,8 @@ impl Sim {
     }
 }
 
+/// A fast timing for core unit tests of the mechanism only, not the product's timing (the node sims use
+/// `Timing::default()`); its 5 s ceiling is deliberate, don't align it.
 fn fast() -> Timing {
     Timing { cadence_ns: 50 * MS, min_timeout_ns: 200 * MS, max_timeout_ns: 5_000 * MS }
 }
