@@ -469,6 +469,12 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                     while a_frame.load(Ordering::SeqCst) <= at && !a_stopped.load(Ordering::SeqCst) {
                         std::thread::yield_now();
                     }
+                    // A sets its stop before it publishes the step that reaches the bound, so a merge woken by
+                    // that step sees the stop here, and never takes a round past the bound or reads A's last
+                    // frame as caught up (@neon-reviewer).
+                    if a_stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
             }
             done.store(true, Ordering::SeqCst);
@@ -480,6 +486,9 @@ pub fn run(g: &Gate) -> Option<GateReport> {
             let (mut alone, mut during) = (Vec::new(), Vec::new());
             let mut f = a_rep.frame().0;
             a_frame.store(f, Ordering::SeqCst);
+            if live == 0 {
+                go.store(true, Ordering::SeqCst);
+            }
             let t0 = Instant::now();
             let mut k = 0u32;
             let mut taken = 0u64;
@@ -502,25 +511,29 @@ pub fn run(g: &Gate) -> Option<GateReport> {
                 let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 f += 1;
                 k += 1;
-                a_frame.store(f, Ordering::SeqCst);
                 if (alone.len() as u64) < live {
+                    a_frame.store(f, Ordering::SeqCst);
                     alone.push(ns);
                     if alone.len() as u64 == live {
                         go.store(true, Ordering::SeqCst);
                     }
                     continue;
                 }
+                // The chase's bound: decided, and the stop set (releasing a replay still parked), before this frame
+                // is published, so the merge never sees the bound's frame without the stop.
+                let stop = during.len() as u64 + 1 >= cap || f + 1 >= horizon;
+                if stop {
+                    a_stopped.store(true, Ordering::SeqCst);
+                    go.store(true, Ordering::SeqCst);
+                }
+                a_frame.store(f, Ordering::SeqCst);
                 during.push(ns);
                 if done.load(Ordering::SeqCst) && during.len() as u64 >= live {
                     break;
                 }
-                if during.len() as u64 >= cap || f + 1 >= horizon {
-                    // The chase's bound: stop, and release a replay still parked.
-                    a_stopped.store(true, Ordering::SeqCst);
-                    go.store(true, Ordering::SeqCst);
-                    if done.load(Ordering::SeqCst) {
-                        break;
-                    }
+                // Under `Lead`, A takes no step past its bound.
+                if stop && (lead || done.load(Ordering::SeqCst)) {
+                    break;
                 }
             }
             (Ticks::of(alone), Ticks::of(during))
