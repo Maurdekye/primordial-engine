@@ -68,9 +68,11 @@ fn the_root_cache_survives_entries_inserted_after_it() {
             let unsigned =
                 s.builders[1].next_unsigned(Class::Input, Frame(cut.at.frame.0 - 2), Bytes::from(vec![1u8; 8]));
             let e = s.builders[1].sign(unsigned);
+            let (id, chain) = (e.id(), pe_log::ChainKey { author: s.keys.key(1), chain: e.entry.chain });
             let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
             let key = s.keys.key(1);
-            let _ = s.nodes[0].receive(key, Lane::Action, &bytes, HostTime(s.now));
+            s.nodes[0].receive(key, Lane::Action, &bytes, HostTime(s.now)).expect("member 1's entry taken in");
+            assert!(s.nodes[0].holds_entry(&chain, &id), "entry {k}: member 1's entry isn't held");
         } else {
             submit_own(&mut s, Frame(present.0 + k));
         }
@@ -112,9 +114,11 @@ fn a_fork_of_an_entry_the_cut_includes_leaves_its_entries_as_they_were() {
     let unsigned = twin.next_unsigned(Class::Input, stamp, Bytes::from(vec![9u8; 8]));
     let fork = twin.sign(unsigned);
     assert_ne!(fork.id(), original, "a fork, not the same entry");
+    let (id, chain) = (fork.id(), pe_log::ChainKey { author: s.keys.key(1), chain: fork.entry.chain });
     let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fork])));
     let key = s.keys.key(1);
-    let _ = s.nodes[0].receive(key, Lane::Action, &bytes, HostTime(s.now));
+    s.nodes[0].receive(key, Lane::Action, &bytes, HostTime(s.now)).expect("the fork taken in");
+    assert!(s.nodes[0].holds_entry(&chain, &id), "the fork isn't held, so the row checks nothing");
     assert_eq!(answers(&s, 0, &cut), before, "the fork changed the cut's entries");
     assert_eq!(fresh(&s, 0, &cut), before, "a fresh build differs after the fork");
 }

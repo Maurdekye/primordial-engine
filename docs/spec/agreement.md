@@ -1214,7 +1214,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     carrying the cut under another parent, answers as a fresh build does. An entry arriving keeps it: the cache is
     built only from a complete ancestry, and a later entry can't change a complete segment's verdicts (a fork adds
     only a void for the fork). Before v0.1.3 every insert dropped it, and at two players with nothing final for
-    minutes each entry rebuilt the whole unconfirmed span (the 5-minute absence). The range index
+    minutes each entry rebuilt the whole unconfirmed span (the 5-minute absence). The cache holds copies, so a future
+    prune of entries above the final cut would make a cached answer differ from a fresh one: such a prune must drop the
+    cache too (@fable-reviewer). The range index
     (`by_seq`) is pruned with the kept frames: each chain's rows for final entries stamped below `kept_from` go
     (@design-reviewer's Low 2, @engine-architect's Low 1), only those at or below the chain's head in this member's
     final cut. Since P2-1 nothing is late, so an entry not final yet is asked for by range however old its stamp: an
