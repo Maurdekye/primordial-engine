@@ -645,6 +645,18 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     per cell, both directions, 60 and 120 Hz: a 0.3-0.6 s one-way delay stands still at most 0.3-0.7 s; 2 s at most
     18.0 s (mean lag 6.2-11.5 s); 3 s at most 22.1 s (mean lag 10.2-15.1 s). Main before the fix stood still 9-25 s
     at 2 s. Stamp-ahead keeps links up to its clamp (about 4 s) out of this regime.
+  - **The limit on links of several seconds** (v0.1.4; the user's named case, many players of varying connection
+    quality all stamping seconds behind; @fable-reviewer and @engine-architect, coordinator). Confirmations start
+    after three to five round trips (about five on links of 3 s or more) and then trail by about three; above about
+    5 s one-way they never start. Until M2, which removes views and their timeouts. Measured [V, pe-agree node sim,
+    release, the product's `Timing::default()`, n = 2, both members on symmetric one-way links, seeds 1-3, 60 s]:
+    the first cut is final at 6, 16, 31 and 46 s for 1, 2, 3 and 5 s one-way, then one cut per round trip (2, 4, 6
+    and 10 s); at 6 s one-way nothing is final in 60 s. At n = 4 and 8 on mixed 0.2-3 s links the first final comes
+    at 5-14 s and the final frame trails the present by 6-11 s. The start-up's cause: each view's timeout starts at
+    about 1 s and climbs by backoff (at n = 2 the other member's timeout ends a view at once, and such a view doesn't
+    grow it). A rule that let it climb faster while cold (quick views counting toward the backoff, and the proposal
+    of the view just left sampled) gained nothing at 3 s one-way (31.2 s either way; 45.3 to 35.2 s at 3.5 s) and
+    isn't built; a seed from a measured round trip would need a seam call that M2 deletes within weeks.
 - **Finality: two-chain.** A cut is final when its child, proposed in the very next view, is certified. On good links
   that is about two cut intervals.
 - **Verdicts at the cut** (S3 v1.1, coordinator; S3 v1.20). Only an included entry can be void. A final cut's
