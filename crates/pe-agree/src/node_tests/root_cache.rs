@@ -52,9 +52,9 @@ fn submit_own(s: &mut Sim, stamp: Frame) -> EntryRef {
     id
 }
 
-/// RED (5-min absence, C): at n = 2, the cache built for a cut above the final cut survives later entries: an
-/// unrelated later one, and one stamped below the cut that the cut doesn't include (pending). Each answer still equals
-/// a fresh build.
+/// RED (5-min absence, C): at n = 2, the cache built for a cut above the final cut survives later entries: this
+/// member's own, stamped at its present, and the other member's, stamped below the cut, which the cut doesn't include.
+/// Each answer still equals a fresh build.
 #[test]
 fn the_root_cache_survives_entries_inserted_after_it() {
     let mut s = Sim::new(2, 71);
@@ -65,9 +65,16 @@ fn the_root_cache_survives_entries_inserted_after_it() {
     let built = s.nodes[0].root_cache_builds();
     let present = Clock(60).frame_at(HostTime(s.now)).unwrap();
     for k in 0..20 {
-        // Later entries, and every fourth one stamped below the cut: pending, and not in the cut.
-        let stamp = if k % 4 == 3 { Frame(cut.at.frame.0 - 2) } else { Frame(present.0 + k) };
-        submit_own(&mut s, stamp);
+        if k % 4 == 3 {
+            // Member 1's next entry, stamped below the cut (and below its chain's last stamp): not in the cut.
+            let unsigned = s.builders[1].next_unsigned(Class::Input, Frame(cut.at.frame.0 - 2), Bytes::from(vec![1u8; 8]));
+            let e = s.builders[1].sign(unsigned);
+            let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
+            let key = s.keys.key(1);
+            let _ = s.nodes[0].receive(key, Lane::Action, &bytes, HostTime(s.now));
+        } else {
+            submit_own(&mut s, Frame(present.0 + k));
+        }
         assert_eq!(answers(&s, 0, &cut), before, "entry {k}: the cut's entries changed");
     }
     assert_eq!(fresh(&s, 0, &cut), before, "a fresh build differs");
