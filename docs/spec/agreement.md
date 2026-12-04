@@ -1359,7 +1359,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     a frame in release on the development PC, the first read of a segment up to a few ms [V]).
   - *A trim per tick* (v0.1.3, the on-time ticks after a long return). A trim moves at most `TRIM_PER_TICK` (5,000)
     final entries out of memory a tick; the rest goes on the next ticks (`tick` resumes it). Until then `kept_from`
-    stays at the first frame still in memory, so every read is served as before, from memory or the log, and
+    never passes a frame still wholly in memory, so every read is served as before, from memory or the log, and
     `kept_from` reaches the value an unbounded trim gives. A 5-minute backlog made final at once trimmed 46,694 entries
     over 16,975 frames in one call: 68-69 ms with the log on disk, 50-52 ms of it the appends [V, one run]. The range
     index's prune (`prune_by_seq`) isn't bounded: it drops every final row stamped below `kept_from` when it moves,

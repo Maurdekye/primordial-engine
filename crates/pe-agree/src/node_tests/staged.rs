@@ -19,6 +19,10 @@ struct Staged {
     compared: u64,
     /// Of those checks, ones after member 0's epoch switch.
     pending_after_switch: u64,
+    /// Frames below member 0's `kept_from` compared with member 1 under a trim in progress, and checks where member 0
+    /// held final entries in memory below its `kept_from` (part of a frame there in memory, the rest in the spill).
+    compared_below: u64,
+    split_checks: u64,
     predicted_checked: u64,
 }
 
@@ -30,7 +34,15 @@ fn staged(seed: u64, per_tick: usize, leave_at_return: bool) -> Staged {
     s.nodes[0].set_trim_per_tick(per_tick);
     s.run(1_000);
     s.partition = Some((2, 1_000, 5_000));
-    let mut st = Staged { s, pending_checks: 0, compared: 0, pending_after_switch: 0, predicted_checked: 0 };
+    let mut st = Staged {
+        s,
+        pending_checks: 0,
+        compared: 0,
+        pending_after_switch: 0,
+        compared_below: 0,
+        split_checks: 0,
+        predicted_checked: 0,
+    };
     let mut kept = Frame(0);
     let mut left = false;
     while st.s.now < 9_000 * MS {
@@ -51,7 +63,9 @@ fn staged(seed: u64, per_tick: usize, leave_at_return: bool) -> Staged {
 }
 
 /// One check: member 0's `kept_from` never moves back; under a trim in progress, each frame member 0 still serves from
-/// memory that member 1 serves from its spill reads the same; every predicted entry keeps its own id.
+/// memory that member 1 serves from its spill reads the same, and so does each frame below member 0's `kept_from`
+/// (from the spill, with what was made final there since in memory: a long return's backlog lands there); every
+/// predicted entry keeps its own id.
 fn check(st: &mut Staged, kept: &mut Frame) {
     let s = &st.s;
     for i in 0..3 {
@@ -74,6 +88,16 @@ fn check(st: &mut Staged, kept: &mut Frame) {
         let theirs = s.nodes[1].entries_spilled(f).map(|v| ids(&v));
         assert_eq!(mine, theirs, "frame {f:?}: member 0 mid-trim (kept from {k0:?}) and member 1 (from {k1:?})");
         st.compared += 1;
+    }
+    if s.nodes[0].final_in_memory_below_kept() > 0 {
+        st.split_checks += 1;
+    }
+    for f in 60..k0.0 {
+        let f = Frame(f);
+        let mine = s.nodes[0].entries_spilled(f).map(|v| ids(&v));
+        let theirs = s.nodes[1].entries_spilled(f).map(|v| ids(&v));
+        assert_eq!(mine, theirs, "frame {f:?}, below member 0's kept_from {k0:?} mid-trim: members 0 and 1 differ");
+        st.compared_below += 1;
     }
 }
 
@@ -109,6 +133,11 @@ fn a_trim_bounded_per_tick_serves_every_frame_as_an_unbounded_member_does() {
         );
         assert!(st.pending_checks > 0, "seed {seed}: member 0's trim never ran over a tick");
         assert!(st.compared > 0, "seed {seed}: no frame was in member 0's memory and member 1's spill at once");
+        eprintln!(
+            "seed {seed}: {} frames compared below member 0's kept_from mid-trim; {} checks with final entries in memory below it",
+            st.compared_below, st.split_checks
+        );
+        assert!(st.split_checks > 0, "seed {seed}: no frame below kept_from was split between memory and the spill");
         assert!(st.predicted_checked > 0, "seed {seed}: nothing was predicted");
         settled(&st);
     }

@@ -5955,6 +5955,13 @@ impl Node {
         self.trim_pending
     }
 
+    /// Tests: how many frames below `kept_from` hold final entries in memory (made final there since the frame was
+    /// spilled: a reader gets them from memory and the rest from the spill).
+    #[cfg(test)]
+    pub(crate) fn final_in_memory_below_kept(&self) -> usize {
+        self.final_by_frame.range(..self.kept_from).count()
+    }
+
     /// Tests: every predicted entry keeps its own id, and none is also final at its frame. The predicted entries.
     #[cfg(test)]
     pub(crate) fn check_predicted(&self) -> usize {
