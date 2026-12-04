@@ -5768,11 +5768,12 @@ impl EntrySource for Node {
         // The ancestry, as a fresh build would take it: `None` here is `None` there (a cut under two parents, or one
         // whose branch a commit abandoned).
         let chain = self.ancestry_refs(cut)?;
-        let blocks: Vec<BlockId> =
-            chain.iter().map(|b| b.parent).chain(chain.last().map(|b| b.id())).collect();
-        let cached = self.root_cache.borrow().as_ref().is_some_and(|c| {
-            c.cut == *cut && c.final_block == self.final_block && c.blocks == blocks
-        });
+        let blocks: Vec<BlockId> = chain.iter().map(|b| b.parent).chain(chain.last().map(|b| b.id())).collect();
+        let cached = self
+            .root_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.cut == *cut && c.final_block == self.final_block && c.blocks == blocks);
         if !cached {
             let chain: Vec<Block> = chain.into_iter().cloned().collect();
             let mut by_frame: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();

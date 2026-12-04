@@ -30,10 +30,8 @@ fn next_wanted(s: &mut Sim, i: usize) -> Cut {
     let until = s.now + 3_000 * MS;
     loop {
         let fin = s.nodes[i].final_cut().map_or(0, |c| c.cut.at.height);
-        let mut held: Vec<Cut> = (s.nodes[i].core().held_blocks().into_iter())
-            .map(|(_, b)| b.cut)
-            .filter(|c| c.at.height > fin)
-            .collect();
+        let mut held: Vec<Cut> =
+            (s.nodes[i].core().held_blocks().into_iter()).map(|(_, b)| b.cut).filter(|c| c.at.height > fin).collect();
         held.sort_by_key(|c| std::cmp::Reverse(c.at.height));
         if let Some(c) = held.into_iter().find(|c| answers(s, i, c).iter().all(Option::is_some)) {
             return c;
@@ -67,7 +65,8 @@ fn the_root_cache_survives_entries_inserted_after_it() {
     for k in 0..20 {
         if k % 4 == 3 {
             // Member 1's next entry, stamped below the cut (and below its chain's last stamp): not in the cut.
-            let unsigned = s.builders[1].next_unsigned(Class::Input, Frame(cut.at.frame.0 - 2), Bytes::from(vec![1u8; 8]));
+            let unsigned =
+                s.builders[1].next_unsigned(Class::Input, Frame(cut.at.frame.0 - 2), Bytes::from(vec![1u8; 8]));
             let e = s.builders[1].sign(unsigned);
             let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
             let key = s.keys.key(1);
@@ -78,11 +77,7 @@ fn the_root_cache_survives_entries_inserted_after_it() {
         assert_eq!(answers(&s, 0, &cut), before, "entry {k}: the cut's entries changed");
     }
     assert_eq!(fresh(&s, 0, &cut), before, "a fresh build differs");
-    assert_eq!(
-        s.nodes[0].root_cache_builds(),
-        built,
-        "the cache was rebuilt after entries the cut doesn't include"
-    );
+    assert_eq!(s.nodes[0].root_cache_builds(), built, "the cache was rebuilt after entries the cut doesn't include");
 }
 
 /// A fork of an entry the cut includes (an equivocation: the same chain and seq, other bytes) changes nothing in the
