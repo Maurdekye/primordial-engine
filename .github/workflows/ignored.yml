@@ -1,0 +1,57 @@
+# The ignored pass: once a day on main, the rows tier 1 and the candidate steps never run, so a premise that drifts
+# is caught while it's fresh (two pe-agree rows broke unnoticed this way, 2026-12-02 and 12-03): the asserting
+# #[ignore] rows and the --features mutants controls, in release (scripts/candidate_checks.sh --pass ignored lists
+# them and says what it leaves out). Hosted runners only, never the local build slots. A red here never blocks a
+# landing: it's reported to the coordinator and the failing row's owner. Linux only: the rows are platform-neutral
+# logic, and Windows-only faults are the candidate job's to find. docs/landing-gates.md describes it.
+name: ignored
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ignored
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  pass:
+    name: ignored pass, linux-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Toolchain (rust-toolchain.toml pins it)
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install 2> /dev/null || rustup show
+          rustc --version --verbose && cargo --version
+      - name: The ignored rows and the mutants controls (scripts/candidate_checks.sh --pass ignored)
+        env:
+          PE_CANDIDATE_PLATFORM: linux-x64
+        run: bash scripts/candidate_checks.sh --pass ignored ignored-linux-x64
+      - name: Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ignored-linux-x64
+          path: ignored-linux-x64
+          if-no-files-found: error
+          retention-days: 14

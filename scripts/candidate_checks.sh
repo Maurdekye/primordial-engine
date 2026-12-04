@@ -4,6 +4,7 @@
 # scrubbed, reviewed (not yet landed) branches to the public repo for CI?" "yes"). docs/landing-gates.md describes it.
 #
 #   bash scripts/candidate_checks.sh [--base <rev>] <out-folder>
+#   bash scripts/candidate_checks.sh --pass ignored <out-folder>      (the daily ignored pass, see below)
 #
 # The candidate is HEAD; the base (default HEAD^, the published main the candidate commit sits on) decides what the
 # path-selected steps run. The steps, each run even after one fails:
@@ -22,12 +23,18 @@
 # Exit 0 if every step passes, 1 if one fails, 2 on an error.
 set -u
 die() { echo "candidate: ERROR: $*" >&2; exit 2; }
-base=HEAD^
-if [ "${1:-}" = --base ]; then [ $# -ge 2 ] || die "--base needs a revision"; base=$2; shift 2; fi
-[ $# = 1 ] || die "usage: bash scripts/candidate_checks.sh [--base <rev>] <out-folder>"
+base=HEAD^ pass=''
+while [ $# -gt 1 ]; do
+  case $1 in
+    --base) [ $# -ge 3 ] || die "usage: bash scripts/candidate_checks.sh [--base <rev>] [--pass ignored] <out-folder>"; base=$2; shift 2 ;;
+    --pass) [ "${2:-}" = ignored ] || die "--pass takes ignored"; pass=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+[ $# = 1 ] || die "usage: bash scripts/candidate_checks.sh [--base <rev>] [--pass ignored] <out-folder>"
 out=$1
 [ -f Cargo.toml ] && [ -f scripts/candidate_checks.sh ] || die "run it from the root of a checkout"
-git rev-parse -q --verify "$base^{commit}" > /dev/null || die "no base $base (fetch it: fetch-depth 2)"
+[ -n "$pass" ] || git rev-parse -q --verify "$base^{commit}" > /dev/null || die "no base $base (fetch it: fetch-depth 2)"
 mkdir -p "$out" || die "can't make $out"
 # On windows-x64 every cargo call runs under scripts/ci_crash_run.ps1, so a crashing test leaves a crash dump
 # (scripts/ci_crash_watch.ps1): the runner's error mode has SEM_NOGPFAULTERRORBOX, which turns WER off for a crash,
@@ -74,6 +81,52 @@ step() {  # name, then the command; its output is shown and kept in <out>/<name>
 touched() {  # path prefixes: true when the diff base..HEAD touches one of them
   git diff --name-only "$base" HEAD -- "$@" | grep -q .
 }
+
+# --pass ignored (.github/workflows/ignored.yml, daily on main): the rows tier 1 and the candidate steps never run,
+# so a premise that drifts is caught (two pe-agree rows broke unnoticed this way, 2026-12-02 and 12-03). It runs, in
+# release: pe-agree's tests with its mutants controls, then its ignored rows that assert; the mutants controls of
+# pe-diverge and pe-world; pe-replica's and pe-physics's ignored rows that assert; and pe-app's ignored set as the
+# app and trial steps run it. Left out on purpose: rows that only print a measurement (they can't fail), timing rows
+# (a shared runner's clock isn't a clean window), rows that write files or re-record by hand, and pe-logic's two
+# PKRU rows (each needs a process of its own). A row added to the list below runs from the next pass. A red here
+# never blocks a landing: it is reported to the coordinator and the row's owner.
+if [ "$pass" = ignored ]; then
+  echo "candidate: the ignored pass on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD)"
+  printf '### the ignored pass on %s\n\n| step | result | time |\n|---|---|---|\n' "$where" >> "$summary"
+  step agree cargo test -p pe-agree --release --locked --features mutants --no-fail-fast
+  step agree-ignored cargo test -p pe-agree --release --locked --features mutants --no-fail-fast -- --ignored \
+    a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame \
+    no_honest_row_empties_a_hold_bucket \
+    without_the_lockout_a_refilled_bucket_stalls_finality \
+    one_dead_link_at_eight_members_delays_entries_but_voids_none \
+    a_slow_lossy_member_at_eight_voids_nothing_without_the_relay \
+    the_last_entries_before_a_pause_reach_a_member_that_lost_them \
+    a_congested_lossy_downlink_at_thirty_two_voids_nothing \
+    stale_stamp_sweep_at_every_back_stamp_and_link \
+    two_hostile_authors_at_n_7_from_the_start_stand_members_still_one_burst_at_most
+  step diverge cargo test -p pe-diverge --release --locked --features mutants --no-fail-fast
+  step world cargo test -p pe-world --release --locked --features mutants --no-fail-fast
+  step replica-ignored cargo test -p pe-replica --release --locked --features logic --no-fail-fast -- --ignored \
+    measure_the_author_s_cost_while_it_predicts \
+    measure_vote_cost_in_a_stall \
+    measure_the_hold_s_trail_and_launch_in_a_swing \
+    measure_the_tight_hold_at_30_60_and_120_hz \
+    measure_a_full_signature_window \
+    measure_a_kept_cut_on_the_ball_pit \
+    measure_frame_signature_costs
+  step physics-ignored cargo test -p pe-physics --release --locked --no-fail-fast -- --ignored \
+    a_far_group_s_change_and_what_it_does_to_this_group
+  step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
+    --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs
+  step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
+    --include-ignored --test-threads=1
+  if [ ${#fails[@]} -gt 0 ]; then
+    echo "candidate: FAIL, the ignored pass on $where: ${fails[*]}"
+    exit 1
+  fi
+  echo "candidate: PASS, the ignored pass on $where"
+  exit 0
+fi
 
 echo "candidate: on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD) on $(git rev-parse --short=10 "$base")"
 printf '### candidate checks on %s\n\n| step | result | time |\n|---|---|---|\n' "$where" >> "$summary"

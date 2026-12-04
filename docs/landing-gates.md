@@ -392,6 +392,14 @@ publishing rules.
 * **What stays public:** deleting `ci/batch-<n>` after landing or bouncing is cleanup, not a retraction: the commit
   stays fetchable by its id, and its run and logs stay public. A candidate's tests must not print environment or
   host details.
+* **The ignored pass:** `.github/workflows/ignored.yml` runs `scripts/candidate_checks.sh --pass ignored` on main
+  once a day (and on demand), on linux-x64: the rows tier 1 and the candidate steps never run, in release. That
+  means pe-agree's tests with its `mutants` controls and its asserting `#[ignore]` rows, the `mutants` controls of
+  pe-diverge and pe-world, pe-replica's and pe-physics's asserting `#[ignore]` rows, and pe-app's ignored set as
+  the candidate's app and trial steps run it. Rows that only print a measurement, timing rows, rows that write
+  files by hand and rows that need a process of their own are left out; the script lists each choice. A red pass
+  never blocks a landing (tier 2 reads only `gate.yml`'s runs). It goes to the coordinator and the failing row's
+  owner. A new asserting `#[ignore]` row or `mutants` control joins the pass by a line in that list.
 
 ## Accepting an exception
 
