@@ -5834,6 +5834,12 @@ impl Node {
         Some(FoldBoth { memo, fresh, kept, len: chain.len(), judged })
     }
 
+    /// Tests: empty the fold's memo (its answers are a cache: a fresh fold gives the same).
+    #[cfg(test)]
+    pub(crate) fn clear_fold_memo(&self) {
+        self.root_cache.take();
+    }
+
     /// Tests: the grid's rate as if the clock had changed it (no tick).
     #[cfg(test)]
     pub(crate) fn set_rate_hz(&mut self, rate: u32) {

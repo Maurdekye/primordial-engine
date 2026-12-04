@@ -236,10 +236,12 @@ impl FoldStats {
     }
 }
 
-/// At member `i`, the fold over each held block above its final cut, lowest first (so children resume from their
-/// parents): the memo's answer equals a fresh fold's, missing ids included, and a fold that misses entries keeps no
+/// At member `i`, with the memo emptied first (the node's own folds have already covered its blocks, so nothing would
+/// resume here), the fold over each held block above its final cut, lowest first, so children resume from their
+/// parents: the memo's answer equals a fresh fold's, missing ids included, and a fold that misses entries keeps no
 /// block from the first one missing on.
 fn check_folds(s: &Sim, i: usize, st: &mut FoldStats) {
+    s.nodes[i].clear_fold_memo();
     let fin = s.nodes[i].final_cut().map_or(0, |c| c.cut.at.height);
     let mut held: Vec<crate::core::Block> =
         s.nodes[i].core().held_blocks().into_iter().map(|(_, b)| b).filter(|b| b.cut.at.height > fin).collect();
