@@ -4884,6 +4884,30 @@ fn a_member_stepping_behind_checks_each_proposal_once_not_per_message() {
     s.assert_same_final_log();
 }
 
+/// v0.1.3, the 5-minute absence (B): a member back from a long dark takes in its backlog while the proposal it could vote
+/// on still lacks entries (`Missing`). Each message it received used to check that proposal afresh twice (the outage
+/// rule's abstention and the pinned re-cast), walking every entry from its final cut: about 15 ms a walk after 5 min,
+/// up to 42 s ticks in pe-app. The fresh checks must stay a small fraction of its messages while it catches up, and
+/// the final log is unchanged.
+#[test]
+fn a_returning_member_checks_its_missing_proposal_on_arrivals_not_per_message() {
+    let mut s = Sim::new(3, 504);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.partition = Some((1, 3_000, 63_000));
+    s.run(63_000);
+    let checks0 = s.nodes[1].candidate_checks();
+    s.receive_cost = Some(Vec::new());
+    s.run(78_000);
+    let received = s.receive_cost.take().unwrap().iter().filter(|(to, ..)| *to == 1).count() as u64;
+    let checks = s.nodes[1].candidate_checks() - checks0;
+    println!("member 1 after its return: {checks} fresh checks for {received} messages; final {:?}", s.final_frame(1));
+    // Measured: 2,703 for 10,424 checked afresh per message; 114 for 10,446 with a kept `Missing`.
+    assert!(checks * 20 < received, "{checks} fresh checks for {received} messages");
+    assert!(s.final_frame(1).0 + 240 >= s.final_frame(0).0, "member 1 level again: {:?}", s.final_frame(1));
+    s.assert_same_final_log();
+}
+
 /// M1 redo F4 (@item:primordial-engine/m1-redo-f4-pe-agree-s-cost-per-received-entry-gr), a measurement: n = 2, two
 /// hands a frame each, and member 1's replica `d` frames behind its present (a member that can't simulate in real
 /// time: it votes each cut late, so the finality lag grows while cuts are still named near the present). Prints each member's mean `receive` time on the Action lane by its finality lag, in
