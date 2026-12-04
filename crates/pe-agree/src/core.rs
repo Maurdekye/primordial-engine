@@ -2371,6 +2371,20 @@ impl Core {
 
 #[cfg(test)]
 impl Core {
+    /// The blocks held, each with its id.
+    pub(crate) fn held_blocks(&self) -> Vec<(BlockId, Block)> {
+        self.blocks.iter().map(|(id, s)| (*id, s.proposal.block.clone())).collect()
+    }
+
+    /// As if a second block with `of`'s cut had arrived under `parent` (a different block carrying the same cut).
+    pub(crate) fn hold_copy_under(&mut self, of: &BlockId, parent: BlockId) -> BlockId {
+        let mut copy = self.blocks.get(of).expect("held").clone();
+        copy.proposal.block.parent = parent;
+        let id = copy.proposal.block.id();
+        self.blocks.insert(id, copy);
+        id
+    }
+
     /// The committed block and its height.
     pub(crate) fn committed_ref(&self) -> (BlockId, u64) {
         (self.committed, self.committed_height)

@@ -512,6 +512,8 @@ pub struct Node {
     final_heads: Cut,
     final_block: BlockId,
     root_cache: std::cell::RefCell<Option<RootCache>>,
+    /// How many times `entries_for_cut` built the root cache (tests: it survives inserts).
+    root_cache_builds: std::cell::Cell<u64>,
     /// The last kept check of the votable proposal ([`Node::checked_candidate`]): an `Ok`, a reject that held entries
     /// can't undo (M1 redo F4), or a `Missing` until every entry it names has arrived.
     check_cache: std::cell::RefCell<Option<CheckMemo>>,
@@ -1497,6 +1499,7 @@ impl Node {
             final_heads: cfg.genesis.clone(),
             final_block,
             root_cache: std::cell::RefCell::new(None),
+            root_cache_builds: std::cell::Cell::new(0),
             check_cache: std::cell::RefCell::new(None),
             candidate_checks: std::cell::Cell::new(0),
             inserted: 0,
@@ -1679,6 +1682,11 @@ impl Node {
 
     pub fn core(&self) -> &Core {
         &self.core
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
     }
 
     fn final_frame(&self) -> Frame {
@@ -5689,6 +5697,27 @@ impl Node {
         Some(chain)
     }
 
+    /// Tests: how many times the root cache was built, and the cut it holds.
+    #[cfg(test)]
+    pub(crate) fn root_cache_builds(&self) -> u64 {
+        self.root_cache_builds.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_cache_cut(&self) -> Option<Cut> {
+        self.root_cache.borrow().as_ref().map(|c| c.cut.clone())
+    }
+
+    /// Tests: `f` run with nothing cached, as a fresh build sees it; the cache and its count are then put back.
+    #[cfg(test)]
+    pub(crate) fn with_fresh_root_cache<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
+        let (saved, builds) = (self.root_cache.take(), self.root_cache_builds.get());
+        let out = f(self);
+        *self.root_cache.borrow_mut() = saved;
+        self.root_cache_builds.set(builds);
+        out
+    }
+
     fn held(&self, frame: Frame) -> bool {
         self.holds.keys().next().is_some_and(|h| frame >= *h)
     }
@@ -5735,6 +5764,7 @@ impl EntrySource for Node {
             for e in self.effective_in(&chain).ok()? {
                 by_frame.entry(e.entry.stamp).or_default().push(e);
             }
+            self.root_cache_builds.set(self.root_cache_builds.get() + 1);
             *self.root_cache.borrow_mut() = Some(RootCache { cut: cut.clone(), version, by_frame });
         }
         let cache = self.root_cache.borrow();

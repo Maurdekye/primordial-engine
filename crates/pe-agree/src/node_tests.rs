@@ -4991,3 +4991,5 @@ mod delivery;
 mod outage;
 // v0.1.4: the honest rows' margin on the backlog cap's hold bucket.
 mod bucket_margin;
+// v0.1.3 (5-min absence, C): the root cache survives inserts and answers as a fresh build does.
+mod root_cache;
