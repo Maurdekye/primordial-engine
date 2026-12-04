@@ -512,9 +512,9 @@ pub struct Node {
     final_heads: Cut,
     final_block: BlockId,
     root_cache: std::cell::RefCell<Option<RootCache>>,
-    /// The last settled check of the votable proposal ([`Node::checked_candidate`]): (epoch, final block, proposal,
-    /// check). Only an `Ok` or a reject that held entries can't undo is kept (M1 redo F4).
-    check_cache: std::cell::RefCell<Option<(u64, BlockId, BlockId, Check)>>,
+    /// The last kept check of the votable proposal ([`Node::checked_candidate`]): an `Ok`, a reject that held entries
+    /// can't undo (M1 redo F4), or a `Missing` until every entry it names has arrived.
+    check_cache: std::cell::RefCell<Option<CheckMemo>>,
     /// How many times the votable proposal was checked afresh (a diagnostic, for F4's test).
     candidate_checks: std::cell::Cell<u64>,
     /// Per author: checked entries over its budget, admitted as it refills.
@@ -1664,6 +1664,9 @@ impl Node {
     fn recast_pinned(&mut self) {
         let committed = self.core.committed().1;
         self.pinned_roots.retain(|c, _| c.height > committed);
+        if self.kept_missing() {
+            return;
+        }
         let Some((p, Check::Ok)) = self.candidate() else { return };
         let (id, parent, cut) = (p.block.id(), p.block.parent, p.block.cut.clone());
         if self.held(cut.at.frame) || self.core.split_cut_on(&parent).as_ref() != Some(&cut) {
@@ -2776,6 +2779,9 @@ impl Node {
         match inserted {
             Ok(Inserted::Duplicate) => Ok(false),
             Ok(Inserted::New) => {
+                if let Some(m) = self.check_cache.get_mut() {
+                    m.absent.remove(&id);
+                }
                 // Lateness from unsolicited entries only: a fetched one arrives late by construction.
                 // Nor from a claimed backlog (the outage rule): its entries arrive late by construction too.
                 let stamp_of = self.log.get(&key, &id).map(|e| e.entry.stamp);
@@ -4549,6 +4555,9 @@ impl Node {
     /// Record an abstention from the current proposal, if this member abstains from it: time out its view at once,
     /// carrying this member's heads, and push the omitted entries (lost in the outage, or still in flight).
     fn note_abstention(&mut self) {
+        if self.kept_missing() {
+            return;
+        }
         let Some((p, Check::Ok)) = self.checked_candidate() else { return };
         let Some(seq) = self.abstains(p) else { return };
         let view = p.block.view;
@@ -4569,26 +4578,89 @@ impl Node {
 
     /// The proposal the core allows a vote for, with the node's check of its cut (before the outage rule).
     ///
-    /// The check walks every entry from the final cut to the cut, and it runs for each message received (the outage
-    /// rule and the pinned re-cast ask for it). So a member that votes late, because its replica steps behind, would
-    /// pay for its whole finality lag on every message (M1 redo F4). A settled answer is kept while the epoch, the
-    /// final block and the proposal stay the same: arriving entries can't change an `Ok`, nor a reject other than
-    /// `FrameInFuture`, which the present can lift. `Missing` and `None` are checked again each time. A kept `Ok`
-    /// assumes the present never moves back past the frame tolerance: pe-net's clock is steered gradually, and the cut
-    /// was checked once at an honest present (@chunks-reviewer's note on 02bdd909).
+    /// The check walks every entry from the final cut to the cut. It runs for each message received (the outage rule
+    /// and the pinned re-cast ask for it) and a few times a tick, so a member that votes late, because its replica steps
+    /// behind or it is back from a long dark, would pay for its whole finality lag each time (M1 redo F4; about 20 ms a
+    /// walk and 2,000 walks a tick after a 5-minute absence). So an answer is kept while the epoch and the final block
+    /// stay the same:
+    /// - an `Ok`, or a reject other than `FrameInFuture` (which the present can lift), for the same proposal: arriving
+    ///   entries can't change it;
+    /// - a `Missing`, while any entry it names is still absent, for the same proposal or one descending from it
+    ///   ([`Node::missing_carries`]): the cut needs every named entry (the walk names, per chain segment, the first one
+    ///   it can't find going back from the head), so it can't be `Ok` without them. Each arrival strikes its name
+    ///   ([`Node::insert_checked`]), so the answer names a shrinking set; once every name has arrived, the cut is
+    ///   checked afresh, which may name the next gap down a segment. A kept `Missing` can hide a reject: if some named
+    ///   entries arrive and a fresh walk would now refuse the cut, this member answers `Missing` until the rest arrive or
+    ///   the proposal moves to another branch. That only delays a refusal; nothing unchecked is voted for, since a vote
+    ///   needs an `Ok`.
+    ///
+    /// `None` is checked again each time: before the walk it is cheap (no parent block or no present yet), and after it
+    /// (`effective_in` answering an empty error) a certified chain doesn't link, which takes more than t faulty voters.
+    /// A kept `Ok` assumes the present never moves back past the frame tolerance: pe-net's clock is steered gradually,
+    /// and the cut was checked once at an honest present (@chunks-reviewer's note on 02bdd909).
     fn checked_candidate(&self) -> Option<(&core::Proposal, Check)> {
         let p = self.core.votable()?;
         let key = (self.core.epoch(), self.final_block, p.block.id());
-        if let Some((e, f, id, c)) = self.check_cache.borrow().as_ref()
-            && (*e, *f, *id) == key
-        {
-            return Some((p, c.clone()));
+        let carries =
+            self.check_cache.borrow().as_ref().is_some_and(|m| !m.absent.is_empty() && self.missing_carries(m, p));
+        if let Some(m) = self.check_cache.borrow_mut().as_mut() {
+            if carries && let Check::Missing(ids) = &m.check {
+                if m.absent.len() < ids.len() {
+                    m.check = Check::Missing(ids.iter().filter(|id| m.absent.contains(id)).copied().collect());
+                }
+                (m.key, m.height) = (key, p.block.height());
+                return Some((p, m.check.clone()));
+            }
+            if m.key == key && !matches!(m.check, Check::Missing(_)) {
+                return Some((p, m.check.clone()));
+            }
         }
         let (p, c) = self.check_candidate(p)?;
-        if matches!(c, Check::Ok) || matches!(&c, Check::Reject(r) if *r != cuts::Reject::FrameInFuture) {
-            *self.check_cache.borrow_mut() = Some((key.0, key.1, key.2, c.clone()));
-        }
+        let absent = match &c {
+            Check::Ok => HashSet::new(),
+            Check::Reject(r) if *r != cuts::Reject::FrameInFuture => HashSet::new(),
+            Check::Missing(ids) if !ids.is_empty() => ids.iter().copied().collect(),
+            _ => return Some((p, c)),
+        };
+        *self.check_cache.borrow_mut() =
+            Some(CheckMemo { key, height: p.block.height(), check: c.clone(), absent, walked: self.now });
         Some((p, c))
+    }
+
+    /// Whether the `Missing` kept in `m` is for the votable proposal `p` or one of its ancestors, with the same epoch and
+    /// final block. A descendant's check walks every block from the final cut to its cut, the kept proposal's
+    /// included, so it needs every entry the kept one named: while one is absent, `p` can't be `Ok` either. (A returner
+    /// takes in a run of new proposals as it catches up: checked afresh, each would walk its whole lag again.)
+    fn missing_carries(&self, m: &CheckMemo, p: &core::Proposal) -> bool {
+        if !matches!(m.check, Check::Missing(_)) || m.key.0 != self.core.epoch() || m.key.1 != self.final_block {
+            return false;
+        }
+        let mut x = p.block.id();
+        loop {
+            if x == m.key.2 {
+                return true;
+            }
+            let Some(b) = self.core.block(&x) else { return false };
+            if b.height() <= m.height {
+                return false;
+            }
+            x = b.parent;
+        }
+    }
+
+    /// Whether the per-message abstention and re-cast may take the votable proposal as not `Ok` with no walk and no
+    /// copy of the names: a `Missing` kept for it or an ancestor ([`Node::missing_carries`]) that still names an
+    /// absent entry, or any `Missing` walked since this tick began. The second bounds a returner's walks on this path
+    /// to one a tick: as it catches up, each message can bring the one entry the last walk named, or move its final
+    /// block (which ends a carry), and each walk costs its whole lag (about 56 walks a tick after a 5-minute absence,
+    /// each about 17 ms). Both callers act only on `Ok`, so this only puts off an abstention or a re-cast on a proposal
+    /// that became `Ok` within the tick to the tick's own call, which checks afresh; the vote is never gated.
+    fn kept_missing(&self) -> bool {
+        let Some(p) = self.core.votable() else { return false };
+        self.check_cache.borrow().as_ref().is_some_and(|m| {
+            let walked_now = m.walked == self.now && matches!(m.check, Check::Missing(_));
+            walked_now || (!m.absent.is_empty() && self.missing_carries(m, p))
+        })
     }
 
     /// [`Node::checked_candidate`]'s check of the votable proposal `p`, done afresh.
@@ -6111,6 +6183,10 @@ impl Agreement for Node {
                 first_err.map_or(Ok(()), Err)
             }
         };
+        // Both act only on an `Ok` check: while a kept `Missing` waits for entries they return at once, with no walk
+        // and no copy (a returner takes in about 1,000 messages a tick in pe-app). Running them per message, not once a
+        // tick, keeps the outage rule's reaction: once a tick, the hostile fuzzer's worst stand-still at n = 4 went from
+        // 2.0 to 2.7 s.
         self.note_abstention();
         self.recast_pinned();
         self.pump();
@@ -6715,4 +6791,16 @@ impl Node {
             }
         }
     }
+}
+
+/// [`Node::checked_candidate`]'s kept answer: the check of proposal `key.2` with the final block `key.1` in epoch
+/// `key.0`, and, for a `Missing`, the names it gave that are still absent.
+struct CheckMemo {
+    key: (u64, BlockId, BlockId),
+    /// The proposal's height.
+    height: u64,
+    /// When the check was walked (the tick's host time).
+    walked: HostTime,
+    check: Check,
+    absent: HashSet<EntryRef>,
 }
