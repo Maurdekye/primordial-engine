@@ -1361,6 +1361,207 @@ fn after_a_swap_a_cut_at_or_above_t_goes_final() {
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
 }
 
+/// A cut below a swap's T that lacks the late pushes goes final after the swap (glue item, fault 1: the returner of
+/// pe-app's dark row with every member reading cuts out 32 entries a tick, 2026-12-05). One author's pushes at 36 and
+/// 60 come late, after the floor reached 56: the one below the floor re-runs and swaps in at T, the one above it rolls
+/// the live line back. The cut at 64, made before they came, lacks both. Its finalize found the live history different
+/// at 60 and re-based the live line on the cut's state, which lacks the push at 36: the swap's line was gone above the
+/// floor, and the re-base's change at 60 started a second job. The cuts holding the pushes went final from the copy up
+/// to T (its passed roots, then T's held state), the floor moving onto that held state with nothing to re-base. The
+/// next cut was rooted from live keys stepped without the push at 36: a wrong root, `Diverged`. Every cut must go final
+/// `Agreed`, each at its own set's root. With `skip_t` no cut goes final at T (it is on the cut grid here), so the first
+/// at or above T is above it; with `second_first` the second job swaps in before the next cut is finalized (pe-app's
+/// order), else that cut comes while it runs.
+fn rebased_below_t(skip_t: bool, second_first: bool) {
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let mut take = |f: u64| {
+        let at = s.entries.get_mut(&Frame(f)).expect("a push");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(f));
+        }
+        e
+    };
+    let (early, late) = (take(36), take(60));
+    assert_eq!(early.entry.chain, late.entry.chain, "one author's pushes");
+    // The sets made before they came: the author's chain stops below them.
+    let (mut without, mut ws, _) = small_pit(400, 16, 10_000, None, None);
+    for es in ws.entries.values_mut() {
+        es.retain(|e| e.entry.chain != early.entry.chain || e.entry.seq < early.entry.seq);
+    }
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    drive(&mut live, &mut s, 56, Some(0), None);
+    assert_eq!(live.floor_frame(), Frame(56));
+    s.add(early);
+    s.add(late);
+    let mut present = 136;
+    live.advance(Frame(present), &mut s);
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("a swap");
+    assert!(t.0 >= 80 && t.0 % K == 0, "T {t:?} above 72, on the cut grid");
+    without.advance(Frame(present), &mut ws);
+    oracle.advance(Frame(present + 96), &mut all);
+    let mut height = 1000;
+    // The cut at 64 made before the pushes came: without them.
+    height += 1;
+    let lacking = cut_at(&ws, height, 64);
+    let root = without.grid_root(Frame(64)).expect("the set without the pushes");
+    assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    let mut finalize = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: &mut u64, g: u64| {
+        height += 1;
+        let cut = cut_at(s, height, g);
+        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
+        let fc = FinalCut { cut, root: want, voters: vec![] };
+        let mut verdict = live.finalize(&fc, s);
+        while verdict == Finalized::NotReady && *present < 600 {
+            *present += 2;
+            live.advance(Frame(*present), s);
+            verdict = live.finalize(&fc, s);
+        }
+        verdict
+    };
+    // The cuts holding them, from 72 to the first at or above T.
+    let mut g = 72;
+    while g < t.0 + K {
+        if skip_t && g == t.0 {
+            // The live line steps on past the cut above T first (one advance to the present, the second job not
+            // swapped yet): its records over [T, at) then match that cut's set, from the line without the pushes, so
+            // only the mark re-bases it (@neon-reviewer's M2).
+            let swaps = live.reruns().swaps;
+            live.advance(Frame(present), &mut s);
+            assert!(live.frame() > Frame(t.0 + K), "the live line past the cut above T: {:?}", live.frame());
+            assert_eq!(live.reruns().swaps, swaps, "the second job not swapped yet");
+            g += K;
+            continue;
+        }
+        let verdict = finalize(&mut live, &mut s, &mut present, g);
+        assert_eq!(verdict, Finalized::Agreed, "the cut at {g} (T {t:?}) at the oracle's root");
+        g += K;
+    }
+    if second_first {
+        let swaps = live.reruns().swaps;
+        while live.reruns().swaps == swaps && present < 600 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let t2 = live.rerun_floor();
+        assert!(t2.is_some_and(|t2| Frame(g) < t2), "the second swap above the next cut at {g}: {t2:?}");
+    }
+    // The next cuts, above T.
+    for _ in 0..3 {
+        let verdict = finalize(&mut live, &mut s, &mut present, g);
+        assert_eq!(verdict, Finalized::Agreed, "the cut at {g} above T {t:?} at the oracle's root");
+        g += K;
+    }
+    // And the live line itself holds the late pushes, once it is back at the present (@fable-reviewer's Low 1).
+    present += 2;
+    for _ in 0..200 {
+        if live.frame() >= Frame(present) {
+            break;
+        }
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.frame(), Frame(present), "the live line caught up");
+    assert_eq!(live.vector(), &vector_below(&s, present), "the live line holds the late pushes");
+    let top = (present - 1) / K * K;
+    assert_eq!(live.grid_root(Frame(top)), oracle.grid_root(Frame(top)), "the live root at {top}");
+}
+
+/// A roll-back that lands below a standing T by itself (@neon-reviewer's M1 on fix (i)): the ring's trim drops T's
+/// keyframe as the live line moves on (T off its age band's spacing), and an ordinary late push just above T then rolls
+/// the live line back to the keyframe below T, from the line without the late pushes. The cut at T going final moved
+/// the floor onto T's held state with nothing to re-base, and the next cut rooted from live keys without the push at
+/// 36. Every cut must go final `Agreed`, and the live line hold every push.
+#[test]
+fn a_roll_back_below_t_after_its_key_is_trimmed_keeps_the_swap_s_line() {
+    const P: u64 = 156;
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let mut take = |f: u64| {
+        let at = s.entries.get_mut(&Frame(f)).expect("a push");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(f));
+        }
+        e
+    };
+    let (early, above) = (take(36), take(P));
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    drive(&mut live, &mut s, 56, Some(0), None);
+    s.add(early);
+    let mut present = 136;
+    live.advance(Frame(present), &mut s);
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("a swap");
+    assert!(t.0 < P && P < t.0 + K, "the push at {P} just above T {t:?}");
+    // The live line moves on: the trim drops T's keyframe once it ages past its band's spacing.
+    while present < 240 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    // The push just above T comes late: a roll-back to the keyframe at or before it.
+    s.add(above);
+    present += 2;
+    let out = live.advance(Frame(present), &mut s);
+    assert!(
+        out.rolled_back_to.is_some_and(|k| k < t),
+        "the roll-back lands below T {t:?} (T's key trimmed): {:?}",
+        out.rolled_back_to
+    );
+    oracle.advance(Frame(present + 64), &mut all);
+    let mut height = 1000;
+    let mut g = 64;
+    while g <= t.0 + 3 * K {
+        height += 1;
+        let cut = cut_at(&s, height, g);
+        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
+        let fc = FinalCut { cut, root: want, voters: vec![] };
+        let mut verdict = live.finalize(&fc, &mut s);
+        while verdict == Finalized::NotReady && present < 600 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            verdict = live.finalize(&fc, &mut s);
+        }
+        assert_eq!(verdict, Finalized::Agreed, "the cut at {g} (T {t:?}) at the oracle's root");
+        g += K;
+    }
+    present += 2;
+    for _ in 0..200 {
+        if live.frame() >= Frame(present) {
+            break;
+        }
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.vector(), &vector_below(&s, present), "the live line holds every push");
+}
+
+/// [`rebased_below_t`], the next cut finalized while the second job runs, a cut final at T.
+#[test]
+fn a_cut_below_t_lacking_the_late_pushes_going_final_after_the_swap_keeps_the_swap_s_line() {
+    rebased_below_t(false, false);
+}
+
+/// [`rebased_below_t`] in pe-app's order: the second job swaps in before the next cut is finalized, which is then
+/// below the second T.
+#[test]
+fn a_cut_lacking_late_pushes_re_based_below_t_then_a_second_swap_keeps_the_next_cut_right() {
+    rebased_below_t(false, true);
+}
+
+/// [`rebased_below_t`] with no cut final at T: the first at or above T is above it, the floor landing on a state
+/// re-stepped from T's held state.
+#[test]
+fn a_cut_lacking_late_pushes_re_based_below_t_with_none_final_at_t_keeps_the_next_cut_right() {
+    rebased_below_t(true, false);
+}
+
 /// P2-1's red in pe-app (2026-12-01), the dark member stuck at 156, at the replica: a late push arrives after the
 /// source has lost frames its re-run needs (pe-agree's keep_s cap, a member dark longer than it). The re-run can't
 /// start, and the cuts that hold the push go to rung 2 (`Damaged`), rather than waiting for good. An import would end
