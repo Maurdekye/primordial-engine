@@ -917,6 +917,46 @@ fn a_joiner_imports_the_whole_state_from_empty() {
     assert_eq!(joiner.faults(), 0);
 }
 
+/// [`a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault`] with the joiner's source as
+/// pe-agree's joiner node keeps it: entries only from its join cut, 32, up (`kept_from` is the join cut's frame;
+/// `entries_at` answers `None` below it). The entry at 27 still arrives after the import, as row B's case has it; the
+/// refresh must still be wanted, and no fault counted (the joiner refresh item: does v0.1.3's refresh fire with a real
+/// agreement's source?).
+#[test]
+fn a_joiner_whose_source_keeps_nothing_below_its_import_still_wants_a_refresh_not_a_fault() {
+    let mut early = scene();
+    let late = early.iter().position(|e| e.entry.stamp == Frame(27)).map(|i| early.remove(i)).expect("27");
+    let mut ds = Source::default();
+    early.iter().cloned().for_each(|e| ds.add(e));
+    let mut donor = replica();
+    donor.advance(Frame(48), &mut ds);
+    let c32 = cut(&early, 4, 32);
+    let import = import_from(&mut donor, &mut ds, &c32);
+    let mut s = Source { horizon: Some(Frame(0)), kept: Frame(32), ..Source::default() };
+    early.iter().cloned().for_each(|e| s.add(e));
+    s.take_changed_from();
+    let mut joiner = replica().with_reruns();
+    assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
+    assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
+    joiner.advance(Frame(44), &mut s);
+    // The entry at 27 arrives: the import lacks it, and the source keeps nothing below 32.
+    s.add(late.clone());
+    let f0 = joiner.faults();
+    joiner.advance(Frame(48), &mut s);
+    let all: Vec<SignedEntry> = early.iter().cloned().chain([late.clone()]).collect();
+    let c40 = cut(&all, 5, 40);
+    let asked = joiner.root_at_cut(&c40, &mut s);
+    let (faults, wanted) = (joiner.faults() - f0, joiner.refresh_wanted());
+    println!(
+        "REFRESH kept_from 32: faults +{faults}, root at c40 {asked:?}, refresh_wanted {:?}",
+        wanted.as_ref().map(|c| c.at)
+    );
+    assert_eq!(faults, 0, "no protocol fault");
+    assert_eq!(asked, Err(RootError::Pending), "the cut holding the late entry waits for the refresh");
+    assert_eq!(wanted, Some(c40), "the refresh is wanted");
+}
+
 /// v0.1.3 row B, the joiner's refresh (the design note's 4): a joiner imports at 32 a state without the entry stamped
 /// at 27, which reaches it only afterwards. That is no fault: a cut that includes it gets no root of mine (`Pending`,
 /// and `finalize` waits) and is the refresh wanted. A cut that doesn't include it is rooted as before. An import at
