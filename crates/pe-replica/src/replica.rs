@@ -1439,6 +1439,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// A floor below the swap whose cut holds the late entries, and the copy's vector there (finalize_rerun): every
     /// covered cut is then held.
     rerun_held_floor: Option<(Frame, Vector)>,
+    /// The live line was rolled back below a standing swap's T (`roll_back` to a key below T: `rebase_on_floor` on a cut
+    /// below T that lacks the late entries, or a roll-back whose key at T the ring's trim dropped): its keys at and above
+    /// T are no longer the swap's, so the floor's next move onto a held state at or above T re-bases the live line there
+    /// (glue item, fault 1). Cleared by that re-base, the floor reaching T, the next swap and `cancel_rerun`.
+    rerun_live_rebased: bool,
     /// The last swap's frame and the lowest late entry the swaps since `Cv` installed: while `Cv` is below that frame
     /// and above that entry, its held state lacks an entry every later cut holds, so rung 1 can't replay from it. After
     /// a refused swap the frame is `u64::MAX`: until an import (`cancel_rerun` clears it).
@@ -1811,6 +1816,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
             rerun_held_floor: None,
+            rerun_live_rebased: false,
             cv_lacks_late: None,
             rerun_low: Frame(u64::MAX),
             catchup: VecDeque::new(),
@@ -2591,6 +2597,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // P6 step 5, back-to-back swaps: T replaces an earlier swap's T1 (whose held state `release` then drops), and
         // the covered cuts' vectors at T1 go with it: `rerun_root` folds each cut's set again, to T.
         self.rerun_floor = Some((t, root));
+        self.rerun_live_rebased = false;
         self.cut_vectors.clear();
         self.cut_vectors_t.clear();
         // The stranded run's first-seen frames stay (@fable-reviewer): a cut no line can root stays stranded across
@@ -2653,6 +2660,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.finals.retain(|f| f.0 != at);
         self.finals.push_back((at, mine));
         let held = self.held_here(&mine).is_some();
+        // The live line was re-based below T after the swap (`rerun_live_rebased`): its keys from the new floor up were
+        // stepped from the cut's state below T, without the late entries, not from the held state the floor now takes.
+        // Re-based on the floor, the next advance steps it up from that state (glue item, fault 1: a later cut rooted
+        // from those keys was `Diverged`). Read before `move_floor` puts the held snapshot at the floor. Otherwise a live
+        // key at T is the swap's installed state, with the held vector.
+        let rebased = held && self.rerun_live_rebased && at.frame >= t;
+        debug_assert!(
+            rebased
+                || !held
+                || at.frame != t
+                || self.ring.get(at.frame).is_none_or(|k| self.held_here(&mine).is_some_and(|h| h.vector == k.vector)),
+            "the live key at T {t:?} isn't the swap's held state"
+        );
+        let differs = if rebased { differs.or(Some(at.frame)) } else { differs };
         // C(1): a floor without a state is only ever below a standing T, which no roll-back goes below
         // ([`Self::finalize`]).
         debug_assert!(
@@ -2699,11 +2720,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(g) = differs {
             self.rebase_on_floor(g, mine);
         }
+        if rebased {
+            self.rerun_live_rebased = false;
+        }
         if matches!(verdict, Finalized::Agreed) {
             self.judge_checks(at.frame);
         }
         if at.frame >= t {
             self.rerun_floor = None;
+            self.rerun_live_rebased = false;
             self.rerun_held_floor = None;
             self.rerun_late = self.rerun.is_some() || self.rerun_pending.is_some();
             self.rerun_passed.clear();
@@ -2741,6 +2766,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.stranded_cuts.clear();
         self.stranded_alone.clear();
         self.rerun_held_floor = None;
+        self.rerun_live_rebased = false;
         self.cv_lacks_late = None;
         self.rerun_low = Frame(u64::MAX);
     }
@@ -5899,6 +5925,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.set_from = key.set.then(|| self.set_from.map_or(k, |s| s.min(k)));
         self.body_targets.clear();
         self.frame = k;
+        // Back below a standing T, the live line runs from a key without the late entries (a re-base below T, or a
+        // roll-back whose key at T the trim dropped): marked for the floor's move to T (@neon-reviewer's M1).
+        if self.rerun_floor.is_some_and(|(t, _)| k < t) {
+            self.rerun_live_rebased = true;
+        }
         self.stale_rows = stale;
         self.vector = vector;
         self.ring.truncate_after(k);
