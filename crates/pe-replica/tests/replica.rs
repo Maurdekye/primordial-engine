@@ -39,6 +39,11 @@ struct Source {
     slow_read: Duration,
     /// What every `entries_for_cut` read costs (C's slice time cap): a frame of re-step far dearer than its cost says.
     slow_each: Duration,
+    /// The entry log on disk (P2-8's spill), once [`Source::spill_below`] keeps one: the entries of the frames below
+    /// `kept`, each frame from `spill_from` up answered (an empty one too), the ones below no more (the log shed them).
+    /// `None`: no log, so a frame below `kept` is gone.
+    spilled: BTreeMap<Frame, Vec<SignedEntry>>,
+    spill_from: Option<Frame>,
 }
 
 impl Source {
@@ -48,6 +53,15 @@ impl Source {
         at.push(e);
         at.sort_by_key(|e| (e.entry.chain, e.entry.seq));
         self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
+    }
+
+    /// S3's cap moves everything below `frame` from memory to its entry log on disk.
+    fn spill_below(&mut self, frame: Frame) {
+        let kept = self.kept.max(frame);
+        let rest = self.entries.split_off(&kept);
+        self.spilled.extend(std::mem::replace(&mut self.entries, rest));
+        self.kept = kept;
+        self.spill_from.get_or_insert(Frame(0));
     }
 
     /// S3's cap trims everything below `frame`.
@@ -81,6 +95,10 @@ impl EntrySource for Source {
     fn horizon(&self) -> Option<Frame> {
         self.horizon
     }
+    fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        let logged = self.spill_from.is_some_and(|from| frame >= from);
+        (frame < self.kept && logged).then(|| self.spilled.get(&frame).cloned().unwrap_or_default())
+    }
     fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         if self.slow_next.replace(false) {
             std::thread::sleep(self.slow_read);
@@ -88,7 +106,12 @@ impl EntrySource for Source {
         if !self.slow_each.is_zero() {
             std::thread::sleep(self.slow_each);
         }
-        let all = self.entries_at(frame)?;
+        let all = if frame < self.kept && self.spill_from.is_some() {
+            let logged = self.spill_from.is_some_and(|from| frame >= from);
+            logged.then(|| self.spilled.get(&frame).map_or(&[][..], Vec::as_slice))?
+        } else {
+            self.entries_at(frame)?
+        };
         Some(match &self.for_cut {
             Some(answer) if frame < cut.at.frame => answer.get(&frame).cloned().unwrap_or_default(),
             _ if frame < cut.at.frame => {
@@ -2464,4 +2487,52 @@ fn a_carried_vote_s_root_is_not_served_to_finalize() {
     assert_eq!(a.floor_frame(), b.floor_frame());
     assert_eq!(changes_after(&mut a, &mut sa, AT + 24), changes_after(&mut b, &mut sb, AT + 24));
     assert_eq!(roots(&mut a, AT + 24), roots(&mut b, AT + 24));
+}
+
+/// C (@neon-reviewer's pre-landing review, H2): a frame below S3's memory cap that its entry log on disk answered
+/// once, and doesn't any more (the log shed its oldest segment past its byte cap, or broke). The replica remembered
+/// how far it had checked the log and skipped the frame after, so finalize re-stepped into the gap and answered
+/// `NotReady` every time: no rung 2, a stall for good. It must answer `Damaged`.
+#[test]
+fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall() {
+    const AT: u64 = 600;
+    let want = twin_root(AT);
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, None, 0, 2);
+    s.spill_below(Frame(300));
+    let c = cut(&scene(), 7, AT);
+    assert_eq!(a.root_at_cut(&c, &mut s), Ok(want), "read through the entry log on disk");
+    // The log sheds its oldest frames.
+    s.spill_from = Some(Frame(200));
+    let fc = FinalCut { cut: c, root: want, voters: vec![] };
+    let mut verdicts = Vec::new();
+    for _ in 0..8 {
+        a.advance(Frame(AT + 16), &mut s);
+        let v = a.finalize(&fc, &mut s);
+        verdicts.push(v);
+        if v != Finalized::NotReady {
+            break;
+        }
+    }
+    assert_eq!(verdicts.last(), Some(&Finalized::Damaged), "rung 2 is due, not a wait: {verdicts:?}");
+}
+
+/// C (@neon-reviewer's pre-landing review, M3): a vote's work that a floor move made stale (its lineage) in the same
+/// tick is dropped as such before another cut's call can carry it: carried, it would re-step from a start below the
+/// new floor and its root would be stamped with the new lineage.
+#[test]
+fn a_vote_s_work_a_floor_move_made_stale_is_dropped_not_carried() {
+    const AT: u64 = 1_200;
+    let all = scene();
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    a.advance(Frame(AT + 16), &mut s);
+    assert_eq!(a.root_at_cut(&cut(&all, 7, AT), &mut s), Err(RootError::Pending));
+    assert_eq!(a.rerun_status().root_working, Some(Frame(AT)));
+    // A cut near the base goes final at once (inline): the floor moves, the lineage with it.
+    let early = FinalCut { cut: cut(&all, 1, 8), root: twin_root(8), voters: vec![] };
+    assert_eq!(a.finalize(&early, &mut s), Finalized::Agreed);
+    // The next proposal's vote, in the same tick.
+    assert_eq!(a.root_at_cut(&cut(&all, 8, AT + 8), &mut s), Err(RootError::Pending));
+    let st = a.rerun_status();
+    assert_eq!(st.root_drops.lineage, 1, "dropped as stale: {:?}", st.root_drops);
+    assert_eq!((st.root_carried, st.root_working), (0, Some(Frame(AT + 8))), "the new cut's work, not the stale one");
 }

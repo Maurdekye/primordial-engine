@@ -72,6 +72,9 @@ struct Source {
     withhold: Option<Frame>,
     /// How many frames `entries_for_cut` gave (C's fold row).
     reads: std::cell::Cell<u64>,
+    /// At a chain's head, `entries_for_cut` gives only the entry the cut names (C's fork rows: an equivocating
+    /// author's two entries at one seq). Off unless a test sets it.
+    named_heads: bool,
 }
 
 impl Source {
@@ -101,7 +104,16 @@ impl EntrySource for Source {
             return Some(all.to_vec());
         }
         let hidden = self.hidden.filter(|(from, _)| cut.at.frame >= *from).map(|(_, e)| e);
-        let inc = |e: &&SignedEntry| cut.includes(&e.entry.chain, e.entry.seq) && Some(e.id()) != hidden;
+        // At a chain's head the cut names its entry: of an equivocating author's two at that seq, the cut's own.
+        let named = |e: &SignedEntry| {
+            !self.named_heads
+                || cut
+                    .heads
+                    .iter()
+                    .find(|h| h.chain == e.entry.chain)
+                    .is_none_or(|h| h.seq != e.entry.seq || h.entry == e.id())
+        };
+        let inc = |e: &&SignedEntry| cut.includes(&e.entry.chain, e.entry.seq) && Some(e.id()) != hidden && named(e);
         Some(all.iter().filter(inc).cloned().collect())
     }
     fn kept_from(&self) -> Frame {
@@ -5441,4 +5453,85 @@ fn ruling_e_s_cut_record_rows_in_the_busy_plane_scene() {
         mean(&r.root_rows_ns) / 1e3,
         f64::from(*r.root_rows_ns.iter().max().unwrap_or(&0)) / 1e3
     );
+}
+
+/// C's fold rows with an equivocating member (@neon-reviewer's pre-landing review, H1): the backlog pit with the re-run
+/// running, a covered cut asked at `f` (its set folded from the fold's start, then kept as the last cut folded), member
+/// 3's entry A at the head of that cut, a fork B of A (same seq, stamp and prev, another payload) and the builder after
+/// B; `f` is a cut frame where member 3 adds nothing before the next cut (8 frames on).
+fn forked_fold() -> (ReplicaImpl<PeWorld>, Source, Cut, u64, SignedEntry, SignedEntry, EntryBuilder) {
+    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
+    let mut live = live.with_reruns();
+    drive(&mut live, &mut s, 160, Some(0), None);
+    live.advance(Frame(330), &mut s);
+    for e in &backlog {
+        s.add(e.clone());
+    }
+    live.advance(Frame(332), &mut s);
+    assert_eq!(live.reruns().started, 1);
+    s.named_heads = true;
+    let three = keys().key(3);
+    let head3 = |c: &Cut| c.heads.iter().find(|h| h.author == three).map(|h| (h.seq, h.entry));
+    let f = (176..=312)
+        .step_by(K as usize)
+        .find(|&f| {
+            head3(&cut_at(&s, f / K, f))
+                .is_some_and(|(n, _)| n >= 2 && head3(&cut_at(&s, f / K + 1, f + K)).map(|h| h.0) == Some(n))
+        })
+        .expect("a cut frame where member 3 adds nothing for 8 frames");
+    let last = cut_at(&s, f / K, f);
+    assert_eq!(live.root_at_cut(&last, &mut s), Err(RootError::Pending), "the copy hasn't reached {f}");
+    let (seq, a_id) = head3(&last).expect("member 3's chain");
+    let mut mine: Vec<SignedEntry> =
+        s.entries.values().flatten().filter(|e| e.entry.author == three).cloned().collect();
+    mine.sort_by_key(|e| e.entry.seq);
+    let a = mine.iter().find(|e| e.id() == a_id).cloned().expect("A");
+    // Member 3's chain again, as it was below A, then B at A's seq: an equivocation.
+    let mut b3 = EntryBuilder::on_line(&keys(), 3, LINE);
+    for e in mine.iter().filter(|e| e.entry.seq < seq) {
+        let again = b3.next(e.entry.class, e.entry.stamp, e.entry.payload.clone());
+        assert_eq!(again.id(), e.id(), "the chain rebuilt");
+    }
+    let other = mine.iter().find(|e| e.entry.seq == seq - 1).expect("A's predecessor").entry.payload.clone();
+    let b = b3.next(a.entry.class, a.entry.stamp, other);
+    assert_ne!(b.id(), a.id());
+    s.add(b.clone());
+    (live, s, last, f, a, b, b3)
+}
+
+/// H1, the same seq: the newer cut names B where the last one named A. Folding on from the last cut's vector would keep
+/// A, so the copy, which stepped A, would vote its root on a cut whose set holds B. The newer cut's set is folded whole.
+#[test]
+fn a_cut_naming_a_fork_of_the_last_cut_s_head_is_folded_whole() {
+    let (mut live, mut s, last, f, _, b, _) = forked_fold();
+    let mut newer = cut_at(&s, f / K + 1, f + K);
+    for h in &mut newer.heads {
+        if h.chain == b.entry.chain {
+            assert_eq!(h.seq, b.entry.seq);
+            h.entry = b.id();
+        }
+    }
+    assert_ne!(newer.heads, last.heads, "the newer cut names the fork");
+    let before = live.reruns().folded_on;
+    let _ = live.root_at_cut(&newer, &mut s);
+    assert_eq!(live.reruns().folded_on, before, "a forked head isn't the last cut's set plus later entries");
+}
+
+/// H1, a higher seq: the newer cut's head extends B, stamped after the last cut's frame, so each entry it adds is
+/// stamped at or above that frame and the counts agree; but its chain isn't the last cut's below. Folded whole.
+#[test]
+fn a_cut_extending_a_fork_of_the_last_cut_s_head_is_folded_whole() {
+    let (mut live, mut s, _, f, _, b, mut b3) = forked_fold();
+    let next = b3.next(b.entry.class, Frame(f + 2), b.entry.payload.clone());
+    assert_eq!(next.entry.prev, Some(b.id()));
+    s.add(next.clone());
+    let mut newer = cut_at(&s, f / K + 1, f + K);
+    for h in &mut newer.heads {
+        if h.chain == next.entry.chain {
+            *h = ChainHead { chain: h.chain, author: h.author, seq: next.entry.seq, entry: next.id() };
+        }
+    }
+    let before = live.reruns().folded_on;
+    let _ = live.root_at_cut(&newer, &mut s);
+    assert_eq!(live.reruns().folded_on, before, "a head extending a fork isn't the last cut's set plus later entries");
 }
