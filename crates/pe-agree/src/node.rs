@@ -466,6 +466,30 @@ const ENTRIES_MSG_BYTES: usize = 1 << 20;
 /// so every read is served as before.
 const TRIM_PER_TICK: usize = 5_000;
 
+/// How many judged entries [`Node::finalize`] reads out of the log per tick, at most, before it publishes a final cut
+/// (v0.1.3 (i-2), the on-time ticks after a long return: one cut of a 5-minute backlog judged 55,094 entries, and its
+/// finalize took ~110 ms in one tick [V]). The judge walk is one call per cut; the cut is published, all at once, in
+/// the tick its read-out completes. Until then the cut stays at the head of the final queue: the state a cut waiting
+/// for an entry is in, so nothing reads a part of it.
+const APPLY_PER_TICK: usize = 5_000;
+
+/// The head of the final queue, judged and being read out of the log over several ticks ([`APPLY_PER_TICK`]). What
+/// it gathers takes effect only when it's published, in the order finalize has always used.
+struct Applying {
+    block: BlockId,
+    verdicts: Vec<(ChainKey, EntryRef, Verdict)>,
+    highs: Vec<(ChainKey, Frame)>,
+    /// The verdicts read out so far.
+    next: usize,
+    /// In verdict order: the effective entries, and those void as back-stamped.
+    effective: Vec<SignedEntry>,
+    back_stamped: Vec<SignedEntry>,
+    /// Per stamp, each judged entry: its place, id, and whether it is a fork (never final).
+    judged: BTreeMap<Frame, Vec<(ChainPlace, EntryRef, bool)>>,
+    /// Per author, its entries judged (no longer pending once published).
+    pending: BTreeMap<MemberKey, usize>,
+}
+
 /// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
 /// cap's span, so the bucket is unchanged at the defaults.
 const CHECK_BURST_S: f64 = 40.0;
@@ -751,13 +775,21 @@ pub struct Node {
     pub(crate) landings: crate::ready::Landings,
     /// (S3 v1.17, Part 3) The driver's history pins: each key's first kept frame.
     pins: BTreeMap<Hash, Frame>,
-    /// Trim passes (one per tick) that a pin stopped while the kept bytes were over `keep_bytes` (the coordinator's
-    /// ruling C: kept, reported): how long a pin held over the cap, in ticks, not how many entries it kept.
+    /// Trim passes (about one per tick: a tick that resumes a trim under way and then publishes a cut runs two) that a
+    /// pin stopped while the kept bytes were over `keep_bytes` (the coordinator's ruling C: kept, reported): how long a
+    /// pin held over the cap, in ticks, not how many entries it kept.
     pinned_over_cap: u64,
     /// [`TRIM_PER_TICK`] (a test may lower it), what this tick may still trim, and whether a trim stopped on it.
     trim_per_tick: usize,
     trim_budget: usize,
     trim_pending: bool,
+    /// [`APPLY_PER_TICK`] (a setting), what this tick may still read out, the cut being read out, and the most read
+    /// out in one tick so far.
+    apply_per_tick: usize,
+    apply_budget: usize,
+    applying: Option<Applying>,
+    applied_this_tick: usize,
+    max_applied_per_tick: usize,
     /// (9.2, a deferred merge) The driver's held merges: each package's base, and the final frame past which the hold
     /// lapses (twice the window past the merge's final cut).
     held_merges: BTreeMap<PackageId, (Frame, Frame)>,
@@ -1683,6 +1715,11 @@ impl Node {
             trim_per_tick: TRIM_PER_TICK,
             trim_budget: TRIM_PER_TICK,
             trim_pending: false,
+            apply_per_tick: APPLY_PER_TICK,
+            apply_budget: APPLY_PER_TICK,
+            applying: None,
+            applied_this_tick: 0,
+            max_applied_per_tick: 0,
             held_merges: BTreeMap::new(),
             merges_lapsed: 0,
             led_m: BTreeMap::new(),
@@ -3232,72 +3269,115 @@ impl Node {
 
     // ---- finality ----
 
-    /// Report the core's final blocks whose entries are all held, in order.
+    /// The final cut `block`'s judge walk from the final heads ([`Applying`]): `None` while an entry it names isn't
+    /// held (asked for), or for a chain that doesn't link (a fault).
+    fn judge_final(&mut self, block: &Block) -> Option<Applying> {
+        let parent = self.final_heads.clone();
+        let mut verdicts: Vec<(ChainKey, EntryRef, Verdict)> = Vec::new();
+        let mut highs: Vec<(ChainKey, Frame)> = Vec::new();
+        let mut missing = Vec::new();
+        for h in &block.cut.heads {
+            let key = ChainKey { author: h.author, chain: h.chain };
+            let from = parent.heads.binary_search_by(|p| p.chain.cmp(&h.chain)).ok().map(|i| parent.heads[i].entry);
+            if from == Some(h.entry) {
+                continue;
+            }
+            match self.log.judge(&key, from, h.entry, self.final_high.get(&key).copied()) {
+                Ok((v, high)) => {
+                    verdicts.extend(v.into_iter().map(|(id, v)| (key, id, v)));
+                    if let Some(f) = high {
+                        highs.push((key, f));
+                    }
+                }
+                Err(pe_log::SegmentError::Missing(x)) => missing.push(x),
+                Err(_) => {
+                    // A certified cut this member can't walk: more than t faulty voters. Never expected.
+                    self.events.push(AgreeEvent::Fault(Fault {
+                        from: block.proposer,
+                        author: Some(h.author),
+                        kind: FaultKind::Protocol,
+                        detail: "a final cut's chain does not link".into(),
+                    }));
+                    return None;
+                }
+            }
+        }
+        if !missing.is_empty() {
+            self.want(missing);
+            return None;
+        }
+        Some(Applying {
+            block: block.id(),
+            verdicts,
+            highs,
+            next: 0,
+            effective: Vec::new(),
+            back_stamped: Vec::new(),
+            judged: BTreeMap::new(),
+            pending: BTreeMap::new(),
+        })
+    }
+
+    /// Report the core's final blocks whose entries are all held, in order: each judged, read out of the log over as
+    /// many ticks as [`APPLY_PER_TICK`] needs, then published at once.
     fn finalize(&mut self) {
         if !self.ticked {
             return;
         }
         while let Some((block, qc)) = self.final_queue.first().cloned() {
-            let parent = self.final_heads.clone();
-            let mut verdicts: Vec<(ChainKey, EntryRef, Verdict)> = Vec::new();
-            let mut highs: Vec<(ChainKey, Frame)> = Vec::new();
-            let mut missing = Vec::new();
-            for h in &block.cut.heads {
-                let key = ChainKey { author: h.author, chain: h.chain };
-                let from = parent.heads.binary_search_by(|p| p.chain.cmp(&h.chain)).ok().map(|i| parent.heads[i].entry);
-                if from == Some(h.entry) {
-                    continue;
+            let block_id = block.id();
+            if self.applying.as_ref().is_some_and(|a| a.block != block_id) {
+                // The queue's head changed under it: what's read out so far is dropped, and the new head judged.
+                self.applying = None;
+            }
+            if self.applying.is_none() {
+                if self.apply_budget == 0 {
+                    // This tick's allowance is spent: the cut waits for the next tick.
+                    return;
                 }
-                match self.log.judge(&key, from, h.entry, self.final_high.get(&key).copied()) {
-                    Ok((v, high)) => {
-                        verdicts.extend(v.into_iter().map(|(id, v)| (key, id, v)));
-                        if let Some(f) = high {
-                            highs.push((key, f));
-                        }
-                    }
-                    Err(pe_log::SegmentError::Missing(x)) => missing.push(x),
-                    Err(_) => {
-                        // A certified cut this member can't walk: more than t faulty voters. Never expected.
-                        self.events.push(AgreeEvent::Fault(Fault {
-                            from: block.proposer,
-                            author: Some(h.author),
-                            kind: FaultKind::Protocol,
-                            detail: "a final cut's chain does not link".into(),
-                        }));
-                        return;
-                    }
+                let Some(a) = self.judge_final(&block) else { return };
+                self.apply_budget = self.apply_budget.saturating_sub(a.verdicts.len());
+                self.applying = Some(a);
+            }
+            let mut a = self.applying.take().expect("set above");
+            while a.next < a.verdicts.len() {
+                if self.apply_budget == 0 {
+                    self.applying = Some(a);
+                    return;
+                }
+                let (key, id, v) = a.verdicts[a.next];
+                a.next += 1;
+                self.apply_budget -= 1;
+                self.applied_this_tick += 1;
+                self.max_applied_per_tick = self.max_applied_per_tick.max(self.applied_this_tick);
+                let Some(e) = self.log.get(&key, &id).cloned() else { continue };
+                let fork = v == Verdict::Void(pe_log::VoidReason::Fork);
+                a.judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork));
+                *a.pending.entry(key.author).or_default() += 1;
+                match v {
+                    Verdict::Effective => a.effective.push(e),
+                    Verdict::Void(pe_log::VoidReason::BackStamped) => a.back_stamped.push(e),
+                    // A fork of an included entry: the equivocation was reported when it arrived; it never applies.
+                    Verdict::Void(pe_log::VoidReason::Fork) => {}
                 }
             }
-            if !missing.is_empty() {
-                self.want(missing);
-                return;
-            }
+            // Read out: publish the cut, all at once, in the order finalize has always used.
+            let Applying { highs, effective, back_stamped, judged, pending, .. } = a;
+            let old_ff = self.final_heads.at.frame;
             self.final_queue.remove(0);
             self.final_high.extend(highs);
             // A final cut can make a chain silent, or restore it: rebuild the reports (scale fix 5.3).
             self.lateness_dirty = true;
             let at = block.cut.at;
-            let old_ff = parent.at.frame;
-            let mut touched: Vec<Frame> = Vec::new();
-            let mut effective: Vec<SignedEntry> = Vec::new();
-            // Per stamp, each judged entry: its place, id, and whether it is a fork (never final).
-            let mut judged: BTreeMap<Frame, Vec<(ChainPlace, EntryRef, bool)>> = BTreeMap::new();
-            for (key, id, v) in verdicts {
-                let Some(e) = self.log.get(&key, &id).cloned() else { continue };
-                let fork = v == Verdict::Void(pe_log::VoidReason::Fork);
-                judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork));
-                if let Some(c) = self.pending_by_author.get_mut(&key.author) {
-                    *c = c.saturating_sub(1);
-                }
-                match v {
-                    Verdict::Effective => effective.push(e),
-                    Verdict::Void(pe_log::VoidReason::BackStamped) => {
-                        self.voided(&e, pe_seams::agree::VoidReason::BackStamped, at);
-                    }
-                    // A fork of an included entry: the equivocation was reported when it arrived; it never applies.
-                    Verdict::Void(pe_log::VoidReason::Fork) => {}
+            for (author, n) in pending {
+                if let Some(c) = self.pending_by_author.get_mut(&author) {
+                    *c = c.saturating_sub(n);
                 }
             }
+            for e in &back_stamped {
+                self.voided(e, pe_seams::agree::VoidReason::BackStamped, at);
+            }
+            let mut touched: Vec<Frame> = Vec::new();
             // The epoch's final log has no earlier change: the epoch ends at the first cut with one.
             let mut changes = Changes::default();
             let mut tally = std::mem::take(&mut self.tally);
@@ -6058,6 +6138,23 @@ impl Node {
         self.fold_truncations.get()
     }
 
+    /// How many judged entries finalize reads out of the log a tick, at most ([`APPLY_PER_TICK`]), from the next tick
+    /// on: a setting for tests (1 reads a final cut out over as many ticks as it has entries), not for tuning.
+    pub fn set_apply_per_tick(&mut self, n: usize) {
+        self.apply_per_tick = n.max(1);
+    }
+
+    /// The most judged entries finalize read out in one tick so far (the judge walk itself not counted).
+    pub fn max_applied_per_tick(&self) -> usize {
+        self.max_applied_per_tick
+    }
+
+    /// Tests: whether a final cut is being read out (judged, not yet published).
+    #[cfg(test)]
+    pub(crate) fn applying(&self) -> bool {
+        self.applying.is_some()
+    }
+
     /// Tests: how many final entries a tick may trim ([`TRIM_PER_TICK`]), from now on.
     #[cfg(test)]
     pub(crate) fn set_trim_per_tick(&mut self, n: usize) {
@@ -6691,6 +6788,8 @@ impl Agreement for Node {
         self.sigs.set_every(pe_seams::sig_interval(self.cfg.sig_every, self.cfg.cut_every(rate)));
         self.ticked = true;
         self.trim_budget = self.trim_per_tick;
+        self.apply_budget = self.apply_per_tick;
+        self.applied_this_tick = 0;
         if self.trim_pending {
             self.trim();
         }

@@ -5343,3 +5343,5 @@ mod bucket_margin;
 mod root_cache;
 // v0.1.3 (the on-time ticks after a 5-min return, (i)): a trim bounded per tick serves every frame as before.
 mod staged;
+// v0.1.3 ((i-2)): a final cut read out over several ticks finalizes as one read out at once.
+mod sliced;
