@@ -6058,3 +6058,135 @@ fn a_cut_extending_a_fork_of_the_last_cut_s_head_is_folded_whole() {
     let _ = live.root_at_cut(&newer, &mut s);
     assert_eq!(live.reruns().folded_on, before, "a head extending a fork isn't the last cut's set plus later entries");
 }
+
+/// The driver at the seam (fault 2 of the glue item): an agreement over [`Source`] whose final cut the row sets, as a
+/// read-out that steps one commit's cuts a tick apart does. It wants no roots, so the driver only advances and
+/// finalizes.
+struct Seam<'a> {
+    s: &'a mut Source,
+    fc: Option<FinalCut>,
+}
+
+impl EntrySource for Seam<'_> {
+    fn final_cut(&self) -> Option<&FinalCut> {
+        self.fc.as_ref()
+    }
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        self.s.entries_at(frame)
+    }
+    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.s.entries_for_cut(cut, frame)
+    }
+    fn kept_from(&self) -> Frame {
+        self.s.kept_from()
+    }
+    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
+        self.s.keep_final_from(cv, floor)
+    }
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        self.s.take_changed_from()
+    }
+    fn horizon(&self) -> Option<Frame> {
+        self.s.horizon()
+    }
+    fn keep_from(&mut self, tail: Frame) {
+        self.s.keep_from(tail)
+    }
+    fn void_reason(&self, entry: &pe_seams::EntryRef) -> Option<pe_seams::agree::VoidReason> {
+        self.s.void_reason(entry)
+    }
+}
+
+impl pe_seams::Agreement for Seam<'_> {
+    fn sign_frame(&mut self, _: pe_seams::SigPoint) {}
+    fn line(&self) -> LineId {
+        LINE
+    }
+    fn submit(&mut self, entry: pe_seams::Entry) -> Result<SignedEntry, pe_seams::SubmitError> {
+        Ok(SignedEntry { entry, sig: pe_seams::Signature([0; 64]) })
+    }
+    fn receive(
+        &mut self,
+        _: pe_seams::PeerId,
+        _: pe_seams::Lane,
+        _: &[u8],
+        _: HostTime,
+    ) -> Result<(), pe_seams::Fault> {
+        Ok(())
+    }
+    fn tick(&mut self, _: HostTime, _: &dyn pe_seams::FrameClock) -> Vec<pe_seams::Outgoing> {
+        Vec::new()
+    }
+    fn wants_roots(&self) -> Vec<Cut> {
+        Vec::new()
+    }
+    fn vote(&mut self, _: &CutRef, _: Hash, _: pe_seams::SelfTest) -> pe_seams::VoteResult {
+        pe_seams::VoteResult::Voted
+    }
+    fn hold_votes_from(&mut self, _: Frame) {}
+    fn release_votes_from(&mut self, _: Frame) {}
+    fn final_entries(&self, _: &CutRef, _: &CutRef) -> Option<Vec<SignedEntry>> {
+        None
+    }
+    fn members(&self) -> Vec<pe_seams::MemberKey> {
+        Vec::new()
+    }
+    fn stats(&self) -> pe_seams::AgreeStats {
+        pe_seams::AgreeStats::default()
+    }
+    fn events(&mut self) -> Vec<pe_seams::AgreeEvent> {
+        Vec::new()
+    }
+}
+
+/// Fault 2 of the glue item, at the seam: my replica imported the reference's state at h20 (frame 160), a cut not
+/// final yet, and h19, below it, then goes final alone for `alone` ticks before h20 does. Below my last import no
+/// history of mine is left to compare: the driver skips h19, as a height `final_cut()` jumps over, and passes h20, which
+/// goes final `Agreed` from the imported state. Before the skip, h19 went to `finalize`, which answered `Damaged`: a
+/// false damaged line in the cut log and a rung 2 that fails.
+fn final_below_my_import(alone: u64) {
+    let (mut live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
+    drive(&mut live, &mut s, 56, Some(0), None);
+    assert_eq!(live.floor_frame(), Frame(56));
+    live.advance(Frame(170), &mut s);
+    // The import at h20: the reference's state at a cut not final yet (a split repair, or a joiner's refresh).
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(170), &mut all);
+    let c20 = cut_at(&s, 20, 160);
+    let import = full_import(&mut oracle, &mut all, &c20);
+    let r20 = import.target_root;
+    assert!(live.import_at_cut(&GroupSel::Domain, import, &mut s).is_ok(), "the import at h20");
+    let c19 = cut_at(&s, 19, 152);
+    let r19 = oracle.grid_root(Frame(152)).expect("the reference's root at h19");
+    let mut driver = pe_replica::Driver::new();
+    let mut seam = Seam { s: &mut s, fc: Some(FinalCut { cut: c19, root: r19, voters: vec![] }) };
+    let mut present = 170;
+    for _ in 0..alone {
+        present += 2;
+        let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
+        assert!(
+            r.finalized.iter().all(|(c, _)| c.height != 19),
+            "h19, below my last import, isn't passed to finalize: {:?}",
+            r.finalized
+        );
+    }
+    seam.fc = Some(FinalCut { cut: c20.clone(), root: r20, voters: vec![] });
+    present += 2;
+    let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
+    assert_eq!(r.finalized, vec![(c20.at, Finalized::Agreed)], "h20 goes final from the imported state");
+}
+
+/// [`final_below_my_import`] in a sliced read-out's order: one commit's h19 a tick before its h20 (the split repair's
+/// case, seen in pe-app's both_cut_logs row at pace 32).
+#[test]
+fn a_final_cut_below_my_last_import_is_skipped_by_the_driver_and_the_next_goes_final() {
+    final_below_my_import(1);
+}
+
+/// [`final_below_my_import`] in a joiner refresh's order [I, two-chain finality]: at n = 2 the cut before the stuck one
+/// goes final only once my vote certifies the stuck one, after my import there, and stays the final cut alone for a
+/// while.
+#[test]
+fn a_final_cut_below_a_refresh_s_import_final_alone_for_a_while_is_skipped_every_tick() {
+    final_below_my_import(5);
+}
