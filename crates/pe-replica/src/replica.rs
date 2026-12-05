@@ -1438,9 +1438,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The spans of re-bases whose excuse lapsed unused (the newest few), for [`RerunCounts::excuse_lapsed`].
     excused_lapsed: Vec<(Frame, Frame)>,
     /// The span `[floor, T)` a re-base below a standing T kept on the swap's line ((ii)): its live state differs from a
-    /// cut made before the late entries though its stepped ids match one, so [`Self::first_difference`] counts it as a
-    /// difference (a second such cut re-bases too), and a later floor move onto a frame there finds no live key by
-    /// design, not a refused hold ([`Self::kept_key_unheld`]). It ends with the re-run.
+    /// cut made before the late entries though its stepped ids match one, so `finalize` counts it as a difference
+    /// ([`Self::kept_line_from`]; a second such cut re-bases too), and a later floor move onto a frame there finds no
+    /// live key by design, not a refused hold ([`Self::kept_key_unheld`]). It ends with the re-run.
     kept_line: Option<(Frame, Frame)>,
     swap_within: Option<u64>,
     /// The frame of the last swap and my root there, while the floor is below it: no on-loop rollback goes below it,
@@ -6190,21 +6190,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
     // stamped back), which `entries_at` rightly leaves out, so counting the entries it sees would refuse such a cut
     // for ever (@harness-eng, under S3's covered-only void rule). So it never answers `MissingEntries`.
 
-    /// The first frame from the floor below the cut's frame whose live entries are not exactly the cut's, compared in
-    /// apply order, the order `stepped` records; or the first frame of the kept line's span ((ii), [`Self::kept_line`]),
-    /// whose state isn't such a cut's whatever its ids.
-    fn first_difference(&self, cut: &Cut, source: &dyn EntrySource) -> Option<Frame> {
-        let ids = self.first_ids_difference(cut, source);
+    /// The first frame of the kept line's span ((ii), [`Self::kept_line`]) from the floor below the cut's frame: its
+    /// state isn't a lacking cut's whatever its ids. Only `finalize` reads it, to re-base such a cut's records there;
+    /// which state roots a set is the ids' question ([`Self::first_difference`]), so a vote or a frame signature's set
+    /// root at or above T still takes the live root (@fable-reviewer's finding on 3c955001f).
+    fn kept_line_from(&self, cut: &Cut) -> Option<Frame> {
         let base = self.base_frame();
-        let kept = self.kept_line.map(|(from, t)| (from.max(base), t)).filter(|(f, t)| f < t && *f < cut.at.frame);
-        match (ids, kept) {
-            (Some(g), Some((k, _))) => Some(g.min(k)),
-            (g, k) => g.or(k.map(|(k, _)| k)),
-        }
+        self.kept_line.map(|(from, t)| (from.max(base), t)).filter(|(f, t)| f < t && *f < cut.at.frame).map(|(f, _)| f)
     }
 
-    /// [`Self::first_difference`] by the stepped ids alone: an entry the cut and the live line differ on.
-    fn first_ids_difference(&self, cut: &Cut, source: &dyn EntrySource) -> Option<Frame> {
+    /// The first frame from the floor below the cut's frame whose live entries are not exactly the cut's, compared in
+    /// apply order, the order `stepped` records.
+    fn first_difference(&self, cut: &Cut, source: &dyn EntrySource) -> Option<Frame> {
         (self.base_frame().0..cut.at.frame.0).map(Frame).find(|&g| {
             // A frame no longer kept counts as different (`my_root` refuses before asking).
             let Some(all) = source.entries_for_cut(cut, g) else { return true };
@@ -8197,11 +8194,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         };
         // Whether the live history below the cut's frame stepped exactly the cut's entries, asked before the floor
         // moves past those frames.
-        let differs = self.first_difference(&cut.cut, &*source);
-        // Where a report is coming from: the ids' difference, the same frame unless the kept line's span came first.
-        let excuse = match differs {
-            Some(g) if self.kept_line.is_some() => self.first_ids_difference(&cut.cut, &*source).filter(|e| *e >= g),
-            d => d,
+        // And the kept line's span ((ii)), whose state differs whatever its ids: the earlier of the two re-bases. A change
+        // report comes only for the ids' difference, so only that one arms an excuse.
+        let excuse = self.first_difference(&cut.cut, &*source);
+        let differs = match (excuse, self.kept_line_from(&cut.cut)) {
+            (Some(g), Some(k)) => Some(g.min(k)),
+            (g, k) => g.or(k),
         };
         // C: a sliced re-step's records start at its first slice's frame, and every roll-back below it restarts the work
         // (`root_work_changed_at`), so the fresh difference isn't below it (@fable-reviewer's review 1, Low).

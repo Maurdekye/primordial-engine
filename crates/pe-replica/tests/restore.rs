@@ -1475,6 +1475,14 @@ fn rebased_below_t(o: Rebased) {
             live.advance(Frame(present), &mut s);
         }
         assert_eq!(live.reruns().started, started, "(ii): no second job from the re-base: {:?}", live.reruns());
+        // A frame signature's set root at T for the live line's heads, with the kept line's span standing: the live
+        // root, as the oracle's, not a re-step from the floor's key refused as the wrong set (@fable-reviewer's finding
+        // on 3c955001f).
+        assert!(live.frame() >= t, "the live line at or above T");
+        let heads = cut_at(&s, 0, t.0).heads;
+        let want = oracle.grid_root(t).expect("the oracle's root at T");
+        assert_eq!(live.root_of_set(t, &heads, &s), Ok(want), "(ii): the set root at T");
+        assert_eq!(live.sig_counts().wrong_set, 0, "(ii): no set refused as wrong");
     }
     let mut g = 72;
     if two_lacking {

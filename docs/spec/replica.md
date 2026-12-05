@@ -791,11 +791,12 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     below T rolls nothing back: a difference below the floor changes nothing at or above T, whose line stepped what the
     source holds. It drops the old line's keys and live roots in (floor, T), which were stepped from a history holding
     an entry the floor's cut leaves out (a later cut there re-steps from the floor's cut-exact key), and counts [floor,
-    T) as a difference from then on (`kept_line`): its stepped ids match a lacking cut's there while the state doesn't,
-    so a second lacking cut below T re-bases too (`RerunCounts::kept_rebases` counts these re-bases). A re-base whose
-    only difference is that span arms no excuse, since no change report is coming for it and an armed excuse would take
-    a real late entry in its span for one, fixes the records in [g, floor) as before, and keeps the live outcomes from
-    the floor up. The records in [g, floor) then describe the cut's history while the live state follows the swap's
+    T) as a difference at a finalize from then on (`kept_line`; a vote's or a frame signature's set root still asks the
+    ids alone, so at or above T it takes the live root): its stepped ids match a lacking cut's there while the state
+    doesn't, so a second lacking cut below T re-bases too (`RerunCounts::kept_rebases` counts these re-bases). A re-base
+    whose only difference is that span arms no excuse, since no change report is coming for it and an armed excuse would
+    take a real late entry in its span for one, fixes the records in [g, floor) as before, and keeps the live outcomes
+    from the floor up. The records in [g, floor) then describe the cut's history while the live state follows the swap's
     line, which holds the left-out entry: the held-over rule's normal state, which the next cut that includes the entry
     corrects. The re-base's own change report (S3 reports one at g; the unit source doesn't) still rolls the live line
     back to T and re-steps it to the present, the same state: a report names only its lowest frame, so it can't tell a
