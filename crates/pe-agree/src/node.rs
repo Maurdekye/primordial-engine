@@ -553,6 +553,9 @@ struct FoldState {
 /// import lacks ([`Node::hold_below`]), over two report periods. A joiner's replica doesn't advance while it imports,
 /// so every frame trimmed then is held at once; the pe-app refresh row measures that against this cap.
 const HELD_BELOW_BYTES: usize = 4 << 20;
+/// The frames one slot of [`Node::held_short`] records before its overflow flag stands for the rest (the held_short
+/// bound item, @fable-reviewer's Low 1 on 57f74a198): a node nobody takes changes from drops a frame at every trim.
+const HELD_SHORT_FRAMES: usize = 1024;
 
 pub struct Node {
     cfg: NodeConfig,
@@ -685,6 +688,9 @@ pub struct Node {
     /// Per slot, the frames the byte cap dropped an entry of: [`EntrySource::entries_held`] answers `None` there until
     /// the rotation clears them, never part of a frame (@fable-reviewer's point 1).
     pub(crate) held_short: [std::collections::BTreeSet<Frame>; 2],
+    /// Per slot, whether the cap dropped a frame past [`HELD_SHORT_FRAMES`] unrecorded: while either is set,
+    /// [`EntrySource::entries_held`] answers `None` for every frame, as any could be one of them.
+    pub(crate) held_short_over: [bool; 2],
     held_bytes: usize,
     /// The hold's byte cap: [`HELD_BELOW_BYTES`] (a row lowers it).
     pub(crate) held_cap: usize,
@@ -1643,6 +1649,7 @@ impl Node {
             started_at: start,
             held_below: [BTreeMap::new(), BTreeMap::new()],
             held_short: [Default::default(), Default::default()],
+            held_short_over: [false; 2],
             held_bytes: 0,
             held_cap: HELD_BELOW_BYTES,
             held_dropped: 0,
@@ -5591,12 +5598,17 @@ impl Node {
 
     /// A final frame the trim removed that no spill covers: held whole for the replica's next read of what its import
     /// lacks (S2 v1.28), up to `held_cap`. Past it the frame is marked short and answers `None` until the rotation
-    /// clears it, never part of itself (a node whose replica never takes grows only the short set, one frame each).
+    /// clears it, never part of itself. The short set records up to [`HELD_SHORT_FRAMES`]; past them the slot's
+    /// overflow flag stands for the rest, so a node whose replica never takes stays bounded.
     fn hold_below(&mut self, f: Frame, v: Vec<SignedEntry>) {
         let bytes: usize = v.iter().map(entry_bytes).sum();
         if self.held_bytes + bytes > self.held_cap {
             self.held_dropped += v.len() as u64;
-            self.held_short[0].insert(f);
+            if self.held_short[0].len() < HELD_SHORT_FRAMES {
+                self.held_short[0].insert(f);
+            } else if !self.held_short[0].contains(&f) {
+                self.held_short_over[0] = true;
+            }
             return;
         }
         self.held_bytes += bytes;
@@ -6190,12 +6202,14 @@ impl EntrySource for Node {
     }
 
     fn take_changed_from(&mut self) -> Option<Frame> {
-        // The held entries below `started_at` rotate (S2 v1.28): what the trim held since the previous take is read by
-        // the advance taking this change; what it held before that, which that advance read, goes.
+        // The held frames rotate (S2 v1.28), with their short sets and overflow flags: what the trim held since the
+        // previous take is read by the advance taking this change; what it held before that, which that advance read,
+        // goes.
         let old = std::mem::take(&mut self.held_below[1]);
         self.held_bytes = self.held_bytes.saturating_sub(old.values().flatten().map(entry_bytes).sum());
         self.held_below[1] = std::mem::take(&mut self.held_below[0]);
         self.held_short[1] = std::mem::take(&mut self.held_short[0]);
+        self.held_short_over = [false, self.held_short_over[0]];
         self.changed_from.take()
     }
 
@@ -6249,15 +6263,16 @@ impl EntrySource for Node {
 
     /// (S2 v1.28) Below `kept_from`: the frame's entries still in memory, final ones not trimmed yet, those the hold
     /// keeps (`held_below`, through the take that reports them) and the pending ones served at it, in `entries_at`'s
-    /// order; `None` for a frame the hold's cap cut short, or one a spill no longer covers. Not the frame's set (a
+    /// order; `None` for a frame the hold's cap cut short (any frame, once the short set overflowed), or one a spill
+    /// no longer covers. Not the frame's set (a
     /// joiner never received the log below its join cut): only the replica's note of entries its import lacks reads it
     /// (@fable-reviewer's proposal, the joiner refresh item). `None` at or above `kept_from`.
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         if frame >= self.kept_from {
             return None;
         }
-        // A frame the cap cut short answers None, never part of it.
-        if self.held_short.iter().any(|s| s.contains(&frame)) {
+        // A frame the cap cut short answers None, never part of it; past the short set's bound, every frame does.
+        if self.held_short_over.contains(&true) || self.held_short.iter().any(|s| s.contains(&frame)) {
             return None;
         }
         // A frame a spill held and no longer covers (below its `low` since, or broken), not in the hold: its final

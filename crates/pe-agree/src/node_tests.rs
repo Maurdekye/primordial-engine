@@ -4349,7 +4349,8 @@ fn a_joiner_s_hold_at_its_cap_answers_none_for_a_frame_it_cut_short() {
 
 /// The short set's bound (@fable-reviewer's Low 1 on 57f74a198): a spill-less node nobody takes changes from, its
 /// hold at its byte cap, marks every frame its trim removes short. That set must stay bounded (1,024 frames), and
-/// each frame in it still answers `None`.
+/// each frame in it still answers `None`; past the bound every frame below `kept_from` answers `None`, as any could be
+/// one dropped unrecorded, until two takes rotate the overflow flag out.
 #[test]
 fn a_node_nobody_takes_from_keeps_its_short_set_bounded() {
     let mut s = Sim::with(2, 406, |c| c.keep_s = 0.2);
@@ -4365,6 +4366,16 @@ fn a_node_nobody_takes_from_keeps_its_short_set_bounded() {
         assert!(pe_seams::EntrySource::entries_held(&s.nodes[0], *f).is_none(), "{f:?}: None");
     }
     assert!(len <= 1_024, "the short set stays bounded: {len} frames");
+    assert!(s.nodes[0].held_short_over[0], "past the bound, the slot's overflow flag is set");
+    let kept = pe_seams::EntrySource::kept_from(&s.nodes[0]);
+    for f in (0..kept.0).map(Frame) {
+        let v = pe_seams::EntrySource::entries_held(&s.nodes[0], f);
+        assert!(v.is_none(), "{f:?} below kept_from {kept:?}: None past the bound: {v:?}");
+    }
+    let _ = s.nodes[0].take_changed_from();
+    assert!(s.nodes[0].held_short_over[1], "the first take moves the flag to the previous slot");
+    let _ = s.nodes[0].take_changed_from();
+    assert_eq!(s.nodes[0].held_short_over, [false; 2], "the second take clears it");
 }
 
 /// A spill-less member with a short keep window (@shader-lang's edge 2 on 0e04bef6c): its trim removes frames as fast
