@@ -70,6 +70,8 @@ struct Source {
     /// anyway, as pe-app's coalescer does at or past the replica's frame (the seam allows it). `None` unless a test
     /// sets it, before each advance, to the replica's frame.
     withhold: Option<Frame>,
+    /// How many frames `entries_for_cut` gave (C's fold row).
+    reads: std::cell::Cell<u64>,
 }
 
 impl Source {
@@ -93,6 +95,7 @@ impl EntrySource for Source {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.reads.set(self.reads.get() + 1);
         let all = self.entries_at(frame)?;
         if frame >= cut.at.frame {
             return Some(all.to_vec());
@@ -1088,6 +1091,46 @@ fn a_covered_cut_is_rooted_by_the_line_whose_vector_it_has() {
     let fc = FinalCut { cut: after, root, voters: vec![] };
     assert_eq!(live.finalize(&fc, &mut s), Finalized::NotReady, "final only once P4 swaps the copy in");
     assert_eq!(live.faults(), faults);
+}
+
+/// C (the 5-minute returner, @shader-lang's counter run, 2026-12-04): while a backlog stamped below the floor is
+/// re-run, each new covered cut's vote folds that cut's set vector. It went from the fold's start below the floor every
+/// time, so a returner far behind read ~10k frames from S3's entry log every 6th frame (0.6-1.6 s a tick). Each new cut
+/// now goes on from the last one's vector, reading only the frames between the two, and the vectors are still the
+/// cuts' sets: the copy's root at the newest cut is the oracle's.
+#[test]
+fn each_new_covered_cut_s_set_is_folded_on_from_the_last_cut_s() {
+    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
+    let mut live = live.with_reruns();
+    drive(&mut live, &mut s, 160, Some(0), None);
+    live.advance(Frame(330), &mut s);
+    for e in &backlog {
+        s.add(e.clone());
+    }
+    live.advance(Frame(332), &mut s);
+    assert_eq!(live.reruns().started, 1);
+    // A cut every 8 frames above the floor (160), each asked once, as each new proposal's vote is; the job's copy is
+    // far below them, so each is `Pending`.
+    let mut reads = Vec::new();
+    for f in (176..=328).step_by(K as usize) {
+        let cut = cut_at(&s, f / K, f);
+        let before = s.reads.get();
+        assert_eq!(live.root_at_cut(&cut, &mut s), Err(RootError::Pending), "the copy hasn't reached {f}");
+        reads.push((f, s.reads.get() - before));
+    }
+    // The first cut folds from the fold's start, at or below the floor; every later one only the 8 frames on.
+    assert!(reads[0].1 >= 176 - 160, "the first cut's fold ran: {reads:?}");
+    assert!(reads[1..].iter().all(|&(_, n)| n <= 2 * K), "each later cut reads only the frames on: {reads:?}");
+    let newest = cut_at(&s, 328 / K, 328);
+    let mut present = 332;
+    while live.last_rerun().is_none() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    let root = live.root_at_cut(&newest, &mut s).expect("the copy's root");
+    assert_eq!(Some(root), oracle.grid_root(Frame(328)), "the copy's root is the oracle's");
 }
 
 /// P6 (the user's never-rewind rule): a second late push below the running job's base doesn't rewind or replace it.

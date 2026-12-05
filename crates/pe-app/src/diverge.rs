@@ -24,8 +24,8 @@ use pe_diverge::{Action, Config, Counters, Diverge, FaultBundle};
 use pe_physics::SelfTestDigest;
 use pe_seams::agree::Fault;
 use pe_seams::{
-    AgreeEvent, Agreement, Cut, CutRef, Finalized, FrameClock, HostTime, MemberKey, Outgoing, Replica, SelfTest,
-    VoteResult,
+    AgreeEvent, Agreement, Cut, CutRef, FinalCut, Finalized, FrameClock, HostTime, MemberKey, Outgoing, Replica,
+    SelfTest, VoteResult,
 };
 
 use crate::fault::Fault as InjectedFault;
@@ -211,6 +211,7 @@ impl DivergeLoop {
         &mut self,
         events: &[AgreeEvent],
         finalized: &[(CutRef, Finalized)],
+        passed: Option<&FinalCut>,
         replica: &mut dyn Replica,
         agree: &mut dyn Agreement,
         now: HostTime,
@@ -232,12 +233,14 @@ impl DivergeLoop {
             finalized.iter().filter(|(_, f)| !matches!(f, Finalized::NotReady)).cloned().collect();
         let fc = agree.final_cut().cloned();
         let final_frame = fc.as_ref().map(|f| f.cut.at.frame);
-        // The driver finalizes only `final_cut()`, so a result is always for it.
+        // A result is for the final cut the driver passed (`passed`): `final_cut()`, or (C) an older one whose root the
+        // replica worked on across calls, passed again after `final_cut()` moved on. Either is compared against its
+        // own root; only a cut neither gives (none today) is told as final without a verdict.
         let on_final =
             |d: &mut Diverge, cut: &CutRef, f: Finalized, replica: &mut dyn Replica, agree: &mut dyn Agreement| {
-                match &fc {
-                    Some(fc) if fc.cut.at == *cut => d.on_final(fc, f, replica, agree, now, clock),
-                    _ => d.on_cut_final(*cut),
+                match passed.filter(|p| p.cut.at == *cut).or(fc.as_ref().filter(|fc| fc.cut.at == *cut)) {
+                    Some(fc) => d.on_final(fc, f, replica, agree, now, clock),
+                    None => d.on_cut_final(*cut),
                 }
             };
         let in_list: BTreeSet<CutRef> = events

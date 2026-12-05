@@ -717,6 +717,10 @@ pub trait Replica: Send {
     /// never below two frames at the world's rate: a smaller value is raised to that floor, because real time adds a
     /// frame per call and a budget of one frame would never catch up (@design-reviewer's Low on 549f4ca4).
     fn set_budget(&mut self, simulated: Duration);
+    /// (S2 v1.25) A fixed cost a frame for a root's re-step worked on across calls (C, the 5-minute absence), as a
+    /// driver whose budget charges a fixed cost a live frame gives it: one cost model per run. `None` measures it.
+    /// Ignored by a replica that doesn't slice its roots.
+    fn set_root_cost(&mut self, _cost: Option<Duration>) {}
 
     /// Re-simulate from the earliest changed frame, never below the replica's own floor (the last cut it finalized,
     /// which can be older than the line's newest final cut), then step new frames up to `present`, exclusive, within
@@ -1106,6 +1110,57 @@ pub struct RerunStatus {
     /// (S2 v1.23) Finalizes held back because my root at the cut came from a running job's copy no swap had handed
     /// over yet, waiting for that swap (replica.md, P4, "A cut a running copy rooted").
     pub final_waits: u64,
+    /// (S2 v1.24) Frames of the history below the floor read from the source's entry log on disk
+    /// ([`EntrySource::entries_spilled`], P2-8's replica side): a re-run's fold and feed for a member back from
+    /// longer than the source keeps in memory.
+    pub spill_reads: u64,
+    /// (S2 v1.24) Covered cuts this machine refused at vote time (`Damaged`) because a late entry's re-run was lost
+    /// (no base: a frame kept neither in memory nor on disk; or a failed job) with nothing running that could root
+    /// them, once per cut; and, while that state holds, the frame of the lowest lost change. Rung 2 starts only from a
+    /// final cut, so if the members in this state block the quorum, finality stops for the session (replica.md,
+    /// "A re-run that can't be rooted"). Nonzero is to report; honest runs keep it 0.
+    pub lost_refused: u64,
+    pub lost_since: Option<Frame>,
+    /// (S2 v1.25) Roots at cuts worked on across calls (C, the 5-minute absence): the slices of re-step paused or
+    /// resumed and the frames they stepped, the longest such slice (wall time, including its restores and saves, and
+    /// frames), the works dropped (a lineage or epoch change, a replay, a cut no longer asked for), and the cut's frame
+    /// of the one in progress. A member that never falls far behind its final cut keeps them 0.
+    pub root_slices: u64,
+    pub root_slice_frames: u64,
+    pub root_longest_slice_ns: u64,
+    pub root_longest_slice_frames: u64,
+    pub root_dropped: u64,
+    /// Works finished in a call that asked for another cut: carried to completion for the newer cut's re-step to
+    /// resume from, rather than restarted.
+    pub root_carried: u64,
+    pub root_working: Option<Frame>,
+    /// The longest call's walk (wall time), the drops that came while walking, and the frames of re-step the other
+    /// drops threw away (@fable-reviewer: whether a drop loses re-step or only a walk).
+    pub root_longest_walk_ns: u64,
+    pub root_dropped_walking: u64,
+    pub root_dropped_frames: u64,
+    /// (S2 v1.26) The drops by reason, which add up to `root_dropped` (@fable-reviewer: each drop names itself).
+    pub root_drops: RootDrops,
+}
+
+/// (S2 v1.26) Why roots' works were dropped ([`RerunStatus::root_drops`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootDrops {
+    /// Not asked for three ticks.
+    pub unasked: u64,
+    /// A lineage change (a floor move, an import, a swap).
+    pub lineage: u64,
+    pub epoch: u64,
+    /// A replay began.
+    pub replay: u64,
+    /// A final cut's work took its place.
+    pub displaced: u64,
+    /// The base moved under a walk.
+    pub base_moved: u64,
+    /// A live change below a final cut's begun re-step.
+    pub changed_below: u64,
+    /// Its walk or re-step answered an error.
+    pub error: u64,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

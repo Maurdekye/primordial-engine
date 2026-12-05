@@ -13,7 +13,7 @@ use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock,
     FrameView, GroupSel, Hash, Health, Hit, ImportError, LeafKey, LineId, ObjectId, Offset, Outcome, Pos, Replica,
-    RootError, SignedEntry, SimRate, StepRecord, VoidReason,
+    RootDrops, RootError, SignedEntry, SimRate, StepRecord, VoidReason,
 };
 
 /// Agreement's stand-in: entries by frame, in a fixed order (chain, then seq), whatever order they arrive in.
@@ -33,6 +33,12 @@ struct Source {
     for_cut: Option<BTreeMap<Frame, Vec<SignedEntry>>>,
     /// The history horizon it gives (v0.1.3 P2).
     horizon: Option<Frame>,
+    /// While set, the next `entries_for_cut` read costs `slow_read` and clears it: pe-agree rebuilding a cut's entry
+    /// set after an insert, on the tick's first read (C's walk floor, 2026-12-04).
+    slow_next: std::cell::Cell<bool>,
+    slow_read: Duration,
+    /// What every `entries_for_cut` read costs (C's slice time cap): a frame of re-step far dearer than its cost says.
+    slow_each: Duration,
 }
 
 impl Source {
@@ -76,6 +82,12 @@ impl EntrySource for Source {
         self.horizon
     }
     fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+        if self.slow_next.replace(false) {
+            std::thread::sleep(self.slow_read);
+        }
+        if !self.slow_each.is_zero() {
+            std::thread::sleep(self.slow_each);
+        }
         let all = self.entries_at(frame)?;
         Some(match &self.for_cut {
             Some(answer) if frame < cut.at.frame => answer.get(&frame).cloned().unwrap_or_default(),
@@ -1844,4 +1856,612 @@ fn equal_frames_give_equal_hits_on_every_replica() {
         "the first view back has hits of frames stepped twice: {frames:?}"
     );
     assert_eq!(latest_hits(&views), reference, "each frame's hits once, as its latest step had them");
+}
+
+/// The scene, a third author's pushes every 100 frames from 10 to `to`, and the replica that stepped them all live to
+/// `live` within `budget`; its source; the third author's entries.
+fn far_unseen(to: u64, live: u64, budget: Duration) -> (ReplicaImpl<MockWorld>, Source, Vec<SignedEntry>) {
+    let mut s = Source::default();
+    scene().into_iter().for_each(|e| s.add(e));
+    let keys = TestKeys::new(7, 3);
+    let mut c = EntryBuilder::new(&keys, 2);
+    let theirs: Vec<SignedEntry> = (10..to)
+        .step_by(100)
+        .map(|f| {
+            c.next(
+                Class::Edit,
+                Frame(f),
+                Bytes::from(encode(&[MockOp::Push { id: id(11), impulse: [0.05, 0.0, 0.0] }])),
+            )
+        })
+        .collect();
+    theirs.iter().cloned().for_each(|e| s.add(e));
+    let world = MockWorld::new(DomainId(0), SimRate::DEFAULT);
+    let mut config =
+        ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(MockClock::new(SimRate::DEFAULT)));
+    config.cut_every = K;
+    // A fixed pause (none), so the slices are deterministic.
+    config.root_pause_frames = Some(0);
+    // A fixed root cost, so its reserve is 2 frames a tick, deterministic.
+    config.root_frame_cost = Some(config.root_time / 2);
+    let mut r = ReplicaImpl::new(world, config).expect("a replica");
+    r.set_budget(Duration::from_secs(3_600));
+    while r.frame() < Frame(live) {
+        r.advance(Frame(live), &mut s);
+    }
+    r.set_budget(budget);
+    (r, s, theirs)
+}
+
+/// C of the 5-minute absence (v0.1.3): a member back from a long absence stepped live its own entries that a final cut
+/// far above leaves out, so its root there is a re-step from the floor of a history it never simulated (17,568 frames
+/// at five minutes, 1.65 s in one call; @diverge-eng's diagnostics, 2026-12-04). The re-step is bounded per call:
+/// `root_at_cut` answers `Pending` while it runs, no call steps more than the budget's frames, and the root it gives
+/// is that of a replica that never had those entries.
+#[test]
+fn a_root_far_above_the_first_difference_is_re_stepped_within_the_budget() {
+    const AT: u64 = 2_000;
+    // 4 frames a call at 60 Hz (set_budget takes simulated time).
+    let budget = Duration::from_millis(67);
+    let (mut a, mut s, theirs) = far_unseen(AT, AT + 16, budget);
+    // The cut leaves out the third author's chain entirely.
+    let c = cut(&scene(), 7, AT);
+    assert!(theirs.iter().all(|e| !c.includes(&e.entry.chain, e.entry.seq)));
+    let mut without = Source::default();
+    scene().into_iter().for_each(|e| without.add(e));
+    let mut w = replica();
+    w.set_budget(Duration::from_secs(3_600));
+    while w.frame() < Frame(AT + 16) {
+        w.advance(Frame(AT + 16), &mut without);
+    }
+    let want = w.grid_root(Frame(AT)).expect("the twin's root");
+    let (mut calls, mut root) = (0u64, None);
+    while root.is_none() {
+        // As the driver calls it: advance, then the roots.
+        a.advance(Frame(AT + 16), &mut s);
+        let before = a.scratch().frames;
+        match a.root_at_cut(&c, &mut s) {
+            Ok(h) => root = Some(h),
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("call {calls}: {e:?}"),
+        }
+        let stepped = a.scratch().frames - before;
+        // At most the tick's budget (4) and the root's reserve (2): the tick a root starts on, advance keeps its
+        // whole budget and the root has its reserve and what advance left (@fable-reviewer's shape).
+        assert!(stepped <= 6, "call {calls} stepped {stepped} frames of the re-step, past the budget's 4 and R's 2");
+        calls += 1;
+        assert!(calls < 2 * AT, "no root after {calls} calls");
+    }
+    assert_eq!(root, Some(want), "the bounded re-step gives the unbounded root");
+    assert!(calls > AT / 6, "a {AT}-frame re-step in {calls} calls of at most 6 frames");
+    assert_eq!(a.frame(), Frame(AT + 16), "the live state is untouched");
+}
+
+/// C's walk floor: a root's walk moves on by at least its frames of allowance (16 a frame) whatever a read costs. At
+/// n = 2 with nothing final for 5 minutes, pe-agree rebuilt a cut's whole entry set on each tick's first read, which
+/// took longer than the walk's time (its allowance at the cost a frame), so a time-only walk read about a frame a
+/// tick and never ended within its proposal's life: finality never came back (c9, 2026-12-04). Here the first read
+/// of every call costs 10 ms against a time of about 4 ms; the root comes in a few calls, and it is the twin's.
+#[test]
+fn a_root_s_walk_moves_on_by_its_frames_when_a_read_costs_more_than_its_time() {
+    const AT: u64 = 2_000;
+    // A frame of re-step at about 1 us: the reserve is ~4,000 frames, its time ~4 ms.
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 4_000);
+    s.slow_read = Duration::from_millis(10);
+    let c = cut(&scene(), 7, AT);
+    let mut without = Source::default();
+    scene().into_iter().for_each(|e| without.add(e));
+    let mut w = replica();
+    w.set_budget(Duration::from_secs(3_600));
+    while w.frame() < Frame(AT + 16) {
+        w.advance(Frame(AT + 16), &mut without);
+    }
+    let want = w.grid_root(Frame(AT)).expect("the twin's root");
+    let (mut calls, mut root) = (0u64, None);
+    while root.is_none() {
+        a.advance(Frame(AT + 16), &mut s);
+        // An insert since the last tick: the first read rebuilds.
+        s.slow_next.set(true);
+        match a.root_at_cut(&c, &mut s) {
+            Ok(h) => root = Some(h),
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("call {calls}: {e:?}"),
+        }
+        calls += 1;
+        assert!(calls <= 10, "no root after {calls} calls: the walk is stuck behind the slow read");
+    }
+    assert_eq!(root, Some(want), "the walked and re-stepped root is the twin's");
+    assert_eq!(a.frame(), Frame(AT + 16), "the live state is untouched");
+}
+
+/// C's slice ceiling (@coordinator-opus, 2026-12-04): a slice still steps whatever advance leaves it, not only the
+/// root's reserve. Capping slices at the credit's cap (2R, 4 frames at a 4 ms frame) halved the returner's pace on the
+/// 5-minute row (back 13,951 frames against 7,627). Here advance leaves 240 frames a call against a cap of 4; the slices
+/// take more than that, and the root is still the twin's.
+#[test]
+fn a_slice_steps_what_advance_leaves_not_only_the_reserve() {
+    const AT: u64 = 600;
+    // 240 frames a call (4 s simulated), the reserve R 2 frames, no pause: the credit's cap 2R is 4 frames.
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_secs(4)), 0, 2);
+    let c = cut(&scene(), 7, AT);
+    let want = twin_root(AT);
+    let (mut calls, mut root) = (0u64, None);
+    let mut most = 0;
+    while root.is_none() {
+        a.advance(Frame(AT + 16), &mut s);
+        let before = a.scratch().frames;
+        match a.root_at_cut(&c, &mut s) {
+            Ok(h) => root = Some(h),
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("call {calls}: {e:?}"),
+        }
+        most = most.max(a.scratch().frames - before);
+        calls += 1;
+        assert!(calls < 4 * AT, "no root after {calls} calls");
+    }
+    assert!(most > 4, "the longest slice stepped {most} frames, no more than the reserve's cap of 4 (2R)");
+    assert_eq!(root, Some(want), "the re-step gives the twin's root");
+}
+
+/// C's slice ceiling (same ruling): a slice stops at a wall-time ceiling ([`ReplicaConfig::root_slice_wall`]) whatever
+/// its frames allow, so a re-step far dearer than its cost says (each read here 2 ms against ~1 us) can't hold a tick:
+/// on the measured 5-minute row a catching-up budget's leftover ran 219 frames in 231 ms in one slice. The cut is above
+/// the inline distance (360 frames), so its root is worked across calls. Each call after the walk steps at least a
+/// frame, no call reaches 100 ms, and the root is still the twin's.
+#[test]
+fn a_slice_stops_at_its_wall_ceiling_when_its_frames_cost_more_than_said() {
+    const AT: u64 = 600;
+    // A frame of re-step at about 1 us: R about 4,000 frames, so the frames alone allow the whole re-step at once.
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 4_000);
+    let c = cut(&scene(), 7, AT);
+    let want = twin_root(AT);
+    s.slow_each = Duration::from_millis(2);
+    // The first call walks the whole history (its floor, 16 frames a frame of allowance) and starts the re-step; it
+    // isn't timed. Without a ceiling its slice runs the whole re-step at once (~1.2 s), and the root comes here.
+    a.advance(Frame(AT + 16), &mut s);
+    let mut root = a.root_at_cut(&c, &mut s).ok();
+    let (mut calls, mut longest) = (0u64, Duration::ZERO);
+    while root.is_none() {
+        a.advance(Frame(AT + 16), &mut s);
+        let (before, t) = (a.scratch().frames, std::time::Instant::now());
+        match a.root_at_cut(&c, &mut s) {
+            Ok(h) => root = Some(h),
+            Err(RootError::Pending) => assert!(a.scratch().frames > before, "call {calls} stepped nothing"),
+            Err(e) => panic!("call {calls}: {e:?}"),
+        }
+        longest = longest.max(t.elapsed());
+        calls += 1;
+        assert!(calls < 4 * AT, "no root after {calls} calls");
+    }
+    assert!(longest < Duration::from_millis(100), "a call took {longest:?}, past 100 ms");
+    assert!(calls > 4, "the {AT}-frame re-step at 2 ms a frame came in {calls} calls");
+    assert_eq!(root, Some(want), "the ceiling's re-step gives the twin's root");
+}
+
+/// `far_unseen`'s replica with `budget` (none: never budgeted, the unbounded path) and a fixed pause of `pause` frames.
+/// `per_tick` frames of root reserve a tick (its fixed cost a frame is a `per_tick`th of the reserve's time).
+fn far_unseen_with(
+    to: u64,
+    live: u64,
+    budget: Option<Duration>,
+    pause: u64,
+    per_tick: u32,
+) -> (ReplicaImpl<MockWorld>, Source) {
+    far_unseen_from(10, to, live, budget, pause, per_tick)
+}
+
+/// [`far_unseen_with`] with the third author's pushes from `first` (its first difference with the cut there).
+fn far_unseen_from(
+    first: u64,
+    to: u64,
+    live: u64,
+    budget: Option<Duration>,
+    pause: u64,
+    per_tick: u32,
+) -> (ReplicaImpl<MockWorld>, Source) {
+    let mut s = Source::default();
+    scene().into_iter().for_each(|e| s.add(e));
+    let keys = TestKeys::new(7, 3);
+    let mut c = EntryBuilder::new(&keys, 2);
+    for f in (first..to).step_by(100) {
+        let push = Bytes::from(encode(&[MockOp::Push { id: id(11), impulse: [0.05, 0.0, 0.0] }]));
+        s.add(c.next(Class::Edit, Frame(f), push));
+    }
+    let world = MockWorld::new(DomainId(0), SimRate::DEFAULT);
+    let mut config =
+        ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(MockClock::new(SimRate::DEFAULT)));
+    config.cut_every = K;
+    config.root_pause_frames = Some(pause);
+    config.root_frame_cost = Some(config.root_time / per_tick);
+    let mut r = ReplicaImpl::new(world, config).expect("a replica");
+    while r.frame() < Frame(live) {
+        r.advance(Frame(live), &mut s);
+    }
+    if let Some(b) = budget {
+        r.set_budget(b);
+    }
+    (r, s)
+}
+
+/// The root at the cut at `at` of a replica that never had the third author's entries.
+fn twin_root(at: u64) -> Hash {
+    let mut without = Source::default();
+    scene().into_iter().for_each(|e| without.add(e));
+    let mut w = replica();
+    while w.frame() < Frame(at + 8) {
+        w.advance(Frame(at + 8), &mut without);
+    }
+    w.grid_root(Frame(at)).expect("the twin's root")
+}
+
+/// Each entry's last record over every view published until the replica has caught up to `to` (under a budget, a
+/// re-simulation from the floor takes several advances, and each view carries the changes since the last).
+fn changes_after(r: &mut ReplicaImpl<MockWorld>, s: &mut Source, to: u64) -> Vec<String> {
+    // A new view is a new publication, which can repeat the last one's frame (a re-simulation reaching it again).
+    let mut prev = r.view();
+    // Each entry's last record, in the order the views carried them (a later view's correction replaces it).
+    let mut last: BTreeMap<String, String> = BTreeMap::new();
+    for _ in 0..10_000 {
+        let caught_up = r.advance(Frame(to), s).caught_up;
+        let view = r.view();
+        if !Arc::ptr_eq(&view, &prev) {
+            prev = view.clone();
+            for c in &view.changes {
+                last.insert(format!("{:?}", c.entry), format!("{c:?}"));
+            }
+        }
+        if caught_up && prev.frame >= Frame(to) {
+            break;
+        }
+    }
+    assert!(prev.frame >= Frame(to), "caught up to {to}");
+    last.into_values().collect()
+}
+
+/// C (fable's rows): finalize at a cut far above the first difference, sliced, takes the same floor, the same
+/// records for `rebase_on_floor` (the next view's changes) and the same roots after it as the unbounded path.
+#[test]
+fn a_sliced_finalize_rebases_on_the_floor_as_the_unbounded_one_does() {
+    const AT: u64 = 1_200;
+    let quorum = twin_root(AT);
+    let c = cut(&scene(), 7, AT);
+    let fc = FinalCut { cut: c, root: quorum, voters: vec![] };
+    let (mut b, mut sb) = far_unseen_with(AT, AT + 16, None, 0, 2);
+    assert_eq!(b.finalize(&fc, &mut sb), Finalized::Agreed, "unbounded: in one call");
+    let (mut a, mut sa) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    let mut calls = 0;
+    loop {
+        a.advance(Frame(AT + 16), &mut sa);
+        match a.finalize(&fc, &mut sa) {
+            Finalized::Agreed => break,
+            Finalized::NotReady => {}
+            other => panic!("call {calls}: {other:?}"),
+        }
+        calls += 1;
+        assert!(calls < 4 * AT, "no verdict after {calls} calls");
+    }
+    assert!(calls > 10, "sliced: {calls} calls");
+    assert!(a.rerun_status().root_slices > 10);
+    assert_eq!(a.floor_frame(), b.floor_frame());
+    // The same scenario at another root cost (8 frames a tick, not 2): only the scheduling differs, never the
+    // result (@coordinator-opus's condition 1 on the wall-time reserve).
+    let (mut c, mut sc) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 8);
+    let mut c_calls = 0;
+    loop {
+        c.advance(Frame(AT + 16), &mut sc);
+        if c.finalize(&fc, &mut sc) == Finalized::Agreed {
+            break;
+        }
+        c_calls += 1;
+        assert!(c_calls < 4 * AT);
+    }
+    assert!(c_calls < calls, "a larger reserve takes fewer calls: {c_calls} against {calls}");
+    let want = changes_after(&mut b, &mut sb, AT + 24);
+    assert_eq!(changes_after(&mut a, &mut sa, AT + 24), want);
+    assert_eq!(changes_after(&mut c, &mut sc, AT + 24), want);
+    let roots_b = roots(&mut b, AT + 24);
+    assert_eq!(roots(&mut a, AT + 24), roots_b);
+    assert_eq!(roots(&mut c, AT + 24), roots_b);
+}
+
+/// C: a member steadily late (an entry stamped below the present every tick, as a slow link brings) never stops a
+/// sliced root: the cut's entries are fixed, so the work is kept across the changes (@fable-reviewer's livelock).
+#[test]
+fn a_steady_late_member_does_not_restart_a_sliced_root() {
+    const AT: u64 = 1_200;
+    let want = twin_root(AT);
+    let c = cut(&scene(), 7, AT);
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    let keys = TestKeys::new(9, 4);
+    let mut late = EntryBuilder::new(&keys, 3);
+    let mut present = AT + 16;
+    let mut root = None;
+    for tick in 0..4 * AT {
+        present += 1;
+        let push = Bytes::from(encode(&[MockOp::Push { id: id(10), impulse: [0.0, 0.0, 0.01] }]));
+        s.add(late.next(Class::Edit, Frame(present - 30), push));
+        a.advance(Frame(present), &mut s);
+        match a.root_at_cut(&c, &mut s) {
+            Ok(h) => {
+                root = Some(h);
+                break;
+            }
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("tick {tick}: {e:?}"),
+        }
+    }
+    assert_eq!(root, Some(want));
+    assert_eq!(a.rerun_status().root_dropped, 0, "kept across every change");
+}
+
+/// C: a live line that takes its whole share every tick (it trails the present) leaves the root its reserve, so
+/// the root still ends, within the walk's and re-step's frames at R a tick.
+#[test]
+fn a_live_line_behind_the_present_still_leaves_the_root_its_reserve() {
+    const AT: u64 = 1_200;
+    let want = twin_root(AT);
+    let c = cut(&scene(), 7, AT);
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    let (mut present, mut root, mut ticks) = (AT + 16, None, 0u64);
+    while root.is_none() {
+        // 8 frames a tick against a budget of 4: the live line never catches up.
+        present += 8;
+        a.advance(Frame(present), &mut s);
+        match a.root_at_cut(&c, &mut s) {
+            Ok(h) => root = Some(h),
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("tick {ticks}: {e:?}"),
+        }
+        ticks += 1;
+        // R = 2 a tick: the walk (AT / 32 ticks) and the re-step (AT / 2), with room.
+        assert!(ticks < AT, "no root after {ticks} ticks");
+    }
+    assert_eq!(root, Some(want));
+    assert!(a.frame() < Frame(present), "the live line stayed behind");
+}
+
+/// C: at the floor of the budget with a large pause, the credit's cap is at least the run threshold, so slices
+/// still come (every few ticks, four pauses' worth at most), and the root ends (@fable-reviewer's condition 1).
+#[test]
+fn at_the_floor_budget_with_a_large_pause_slices_still_come() {
+    const AT: u64 = 600;
+    let want = twin_root(AT);
+    let c = cut(&scene(), 7, AT);
+    // A budget of 2 frames (R = 2), a pause of 10 frames: the threshold, 40, is above 2R.
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(1)), 10, 2);
+    let (mut root, mut ticks) = (None, 0u64);
+    while root.is_none() {
+        a.advance(Frame(AT + 16), &mut s);
+        let before = a.scratch().frames;
+        match a.root_at_cut(&c, &mut s) {
+            Ok(h) => root = Some(h),
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("tick {ticks}: {e:?}"),
+        }
+        let stepped = a.scratch().frames - before;
+        assert!(stepped <= 40 + 2, "tick {ticks} stepped {stepped}, past the credit's cap");
+        ticks += 1;
+        assert!(ticks < 40 * AT, "no root after {ticks} ticks");
+    }
+    assert_eq!(root, Some(want));
+    assert!(a.rerun_status().root_longest_slice_frames >= 40, "slices of four pauses' worth");
+}
+
+/// C: one root at a time. A final cut's work displaces a vote's, and while it runs a vote at another cut waits; a
+/// vote's work for a cut nobody asks for any more is dropped after two ticks.
+#[test]
+fn a_final_cut_displaces_a_vote_and_an_unasked_cut_is_dropped() {
+    const AT: u64 = 1_200;
+    let all = scene();
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    let vote = cut(&all, 8, AT + 8);
+    a.advance(Frame(AT + 16), &mut s);
+    assert_eq!(a.root_at_cut(&vote, &mut s), Err(RootError::Pending));
+    assert_eq!(a.rerun_status().root_working, Some(Frame(AT + 8)));
+    let fc = FinalCut { cut: cut(&all, 7, AT), root: twin_root(AT), voters: vec![] };
+    a.advance(Frame(AT + 16), &mut s);
+    assert_eq!(a.finalize(&fc, &mut s), Finalized::NotReady);
+    assert_eq!(a.rerun_status().root_working, Some(Frame(AT)), "the final cut's work displaced the vote's");
+    assert_eq!(a.rerun_status().root_dropped, 1);
+    assert_eq!(a.rerun_status().root_drops, RootDrops { displaced: 1, ..Default::default() }, "named");
+    assert_eq!(a.root_at_cut(&vote, &mut s), Err(RootError::Pending), "the vote waits");
+    assert_eq!(a.rerun_status().root_working, Some(Frame(AT)));
+    // Nobody asks for the final cut's root for three ticks: dropped.
+    for _ in 0..3 {
+        a.advance(Frame(AT + 16), &mut s);
+    }
+    assert_eq!(a.rerun_status().root_working, None);
+    assert_eq!(a.rerun_status().root_dropped, 2);
+    assert_eq!(a.rerun_status().root_drops, RootDrops { displaced: 1, unasked: 1, ..Default::default() }, "named");
+}
+
+/// C: a final cut's work is kept while a late entry below the cut re-simulates the live line under it. At the
+/// 5-minute return the returner's live line went back below the final cut it was re-stepping toward (its frame 18,011
+/// under the cut's 18,162), `root_at_cut` answered `Pending` there before reaching the work, and the work, unasked
+/// for two ticks, was dropped with up to 10,280 frames of re-step (c14-c16, 2026-12-04). Here the late entry is
+/// another author's, which the cut leaves out, so the root is the twin's either way.
+#[test]
+fn a_root_s_work_is_kept_while_a_late_entry_re_simulates_the_live_line_below_its_cut() {
+    const AT: u64 = 1_200;
+    let all = scene();
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    let fc = FinalCut { cut: cut(&all, 7, AT), root: twin_root(AT), voters: vec![] };
+    a.advance(Frame(AT + 16), &mut s);
+    assert_eq!(a.finalize(&fc, &mut s), Finalized::NotReady);
+    assert_eq!(a.rerun_status().root_working, Some(Frame(AT)));
+    // A fourth author's push, late, 40 frames below the cut.
+    let keys = TestKeys::new(9, 1);
+    let mut late = EntryBuilder::new(&keys, 0);
+    let push = Bytes::from(encode(&[MockOp::Push { id: id(10), impulse: [0.1, 0.0, 0.0] }]));
+    s.add(late.next(Class::Edit, Frame(AT - 40), push));
+    let (mut ticks, mut below, mut verdict) = (0u64, 0u64, Finalized::NotReady);
+    while verdict == Finalized::NotReady {
+        a.advance(Frame(AT + 16), &mut s);
+        if a.frame() < Frame(AT) {
+            below += 1;
+        }
+        verdict = a.finalize(&fc, &mut s);
+        assert_eq!(a.rerun_status().root_dropped, 0, "tick {ticks} (live frame {:?}): the work was dropped", a.frame());
+        ticks += 1;
+        assert!(ticks < 40 * AT, "no verdict after {ticks} ticks");
+    }
+    assert!(below > 2, "the live line re-simulated below the cut for {below} ticks, more than the two unasked ones");
+    assert_eq!(verdict, Finalized::Agreed, "the kept work gives the twin's root");
+}
+
+/// A fourth author's push stamped at `at`, which every cut here leaves out.
+fn late_push(at: u64) -> SignedEntry {
+    let keys = TestKeys::new(9, 1);
+    let mut late = EntryBuilder::new(&keys, 0);
+    late.next(Class::Edit, Frame(at), Bytes::from(encode(&[MockOp::Push { id: id(10), impulse: [0.1, 0.0, 0.0] }])))
+}
+
+/// Asks `c`'s root as the driver does (advance, then the vote) until it comes, within `most` ticks.
+fn vote_until_root(a: &mut ReplicaImpl<MockWorld>, s: &mut Source, c: &Cut, present: u64, most: u64) -> Hash {
+    for tick in 0..most {
+        a.advance(Frame(present), s);
+        match a.root_at_cut(c, s) {
+            Ok(h) => return h,
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("tick {tick}: {e:?}"),
+        }
+    }
+    panic!("no root after {most} ticks")
+}
+
+/// C (@fable-reviewer's review 1, finding 1a): a late entry below a walk in progress. The walk compares the live
+/// history with the cut's entries frame by frame, across calls; an entry the cut leaves out that arrives stamped below
+/// where the walk got to changes the live history after the walk passed it. Here the live line stepped exactly the
+/// cut's entries, so the walk finds no difference and the root would be the live one, which now has the late push.
+#[test]
+fn a_late_entry_below_a_walk_in_progress_is_a_difference_there() {
+    const AT: u64 = 600;
+    let (mut a, mut s, theirs) = far_unseen(AT, AT + 16, Duration::from_millis(67));
+    let all: Vec<SignedEntry> = scene().into_iter().chain(theirs).collect();
+    let c = cut(&all, 7, AT);
+    let want = a.grid_root(Frame(AT)).expect("the live root, which is the cut's");
+    // Reads of 1 ms: the walk moves on by its floor (16 frames a frame of allowance) a call, so it spans calls.
+    s.slow_each = Duration::from_millis(1);
+    a.advance(Frame(AT + 16), &mut s);
+    assert_eq!(a.root_at_cut(&c, &mut s), Err(RootError::Pending), "the walk spans calls");
+    s.slow_each = Duration::ZERO;
+    s.add(late_push(50));
+    let root = vote_until_root(&mut a, &mut s, &c, AT + 16, 4 * AT);
+    assert_eq!(root, want, "the cut's root, not the live line's with the late push");
+}
+
+/// C (@fable-reviewer's review 1, finding 1b): a late entry below the first difference between the plan and the first
+/// slice. The plan's start is a ring keyframe near the first difference (600), which the re-simulation from the late
+/// entry (50) rewrites with the push in it, so a slice started from it would step the cut's entries on a state that
+/// isn't the cut's. A pause of 10 frames makes the first slice wait for its credit.
+#[test]
+fn a_late_entry_below_a_planned_re_step_is_its_new_start() {
+    const AT: u64 = 1_200;
+    let c = cut(&scene(), 7, AT);
+    let want = twin_root(AT);
+    let (mut a, mut s) = far_unseen_from(600, AT, AT + 16, Some(Duration::from_millis(67)), 10, 2);
+    a.advance(Frame(AT + 16), &mut s);
+    assert_eq!(a.root_at_cut(&c, &mut s), Err(RootError::Pending));
+    assert_eq!(a.rerun_status().root_working, Some(Frame(AT)));
+    assert_eq!(a.rerun_status().root_slices, 0, "the first slice waits for its credit");
+    s.add(late_push(50));
+    let root = vote_until_root(&mut a, &mut s, &c, AT + 16, 40 * AT);
+    assert_eq!(root, want, "the cut's root, re-stepped from below the late entry");
+}
+
+/// C (@fable-reviewer's review 1, finding 2): finalize after a late entry below a re-step already begun. The root
+/// stands (the re-step steps the cut's entries from a state both histories share), but finalize asks the first
+/// difference again, gets the late entry's frame, and `rebase_on_floor` needs the records from there, which a
+/// re-step begun near 1,100 doesn't have (with the first difference at 600, the ring's thinned keyframes put the
+/// start at or below the late entry, so it had them). The next views' changes and the roots after it must be the one-call
+/// finalize's.
+#[test]
+fn a_late_entry_below_a_begun_final_re_step_leaves_finalize_the_one_call_records() {
+    const AT: u64 = 1_200;
+    let fc = FinalCut { cut: cut(&scene(), 7, AT), root: twin_root(AT), voters: vec![] };
+    let push = late_push(50);
+    let (mut b, mut sb) = far_unseen_from(1_100, AT, AT + 16, None, 0, 2);
+    sb.add(push.clone());
+    // The twin re-simulates from below the push before its finalize, as the sliced one does.
+    let mut caught_up = false;
+    for _ in 0..10_000 {
+        if b.advance(Frame(AT + 16), &mut sb).caught_up {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(caught_up && b.frame() == Frame(AT + 16), "the twin stepped the push");
+    assert_eq!(b.finalize(&fc, &mut sb), Finalized::Agreed, "unbounded: in one call");
+    let (mut a, mut sa) = far_unseen_from(1_100, AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    let mut calls = 0;
+    while a.rerun_status().root_slices < 3 {
+        a.advance(Frame(AT + 16), &mut sa);
+        assert_eq!(a.finalize(&fc, &mut sa), Finalized::NotReady, "call {calls}");
+        calls += 1;
+        assert!(calls < 4 * AT, "no slices after {calls} calls");
+    }
+    sa.add(push);
+    loop {
+        a.advance(Frame(AT + 16), &mut sa);
+        match a.finalize(&fc, &mut sa) {
+            Finalized::Agreed => break,
+            Finalized::NotReady => {}
+            other => panic!("call {calls}: {other:?}"),
+        }
+        calls += 1;
+        assert!(calls < 40 * AT, "no verdict after {calls} calls");
+    }
+    assert_eq!(a.rerun_status().root_drops.changed_below, 1, "the begun re-step restarted below its start");
+    assert_eq!(a.floor_frame(), b.floor_frame());
+    // The next views: `rebase_on_floor` notes the re-step's hits from the first difference up, and a view publishes
+    // only what differs from what it carried, so the hits show what the changes may not (the mock's outcomes don't
+    // depend on the state).
+    let (ha, hb) = (
+        latest_hits(&views_over(&mut a, &mut sa, AT + 17..=AT + 40)),
+        latest_hits(&views_over(&mut b, &mut sb, AT + 17..=AT + 40)),
+    );
+    assert!(hb.keys().any(|f| (50..1_000).contains(&f.0)), "the twin noted hits below the re-step's start");
+    assert_eq!(ha, hb, "the hits the finalize noted are the one-call twin's");
+    assert_eq!(changes_after(&mut a, &mut sa, AT + 48), changes_after(&mut b, &mut sb, AT + 48));
+    assert_eq!(roots(&mut a, AT + 48), roots(&mut b, AT + 48));
+}
+
+/// C (@fable-reviewer's review 1, finding 3): a vote's work carried to completion while a newer cut is asked keeps
+/// its root for its own cut's vote, never for finalize, which re-steps from the first difference so that
+/// `rebase_on_floor` has its records. The next views' changes and the roots after it are the one-call finalize's.
+#[test]
+fn a_carried_vote_s_root_is_not_served_to_finalize() {
+    const AT: u64 = 1_200;
+    let all = scene();
+    let a_cut = cut(&all, 7, AT);
+    let fc = FinalCut { cut: a_cut.clone(), root: twin_root(AT), voters: vec![] };
+    let (mut b, mut sb) = far_unseen_with(AT, AT + 16, None, 0, 2);
+    assert_eq!(b.finalize(&fc, &mut sb), Finalized::Agreed, "unbounded: in one call");
+    let (mut a, mut sa) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    a.advance(Frame(AT + 16), &mut sa);
+    assert_eq!(a.root_at_cut(&a_cut, &mut sa), Err(RootError::Pending));
+    // The next proposal: the work for the first goes on with each call's allowance until it ends (carried).
+    let newer = cut(&all, 8, AT + 8);
+    let mut calls = 0;
+    while a.rerun_status().root_carried == 0 {
+        a.advance(Frame(AT + 16), &mut sa);
+        assert_eq!(a.root_at_cut(&newer, &mut sa), Err(RootError::Pending), "call {calls}");
+        calls += 1;
+        assert!(calls < 4 * AT, "not carried after {calls} calls");
+    }
+    a.advance(Frame(AT + 16), &mut sa);
+    assert_eq!(a.finalize(&fc, &mut sa), Finalized::NotReady, "finalize re-steps; the carried vote's root isn't its");
+    loop {
+        a.advance(Frame(AT + 16), &mut sa);
+        match a.finalize(&fc, &mut sa) {
+            Finalized::Agreed => break,
+            Finalized::NotReady => {}
+            other => panic!("call {calls}: {other:?}"),
+        }
+        calls += 1;
+        assert!(calls < 8 * AT, "no verdict after {calls} calls");
+    }
+    assert_eq!(a.floor_frame(), b.floor_frame());
+    assert_eq!(changes_after(&mut a, &mut sa, AT + 24), changes_after(&mut b, &mut sb, AT + 24));
+    assert_eq!(roots(&mut a, AT + 24), roots(&mut b, AT + 24));
 }

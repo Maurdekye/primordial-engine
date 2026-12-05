@@ -115,6 +115,8 @@ struct Rep {
     holds: Vec<Frame>,
     /// (M2 F1) The frame signatures due, oldest first: `sig_points_due` hands out the first `max`.
     due: VecDeque<pe_seams::SigPoint>,
+    /// (C) The frame of the final cut whose root this replica works on across calls (`rerun_status().root_working`).
+    working: Option<u64>,
 }
 
 impl Replica for Rep {
@@ -175,6 +177,9 @@ impl Replica for Rep {
     fn vote_holds(&self) -> Vec<Frame> {
         self.holds.clone()
     }
+    fn rerun_status(&self) -> pe_seams::RerunStatus {
+        pe_seams::RerunStatus { root_working: self.working.map(Frame), ..Default::default() }
+    }
 }
 
 struct Node {
@@ -214,6 +219,7 @@ fn node() -> Node {
             view,
             holds: Vec::new(),
             due: VecDeque::new(),
+            working: None,
         },
         driver: Driver::new(),
         log,
@@ -403,4 +409,50 @@ fn frame_signatures_are_signed_after_finalize_three_a_second_at_the_rate_in_forc
         assert_eq!(n.tick(8 + 2 * gap, SelfTest::NotRun).signed, Some(point(360)));
         assert_eq!(n.tick(8 + 3 * gap, SelfTest::NotRun).signed, None, "nothing left due");
     }
+}
+
+/// C (v0.1.3, the 5-minute absence; @fable-reviewer): while the replica works on its root at the final cut the driver
+/// last passed, the driver passes that cut again though S3's final cut moved on, so its verdict comes out for
+/// `on_final` and the cut log, in order, before the newer cut is asked. A mismatch there is reported at that cut.
+#[test]
+fn a_final_cut_whose_root_is_worked_on_is_passed_again_until_its_verdict_then_the_newer_one() {
+    for verdict in [Finalized::Agreed, Finalized::Diverged { mine: Hash([7; 32]) }] {
+        let mut n = node();
+        n.agree.final_cut = Some(final_cut(5, 100));
+        n.replica.verdicts = VecDeque::from([Finalized::NotReady, Finalized::NotReady, verdict]);
+        n.replica.working = Some(100);
+        let r = n.tick(120, SelfTest::NotRun);
+        assert_eq!(r.finalized, [(cut(5, 100).at, Finalized::NotReady)]);
+        // S3's final cut moves on; the replica still works on the older one's root: the older one is passed again.
+        n.agree.final_cut = Some(final_cut(6, 200));
+        let r = n.tick(220, SelfTest::NotRun);
+        assert_eq!(r.finalized, [(cut(5, 100).at, Finalized::NotReady)]);
+        assert!(n.log().contains(&"replica.finalize h5".to_string()));
+        // Its verdict, whichever it is, is reported at that cut. It comes in the call whose slice ends the work, so the
+        // work still stands when the driver picks the cut (a mock that ended it before this tick passed the newer
+        // cut: the row was red from its first commit).
+        let r = n.tick(221, SelfTest::NotRun);
+        assert_eq!(r.finalized, [(cut(5, 100).at, verdict)]);
+        n.replica.working = None;
+        // The report carries that cut with its own root, for pe-diverge's comparison and the cut log.
+        assert_eq!(r.passed, Some(final_cut(5, 100)), "the older cut passed, with its root");
+        // Then the newer one.
+        let r = n.tick(222, SelfTest::NotRun);
+        assert_eq!(r.finalized, [(cut(6, 200).at, Finalized::Agreed)]);
+        assert_eq!(r.passed, Some(final_cut(6, 200)));
+    }
+}
+
+/// C: without root work in progress the driver passes S3's newest final cut, as before (a member one cut behind skips
+/// to it).
+#[test]
+fn without_root_work_the_newest_final_cut_is_passed() {
+    let mut n = node();
+    n.agree.final_cut = Some(final_cut(5, 100));
+    n.replica.verdicts = VecDeque::from([Finalized::NotReady]);
+    let r = n.tick(120, SelfTest::NotRun);
+    assert_eq!(r.finalized, [(cut(5, 100).at, Finalized::NotReady)]);
+    n.agree.final_cut = Some(final_cut(6, 200));
+    let r = n.tick(220, SelfTest::NotRun);
+    assert_eq!(r.finalized, [(cut(6, 200).at, Finalized::Agreed)]);
 }

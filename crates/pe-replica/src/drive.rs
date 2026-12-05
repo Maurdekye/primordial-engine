@@ -27,7 +27,7 @@
 
 use std::collections::BTreeSet;
 
-use pe_seams::{Advance, Agreement, CutRef, Finalized, Frame, Hash, Replica, RootError, SelfTest, SigPoint};
+use pe_seams::{Advance, Agreement, CutRef, FinalCut, Finalized, Frame, Hash, Replica, RootError, SelfTest, SigPoint};
 
 /// (M2 F1) The most frame signatures this driver passes on a second: below pe-agree's refill for a sender's signature
 /// budget, 4 a second (`pe_agree::sigs::SIG_REFILL_NS`), with a margin for arrival jitter, which can bunch two inside
@@ -53,6 +53,10 @@ pub struct DriveReport {
     pub held_back: Vec<CutRef>,
     /// Each final cut passed to `finalize`, with what the replica found.
     pub finalized: Vec<(CutRef, Finalized)>,
+    /// (C) The final cut passed to `finalize`, with its root: S3's `final_cut()`, or the older one whose root the
+    /// replica still works on, passed again after S3's final cut moved on. Its verdict is compared against this cut's
+    /// own root, which `final_cut()` no longer gives.
+    pub passed: Option<FinalCut>,
     /// (M2 F1) The frame signature passed to `sign_frame`, if one was due.
     pub signed: Option<SigPoint>,
 }
@@ -70,6 +74,8 @@ pub struct Driver {
     next_sign: Option<Frame>,
     /// (M2 F1) The rate in force ([`Self::set_rate`]); 60 Hz until set.
     rate_hz: Option<u32>,
+    /// (C) The final cut last passed that answered `NotReady`: passed again while the replica works on its root.
+    waiting: Option<FinalCut>,
 }
 
 impl Driver {
@@ -127,7 +133,20 @@ impl Driver {
             }
         }
 
-        if let Some(fc) = agree.final_cut().cloned()
+        // C (v0.1.3, the 5-minute absence; @fable-reviewer): while the replica works on its root at the final cut this
+        // driver last passed (`root_working`), that cut is passed again, though S3's final cut has moved on, so its
+        // verdict, agreed or diverged, comes out here for `on_final` and the cut log, in order, before the newer cut
+        // is asked. A far-behind member steps through the final cuts its work reaches, not a moving target.
+        let newest = agree.final_cut().cloned();
+        let target = match (self.waiting.take(), newest) {
+            (Some(w), Some(n))
+                if w.cut.at.height < n.cut.at.height && replica.rerun_status().root_working == Some(w.cut.at.frame) =>
+            {
+                Some(w)
+            }
+            (_, n) => n,
+        };
+        if let Some(fc) = target
             && self.finalized != Some(fc.cut.at)
         {
             let verdict = replica.finalize(&fc, agree);
@@ -135,8 +154,11 @@ impl Driver {
                 self.finalized = Some(fc.cut.at);
                 let height = fc.cut.at.height;
                 self.voted.retain(|c| c.height > height);
+            } else {
+                self.waiting = Some(fc.clone());
             }
             report.finalized.push((fc.cut.at, verdict));
+            report.passed = Some(fc);
         }
 
         if self.next_sign.is_none_or(|n| present >= n)

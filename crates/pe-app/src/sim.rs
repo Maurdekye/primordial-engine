@@ -102,6 +102,11 @@ impl Budget {
     /// The most calls' needs kept for the need span, whatever the tick rate.
     pub const NEEDS_KEPT: usize = 256;
 
+    /// The fixed cost a frame this budget charges, if any ([`Budget::with_fixed_cost`]).
+    pub fn fixed_cost(&self) -> Option<Duration> {
+        self.fixed_cost
+    }
+
     pub fn new(rate: SimRate) -> Budget {
         Budget::with_share(rate, Budget::DEFAULT_SHARE)
     }
@@ -621,6 +626,16 @@ pub(crate) const HELD_START_MAX: Duration = Duration::from_secs(570);
 
 /// What the player is told when a late action's re-run reached history this machine no longer keeps (P2-8; text
 /// @fable-reviewer's, ruled by @coordinator-opus).
+/// What the player is told, and what the status line keeps up, while this machine's replica refuses the cuts that hold
+/// a late action it can't re-run (`RerunStatus::lost_since`: the action reached further back than this machine keeps,
+/// in memory or on disk, or its re-run failed). If the members in that state block the quorum, nothing is confirmed
+/// again this session (@fable-reviewer's (C) on the 5-minute absence; wording as @coordinator-opus ruled, 2026-12-03).
+pub const LOST_NOTICE: &str = "A late action reached further back than this machine keeps, so it can't confirm the game. If the other players' machines can't either, saving, joining and kicking won't work for the rest of this session.";
+pub const LOST_STATUS: &str = "Can't confirm the game: a late action is older than this machine keeps";
+/// How long the replica's lost state lasts before the player is told: a lone member in it is outvoted and repairs at
+/// rung 2 within a few seconds.
+const LOST_SHOWN_AFTER_NS: i64 = 3_000_000_000;
+
 pub const SPILL_NOTICE: &str = "A late action reached further back than this machine still keeps, so this game may need to re-sync with the other players.";
 
 /// The key the held start pins the final log from E under (S3 v1.17 `pin_history`).
@@ -868,6 +883,10 @@ pub struct Sim {
     cant_resync: bool,
     /// Agreement's `spill_misses` last seen, and when the player was last told of one (P2-8).
     spill_told: (u64, Option<HostTime>),
+    /// Since when the replica has been in its lost state (`RerunStatus::lost_since`), and whether the player was told
+    /// ([`LOST_NOTICE`]); while told, [`LOST_STATUS`] stays on the status line.
+    lost_seen: Option<HostTime>,
+    lost_shown: bool,
     /// Whether the log has said that agreement's store for waiting entries failed (P2-2).
     defer_broken_told: bool,
     /// Leaked files of the waiting-entry store already noted (the first is logged).
@@ -1231,6 +1250,8 @@ impl Sim {
         budget: Budget,
     ) -> Sim {
         replica.set_budget(budget.current());
+        // One cost model per run: a fixed cost a live frame is the root's re-step's too (C).
+        replica.set_root_cost(budget.fixed_cost());
         // The world's input delay (app.md 3.2): 0 frames until the session's record says otherwise
         // ([`Sim::with_input_delay`]), and no lateness report moves it.
         let lead =
@@ -1325,6 +1346,8 @@ impl Sim {
             resyncing: false,
             cant_resync: false,
             spill_told: (0, None),
+            lost_seen: None,
+            lost_shown: false,
             defer_broken_told: false,
             defer_leaked_told: 0,
             range_above_told: (0, None),
@@ -1865,6 +1888,12 @@ impl Sim {
             .or_else(|| self.hand_feel.as_ref().and_then(|f| f.status()));
         // Others not responding (crate::responding), after this machine's own state.
         let line = crate::responding::compose(line, self.status_others.as_deref());
+        // A late action this machine can't re-run stays on the line for as long as it lasts (check_lost).
+        let line = match (self.lost_shown, line) {
+            (true, Some(line)) => Some(format!("{LOST_STATUS} · {line}")),
+            (true, None) => Some(LOST_STATUS.to_string()),
+            (false, line) => line,
+        };
         // A deliberate slowdown is always on the line while it is on (crate::slowframe), so a recorded run is never
         // taken for a really slow machine.
         self.slow_frame_shown = self.slow_frame.as_ref().map_or(0, |f| f.ms());
@@ -2072,6 +2101,33 @@ impl Sim {
                  catching up; the others confirm without its vote"
             )
         });
+    }
+
+    /// (@fable-reviewer's (C) on the 5-minute absence) The replica refuses the cuts holding a late action it can't
+    /// re-run (`RerunStatus::lost_since`): once that has lasted [`LOST_SHOWN_AFTER_NS`], the player is told
+    /// ([`LOST_NOTICE`]) and [`LOST_STATUS`] stays on the status line until it ends (an import at rung 2).
+    fn check_lost(&mut self, now: HostTime) {
+        let lost = self.replica.rerun_status().lost_since.is_some();
+        match (lost, self.lost_seen) {
+            (true, None) => self.lost_seen = Some(now),
+            (false, Some(_)) => {
+                self.lost_seen = None;
+                if self.lost_shown {
+                    self.lost_shown = false;
+                    crate::out!("this machine can confirm the game again");
+                    self.show_status();
+                }
+            }
+            _ => {}
+        }
+        if let Some(since) = self.lost_seen
+            && !self.lost_shown
+            && now.0.saturating_sub(since.0) >= LOST_SHOWN_AFTER_NS
+        {
+            self.lost_shown = true;
+            self.notices.push(LOST_NOTICE.to_string());
+            self.show_status();
+        }
     }
 
     /// P2-8 (@coordinator-opus): a late action's re-run needed history this machine no longer keeps (past the spill's
@@ -2810,11 +2866,11 @@ impl Sim {
             self.watch_lag(p, now);
             self.watch_responding();
         }
-        // `PE_CUT_LOG` (crate::cutlog): each finalize result with the root its cut is final with. The driver
-        // finalizes only `final_cut()`, so a result is always for it. The poll flushes within a second even when no
-        // cut follows.
+        // `PE_CUT_LOG` (crate::cutlog): each finalize result with the root its cut is final with: the final cut the
+        // driver passed (`final_cut()`, or an older one whose root the replica still worked on, C). The poll flushes
+        // within a second even when no cut follows.
         if let Some(log) = &mut self.cut_log {
-            if let Some(fc) = self.agree.final_cut() {
+            if let Some(fc) = &report.passed {
                 for (cut, f) in report.finalized.iter().filter(|(c, _)| *c == fc.cut.at) {
                     log.record(now, cut, &fc.root, f);
                 }
@@ -2845,6 +2901,7 @@ impl Sim {
             let out = d.step(
                 &events,
                 &report.finalized,
+                report.passed.as_ref(),
                 &mut *self.replica,
                 &mut *self.agree,
                 now,
@@ -2867,6 +2924,7 @@ impl Sim {
         self.check_join(now);
         self.check_resync(now);
         self.check_spill(now);
+        self.check_lost(now);
         // `--check-replay` (crate::replay): a replay the console asked for.
         if self.replay.is_some() && crate::replay::take_request() {
             match self.start_replay() {
@@ -6562,6 +6620,9 @@ pub(crate) mod tests {
             let cap = self.budget_frames.map(|n| Duration::from_secs_f64(n as f64 / f64::from(RATE.hz())));
             self.inner.set_budget(cap.map_or(simulated, |c| simulated.min(c)))
         }
+        fn set_root_cost(&mut self, cost: Option<Duration>) {
+            self.inner.set_root_cost(cost)
+        }
         fn advance(&mut self, present: Frame, source: &mut dyn pe_seams::EntrySource) -> pe_seams::Advance {
             let mut present = present;
             if self.half_from.is_some_and(|h| present >= h) {
@@ -7810,10 +7871,25 @@ pub(crate) mod tests {
         voids: usize,
         /// The highest cut agreement reported final to it (`CutFinal`), whatever the replica published.
         agreed_frame: u64,
+        /// pe-diverge's cuts compared and matched, its stops (stuck repairs and probes skipped), and the verdicts the
+        /// driver reported (not `NotReady`): with C stepping through final cuts, each verdict reaches pe-diverge.
+        cuts_compared: u64,
+        cuts_matched: u64,
+        stuck: u64,
+        verdicts: u64,
         /// Its replica's re-run readings at the end (S2 v1.23 included).
         rerun: pe_seams::RerunStatus,
         /// Its agreement's pending entries at the end of each whole second (index 0 is second 1).
         pending: Vec<usize>,
+        /// Its agreement's reads below `kept_from` with nothing to give (`AgreeStats::spill_misses`), and how often
+        /// the player was told a late action reached further back than this machine keeps ([`SPILL_NOTICE`]).
+        spill_misses: u64,
+        spill_told: usize,
+        /// How often the player was told this machine can't confirm the game ([`LOST_NOTICE`]).
+        lost_told: usize,
+        /// The longest wall time of one of its ticks from the return to the end: a hitch while the backlog re-runs
+        /// (the user refused one after a long silence).
+        tick_max_after: Duration,
         /// How many times agreement told it it can't catch up (`CannotCatchUp`).
         told: usize,
     }
@@ -7825,7 +7901,27 @@ pub(crate) mod tests {
         /// The longest stretch, in frames, over which member 0's agreed final frame didn't move, and where it began
         /// (the tick's frame): an on-time member's stand-still while another's backlog is re-run.
         still: (u64, u64),
+        /// The frame from which member 0's agreed final frame trails the present by at most [`NORMAL_TRAIL`] to the end
+        /// of the run, counted from the return (the dark member's first link back); `None` if it still trails more at
+        /// the end. Unlike [`CliffRun::still`], it moves the right way when a fix ends the wait sooner with a longer
+        /// single stand-still in it (@fable-reviewer on B2).
+        back: Option<u64>,
+        /// The frames after the return in which member 0's agreed final frame trailed the present by more than
+        /// [`NORMAL_TRAIL`]: the confirmations' whole wait, however many stand-stills it is made of.
+        trailing: u64,
+        /// The return's frame: the end of the dark window, when member 2's link to member 0 comes back.
+        returned: u64,
+        /// Member 0's longest trail behind the present from 1 s until the dark window, in frames: what's normal here.
+        calm_trail: u64,
+        /// For each member, the frames after the return until its own published final frame trailed the present by
+        /// at most [`NORMAL_TRAIL`] to the end (0 if it never trailed more; `None` if it still did at the end): the
+        /// returner's own confirmations' wait (C's root at a cut far above its floor).
+        own_back: Vec<Option<u64>>,
     }
+
+    /// The trail behind the present, in frames, within which the cliff rows count member 0's confirmations as back to
+    /// normal after the return: 1 s, against a calm trail of a few cuts here ([`CliffRun::calm_trail`]).
+    const NORMAL_TRAIL: u64 = 60;
 
     /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over
     /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s` and,
@@ -7840,30 +7936,73 @@ pub(crate) mod tests {
         frames: u64,
         cost: Option<Duration>,
     ) -> CliffRun {
+        let a = Absence {
+            n: 3,
+            keep_s,
+            dark,
+            stagger_s,
+            frames,
+            cost,
+            spill: vec![true; 3],
+            body_bytes,
+            no_cap_empties: true,
+            link_ms: 25,
+        };
+        absence_run(&a)
+    }
+
+    /// An absence run's shape ([`absence_run`]).
+    #[derive(Debug, Clone)]
+    struct Absence {
+        /// Members: 2 or 3. The last one goes dark.
+        n: usize,
+        keep_s: f64,
+        dark: (f64, f64),
+        /// At n = 3, the dark member's link to member 1 comes back this long after its link to member 0.
+        stagger_s: f64,
+        frames: u64,
+        cost: Option<Duration>,
+        /// Which nodes keep an entry log on disk (P2-8's spill, on SimFs), as the app does (`net::with_spill`), by
+        /// member; a member past the end keeps none.
+        spill: Vec<bool>,
+        /// Given, every member keeps only that many bytes of committed blocks for others' catch-ups.
+        body_bytes: Option<usize>,
+        /// Assert that no member emptied a hold bucket of the backlog cap (the cliff rows' 40 s absence).
+        no_cap_empties: bool,
+        /// Every link's one-way delay, in ms (25 in the absence rows).
+        link_ms: u64,
+    }
+
+    /// [`cliff_dark_run`]'s run for any [`Absence`]: `n` members of the ball pit on scripted time, 25 ms apart each
+    /// way, the last one dark both ways over `dark` while it keeps sweeping its hands.
+    fn absence_run(a: &Absence) -> CliffRun {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
-        const LINK_NS: i64 = 25_000_000;
+        let link_ns = a.link_ms as i64 * 1_000_000;
         let ns = |s: f64| (s * 1e9) as i64;
+        let Absence { n, keep_s, dark, stagger_s, frames, cost, spill, body_bytes, .. } = a.clone();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
-        let keys = TestKeys::new(13, 3);
+        let keys = TestKeys::new(13, n as u32);
         let members = keys.sorted_keys();
         let line = pe_world::preset::m1_line();
         let hub = Hub::default();
-        let k: Vec<MemberKey> = (0..3).map(|i| keys.key(i)).collect();
-        for a in 0..3 {
-            for b in (0..3).filter(|&b| b != a) {
-                hub.delay.lock().expect("the delays").insert((k[a], k[b]), LINK_NS);
+        let k: Vec<MemberKey> = (0..n).map(|i| keys.key(i)).collect();
+        for a in 0..n {
+            for b in (0..n).filter(|&b| b != a) {
+                hub.delay.lock().expect("the delays").insert((k[a], k[b]), link_ns);
                 hub.in_order.lock().expect("the in-order links").insert((k[a], k[b]), 0);
             }
         }
-        // Member 2's link to member 1 comes back `stagger_s` after its link to member 0: links don't return together.
-        for a in 0..2 {
+        // The dark member's link to member 1 comes back `stagger_s` after its link to member 0 (at n = 3): links don't
+        // return together.
+        let d = n - 1;
+        for a in 0..d {
             let w = (ns(dark.0), ns(dark.1 + if a == 1 { stagger_s } else { 0.0 }));
-            hub.dark.lock().expect("the dark windows").extend([((k[a], k[2]), w), ((k[2], k[a]), w)]);
+            hub.dark.lock().expect("the dark windows").extend([((k[a], k[d]), w), ((k[d], k[a]), w)]);
         }
         let mut sims = Vec::new();
-        for i in 0..3 {
+        for i in 0..n {
             let me = keys.key(i);
             let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
             let mut config = NodeConfig::new(line, members.clone(), genesis);
@@ -7874,7 +8013,16 @@ pub(crate) mod tests {
             // v0.1.3: a silent machine is never dropped (the 30 s silence tally is off; coordinator, 2026-12-01). With
             // it on, member 2 is removed 30 s into a longer dark window, which isn't what these rows measure.
             config.silence_s = f64::INFINITY;
-            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let mut node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            if spill.get(i).copied().unwrap_or(false) {
+                let log = pe_agree::spill::Spill::create(
+                    pe_agree::store::SimFs::new(),
+                    std::path::Path::new("spill"),
+                    pe_agree::spill::DEFAULT_CAP_BYTES,
+                )
+                .expect("a spill");
+                node = node.with_spill(Box::new(log));
+            }
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
             let replica =
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
@@ -7890,12 +8038,41 @@ pub(crate) mod tests {
             sims.push((sim, slot, log));
         }
         let (mut still, mut agreed, mut since) = ((0, 0), None, 0);
-        let mut pending: Vec<Vec<usize>> = vec![Vec::new(); 3];
+        let returned = (dark.1 * 60.0).ceil() as u64;
+        let (mut last_over, mut trailing, mut calm_trail) = (None, 0, 0);
+        let mut pending: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let (mut spill_told, mut lost_told, mut tick_max_after) = (vec![0; n], vec![0; n], vec![Duration::ZERO; n]);
+        // Each member's own published final frame: the last frame after the return at which it trailed more than
+        // NORMAL_TRAIL (C's root wait: a returner's confirmations wait for its root at a cut far above its floor).
+        let mut own_over: Vec<Option<u64>> = vec![None; n];
+        // Each member's verdicts its driver reported (not `NotReady`): pe-diverge must see each (C's stepping).
+        let mut verdicts = vec![0u64; n];
+        // Each member's votes cast, and its own final frame's longest trail behind the present after the first 20 s
+        // (the slow-link rows, @fable-reviewer's review 1).
+        let (mut votes, mut own_trail) = (vec![0u64; n], vec![0u64; n]);
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
-            for (sim, _, _) in sims.iter_mut() {
-                sim.tick(now);
+            for (i, (sim, _, _)) in sims.iter_mut().enumerate() {
+                let t = std::time::Instant::now();
+                if let Some((_, r)) = sim.tick(now) {
+                    verdicts[i] +=
+                        r.finalized.iter().filter(|(_, v)| *v != pe_seams::Finalized::NotReady).count() as u64;
+                    votes[i] += r.votes.len() as u64;
+                }
+                if f >= returned {
+                    tick_max_after[i] = tick_max_after[i].max(t.elapsed());
+                }
+                let said = sim.take_notices();
+                spill_told[i] += said.iter().filter(|l| *l == SPILL_NOTICE).count();
+                lost_told[i] += said.iter().filter(|l| *l == LOST_NOTICE).count();
+                let own = sim.replica.view().final_frame.map_or(0, |x| x.0);
+                if f >= 20 * 60 {
+                    own_trail[i] = own_trail[i].max(f.saturating_sub(own));
+                }
+                if f >= returned && f.saturating_sub(own) > NORMAL_TRAIL {
+                    own_over[i] = Some(f);
+                }
             }
             let a = sims[0].0.agree_stats().final_frame;
             if a != agreed {
@@ -7904,17 +8081,67 @@ pub(crate) mod tests {
             if f - since > still.0 {
                 still = (f - since, since);
             }
+            let trail = f.saturating_sub(a.map_or(0, |a| a.0));
+            if f >= 60 && (f as f64) < dark.0 * 60.0 {
+                calm_trail = calm_trail.max(trail);
+            }
+            if f >= returned && trail > NORMAL_TRAIL {
+                (last_over, trailing) = (Some(f), trailing + 1);
+            }
             if f % 60 == 0 {
                 for (i, (sim, _, _)) in sims.iter().enumerate() {
                     pending[i].push(sim.agree_stats().pending_entries);
                 }
             }
         }
-        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "the 40 s dark row");
+        for (i, (sim, _, _)) in sims.iter().enumerate() {
+            let r = sim.replica.rerun_status();
+            println!(
+                "member {i}: own confirmations back within {NORMAL_TRAIL} frames {:?} frames after the return; roots                  worked across calls: {} slices, {} frames, longest slice {:?} ({} frames), longest walk {:?}, {}                  dropped ({} walking, {} frames of re-step lost), {} carried",
+                own_over[i].map_or(Some(0), |f| (f + 1 < frames).then(|| f + 1 - returned)),
+                r.root_slices,
+                r.root_slice_frames,
+                Duration::from_nanos(r.root_longest_slice_ns),
+                r.root_longest_slice_frames,
+                Duration::from_nanos(r.root_longest_walk_ns),
+                r.root_dropped,
+                r.root_dropped_walking,
+                r.root_dropped_frames,
+                r.root_carried
+            );
+            // Each drop names itself, beside the splits and replays that can start one (@fable-reviewer's review 1).
+            let d = sim.diverge_counters().cloned().unwrap_or_default();
+            println!(
+                "member {i}: root drops {:?}; root splits {}, diverged {}, damaged {}, rung 1 cures {}, rung failures {}; \
+                 votes cast {}, own trail at most {} frames after 20 s",
+                r.root_drops,
+                d.root_splits,
+                d.diverged,
+                d.damaged,
+                d.cured_by_rung[0],
+                d.rung_failures,
+                votes[i],
+                own_trail[i]
+            );
+            assert_eq!(
+                {
+                    let k = r.root_drops;
+                    k.unasked + k.lineage + k.epoch + k.replay + k.displaced + k.base_moved + k.changed_below + k.error
+                },
+                r.root_dropped,
+                "member {i}: every drop has its reason"
+            );
+        }
+        // v0.1.4: no honest link empties a hold bucket of the backlog cap, here the 40 s dark row's. A returner minutes
+        // behind is the link seconds behind that can (agreement.md 3), so the longer absences don't assert it.
+        if a.no_cap_empties {
+            assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "the 40 s dark row");
+        }
         let members = sims
             .iter()
-            .zip(pending)
-            .map(|((sim, slot, log), pending)| {
+            .zip(pending.into_iter().zip(verdicts))
+            .zip(spill_told.into_iter().zip(lost_told).zip(tick_max_after))
+            .map(|(((sim, slot, log), (pending, verdicts)), ((spill_told, lost_told), tick_max_after))| {
                 let d = sim.diverge_counters().expect("pe-diverge");
                 let voids =
                     log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
@@ -7934,13 +8161,28 @@ pub(crate) mod tests {
                     rung_failures: d.rung_failures,
                     voids,
                     agreed_frame,
+                    cuts_compared: d.cuts_compared,
+                    cuts_matched: d.cuts_matched,
+                    stuck: d.repairs_stuck + d.stuck_skipped,
+                    verdicts,
                     rerun: sim.replica.rerun_status(),
                     pending,
+                    spill_misses: sim.agree.stats().spill_misses,
+                    spill_told,
+                    lost_told,
+                    tick_max_after,
                     told,
                 }
             })
             .collect();
-        CliffRun { members, still }
+        let back = match last_over {
+            None => Some(returned),
+            Some(f) if f < frames => Some(f + 1),
+            Some(_) => None,
+        };
+        let own_back =
+            own_over.iter().map(|o| o.map_or(Some(0), |f| (f + 1 < frames).then(|| f + 1 - returned))).collect();
+        CliffRun { members, still, back, trailing, returned, calm_trail, own_back }
     }
 
     /// The cliff row's run: member 2 dark both ways from 3 s to 43 s at the default `keep_s`, 90 s in all: with the
@@ -7952,7 +8194,30 @@ pub(crate) mod tests {
 
     /// [`cliff_40s_run`] with each member's step cost fixed at `cost`, and member 0's longest stand-still.
     fn cliff_40s_run_at(cost: Option<Duration>) -> (u64, CliffRun) {
-        let keep_s = pe_agree::NodeConfig::new(
+        cliff_away_run_at(40.0, 90 * 60, cost)
+    }
+
+    /// The cliff row's run with member 2 dark both ways for `away_s` from 3 s, `frames` frames in all, each member's step
+    /// cost fixed at `cost`: what each member shows, member 0's longest stand-still and when its confirmations are back.
+    fn cliff_away_run_at(away_s: f64, frames: u64, cost: Option<Duration>) -> (u64, CliffRun) {
+        let a = Absence {
+            n: 3,
+            keep_s: default_keep_s(),
+            dark: (3.0, 3.0 + away_s),
+            stagger_s: 2.0,
+            frames,
+            cost,
+            spill: vec![true; 3],
+            body_bytes: None,
+            no_cap_empties: true,
+            link_ms: 25,
+        };
+        (frames, absence_reported(&a))
+    }
+
+    /// pe-agree's default `keep_s` (70 s).
+    fn default_keep_s() -> f64 {
+        pe_agree::NodeConfig::new(
             pe_world::preset::m1_line(),
             Vec::new(),
             pe_seams::agree::Cut {
@@ -7960,10 +8225,14 @@ pub(crate) mod tests {
                 heads: Vec::new(),
             },
         )
-        .keep_s;
-        let frames: u64 = 90 * 60;
-        let run = cliff_dark_run(keep_s, None, (3.0, 43.0), 2.0, frames, cost);
-        println!("keep_s {keep_s}, dark 3-43 s, {frames} frames, cost {cost:?}: {run:#?}");
+        .keep_s
+    }
+
+    /// [`absence_run`], with what each member and member 0's confirmations show printed.
+    fn absence_reported(a: &Absence) -> CliffRun {
+        let run = absence_run(a);
+        let frames = a.frames;
+        println!("{a:?}: {run:#?}");
         for (i, m) in run.members.iter().enumerate() {
             let r = &m.rerun;
             println!(
@@ -7980,9 +8249,90 @@ pub(crate) mod tests {
                 r.final_waits,
                 r.stranded
             );
+            println!(
+                "member {i}: diverged {}, damaged {}, rung failures {}; frames read from the log on disk {}, spill \
+                 misses {}, told {}; votes refused with a lost re-run {} (lost since {:?}), told {}; longest tick after \
+                 the return {:?}",
+                m.diverged,
+                m.damaged,
+                m.rung_failures,
+                m.rerun.spill_reads,
+                m.spill_misses,
+                m.spill_told,
+                m.rerun.lost_refused,
+                m.rerun.lost_since,
+                m.lost_told,
+                m.tick_max_after
+            );
         }
         println!("member 0's agreed frame stood still {} frames at most, from frame {}", run.still.0, run.still.1);
-        (frames, run)
+        println!(
+            "member 0's confirmations: calm trail {} frames; after the return at frame {}, {} frames trailing more than {} \
+             frames, back within it from frame {:?} ({:?} frames after the return)",
+            run.calm_trail,
+            run.returned,
+            run.trailing,
+            NORMAL_TRAIL,
+            run.back,
+            run.back.map(|b| b - run.returned)
+        );
+        run
+    }
+
+    /// An absence past what the on-time members keep in memory
+    /// (@ticket:primordial-engine/v0-1-3-blocker-after-a-5-minute-absence-finality): every member reaches the present
+    /// and publishes what agreement made final, with no divergence, failed rung, void or stranded run, nobody but the
+    /// returner repaired (once at most), and member 0's confirmations back within [`NORMAL_TRAIL`] before the end.
+    /// Every action is applied at its stamp (user, 2026-11-30), so the on-time members re-run the whole absence from
+    /// the entry log on disk (P2-8's replica side): with `from_disk`, every on-time member must have read frames from
+    /// it. What's wrong, if anything.
+    fn absence_faults(a: &Absence, from_disk: bool) -> Vec<String> {
+        let run = absence_reported(a);
+        let mut out = Vec::new();
+        for (i, m) in run.members.iter().enumerate() {
+            let at = format!("{a:?}, member {i}: {m:?}");
+            if from_disk && i + 1 < a.n && m.rerun.spill_reads == 0 {
+                out.push(format!("{at}: read nothing from the entry log on disk"));
+            }
+            if m.agreed_frame + 60 < a.frames {
+                out.push(format!("{at}: agreement didn't reach the present"));
+            }
+            // The returner (and at n = 2 both, each with its floor where the dark began) re-steps the absence to root
+            // a final cut far above its floor, within its quarter of each tick (C): its own confirmations are back
+            // within [`returner_wait_bound`]. The others publish what agreement made final.
+            if i + 1 == a.n || a.n == 2 {
+                let bound = returner_wait_bound(a);
+                if run.own_back[i].is_none_or(|b| b > bound) {
+                    out.push(format!(
+                        "{at}: own confirmations back {:?} frames after the return, past {bound}",
+                        run.own_back[i]
+                    ));
+                }
+            } else if m.final_frame + 120 < m.agreed_frame {
+                out.push(format!("{at}: published 2 s or more behind agreement"));
+            }
+            if (m.diverged, m.rung_failures, m.voids) != (0, 0, 0) || m.damaged > u64::from(i == a.n - 1) {
+                out.push(format!("{at}: diverged, failed a rung, voided or repaired"));
+            }
+            if m.rerun.stranded != 0 || m.rerun.horizon_violations != 0 {
+                out.push(format!("{at}: a stranded run or a change below the tail"));
+            }
+            if m.rerun.lost_refused != 0 || m.lost_told != 0 {
+                out.push(format!("{at}: refused votes with a lost re-run"));
+            }
+            // C (@fable-reviewer's rows): every verdict the driver reported reached pe-diverge (each compared, or the
+            // one damaged import), all matched, and no repair stopped during a long `NotReady`.
+            if m.cuts_compared + m.damaged != m.verdicts || m.cuts_matched != m.cuts_compared || m.stuck != 0 {
+                out.push(format!(
+                    "{at}: pe-diverge compared {} and matched {} of {} verdicts ({} damaged), {} stopped",
+                    m.cuts_compared, m.cuts_matched, m.verdicts, m.damaged, m.stuck
+                ));
+            }
+        }
+        if run.back.is_none() {
+            out.push(format!("{a:?}: member 0's confirmations still trail more than {NORMAL_TRAIL} frames at the end"));
+        }
+        out
     }
 
     /// The block-fetch cliff in pe-app (v0.1.3; coordinator's gate): three ball-pit members on scripted time, member 2
@@ -8077,14 +8427,184 @@ pub(crate) mod tests {
             );
             assert!(m.rerun.stranded == 0 && m.rerun.horizon_violations == 0, "member {i}: {m:?}");
             assert!(m.rerun.parked_wait_max <= 120, "member {i}: a swap waited for the live line 2 s or more: {m:?}");
+            // 40 s is within what everyone keeps in memory: nothing is read from the log on disk.
+            assert!(m.rerun.spill_reads == 0 && m.rerun.lost_refused == 0, "member {i}: {m:?}");
         }
         assert!(run.still.0 <= STILL_GUARD, "member 0 stood still {} frames from {}", run.still.0, run.still.1);
+        let back = run.back.map(|b| b - run.returned);
+        assert!(
+            back.is_some_and(|b| b <= BACK_GUARD),
+            "member 0's confirmations back {back:?} frames after the return"
+        );
     }
 
     /// The told-row fixes' regression guard on member 0's longest stand-still in the 4 ms cliff row, in frames: they
-    /// measured 643 (765 at the measured cost), rounded up to 20 s. Not the acceptance: a member back from 40 s dark
-    /// should cost the others no stand-still to speak of (B2, B3 on the ticket).
+    /// measured 643 from frame 2990 (765 at the measured cost), and with B2's faster intake it is 753 from 2585 [V,
+    /// main c1f16fe54], a longer single stand-still in a wait that ends sooner ([`BACK_GUARD`] sees that); rounded up
+    /// to 20 s. Not an acceptance: v0.1.3 ships this wait (user, 2026-12-03, until M2's signed frames remove it).
     const STILL_GUARD: u64 = 20 * 60;
+
+    /// The regression guard on how long after the return member 0's confirmations take to come back within
+    /// [`NORMAL_TRAIL`] of the present in the 4 ms cliff row, in frames ([`CliffRun::back`]): 760 with B2 [V, main
+    /// c1f16fe54], rounded up to 20 s.
+    const BACK_GUARD: u64 = 20 * 60;
+
+    /// C, the slow-link rows (@fable-reviewer's review 1, finding 4): two players 2 s apart each way, no absence, at a
+    /// fixed 4 ms a frame and at the measured cost, for 120 s: each member's votes cast, root works dropped (walking,
+    /// by reason) and its own final frame's longest trail behind the present. Once finality trails more than 6 s, a
+    /// vote's root is worked on across calls and every finalize moves the floor, which drops a vote's work in progress.
+    /// A measurement: it prints.
+    #[test]
+    #[ignore = "a measurement: two players over a 2 s link"]
+    fn measure_two_players_over_a_2_s_link() {
+        for cost in [Some(Duration::from_millis(4)), None] {
+            let a = Absence {
+                n: 2,
+                dark: (1.0, 1.0),
+                stagger_s: 0.0,
+                frames: 120 * 60,
+                cost,
+                spill: vec![true; 2],
+                link_ms: 2_000,
+                ..spilled_absence(0.0, 1.0, 0.0)
+            };
+            println!("SLOW LINK 2 s one-way, cost {cost:?}:");
+            let run = absence_run(&a);
+            for (i, m) in run.members.iter().enumerate() {
+                println!(
+                    "SLOW LINK member {i}: final frame {} of {}, diverged {}, damaged {}, voids {}",
+                    m.final_frame, a.frames, m.diverged, m.damaged, m.voids
+                );
+            }
+        }
+    }
+
+    /// [`absence_faults`] at 4 ms a frame with the entry log on disk on every node, as the app keeps it: member 2 (of
+    /// three) dark both ways for `away_s` from `from_s`, at the default `keep_s` (70 s), and `after_s` more after its
+    /// return.
+    fn spilled_absence(away_s: f64, from_s: f64, after_s: f64) -> Absence {
+        let dark = (from_s, from_s + away_s);
+        let mut a = Absence {
+            n: 3,
+            keep_s: default_keep_s(),
+            dark,
+            stagger_s: 2.0,
+            frames: 0,
+            cost: Some(Duration::from_millis(4)),
+            spill: vec![true; 3],
+            body_bytes: None,
+            no_cap_empties: false,
+            link_ms: 25,
+        };
+        // Long enough after the return to see the returner's own confirmations back within the bound.
+        let after_s = after_s.max(returner_wait_bound(&a) as f64 / 60.0 + 20.0);
+        a.frames = ((from_s + away_s + after_s) * 60.0) as u64;
+        a
+    }
+
+    /// C: the frames after the return within which a returner's own confirmations must be back: the absence's frames
+    /// re-stepped at the run's cost a frame (the fixed cost, or 0.07 ms, the ball pit's measured scratch frame), in
+    /// its quarter of each frame period, with a quarter more and 20 s of margin (@fable-reviewer: wait ~ frames x
+    /// frame cost / the root's share; a throughput regression still fails).
+    fn returner_wait_bound(a: &Absence) -> u64 {
+        let away = (a.dark.1 - a.dark.0) * 60.0;
+        let cost_ns = a.cost.map_or(70_000.0, |c| c.as_nanos() as f64);
+        let share_ns = 1e9 / f64::from(RATE.hz()) / 4.0;
+        (away * cost_ns / share_ns * 1.25) as u64 + 20 * 60
+    }
+
+    /// 70 s away, just past what the on-time members keep in memory (the edge is near 67 s here: the final frame at
+    /// the return less the tail's, past `keep_s`). Red on main c1f16fe54 [see the ticket].
+    #[test]
+    #[ignore = "release only: 2.5 min of three ball-pit members"]
+    fn a_member_back_after_70_s_away_is_re_run_from_the_entry_log_and_everyone_confirms_again() {
+        let faults = absence_faults(&spilled_absence(70.0, 3.0, 80.0), false);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// 120 s away after 90 s of play, so the on-time members' tail rests on a kept or derived state held for the whole
+    /// absence, not on the world's first state (@fable-reviewer).
+    #[test]
+    #[ignore = "release only: 5 min of three ball-pit members"]
+    fn a_member_back_after_120_s_away_from_90_s_in_is_re_run_from_the_entry_log_and_everyone_confirms_again() {
+        let faults = absence_faults(&spilled_absence(120.0, 90.0, 90.0), true);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// Five minutes away (the B3 ruling's measure; the user accepted a wait that grows with time away until M2,
+    /// 2026-12-03). [V, main c1f16fe54 without the spill] finality stopped for good on all three at 18162.
+    #[test]
+    #[ignore = "release only: 8 min of three ball-pit members"]
+    fn a_member_back_after_5_min_away_is_re_run_from_the_entry_log_and_everyone_confirms_again() {
+        let faults = absence_faults(&spilled_absence(300.0, 3.0, 150.0), true);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// C's wait, measured for the limit statement (@coordinator-opus): the returner's own confirmations after 120 s
+    /// and 5 min away, with every cost measured (this machine's ~0.07 ms scratch frame), against the rows' 4 ms fixed
+    /// cost. Prints each member's wait; asserts only that it came.
+    #[test]
+    #[ignore = "a measurement, in release: the returner's wait at the measured cost"]
+    fn measure_the_returner_s_wait_at_the_measured_cost() {
+        for (away, from, n) in [(120.0, 90.0, 3), (300.0, 3.0, 3), (300.0, 3.0, 2)] {
+            let mut a = Absence { n, cost: None, ..spilled_absence(away, from, 0.0) };
+            // At least 150 s after the return: the on-time members take in a 5-minute backlog in ~90 s.
+            a.frames = ((from + away) * 60.0) as u64 + returner_wait_bound(&a).max(150 * 60) + 20 * 60;
+            let run = absence_reported(&a);
+            println!(
+                "WAIT {away} s away from {from} s, n = {n}, measured costs: own back {:?} frames after the return",
+                run.own_back
+            );
+            assert!(run.own_back.iter().all(Option::is_some), "{a:?}: {:?}", run.own_back);
+        }
+    }
+
+    /// C, a machine near its limit (@fable-reviewer's fourth row): at 12 ms a frame a tick steps about one and a half
+    /// frames, so the live line takes almost all of it and the root has its 2-frame floor, ~1/6 of the tick past the
+    /// budget. Says what happens to a returner after 120 s away: printed (its own wait, or that it never came within
+    /// the run), not asserted, for the limit statement.
+    #[test]
+    #[ignore = "a measurement, in release: the returner on a machine near its limit"]
+    fn measure_the_returner_on_a_machine_near_its_limit() {
+        let mut a = Absence { cost: Some(Duration::from_millis(12)), ..spilled_absence(120.0, 90.0, 0.0) };
+        a.frames = ((90.0 + 120.0) * 60.0) as u64 + returner_wait_bound(&a).min(600 * 60) + 20 * 60;
+        let run = absence_reported(&a);
+        println!(
+            "NEAR LIMIT 12 ms a frame, 120 s away: own back {:?} frames after the return (run {} frames past it);              members' final frames {:?}",
+            run.own_back,
+            a.frames - run.returned,
+            run.members.iter().map(|m| (m.final_frame, m.agreed_frame)).collect::<Vec<_>>()
+        );
+    }
+
+    /// Five minutes away at two players (the first kits'): with one of two dark nothing goes final, so the time cap
+    /// doesn't trim and the backlog is re-run from memory [I, @fable-reviewer]; this row confirms it.
+    #[test]
+    #[ignore = "release only: 8 min of two ball-pit members"]
+    fn at_two_players_a_member_back_after_5_min_away_and_both_confirm_again() {
+        let a = Absence { n: 2, ..spilled_absence(300.0, 3.0, 150.0) };
+        let faults = absence_faults(&a, false);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// The state the entry log can't cure (@fable-reviewer's (C)): neither on-time member keeps a log on disk, so after
+    /// 120 s away neither can re-run member 2's entries; together they block the quorum, and no cut holding them goes
+    /// final: confirmations stop for the session. It is counted and both players are told, and nothing diverges or is
+    /// voided. Its real fix is @ticket:primordial-engine/stranded-cuts-that-block-the-quorum-never-reach-r.
+    #[test]
+    #[ignore = "release only: 3.5 min of three ball-pit members"]
+    fn with_no_entry_log_on_the_on_time_members_confirmations_stop_after_120_s_away_and_both_are_told() {
+        let a = Absence { spill: vec![false, false, true], ..spilled_absence(120.0, 3.0, 60.0) };
+        let run = absence_reported(&a);
+        for (i, m) in run.members.iter().enumerate() {
+            assert_eq!((m.diverged, m.voids), (0, 0), "member {i}: {m:?}");
+            if i < 2 {
+                assert!(m.rerun.lost_refused > 0 && m.rerun.lost_since.is_some(), "member {i} not counted: {m:?}");
+                assert_eq!(m.lost_told, 1, "member {i}: told once, and it stays on the status line: {m:?}");
+            }
+        }
+        assert!(run.back.is_none(), "confirmations came back with no entry log: {run:?}");
+    }
 
     /// The told row's guard on member 0's longest stand-still, in frames: 753-757 measured at the measured cost, 4 ms
     /// and 9 ms (three runs each, with B2), rounded up to 15 s. Before B2 it was 1458-1988 (24-33 s).
@@ -8699,7 +9219,7 @@ pub(crate) mod tests {
         assert!(seen.largest_lead.iter().any(|&l| l > 12), "{seen:?}");
     }
 
-    /// What one member of [`dark_member_run`] shows at the end (its voids: none since P2-1, 560 as `Late` before).
+    /// What one member of [`dark_member_run_at`] shows at the end (its voids: none since P2-1, 560 as `Late` before).
     #[derive(Debug)]
     struct DarkSeen {
         /// Its published final frame.
@@ -8887,13 +9407,8 @@ pub(crate) mod tests {
 
     /// Three members of the ball pit on scripted time, 25 ms apart each way: member 2 is dark both ways over
     /// [`dark.0`, `dark.1`) seconds while it keeps sweeping its hands, with pe-agree's `keep_s` set to `keep_s`.
-    /// What each member shows after `frames` frames.
-    fn dark_member_run(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<DarkSeen> {
-        dark_member_run_at(keep_s, dark, frames, None)
-    }
-
-    /// [`dark_member_run`], each member's stepping budget measuring `cost` a frame when given (a slow machine: fewer
-    /// frames a tick, so the others' cuts lag member 2's entries), its wall time otherwise.
+    /// What each member shows after `frames` frames. Each member's stepping budget measures `cost` a frame when given
+    /// (a slow machine: fewer frames a tick, so the others' cuts lag member 2's entries), its wall time otherwise.
     fn dark_member_run_at(keep_s: f64, dark: (f64, f64), frames: u64, cost: Option<Duration>) -> Vec<DarkSeen> {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
@@ -8981,7 +9496,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// What's wrong with a [`dark_member_run`]'s outcome, if anything. Every member's finality should reach the
+    /// What's wrong with a [`dark_member_run_at`]'s outcome, if anything. Every member's finality should reach the
     /// present (within the cut lag), with no divergence, no failed rung and no void; only member 2 may be damaged, once
     /// (more than `keep_s` behind its final cut, it imports at rung 2).
     fn dark_member_faults(keep_s: f64, dark: (f64, f64), frames: u64) -> Vec<String> {
@@ -9457,29 +9972,35 @@ pub(crate) mod tests {
         assert!(faults.is_empty(), "{faults:#?}");
     }
 
-    /// The known limit until P2-8 (agreement.md 5; @fable-reviewer's M1 on 67e61e31b): member 2 dark for 8 s with
-    /// `keep_s` 4, playing on, then back. Its dark entries reach the others stamped below what they keep in memory:
-    /// final, and served by nobody until `entries_spilled` (P2-8). Re-runs alone can't pass it; until P2-8, what
-    /// pe-app's re-runs should show here is that member 2 goes to repair (rung 2) rather than hanging.
+    /// P2-8's gate row (agreement.md 5; @fable-reviewer's M1 on 67e61e31b; release rule: no kit from a main where
+    /// this row doesn't run green): member 2 dark for 8 s with `keep_s` 4, playing on, then back, every node keeping
+    /// the entry log on disk as the app does. Its dark entries reach the others stamped below what they keep in
+    /// memory, and the on-time members re-run them from the log. Every member must reach the present with no
+    /// divergence and no void.
     ///
-    /// [V, release, on 87c0122e2] Members 0 and 1 finalize to frame 1182 but diverge once (2 failed rungs); member 2's
-    /// final frame stops at 372 for good (diverged 8, damaged 1, 16 failed rungs). On P2-1's base df07ac88c all three
-    /// reach 1182 with no divergence (560 entries void as `Late`; member 2 damaged once, cured at rung 2).
-    ///
-    /// With pe-app's re-runs [V, release, replica/p21-reruns]: no divergence and nothing voided, and finality stalls
-    /// at frame 636 on every member (member 2 damaged once). Nobody can re-run member 2's entries from frame 179, as
-    /// the time cap dropped those frames everywhere, so every cut holding them goes to rung 2, and no donor holds them.
-    /// @coordinator-opus's ruling (2026-12-01): stalling is right until P2-8 serves them; agreeing without them would
-    /// drop member 2's actions. So until P2-8 this asserts the stall rather than the present: no divergence and no void.
-    /// A failed rung is allowed: on a loaded machine member 2's rung-2 fetch can time out, as no donor holds the
-    /// entries (one run in four [V, release]: member 2 stopped at 372 with one failed rung, still no divergence).
+    /// Before the replica read the log [V, release, replica/p21-reruns, without the spill]: finality stalled at frame
+    /// 636 on every member (member 2 damaged once), every cut holding member 2's entries went to rung 2, and no donor
+    /// held them (@coordinator-opus's ruling, 2026-12-01: stalling was right until P2-8; agreeing without them would
+    /// drop member 2's actions).
     #[test]
-    #[ignore = "until P2-8 (entries_spilled) serves the dropped frames: release only"]
+    #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
     fn p2_8_a_member_dark_past_keep_s_then_back_finalizes_with_the_others() {
-        let seen = dark_member_run(4.0, (3.0, 11.0), 20 * 60);
-        println!("keep_s 4, dark 8 s: {seen:?}");
-        for (i, m) in seen.iter().enumerate() {
+        let a = Absence {
+            n: 3,
+            keep_s: 4.0,
+            dark: (3.0, 11.0),
+            stagger_s: 0.0,
+            frames: 20 * 60,
+            cost: None,
+            spill: vec![true; 3],
+            body_bytes: None,
+            no_cap_empties: false,
+            link_ms: 25,
+        };
+        let run = absence_reported(&a);
+        for (i, m) in run.members.iter().enumerate() {
             assert_eq!((m.diverged, m.voids), (0, 0), "member {i}: {m:?}");
+            assert!(m.final_frame + 60 >= a.frames, "member {i}: finality didn't reach the present: {m:?}");
         }
     }
 

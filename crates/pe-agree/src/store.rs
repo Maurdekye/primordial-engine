@@ -990,10 +990,23 @@ impl Fs for SimFs {
         Ok(b)
     }
 
+    /// Only the bytes asked for, as a real file's seek and read: copying the whole file per read made each read of a
+    /// spill segment (up to 8 MiB) cost about a millisecond in tests, which no real file system charges.
     fn read_at(&mut self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let all = self.read(path)?;
-        let from = (offset as usize).min(all.len());
-        Ok(all[from..(from + len).min(all.len())].to_vec())
+        self.step()?;
+        let f = self.live(path)?;
+        let (d, v) = (&f.durable, &f.volatile);
+        let total = d.len() + v.len();
+        let from = (offset as usize).min(total);
+        let to = from.saturating_add(len).min(total);
+        let mut out = Vec::with_capacity(to - from);
+        if from < d.len() {
+            out.extend_from_slice(&d[from..to.min(d.len())]);
+        }
+        if to > d.len() {
+            out.extend_from_slice(&v[from.max(d.len()) - d.len()..to - d.len()]);
+        }
+        Ok(out)
     }
 
     fn open_read(&mut self, path: &Path) -> io::Result<SimHandle> {

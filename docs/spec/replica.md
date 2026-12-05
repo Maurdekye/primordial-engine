@@ -620,10 +620,12 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   with no horizon, a change below the floor stays the protocol fault it was.
   - **Start:** a change at f below the floor and at or above the tail starts a job. The base is the newest state at or
     below f (a ring tail key, a derived state, a kept final cut, the first state) whose vector is the set's there,
-    found by a fold of `entries_at` from the tail, at most 600 frames an advance and kept between jobs. The copy is
+    found by a fold of the frames' entries from the tail (`entries_kept`, below), at most 600 frames an advance and
+    kept between jobs. The copy is
     built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
     on the job's thread when threaded.
-  - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance ahead of it. It keeps a state of its own
+  - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance, never more than 240 ahead of its own
+    frame (`RERUN_FEED_AHEAD`), so a long backlog read from the entry log on disk doesn't wait in its queue in memory. It keeps a state of its own
     every second, the newest eight, and one more pinned for the next follow-up (B1, below). A change at or above its
     frame is fed to it. A change below it waits for one
     follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
@@ -659,6 +661,31 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Horizon violations** (S2 v1.21's `RerunStatus::horizon_violations`): changes the source reported below the
     tail, each also a protocol fault. pe-app's dark rows and the raise row assert 0 (@engine-architect: a held frame
     let go as it is while a re-run is under way must never land below the tail).
+  - **Below what the source keeps in memory** (P2-8's replica side; agreement.md 5's known limit; the 5-minute
+    absence, @ticket:primordial-engine/v0-1-3-blocker-after-a-5-minute-absence-finality). A member back from longer
+    than `keep_s` dark brings entries stamped below every on-time member's `kept_from`. The history below the floor
+    (the fold, the job's feed, a lacked import's frames in `note_lacked`, and L4's dry input) reads each frame's
+    entries through one helper, `entries_kept`: the source's memory (`entries_at`), else its entry log on disk
+    (`entries_spilled`, S2 v1.15), each such frame counted (`RerunStatus::spill_reads`, S2 v1.24). A frame kept in
+    neither is the asker's failure, never an empty frame: the fold starts over, the feed fails the job, and the change
+    is lost as before. The other readers can't be asked below `kept_from`: the live root (`my_root`) and a late pose's
+    preview read from the floor up, and the floor is trimmed only by the time cap for a replica far behind, which goes
+    to rung 2 by design; replays and covered roots read `entries_for_cut`, which pe-agree serves from the log already.
+    Since the tail is held at the absent member's horizon, the on-time members keep the state at their tail for the
+    whole absence (exempt from the caps, P2 above) and re-run it from there.
+    [V, main c1f16fe54 before this, 4 ms a frame, 3 members, member 2 dark 3-303 s] every fold below `kept_from`
+    found no base (`no_base` and faults rising with each backlog chunk, the lost change at 179), the covered cuts
+    answered `Damaged` at vote time on both on-time members, and finality stopped for good at 18162 on all three.
+  - **A re-run that can't be rooted** (S2 v1.24's `RerunStatus::lost_refused` and `lost_since`). A lost re-run (no
+    base, or a failed job) with nothing running refuses the covered cuts at vote time (`Damaged`), so that rung 2
+    imports a state. Rung 2 starts only from a final cut: when the members in this state block the quorum (a frame
+    neither in memory nor on disk at both on-time members of three: no entry log, a failed disk, or an absence past
+    the log's cap, about 3 hours at hand-entry rates [I]), no cut holding the late entries goes final and nothing
+    repairs; saves, joins and kicks never complete again that session, so a kick can't remove the member who caused
+    it. Each refused cut is counted once, and `lost_since` names the lowest lost change while the state holds; pe-app
+    tells the player once it has lasted 3 s and keeps a status line up until it ends. Honest rows assert the count is
+    0. Its real fix is @ticket:primordial-engine/stranded-cuts-that-block-the-quorum-never-reach-r; no rung 2 without a
+    donor is built.
   - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the
     live line first (a cut proposed before the entry came), then the copy at that frame, else `Pending`. A cut only
     the copy holds goes final from the swap's state (P4, below). An import or a rung-1 replay cancels the job.
@@ -903,8 +930,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   re-based span, from its first differing frame g up to the floor, is excused in the first advance after it.
 - **Bounded work per call** (S2 v1.1): `set_budget` gives the simulated time one call may step, at least two frames.
   A rollback, a re-simulation or a rung-1 replay that does not fit resumes on the next call, and the results never
-  depend on the split [V test `the_budget_never_changes_the_result`]. Two steps are not budgeted yet (@design-reviewer's
-  Lows on 3d13ff88): the re-step for a root at a cut off the live history (5.3), and rung 1's check of `Cv` (6.1).
+  depend on the split [V test `the_budget_never_changes_the_result`]. A root at a cut far above the base is worked on
+  across calls within a reserve of each tick (5.3a, v0.1.3); one within `ROOT_INLINE_FRAMES` of it is still re-stepped
+  in one call, as is rung 1's check of `Cv` (6.1), which is not budgeted yet (@design-reviewer's Lows on 3d13ff88).
 - **In M1, re-simulation is synchronous on the simulation thread.**
   - The render thread never waits. It draws the last published view, and a player's own hands come from tracking.
   - In M1 the depth is about one network delay, 60 to 100 ms: 4 to 6 frames at 60 Hz [I].
@@ -1080,6 +1108,73 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     - M2's incremental images cache the hashes of unchanged chunks, and sleeping bodies' digests.
 - **pe-physics's per-frame XXH64 state hash** (`state_hash`) stays internal, as a cheap "did anything change" check.
   Nobody votes with it.
+
+### 5.3a A root far above the base, worked on across calls (v0.1.3, C)
+
+A member back from a long absence stepped its own entries live, and the final cuts the others made while it was away
+leave them out, so its root at such a cut is a history it never simulated: a re-step from its floor, where the dark
+began (17,568 frames after five minutes away; 1.2-1.7 s in one call on the development PC, a freeze the user refused).
+Under a budget (`set_budget`), a root whose cut is more than `ROOT_INLINE_FRAMES` (360, 6 s) above the base is worked
+on across calls instead (`RootWork`), one at a time; a nearer one is still done in one call, as before, so a steadily
+late member's votes keep their pace (@fable-reviewer's shape, @coordinator-opus's rulings, 2026-12-04).
+- **The work.** A walk from the base (the kept check, the first difference and, for a vote, the history digests of
+  5.3, in one pass), then the re-step from the plan's start in slices. Between calls the scratch's world, physics image
+  (without its sharing marks), frame, vector and its records, checks, events, activations and hits are held in the
+  work; the live state is restored after every slice, on every path. When it reaches the cut, the root is held and
+  marked as a one-call re-step's would be, and `rebase_on_floor` takes the records as before: the result never depends
+  on the split [V rows: a sliced finalize equals the unbounded one at two root costs, root, records and later roots].
+- **The reserve, in wall time.** `ReplicaConfig::root_time`, a quarter of a frame period, at the scratch's cost a frame
+  (`root_frame_cost`: a run's fixed cost, which a driver whose budget charges one gives through
+  `Replica::set_root_cost`, one cost model per run; measured otherwise), at least 2 frames. On a tick a slice runs,
+  `advance` gives up a quarter of its budget scaled by what the slice may spend; on a tick it sits out, `advance` keeps
+  its whole budget and the reserve is banked. A slice that can't finish the work runs only with four pauses' worth of
+  credit (its restores and saves, measured), and the credit's cap is at least that, so a slice always comes. The walk
+  is paid from the same reserve, by its time.
+- **A slice's ceiling.** A slice steps whatever frames `advance` left it, but stops once it has stepped
+  `root_slice_wall` of wall time (default one frame period), counted after its first frame, so it steps at least one.
+  A catching-up budget's leftover ran 219 frames in 231 ms in one slice on the measured 5-minute row; a cap at the
+  reserve's credit (2R) instead halved the returner's pace (back 13,951 frames against 7,627). The first frame isn't
+  timed because it pays a one-off read (pe-agree rebuilding a cut's set after an insert), which would otherwise leave a
+  slice a frame a tick, as the walk floor guards against. The ceiling changes pacing only, never a root [V rows: a slice
+  stopped by its ceiling at 2 ms a read; a slice still steps past 2R; the walk-floor row's 10 ms first read].
+- **Final cuts first, stepped through.** While a final cut's root is worked on, a vote that would need this path
+  answers `Pending`. The driver passes again the final cut whose root the replica works on (`RerunStatus::root_working`)
+  though S3's final cut has moved on, so that cut's verdict, `Agreed` or `Diverged`, reaches pe-diverge's `on_final`
+  and the cut log in order before the newer cut is asked: a far-behind member steps through the final cuts its work
+  reaches, not a moving target, and a mismatch is found at the cut it is in [V driver rows].
+- **Kept, carried, dropped.** A cut's entries are fixed by its heads, so a change at or below the re-step's frame never
+  changes the root it steps to: a re-step under way is kept across changes (dropping it would livelock with a steadily
+  late member). What the work read of the live history isn't fixed (@fable-reviewer's review 1): a live change at a
+  frame below where the walk got to is its first difference at most, and its plan is made again, since the ring
+  keyframe the plan would start from may be rewritten above the change. Finalize takes its records for
+  `rebase_on_floor` from the re-step's start, so a final cut's work whose re-step began above a live change restarts.
+  An older vote's work goes on when a newer cut is asked, and once done is held, marked and voted, so the newer one
+  resumes from it (5.3); its root waits for its own cut's vote, never finalize's, while the lineage and epoch it was
+  taken in stand. The work is dropped on a lineage change (an import, a swap, and every floor move, so a vote's work in
+  progress ends when a cut goes final), an epoch change, a replay, a base that moved under its walk, a final cut's work
+  taking its place, an error, or when no root has been asked for two ticks. `RerunStatus`'s `root_*` fields count
+  slices, frames, the longest slice and the longest walk, drops (those in the walk, the frames of re-step the others
+  lost, and each by its reason, S2 v1.26) and carries (S2 v1.25).
+- **The walk's floor.** A call's walk reads for its allowance's time and at least 16 frames per frame of allowance, so
+  a read that costs more than that time can't stall it: at two players after 5 minutes with nothing final, agreement
+  once rebuilt a cut's whole entry set on each tick's first read, and a time-only walk read about a frame a tick and
+  never finished within its proposal's life.
+- **Known limit: the returner's own confirmations wait.** Re-stepping costs the frames times the frame cost, and only
+  the root's quarter of each tick (plus what `advance` leaves) pays it: the returning player's own confirmations resume
+  after about the time away × its machine's frame cost ÷ a quarter of a frame period. That is seconds on a fast
+  machine and minutes on one near its limit; the other players' confirmations don't wait for it at three or more
+  (@fable-reviewer). Measured [V, pe-app's absence rows, release, three members unless said]:
+  - 120 s away: back 1,296 frames (22 s) after the return at this machine's cost (~0.07 ms a scratch frame), the
+    on-time members at 1,152 / 1,158; 3,420 frames (57 s) at a fixed 4 ms a frame, the on-time members unchanged.
+  - 5 min away: back 3,240 frames (54 s) at the measured cost, the on-time members at 3,265 / 5,579; 7,688 frames
+    (128 s) at 4 ms, the on-time members at 5,452 / 5,450.
+  - Two players, 5 min away: 3,054 / 3,052 frames (51 s) at the measured cost; 2,809 / 2,808 frames (47 s) at 4 ms.
+  - A machine near its limit (12 ms a frame), 120 s away: back 1,349 frames (22 s), the on-time members at 1,152 /
+    1,161.
+  [c29, C at dc71ece41 on main 9da814d61, 2026-12-04.]
+  The rows assert "back within frames x cost / the share, plus a quarter and 20 s", so a throughput regression fails.
+  Importing the state from a player who holds it, which costs the world's size and not the absence's length, is the
+  alternative weighed in @ticket:primordial-engine/pe-replica-run-a-far-behind-root-s-re-step-on-a-s.
 
 ### 5.4 A cut the live history matches: the live root and the kept transfer
 

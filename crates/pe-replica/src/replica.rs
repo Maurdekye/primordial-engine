@@ -80,7 +80,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use pe_physics::{
@@ -118,6 +118,19 @@ pub struct ReplicaConfig {
     pub cut_every: u64,
     /// How long final cuts' roots stay held for peers' repairs (`T_keep`); at least the last two are kept.
     pub keep_finals: Duration,
+    /// (C, v0.1.3) A fixed pause cost for a sliced root's re-step, in frames ([`ReplicaImpl::root_pause_frames`]),
+    /// for tests that need it deterministic. `None` measures it.
+    pub root_pause_frames: Option<u64>,
+    /// (C) A root worked on across calls has this much wall time of each tick (default: a quarter of a frame period),
+    /// at the scratch's cost a frame ([`Self::root_frame_cost`]).
+    pub root_time: Duration,
+    /// (C) A fixed cost a frame of a root's re-step, as a run's budget charges a fixed cost a live frame (one cost
+    /// model per run; [`Replica::set_root_cost`]). `None` measures it.
+    pub root_frame_cost: Option<Duration>,
+    /// (C) A slice of a root's re-step stops once it has stepped this long, counted after its first frame, whatever
+    /// frames `advance` left it (default: one frame period, so a slice never holds a tick past a frame). Pacing only:
+    /// the root is the same at any ceiling. `None`: no ceiling.
+    pub root_slice_wall: Option<Duration>,
     /// The keyframe ring's policy.
     pub policy: Policy,
     /// The shared time base (S5): the view's `sim_time` is its host time of the view's frame. Required, so no replica
@@ -203,6 +216,10 @@ impl ReplicaConfig {
             physics: PhysicsConfig::engine(),
             cut_every: frames_ceil(cut_interval, rate.hz()).max(1),
             keep_finals: Duration::from_millis(1500),
+            root_pause_frames: None,
+            root_time: Duration::from_secs_f64(0.25 / f64::from(rate.hz())),
+            root_frame_cost: None,
+            root_slice_wall: Some(Duration::from_secs_f64(1.0 / f64::from(rate.hz()))),
             policy: Policy::log4(rate.hz()),
             clock,
             local: None,
@@ -440,6 +457,23 @@ fn digest_of(heads: &[ChainHead]) -> Hash {
     set_digest(heads.iter().map(|h| (h.chain, h.seq, h.entry)))
 }
 
+/// The entries at `f` wherever the replica reads them (a re-run's fold and feed, a lacked import's frames, L4's dry
+/// input; above the floor, the live history's steps, for a replica whose agreement made a long backlog final at once,
+/// so `kept_from` passed its floor): the source's memory, else, below [`EntrySource::kept_from`], its entry log on disk
+/// (P2-8's replica side, S2 v1.15's [`EntrySource::entries_spilled`]), each such frame counted in `spilled`. `None`
+/// when neither keeps it: the asker's failure, never an empty frame. A member back from longer than `keep_s` dark
+/// brings entries stamped below what the others keep in memory; before this, their re-run found no base and every cut
+/// holding them went unrooted on every on-time member, so finality stopped for good (the 5-minute absence,
+/// 2026-12-03).
+fn entries_kept<'s>(source: &'s dyn EntrySource, f: Frame, spilled: &AtomicU64) -> Option<Cow<'s, [SignedEntry]>> {
+    if let Some(es) = source.entries_at(f) {
+        return Some(Cow::Borrowed(es));
+    }
+    let es = source.entries_spilled(f)?;
+    spilled.fetch_add(1, Ordering::Relaxed);
+    Some(Cow::Owned(es))
+}
+
 /// (M2 F1) A source whose entries for a cut are its entries at the frame that the cut's heads include, the trait's
 /// default [`EntrySource::entries_for_cut`], whatever the inner source's own rule for cuts: [`ReplicaImpl::root_of_set`]
 /// asks for a set, not for a cut of the vote's.
@@ -474,6 +508,10 @@ impl EntrySource for SetSource<'_> {
 /// steps per advance while it runs on this thread, frames the base search folds per advance, and the job's own kept
 /// states (one a second, the newest eight).
 const RERUN_FEED_FRAMES: u64 = 120;
+/// How far the feed runs ahead of the job's own frame (@fable-reviewer on P2-8's replica side): a long absence's
+/// entries, read from the entry log on disk, never wait in the job's queue in memory, which is what that log exists to
+/// avoid. Two ticks' feed: the job steps [`RERUN_STEP_FRAMES`] a tick, so it never waits on the feed.
+const RERUN_FEED_AHEAD: u64 = 2 * RERUN_FEED_FRAMES;
 const RERUN_STEP_FRAMES: u64 = 8;
 const RERUN_FOLD_FRAMES: u64 = 600;
 const RERUN_STATES: usize = 8;
@@ -949,6 +987,118 @@ struct Walk {
     digests: BTreeMap<Frame, Hash>,
 }
 
+/// C (v0.1.3, the 5-minute absence): a root at a cut worked on across calls, because its walk or its re-step doesn't
+/// fit one call's budget. A member back from a long absence stepped live its own entries that a final cut far above
+/// leaves out, so its root there is a re-step from the floor of a history it never simulated (17,568 frames at five
+/// minutes, 1.17-1.65 s in one call; @diverge-eng's diagnostics, 2026-12-04). One at a time; @fable-reviewer's shape:
+/// - The walk (the kept check, the first difference and the history digests, in one pass from the base) moves
+///   [`ROOT_WALK_PER_FRAME`] frames for each frame of the call's allowance; the re-step steps at most the allowance.
+/// - Between calls the scratch's state is saved here, and the live state is back; the records the re-step left for
+///   `rebase_on_floor` (and its checks, events, activations and hits) wait here too.
+/// - A cut's entries are fixed by its heads, so a change at or below the re-step's frame never changes the result:
+///   the work is kept across changes (dropping it would livelock with a steadily late member). It is dropped on a
+///   lineage or epoch change (an import, a swap), a replay start, a base that moved under the walk, or a cut no longer
+///   asked for (two ticks unasked).
+/// - A final cut's work displaces a vote's; while one runs, roots at other cuts answer `Pending`.
+struct RootWork<S> {
+    cut: Cut,
+    /// For finalize (the cut is final), not a vote.
+    finalizing: bool,
+    /// A vote's: the walk keeps the history digests, and the re-step may resume from a held root (5.3).
+    resume: bool,
+    lineage: u64,
+    epoch: u64,
+    /// The tick (`root_ticks`) it was last asked for.
+    asked: u64,
+    /// The base the walk started from, its next frame, its running digest and marks, what it found.
+    base: Frame,
+    next: Frame,
+    hasher: Hasher,
+    marks: BTreeSet<Frame>,
+    digests: BTreeMap<Frame, Hash>,
+    /// The walk passed a frame the source has no entries for the cut at: no digest past it.
+    walk_stopped: bool,
+    difference: Option<Frame>,
+    /// Once the walk is done: the re-step's start and the first differing frame, and its state between slices.
+    plan: Option<(Start, Frame)>,
+    /// The frame the re-step started from, once its first slice began.
+    begun_at: Option<Frame>,
+    scratch: Option<ScratchState<S>>,
+}
+
+/// A sliced re-step's state between calls (C).
+struct ScratchState<S> {
+    world: S,
+    /// Held past the scratch-and-back, so without its sharing marks, as a held root's ([`whole_key`]).
+    image: WorldImage,
+    frame: Frame,
+    stale: Option<Frame>,
+    vector: Vector,
+    records: BTreeMap<EntryRef, (StepRecord, Seen)>,
+    checks: BTreeMap<Frame, BTreeMap<ObjectId, Option<BodyDigest>>>,
+    events: BTreeMap<Frame, Vec<(ScriptEvent, Pos)>>,
+    acts: BTreeMap<Frame, Vec<Activation>>,
+    hits: BTreeMap<Frame, Vec<Hit>>,
+}
+
+/// C's counts ([`pe_seams::RerunStatus`]'s `root_*`).
+#[derive(Clone, Copy, Debug, Default)]
+struct RootStats {
+    slices: u64,
+    frames: u64,
+    longest_ns: u64,
+    longest_frames: u64,
+    dropped: u64,
+    /// Works finished in a call for another cut (carried to completion instead of restarted).
+    carried: u64,
+    longest_walk_ns: u64,
+    dropped_walking: u64,
+    dropped_frames: u64,
+    /// Drops by reason ([`pe_seams::RootDrops`]).
+    drops: pe_seams::RootDrops,
+}
+
+/// C: why a root's work was dropped (@fable-reviewer's review 1: each drop names itself).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootDrop {
+    /// Not asked for three ticks.
+    Unasked,
+    Lineage,
+    Epoch,
+    /// A replay began.
+    Replay,
+    /// A final cut's work took its place.
+    Displaced,
+    /// The base moved under a walk.
+    BaseMoved,
+    /// A live change below a final cut's begun re-step (its records for `rebase_on_floor` start there).
+    ChangedBelow,
+    /// Its walk or re-step answered an error.
+    Error,
+}
+
+/// C: a vote's root finished in a call for another cut (carried), kept for its own cut's vote while the lineage and
+/// epoch it was taken in stand. Never served to finalize, which re-steps from the first difference for
+/// `rebase_on_floor` (@fable-reviewer's review 1).
+#[derive(Clone, Copy, Debug)]
+struct RootDone {
+    cut: CutRef,
+    root: Hash,
+    lineage: u64,
+    epoch: u64,
+}
+
+/// C: the distance from the base to a cut (6 s at 60 Hz) up to which a root stays inline in one call, as before C.
+const ROOT_INLINE_FRAMES: u64 = 360;
+
+/// C: walk frames per frame of a root's allowance, at least. Once its cost a frame is known, the walk also reads for
+/// the allowance's time (frames x cost a frame), paid from the same reserve, since time is time (@fable-reviewer): a
+/// read costs microseconds, so a far-behind member's walk ends in a few ticks. The floor keeps the walk moving when a
+/// read costs more than the allowance's time: at n = 2 with nothing final for 5 minutes, pe-agree rebuilt a cut's
+/// whole entry set on the tick's first read, and a time-only walk read about 1 frame a tick, so no vote's walk ended
+/// within its proposal's life and finality never came back (2026-12-04, c9).
+const ROOT_WALK_PER_FRAME: u64 = 16;
+
 /// The newest cut finalized here, and my root at it.
 struct Floor {
     cut: Cut,
@@ -1135,6 +1285,35 @@ pub struct ReplicaImpl<W: WorldModel> {
     stuck_at: Option<Frame>,
     /// The last trimmed frame a root needed, counted as a fault once (the driver asks again on every tick).
     unkept_met: Option<Frame>,
+    /// Frames below this one that [`Self::my_root`]'s check found in the source's entry log on disk: final entries,
+    /// which never change there, so the check reads each such frame once rather than on every tick.
+    spill_checked_to: Frame,
+    /// C: the root worked on across calls, the frames it may step this tick, its credit toward a slice (the tick's
+    /// reserve, banked while it sits out), the ticks counted, and the measured pause (ns) and frame (ns) costs.
+    root_work: Option<RootWork<W::Saved>>,
+    root_allow: u64,
+    root_credit: u64,
+    root_ticks: u64,
+    /// The tick a root was last asked for, any cut (C: work is dropped only when nothing asks for roots).
+    root_any_asked: u64,
+    /// The tick finalize last asked for a root on this path (C: votes wait while a final cut's root is worked on).
+    root_final_asked: Option<u64>,
+    /// A root a carried work finished for a cut not asked in that call, until its cut is asked (C).
+    root_done: Option<RootDone>,
+    /// C: the cut and first frame of the last final cut's root a sliced re-step gave, for finalize's check that its
+    /// fresh first difference isn't below it (the re-step's records start there).
+    root_final_start: Option<(CutRef, Frame)>,
+    root_costs: (f64, f64),
+    root_stats: RootStats,
+    /// Frames of the history below the floor read from the source's entry log on disk (P2-8's replica side,
+    /// [`entries_kept`]): an atomic, as `dry_input` reads through `&self`.
+    spill_reads: AtomicU64,
+    /// Covered cuts refused at vote time because a late entry's re-run was lost (no base, or a failed job) with
+    /// nothing running that could root them (`Damaged`, [`Self::rerun_root`]), counted once per cut, and the newest
+    /// such cut. Rung 2 starts only from a final cut, so when the members refusing block the quorum nothing repairs
+    /// and finality stops: counted and shown, never silent (@fable-reviewer's (C) on the 5-minute absence).
+    lost_refused: u64,
+    lost_refused_at: Option<Frame>,
     /// Frames one call may step.
     budget: u64,
     view: Arc<FrameView>,
@@ -1232,6 +1411,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     rerun_base_vector: Vector,
     rerun_roots: BTreeMap<CutRef, Hash>,
     cut_vectors: BTreeMap<CutRef, Vector>,
+    /// C: the newest covered cut whose set `rerun_root_at` folded, with that vector; the next cut's fold goes on from
+    /// it while `cut_vectors` still holds it.
+    fold_last: Option<(Cut, Vector)>,
     /// The covered cuts' set vectors at the swap frame (C1).
     cut_vectors_t: BTreeMap<CutRef, Vector>,
     /// The covered cuts stranded at C1 or C2 ([`Self::stranded_cut`]): the live frame each was first seen so, and
@@ -1532,6 +1714,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
             lost: None,
             stuck_at: None,
             unkept_met: None,
+            spill_checked_to: Frame(0),
+            root_work: None,
+            root_allow: u64::MAX,
+            root_credit: 0,
+            root_ticks: 0,
+            root_any_asked: 0,
+            root_final_asked: None,
+            root_done: None,
+            root_final_start: None,
+            root_costs: (0.0, 0.0),
+            root_stats: RootStats::default(),
+            spill_reads: AtomicU64::new(0),
+            lost_refused: 0,
+            lost_refused_at: None,
             budget: u64::MAX,
             view: Arc::new(empty_view(domain)),
             counters: ViewCounters::default(),
@@ -1600,6 +1796,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_base_vector: Vector::default(),
             rerun_roots: BTreeMap::new(),
             cut_vectors: BTreeMap::new(),
+            fold_last: None,
             cut_vectors_t: BTreeMap::new(),
             stranded_cuts: BTreeMap::new(),
             stranded_alone: BTreeSet::new(),
@@ -1915,12 +2112,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(m) = job.take_masked() {
             self.l4_masked.push(m);
         }
-        let to = cap.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES));
+        // The feed stays within RERUN_FEED_AHEAD of the job's frame, so a long backlog read from the log on disk
+        // doesn't pile up in the job's queue.
+        let ahead = Frame(job.frame().0 + RERUN_FEED_AHEAD);
+        let to = cap.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES)).min(ahead);
         while self.rerun_fed < to {
             let g = self.rerun_fed;
             debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
-            // A frame the source no longer keeps is never stepped as an empty one: the copy would be wrong.
-            let Some(set) = source.entries_at(g).map(<[SignedEntry]>::to_vec) else { return self.fail_rerun() };
+            // A frame the source keeps neither in memory nor on disk is never stepped as an empty one: the copy would
+            // be wrong.
+            let Some(set) = entries_kept(source, g, &self.spill_reads).map(Cow::into_owned) else {
+                return self.fail_rerun();
+            };
             // (M2 F1, M3) The copy steps these, not this replica: their chains' authors are learnt here.
             for e in &set {
                 self.chain_authors.entry(e.entry.chain).or_insert(e.entry.author);
@@ -2100,12 +2303,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if candidates.contains(&at) {
                 self.fold_marks.insert(at, v.clone());
             }
-            let Some(entries) = source.entries_at(at) else {
-                // Not kept: folding it as empty would mark wrong vectors. The fold starts again from the tail.
+            let Some(entries) = entries_kept(source, at, &self.spill_reads) else {
+                // Kept neither in memory nor on disk: folding it as empty would mark wrong vectors. The fold starts
+                // again from the tail.
                 self.fold = None;
                 return None;
             };
-            v.fold_entries(at, entries);
+            v.fold_entries(at, entries.iter());
             at = Frame(at.0 + 1);
         }
         if candidates.contains(&at) {
@@ -2599,7 +2803,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && self.rerun_pending.is_none()
             && self.rerun_followup.is_none()
         {
-            return (cut.at.frame >= self.floor_frame()).then_some(Err(RootError::Damaged));
+            if cut.at.frame < self.floor_frame() {
+                return None;
+            }
+            if self.lost_refused_at.is_none_or(|f| cut.at.frame > f) {
+                self.lost_refused += 1;
+                self.lost_refused_at = Some(cut.at.frame);
+            }
+            return Some(Err(RootError::Damaged));
         }
         let (at, floor) = (cut.at.frame, self.floor_frame());
         if at < floor {
@@ -2662,17 +2873,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 // its frame (a cut includes a prefix of each chain, and holds every entry it names). Usually the
                 // floor's own mark.
                 let head = |c: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| cut.heads[i].seq);
-                let start = (self.fold_marks.range(..=floor).rev())
-                    .find(|(_, m)| m.base() == held.base() && m.chains().all(|(c, mark)| mark.seq <= head(c)));
-                let Some((&k, mark)) = start else { return Some(Err(RootError::Pending)) };
-                let mut v = mark.clone();
-                for g in (k.0..at.0).map(Frame) {
-                    if Some(g) == t {
-                        self.cut_vectors_t.insert(cut.at, v.clone());
+                // C: on from the last covered cut folded, not again from the fold's start below the floor. Each new
+                // cut's vote asked that whole fold: for a returner far behind, ~10k frames read from S3's entry log on
+                // disk every 6th frame, 0.6-1.6 s a tick (@shader-lang's counter run, 2026-12-04).
+                let held_base = held.base();
+                let v = match self.fold_on(cut, t, source) {
+                    Some(Ok(v)) => v,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => {
+                        let start = (self.fold_marks.range(..=floor).rev())
+                            .find(|(_, m)| m.base() == held_base && m.chains().all(|(c, mark)| mark.seq <= head(c)));
+                        let Some((&k, mark)) = start else { return Some(Err(RootError::Pending)) };
+                        let mut v = mark.clone();
+                        for g in (k.0..at.0).map(Frame) {
+                            if Some(g) == t {
+                                self.cut_vectors_t.insert(cut.at, v.clone());
+                            }
+                            let Some(es) = source.entries_for_cut(cut, g) else { return Some(Err(RootError::Damaged)) };
+                            v.fold_entries(g, &es);
+                        }
+                        v
                     }
-                    let Some(es) = source.entries_for_cut(cut, g) else { return Some(Err(RootError::Damaged)) };
-                    v.fold_entries(g, &es);
-                }
+                };
                 // L1: the set folded from the mark must end at the cut's heads, chain by chain (a cut names entries
                 // stamped below its frame). Otherwise a source broke a promise the start leans on: never root a wrong
                 // set, count it.
@@ -2686,6 +2908,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     self.cut_vectors_t.insert(cut.at, v.clone());
                 }
                 self.cut_vectors.insert(cut.at, v.clone());
+                if self
+                    .fold_last
+                    .as_ref()
+                    .is_none_or(|(c, _)| c.at.frame <= at || !self.cut_vectors.contains_key(&c.at))
+                {
+                    self.fold_last = Some((cut.clone(), v.clone()));
+                }
                 v
             }
         };
@@ -2877,8 +3106,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         let mut found = Vec::new();
         for g in (f.0..j.0).map(Frame) {
-            let Some(es) = source.entries_at(g) else { return false };
-            for e in es {
+            let Some(es) = entries_kept(source, g, &self.spill_reads) else { return false };
+            for e in es.iter() {
                 if self.import_heads.get(&e.entry.chain).is_none_or(|h| e.entry.seq > *h) {
                     found.push((e.entry.chain, e.entry.seq, g));
                 }
@@ -2906,6 +3135,55 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (`EntrySource::entries_for_cut`) frame by frame. It goes on to the cut's frame, where the set must end at the
     /// cut's heads (L1). A start it can't find, a frame the source no longer keeps, or a set that doesn't end at the
     /// heads is no base: refused, so rung 2 runs, never a replay of a wrong set.
+    /// C: `cut`'s set vector, folded on from the newest covered cut folded before it (`fold_last`) through the frames
+    /// between the two; `None` when that can't give it, and `rerun_root_at` folds from the fold's start. It can while
+    /// `cut_vectors` still holds the last cut's vector (every change that voids one clears it there), the last cut
+    /// is at or below this one and its set is within this one's (each chain's head at or below), and, with a swap's
+    /// T below the last cut's frame, the vector there is held. The last cut's set is then this cut's below its frame
+    /// exactly when every entry this cut adds to it is stamped at or above that frame: the frames between show each
+    /// such entry, counted, and nothing of the last cut's own. Otherwise (an entry the newer cut adds stamped lower,
+    /// which stamps-alone allows) the whole fold runs, as before.
+    fn fold_on(&mut self, cut: &Cut, t: Option<Frame>, source: &dyn EntrySource) -> Option<Result<Vector, RootError>> {
+        let head = |c: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| cut.heads[i].seq);
+        let (last, v) = self.fold_last.as_ref()?;
+        let from = last.at.frame;
+        let usable = from <= cut.at.frame
+            && self.cut_vectors.get(&last.at) == Some(v)
+            && last.heads.iter().all(|h| h.seq <= head(&h.chain))
+            && t.is_none_or(|t| t >= from || self.cut_vectors_t.contains_key(&last.at));
+        if !usable {
+            return None;
+        }
+        let old = |c: &ChainId| last.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| last.heads[i].seq);
+        let mut v = v.clone();
+        let mut fresh: BTreeMap<ChainId, u64> = BTreeMap::new();
+        let mut vt = t.filter(|&t| t < from).and_then(|_| self.cut_vectors_t.get(&last.at).cloned());
+        for g in (from.0..cut.at.frame.0).map(Frame) {
+            if Some(g) == t {
+                vt = Some(v.clone());
+            }
+            let Some(es) = source.entries_for_cut(cut, g) else { return Some(Err(RootError::Damaged)) };
+            for e in &es {
+                if e.entry.seq <= old(&e.entry.chain) {
+                    return None;
+                }
+                *fresh.entry(e.entry.chain).or_default() += 1;
+            }
+            v.fold_entries(g, &es);
+        }
+        let adds = |c: &ChainId| head(c).saturating_sub(old(c));
+        let exact = cut.heads.iter().all(|h| fresh.get(&h.chain).copied().unwrap_or(0) == adds(&h.chain))
+            && fresh.keys().all(|c| cut.heads.binary_search_by(|h| h.chain.cmp(c)).is_ok());
+        if !exact {
+            return None;
+        }
+        if let Some(vt) = vt {
+            self.cut_vectors_t.insert(cut.at, vt);
+        }
+        self.reruns.folded_on += 1;
+        Some(Ok(v))
+    }
+
     fn cv_is_base_for(&self, cut: &Cut, cv_frame: Frame, cv: &Vector, source: &dyn EntrySource) -> bool {
         let head = |c: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| cut.heads[i].seq);
         let within = |v: &Vector| v.base() == cv.base() && v.chains().all(|(c, m)| m.seq <= head(c));
@@ -3002,7 +3280,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let (mut removed, mut declared) = (BTreeSet::new(), BTreeSet::new());
         if let Some(log) = log {
             for f in (k.0..p0.0).map(Frame) {
-                let held = source.entries_at(f).unwrap_or(&[]);
+                // L4's dry input is a measure, not a step: a frame kept nowhere counts as holding nothing.
+                let held = entries_kept(source, f, &self.spill_reads).unwrap_or_default();
                 let old = log.at(f);
                 for a in old.iter().filter(|a| !held.iter().any(|e| e.id() == a.entry)) {
                     removed.extend(a.touched.iter().copied());
@@ -4144,13 +4423,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.stuck_at.is_some_and(|f| at > f)
     }
 
-    /// The entries frame `f` steps: the source's, or below a replay's cut frame exactly what S3 answers for that cut
-    /// ([`EntrySource::entries_for_cut`], S3 v1.4). `None` when the source no longer keeps the frame's entries (S3
-    /// v1.2).
+    /// The entries frame `f` steps: the source's ([`entries_kept`]: below `kept_from`, its entry log on disk), or below
+    /// a replay's cut frame exactly what S3 answers for that cut ([`EntrySource::entries_for_cut`], S3 v1.4). `None`
+    /// when the source keeps the frame's entries neither in memory nor on disk (S3 v1.2).
     fn entries_for<'s>(&self, source: &'s dyn EntrySource, f: Frame) -> Option<Cow<'s, [SignedEntry]>> {
         match &self.replay {
             Some(r) if f < r.cut.at.frame => source.entries_for_cut(&r.cut, f).map(Cow::Owned),
-            _ => source.entries_at(f).map(Cow::Borrowed),
+            _ => entries_kept(source, f, &self.spill_reads),
         }
     }
 
@@ -5598,6 +5877,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.vector = vector;
         self.ring.truncate_after(k);
         self.forget_after(k);
+        self.root_work_changed_at(to);
         if let Some(active) = self.reach_restore() {
             let reached = self.reached;
             let start = self.shadow_start();
@@ -5842,17 +6122,43 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // The live history stopped below the cut for want of a runner: its root won't come.
             let stopped = self.refused_at.is_some_and(|r| r < at);
             let coming = !stopped && (at <= self.reached || self.replay.is_some());
+            // C: a late entry below the cut re-simulates the live line under it, and the work toward this cut's root
+            // (its re-step needs only the cut's entries) is still asked for: kept, not dropped two ticks on with all it
+            // stepped. It goes on once the live line is back at the cut, whose history its walk compares.
+            if coming && self.root_work.as_ref().is_some_and(|w| w.cut.at == cut.at) {
+                self.root_any_asked = self.root_ticks;
+                if !resume {
+                    self.root_final_asked = Some(self.root_ticks);
+                }
+            }
             return Err(if coming { RootError::Pending } else { RootError::NotYetSimulated });
         }
         if self.replay.as_ref().is_some_and(|r| at > r.cut.at.frame || r.root.is_none()) {
             return Err(RootError::Pending);
         }
+        // C: under a budget, a root far above the base is worked on across calls; a shorter one stays inline, as
+        // before, so a steadily late member's votes (a few seconds of re-step) keep their pace (@fable-reviewer).
+        if self.budget != u64::MAX && at.0.saturating_sub(self.base_frame().0) > ROOT_INLINE_FRAMES {
+            return self.my_root_bounded(cut, source, resume);
+        }
         // Every frame from the floor to the cut's is needed: to compare with the live history, and to re-step where
-        // it differs. One S3 no longer keeps (its time cap, for a replica far behind, or an S3 fault) means no root
-        // here will ever come: rung 2 is due (@chunks-reviewer's Medium on 3d8e9442). One fault per such frame, since
-        // the driver asks again each tick.
+        // it differs. One S3 keeps neither in memory nor on disk (its time cap with no entry log, for a replica far
+        // behind, or an S3 fault) means no root here will ever come: rung 2 is due (@chunks-reviewer's Medium on
+        // 3d8e9442). One fault per such frame, since the driver asks again each tick. Below `kept_from` the entry log
+        // on disk answers: at the return of a long absence, agreement makes the backlog final at once and its time
+        // cap passes my floor (n = 2's members and a returner, both with the floor where the dark began).
         let floor = self.base_frame();
-        if let Some(gone) = (floor.0..at.0).map(Frame).find(|&f| source.entries_at(f).is_none()) {
+        let kept = source.kept_from();
+        let checked = self.spill_checked_to.min(kept);
+        let gone = (floor.0..at.0).map(Frame).find(|&f| match f {
+            f if f >= kept => source.entries_at(f).is_none(),
+            f if f < checked => false,
+            f => source.entries_spilled(f).is_none(),
+        });
+        if gone.is_none() {
+            self.spill_checked_to = self.spill_checked_to.max(kept.min(at));
+        }
+        if let Some(gone) = gone {
             if self.unkept_met != Some(gone) {
                 self.faults += 1;
                 self.unkept_met = Some(gone);
@@ -5884,7 +6190,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             return Ok(root);
         }
-        let (root, mut held) = self.state_at_cut(cut, start, source)?;
+        let (root, held) = self.state_at_cut(cut, start, source)?;
+        Ok(self.hold_root(at, from, history, root, held))
+    }
+
+    /// My root at a cut, re-stepped from `from`, held with its mark (`my_root`'s end, and a sliced root's).
+    fn hold_root(
+        &mut self,
+        at: Frame,
+        from: Frame,
+        history: Option<Hash>,
+        root: Hash,
+        mut held: Held<W::Saved>,
+    ) -> Hash {
         if from == at && !self.preview_at_or_below(at) {
             // The live history stepped exactly the cut's entries, through the same frame function.
             debug_assert!(self.live.get(&at).is_none_or(|&live| live == root), "the live root at {at:?} is the cut's");
@@ -5902,7 +6220,439 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.held.insert(root, held);
             }
         }
-        Ok(root)
+        root
+    }
+
+    /// C: [`Self::my_root`] under a budget ([`RootWork`]). `Pending` while the work goes on; the same root as the
+    /// unbounded path when it ends.
+    fn my_root_bounded(&mut self, cut: &Cut, source: &dyn EntrySource, resume: bool) -> Result<Hash, RootError> {
+        // One at a time: a final cut's displaces a vote's (and a vote's work for the cut finalize now asks, since
+        // finalize re-steps from the first difference for `rebase_on_floor`); anything else waits.
+        // (i) Finalize first (@fable-reviewer): while a final cut above the floor is worked on or asked (finalize
+        // within two ticks), a vote that needs this path answers `Pending` and starts or carries nothing. A replica
+        // this far behind gains nothing from the vote, and at two players the final cut it catches up to already holds
+        // its own vote, so its root there is short [I].
+        if resume && self.root_final_asked.is_some_and(|t| self.root_ticks <= t.saturating_add(2)) {
+            return Err(RootError::Pending);
+        }
+        if !resume {
+            self.root_final_asked = Some(self.root_ticks);
+        }
+        if let Some(w) = &self.root_work
+            && (w.cut.at != cut.at || (w.resume && !resume))
+        {
+            let displace = !resume && (!w.finalizing || w.cut.at.height < cut.at.height || w.cut.at == cut.at);
+            if !displace {
+                // Another cut is asked (a vote's new proposal; agreement hands only the current one): the work goes on
+                // with this call's allowance rather than restarting. Once done its root is held, marked and, for a
+                // vote, voted, so the newer cut's re-step resumes from it (5.3), not from the base; a finished root
+                // waits in `root_done` for its own cut (@fable-reviewer's retarget, through the resume).
+                self.root_any_asked = self.root_ticks;
+                let mut work = self.root_work.take().expect("checked above");
+                match self.root_step(&mut work, source) {
+                    Err(RootError::Pending) => self.root_work = Some(work),
+                    Ok(root) => {
+                        self.root_stats.carried += 1;
+                        // Only a vote's work is carried (a final cut's is displaced, or dropped unasked first).
+                        if !work.finalizing {
+                            self.voted.insert(work.cut.at, root);
+                            let (lineage, epoch) = (self.lineage, self.epoch);
+                            self.root_done = Some(RootDone { cut: work.cut.at, root, lineage, epoch });
+                        }
+                    }
+                    Err(_) => self.count_root_drop(&work, RootDrop::Error),
+                }
+                return Err(RootError::Pending);
+            }
+            self.drop_root_work(RootDrop::Displaced);
+        }
+        self.root_any_asked = self.root_ticks;
+        // A carried vote's root: for its own cut's vote only, and only in the lineage and epoch it was taken in
+        // (@fable-reviewer's review 1, finding 3).
+        if self.root_done.is_some_and(|d| d.lineage != self.lineage || d.epoch != self.epoch) {
+            self.root_done = None;
+        }
+        if resume && let Some(done) = self.root_done.filter(|d| d.cut == cut.at) {
+            self.root_done = None;
+            return Ok(done.root);
+        }
+        let stale = self.root_work.as_ref().and_then(|w| {
+            if w.lineage != self.lineage {
+                Some(RootDrop::Lineage)
+            } else if w.epoch != self.epoch {
+                Some(RootDrop::Epoch)
+            } else if w.plan.is_none() && w.base != self.base_frame() {
+                Some(RootDrop::BaseMoved)
+            } else {
+                None
+            }
+        });
+        if let Some(why) = stale {
+            self.drop_root_work(why);
+        }
+        let mut work = match self.root_work.take() {
+            Some(w) => w,
+            None => {
+                let base = self.base_frame();
+                let at = cut.at.frame;
+                // A digest only where a snapshot is held: a thinned root is never resumed from (4.1).
+                let marks: BTreeSet<Frame> = if resume {
+                    (self.voted.iter())
+                        .filter(|&(c, root)| c.frame >= base && c.frame < at && self.held.contains_key(root))
+                        .map(|(c, _)| c.frame)
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                RootWork {
+                    cut: cut.clone(),
+                    finalizing: !resume,
+                    resume,
+                    lineage: self.lineage,
+                    epoch: self.epoch,
+                    asked: self.root_ticks,
+                    base,
+                    next: base,
+                    hasher: Hasher::new(HISTORY),
+                    marks,
+                    digests: BTreeMap::new(),
+                    walk_stopped: false,
+                    difference: None,
+                    plan: None,
+                    begun_at: None,
+                    scratch: None,
+                }
+            }
+        };
+        work.asked = self.root_ticks;
+        let r = self.root_step(&mut work, source);
+        match r {
+            Err(RootError::Pending) => self.root_work = Some(work),
+            // An error ends the work: counted, so no drop is silent (@fable-reviewer's review 1).
+            Err(_) => self.count_root_drop(&work, RootDrop::Error),
+            Ok(_) => {
+                if work.finalizing {
+                    self.root_final_start = work.begun_at.map(|start| (work.cut.at, start));
+                }
+            }
+        }
+        r
+    }
+
+    /// One call's part of a [`RootWork`]: its walk within the allowance, then a slice of its re-step.
+    fn root_step(&mut self, work: &mut RootWork<W::Saved>, source: &dyn EntrySource) -> Result<Hash, RootError> {
+        let at = work.cut.at.frame;
+        if work.plan.is_none() {
+            // The walk: the kept check (`my_root`'s), the first difference, and for a vote the history digests
+            // (`walk`), in one pass from the base.
+            let mut left = self.root_allow.max(1).saturating_mul(ROOT_WALK_PER_FRAME);
+            let frame_ns = self.root_frame_ns();
+            let time_ns = self.root_allow.max(1) as f64 * frame_ns;
+            let walk_from = work.next;
+            let kept = source.kept_from();
+            let checked = self.spill_checked_to.min(kept);
+            let read_t = std::time::Instant::now();
+            let more = |left: u64| left > 0 || (frame_ns > 0.0 && (read_t.elapsed().as_nanos() as f64) < time_ns);
+            while work.next < at && more(left) {
+                let g = work.next;
+                let gone = match g {
+                    g if g >= kept => source.entries_at(g).is_none(),
+                    g if g < checked => false,
+                    g => source.entries_spilled(g).is_none(),
+                };
+                if gone {
+                    if self.unkept_met != Some(g) {
+                        self.faults += 1;
+                        self.unkept_met = Some(g);
+                    }
+                    return Err(RootError::Damaged);
+                }
+                let digesting = work.resume && !work.walk_stopped;
+                if digesting && work.marks.contains(&g) {
+                    work.digests.insert(g, work.hasher.finish());
+                }
+                if digesting || work.difference.is_none() {
+                    match source.entries_for_cut(&work.cut, g) {
+                        // A frame no longer kept counts as different, and no digest passes it.
+                        None => {
+                            work.difference.get_or_insert(g);
+                            work.walk_stopped = true;
+                        }
+                        Some(all) => {
+                            let ids: Vec<EntryRef> = apply_order(&all, W::phase).iter().map(|e| e.id()).collect();
+                            if work.difference.is_none() && self.stepped.get(&g).is_none_or(|had| *had != ids) {
+                                work.difference = Some(g);
+                            }
+                            if digesting {
+                                work.hasher.write_u64(ids.len() as u64);
+                                for id in &ids {
+                                    work.hasher.write_hash(&id.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                work.next = Frame(g.0 + 1);
+                left = left.saturating_sub(1);
+            }
+            let walked_ns = read_t.elapsed().as_nanos() as u64;
+            self.root_stats.longest_walk_ns = self.root_stats.longest_walk_ns.max(walked_ns);
+            // The walk is paid from the call's allowance: its time at the cost a frame, or its frames / 16.
+            let paid = if frame_ns > 0.0 {
+                (read_t.elapsed().as_nanos() as f64 / frame_ns).ceil() as u64
+            } else {
+                (work.next.0 - walk_from.0).div_ceil(ROOT_WALK_PER_FRAME)
+            };
+            self.root_allow = self.root_allow.saturating_sub(paid);
+            if work.next < at {
+                return Err(RootError::Pending);
+            }
+            self.spill_checked_to = self.spill_checked_to.max(kept.min(at));
+            if work.resume && !work.walk_stopped {
+                work.digests.insert(at, work.hasher.finish());
+            }
+            let from = work.difference.unwrap_or(at);
+            let walk = Walk { difference: work.difference, digests: std::mem::take(&mut work.digests) };
+            let start = self.start_for(from, at, work.resume.then_some(&walk));
+            work.digests = walk.digests;
+            // The base's certified root is always held (`release`); without it no canonical start is left (C4).
+            let Some(start) = start else {
+                self.faults += 1;
+                return Err(RootError::Damaged);
+            };
+            // The live history stepped exactly the cut's entries to its frame: my root is the live one there (5.4).
+            if from == at
+                && let Some(root) = self.reuse_live_root(at, work.digests.get(&at).copied())
+            {
+                return Ok(root);
+            }
+            let start = match start {
+                Start::Ring(f) => Start::Ring(f.min(at)),
+                held => held,
+            };
+            work.plan = Some((start, from));
+        }
+        let (_, from) = work.plan.expect("planned above");
+        // A slice that can't finish the work runs only with four pauses' worth of allowance (advance's run tick); one
+        // that finishes it runs now. The re-step left is at least the cut's frame less the first difference's (or the
+        // saved scratch's frame).
+        let left = at.0.saturating_sub(work.scratch.as_ref().map_or(from.0, |st| st.frame.0));
+        let threshold = self.root_pause_frames().saturating_mul(4);
+        if self.root_allow == 0 || (left > self.root_allow && self.root_allow < threshold) {
+            return Err(RootError::Pending);
+        }
+        let history = work.digests.get(&at).copied();
+        match self.root_slice(work, source)? {
+            Some((root, held)) => Ok(self.hold_root(at, from, history, root, held)),
+            None => Err(RootError::Pending),
+        }
+    }
+
+    /// C: a slice of a [`RootWork`]'s re-step, at most `root_allow` frames, which it spends, and at most
+    /// [`ReplicaConfig::root_slice_wall`] of wall time: the scratch's state restored (the plan's start on the first
+    /// slice), stepped, and saved again unless it reached the cut, with the live state restored on every path
+    /// (`state_at_cut`'s steps). The root and its held state once at the cut.
+    #[allow(clippy::type_complexity)]
+    fn root_slice(
+        &mut self,
+        work: &mut RootWork<W::Saved>,
+        source: &dyn EntrySource,
+    ) -> Result<Option<(Hash, Held<W::Saved>)>, RootError> {
+        let t0 = std::time::Instant::now();
+        let at = work.cut.at.frame;
+        let live = (self.world.save(), self.physics.save_image().map_err(|_| RootError::Damaged)?, self.frame);
+        let log = self.physics.suspend_couplings();
+        let (stale, vector) = (self.stale_rows, self.vector.clone());
+        let tally = (self.faults, self.stopped, self.counters.fp_resets);
+        let resumed = work.scratch.take();
+        let paused = resumed.is_some();
+        self.world.set_scratch(true);
+        let begun = match resumed {
+            Some(st) => {
+                self.world.restore(&st.world);
+                let ok = self.physics.restore_image(&st.image).is_ok();
+                (self.frame, self.stale_rows, self.vector) = (st.frame, st.stale, st.vector);
+                self.scratch_records = st.records;
+                self.scratch_checks = st.checks;
+                self.scratch_events = st.events;
+                self.scratch_acts = st.acts;
+                self.scratch_hits = st.hits;
+                if ok {
+                    Ok(())
+                } else {
+                    self.faults += 1;
+                    Err(RootError::Damaged)
+                }
+            }
+            None => {
+                self.scratch_records.clear();
+                self.scratch_checks.clear();
+                self.scratch_events.clear();
+                self.scratch_acts.clear();
+                self.scratch_hits.clear();
+                let (start, _) = work.plan.expect("planned");
+                let begun = self.scratch_begin(start);
+                if begun.is_ok() {
+                    work.begun_at = Some(self.frame);
+                }
+                begun
+            }
+        };
+        let restored = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let first = self.frame;
+        let until = Frame(self.frame.0.saturating_add(self.root_allow).min(at.0));
+        // The ceiling (@coordinator-opus): what advance left can be a catching-up budget's whole tick, and a frame can
+        // cost more than its measured cost says (219 frames in 231 ms in one slice on the measured 5-minute row).
+        let wall = self.config.root_slice_wall;
+        let mut result = begun
+            .and_then(|()| self.scratch_steps(&work.cut, until, source, wall))
+            .and_then(|root| if self.frame >= at { self.scratch_finish(&work.cut, root).map(Some) } else { Ok(None) });
+        let stepped = self.frame.0.saturating_sub(first.0);
+        let step_time = t1.elapsed();
+        let t2 = std::time::Instant::now();
+        if matches!(result, Ok(None)) {
+            match self.physics.save_image() {
+                Ok(mut image) => {
+                    image.forget_marks();
+                    work.scratch = Some(ScratchState {
+                        world: self.world.save(),
+                        image,
+                        frame: self.frame,
+                        stale: self.stale_rows,
+                        vector: self.vector.clone(),
+                        records: std::mem::take(&mut self.scratch_records),
+                        checks: std::mem::take(&mut self.scratch_checks),
+                        events: std::mem::take(&mut self.scratch_events),
+                        acts: std::mem::take(&mut self.scratch_acts),
+                        hits: std::mem::take(&mut self.scratch_hits),
+                    })
+                }
+                Err(_) => {
+                    self.faults += 1;
+                    result = Err(RootError::Damaged);
+                }
+            }
+        }
+        self.world.set_scratch(false);
+        // What the re-step counted is the scratch's: the live counts stay as they were (L1).
+        self.scratch.faults += self.faults - tally.0;
+        self.scratch.stopped += self.stopped - tally.1;
+        self.scratch.fp_resets += self.counters.fp_resets - tally.2;
+        (self.faults, self.stopped, self.counters.fp_resets) = tally;
+        self.world.restore(&live.0);
+        if self.physics.restore_image(&live.1).is_err() {
+            self.faults += 1;
+        }
+        self.physics.resume_couplings(log);
+        self.frame = live.2;
+        self.stale_rows = stale;
+        self.vector = vector;
+        if let Some(active) = self.reach_restore() {
+            let k = self.frame;
+            if let Some(o) = self.reach.as_deref_mut() {
+                o.restarted(k, active);
+            }
+        }
+        // The pause: the restores and saves a slice pays beyond its steps; and the cost of a step.
+        let sliced = paused || result.as_ref().is_ok_and(Option::is_none);
+        let pause = if paused { restored } else { Duration::ZERO } + t2.elapsed();
+        let ema = |old: f64, new: f64| if old == 0.0 { new } else { old + (new - old) / 8.0 };
+        if sliced {
+            self.root_costs.0 = ema(self.root_costs.0, pause.as_nanos() as f64);
+        }
+        if stepped > 0 {
+            self.root_costs.1 = ema(self.root_costs.1, step_time.as_nanos() as f64 / stepped as f64);
+        }
+        self.root_allow = self.root_allow.saturating_sub(stepped);
+        if sliced {
+            let s = &mut self.root_stats;
+            s.slices += 1;
+            s.frames += stepped;
+            s.longest_ns = s.longest_ns.max(t0.elapsed().as_nanos() as u64);
+            s.longest_frames = s.longest_frames.max(stepped);
+        }
+        result
+    }
+
+    /// C: drop the root worked on across calls.
+    fn drop_root_work(&mut self, why: RootDrop) {
+        if let Some(w) = self.root_work.take() {
+            self.count_root_drop(&w, why);
+        }
+    }
+
+    /// C: the live history changed from `c` (a roll-back to it), so what a root's work read of the live history there
+    /// is stale (@fable-reviewer's review 1). A walk that passed `c` takes `c` as its first difference at most, since
+    /// the live line and the cut may now differ there, and its plan is made again: the plan's start may be a ring
+    /// keyframe the re-simulation rewrites above `c`. A re-step under way steps the cut's entries from a state common to
+    /// both histories, so its root stands; but finalize takes its records for `rebase_on_floor` from the re-step's
+    /// start, so a final cut's work whose re-step began above `c` restarts.
+    fn root_work_changed_at(&mut self, c: Frame) {
+        let Some(w) = self.root_work.as_mut() else {
+            return;
+        };
+        match w.begun_at {
+            Some(start) => {
+                if w.finalizing && c < start {
+                    self.drop_root_work(RootDrop::ChangedBelow);
+                }
+            }
+            None => {
+                if c < w.next {
+                    w.difference = Some(w.difference.map_or(c, |d| d.min(c)));
+                    w.plan = None;
+                }
+            }
+        }
+    }
+
+    /// C: a dropped work counted, by reason: in its walk, or with the frames its re-step had stepped.
+    fn count_root_drop(&mut self, w: &RootWork<W::Saved>, why: RootDrop) {
+        let d = &mut self.root_stats.drops;
+        *match why {
+            RootDrop::Unasked => &mut d.unasked,
+            RootDrop::Lineage => &mut d.lineage,
+            RootDrop::Epoch => &mut d.epoch,
+            RootDrop::Replay => &mut d.replay,
+            RootDrop::Displaced => &mut d.displaced,
+            RootDrop::BaseMoved => &mut d.base_moved,
+            RootDrop::ChangedBelow => &mut d.changed_below,
+            RootDrop::Error => &mut d.error,
+        } += 1;
+        self.root_stats.dropped += 1;
+        match w.plan {
+            None => self.root_stats.dropped_walking += 1,
+            Some((_, from)) => {
+                let reached = w.scratch.as_ref().map_or(from, |st| st.frame);
+                self.root_stats.dropped_frames += reached.0.saturating_sub(from.0);
+            }
+        }
+    }
+
+    /// C: a root's cost a frame of re-step in ns: the run's fixed cost, or measured (0 before the first slice).
+    fn root_frame_ns(&self) -> f64 {
+        self.config.root_frame_cost.map_or(self.root_costs.1, |c| c.as_nanos() as f64)
+    }
+
+    /// C: a root's reserve of a tick, in frames of re-step: [`ReplicaConfig::root_time`] at its cost a frame (a
+    /// quarter of the budget until a cost is known), at least 2 (@fable-reviewer: the reserve in wall time, as the
+    /// user's rule is about wall time).
+    fn root_reserve(&self) -> u64 {
+        let frame = self.root_frame_ns();
+        if frame <= 0.0 {
+            return (self.budget / 4).max(2);
+        }
+        ((self.config.root_time.as_nanos() as f64 / frame) as u64).max(2)
+    }
+
+    /// C: a slice's pause (its restores and saves) in frames of re-step: the config's, or measured.
+    fn root_pause_frames(&self) -> u64 {
+        if let Some(p) = self.config.root_pause_frames {
+            return p;
+        }
+        let (pause, frame) = (self.root_costs.0, self.root_frame_ns());
+        if frame <= 0.0 { 0 } else { (pause / frame).ceil() as u64 }
     }
 
     /// No re-run in flight: no job running or waiting to start or follow up, and no swap whose cut at or above it has
@@ -6115,7 +6865,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         start: Start,
         source: &dyn EntrySource,
     ) -> Result<(Hash, Held<W::Saved>), RootError> {
-        let at = cut.at.frame;
+        self.scratch_begin(start)?;
+        let root = self.scratch_steps(cut, cut.at.frame, source, None)?;
+        self.scratch_finish(cut, root)
+    }
+
+    /// The start of a re-step off the live history: the ring's keyframe or a held root, restored (`scratch_to`).
+    fn scratch_begin(&mut self, start: Start) -> Result<(), RootError> {
         let ReplicaImpl { ring, held, world, physics, faults, .. } = self;
         let (k, saved, image, stale, vector) = match start {
             Start::Ring(from) => {
@@ -6142,8 +6898,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
             "a vote's re-step starts at {k:?}, below the base {:?}: the tail is for re-runs only",
             self.base_frame()
         );
+        Ok(())
+    }
+
+    /// The re-step's frames up to `until` with the cut's entries (`scratch_to`), or until `wall` has passed since the
+    /// first frame (C's slice ceiling). The first frame isn't timed: it pays a one-off read (pe-agree rebuilding a
+    /// cut's set after an insert, as the walk floor allows), which would otherwise leave a slice a frame a tick. The
+    /// root the last step took, if it stepped onto a grid frame.
+    fn scratch_steps(
+        &mut self,
+        cut: &Cut,
+        until: Frame,
+        source: &dyn EntrySource,
+        wall: Option<Duration>,
+    ) -> Result<Option<Hash>, RootError> {
         let mut root = None;
-        while self.frame < at {
+        let mut clock: Option<std::time::Instant> = None;
+        while self.frame < until {
             let entries = source.entries_for_cut(cut, self.frame).ok_or(RootError::NotKept)?;
             let before = self.frame;
             root = self.step(&entries.iter().collect::<Vec<_>>(), false);
@@ -6152,7 +6923,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 return Err(RootError::NotYetSimulated);
             }
             self.scratch.frames += 1;
+            if wall.is_some_and(|w| clock.get_or_insert_with(std::time::Instant::now).elapsed() >= w) {
+                break;
+            }
         }
+        Ok(root)
+    }
+
+    /// The end of a re-step at the cut's frame (`scratch_to`): its root and the state held for it.
+    fn scratch_finish(&mut self, cut: &Cut, root: Option<Hash>) -> Result<(Hash, Held<W::Saved>), RootError> {
+        let at = cut.at.frame;
         // Stepped onto a grid frame: its root was just taken. Otherwise (a keyframe restored at the cut's frame, or a
         // cut off the grid) take it here; at a grid keyframe the rows are already written, so nothing changes.
         let root = match root {
@@ -6815,6 +7595,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.frame
     }
 
+    fn set_root_cost(&mut self, cost: Option<Duration>) {
+        self.config.root_frame_cost = cost;
+    }
+
     fn set_budget(&mut self, simulated: Duration) {
         let frames = simulated.as_nanos().saturating_mul(u128::from(self.rate.hz())) / 1_000_000_000;
         self.budget = u64::try_from(frames).unwrap_or(u64::MAX).max(2);
@@ -6823,6 +7607,50 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance {
         let mut out = Advance::default();
         let mut budget = self.budget;
+        // C, the shared budget (@fable-reviewer): while a root is worked on across calls, it has a reserve R of each
+        // tick. On a tick its slice runs, advance keeps the budget less what the slice may spend; on a tick it sits
+        // out (its credit below four pauses' worth), advance keeps the whole budget and R is banked. The credit is
+        // capped at the larger of 2R and the threshold, so a slice always comes. A root not yet re-stepping (its walk)
+        // takes R. With no root worked on, advance has the whole budget.
+        self.root_ticks += 1;
+        let stale = self.root_work.as_ref().and_then(|w| {
+            if w.lineage != self.lineage {
+                Some(RootDrop::Lineage)
+            } else if w.epoch != self.epoch {
+                Some(RootDrop::Epoch)
+            } else if self.replay.is_some() {
+                Some(RootDrop::Replay)
+            } else if self.root_ticks > self.root_any_asked + 2 {
+                Some(RootDrop::Unasked)
+            } else {
+                None
+            }
+        });
+        if let Some(why) = stale {
+            self.drop_root_work(why);
+        }
+        let reserve = self.root_reserve();
+        let threshold = self.root_pause_frames().saturating_mul(4);
+        let credit_cap = reserve.saturating_mul(2).max(threshold);
+        let (working, slicing) = match &self.root_work {
+            Some(w) => (true, w.plan.is_some()),
+            None => (false, false),
+        };
+        let spend = match (working, slicing) {
+            (true, true) if self.root_credit.saturating_add(reserve) >= threshold => {
+                self.root_credit.saturating_add(reserve).min(credit_cap)
+            }
+            (true, true) => 0,
+            (true, false) => reserve,
+            (false, _) => 0,
+        };
+        // The live line's part of a tick the root runs in: its budget less a quarter (the reserve's time), scaled by
+        // what the slice may spend against the reserve (a slice of banked credit takes more of that tick).
+        if budget != u64::MAX && spend > 0 {
+            let quarter = u128::from((budget / 4).max(2));
+            let give = (quarter * u128::from(spend) / u128::from(reserve.max(1))).min(u128::from(budget));
+            budget = budget.saturating_sub(u64::try_from(give).unwrap_or(u64::MAX)).max(2);
+        }
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
         // The change this advance reports, taken before the horizon moves: a late change and the horizon that its own
@@ -6984,6 +7812,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.frame,
             self.rerun_followup
         );
+        // C: what a root may step after this advance: the slice's spend and what advance left, or nothing on a tick it
+        // sits out; R and what advance left with no root worked on (one about to start).
+        let left = budget;
+        (self.root_allow, self.root_credit) = match (working, slicing, spend) {
+            (true, true, 0) => (0, self.root_credit.saturating_add(reserve).min(credit_cap)),
+            (true, _, s) => (s.saturating_add(left), 0),
+            (false, ..) => (reserve.saturating_add(left), 0),
+        };
         out
     }
 
@@ -7104,6 +7940,16 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // Whether the live history below the cut's frame stepped exactly the cut's entries, asked before the floor
         // moves past those frames.
         let differs = self.first_difference(&cut.cut, &*source);
+        // C: a sliced re-step's records start at its first slice's frame, and every roll-back below it restarts the work
+        // (`root_work_changed_at`), so the fresh difference isn't below it (@fable-reviewer's review 1, Low).
+        if let Some((c, start)) = self.root_final_start.take()
+            && c == at
+        {
+            debug_assert!(
+                differs.is_none_or(|d| d >= start),
+                "finalize's first difference {differs:?} is below the sliced re-step's start {start:?}"
+            );
+        }
         // Under my own prediction, or a late pose's preview (`set_from`, @fable-reviewer's G2), the frames this cut makes
         // final from `g`, whose live records are the preview's (C4); asked before the floor moves. Not at my import's
         // cut, whose root no re-step made. Only my own code's preview has activation records to retract.
@@ -7540,6 +8386,21 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             followup_frames: self.reruns.followup_frames,
             followup_unpinned: self.reruns.followup_unpinned,
             final_waits: self.reruns.final_waits,
+            spill_reads: self.spill_reads.load(Ordering::Relaxed),
+            lost_refused: self.lost_refused,
+            // While it holds: a lost re-run with nothing running (the state that refuses covered cuts).
+            lost_since: self.rerun_lost.filter(|_| self.rerun_idle()),
+            root_slices: self.root_stats.slices,
+            root_slice_frames: self.root_stats.frames,
+            root_longest_slice_ns: self.root_stats.longest_ns,
+            root_longest_slice_frames: self.root_stats.longest_frames,
+            root_dropped: self.root_stats.dropped,
+            root_carried: self.root_stats.carried,
+            root_longest_walk_ns: self.root_stats.longest_walk_ns,
+            root_dropped_walking: self.root_stats.dropped_walking,
+            root_dropped_frames: self.root_stats.dropped_frames,
+            root_drops: self.root_stats.drops,
+            root_working: self.root_work.as_ref().map(|w| w.cut.at.frame),
         }
     }
 

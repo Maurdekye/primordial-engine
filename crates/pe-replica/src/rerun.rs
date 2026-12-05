@@ -494,6 +494,9 @@ pub struct RerunCounts {
     /// rooted from a wrong set. Nonzero means a source broke a promise the fold leans on (a change not reported, or a
     /// cut naming an entry `entries_at` doesn't give).
     pub set_mismatch: u64,
+    /// C: covered cuts whose set vector was folded on from the last covered cut's (`fold_on`) rather than from the
+    /// fold's start below the floor.
+    pub folded_on: u64,
     pub restarts: u64,
     pub unmatched: u64,
     pub frames: u64,
