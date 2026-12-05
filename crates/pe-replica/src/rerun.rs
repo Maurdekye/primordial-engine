@@ -544,6 +544,9 @@ pub struct RerunCounts {
     /// C(1): finalizes held back because a cut (below T or at or above it) was rooted by a running job's copy no swap
     /// had handed over, waiting for its swap.
     pub final_waits: u64,
+    /// Covered cuts whose head on some chain is below the floor's vector there: the floor's state holds an entry the
+    /// cut leaves out, so no line here roots it, and it goes to rung 2 (`Damaged`; glue item, fault 3's guard).
+    pub floor_past_cut: u64,
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).
@@ -988,7 +991,9 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             if let Some(root) = root {
                 self.passed(at, root);
                 let near = self.swap_within.is_some_and(|w| self.present.0.saturating_sub(at.0) <= w);
-                if near && at >= self.swap_floor {
+                // Strictly above the floor (glue item, fault 3): at the floor the install would replace the floor's
+                // cut-exact key with the copy's state, which may hold held-over entries the floor's cut leaves out.
+                if near && at > self.swap_floor {
                     self.swap = self.make_swap(at, root);
                     break;
                 }
@@ -1042,7 +1047,8 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.swap_within = within;
     }
 
-    /// The live floor (P4): park only at or above it, as a swap below it is stale.
+    /// The live floor (P4): park only above it, as a swap below it is stale and one at it would replace the floor's
+    /// cut-exact key (fault 3).
     pub fn set_swap_floor(&mut self, floor: Frame) {
         self.swap_floor = self.swap_floor.max(floor);
     }

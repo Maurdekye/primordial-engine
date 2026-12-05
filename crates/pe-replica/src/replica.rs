@@ -1429,6 +1429,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     rerun_wanted: BTreeSet<CutRef>,
     /// P4: how a replica installs a job's swap (set by [`Self::with_swaps`]), and the swap window in frames.
     rerun_install: Option<InstallSwap<W>>,
+    /// Test hook ([`Self::with_swap_at_the_floor`]): a swap may land on the floor again, as before fault 3's cure, so
+    /// the guard's rows can make the floor's state wrong.
+    swap_at_floor: bool,
     swap_within: Option<u64>,
     /// The frame of the last swap and my root there, while the floor is below it: no on-loop rollback goes below it,
     /// and votes at or above it re-step from its held state (P4).
@@ -1812,6 +1815,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stranded_alone: BTreeSet::new(),
             rerun_wanted: BTreeSet::new(),
             rerun_install: None,
+            swap_at_floor: false,
             swap_within: None,
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
@@ -2159,7 +2163,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return;
         }
         job.set_present(cap);
-        job.set_swap_floor(floor);
+        job.set_swap_floor(if self.swap_at_floor { Frame(floor.0.saturating_sub(1)) } else { floor });
         // B1: the copy keeps its newest state at or below the queued follow-up's change, or, with none queued, at or
         // below the source's horizon (the arrival edge of a backlog that comes oldest first: the told row's changes
         // land at it, 406 of 407), so the swap hands over a base near the next follow-up's change. A heuristic, not an
@@ -2389,6 +2393,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }) {
             Some(mut job) => {
                 job.set_swap_within(self.swap_within);
+                // From its start, so a threaded job draining its first feeds can't park at or below the floor before
+                // the first tick sends it (@neon-reviewer's Low 4 on fault 3).
+                let floor = self.floor_frame();
+                job.set_swap_floor(if self.swap_at_floor { Frame(floor.0.saturating_sub(1)) } else { floor });
                 // A job from at or below a lost change re-runs it: its cuts are this job's again (L2).
                 if self.rerun_lost.is_some_and(|l| k <= l) {
                     self.rerun_lost = None;
@@ -2471,7 +2479,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     ///   entry up to T (S5, as a replay's: the next view carries them).
     pub(crate) fn install(&mut self, swap: crate::rerun::Swap<W::Saved>) -> Installed {
         let t = swap.frame;
-        if t < self.floor_frame() || t > self.frame || self.replay.is_some() {
+        // At the floor too: the install would replace the floor's cut-exact key with the copy's state (glue item,
+        // fault 3); the job parks above it.
+        let below = if self.swap_at_floor { t < self.floor_frame() } else { t <= self.floor_frame() };
+        if below || t > self.frame || self.replay.is_some() {
             return Installed::Stale;
         }
         // The stashed tail keys are the line this swap replaces, not the one a follow-up job will (@engine-architect's
@@ -2847,6 +2858,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if at < floor {
             return None;
         }
+        // Fault 3's guard (glue item): a final cut's set below the floor holds the floor cut's, so the floor's state,
+        // exact for its own cut, never passes a later cut's head on any chain. One that does (a state installed over the
+        // floor's key) roots no cut that leaves those entries out, from either line: rung 2, counted, never the live
+        // path (a wrong root) or `Pending` for good. Ahead of the live-or-held choice, so both answers are covered.
+        // A chain the cut doesn't name counts as head 0, as the heads rule below and the fold's `ends` check take it: a
+        // final cut never drops a chain its parent names (pe-agree's `Reject::DroppedChain`), so the floor's state may
+        // hold entries only on chains every later cut names, and one on a chain no cut has named yet is caught too
+        // (@fable-reviewer's Low 2 on fault 3).
+        let floor_vector = self.ring.get(floor).map(|k| &k.vector);
+        let head = |chain: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(chain)).map_or(0, |i| cut.heads[i].seq);
+        if floor_vector.is_some_and(|v| v.chains().any(|(c, m)| head(c) < m.seq)) {
+            self.reruns.floor_past_cut += 1;
+            return Some(Err(RootError::Damaged));
+        }
         // A floor whose cut holds the late entries (finalize_rerun below the swap): every later cut holds them too, so
         // every covered cut is held, from the copy's vector at that floor.
         let late_floor = self.rerun_held_floor.as_ref().filter(|(f, _)| *f == floor).map(|(_, v)| v);
@@ -3099,6 +3124,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// What the live state stepped: the entries stamped below its frame ([`Vector`]).
     pub fn vector(&self) -> &Vector {
         &self.vector
+    }
+
+    /// The vector of the ring's keyframe at `k`, if it keeps one (tests: the floor's key is its cut's, fault 3).
+    pub fn key_vector(&self, k: Frame) -> Option<&Vector> {
+        self.ring.get(k).map(|key| &key.vector)
     }
 
     /// The vector of the final cut's state kept at `k`, and whether it still holds everything held now: no change has
@@ -3818,6 +3848,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_install = Some(install_swap::<W>);
         self.swap_within = Some(within);
         self
+    }
+
+    /// Test hook: let a swap land on the floor, replacing the floor's key with the copy's state, as before fault 3's
+    /// cure (glue item), so a row can make the floor's state hold an entry its cut leaves out.
+    #[doc(hidden)]
+    pub fn with_swap_at_the_floor(mut self) -> Self {
+        self.swap_at_floor = true;
+        self
+    }
+
+    /// Test hook: the fold's mark at the floor becomes the floor key's vector, as when a fold passed the floor after
+    /// a swap there (pe-app's loaded-machine row on the sliced read-out): the two vectors then agree at the floor.
+    #[doc(hidden)]
+    pub fn mark_the_floor_as_its_key(&mut self) {
+        let floor = self.floor_frame();
+        if let Some(v) = self.ring.get(floor).map(|k| k.vector.clone()) {
+            self.fold_marks.insert(floor, v);
+        }
     }
 
     /// [`Self::with_swaps`], each swap's root changed before it is installed: C3 refuses every one (its test).
