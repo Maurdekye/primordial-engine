@@ -1374,11 +1374,13 @@ fn after_a_swap_a_cut_at_or_above_t_goes_final() {
 /// `Agreed`, each at its own set's root. With `skip_t` no cut goes final at T (it is on the cut grid here), so the first
 /// at or above T is above it; with `second_first` the second job swaps in before the next cut is finalized (pe-app's
 /// order), else that cut comes while it runs.
-/// [`rebased_below_t`]'s order: `skip_t` finalizes no cut at T; `second_first` lets the second job swap in before the
+/// [`rebased_below_t`]'s order: `report` has the source report the re-base's change at the late push's frame on the
+/// next advance, as pe-agree does (the unit source reports only on `add`); `skip_t` finalizes no cut at T; `second_first` lets the second job swap in before the
 /// next cut (only with `old_rebase`: since (ii) there is no second job); `old_rebase` rolls the live line back to the
 /// floor as before (ii) (fix (i)'s backstop); `two_lacking` finalizes a second cut made before the pushes, at 72.
 #[derive(Clone, Copy, Default)]
 struct Rebased {
+    report: bool,
     skip_t: bool,
     second_first: bool,
     old_rebase: bool,
@@ -1386,7 +1388,7 @@ struct Rebased {
 }
 
 fn rebased_below_t(o: Rebased) {
-    let Rebased { skip_t, second_first, old_rebase, two_lacking } = o;
+    let Rebased { report, skip_t, second_first, old_rebase, two_lacking } = o;
     let (live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
     let mut live = live.with_reruns().with_swaps(15);
     if old_rebase {
@@ -1434,6 +1436,24 @@ fn rebased_below_t(o: Rebased) {
         // (ii): the live line wasn't rolled back below T, so the late pushes never vanish from it.
         assert_eq!(live.frame(), before, "(ii): no roll-back");
         assert_eq!(live.vector(), &vector_below(&s, before.0), "(ii): the live line still holds the late pushes");
+        if report {
+            // The re-base's own report, below the floor and excused: it rolls the live line back to T, not below, and
+            // the line steps to the present again with the same state (@fable-reviewer's needed 2 on (ii)).
+            s.changed = Some(Frame(36));
+            present += 2;
+            let out = live.advance(Frame(present), &mut s);
+            assert_eq!(out.rolled_back_to, Some(t), "(ii): the re-base's report rolls back to T only");
+            assert_eq!(out.changed_from, Some(Frame(36)));
+            for _ in 0..200 {
+                if live.frame() >= Frame(present) {
+                    break;
+                }
+                live.advance(Frame(present), &mut s);
+            }
+            assert_eq!(live.frame(), Frame(present), "back at the present");
+            assert_eq!(live.vector(), &vector_below(&s, present), "(ii): the live line still holds the late pushes");
+            assert_eq!(live.reruns().excuse_lapsed, 0, "the report came while excused");
+        }
         // And the re-base starts no job: the next advances run no re-run (a later cut that holds the pushes the lacking
         // cut left out starts one by the held-over rule, which is the author's case, not the re-base's).
         for _ in 0..4 {
@@ -1640,6 +1660,13 @@ fn t_is_pinned_from_the_swap_and_unpinned_with_the_re_run() {
 #[test]
 fn a_cut_below_t_lacking_the_late_pushes_going_final_after_the_swap_keeps_the_swap_s_line() {
     rebased_below_t(Rebased::default());
+}
+
+/// [`rebased_below_t`] with the re-base's own change report on the next advance, as pe-agree sends it: a roll-back to
+/// T, no lower, and no job (@fable-reviewer's needed 2 on (ii)).
+#[test]
+fn a_re_base_s_own_report_below_t_rolls_the_live_line_back_to_t_and_starts_no_job() {
+    rebased_below_t(Rebased { report: true, ..Rebased::default() });
 }
 
 /// [`rebased_below_t`] with two cuts made before the pushes going final in a row (@fable-reviewer's B.1).

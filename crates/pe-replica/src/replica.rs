@@ -1437,6 +1437,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     rebase_below_t: bool,
     /// The spans of re-bases whose excuse lapsed unused (the newest few), for [`RerunCounts::excuse_lapsed`].
     excused_lapsed: Vec<(Frame, Frame)>,
+    /// The span `[from, T)` whose live keys a re-base below a standing T dropped ((ii)): a later floor move onto a
+    /// frame there finds no live key by design, not a refused hold ([`Self::kept_key_unheld`]).
+    keys_dropped: Option<(Frame, Frame)>,
     swap_within: Option<u64>,
     /// The frame of the last swap and my root there, while the floor is below it: no on-loop rollback goes below it,
     /// and votes at or above it re-step from its held state (P4).
@@ -1823,6 +1826,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             swap_at_floor: false,
             rebase_below_t: false,
             excused_lapsed: Vec::new(),
+            keys_dropped: None,
             swap_within: None,
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
@@ -3315,7 +3319,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// Kept final cuts that kept the held whole snapshot because their live keyframe was gone ([`Self::kept_due`]'s
-    /// hold refused by the ring's owed caps).
+    /// hold refused by the ring's owed caps). Not a cut in the span whose live keys a re-base below a standing T
+    /// dropped ((ii)): none is kept there by design.
     pub fn kept_key_unheld(&self) -> u64 {
         self.kept_key_unheld
     }
@@ -3873,8 +3878,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self
     }
 
-    /// Test hook: the fold's mark at the floor becomes the floor key's vector, as when a fold passed the floor after
-    /// a swap there (pe-app's loaded-machine row on the sliced read-out): the two vectors then agree at the floor.
     /// Test hook: a re-base below a standing T rolls the live line back to the floor, as before (ii), so fix (i)'s
     /// backstop (the re-base at the floor's move to T) still has a row.
     #[doc(hidden)]
@@ -3889,6 +3892,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.ring.pinned()
     }
 
+    /// Test hook: the fold's mark at the floor becomes the floor key's vector, as when a fold passed the floor after
+    /// a swap there (pe-app's loaded-machine row on the sliced read-out): the two vectors then agree at the floor.
     #[doc(hidden)]
     pub fn mark_the_floor_as_its_key(&mut self) {
         let floor = self.floor_frame();
@@ -7229,6 +7234,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.lineage += 1;
+        // A re-base's lapsed excuses expire here: a report in an old span is a real late entry, not a lapsed excuse.
+        self.excused_lapsed.clear();
         // Under my own code's preview the live key stays, flagged if a late pose's preview wrote it too: the mark then
         // lasts until the prediction ends, which is safe, as roots start from the held root (@fable-reviewer's Low 3).
         let preview = live_exact && self.world.predicted_from().is_some_and(|p| p <= at);
@@ -7239,7 +7246,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let held = self.held_here(&root).map(|h| (&h.vector, h.global));
             let l = live();
             // A cut keep_final keeps whose live keyframe is gone: the hold was refused ([`Self::kept_key_unheld`]).
-            let unheld = l.is_none() && held.is_some() && at >= self.kept_due();
+            // Not where (ii) dropped the live keys below T: there none is kept by design.
+            let dropped = self.keys_dropped.is_some_and(|(from, t)| (from..t).contains(&at));
+            let unheld = l.is_none() && held.is_some() && at >= self.kept_due() && !dropped;
             // Only where no preview reaches the cut (the base rule's C4 guard, `valid_base`): my own code commit's
             // prediction runs on the live line (logic.md 6.2a) and marks no key, so under it the same vector needn't be
             // the same state. And only in a world without scripts, whose masked jobs run whole anyway: a scripted world
@@ -7378,11 +7387,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
-    /// The floor just moved over live frames that stepped other entries than the cut's, from `g` on: a late entry the
-    /// cut did not cover, voided as the cut went final, often by my own vote inside `drive`. The live state goes back
-    /// to the floor's cut-exact snapshot at once, with the cut-exact root and outcomes below the floor, and the next
-    /// call re-simulates to `reached`. S3's change report inside `[g, floor)` is then expected, and excused once
-    /// (@chunks-reviewer's M1 on 40f9cca4, option (a) by @coordinator-opus).
     /// Pin the floor at `floor`, `Cv`, and a standing swap's T above the floor ((ii)): the trim never drops T's key, and
     /// a debug build trips on a roll-back below it (`Ring::truncate_after`); every caller clamps at T itself.
     fn pin_floor(&mut self, floor: Frame) {
@@ -7391,6 +7395,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.ring.pin([Some(floor), cv, t].into_iter().flatten());
     }
 
+    /// The floor just moved over live frames that stepped other entries than the cut's, from `g` on: a late entry the
+    /// cut did not cover, voided as the cut went final, often by my own vote inside `drive`. The live state goes back
+    /// to the floor's cut-exact snapshot at once, with the cut-exact root and outcomes below the floor, and the next
+    /// call re-simulates to `reached`. S3's change report inside `[g, floor)` is then expected, and excused once
+    /// (@chunks-reviewer's M1 on 40f9cca4, option (a) by @coordinator-opus).
+    ///
+    /// While a swap stands above the floor ((ii)) the live line isn't rolled back: see the kept branch below. The
+    /// records in `[g, floor)` then describe the cut's history while the live state follows the swap's line, which
+    /// holds the left-out entry: the held-over rule's normal state, which the next cut that includes the entry
+    /// corrects. The re-base's own change report on the next advance still rolls the live line back to T and re-steps
+    /// it to the present (the same state): a report names only its lowest frame, so it can't tell a real change at or
+    /// above T, arriving in the same report, from the re-base's.
     fn rebase_on_floor(&mut self, g: Frame, root: Hash) {
         let at = self.floor_frame();
         // (ii): while a swap stands above the floor, the live line at and above T is the swap's, which stepped what the
@@ -7401,6 +7417,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let keep = self.rerun_floor.map(|(t, _)| t).filter(|t| at < *t && !self.rebase_below_t);
         if let Some(t) = keep {
             self.ring.drop_range(Frame(at.0 + 1), t);
+            self.keys_dropped = Some((Frame(at.0 + 1), t));
             self.live.retain(|f, _| *f <= at || *f >= t);
             self.live_transfers.retain(|f, _| *f <= at || *f >= t);
             self.root_work_changed_at(at);
