@@ -4347,6 +4347,26 @@ fn a_joiner_s_hold_at_its_cap_answers_none_for_a_frame_it_cut_short() {
     assert!(s.nodes[2].held_short.iter().all(|f| f.is_empty()), "the rotation cleared the short frames");
 }
 
+/// The short set's bound (@fable-reviewer's Low 1 on 57f74a198): a spill-less node nobody takes changes from, its
+/// hold at its byte cap, marks every frame its trim removes short. That set must stay bounded (1,024 frames), and
+/// each frame in it still answers `None`.
+#[test]
+fn a_node_nobody_takes_from_keeps_its_short_set_bounded() {
+    let mut s = Sim::with(2, 406, |c| c.keep_s = 0.2);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((1, 0)), Some((1, 0))];
+    s.nodes[0].held_cap = 1;
+    s.run(12_000);
+    let short = &s.nodes[0].held_short;
+    let len = short.iter().map(|set| set.len()).sum::<usize>();
+    eprintln!("dropped {}, short frames {len}", s.nodes[0].held_below_dropped());
+    assert!(s.nodes[0].held_below_dropped() > 1_024, "the cap dropped more than the bound's worth of frames");
+    for f in short.iter().flatten() {
+        assert!(pe_seams::EntrySource::entries_held(&s.nodes[0], *f).is_none(), "{f:?}: None");
+    }
+    assert!(len <= 1_024, "the short set stays bounded: {len} frames");
+}
+
 /// A spill-less member with a short keep window (@shader-lang's edge 2 on 0e04bef6c): its trim removes frames as fast
 /// as cuts go final, so a late entry of B's is filed final and trimmed in one call, whether its stamp was already
 /// below `kept_from` or the call's trim raised `kept_from` past it. Every frame the trim removes is held, so each of
