@@ -1415,8 +1415,8 @@ impl Node {
             let mut h = admitted.map_or(h, |f| h.max(f));
             // Held through the head its author last announced for it: it stamps nothing there below its
             // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way. An
-            // announcement that names no chain says its author's Node has signed nothing (pred_head never drops an own
-            // chain, my_head is never reset), and a Node starts only at genesis or behind a new Admit, so every chain
+            // announcement that names no chain says its author's Node has signed nothing (pred_head drops an own
+            // chain only when this member is removed, and my_head is never reset), and a Node starts only at genesis or behind a new Admit, so every chain
             // held for it here predates its admission: it counts from the next-stamp frame too. The log keeps a
             // departed author's chains, so without this an idle player rejoined under the same key held the horizon
             // at its admission and was awaited by every later join (@engine-architect's Low on P2-6' a43667c26).

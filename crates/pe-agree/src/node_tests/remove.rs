@@ -171,8 +171,23 @@ fn a_removed_members_entries_past_e_leave_every_prediction_at_the_switch() {
     s.run(1_520);
     remove(&mut s, 1, 2, RemoveReason::Admin);
     let live = [0, 1, 3, 4];
-    for &i in &live {
-        s.run_to_epoch(i, 1, 4_000);
+    // Each member's change report from its switch's own step (drained every step before it).
+    let mut reported: Vec<Option<Frame>> = vec![None; 6];
+    while live.iter().any(|&i| s.nodes[i].epoch() == 0) {
+        assert!(s.now < 4_000 * MS, "the live members didn't all switch by 4 s");
+        let before: Vec<u64> = live.iter().map(|&i| s.nodes[i].epoch()).collect();
+        for &i in &live {
+            if s.nodes[i].epoch() == 0 {
+                let _ = s.nodes[i].take_changed_from();
+            }
+        }
+        let next = s.now / MS + 1;
+        s.run(next);
+        for (k, &i) in live.iter().enumerate() {
+            if before[k] == 0 && s.nodes[i].epoch() == 1 {
+                reported[i] = s.nodes[i].take_changed_from();
+            }
+        }
     }
     let switched: Vec<Frame> = live.iter().map(|&i| s.final_frame(i)).collect();
     let t = s.now / MS;
@@ -203,6 +218,17 @@ fn a_removed_members_entries_past_e_leave_every_prediction_at_the_switch() {
         local.len()
     );
     assert!(!local.is_empty(), "no member held one of member 2's entries past E: the row checks nothing");
+    // A swept frame reports as changed at its holder's switch.
+    for id in &local {
+        let k = s.submitted[2].iter().position(|x| x == id).unwrap();
+        let stamp = s.submitted_at[2][k];
+        for &i in &live {
+            if after_leave(i).contains(id) {
+                let r = reported[i];
+                assert!(r.is_some_and(|f| f <= stamp), "member {i}: swept at {stamp:?}, switch reported {r:?}");
+            }
+        }
+    }
 }
 
 #[test]
