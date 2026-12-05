@@ -543,7 +543,15 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
         // Take the agreement's events, and absorb final cuts into the final log, before the replica finalizes: its
         // `keep_final_from` lets S3 trim below `Cv`, and `final_entries` from the last absorbed cut must still answer.
         self.pump();
+        // A final cut below the replica's last import has no history of the replica's to compare, so it is skipped, as
+        // pe-replica's driver does (S2 v1.27, `RerunStatus::below_import`): never finalized, no event.
+        let below_import = self.replica.rerun_status().below_import;
         if let Some(fc) = self.agree.final_cut().cloned()
+            && fc.cut.at.height > self.finalized_height
+            && below_import.is_some_and(|b| fc.cut.at.frame < b)
+        {
+            self.finalized_height = fc.cut.at.height;
+        } else if let Some(fc) = self.agree.final_cut().cloned()
             && fc.cut.at.height > self.finalized_height
         {
             match self.replica.finalize(&fc, &mut self.agree) {
