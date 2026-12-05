@@ -6614,6 +6614,15 @@ pub(crate) mod tests {
         fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
             self.inner.void_reason(entry)
         }
+        fn horizon(&self) -> Option<Frame> {
+            self.inner.horizon()
+        }
+        fn keep_from(&mut self, tail: Frame) {
+            self.inner.keep_from(tail)
+        }
+        fn held_from(&self) -> Option<Frame> {
+            self.inner.held_from()
+        }
         fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
             self.inner.arrived_at(entry)
         }
