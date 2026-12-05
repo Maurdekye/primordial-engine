@@ -6614,6 +6614,15 @@ pub(crate) mod tests {
         fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
             self.inner.void_reason(entry)
         }
+        fn horizon(&self) -> Option<Frame> {
+            self.inner.horizon()
+        }
+        fn keep_from(&mut self, tail: Frame) {
+            self.inner.keep_from(tail)
+        }
+        fn held_from(&self) -> Option<Frame> {
+            self.inner.held_from()
+        }
         fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
             self.inner.arrived_at(entry)
         }
@@ -6630,6 +6639,21 @@ pub(crate) mod tests {
         ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
             self.inner.entries_past(heads, below)
         }
+    }
+
+    /// The rewound source forwards every read, and the two calls that change the source, to the Sim's (piece (a) of
+    /// the pe-app refresh row ruling; @fable-reviewer's Medium on the joiner refresh item). It didn't forward the
+    /// horizon, `keep_from` or `held_from` before this row: the replica under [`Damaged`] saw no horizon.
+    #[test]
+    fn the_rewound_source_forwards_every_read_to_the_sim_s() {
+        use pe_seams::EntrySource;
+        let mut w = crate::witness::Witness::new();
+        let mut s = Rewound { inner: &mut w, from: Some(Frame(7)) };
+        assert_eq!(crate::witness::differences(&s), Vec::<&str>::new(), "every read forwarded");
+        assert_eq!(s.take_changed_from(), Some(Frame(7)), "the rewind, once");
+        s.keep_final_from(Frame(3), Frame(1));
+        s.keep_from(Frame(2));
+        assert_eq!((w.kept_final, w.kept_tail), (Some((Frame(3), Frame(1))), Some(Frame(2))));
     }
 
     impl Replica for Damaged {

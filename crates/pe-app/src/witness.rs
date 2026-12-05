@@ -1,0 +1,143 @@
+//! A witness source for the wrappers that stand between the replica and the agreement's source (the coalescer's
+//! [`crate::coalesce::Coalesced`], and the test replica's rewound source in `sim`): every [`EntrySource`] method
+//! answers something no provided default does, so a wrapper that doesn't forward one shows up as a difference
+//! (@fable-reviewer's Medium on the joiner refresh item: nothing asserted that `entries_held` reaches the replica
+//! through them; the coordinator's ruling on the pe-app refresh row, piece (a)).
+
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{
+    ChainHead, ChainId, Class, Cut, CutRef, EntryRef, EntrySource, FinalCut, Frame, Hash, HostTime, LineId,
+    SignedEntry, VoidReason,
+};
+
+/// The frame every per-frame read answers at; elsewhere the witness answers `None`.
+pub const AT: Frame = Frame(5);
+
+/// Answers that differ from every provided default, and a record of the calls that change the source.
+pub struct Witness {
+    entry: SignedEntry,
+    fin: FinalCut,
+    /// The last `keep_final_from` and `keep_from` it was told.
+    pub kept_final: Option<(Frame, Frame)>,
+    pub kept_tail: Option<Frame>,
+}
+
+impl Witness {
+    /// The same witness each time, so one can be read beside another a wrapper borrows.
+    pub fn new() -> Witness {
+        let keys = TestKeys::new(17, 1);
+        let entry = EntryBuilder::new(&keys, 0).next(Class::Input, AT, bytes::Bytes::from_static(b"witness"));
+        let at = CutRef { line: LineId::origin(), height: 3, frame: Frame(8) };
+        let fin =
+            FinalCut { cut: Cut { at, heads: Vec::new() }, root: Hash::of("pe-app.witness", b"w"), voters: Vec::new() };
+        Witness { entry, fin, kept_final: None, kept_tail: None }
+    }
+
+    pub fn entry_ref(&self) -> EntryRef {
+        self.entry.id()
+    }
+
+    /// A head on the witness entry's chain, for `entries_past`.
+    pub fn head(&self) -> ChainHead {
+        let e = &self.entry.entry;
+        ChainHead { chain: e.chain, author: e.author, seq: e.seq, entry: self.entry.id() }
+    }
+
+    fn at(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        (frame == AT).then(|| vec![self.entry.clone()])
+    }
+}
+
+impl EntrySource for Witness {
+    fn final_cut(&self) -> Option<&FinalCut> {
+        Some(&self.fin)
+    }
+    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+        (frame == AT).then(|| std::slice::from_ref(&self.entry))
+    }
+    // Twice the entry: the default would answer it once.
+    fn entries_for_cut(&self, _cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+        (frame == AT).then(|| vec![self.entry.clone(), self.entry.clone()])
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(2)
+    }
+    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
+        self.kept_final = Some((cv, floor));
+    }
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        None
+    }
+    fn horizon(&self) -> Option<Frame> {
+        Some(Frame(9))
+    }
+    fn keep_from(&mut self, tail: Frame) {
+        self.kept_tail = Some(tail);
+    }
+    fn void_reason(&self, entry: &EntryRef) -> Option<VoidReason> {
+        (*entry == self.entry.id()).then_some(VoidReason::BackStamped)
+    }
+    fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.at(frame)
+    }
+    fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.at(frame)
+    }
+    // The heads' count and the bound in the answer, so a forward that changed either shows.
+    fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
+        Some(vec![(self.entry.entry.chain, 40 + heads.len() as u64, below)])
+    }
+    fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
+        (*entry == self.entry.id()).then(|| HostTime::from_millis(77))
+    }
+    fn held_from(&self) -> Option<Frame> {
+        Some(Frame(4))
+    }
+}
+
+/// The read-only methods on which `wrapped` (a wrapper around a [`Witness::new`]) answers otherwise than a witness
+/// does, by name, in the trait's order.
+pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
+    let w = Witness::new();
+    let ids = |v: Option<Vec<SignedEntry>>| v.map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>());
+    let (e, heads) = (w.entry_ref(), [w.head()]);
+    let mut out = Vec::new();
+    let mut check = |name, same: bool| {
+        if !same {
+            out.push(name);
+        }
+    };
+    check("final_cut", wrapped.final_cut() == w.final_cut());
+    check("entries_at", ids(wrapped.entries_at(AT).map(<[_]>::to_vec)) == ids(w.entries_at(AT).map(<[_]>::to_vec)));
+    let cut = &w.fin.cut;
+    check("entries_for_cut", ids(wrapped.entries_for_cut(cut, AT)) == ids(w.entries_for_cut(cut, AT)));
+    check("kept_from", wrapped.kept_from() == w.kept_from());
+    check("horizon", wrapped.horizon() == w.horizon());
+    check("void_reason", wrapped.void_reason(&e) == w.void_reason(&e));
+    check("entries_spilled", ids(wrapped.entries_spilled(AT)) == ids(w.entries_spilled(AT)));
+    check("entries_held", ids(wrapped.entries_held(AT)) == ids(w.entries_held(AT)));
+    check("entries_past", wrapped.entries_past(&heads, Frame(6)) == w.entries_past(&heads, Frame(6)));
+    check("arrived_at", wrapped.arrived_at(&e) == w.arrived_at(&e));
+    check("held_from", wrapped.held_from() == w.held_from());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coalesce::{Coalesce, Coalesced};
+
+    /// The coalescer's source forwards every read but `held_from`, which answers the coalescer's own hold (nothing
+    /// held here), and passes the two calls that change the source on.
+    #[test]
+    fn the_coalescer_s_source_forwards_every_read_to_the_agreement_s() {
+        let mut w = Witness::new();
+        let mut c = Coalesce::default();
+        let mut s = Coalesced { inner: &mut w, coalesce: &mut c, stepped: Frame(6) };
+        assert_eq!(differences(&s), vec!["held_from"], "every other read forwarded");
+        assert_eq!(s.held_from(), None, "the coalescer holds nothing");
+        s.keep_final_from(Frame(3), Frame(1));
+        s.keep_from(Frame(2));
+        assert_eq!((w.kept_final, w.kept_tail), (Some((Frame(3), Frame(1))), Some(Frame(2))));
+    }
+}

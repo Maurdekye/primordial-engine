@@ -4378,6 +4378,39 @@ fn a_node_nobody_takes_from_keeps_its_short_set_bounded() {
     assert_eq!(s.nodes[0].held_short_over, [false; 2], "the second take clears it");
 }
 
+/// The hold's fill rate at a realistic rate (piece (b) of the pe-app refresh row ruling; @fable-reviewer): three
+/// members at 120 Hz, each signing two hand entries a frame of 96 payload bytes (the hold counts 200 more an entry),
+/// with no spill and no take, as a node whose replica imports while nothing covers the frames its trim removes. The
+/// trim then hands the hold every final frame: about 3 x 2 x 296 x 120 = 213,120 bytes a second, so the 4 MiB cap
+/// covers about 20 s of import. Printed for the pe-app join row to compare with the app's real import time; asserted
+/// only within a factor of the estimate, and that nothing is dropped meanwhile. A joiner with a spill holds only the
+/// frames below its join cut, far less.
+#[test]
+fn the_hold_fills_at_about_213_kb_a_second_at_three_members_so_its_cap_covers_about_20_s_of_import() {
+    let mut s = Sim::with(3, 407, |c| c.keep_s = 0.2);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.payload_bytes = 96;
+    s.run(2_000);
+    // Both slots emptied: what the hold has from here on is what the trim handed it since.
+    let _ = s.nodes[0].take_changed_from();
+    let _ = s.nodes[0].take_changed_from();
+    let (b0, t0) = (s.nodes[0].held_bytes, s.now);
+    assert_eq!(b0, 0, "both slots empty after two takes");
+    let next = s.now / MS + 10_000;
+    s.run(next);
+    let secs = (s.now - t0) as f64 / 1e9;
+    let rate = s.nodes[0].held_bytes as f64 / secs;
+    let covers = crate::node::HELD_BELOW_BYTES as f64 / rate;
+    eprintln!(
+        "hold: {} bytes in {secs:.1} s = {rate:.0} B/s; the 4 MiB cap covers {covers:.1} s",
+        s.nodes[0].held_bytes
+    );
+    assert_eq!(s.nodes[0].held_below_dropped(), 0, "nothing dropped in 10 s");
+    let want = 3.0 * 2.0 * 296.0 * 120.0;
+    assert!(rate > want * 0.8 && rate < want * 1.2, "{rate:.0} B/s, estimated {want:.0}");
+}
+
 /// A spill-less member with a short keep window (@shader-lang's edge 2 on 0e04bef6c): its trim removes frames as fast
 /// as cuts go final, so a late entry of B's is filed final and trimmed in one call, whether its stamp was already
 /// below `kept_from` or the call's trim raised `kept_from` past it. Every frame the trim removes is held, so each of
