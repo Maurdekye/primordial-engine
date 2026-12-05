@@ -1374,9 +1374,24 @@ fn after_a_swap_a_cut_at_or_above_t_goes_final() {
 /// `Agreed`, each at its own set's root. With `skip_t` no cut goes final at T (it is on the cut grid here), so the first
 /// at or above T is above it; with `second_first` the second job swaps in before the next cut is finalized (pe-app's
 /// order), else that cut comes while it runs.
-fn rebased_below_t(skip_t: bool, second_first: bool) {
+/// [`rebased_below_t`]'s order: `skip_t` finalizes no cut at T; `second_first` lets the second job swap in before the
+/// next cut (only with `old_rebase`: since (ii) there is no second job); `old_rebase` rolls the live line back to the
+/// floor as before (ii) (fix (i)'s backstop); `two_lacking` finalizes a second cut made before the pushes, at 72.
+#[derive(Clone, Copy, Default)]
+struct Rebased {
+    skip_t: bool,
+    second_first: bool,
+    old_rebase: bool,
+    two_lacking: bool,
+}
+
+fn rebased_below_t(o: Rebased) {
+    let Rebased { skip_t, second_first, old_rebase, two_lacking } = o;
     let (live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
     let mut live = live.with_reruns().with_swaps(15);
+    if old_rebase {
+        live = live.with_rebase_below_t();
+    }
     let mut take = |f: u64| {
         let at = s.entries.get_mut(&Frame(f)).expect("a push");
         let e = at.remove(0);
@@ -1412,7 +1427,32 @@ fn rebased_below_t(skip_t: bool, second_first: bool) {
     height += 1;
     let lacking = cut_at(&ws, height, 64);
     let root = without.grid_root(Frame(64)).expect("the set without the pushes");
+    let before = live.frame();
     assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    let started = live.reruns().started;
+    if !old_rebase {
+        // (ii): the live line wasn't rolled back below T, so the late pushes never vanish from it.
+        assert_eq!(live.frame(), before, "(ii): no roll-back");
+        assert_eq!(live.vector(), &vector_below(&s, before.0), "(ii): the live line still holds the late pushes");
+        // And the re-base starts no job: the next advances run no re-run (a later cut that holds the pushes the lacking
+        // cut left out starts one by the held-over rule, which is the author's case, not the re-base's).
+        for _ in 0..4 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().started, started, "(ii): no second job from the re-base: {:?}", live.reruns());
+    }
+    let mut g = 72;
+    if two_lacking {
+        // A second cut made before the pushes came, below T: it re-steps from the floor's cut-exact key, not from the
+        // old line's keys in (floor, T), which (ii) dropped (@fable-reviewer's B.1).
+        height += 1;
+        let lacking = cut_at(&ws, height, 72);
+        let root = without.grid_root(Frame(72)).expect("the set without the pushes");
+        let verdict = live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s);
+        assert_eq!(verdict, Finalized::Agreed, "the second lacking cut at its own set's root");
+        g = 80;
+    }
     let mut finalize = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: &mut u64, g: u64| {
         height += 1;
         let cut = cut_at(s, height, g);
@@ -1426,8 +1466,7 @@ fn rebased_below_t(skip_t: bool, second_first: bool) {
         }
         verdict
     };
-    // The cuts holding them, from 72 to the first at or above T.
-    let mut g = 72;
+    // The cuts holding them, from 72 (or 80) to the first at or above T.
     while g < t.0 + K {
         if skip_t && g == t.0 {
             // The live line steps on past the cut above T first (one advance to the present, the second job not
@@ -1471,13 +1510,19 @@ fn rebased_below_t(skip_t: bool, second_first: bool) {
     assert_eq!(live.vector(), &vector_below(&s, present), "the live line holds the late pushes");
     let top = (present - 1) / K * K;
     assert_eq!(live.grid_root(Frame(top)), oracle.grid_root(Frame(top)), "the live root at {top}");
+    let counts = live.reruns();
+    if old_rebase {
+        assert!(counts.live_rebased > 0, "fix (i)'s backstop fired: {counts:?}");
+    } else {
+        assert_eq!(counts.live_rebased, 0, "(ii): the live line never went below T: {counts:?}");
+    }
 }
 
-/// A roll-back that lands below a standing T by itself (@neon-reviewer's M1 on fix (i)): the ring's trim drops T's
-/// keyframe as the live line moves on (T off its age band's spacing), and an ordinary late push just above T then rolls
-/// the live line back to the keyframe below T, from the line without the late pushes. The cut at T going final moved
-/// the floor onto T's held state with nothing to re-base, and the next cut rooted from live keys without the push at
-/// 36. Every cut must go final `Agreed`, and the live line hold every push.
+/// A roll-back that landed below a standing T by itself (@neon-reviewer's M1 on fix (i)): the ring's trim dropped T's
+/// keyframe as the live line moved on (T off its age band's spacing), and an ordinary late push just above T then rolled
+/// the live line back to the keyframe below T, from the line without the late pushes. Since (ii) T's key is pinned
+/// from the swap on: the roll-back lands at T, on the swap's line. Every cut must go final `Agreed`, and the live line
+/// hold every push.
 #[test]
 fn a_roll_back_below_t_after_its_key_is_trimmed_keeps_the_swap_s_line() {
     const P: u64 = 156;
@@ -1508,15 +1553,12 @@ fn a_roll_back_below_t_after_its_key_is_trimmed_keeps_the_swap_s_line() {
         present += 2;
         live.advance(Frame(present), &mut s);
     }
-    // The push just above T comes late: a roll-back to the keyframe at or before it.
+    // The push just above T comes late: a roll-back to the keyframe at or before it, T's (pinned) and not below.
+    assert!(live.key_vector(t).is_some(), "(ii): T's key kept through the trim");
     s.add(above);
     present += 2;
     let out = live.advance(Frame(present), &mut s);
-    assert!(
-        out.rolled_back_to.is_some_and(|k| k < t),
-        "the roll-back lands below T {t:?} (T's key trimmed): {:?}",
-        out.rolled_back_to
-    );
+    assert_eq!(out.rolled_back_to, Some(t), "(ii): the roll-back lands at T, on the swap's line");
     oracle.advance(Frame(present + 64), &mut all);
     let mut height = 1000;
     let mut g = 64;
@@ -1544,24 +1586,86 @@ fn a_roll_back_below_t_after_its_key_is_trimmed_keeps_the_swap_s_line() {
     assert_eq!(live.vector(), &vector_below(&s, present), "the live line holds every push");
 }
 
-/// [`rebased_below_t`], the next cut finalized while the second job runs, a cut final at T.
+/// (ii)'s pins: T's key is pinned from the swap on, a back-to-back swap moves the pin to its own T, and the re-run's end
+/// by an import (`cancel_rerun`) unpins it (the import pins its own cut).
+#[test]
+fn t_is_pinned_from_the_swap_and_unpinned_with_the_re_run() {
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let mut take = |f: u64| {
+        let at = s.entries.get_mut(&Frame(f)).expect("a push");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(f));
+        }
+        e
+    };
+    let (first, second) = (take(36), take(30));
+    drive(&mut live, &mut s, 56, Some(0), None);
+    s.add(first);
+    let mut present = 136;
+    live.advance(Frame(present), &mut s);
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t1 = live.rerun_floor().expect("the first swap");
+    assert!(live.pinned_frames().contains(&t1), "T pinned from the swap on: {:?}", live.pinned_frames());
+    // A second late push below the floor: a back-to-back swap at a later T.
+    while present < 200 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    s.add(second);
+    while live.reruns().swaps < 2 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t2 = live.rerun_floor().expect("the second swap");
+    assert!(t2 > t1, "a later T: {t1:?} then {t2:?}");
+    let pins = live.pinned_frames();
+    assert!(pins.contains(&t2) && !pins.contains(&t1), "the pin moves to the new T: {pins:?}");
+    // An import at a cut ends the re-run: nothing above the floor stays pinned.
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    let c = cut_at(&s, 900, 64);
+    let import = full_import(&mut oracle, &mut all, &c);
+    assert!(live.import_at_cut(&GroupSel::Domain, import, &mut s).is_ok(), "the import");
+    assert_eq!(live.rerun_floor(), None, "the re-run ended");
+    let pins = live.pinned_frames();
+    assert!(!pins.contains(&t2) && !pins.contains(&t1), "T unpinned with the re-run: {pins:?}");
+}
+
+/// [`rebased_below_t`]: a cut final at T, the next cuts while the live line keeps the swap's ((ii)).
 #[test]
 fn a_cut_below_t_lacking_the_late_pushes_going_final_after_the_swap_keeps_the_swap_s_line() {
-    rebased_below_t(false, false);
+    rebased_below_t(Rebased::default());
 }
 
-/// [`rebased_below_t`] in pe-app's order: the second job swaps in before the next cut is finalized, which is then
-/// below the second T.
+/// [`rebased_below_t`] with two cuts made before the pushes going final in a row (@fable-reviewer's B.1).
 #[test]
-fn a_cut_lacking_late_pushes_re_based_below_t_then_a_second_swap_keeps_the_next_cut_right() {
-    rebased_below_t(false, true);
+fn two_cuts_lacking_late_pushes_going_final_after_the_swap_each_root_their_own_set() {
+    rebased_below_t(Rebased { two_lacking: true, ..Rebased::default() });
 }
 
-/// [`rebased_below_t`] with no cut final at T: the first at or above T is above it, the floor landing on a state
-/// re-stepped from T's held state.
+/// [`rebased_below_t`] with no cut final at T: the first at or above T is above it.
 #[test]
 fn a_cut_lacking_late_pushes_re_based_below_t_with_none_final_at_t_keeps_the_next_cut_right() {
-    rebased_below_t(true, false);
+    rebased_below_t(Rebased { skip_t: true, ..Rebased::default() });
+}
+
+/// Fix (i)'s backstop, kept tested since (ii) took its path away ([`ReplicaImpl::with_rebase_below_t`]): the re-base
+/// rolls the live line back to the floor as before, in pe-app's order (the second job swaps first), and the floor's
+/// move to T re-bases it: every cut `Agreed`, the mark counted.
+#[test]
+fn a_cut_lacking_late_pushes_re_based_below_t_then_a_second_swap_keeps_the_next_cut_right() {
+    rebased_below_t(Rebased { second_first: true, old_rebase: true, ..Rebased::default() });
+}
+
+/// Fix (i)'s backstop without the second swap first.
+#[test]
+fn with_the_old_re_base_below_t_fix_i_s_mark_keeps_the_next_cut_right() {
+    rebased_below_t(Rebased { old_rebase: true, ..Rebased::default() });
 }
 
 /// P2-1's red in pe-app (2026-12-01), the dark member stuck at 156, at the replica: a late push arrives after the

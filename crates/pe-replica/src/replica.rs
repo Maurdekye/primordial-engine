@@ -1432,6 +1432,12 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Test hook ([`Self::with_swap_at_the_floor`]): a swap may land on the floor again, as before fault 3's cure, so
     /// the guard's rows can make the floor's state wrong.
     swap_at_floor: bool,
+    /// Test hook ([`Self::with_rebase_below_t`]): a re-base below a standing T rolls the live line back to the floor
+    /// again, as before (ii), so fix (i)'s backstop keeps a row.
+    #[allow(dead_code)]
+    rebase_below_t: bool,
+    /// The spans of re-bases whose excuse lapsed unused (the newest few), for [`RerunCounts::excuse_lapsed`].
+    excused_lapsed: Vec<(Frame, Frame)>,
     swap_within: Option<u64>,
     /// The frame of the last swap and my root there, while the floor is below it: no on-loop rollback goes below it,
     /// and votes at or above it re-step from its held state (P4).
@@ -1816,6 +1822,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_wanted: BTreeSet::new(),
             rerun_install: None,
             swap_at_floor: false,
+            rebase_below_t: false,
+            excused_lapsed: Vec::new(),
             swap_within: None,
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
@@ -3860,6 +3868,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Test hook: the fold's mark at the floor becomes the floor key's vector, as when a fold passed the floor after
     /// a swap there (pe-app's loaded-machine row on the sliced read-out): the two vectors then agree at the floor.
+    /// Test hook: a re-base below a standing T rolls the live line back to the floor, as before (ii), so fix (i)'s
+    /// backstop (the re-base at the floor's move to T) still has a row.
+    #[doc(hidden)]
+    pub fn with_rebase_below_t(mut self) -> Self {
+        self.rebase_below_t = true;
+        self
+    }
+
+    /// The ring's pinned frames (tests: T is pinned while a swap stands above the floor, (ii)).
+    #[doc(hidden)]
+    pub fn pinned_frames(&self) -> Vec<Frame> {
+        self.ring.pinned()
+    }
+
     #[doc(hidden)]
     pub fn mark_the_floor_as_its_key(&mut self) {
         let floor = self.floor_frame();
@@ -5977,6 +5999,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // roll-back whose key at T the trim dropped): marked for the floor's move to T (@neon-reviewer's M1).
         if self.rerun_floor.is_some_and(|(t, _)| k < t) {
             self.rerun_live_rebased = true;
+            self.reruns.live_rebased += 1;
         }
         self.stale_rows = stale;
         self.vector = vector;
@@ -7798,6 +7821,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
+        // Every excuse lapses after this advance; the newest few are kept to count a report that comes later.
+        self.excused_lapsed.extend(excused.iter().copied());
+        let over = self.excused_lapsed.len().saturating_sub(8);
+        self.excused_lapsed.drain(..over);
         // The change this advance reports, taken before the horizon moves: a late change and the horizon that its own
         // arrival raised can come in one call, and the tail must not pass the change before its re-run finds a base
         // (P2-1's red in pe-app, 2026-12-01: a member back from 8 s dark sent its entries from frame 179 as the horizon
@@ -7827,6 +7854,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
             self.drop_history_above(f, true);
             let expected = excused.iter().any(|&(g, floor)| (g..floor).contains(&f));
+            if !expected && self.excused_lapsed.iter().any(|&(g, floor)| (g..floor).contains(&f)) {
+                self.reruns.excuse_lapsed += 1;
+            }
             let rerun = self.rerun_start.is_some() && self.horizon.is_some() && f >= self.tail();
             let below = f < self.base_frame() || self.rerun_floor.is_some_and(|(t, _)| f < t);
             // Below my last import no history of mine is left to re-run from: row B's refresh instead.

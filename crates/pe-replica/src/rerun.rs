@@ -547,6 +547,12 @@ pub struct RerunCounts {
     /// Covered cuts whose head on some chain is below the floor's vector there: the floor's state holds an entry the
     /// cut leaves out, so no line here roots it, and it goes to rung 2 (`Damaged`; glue item, fault 3's guard).
     pub floor_past_cut: u64,
+    /// Times the live line was rolled back below a standing T (fix (i)'s mark set): none in normal flow since (ii)
+    /// keeps the swap's line through a re-base; a backstop firing in a session shows here.
+    pub live_rebased: u64,
+    /// Change reports inside a re-base's excused span that came after its excuse lapsed (one advance): read as a real
+    /// change, they start a re-run (the second job of the glue item's (ii), seen only under a sliced read-out).
+    pub excuse_lapsed: u64,
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).

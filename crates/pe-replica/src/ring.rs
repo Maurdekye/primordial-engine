@@ -179,6 +179,11 @@ impl<K> Ring<K> {
     }
 
     /// Never trim these frames' keyframes (the floor and `Cv`, 4.1); the set replaces the previous one.
+    /// The pinned frames, oldest first.
+    pub fn pinned(&self) -> Vec<Frame> {
+        self.pinned.iter().copied().collect()
+    }
+
     pub fn pin(&mut self, frames: impl IntoIterator<Item = Frame>) {
         self.pinned = frames.into_iter().collect();
     }
