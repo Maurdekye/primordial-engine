@@ -1012,6 +1012,45 @@ fn a_rung_2_import_whose_source_keeps_nothing_below_it_wants_a_refresh_and_a_mis
     }
 }
 
+/// A late entry below a rung-2 import's frame that arrives BEFORE the import lands (the rung-2 item, row 1;
+/// @fable-reviewer's question on the joiner refresh fix): a member steps the entry at 27 into its live line (rolled
+/// back and re-stepped), then imports at 32 a state that lacks it, a cut made before it came. Nothing notes the entry
+/// afterwards: the import only filters what was noted. A cut that includes it must then get no root of mine
+/// (`Pending`) and be the refresh wanted, never a root from the imported state that lacks it.
+#[test]
+fn a_late_entry_below_a_rung_2_import_that_arrived_before_the_import_is_still_noted() {
+    let mut early = scene();
+    let late = early.iter().position(|e| e.entry.stamp == Frame(27)).map(|i| early.remove(i)).expect("27");
+    let mut ds = Source::default();
+    early.iter().cloned().for_each(|e| ds.add(e));
+    let mut donor = replica();
+    donor.advance(Frame(48), &mut ds);
+    let c32 = cut(&early, 4, 32);
+    let import = import_from(&mut donor, &mut ds, &c32);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    early.iter().cloned().for_each(|e| s.add(e));
+    let mut member = replica().with_reruns();
+    member.advance(Frame(30), &mut s);
+    // The entry at 27 arrives first: the live line steps it.
+    s.add(late.clone());
+    member.advance(Frame(36), &mut s);
+    let f0 = member.faults();
+    // Then rung 2 imports at 32 a state that lacks it.
+    assert_eq!(member.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    member.advance(Frame(48), &mut s);
+    let all: Vec<SignedEntry> = early.iter().cloned().chain([late.clone()]).collect();
+    let c40 = cut(&all, 5, 40);
+    let asked = member.root_at_cut(&c40, &mut s);
+    let wanted = member.refresh_wanted();
+    println!(
+        "RUNG2-BEFORE: faults +{}, root at c40 {asked:?}, refresh_wanted {:?}",
+        member.faults() - f0,
+        wanted.as_ref().map(|c| c.at)
+    );
+    assert_eq!(asked, Err(RootError::Pending), "the cut holding the entry waits for a refresh");
+    assert_eq!(wanted, Some(c40), "the refresh is wanted");
+}
+
 /// v0.1.3 row B, the joiner's refresh (the design note's 4): a joiner imports at 32 a state without the entry stamped
 /// at 27, which reaches it only afterwards. That is no fault: a cut that includes it gets no root of mine (`Pending`,
 /// and `finalize` waits) and is the refresh wanted. A cut that doesn't include it is rooted as before. An import at
