@@ -1437,9 +1437,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     rebase_below_t: bool,
     /// The spans of re-bases whose excuse lapsed unused (the newest few), for [`RerunCounts::excuse_lapsed`].
     excused_lapsed: Vec<(Frame, Frame)>,
-    /// The span `[from, T)` whose live keys a re-base below a standing T dropped ((ii)): a later floor move onto a
-    /// frame there finds no live key by design, not a refused hold ([`Self::kept_key_unheld`]).
-    keys_dropped: Option<(Frame, Frame)>,
+    /// The span `[floor, T)` a re-base below a standing T kept on the swap's line ((ii)): its live state differs from a
+    /// cut made before the late entries though its stepped ids match one, so [`Self::first_difference`] counts it as a
+    /// difference (a second such cut re-bases too), and a later floor move onto a frame there finds no live key by
+    /// design, not a refused hold ([`Self::kept_key_unheld`]). It ends with the re-run.
+    kept_line: Option<(Frame, Frame)>,
     swap_within: Option<u64>,
     /// The frame of the last swap and my root there, while the floor is below it: no on-loop rollback goes below it,
     /// and votes at or above it re-step from its held state (P4).
@@ -1826,7 +1828,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             swap_at_floor: false,
             rebase_below_t: false,
             excused_lapsed: Vec::new(),
-            keys_dropped: None,
+            kept_line: None,
             swap_within: None,
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
@@ -2580,6 +2582,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // its key, which is the old line's (@neon-reviewer's 1a on (ii)). `pin_floor` pins this T below.
         let pins = self.ring.pinned();
         self.ring.pin(pins.into_iter().filter(|p| *p <= t));
+        // The kept line's span ends at this T: above it the copy's state replaces it (@neon-reviewer's Low on (ii)).
+        self.kept_line = self.kept_line.map(|(from, end)| (from, end.min(t))).filter(|(from, end)| from < end);
         self.ring.truncate_after(t);
         self.keyframe(t);
         self.forget_after(t);
@@ -2746,7 +2750,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let cv = self.cv.as_ref().map_or(Frame(0), |c| c.0.at.frame);
         source.keep_final_from(cv, at.frame);
         if let Some(g) = differs {
-            self.rebase_on_floor(g, mine);
+            self.rebase_on_floor(g, mine, Some(g));
         }
         if rebased {
             self.rerun_live_rebased = false;
@@ -2756,6 +2760,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         if at.frame >= t {
             self.rerun_floor = None;
+            self.kept_line = None;
             self.rerun_live_rebased = false;
             self.rerun_held_floor = None;
             self.rerun_late = self.rerun.is_some() || self.rerun_pending.is_some();
@@ -2789,6 +2794,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.cut_vectors.clear();
         self.rerun_wanted.clear();
         self.rerun_floor = None;
+        self.kept_line = None;
         self.rerun_passed.clear();
         self.cut_vectors_t.clear();
         self.stranded_cuts.clear();
@@ -3888,6 +3894,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn with_rebase_below_t(mut self) -> Self {
         self.rebase_below_t = true;
         self
+    }
+
+    /// The re-bases' excused spans armed for the next advance (tests: (ii)'s kept-line re-base arms none).
+    #[doc(hidden)]
+    pub fn excused_spans(&self) -> Vec<(Frame, Frame)> {
+        self.excused.clone()
     }
 
     /// The ring's pinned frames (tests: T is pinned while a swap stands above the floor, (ii)).
@@ -6179,8 +6191,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
     // for ever (@harness-eng, under S3's covered-only void rule). So it never answers `MissingEntries`.
 
     /// The first frame from the floor below the cut's frame whose live entries are not exactly the cut's, compared in
-    /// apply order, the order `stepped` records.
+    /// apply order, the order `stepped` records; or the first frame of the kept line's span ((ii), [`Self::kept_line`]),
+    /// whose state isn't such a cut's whatever its ids.
     fn first_difference(&self, cut: &Cut, source: &dyn EntrySource) -> Option<Frame> {
+        let ids = self.first_ids_difference(cut, source);
+        let base = self.base_frame();
+        let kept = self.kept_line.map(|(from, t)| (from.max(base), t)).filter(|(f, t)| f < t && *f < cut.at.frame);
+        match (ids, kept) {
+            (Some(g), Some((k, _))) => Some(g.min(k)),
+            (g, k) => g.or(k.map(|(k, _)| k)),
+        }
+    }
+
+    /// [`Self::first_difference`] by the stepped ids alone: an entry the cut and the live line differ on.
+    fn first_ids_difference(&self, cut: &Cut, source: &dyn EntrySource) -> Option<Frame> {
         (self.base_frame().0..cut.at.frame.0).map(Frame).find(|&g| {
             // A frame no longer kept counts as different (`my_root` refuses before asking).
             let Some(all) = source.entries_for_cut(cut, g) else { return true };
@@ -7251,7 +7275,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let l = live();
             // A cut keep_final keeps whose live keyframe is gone: the hold was refused ([`Self::kept_key_unheld`]).
             // Not where (ii) dropped the live keys below T: there none is kept by design.
-            let dropped = self.keys_dropped.is_some_and(|(from, t)| (from..t).contains(&at));
+            let dropped = self.kept_line.is_some_and(|(from, t)| (from..t).contains(&at));
             let unheld = l.is_none() && held.is_some() && at >= self.kept_due() && !dropped;
             // Only where no preview reaches the cut (the base rule's C4 guard, `valid_base`): my own code commit's
             // prediction runs on the live line (logic.md 6.2a) and marks no key, so under it the same vector needn't be
@@ -7412,7 +7436,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// corrects. The re-base's own change report on the next advance still rolls the live line back to T and re-steps
     /// it to the present (the same state): a report names only its lowest frame, so it can't tell a real change at or
     /// above T, arriving in the same report, from the re-base's.
-    fn rebase_on_floor(&mut self, g: Frame, root: Hash) {
+    ///
+    /// `excuse`: where S3's change report is expected from, or `None` when only the kept line's span differed and no
+    /// report is coming (@fable-reviewer's Low on (ii): an armed excuse would take a real late entry there for this
+    /// one).
+    fn rebase_on_floor(&mut self, g: Frame, root: Hash, excuse: Option<Frame>) {
         let at = self.floor_frame();
         // (ii): while a swap stands above the floor, the live line at and above T is the swap's, which stepped what the
         // source holds: a difference below the floor changes nothing there, so it isn't rolled back (before, the line
@@ -7422,14 +7450,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let keep = self.rerun_floor.map(|(t, _)| t).filter(|t| at < *t && !self.rebase_below_t);
         if let Some(t) = keep {
             self.ring.drop_range(Frame(at.0 + 1), t);
-            self.keys_dropped = Some((Frame(at.0 + 1), t));
+            self.kept_line = Some((at, t));
             self.reruns.kept_rebases += 1;
             self.live.retain(|f, _| *f <= at || *f >= t);
             self.live_transfers.retain(|f, _| *f <= at || *f >= t);
-            // And the ids stepped in [floor, T): they match a lacking cut's there while the state doesn't, so a second
-            // lacking cut below T would find no difference and keep the swap line's outcomes, records and signature
-            // heads in [floor, its frame) (@neon-reviewer's 2 on (ii)). Missing, they count as a difference.
-            self.stepped.retain(|f, _| *f < at || *f >= t);
+            // And [floor, T) counts as a difference from here on (`kept_line`): its ids match a lacking cut's there
+            // while the state doesn't, so a second lacking cut below T would otherwise find none and keep the swap
+            // line's outcomes, records and signature heads in [floor, its frame) (@neon-reviewer's 2 on (ii)).
             self.root_work_changed_at(at);
         } else if let Some(k) = self.roll_back(at) {
             self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
@@ -7455,7 +7482,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.note_acts(f, acts.remove(&f).unwrap_or_default());
             self.note_hits(f, as_resimulated(hits.remove(&f).unwrap_or_default()));
         }
-        self.excused.push((g, at));
+        if let Some(e) = excuse {
+            self.excused.push((e, at));
+        }
     }
 
     /// A change record for the next view, and its entry remembered until `final_frame` passes its frame (S5).
@@ -8169,6 +8198,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // Whether the live history below the cut's frame stepped exactly the cut's entries, asked before the floor
         // moves past those frames.
         let differs = self.first_difference(&cut.cut, &*source);
+        // Where a report is coming from: the ids' difference, the same frame unless the kept line's span came first.
+        let excuse = match differs {
+            Some(g) if self.kept_line.is_some() => self.first_ids_difference(&cut.cut, &*source).filter(|e| *e >= g),
+            d => d,
+        };
         // C: a sliced re-step's records start at its first slice's frame, and every roll-back below it restarts the work
         // (`root_work_changed_at`), so the fresh difference isn't below it (@fable-reviewer's review 1, Low).
         if let Some((c, start)) = self.root_final_start.take()
@@ -8223,7 +8257,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let cv = self.cv.as_ref().map_or(Frame(0), |c| c.0.at.frame);
         source.keep_final_from(cv, at.frame);
         if let Some(g) = differs {
-            self.rebase_on_floor(g, mine);
+            self.rebase_on_floor(g, mine, excuse);
         }
         // Below an agreed cut, the live history is final: judge the checks there (3.4). Below a diverged one the
         // repair decides the history, so they wait for an agreed cut above it.
@@ -8526,7 +8560,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // Row B: what this import holds, by chain; the entries it lacked before are held now if the cut includes them.
         self.import_at = Some(cut.at.frame);
         self.excused_lapsed.clear();
-        self.keys_dropped = None;
+        self.kept_line = None;
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
         self.import_chain_heads = cut.heads.clone();
         self.import_root = Some(root);

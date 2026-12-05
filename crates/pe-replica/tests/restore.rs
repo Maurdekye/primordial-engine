@@ -1375,9 +1375,10 @@ fn after_a_swap_a_cut_at_or_above_t_goes_final() {
 /// at or above T is above it; with `second_first` the second job swaps in before the next cut is finalized (pe-app's
 /// order), else that cut comes while it runs.
 /// [`rebased_below_t`]'s order: `report` has the source report the re-base's change at the late push's frame on the
-/// next advance, as pe-agree does (the unit source reports only on `add`); `skip_t` finalizes no cut at T; `second_first` lets the second job swap in before the
-/// next cut (only with `old_rebase`: since (ii) there is no second job); `old_rebase` rolls the live line back to the
-/// floor as before (ii) (fix (i)'s backstop); `two_lacking` finalizes a second cut made before the pushes, at 72.
+/// next advance, as pe-agree does (the unit source reports only on `add`); `skip_t` finalizes no cut at T;
+/// `second_first` lets the second job swap in before the next cut (only with `old_rebase`: since (ii) there is no
+/// second job); `old_rebase` rolls the live line back to the floor as before (ii) (fix (i)'s backstop);
+/// `two_lacking` finalizes a second cut made before the pushes, at 72.
 #[derive(Clone, Copy, Default)]
 struct Rebased {
     report: bool,
@@ -1441,6 +1442,8 @@ fn rebased_below_t(o: Rebased) {
     }
     let before = live.frame();
     assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    // The first lacking cut differs at the late push at 60 (the one at 36 is below the old floor): excused from there.
+    assert_eq!(live.excused_spans(), vec![(Frame(60), Frame(64))], "the first lacking cut's excuse");
     let started = live.reruns().started;
     if !old_rebase {
         // (ii): the live line wasn't rolled back below T, so the late pushes never vanish from it.
@@ -1482,6 +1485,8 @@ fn rebased_below_t(o: Rebased) {
         let root = without.grid_root(Frame(72)).expect("the set without the pushes");
         let verdict = live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s);
         assert_eq!(verdict, Finalized::Agreed, "the second lacking cut at its own set's root");
+        // Only the kept line's span differed: no report is coming, so no excuse is armed (@fable-reviewer's Low).
+        assert_eq!(live.excused_spans(), vec![], "(ii): the second lacking cut arms no excuse");
         g = 80;
     }
     let mut finalize = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: &mut u64, g: u64| {
