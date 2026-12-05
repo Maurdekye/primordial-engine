@@ -338,7 +338,8 @@ pub trait EntrySource {
     /// costs a refresh, too little a wrong root. Two things it doesn't cover: an entry not yet taken in (in an
     /// author's admission queue, or not arrived), which its change report notes later; and, should the source ever
     /// prune its chains, one it can't walk from the head, for which it must answer `None`. `None` from a source that
-    /// can't tell (the default): the replica then notes nothing more.
+    /// can't tell (the default): the replica then notes nothing more. A source that can tell answers `Some` (empty
+    /// when nothing is past), so a future prune's `None` stays distinguishable and can be counted as a miss.
     fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
         let _ = (heads, below);
         None

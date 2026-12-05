@@ -4249,9 +4249,9 @@ fn a_joiner_holds_a_late_entry_below_its_join_cut_first_seen_final() {
     assert_eq!((s.nodes[2].held_below_dropped(), s.faults(2)), (0, 0), "{:?}", s.events[2]);
 }
 
-/// S2 v1.29's by-chain read on a joiner (@shader-lang's row; the rung-2 item): C's log holds nothing below E, not even
-/// E's heads, yet `entries_past(E's heads, E)` lists B's late entries below E past E's head on B's chain, which a walk
-/// from the head (`next_of`) can't reach. Each listed entry is stamped below E and past E's head, sorted.
+/// S2 v1.29's by-chain read on a joiner (@shader-lang's row; the rung-2 item): C's log holds nothing below E but E's
+/// heads (`Node::join` inserts them), and `entries_past(E's heads, E)` lists every late entry of B's below E past E's
+/// head on B's chain. Each listed entry is stamped below E and past E's head, sorted.
 #[test]
 fn a_joiner_s_by_chain_read_lists_the_late_entries_past_e_s_heads() {
     use pe_seams::EntrySource;
@@ -4277,6 +4277,52 @@ fn a_joiner_s_by_chain_read_lists_the_late_entries_past_e_s_heads() {
     }
     assert!(past.iter().all(|(_, _, f)| *f < e_frame), "all below E");
     assert!(past.windows(2).all(|w| w[0] < w[1]), "sorted");
+}
+
+/// [`crate::node::past_by_chain`] on a log built by hand (@shader-lang's rows on 0e35326cc): a hole past a held head
+/// (seq head + 1 missing, head + 2 held) still lists head + 2, where a walk from the head (`next_of`) finds nothing;
+/// a chain the heads don't name counts from its start; and a key that uses a named chain id under another author (a
+/// forger's) is skipped, as a cut skips it.
+#[test]
+fn the_by_chain_read_crosses_a_hole_counts_an_unnamed_chain_and_skips_a_forged_chain_id() {
+    use pe_log::{ChainKey, ChainLog};
+    let keys = TestKeys::new(9, 3);
+    let mut log = ChainLog::new(LineId::origin());
+    let mut a = EntryBuilder::new(&keys, 0);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let x = |stamp: u64| Frame(stamp);
+    // A's chain: seq 1 (the head the cut names), seq 2 missing (a hole), seq 3 at stamp 20.
+    let (a1, _a2, a3) = (
+        a.next(Class::Input, x(10), Bytes::from_static(b"a")),
+        a.next(Class::Input, x(15), Bytes::from_static(b"a")),
+        a.next(Class::Input, x(20), Bytes::from_static(b"a")),
+    );
+    for e in [&a1, &a3] {
+        log.insert((*e).clone(), &keys).unwrap();
+    }
+    // B's chain, which the cut doesn't name: seq 1 at 12 and seq 2 at 40 (above `below`).
+    let (b1, b2) =
+        (b.next(Class::Input, x(12), Bytes::from_static(b"b")), b.next(Class::Input, x(40), Bytes::from_static(b"b")));
+    for e in [&b1, &b2] {
+        log.insert((*e).clone(), &keys).unwrap();
+    }
+    // A forger (B) signs an entry under A's chain id, stamped low.
+    let mut forged = b.next(Class::Input, x(41), Bytes::from_static(b"f")).entry;
+    forged.chain = a1.entry.chain;
+    forged.seq = 2;
+    forged.stamp = x(11);
+    let forged = b.sign(forged);
+    log.insert(forged.clone(), &keys).unwrap();
+    let a_key = ChainKey::of(&a1);
+    let head = pe_seams::ChainHead { chain: a1.entry.chain, author: a1.entry.author, seq: 1, entry: a1.id() };
+    assert!(log.next_of(&a_key, Some(a1.id())).is_empty(), "next_of stops at the hole");
+    let past = crate::node::past_by_chain(&log, &[head], x(30));
+    let mut want = vec![(a3.entry.chain, 3, x(20)), (b1.entry.chain, 1, x(12))];
+    want.sort();
+    assert_eq!(
+        past, want,
+        "A's seq 3 past the hole, B's unnamed chain from its start (seq 2 at 40 above 30); the forged key skipped"
+    );
 }
 
 /// The hold's byte cap (@fable-reviewer's point 1): a frame the cap cut an entry of answers `None` (never part of the

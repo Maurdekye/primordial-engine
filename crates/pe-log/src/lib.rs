@@ -142,7 +142,7 @@ impl ChainLog {
     }
 
     /// Every held entry of chain `key` with a seq above `seq`, whatever links them: each branch of a fork, and the
-    /// entries above a hole or a missing head (a joiner's log holds nothing below its join cut). In (seq, id) order.
+    /// entries above a hole or a head this log doesn't hold, which [`ChainLog::next_of`] stops at. In (seq, id) order.
     pub fn after(&self, key: &ChainKey, seq: u64) -> Vec<&SignedEntry> {
         let (Some(chain), Some(from)) = (self.chains.get(key), seq.checked_add(1)) else { return Vec::new() };
         let mut out = Vec::new();

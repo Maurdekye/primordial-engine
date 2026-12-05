@@ -6274,23 +6274,13 @@ impl EntrySource for Node {
         Some(self.with_pending(frame, v))
     }
 
-    /// (S2 v1.29) From the chain log, which nothing prunes: each chain's entries past `heads` (a chain they don't
-    /// name from its start), ranged by seq so a fork, a hole or a head this log never held (a joiner's below E)
-    /// doesn't stop it, filtered on a stamp below `below` along the whole chain (@shader-lang's read). Sorted.
+    /// (S2 v1.29) From the chain log, which nothing prunes, so it always answers: [`past_by_chain`].
     fn entries_past(
         &self,
         heads: &[pe_seams::ChainHead],
         below: Frame,
     ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
-        let mut out = Vec::new();
-        for key in self.log.keys() {
-            let from = heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map_or(0, |h| h.seq);
-            let past = self.log.after(&key, from).into_iter().filter(|e| e.entry.stamp < below);
-            out.extend(past.map(|e| (key.chain, e.entry.seq, e.entry.stamp)));
-        }
-        out.sort();
-        out.dedup();
-        Some(out)
+        Some(past_by_chain(&self.log, heads, below))
     }
 
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final
@@ -7287,4 +7277,30 @@ struct CheckMemo {
     walked: HostTime,
     check: Check,
     absent: HashSet<EntryRef>,
+}
+
+/// (S2 v1.29; the rung-2 item) Each chain's entries in `log` past `heads` (from a chain's start where `heads` doesn't
+/// name its id), ranged by seq ([`ChainLog::after`]) so a fork or a hole past the head doesn't stop it, filtered on a
+/// stamp below `below` along the whole chain (a back-stamped one can follow a higher stamp), as (chain, seq, stamp),
+/// sorted (@shader-lang's read). A key whose chain id `heads` names under another author is skipped, as a cut skips it
+/// (`cuts::build`: it can't link to the real chain's start, so no cut includes those entries), or a forger's entries
+/// would be noted as the honest chain's (@shader-lang's review of 0e35326cc).
+pub(crate) fn past_by_chain(
+    log: &ChainLog,
+    heads: &[pe_seams::ChainHead],
+    below: Frame,
+) -> Vec<(pe_seams::ChainId, u64, Frame)> {
+    let mut out = Vec::new();
+    for key in log.keys() {
+        let named = heads.iter().find(|h| h.chain == key.chain);
+        if named.is_some_and(|h| h.author != key.author) {
+            continue;
+        }
+        let from = named.map_or(0, |h| h.seq);
+        let past = log.after(&key, from).into_iter().filter(|e| e.entry.stamp < below);
+        out.extend(past.map(|e| (key.chain, e.entry.seq, e.entry.stamp)));
+    }
+    out.sort();
+    out.dedup();
+    out
 }
