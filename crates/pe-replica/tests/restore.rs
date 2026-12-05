@@ -1708,6 +1708,7 @@ fn a_swap_never_replaces_the_floor_s_key_with_a_state_its_cut_leaves_out() {
         verdict = live.finalize(&fc, &mut s);
     }
     assert_eq!(verdict, Finalized::Agreed, "the cut at {g} holding both pushes, at the oracle's root");
+    assert_eq!(live.reruns().install_failed, 0, "the wait cost no failed install (@fable-reviewer's Low 3)");
 }
 
 /// Fault 3's guard (glue item): a floor state made wrong by hand, as the swap on the floor made it before the cure

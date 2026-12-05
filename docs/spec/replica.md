@@ -713,7 +713,7 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Install:** the world save restored, and the transfer restored in place through its own slots (`restore_transfer`:
     the epoch, the registry and every image saved before still hold). C3: my root at T, taken from the installed
     state, must be the copy's; otherwise the backup goes back, a fault is counted and no new job starts (it would repeat
-    it). A swap the floor moved past (the floor above T) is stale, and a new job starts. On success the ring's keyframe at T is the installed state with the copy's vector, the history after T goes, T gets a
+    it). A swap the floor reached (the floor at or above T) is stale, and a new job starts. On success the ring's keyframe at T is the installed state with the copy's vector, the history after T goes, T gets a
     held snapshot, and `rerun_floor` is T: no rollback goes below T, and the live line re-steps T..present on the next
     advance (at most w + 1 frames). [V desktop, 500 balls: `restore_transfer` 0.763 ms, `restore_image` 0.712 ms.]
   - **A swap ahead of the live line** (A1, 2026-12-03; the told row's member 1 at 4 ms a frame,
@@ -823,11 +823,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     above it and of rung 1 (final sets only grow, so a cut-exact floor is a base for every later cut). A swap at the
     floor replaced it: a later cut that still left those entries out was rooted from it, `Diverged` where the fold's
     mark at the floor agreed with the key (the live path) and `Pending` for good where it didn't. With the present
-    waiting at the floor the job waits too; the swap comes at the first grid frame above it once the present moves on. A
-    guard covers a floor state wrong for any reason: a covered cut whose head on some chain is below the floor key's
-    vector goes to rung 2 (`Damaged`, counted in `RerunCounts::floor_past_cut`), ahead of the live-or-held choice. A cut
-    that holds a late entry and leaves out my own held-over one matches neither line, and waits as any held-over case
-    does.
+    waiting at the floor the job waits too; the swap comes at the first grid frame above it once the present moves on.
+    While a late entry waits, a guard covers a floor state wrong for any reason: a covered cut whose head on some chain
+    it names is below the floor key's vector goes to rung 2 (`Damaged`, counted in `RerunCounts::floor_past_cut`), ahead
+    of the live-or-held choice. A cut that holds a late entry and leaves out my own held-over one matches neither line,
+    and waits as any held-over case does.
   - **Scripts in the copy** (P4b) [V `logic.rs`]: the seed carries a fork of the live runner
     (`ScriptRunner::fork_runner`; pe-logic's `LogicRunner::fork`, one module library shared, its own per-frame state),
     and the job's thread gets the runner's stack (`stack_size`). A runner that can't fork gives no copy, and the job

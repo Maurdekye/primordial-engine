@@ -2393,6 +2393,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }) {
             Some(mut job) => {
                 job.set_swap_within(self.swap_within);
+                // From its start, so a threaded job draining its first feeds can't park at or below the floor before
+                // the first tick sends it (@neon-reviewer's Low 4 on fault 3).
+                let floor = self.floor_frame();
+                job.set_swap_floor(if self.swap_at_floor { Frame(floor.0.saturating_sub(1)) } else { floor });
                 // A job from at or below a lost change re-runs it: its cuts are this job's again (L2).
                 if self.rerun_lost.is_some_and(|l| k <= l) {
                     self.rerun_lost = None;
@@ -2858,9 +2862,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // exact for its own cut, never passes a later cut's head on any chain. One that does (a state installed over the
         // floor's key) roots no cut that leaves those entries out, from either line: rung 2, counted, never the live
         // path (a wrong root) or `Pending` for good. Ahead of the live-or-held choice, so both answers are covered.
+        // Only chains the cut names: one it doesn't name (a member's chain a later cut dropped) says nothing here
+        // (@fable-reviewer's Low 2).
         let floor_vector = self.ring.get(floor).map(|k| &k.vector);
-        let head = |chain: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(chain)).map_or(0, |i| cut.heads[i].seq);
-        if floor_vector.is_some_and(|v| v.chains().any(|(c, m)| head(c) < m.seq)) {
+        let head = |chain: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(chain)).ok().map(|i| cut.heads[i].seq);
+        if floor_vector.is_some_and(|v| v.chains().any(|(c, m)| head(c).is_some_and(|h| h < m.seq))) {
             self.reruns.floor_past_cut += 1;
             return Some(Err(RootError::Damaged));
         }
@@ -3118,13 +3124,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         &self.vector
     }
 
-    /// The vector of the final cut's state kept at `k`, and whether it still holds everything held now: no change has
-    /// been reported below `k` since it was kept.
     /// The vector of the ring's keyframe at `k`, if it keeps one (tests: the floor's key is its cut's, fault 3).
     pub fn key_vector(&self, k: Frame) -> Option<&Vector> {
         self.ring.get(k).map(|key| &key.vector)
     }
 
+    /// The vector of the final cut's state kept at `k`, and whether it still holds everything held now: no change has
+    /// been reported below `k` since it was kept.
     pub fn kept_vector(&self, k: Frame) -> Option<(&Vector, bool)> {
         self.kept.get(&k).map(|s| (&s.vector, s.valid))
     }
@@ -3844,6 +3850,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Test hook: let a swap land on the floor, replacing the floor's key with the copy's state, as before fault 3's
     /// cure (glue item), so a row can make the floor's state hold an entry its cut leaves out.
+    #[doc(hidden)]
     pub fn with_swap_at_the_floor(mut self) -> Self {
         self.swap_at_floor = true;
         self
@@ -3851,6 +3858,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Test hook: the fold's mark at the floor becomes the floor key's vector, as when a fold passed the floor after
     /// a swap there (pe-app's loaded-machine row on the sliced read-out): the two vectors then agree at the floor.
+    #[doc(hidden)]
     pub fn mark_the_floor_as_its_key(&mut self) {
         let floor = self.floor_frame();
         if let Some(v) = self.ring.get(floor).map(|k| k.vector.clone()) {
