@@ -484,11 +484,19 @@ struct Applying {
     /// In verdict order: the effective entries, and those void as back-stamped.
     effective: Vec<SignedEntry>,
     back_stamped: Vec<SignedEntry>,
-    /// Per stamp, each judged entry: its place, id, and whether it is a fork (never final).
-    judged: BTreeMap<Frame, Vec<(ChainPlace, EntryRef, bool)>>,
+    /// Per stamp, each judged entry: its place, id, whether it is a fork (never final), and whether it is effective
+    /// before the membership and merge rules (final unless they void it).
+    judged: BTreeMap<Frame, Vec<(ChainPlace, EntryRef, bool, bool)>>,
     /// Per author, its entries judged (no longer pending once published).
     pending: BTreeMap<MemberKey, usize>,
+    /// The effective entries again, per stamp, each with its key in [`Node::order`]'s order (tie ranks hashed here,
+    /// once per stamp and author), so the publish puts a frame in order without hashing.
+    groups: BTreeMap<Frame, Vec<(OrderKey, SignedEntry)>>,
+    ranks: HashMap<(Frame, MemberKey), u64>,
 }
+
+/// An entry's key in a frame's order ([`Node::order`]): its tie rank, author, chain and seq.
+type OrderKey = (u64, MemberKey, pe_seams::ChainId, u64);
 
 /// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
 /// cap's span, so the bucket is unchanged at the defaults.
@@ -3327,6 +3335,8 @@ impl Node {
             back_stamped: Vec::new(),
             judged: BTreeMap::new(),
             pending: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            ranks: HashMap::new(),
         })
     }
 
@@ -3364,17 +3374,24 @@ impl Node {
                 self.max_applied_per_tick = self.max_applied_per_tick.max(self.applied_this_tick);
                 let Some(e) = self.log.get(&key, &id).cloned() else { continue };
                 let fork = v == Verdict::Void(pe_log::VoidReason::Fork);
-                a.judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork));
+                let candidate = v == Verdict::Effective;
+                a.judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork, candidate));
                 *a.pending.entry(key.author).or_default() += 1;
                 match v {
-                    Verdict::Effective => a.effective.push(e),
+                    Verdict::Effective => {
+                        let (f, author) = (e.entry.stamp, e.entry.author);
+                        let line = self.cfg.line;
+                        let rank = *a.ranks.entry((f, author)).or_insert_with(|| tie_rank(line, f, &author));
+                        a.groups.entry(f).or_default().push(((rank, author, e.entry.chain, e.entry.seq), e.clone()));
+                        a.effective.push(e)
+                    }
                     Verdict::Void(pe_log::VoidReason::BackStamped) => a.back_stamped.push(e),
                     // A fork of an included entry: the equivocation was reported when it arrived; it never applies.
                     Verdict::Void(pe_log::VoidReason::Fork) => {}
                 }
             }
             // Read out: publish the cut, all at once, in the order finalize has always used.
-            let Applying { highs, effective, back_stamped, judged, pending, .. } = a;
+            let Applying { highs, effective, back_stamped, judged, pending, groups, .. } = a;
             let old_ff = self.final_heads.at.frame;
             self.final_queue.remove(0);
             self.final_high.extend(highs);
@@ -3396,15 +3413,13 @@ impl Node {
             let (effective, mut after) = self.membership_rules(effective, &mut changes, &mut tally);
             self.tally = tally;
             let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
-            // Final entries by place: a judged entry is final iff it isn't a fork and its place is here.
-            let mut finals: HashSet<ChainPlace> = HashSet::with_capacity(effective.len());
-            finals.extend(effective.iter().map(place_of));
+            // The rules split their input between what they keep and `after`: a judged entry is final iff it was
+            // effective before them and isn't among the places they voided.
+            let voided: HashSet<ChainPlace> = after.iter().map(|(e, _)| place_of(e)).collect();
             self.final_at.reserve(effective.len());
             // Late ones (below the previous final frame): per author, and the lowest stamp.
             let mut late: Vec<(MemberKey, u64)> = Vec::new();
             let mut late_low: Option<Frame> = None;
-            // A run of entries with one stamp, appended to its frame at once (a chain's entries come in stamp order).
-            let mut run: Vec<SignedEntry> = Vec::new();
             for e in effective {
                 if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
                     pe_seams::Remove::of(&e)
@@ -3422,14 +3437,23 @@ impl Node {
                     }
                     late_low = Some(late_low.map_or(e.entry.stamp, |l| l.min(e.entry.stamp)));
                 }
-                if run.last().is_some_and(|r| r.entry.stamp != e.entry.stamp) {
-                    let f = run[0].entry.stamp;
-                    self.final_by_frame.entry(f).or_default().append(&mut run);
-                }
-                run.push(e);
             }
-            if let Some(f) = run.first().map(|r| r.entry.stamp) {
-                self.final_by_frame.entry(f).or_default().append(&mut run);
+            // Into final_by_frame, a frame at a time: a frame with no final entries yet takes its group in order (by the
+            // keys the read-out made: no hashing), and needs no ordering below; one with some is put in order below.
+            let mut in_order: HashSet<Frame> = HashSet::new();
+            for (f, mut g) in groups {
+                if !voided.is_empty() {
+                    g.retain(|(_, e)| !voided.contains(&place_of(e)));
+                }
+                if g.is_empty() {
+                    continue;
+                }
+                g.sort_by_key(|x| x.0);
+                let fv = self.final_by_frame.entry(f).or_default();
+                if fv.is_empty() {
+                    in_order.insert(f);
+                }
+                fv.extend(g.into_iter().map(|(_, e)| e));
             }
             for (a, n) in late {
                 *self.late_finals.entry(a).or_default() += n;
@@ -3495,7 +3519,8 @@ impl Node {
                     Some(set) => set.contains(id),
                     None => served.contains(id),
                 };
-                if js.iter().any(|(place, id, fork)| was_served(id) != (!fork && finals.contains(place))) {
+                if js.iter().any(|(place, id, _, candidate)| was_served(id) != (*candidate && !voided.contains(place)))
+                {
                     changed_below.insert(stamp);
                 }
                 touched.push(stamp);
@@ -3505,6 +3530,8 @@ impl Node {
             for f in touched {
                 if changed_below.contains(&f) {
                     self.rebuild_reporting(f, true);
+                } else if in_order.contains(&f) {
+                    // Put in order as it went in.
                 } else if let Some(mut fv) = self.final_by_frame.remove(&f) {
                     self.order(&mut fv);
                     self.final_by_frame.insert(f, fv);
