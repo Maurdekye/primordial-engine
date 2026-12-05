@@ -552,7 +552,7 @@ struct FoldState {
 /// (S2 v1.28) The bytes of trimmed final frames no spill covers that a node holds for its replica's note of what its
 /// import lacks ([`Node::hold_below`]), over two report periods. A joiner's replica doesn't advance while it imports,
 /// so every frame trimmed then is held at once; the pe-app refresh row measures that against this cap.
-const HELD_BELOW_BYTES: usize = 4 << 20;
+pub(crate) const HELD_BELOW_BYTES: usize = 4 << 20;
 /// The frames one slot of [`Node::held_short`] records before its overflow flag stands for the rest (the held_short
 /// bound item, @fable-reviewer's Low 1 on 57f74a198): a node nobody takes changes from drops a frame at every trim.
 const HELD_SHORT_FRAMES: usize = 1024;
@@ -691,7 +691,7 @@ pub struct Node {
     /// Per slot, whether the cap dropped a frame past [`HELD_SHORT_FRAMES`] unrecorded: while either is set,
     /// [`EntrySource::entries_held`] answers `None` for every frame, as any could be one of them.
     pub(crate) held_short_over: [bool; 2],
-    held_bytes: usize,
+    pub(crate) held_bytes: usize,
     /// The hold's byte cap: [`HELD_BELOW_BYTES`] (a row lowers it).
     pub(crate) held_cap: usize,
     /// Entries `held_below` dropped at its byte cap ([`HELD_BELOW_BYTES`]).
