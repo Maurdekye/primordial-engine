@@ -814,9 +814,20 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     so below `Cv`. While `Cv` is below T and above the lowest late entry, `replay_to` answers `NotKept` before restoring
     anything, and the ladder goes on to rung 2 (replaying from `Cv` gave the line without them). It also refuses a cut
     in that span that lacks them, where `Cv` would serve: conservative.
-  - **Park at or above the floor:** the job parks only at a grid frame at or above the live floor, which the live
-    thread sends with the present (`set_swap_floor`): a swap below the floor is stale, and with finality close to the
-    present every job parked within the window alone landed there.
+  - **Park above the floor:** the job parks only at a grid frame above the live floor, which the live thread sends with
+    the present (`set_swap_floor`), and the install refuses a T at or below it: a swap below the floor is stale, and
+    with finality close to the present every job parked within the window alone landed there. Not at the floor either
+    (glue item, fault 3, 2026-12-05; pe-app's loaded-machine dark row with every member reading cuts out 32 entries a
+    tick, reached on main in a unit row): the install writes T's key from the copy's state, which holds what the source
+    holds, my own held-over entries included, while the floor's key must stay exact for its cut, the base of every root
+    above it and of rung 1 (final sets only grow, so a cut-exact floor is a base for every later cut). A swap at the
+    floor replaced it: a later cut that still left those entries out was rooted from it, `Diverged` where the fold's
+    mark at the floor agreed with the key (the live path) and `Pending` for good where it didn't. With the present
+    waiting at the floor the job waits too; the swap comes at the first grid frame above it once the present moves on. A
+    guard covers a floor state wrong for any reason: a covered cut whose head on some chain is below the floor key's
+    vector goes to rung 2 (`Damaged`, counted in `RerunCounts::floor_past_cut`), ahead of the live-or-held choice. A cut
+    that holds a late entry and leaves out my own held-over one matches neither line, and waits as any held-over case
+    does.
   - **Scripts in the copy** (P4b) [V `logic.rs`]: the seed carries a fork of the live runner
     (`ScriptRunner::fork_runner`; pe-logic's `LogicRunner::fork`, one module library shared, its own per-frame state),
     and the job's thread gets the runner's stack (`stack_size`). A runner that can't fork gives no copy, and the job

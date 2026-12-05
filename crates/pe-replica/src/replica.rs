@@ -2163,7 +2163,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return;
         }
         job.set_present(cap);
-        job.set_swap_floor(floor);
+        job.set_swap_floor(if self.swap_at_floor { Frame(floor.0.saturating_sub(1)) } else { floor });
         // B1: the copy keeps its newest state at or below the queued follow-up's change, or, with none queued, at or
         // below the source's horizon (the arrival edge of a backlog that comes oldest first: the told row's changes
         // land at it, 406 of 407), so the swap hands over a base near the next follow-up's change. A heuristic, not an
@@ -2475,7 +2475,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     ///   entry up to T (S5, as a replay's: the next view carries them).
     pub(crate) fn install(&mut self, swap: crate::rerun::Swap<W::Saved>) -> Installed {
         let t = swap.frame;
-        if t < self.floor_frame() || t > self.frame || self.replay.is_some() {
+        // At the floor too: the install would replace the floor's cut-exact key with the copy's state (glue item,
+        // fault 3); the job parks above it.
+        let below = if self.swap_at_floor { t < self.floor_frame() } else { t <= self.floor_frame() };
+        if below || t > self.frame || self.replay.is_some() {
             return Installed::Stale;
         }
         // The stashed tail keys are the line this swap replaces, not the one a follow-up job will (@engine-architect's
@@ -2850,6 +2853,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let (at, floor) = (cut.at.frame, self.floor_frame());
         if at < floor {
             return None;
+        }
+        // Fault 3's guard (glue item): a final cut's set below the floor holds the floor cut's, so the floor's state,
+        // exact for its own cut, never passes a later cut's head on any chain. One that does (a state installed over the
+        // floor's key) roots no cut that leaves those entries out, from either line: rung 2, counted, never the live
+        // path (a wrong root) or `Pending` for good. Ahead of the live-or-held choice, so both answers are covered.
+        let floor_vector = self.ring.get(floor).map(|k| &k.vector);
+        let head = |chain: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(chain)).map_or(0, |i| cut.heads[i].seq);
+        if floor_vector.is_some_and(|v| v.chains().any(|(c, m)| head(c) < m.seq)) {
+            self.reruns.floor_past_cut += 1;
+            return Some(Err(RootError::Damaged));
         }
         // A floor whose cut holds the late entries (finalize_rerun below the swap): every later cut holds them too, so
         // every covered cut is held, from the copy's vector at that floor.
