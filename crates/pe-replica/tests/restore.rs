@@ -1322,18 +1322,20 @@ fn after_a_swap_a_cut_at_or_above_t_goes_final() {
     let mut live = live.with_reruns().with_swaps(15);
     drive(&mut live, &mut s, 160, Some(0), None);
     s.add(late.expect("held back"));
-    // The present waits at the floor until the job reaches it, so the swap's T is the floor: the ring's key there is
-    // then the installed state's, with the copy's vector, the same as the fold's (as in pe-app, whose floor runs
-    // within the swap window of the present).
+    // The present waits at the floor while the job reaches it (as in pe-app, whose floor runs within the swap window
+    // of the present). Before fault 3's cure the swap's T was then the floor, its state replacing the floor's key;
+    // now no swap lands there, and it comes at the first grid frame above the floor once the present moves on.
     let mut present = 160;
     for _ in 0..200 {
-        if live.reruns().swaps > 0 {
-            break;
-        }
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().swaps, 0, "no swap on the floor");
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
         live.advance(Frame(present), &mut s);
     }
     let t = live.rerun_floor().expect("a swap frame");
-    assert_eq!(t, live.floor_frame(), "the swap at the floor");
+    assert_eq!(t, Frame(live.floor_frame().0 + K), "the swap at the first grid frame above the floor");
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     // Finalize every cut from the floor on, one at a time, up to well past T: each is rooted and agreed.
     let mut height = 1000;
@@ -1636,6 +1638,163 @@ fn the_author_s_push_a_final_cut_left_out_is_held_over_and_applied_never_dropped
     assert!(matches!(changes.last(), Some((pe_seams::Outcome::Applied { .. }, true))), "applied last: {changes:?}");
     assert!(!changes[0].1, "the first, live, record is no correction");
     assert_eq!(live.faults(), faults);
+}
+
+/// A swap at the floor installed a state holding the author's own held-over push over the floor's key (glue item,
+/// fault 3: the returner of pe-app's loaded-machine dark row with every member reading cuts out 32 entries a tick,
+/// 2026-12-05, whose floor state held 206 of its own entries its floor's cut left out). The push at 48 is stepped on
+/// time, and the final cuts to 56 leave it out (its chain's head stays below it), so it is held over. Another
+/// author's push at 36 comes late, below the floor: a job, and with the present waiting at the floor, the swap's T was
+/// the floor, its state the copy's, which holds both. The floor's key must stay its cut's: a later cut that still
+/// leaves the push out was rooted from that key, `Diverged` where the fold's mark agreed with it (the app's row) and
+/// `Pending` for good where it didn't (this order on main). Now no swap lands on the floor; it comes once the present
+/// moves on, and a cut holding both pushes goes final at the oracle's root.
+#[test]
+fn a_swap_never_replaces_the_floor_s_key_with_a_state_its_cut_leaves_out() {
+    const OWN: u64 = 48;
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(36));
+    let late = late.expect("held back");
+    let mut live = live.with_reruns().with_swaps(15);
+    let own = s.entries[&Frame(OWN)][0].entry.clone();
+    assert_ne!(own.chain, late.entry.chain, "two authors");
+    // The sets made before the late push came, which leave the own push out: its chain stops below it.
+    let (mut before, mut ws_before, _) = small_pit(400, 16, 10_000, None, Some(36));
+    for es in ws_before.entries.values_mut() {
+        es.retain(|e| e.entry.chain != own.chain || e.entry.seq < own.seq);
+    }
+    let mut height = 0;
+    for f in (K..=56).step_by(K as usize) {
+        live.advance(Frame(f), &mut s);
+        before.advance(Frame(f), &mut ws_before);
+        height += 1;
+        let cut = cut_at(&ws_before, height, f);
+        let root = live.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(Some(root), before.grid_root(Frame(f)), "the set without the own push at {f}");
+        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    assert_eq!(live.floor_frame(), Frame(56));
+    let floor_set = vector_below(&ws_before, 56);
+    assert_eq!(live.key_vector(Frame(56)), Some(&floor_set), "the floor's key is its cut's");
+    s.add(late);
+    // The present waits at the floor while the job reaches it.
+    for _ in 0..200 {
+        live.advance(Frame(56), &mut s);
+    }
+    assert_eq!(live.key_vector(Frame(56)), Some(&floor_set), "the floor's key is still its cut's: {:?}", live.reruns());
+    // The present moves on: the swap lands above the floor, and a cut holding both pushes goes final.
+    let mut present = 56;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("the swap");
+    assert!(t > Frame(56), "above the floor: T {t:?}");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    let g = t.0 + K;
+    while present < g + 2 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    oracle.advance(Frame(present), &mut all);
+    let cut = cut_at(&s, height + 1, g);
+    let fc = FinalCut { cut, root: oracle.grid_root(Frame(g)).expect("the oracle's"), voters: vec![] };
+    let mut verdict = live.finalize(&fc, &mut s);
+    for _ in 0..100 {
+        if verdict != Finalized::NotReady {
+            break;
+        }
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        verdict = live.finalize(&fc, &mut s);
+    }
+    assert_eq!(verdict, Finalized::Agreed, "the cut at {g} holding both pushes, at the oracle's root");
+}
+
+/// Fault 3's guard (glue item): a floor state made wrong by hand, as the swap on the floor made it before the cure
+/// ([`ReplicaImpl::with_swap_at_the_floor`]), in the row's order. A later cut that leaves the held-over push out has its
+/// head below the floor's vector on that chain: it goes to rung 2, `Damaged` and counted, whichever answer the
+/// live-or-held choice would have given. With `marked`, as in the loaded-machine row, a second late push (at 30, below
+/// the floor) re-runs and swaps in above the cut, and the fold's mark at the floor agrees with the floor's key: the cut
+/// takes the live path from that key (a wrong root, `Diverged`). Without, it doesn't (`Pending` for good).
+fn floor_past_the_cut(marked: bool) {
+    const OWN: u64 = 48;
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(36));
+    let late = late.expect("held back");
+    let second = marked.then(|| {
+        let at = s.entries.get_mut(&Frame(30)).expect("a push at 30");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(30));
+        }
+        e
+    });
+    let mut live = live.with_reruns().with_swaps(15).with_swap_at_the_floor();
+    let own = s.entries[&Frame(OWN)][0].entry.clone();
+    let (_, mut ws, _) = small_pit(400, 16, 10_000, None, None);
+    for es in ws.entries.values_mut() {
+        es.retain(|e| e.entry.chain != own.chain || e.entry.seq < own.seq);
+    }
+    let (mut before, mut ws_before, _) = small_pit(400, 16, 10_000, None, Some(36));
+    for es in ws_before.entries.values_mut() {
+        es.retain(|e| e.entry.chain != own.chain || e.entry.seq < own.seq);
+    }
+    let mut height = 0;
+    for f in (K..=56).step_by(K as usize) {
+        live.advance(Frame(f), &mut s);
+        before.advance(Frame(f), &mut ws_before);
+        height += 1;
+        let cut = cut_at(&ws_before, height, f);
+        let root = live.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    s.add(late);
+    for _ in 0..200 {
+        if live.reruns().swaps > 0 {
+            break;
+        }
+        live.advance(Frame(56), &mut s);
+    }
+    assert_eq!(live.rerun_floor(), Some(Frame(56)), "the swap on the floor (the hook)");
+    let mut present = 56;
+    if let Some(e) = second {
+        while present < 100 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        s.add(e);
+        while live.reruns().swaps < 2 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let t2 = live.rerun_floor().expect("the second swap");
+        assert!(t2 > Frame(64), "the second swap above the cut: {t2:?}");
+        live.mark_the_floor_as_its_key();
+    }
+    present = present.max(66);
+    live.advance(Frame(present), &mut s);
+    let cut = cut_at(&ws, height + 1, 64);
+    let fc = FinalCut { cut, root: Hash([7; 32]), voters: vec![] };
+    let mut verdict = live.finalize(&fc, &mut s);
+    for _ in 0..20 {
+        if verdict != Finalized::NotReady {
+            break;
+        }
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        verdict = live.finalize(&fc, &mut s);
+    }
+    assert_eq!(verdict, Finalized::Damaged, "to rung 2, never a root from a wrong floor");
+    assert!(live.reruns().floor_past_cut > 0, "counted: {:?}", live.reruns());
+}
+
+#[test]
+fn a_floor_state_past_a_later_cut_s_head_sends_it_to_rung_2_not_a_wait() {
+    floor_past_the_cut(false);
+}
+
+#[test]
+fn a_floor_state_past_a_later_cut_s_head_sends_it_to_rung_2_not_a_wrong_root() {
+    floor_past_the_cut(true);
 }
 
 /// P4 item 0: a held-over push that S3 then voids reads `Dropped` with S3's reason, at the next final cut, and no

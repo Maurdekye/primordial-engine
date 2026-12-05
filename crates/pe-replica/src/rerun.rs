@@ -544,6 +544,9 @@ pub struct RerunCounts {
     /// C(1): finalizes held back because a cut (below T or at or above it) was rooted by a running job's copy no swap
     /// had handed over, waiting for its swap.
     pub final_waits: u64,
+    /// Covered cuts whose head on some chain is below the floor's vector there: the floor's state holds an entry the
+    /// cut leaves out, so no line here roots it, and it goes to rung 2 (`Damaged`; glue item, fault 3's guard).
+    pub floor_past_cut: u64,
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).

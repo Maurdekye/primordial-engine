@@ -1429,6 +1429,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     rerun_wanted: BTreeSet<CutRef>,
     /// P4: how a replica installs a job's swap (set by [`Self::with_swaps`]), and the swap window in frames.
     rerun_install: Option<InstallSwap<W>>,
+    /// Test hook ([`Self::with_swap_at_the_floor`]): a swap may land on the floor again, as before fault 3's cure, so
+    /// the guard's rows can make the floor's state wrong.
+    swap_at_floor: bool,
     swap_within: Option<u64>,
     /// The frame of the last swap and my root there, while the floor is below it: no on-loop rollback goes below it,
     /// and votes at or above it re-step from its held state (P4).
@@ -1812,6 +1815,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stranded_alone: BTreeSet::new(),
             rerun_wanted: BTreeSet::new(),
             rerun_install: None,
+            swap_at_floor: false,
             swap_within: None,
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
@@ -3103,6 +3107,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The vector of the final cut's state kept at `k`, and whether it still holds everything held now: no change has
     /// been reported below `k` since it was kept.
+    /// The vector of the ring's keyframe at `k`, if it keeps one (tests: the floor's key is its cut's, fault 3).
+    pub fn key_vector(&self, k: Frame) -> Option<&Vector> {
+        self.ring.get(k).map(|key| &key.vector)
+    }
+
     pub fn kept_vector(&self, k: Frame) -> Option<(&Vector, bool)> {
         self.kept.get(&k).map(|s| (&s.vector, s.valid))
     }
@@ -3818,6 +3827,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_install = Some(install_swap::<W>);
         self.swap_within = Some(within);
         self
+    }
+
+    /// Test hook: let a swap land on the floor, replacing the floor's key with the copy's state, as before fault 3's
+    /// cure (glue item), so a row can make the floor's state hold an entry its cut leaves out.
+    pub fn with_swap_at_the_floor(mut self) -> Self {
+        self.swap_at_floor = true;
+        self
+    }
+
+    /// Test hook: the fold's mark at the floor becomes the floor key's vector, as when a fold passed the floor after
+    /// a swap there (pe-app's loaded-machine row on the sliced read-out): the two vectors then agree at the floor.
+    pub fn mark_the_floor_as_its_key(&mut self) {
+        let floor = self.floor_frame();
+        if let Some(v) = self.ring.get(floor).map(|k| k.vector.clone()) {
+            self.fold_marks.insert(floor, v);
+        }
     }
 
     /// [`Self::with_swaps`], each swap's root changed before it is installed: C3 refuses every one (its test).
