@@ -3177,12 +3177,24 @@ impl Node {
     }
 
     fn order(&self, v: &mut [SignedEntry]) {
+        if v.len() < 2 {
+            return;
+        }
         let line = self.cfg.line;
-        // tie_rank depends on the stamp and the author alone: one hash per pair, not per entry.
-        let mut ranks: HashMap<(Frame, MemberKey), u64> = HashMap::new();
+        // tie_rank depends on the stamp and the author alone: one hash per pair, not per entry. A frame holds a few
+        // authors, so the pairs seen sit in a short list (no map built per call: a long return's publish orders
+        // thousands of frames).
+        let mut ranks: Vec<((Frame, MemberKey), u64)> = Vec::new();
         v.sort_by_cached_key(|e| {
             let (f, a) = (e.entry.stamp, e.entry.author);
-            let r = *ranks.entry((f, a)).or_insert_with(|| tie_rank(line, f, &a));
+            let r = match ranks.iter().find(|(k, _)| *k == (f, a)) {
+                Some((_, r)) => *r,
+                None => {
+                    let r = tie_rank(line, f, &a);
+                    ranks.push(((f, a), r));
+                    r
+                }
+            };
             (r, a, e.entry.chain, e.entry.seq)
         });
     }
@@ -3385,7 +3397,14 @@ impl Node {
             self.tally = tally;
             let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
             // Final entries by place: a judged entry is final iff it isn't a fork and its place is here.
-            let finals: HashSet<ChainPlace> = effective.iter().map(place_of).collect();
+            let mut finals: HashSet<ChainPlace> = HashSet::with_capacity(effective.len());
+            finals.extend(effective.iter().map(place_of));
+            self.final_at.reserve(effective.len());
+            // Late ones (below the previous final frame): per author, and the lowest stamp.
+            let mut late: Vec<(MemberKey, u64)> = Vec::new();
+            let mut late_low: Option<Frame> = None;
+            // A run of entries with one stamp, appended to its frame at once (a chain's entries come in stamp order).
+            let mut run: Vec<SignedEntry> = Vec::new();
             for e in effective {
                 if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
                     pe_seams::Remove::of(&e)
@@ -3397,11 +3416,27 @@ impl Node {
                 self.final_bytes += e.entry.payload.len() + 200;
                 self.final_at.insert(place_of(&e), at.height);
                 if e.entry.stamp < old_ff {
-                    *self.late_finals.entry(e.entry.author).or_default() += 1;
-                    let row = self.late_low.entry(at.height).or_insert((at.frame, e.entry.stamp));
-                    row.1 = row.1.min(e.entry.stamp);
+                    match late.iter_mut().find(|(a, _)| *a == e.entry.author) {
+                        Some((_, n)) => *n += 1,
+                        None => late.push((e.entry.author, 1)),
+                    }
+                    late_low = Some(late_low.map_or(e.entry.stamp, |l| l.min(e.entry.stamp)));
                 }
-                self.final_by_frame.entry(e.entry.stamp).or_default().push(e);
+                if run.last().is_some_and(|r| r.entry.stamp != e.entry.stamp) {
+                    let f = run[0].entry.stamp;
+                    self.final_by_frame.entry(f).or_default().append(&mut run);
+                }
+                run.push(e);
+            }
+            if let Some(f) = run.first().map(|r| r.entry.stamp) {
+                self.final_by_frame.entry(f).or_default().append(&mut run);
+            }
+            for (a, n) in late {
+                *self.late_finals.entry(a).or_default() += n;
+            }
+            if let Some(low) = late_low {
+                let row = self.late_low.entry(at.height).or_insert((at.frame, low));
+                row.1 = row.1.min(low);
             }
             for (e, reason) in after {
                 if reason == pe_seams::agree::VoidReason::LastMember && e.entry.author == self.me {
@@ -3434,12 +3469,18 @@ impl Node {
             // keeps: nothing is hashed here.
             let mut changed_below: HashSet<Frame> = HashSet::new();
             for (stamp, js) in judged {
-                let mut served: HashSet<EntryRef> = HashSet::new();
+                // A stamp's judged entries are usually a handful: a short scan, no set built per stamp (a set past 16,
+                // so a burst at one stamp stays linear).
+                let mut served: Vec<EntryRef> = Vec::new();
                 if let Some(v) = self.predicted.get_mut(&stamp) {
-                    let ids: HashSet<EntryRef> = js.iter().map(|j| j.1).collect();
+                    let big: Option<HashSet<EntryRef>> = (js.len() > 16).then(|| js.iter().map(|j| j.1).collect());
+                    let judged_id = |id: &EntryRef| match &big {
+                        Some(set) => set.contains(id),
+                        None => js.iter().any(|j| j.1 == *id),
+                    };
                     v.retain(|(id, _)| {
-                        if ids.contains(id) {
-                            served.insert(*id);
+                        if judged_id(id) {
+                            served.push(*id);
                             return false;
                         }
                         true
@@ -3448,7 +3489,13 @@ impl Node {
                         self.predicted.remove(&stamp);
                     }
                 }
-                if js.iter().any(|(place, id, fork)| served.contains(id) != (!fork && finals.contains(place))) {
+                let served_set: Option<HashSet<EntryRef>> =
+                    (served.len() > 16).then(|| served.iter().copied().collect());
+                let was_served = |id: &EntryRef| match &served_set {
+                    Some(set) => set.contains(id),
+                    None => served.contains(id),
+                };
+                if js.iter().any(|(place, id, fork)| was_served(id) != (!fork && finals.contains(place))) {
                     changed_below.insert(stamp);
                 }
                 touched.push(stamp);
