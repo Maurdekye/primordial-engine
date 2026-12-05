@@ -672,7 +672,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     is below `kept_from`: its check of the frames there and `entries_for` read the log on disk too, and how far the log
     was checked is remembered, so a returner's every call doesn't read it again. A frame the log no longer answers (it
     shed its oldest segment past its byte cap, or broke) lowers that mark and is `Damaged` (rung 2 is due), never a
-    wait (@neon-reviewer, H2). Replays and covered roots read `entries_for_cut`, which pe-agree serves from the log
+    wait (@neon-reviewer, H2), on the one-call path and across calls (5.3a) alike. It is a fault of the live history,
+    counted once per frame in the live count even when a re-step off it meets the gap, not in the scratch's
+    (@neon-reviewer's Low on C). Replays and covered roots read `entries_for_cut`, which pe-agree serves from the log
     already.
     Since the tail is held at the absent member's horizon, the on-time members keep the state at their tail for the
     whole absence (exempt from the caps, P2 above) and re-run it from there.
@@ -1155,7 +1157,10 @@ late member's votes keep their pace (@fable-reviewer's shape, @coordinator-opus'
   resumes from it (5.3); its root waits for its own cut's vote, never finalize's, while the lineage and epoch it was
   taken in stand. The work is dropped on a lineage change (an import, a swap, and every floor move, so a vote's work in
   progress ends when a cut goes final), an epoch change, a replay, a base that moved under its walk, a final cut's work
-  taking its place, an error, or when no root has been asked for two ticks. `RerunStatus`'s `root_*` fields count
+  taking its place, an error, or when no root has been asked for two ticks. While a replay runs, no work begins: the
+  root answers `Pending` until the replay ends, since the replay rewrites the live history the walk compares with (work
+  begun then was dropped by the next `advance` and begun again by the next call, on every tick of the replay;
+  @fable-reviewer's Low on C). `RerunStatus`'s `root_*` fields count
   slices, frames, the longest slice and the longest walk, drops (those in the walk, the frames of re-step the others
   lost, and each by its reason, S2 v1.26) and carries (S2 v1.25).
 - **The walk's floor.** A call's walk reads for its allowance's time and at least 16 frames per frame of allowance, so
