@@ -380,6 +380,9 @@ pub struct SimStats {
     pub edits_refused: u64,
     pub votes: u64,
     pub finalized: u64,
+    /// Final cuts the driver skipped below this replica's last import (S2 v1.27, glue item, fault 2): no history of
+    /// this machine's there to compare, so no verdict, as for a height `final_cut()` jumps over.
+    pub finals_skipped: u64,
     /// This member's `Leave` submissions agreement refused (app.md 4): each is tried again at the next tick.
     pub leave_refused: u64,
     /// Stamp-ahead's lead at the latest tick, in frames (app.md 3.2).
@@ -3163,6 +3166,7 @@ impl Sim {
         self.budget.called(frames, (p.0 + 1).saturating_sub(self.replica.frame().0));
         self.stats.votes += report.votes.len() as u64;
         self.stats.finalized += report.finalized.len() as u64;
+        self.stats.finals_skipped += report.skipped.len() as u64;
         if let Some(api) = &self.api {
             // A swap's corrections reach below the frame it rolled back to (P6): pe-api's kept snapshots go from there.
             let back = report.advance.rolled_back_to.into_iter().chain(report.advance.corrected_from).min();

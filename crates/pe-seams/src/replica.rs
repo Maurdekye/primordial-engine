@@ -1141,6 +1141,12 @@ pub struct RerunStatus {
     pub root_dropped_frames: u64,
     /// (S2 v1.26) The drops by reason, which add up to `root_dropped` (@fable-reviewer: each drop names itself).
     pub root_drops: RootDrops,
+    /// (S2 v1.27) The frame of my last import while my floor is still below it: the cut a rung-2 repair, a join or a
+    /// refresh imported at, until a final cut at or above it is finalized. Not about re-runs: it mirrors the value the
+    /// replica's `Damaged` answer below an import tests ("below my last import there is no history of mine"), so a
+    /// driver skips a final cut below it, as a height `final_cut()` jumps over (glue item, fault 2). `None` with no
+    /// such import, and in every implementation without imports.
+    pub below_import: Option<Frame>,
 }
 
 /// (S2 v1.26) Why roots' works were dropped ([`RerunStatus::root_drops`]).

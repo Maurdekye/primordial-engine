@@ -1555,7 +1555,13 @@ ruling 3). The calls, and what the replica does behind each:
   last import): rung 2 is due. A cut may cover void entries that `entries_at` leaves out, so the replica never answers
   "missing entries"; that rule is S3's (@coordinator-opus).
 - **`finalize(&FinalCut, source)`** moves `Cv` and the floor (6.1); it may be called again for the same cut after a
-  repair.
+  repair. A final cut below my last import, while my floor is still below the import, has no history of mine to
+  compare, and `finalize` answers `Damaged` there. `RerunStatus::below_import` (S2 v1.27) names that import's frame, the
+  value the answer tests, so the driver skips such a cut instead, as a height `final_cut()` jumps over: never passed,
+  no verdict, counted in `DriveReport::skipped` (glue item, fault 2). It happens when the import is at a cut not final
+  yet: a split repair, or a joiner's refresh, after which a lower cut goes final alone (a read-out that publishes one
+  commit's cuts a tick apart; at n = 2, two-chain finality [I]). What I imported is compared at the first final cut at
+  or above it.
 - **`replay_to(&cut, source)`** is rung 1 (6.1).
 - **`tree(&root)`** gives pe-world's tree calls on a held root: `node`, `export`, `object_hashes` and `verify`
   (ruling 1), over S2's paths by nibble prefix, with `Node::hash` the one hash definition. The roots held are the

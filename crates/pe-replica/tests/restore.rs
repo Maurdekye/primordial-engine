@@ -6156,12 +6156,14 @@ fn final_below_my_import(alone: u64) {
     let import = full_import(&mut oracle, &mut all, &c20);
     let r20 = import.target_root;
     assert!(live.import_at_cut(&GroupSel::Domain, import, &mut s).is_ok(), "the import at h20");
+    // The seam names the import while the floor is below it: the value my root's `Damaged` there tests.
+    assert_eq!(live.rerun_status().below_import, Some(Frame(160)), "the import named at the seam");
     let c19 = cut_at(&s, 19, 152);
     let r19 = oracle.grid_root(Frame(152)).expect("the reference's root at h19");
     let mut driver = pe_replica::Driver::new();
     let mut seam = Seam { s: &mut s, fc: Some(FinalCut { cut: c19, root: r19, voters: vec![] }) };
     let mut present = 170;
-    for _ in 0..alone {
+    for tick in 0..alone {
         present += 2;
         let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
         assert!(
@@ -6169,11 +6171,55 @@ fn final_below_my_import(alone: u64) {
             "h19, below my last import, isn't passed to finalize: {:?}",
             r.finalized
         );
+        // Named once, on the tick it first is the final cut, as a skip (never a verdict).
+        let want = if tick == 0 { vec![CutRef { line: LINE, height: 19, frame: Frame(152) }] } else { vec![] };
+        assert_eq!(r.skipped, want, "h19 skipped once");
+        assert_eq!(r.passed, None, "nothing passed while h19 is the final cut");
     }
     seam.fc = Some(FinalCut { cut: c20.clone(), root: r20, voters: vec![] });
     present += 2;
     let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
     assert_eq!(r.finalized, vec![(c20.at, Finalized::Agreed)], "h20 goes final from the imported state");
+    assert!(r.skipped.is_empty(), "h20 isn't skipped: {:?}", r.skipped);
+    assert_eq!(live.rerun_status().below_import, None, "the floor reached the import");
+}
+
+/// [`final_below_my_import`]'s waiting variant (@fable-reviewer): h19 was passed and answered `NotReady` (the live line
+/// not there yet), so the driver keeps it waiting; then my replica imports at h20 and h21 goes final. h19, below the
+/// import, is dropped from waiting in the same tick (named as skipped, never passed again), and h21 is passed and goes
+/// final `Agreed` from the imported state.
+#[test]
+fn a_waiting_final_cut_below_a_later_import_is_dropped_and_the_newer_one_passed_in_the_same_tick() {
+    let (mut live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
+    drive(&mut live, &mut s, 56, Some(0), None);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(190), &mut all);
+    let c19 = cut_at(&s, 19, 152);
+    let r19 = oracle.grid_root(Frame(152)).expect("the reference's root at h19");
+    let mut driver = pe_replica::Driver::new();
+    // The live line at 100: h19 (frame 152) is not ready, and waits.
+    let mut seam = Seam { s: &mut s, fc: Some(FinalCut { cut: c19.clone(), root: r19, voters: vec![] }) };
+    let r = driver.drive(&mut live, &mut seam, Frame(100), pe_seams::SelfTest::NotRun);
+    assert_eq!(r.finalized, vec![(c19.at, Finalized::NotReady)], "h19 not ready yet");
+    // The import at h20 (frame 160), then h21 (frame 168) final.
+    let c20 = cut_at(seam.s, 20, 160);
+    let import = full_import(&mut oracle, &mut all, &c20);
+    assert!(live.import_at_cut(&GroupSel::Domain, import, seam.s).is_ok(), "the import at h20");
+    let c21 = cut_at(seam.s, 21, 168);
+    let r21 = oracle.grid_root(Frame(168)).expect("the reference's root at h21");
+    seam.fc = Some(FinalCut { cut: c21.clone(), root: r21, voters: vec![] });
+    let mut present = 170;
+    let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
+    assert_eq!(r.skipped, vec![c19.at], "the waiting h19 dropped as skipped");
+    assert!(r.finalized.iter().all(|(c, _)| c.height != 19), "h19 never passed again: {:?}", r.finalized);
+    let mut verdict = r.finalized.iter().find(|(c, _)| c.height == 21).map(|(_, f)| *f);
+    while verdict == Some(Finalized::NotReady) && present < 400 {
+        present += 2;
+        let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
+        assert!(r.skipped.is_empty() && r.finalized.iter().all(|(c, _)| c.height == 21), "{r:?}");
+        verdict = r.finalized.first().map(|(_, f)| *f);
+    }
+    assert_eq!(verdict, Some(Finalized::Agreed), "h21 goes final from the imported state");
 }
 
 /// [`final_below_my_import`] in a sliced read-out's order: one commit's h19 a tick before its h20 (the split repair's

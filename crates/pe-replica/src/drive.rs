@@ -15,7 +15,9 @@
 //! 3. **votes:** each cut S3 wants a root for gets `root_at_cut`, then `vote` with the caller's self-test verdict.
 //!    A cut is voted on once; a revote after a repair is pe-diverge's, through the caller. A cut at or past a hold
 //!    waits, unasked, until the hold is released;
-//! 4. **finalizes:** when S3's final cut changed, or was not ready last time, it goes to `finalize`;
+//! 4. **finalizes:** when S3's final cut changed, or was not ready last time, it goes to `finalize`; one below the
+//!    replica's last import ([`pe_seams::RerunStatus::below_import`], S2 v1.27) is skipped instead, as a height
+//!    `final_cut()` jumps over: below the import no history of the replica's is left to compare (glue item, fault 2);
 //! 5. **signs** (M2 F1): the replica's next frame signature due ([`Replica::sig_points_due`]) goes to S3's
 //!    `sign_frame`, at most [`SIGNS_PER_SECOND`] a second at the rate in force ([`Driver::set_rate`]), so a member
 //!    catching up never outruns the receivers' signature budget (@fable-reviewer's F1b Low and F1c M1).
@@ -59,6 +61,9 @@ pub struct DriveReport {
     pub passed: Option<FinalCut>,
     /// (M2 F1) The frame signature passed to `sign_frame`, if one was due.
     pub signed: Option<SigPoint>,
+    /// Final cuts skipped, never passed to `finalize`: below the replica's last import (S2 v1.27, glue item, fault 2),
+    /// each named once. Like a height `final_cut()` jumps over, it gets no verdict.
+    pub skipped: Vec<CutRef>,
 }
 
 /// The loop's memory between ticks.
@@ -137,11 +142,32 @@ impl Driver {
         // driver last passed (`root_working`), that cut is passed again, though S3's final cut has moved on, so its
         // verdict, agreed or diverged, comes out here for `on_final` and the cut log, in order, before the newer cut
         // is asked. A far-behind member steps through the final cuts its work reaches, not a moving target.
-        let newest = agree.final_cut().cloned();
-        let target = match (self.waiting.take(), newest) {
-            (Some(w), Some(n))
-                if w.cut.at.height < n.cut.at.height && replica.rerun_status().root_working == Some(w.cut.at.frame) =>
-            {
+        //
+        // Fault 2 (glue item): a final cut below the replica's last import has no history of the replica's to compare
+        // (its `finalize` answers `Damaged` there), so it is skipped, as a height `final_cut()` jumps over: never passed,
+        // never waiting again, no verdict. What was imported is compared at the first final cut at or above it. Each
+        // candidate is tested before the target is chosen, so a skipped waiting cut costs no tick (@fable-reviewer).
+        let status = replica.rerun_status();
+        let below = |fc: &FinalCut| status.below_import.is_some_and(|b| fc.cut.at.frame < b);
+        let waiting = self.waiting.take();
+        if let Some(w) = waiting.as_ref().filter(|w| below(w)) {
+            report.skipped.push(w.cut.at);
+        }
+        let waiting = waiting.filter(|w| !below(w));
+        let newest = match agree.final_cut().cloned() {
+            Some(n) if below(&n) => {
+                if self.finalized != Some(n.cut.at) && !report.skipped.contains(&n.cut.at) {
+                    report.skipped.push(n.cut.at);
+                }
+                self.finalized = Some(n.cut.at);
+                let height = n.cut.at.height;
+                self.voted.retain(|c| c.height > height);
+                None
+            }
+            n => n,
+        };
+        let target = match (waiting, newest) {
+            (Some(w), Some(n)) if w.cut.at.height < n.cut.at.height && status.root_working == Some(w.cut.at.frame) => {
                 Some(w)
             }
             (_, n) => n,
