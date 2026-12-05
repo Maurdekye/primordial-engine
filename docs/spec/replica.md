@@ -668,9 +668,12 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     entries through one helper, `entries_kept`: the source's memory (`entries_at`), else its entry log on disk
     (`entries_spilled`, S2 v1.15), each such frame counted (`RerunStatus::spill_reads`, S2 v1.24). A frame kept in
     neither is the asker's failure, never an empty frame: the fold starts over, the feed fails the job, and the change
-    is lost as before. The other readers can't be asked below `kept_from`: the live root (`my_root`) and a late pose's
-    preview read from the floor up, and the floor is trimmed only by the time cap for a replica far behind, which goes
-    to rung 2 by design; replays and covered roots read `entries_for_cut`, which pe-agree serves from the log already.
+    is lost as before. The live root (`my_root`) reads from the floor up, which for a member back from a long absence
+    is below `kept_from`: its check of the frames there and `entries_for` read the log on disk too, and how far the log
+    was checked is remembered, so a returner's every call doesn't read it again. A frame the log no longer answers (it
+    shed its oldest segment past its byte cap, or broke) lowers that mark and is `Damaged` (rung 2 is due), never a
+    wait (@neon-reviewer, H2). Replays and covered roots read `entries_for_cut`, which pe-agree serves from the log
+    already.
     Since the tail is held at the absent member's horizon, the on-time members keep the state at their tail for the
     whole absence (exempt from the caps, P2 above) and re-run it from there.
     [V, main c1f16fe54 before this, 4 ms a frame, 3 members, member 2 dark 3-303 s] every fold below `kept_from`

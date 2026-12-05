@@ -2877,7 +2877,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 // cut's vote asked that whole fold: for a returner far behind, ~10k frames read from S3's entry log on
                 // disk every 6th frame, 0.6-1.6 s a tick (@shader-lang's counter run, 2026-12-04).
                 let held_base = held.base();
-                let v = match self.fold_on(cut, t, source) {
+                let v = match self.fold_on(cut, t, held_base, source) {
                     Some(Ok(v)) => v,
                     Some(Err(e)) => return Some(Err(e)),
                     None => {
@@ -3143,18 +3143,34 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// exactly when every entry this cut adds to it is stamped at or above that frame: the frames between show each
     /// such entry, counted, and nothing of the last cut's own. Otherwise (an entry the newer cut adds stamped lower,
     /// which stamps-alone allows) the whole fold runs, as before.
-    fn fold_on(&mut self, cut: &Cut, t: Option<Frame>, source: &dyn EntrySource) -> Option<Result<Vector, RootError>> {
+    ///
+    /// The last cut's set is this one's below only if each chain's prefix is the same entries, not only as long
+    /// (@neon-reviewer's pre-landing review, H1): an equivocating author can sign two entries at one seq, and two
+    /// proposals can name one each. So the vectors share the held state's base, a head at the same seq names the same
+    /// entry, and a chain this cut extends links its first added entry to the last cut's head (by the hash chain, the
+    /// whole prefix is then the same). Otherwise the whole fold runs.
+    fn fold_on(
+        &mut self,
+        cut: &Cut,
+        t: Option<Frame>,
+        held_base: Option<Hash>,
+        source: &dyn EntrySource,
+    ) -> Option<Result<Vector, RootError>> {
         let head = |c: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| cut.heads[i].seq);
+        let named = |c: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(c)).ok().map(|i| cut.heads[i].entry);
         let (last, v) = self.fold_last.as_ref()?;
         let from = last.at.frame;
         let usable = from <= cut.at.frame
             && self.cut_vectors.get(&last.at) == Some(v)
+            && v.base() == held_base
             && last.heads.iter().all(|h| h.seq <= head(&h.chain))
+            && last.heads.iter().all(|h| head(&h.chain) > h.seq || named(&h.chain) == Some(h.entry))
             && t.is_none_or(|t| t >= from || self.cut_vectors_t.contains_key(&last.at));
         if !usable {
             return None;
         }
         let old = |c: &ChainId| last.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| last.heads[i].seq);
+        let old_entry = |c: &ChainId| last.heads.binary_search_by(|h| h.chain.cmp(c)).ok().map(|i| last.heads[i].entry);
         let mut v = v.clone();
         let mut fresh: BTreeMap<ChainId, u64> = BTreeMap::new();
         let mut vt = t.filter(|&t| t < from).and_then(|_| self.cut_vectors_t.get(&last.at).cloned());
@@ -3164,7 +3180,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             let Some(es) = source.entries_for_cut(cut, g) else { return Some(Err(RootError::Damaged)) };
             for e in &es {
-                if e.entry.seq <= old(&e.entry.chain) {
+                let c = &e.entry.chain;
+                if e.entry.seq <= old(c) {
+                    return None;
+                }
+                // The first entry this cut adds to a chain the last cut held links to that cut's head.
+                if e.entry.seq == old(c) + 1 && old(c) > 0 && e.entry.prev != old_entry(c) {
                     return None;
                 }
                 *fresh.entry(e.entry.chain).or_default() += 1;
@@ -6238,6 +6259,27 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if !resume {
             self.root_final_asked = Some(self.root_ticks);
         }
+        // Stale first (@neon-reviewer's pre-landing review, M3): a floor move, an import or a replay since the last
+        // advance makes the work in progress, and a carried root, another history's. Neither is carried nor served.
+        if self.root_done.is_some_and(|d| d.lineage != self.lineage || d.epoch != self.epoch) {
+            self.root_done = None;
+        }
+        let stale = self.root_work.as_ref().and_then(|w| {
+            if w.lineage != self.lineage {
+                Some(RootDrop::Lineage)
+            } else if w.epoch != self.epoch {
+                Some(RootDrop::Epoch)
+            } else if self.replay.is_some() {
+                Some(RootDrop::Replay)
+            } else if w.plan.is_none() && w.base != self.base_frame() {
+                Some(RootDrop::BaseMoved)
+            } else {
+                None
+            }
+        });
+        if let Some(why) = stale {
+            self.drop_root_work(why);
+        }
         if let Some(w) = &self.root_work
             && (w.cut.at != cut.at || (w.resume && !resume))
         {
@@ -6267,28 +6309,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.drop_root_work(RootDrop::Displaced);
         }
         self.root_any_asked = self.root_ticks;
-        // A carried vote's root: for its own cut's vote only, and only in the lineage and epoch it was taken in
-        // (@fable-reviewer's review 1, finding 3).
-        if self.root_done.is_some_and(|d| d.lineage != self.lineage || d.epoch != self.epoch) {
-            self.root_done = None;
-        }
+        // A carried vote's root: for its own cut's vote only (@fable-reviewer's review 1, finding 3); a stale one went
+        // above.
         if resume && let Some(done) = self.root_done.filter(|d| d.cut == cut.at) {
             self.root_done = None;
             return Ok(done.root);
-        }
-        let stale = self.root_work.as_ref().and_then(|w| {
-            if w.lineage != self.lineage {
-                Some(RootDrop::Lineage)
-            } else if w.epoch != self.epoch {
-                Some(RootDrop::Epoch)
-            } else if w.plan.is_none() && w.base != self.base_frame() {
-                Some(RootDrop::BaseMoved)
-            } else {
-                None
-            }
-        });
-        if let Some(why) = stale {
-            self.drop_root_work(why);
         }
         let mut work = match self.root_work.take() {
             Some(w) => w,
@@ -6373,6 +6398,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
                 if digesting || work.difference.is_none() {
                     match source.entries_for_cut(&work.cut, g) {
+                        // A spilled frame the log no longer has: no root here will come, rung 2 is due.
+                        None if self.spill_lost(g, source) => return Err(RootError::Damaged),
                         // A frame no longer kept counts as different, and no digest passes it.
                         None => {
                             work.difference.get_or_insert(g);
@@ -6580,6 +6607,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(w) = self.root_work.take() {
             self.count_root_drop(&w, why);
         }
+    }
+
+    /// C: a frame below S3's memory cap that its entry log on disk doesn't answer (any more: the log shed its oldest
+    /// segment past its byte cap, or broke). The mark of how far the log was checked comes down to it, so the next
+    /// check reads it again, and the fault is counted once per frame, as `my_root`'s check counts one
+    /// (@neon-reviewer's pre-landing review, H2). False for a frame in memory, or one the log has.
+    fn spill_lost(&mut self, f: Frame, source: &dyn EntrySource) -> bool {
+        if f >= source.kept_from() || source.entries_spilled(f).is_some() {
+            return false;
+        }
+        self.spill_checked_to = self.spill_checked_to.min(f);
+        if self.unkept_met != Some(f) {
+            self.faults += 1;
+            self.unkept_met = Some(f);
+        }
+        true
     }
 
     /// C: the live history changed from `c` (a roll-back to it), so what a root's work read of the live history there
@@ -6915,7 +6958,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut root = None;
         let mut clock: Option<std::time::Instant> = None;
         while self.frame < until {
-            let entries = source.entries_for_cut(cut, self.frame).ok_or(RootError::NotKept)?;
+            let Some(entries) = source.entries_for_cut(cut, self.frame) else {
+                // A spilled frame the log no longer has: no root here will come, rung 2 is due.
+                return Err(if self.spill_lost(self.frame, source) { RootError::Damaged } else { RootError::NotKept });
+            };
             let before = self.frame;
             root = self.step(&entries.iter().collect::<Vec<_>>(), false);
             // Refused: a world with scripts and no runner (crate::logic), so this replica cannot compute the root.
@@ -8292,6 +8338,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let gone = std::mem::replace(&mut self.checks, kept);
         self.interactions.unjudged += gone.values().map(|c| c.len() as u64).sum::<u64>();
         self.imported = Some((cut.at, root));
+        // What was checked of the entry log on disk was for the replaced history's floor (H2).
+        self.spill_checked_to = Frame(0);
         // Row B: what this import holds, by chain; the entries it lacked before are held now if the cut includes them.
         self.import_at = Some(cut.at.frame);
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
