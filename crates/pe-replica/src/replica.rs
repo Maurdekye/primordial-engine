@@ -499,6 +499,9 @@ impl EntrySource for SetSource<'_> {
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.0.entries_spilled(frame)
     }
+    fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.0.entries_held(frame)
+    }
     fn held_from(&self) -> Option<Frame> {
         self.0.held_from()
     }
@@ -3191,12 +3194,35 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// import at it (the design note's 4). False (the fault it was) without a horizon or an import, or if a frame on
     /// the way isn't kept.
     fn note_lacked(&mut self, f: Frame, source: &dyn EntrySource) -> bool {
-        let Some(j) = self.import_at.filter(|j| f < *j && self.horizon.is_some()) else {
+        let Some(j) = self.import_at.filter(|j| f < *j) else {
             return false;
         };
+        if self.horizon.is_none() {
+            // Below my import with no horizon to read by: a refresh missed (S2 v1.28; @fable-reviewer's Low 2).
+            self.reruns.refresh_misses += 1;
+            return false;
+        }
         let mut found = Vec::new();
         for g in (f.0..j.0).map(Frame) {
-            let Some(es) = entries_kept(source, g, &self.spill_reads) else { return false };
+            // A frame the source doesn't keep whole (a joiner's below its join cut): the entries it still holds there
+            // (S2 v1.28). The ones my import lacks reached this machine after the import, so it holds them (the
+            // joiner refresh item: with pe-agree's joiner, which keeps nothing below its join cut, this read was None
+            // and the late entry a protocol fault).
+            let held;
+            let es = match entries_kept(source, g, &self.spill_reads) {
+                Some(es) => es,
+                None => {
+                    let Some(h) = source.entries_held(g) else {
+                        // A late entry below my import the source can't show me: a refresh missed (S2 v1.28). What the
+                        // scan found below this frame is noted all the same (@fable-reviewer's Low 1).
+                        self.reruns.refresh_misses += 1;
+                        self.lacked.extend(found);
+                        return false;
+                    };
+                    held = h;
+                    Cow::Borrowed(&held[..])
+                }
+            };
             for e in es.iter() {
                 if self.import_heads.get(&e.entry.chain).is_none_or(|h| e.entry.seq > *h) {
                     found.push((e.entry.chain, e.entry.seq, g));

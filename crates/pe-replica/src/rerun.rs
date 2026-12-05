@@ -555,6 +555,10 @@ pub struct RerunCounts {
     /// can't be told from a real late entry. pe-app's dark rows on main show at most one per returner, with no more jobs
     /// than before (ii).
     pub excuse_lapsed: u64,
+    /// Changes reported below my last import that the source couldn't show me (neither `entries_at`,
+    /// `entries_spilled` nor `entries_held`, S2 v1.28): a refresh missed, counted as a protocol fault too. Nonzero is
+    /// a bug to report (the joiner refresh item).
+    pub refresh_misses: u64,
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.
     pub kept_rebases: u64,

@@ -39,6 +39,8 @@ struct Source {
     slow_read: Duration,
     /// What every `entries_for_cut` read costs (C's slice time cap): a frame of re-step far dearer than its cost says.
     slow_each: Duration,
+    /// `entries_held` answers `None` (a source without S2 v1.28's read): the refresh's miss row.
+    holds_nothing: bool,
     /// The entry log on disk (P2-8's spill), once [`Source::spill_below`] keeps one: the entries of the frames below
     /// `kept`, each frame from `spill_from` up answered (an empty one too), the ones below no more (the log shed them).
     /// `None`: no log, so a frame below `kept` is gone.
@@ -94,6 +96,11 @@ impl EntrySource for Source {
     }
     fn horizon(&self) -> Option<Frame> {
         self.horizon
+    }
+    /// Below `kept`, what it still holds there (S2 v1.28): every entry it was given, as the joiner refresh's rows
+    /// need (pe-agree's own read is row-tested in pe-agree).
+    fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        (frame < self.kept && !self.holds_nothing).then(|| self.entries.get(&frame).cloned().unwrap_or_default())
     }
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         let logged = self.spill_from.is_some_and(|from| frame >= from);
@@ -955,6 +962,54 @@ fn a_joiner_whose_source_keeps_nothing_below_its_import_still_wants_a_refresh_no
     assert_eq!(faults, 0, "no protocol fault");
     assert_eq!(asked, Err(RootError::Pending), "the cut holding the late entry waits for the refresh");
     assert_eq!(wanted, Some(c40), "the refresh is wanted");
+    assert_eq!(joiner.reruns().refresh_misses, 0, "no refresh missed");
+}
+
+/// The refresh's other import (row 4 of the joiner refresh item): a member with its own history imports at rung 2, at
+/// 32, above its floor, and its source keeps nothing below 32 any more (`kept_from` past the frame, no spill there).
+/// The entry stamped at 27 arrives late: with S2 v1.28's read the import's lack is noted and the refresh wanted, as for
+/// a joiner. With a source that holds nothing below `kept_from` (`holds_nothing`), the note misses: counted in
+/// `refresh_misses` and as a fault, the miss the counter is for.
+#[test]
+fn a_rung_2_import_whose_source_keeps_nothing_below_it_wants_a_refresh_and_a_miss_is_counted() {
+    for holds_nothing in [false, true] {
+        let mut early = scene();
+        let late = early.iter().position(|e| e.entry.stamp == Frame(27)).map(|i| early.remove(i)).expect("27");
+        let mut ds = Source::default();
+        early.iter().cloned().for_each(|e| ds.add(e));
+        let mut donor = replica();
+        donor.advance(Frame(48), &mut ds);
+        let c32 = cut(&early, 4, 32);
+        let import = import_from(&mut donor, &mut ds, &c32);
+        let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+        early.iter().cloned().for_each(|e| s.add(e));
+        // The member's own history to 30, then rung 2 at 32 (its floor 0, below).
+        let mut member = replica().with_reruns();
+        member.advance(Frame(30), &mut s);
+        s.take_changed_from();
+        assert_eq!(member.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+        member.advance(Frame(44), &mut s);
+        // Its source lets frames below 32 go (kept_from past them, no spill there).
+        s.kept = Frame(32);
+        s.holds_nothing = holds_nothing;
+        s.add(late.clone());
+        let f0 = member.faults();
+        member.advance(Frame(48), &mut s);
+        let all: Vec<SignedEntry> = early.iter().cloned().chain([late.clone()]).collect();
+        let c40 = cut(&all, 5, 40);
+        let asked = member.root_at_cut(&c40, &mut s);
+        let (faults, misses, wanted) = (member.faults() - f0, member.reruns().refresh_misses, member.refresh_wanted());
+        println!(
+            "RUNG2 holds_nothing {holds_nothing}: faults +{faults}, misses {misses}, root {asked:?}, wanted {wanted:?}"
+        );
+        if holds_nothing {
+            assert_eq!((faults, misses), (1, 1), "the miss counted, as a fault too");
+        } else {
+            assert_eq!((faults, misses), (0, 0), "no fault, no miss");
+            assert_eq!(asked, Err(RootError::Pending), "the cut holding the late entry waits for the refresh");
+            assert_eq!(wanted, Some(c40), "the refresh is wanted");
+        }
+    }
 }
 
 /// v0.1.3 row B, the joiner's refresh (the design note's 4): a joiner imports at 32 a state without the entry stamped

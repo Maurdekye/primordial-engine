@@ -320,6 +320,17 @@ pub trait EntrySource {
         let _ = frame;
         None
     }
+    /// (S2 v1.28; v0.1.3 row B with a real source.) The entries stamped at `frame`, below [`EntrySource::kept_from`],
+    /// that this source still holds in memory: pending ones, and ones made final since, readable at least by the
+    /// advance whose `take_changed_from` reports their change. **Not the frame's set**: a frame below `kept_from` isn't
+    /// kept whole here (a joiner's, below its join cut, was never received), so no re-run or root reads it. Only the
+    /// replica's note of the entries its last import lacks does (replica.md 6.1a): each such entry reached this machine
+    /// after the import, so the source still holds it there. `None` at or above `kept_from`, and from a source that
+    /// holds none below it (the default).
+    fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        let _ = frame;
+        None
+    }
     /// When an entry arrived on this machine, if it came from the network: for "play a new effect only if its cause
     /// arrived recently" (divergence.md D6).
     fn arrived_at(&self, _entry: &EntryRef) -> Option<HostTime> {

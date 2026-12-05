@@ -549,6 +549,11 @@ struct FoldState {
     tally: Tally,
 }
 
+/// (S2 v1.28) The bytes of trimmed final frames no spill covers that a node holds for its replica's note of what its
+/// import lacks ([`Node::hold_below`]), over two report periods. A joiner's replica doesn't advance while it imports,
+/// so every frame trimmed then is held at once; the pe-app refresh row measures that against this cap.
+const HELD_BELOW_BYTES: usize = 4 << 20;
+
 pub struct Node {
     cfg: NodeConfig,
     me: MemberKey,
@@ -667,6 +672,24 @@ pub struct Node {
     kept_from: Frame,
     keep_cv: Frame,
     keep_floor: Frame,
+    /// The frame this node started from (genesis, or a joiner's join cut E), for good: below it no spill serves.
+    started_at: Frame,
+    /// (S2 v1.28, the joiner refresh item; @shader-lang's two-slot shape) Every final frame the trim removes that no
+    /// spill read covers afterwards (no spill, a broken one, a frame below its `low`, or below `started_at`, where a
+    /// joiner's spill never reaches), kept whole for [`EntrySource::entries_held`] until the replica's advance that
+    /// hears of it has read it. Finalize reports a late entry's frame and its own trim can remove it in the same call,
+    /// before any advance, whether the entry was filed below `kept_from` or the trim raised `kept_from` past it
+    /// (@shader-lang's two edges on 0e04bef6c). Two slots, the current and the previous, rotated by
+    /// `take_changed_from` (the advance takes the change, then reads).
+    held_below: [BTreeMap<Frame, Vec<SignedEntry>>; 2],
+    /// Per slot, the frames the byte cap dropped an entry of: [`EntrySource::entries_held`] answers `None` there until
+    /// the rotation clears them, never part of a frame (@fable-reviewer's point 1).
+    pub(crate) held_short: [std::collections::BTreeSet<Frame>; 2],
+    held_bytes: usize,
+    /// The hold's byte cap: [`HELD_BELOW_BYTES`] (a row lowers it).
+    pub(crate) held_cap: usize,
+    /// Entries `held_below` dropped at its byte cap ([`HELD_BELOW_BYTES`]).
+    held_dropped: u64,
 
     wanted: BTreeMap<EntryRef, i64>,
     /// Entries a verified vote's heads name, not held: (author, the voter that named it, since, last asked). Not
@@ -1617,6 +1640,12 @@ impl Node {
             kept_from: start,
             keep_cv: start,
             keep_floor: start,
+            started_at: start,
+            held_below: [BTreeMap::new(), BTreeMap::new()],
+            held_short: [Default::default(), Default::default()],
+            held_bytes: 0,
+            held_cap: HELD_BELOW_BYTES,
+            held_dropped: 0,
             wanted: BTreeMap::new(),
             hinted: BTreeMap::new(),
             final_high: BTreeMap::new(),
@@ -4539,16 +4568,24 @@ impl Node {
                 stopped = Some(f);
                 break;
             }
-            if let (Some(v), Some(spill)) = (self.final_by_frame.get(&f), &self.spill) {
+            // Not below the node's start frame: no spill reads there (a joiner's starts at E), so it goes to the hold.
+            if f >= self.started_at
+                && let (Some(v), Some(spill)) = (self.final_by_frame.get(&f), &self.spill)
+            {
                 // On disk before it leaves memory (P2-8): a re-run below `kept_from` reads it back.
                 spill.borrow_mut().append(f, v);
             }
+            // No spill read covers it afterwards: held for the replica's next note (S2 v1.28).
+            let covered = f >= self.started_at && self.spill.as_ref().is_some_and(|s| s.borrow().covers(f));
             if let Some(v) = self.final_by_frame.remove(&f) {
                 self.final_bytes = self.final_bytes.saturating_sub(v.iter().map(entry_bytes).sum());
                 for e in &v {
                     self.final_at.remove(&place_of(e));
                 }
                 self.trim_budget = self.trim_budget.saturating_sub(v.len().max(1));
+                if !covered {
+                    self.hold_below(f, v);
+                }
             }
             self.view_by_frame.remove(&f);
         }
@@ -5552,6 +5589,26 @@ impl Node {
         Some(v)
     }
 
+    /// A final frame the trim removed that no spill covers: held whole for the replica's next read of what its import
+    /// lacks (S2 v1.28), up to `held_cap`. Past it the frame is marked short and answers `None` until the rotation
+    /// clears it, never part of itself (a node whose replica never takes grows only the short set, one frame each).
+    fn hold_below(&mut self, f: Frame, v: Vec<SignedEntry>) {
+        let bytes: usize = v.iter().map(entry_bytes).sum();
+        if self.held_bytes + bytes > self.held_cap {
+            self.held_dropped += v.len() as u64;
+            self.held_short[0].insert(f);
+            return;
+        }
+        self.held_bytes += bytes;
+        self.held_below[0].entry(f).or_default().extend(v);
+    }
+
+    /// Entries the hold dropped at its byte cap (S2 v1.28): a long import with a big backlog, or a node whose replica
+    /// never takes a change. Each drop leaves its frame answering `None`, so a note across it counts a miss.
+    pub fn held_below_dropped(&self) -> u64 {
+        self.held_dropped
+    }
+
     /// `final_v` (a spilled frame's final entries) with the pending ones served at `frame`, in `entries_at`'s order.
     fn with_pending(&self, frame: Frame, mut v: Vec<SignedEntry>) -> Vec<SignedEntry> {
         // The final ones first, so a pending entry that is also final here is served once (the predicted ones carry
@@ -6133,6 +6190,12 @@ impl EntrySource for Node {
     }
 
     fn take_changed_from(&mut self) -> Option<Frame> {
+        // The held entries below `started_at` rotate (S2 v1.28): what the trim held since the previous take is read by
+        // the advance taking this change; what it held before that, which that advance read, goes.
+        let old = std::mem::take(&mut self.held_below[1]);
+        self.held_bytes = self.held_bytes.saturating_sub(old.values().flatten().map(entry_bytes).sum());
+        self.held_below[1] = std::mem::take(&mut self.held_below[0]);
+        self.held_short[1] = std::mem::take(&mut self.held_short[0]);
         self.changed_from.take()
     }
 
@@ -6173,13 +6236,41 @@ impl EntrySource for Node {
     /// without a spill, at or above `kept_from`, or for a frame the spill no longer covers; below `kept_from` that
     /// counts in `spill_misses` (only here: this is the late re-run's read, @fable-reviewer's M1 on d8f524ae0).
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
-        if frame >= self.kept_from {
+        // Below the node's start frame no spill ever covers (a joiner's below E): no miss (@fable-reviewer's Low).
+        if frame >= self.kept_from || frame < self.started_at {
             return None;
         }
         let Some(v) = self.spilled_final(frame) else {
             self.spill_misses.set(self.spill_misses.get() + 1);
             return None;
         };
+        Some(self.with_pending(frame, v))
+    }
+
+    /// (S2 v1.28) Below `kept_from`: the frame's entries still in memory, final ones not trimmed yet, those the hold
+    /// keeps (`held_below`, through the take that reports them) and the pending ones served at it, in `entries_at`'s
+    /// order; `None` for a frame the hold's cap cut short, or one a spill no longer covers. Not the frame's set (a
+    /// joiner never received the log below its join cut): only the replica's note of entries its import lacks reads it
+    /// (@fable-reviewer's proposal, the joiner refresh item). `None` at or above `kept_from`.
+    fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        if frame >= self.kept_from {
+            return None;
+        }
+        // A frame the cap cut short answers None, never part of it.
+        if self.held_short.iter().any(|s| s.contains(&frame)) {
+            return None;
+        }
+        // A frame a spill held and no longer covers (below its `low` since, or broken), not in the hold: its final
+        // entries may be gone, so None, never part of it (@fable-reviewer's Medium on 0e04bef6c).
+        let held = self.held_below.iter().any(|slot| slot.contains_key(&frame));
+        if !held && frame >= self.started_at && self.spill.as_ref().is_some_and(|s| !s.borrow().covers(frame)) {
+            return None;
+        }
+        // Final ones in memory, then the held ones (rotated by `take_changed_from`), then the pending ones.
+        let mut v = self.final_by_frame.get(&frame).cloned().unwrap_or_default();
+        for slot in &self.held_below {
+            v.extend(slot.get(&frame).into_iter().flatten().cloned());
+        }
         Some(self.with_pending(frame, v))
     }
 

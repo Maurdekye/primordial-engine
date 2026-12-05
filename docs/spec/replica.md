@@ -1357,6 +1357,25 @@ by an import at or past it (divergence.md 4.5b), which clears what it brings. Th
 past the `finalize` that ends a join. Test [V]: `tests/replica.rs`'s
 `a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault`.
 
+A real source keeps nothing below a joiner's join cut: pe-agree's joiner node starts with `kept_from` at C's frame, and
+`entries_at` and `entries_spilled` answer `None` below it. Until S2 v1.28 the note then failed, the late entry counted
+as a protocol fault, and the cut that includes it was rooted from the state that lacks it: v0.1.3's refresh never fired
+with pe-agree (the joiner refresh item, 2026-12-05). Since v1.28 the note reads `entries_held` where the full read
+answers `None`: the entries the source still holds below `kept_from`, which is not the frame's set, so nothing else
+reads it. Each entry the import lacks reached this machine after the import, so the source holds it: pe-agree serves its
+pending entries there, and its trim holds every final frame it removes that no spill read covers (no spill, a broken
+one, a frame below its `low`, or below the node's start frame, where a joiner's spill never reaches) in two slots
+rotated by `take_changed_from`, so the advance that hears the change reads it, though finalize can trim such a frame in
+the same call that makes it final (an entry first seen final, as a joiner catching up meets them, or one whose stamp the
+call's trim passed). It never answers part of a frame: a frame its byte cap cut short, or one a spill held and no longer
+covers, answers `None`. A note that still can't read a frame below my import is counted in `RerunCounts::refresh_misses`
+and as a fault; honest runs keep it 0. Tests [V]:
+`a_joiner_whose_source_keeps_nothing_below_its_import_still_wants_a_refresh_not_a_fault`,
+`a_rung_2_import_whose_source_keeps_nothing_below_it_wants_a_refresh_and_a_miss_is_counted`, and pe-agree's
+`a_joiner_holds_a_late_entry_below_its_join_cut_*`, `a_joiner_s_hold_at_its_cap_answers_none_for_a_frame_it_cut_short`,
+`a_member_without_a_spill_holds_every_frame_its_trim_removes_until_the_report_is_read` and
+`a_frame_a_spill_no_longer_covers_answers_none_from_entries_held`.
+
 ### 6.2 What rung 2 and joining get from the replica
 
 - **The world-model part** is pe-world's: node hashes by path, export by `LeafKey`, and `World::import`

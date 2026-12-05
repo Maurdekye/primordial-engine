@@ -311,6 +311,9 @@ impl EntrySource for Coalesced<'_> {
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.inner.entries_spilled(frame)
     }
+    fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.inner.entries_held(frame)
+    }
     fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
         self.inner.arrived_at(entry)
     }

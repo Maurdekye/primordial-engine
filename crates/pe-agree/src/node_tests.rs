@@ -4130,6 +4130,213 @@ fn a_lone_member_admits_a_joiner_and_the_two_finalize() {
     }
 }
 
+/// The joiner refresh item (S2 v1.28): A and B play, B stamping its entries half a second behind its present (a
+/// slow author), so its entries stamped below a final frame keep arriving after that cut; C joins at E. `slow_ms`
+/// delays B's messages to C by that much from the start, so they reach C after the cut that holds them is final
+/// there. Returns E's frame, with C started.
+fn late_author_join(seed: u64, slow_ms: Option<i64>) -> (Sim, Frame) {
+    let mut s = Sim::with_joiners(3, 2, seed);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)), None, None];
+    s.every_ms = vec![0, 20, 0];
+    s.stamp_lag = vec![0, 60, 0];
+    s.run(3_000);
+    admit(&mut s, 0, 2, 3);
+    s.run_to_epoch(0, 1, 3_000);
+    let e_frame = s.nodes[0].core().genesis().cut.at.frame;
+    if let Some(ms) = slow_ms {
+        s.slow_link = Some((1, 2, ms, 0));
+    }
+    // C's first messages may reach B before B is in the new epoch ("not a member"): counted, not asserted against.
+    s.early_joiner = Some(2);
+    s.join(2, 0, &[0, 1], Some((2, 0)));
+    assert_eq!(pe_seams::EntrySource::kept_from(&s.nodes[2]), e_frame, "the joiner keeps from E");
+    (s, e_frame)
+}
+
+/// C's entries held below E, by frame (S2 v1.28's read).
+fn held_below_e(s: &Sim, e_frame: Frame) -> Vec<(Frame, EntryRef)> {
+    (e_frame.0.saturating_sub(120)..e_frame.0)
+        .map(Frame)
+        .flat_map(|f| {
+            pe_seams::EntrySource::entries_held(&s.nodes[2], f)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |e| (f, e.id()))
+        })
+        .collect()
+}
+
+/// [`late_author_join`]: a late entry below E is held while pending, and once a final cut includes it, which files it
+/// final below `kept_from` and trims it in the same call, the hold keeps it: through the take that reports it (the
+/// replica's advance reads it then), and gone after the next. `entries_at` and `entries_spilled` answer `None` below E.
+#[test]
+fn a_joiner_holds_a_late_entry_below_its_join_cut_through_the_report_that_reads_it() {
+    use pe_seams::EntrySource;
+    let (mut s, e_frame) = late_author_join(401, None);
+    // Pending first: the first late entry of B's to reach C.
+    let mut first = None;
+    for _ in 0..40 {
+        let next = s.now / MS + 10;
+        s.run(next);
+        if let Some(h) = held_below_e(&s, e_frame).first().copied() {
+            first = Some(h);
+            break;
+        }
+    }
+    let (f, id) = first.expect("a late entry of B's below E reached C");
+    let changed = s.nodes[2].take_changed_from();
+    assert!(changed.is_some_and(|c| c <= f), "the change is reported at or below {f:?}: {changed:?}");
+    assert!(EntrySource::entries_at(&s.nodes[2], f).is_none(), "below E: no frame set");
+    assert!(EntrySource::entries_spilled(&s.nodes[2], f).is_none(), "below E: no spill");
+    // Final: filed and trimmed in one call at C, held. Judged at A, which keeps the frame (C trims below E), and C
+    // past A's final frame then.
+    while !s.is_final(0, id, s.final_frame(0)) && s.now / MS < 20_000 {
+        let next = s.now / MS + 10;
+        s.run(next);
+    }
+    assert!(s.is_final(0, id, s.final_frame(0)), "the late entry went final");
+    let at_a = s.final_frame(0);
+    while s.final_frame(2) < at_a && s.now / MS < 20_000 {
+        let next = s.now / MS + 10;
+        s.run(next);
+    }
+    assert!(s.final_frame(2) >= at_a, "C's final frame passed it too");
+    let held = |s: &Sim| held_below_e(s, e_frame).iter().any(|(_, e)| *e == id);
+    assert!(held(&s), "held once final");
+    // The take that reports it: still held for that advance's read. The next: gone.
+    let _ = s.nodes[2].take_changed_from();
+    assert!(held(&s), "held through the take that reports it");
+    let _ = s.nodes[2].take_changed_from();
+    assert!(!held(&s), "gone after the next take");
+    assert!(EntrySource::entries_held(&s.nodes[2], e_frame).is_none(), "at E: the frame set's read, not this one");
+    assert_eq!((s.nodes[2].held_below_dropped(), s.faults(2)), (0, 0), "{:?}", s.events[2]);
+}
+
+/// [`late_author_join`] with B's messages to C 800 ms slower: B's late entries below E reach C after the cut that
+/// holds them is final there, first seen final, filed and trimmed in one call. Every late entry below E
+/// that is final at C is held until the next take, so the replica's advance that hears the change reads it
+/// (@shader-lang's first-seen-final case; arrival and finalize in one poll).
+#[test]
+fn a_joiner_holds_a_late_entry_below_its_join_cut_first_seen_final() {
+    let (mut s, e_frame) = late_author_join(402, Some(800));
+    let next = s.now / MS + 3_000;
+    s.run(next);
+    let held = held_below_e(&s, e_frame);
+    // B's late entries below E: past E's head on B's chain (not in E's set, so not in C's import), read from A, which
+    // keeps those frames.
+    let e_cut = s.nodes[0].core().genesis().cut.clone();
+    let b = s.keys.key(1);
+    let h_b = e_cut.heads.iter().find(|h| h.author == b).map_or(0, |h| h.seq);
+    let final_below: Vec<EntryRef> = (e_frame.0.saturating_sub(120)..e_frame.0)
+        .map(Frame)
+        .flat_map(|f| {
+            pe_seams::EntrySource::entries_at(&s.nodes[0], f).map(<[pe_seams::SignedEntry]>::to_vec).unwrap_or_default()
+        })
+        .filter(|e| e.entry.author == b && e.entry.seq > h_b)
+        .map(|e| e.id())
+        .filter(|id| s.is_final(0, *id, e_frame))
+        .collect();
+    let missing: Vec<_> = final_below.iter().filter(|id| !held.iter().any(|(_, e)| e == *id)).collect();
+    eprintln!(
+        "B's late entries below E, final at A: {}; held at C {}; missing {}",
+        final_below.len(),
+        held.len(),
+        missing.len()
+    );
+    assert!(!final_below.is_empty(), "some of B's late entries below E went final");
+    assert!(missing.is_empty(), "every late entry final at C below E is held until the take: {missing:?}");
+    assert_eq!((s.nodes[2].held_below_dropped(), s.faults(2)), (0, 0), "{:?}", s.events[2]);
+}
+
+/// The hold's byte cap (@fable-reviewer's point 1): a frame the cap cut an entry of answers `None` (never part of the
+/// frame) until the rotation clears it, and the drop is counted.
+#[test]
+fn a_joiner_s_hold_at_its_cap_answers_none_for_a_frame_it_cut_short() {
+    let (mut s, e_frame) = late_author_join(403, Some(800));
+    s.nodes[2].held_cap = 1;
+    let next = s.now / MS + 3_000;
+    s.run(next);
+    let dropped = s.nodes[2].held_below_dropped();
+    eprintln!("dropped at the cap: {dropped}");
+    assert!(dropped > 0, "the cap dropped some");
+    let short: Vec<Frame> = s.nodes[2].held_short.iter().flatten().copied().collect();
+    assert!(!short.is_empty() && short.iter().all(|f| *f < e_frame), "short frames below E: {short:?}");
+    for f in &short {
+        let v = pe_seams::EntrySource::entries_held(&s.nodes[2], *f);
+        assert!(v.is_none(), "{f:?}: None, never part of the frame: {v:?}");
+    }
+    let _ = s.nodes[2].take_changed_from();
+    let _ = s.nodes[2].take_changed_from();
+    assert!(s.nodes[2].held_short.iter().all(|f| f.is_empty()), "the rotation cleared the short frames");
+}
+
+/// A spill-less member with a short keep window (@shader-lang's edge 2 on 0e04bef6c): its trim removes frames as fast
+/// as cuts go final, so a late entry of B's is filed final and trimmed in one call, whether its stamp was already
+/// below `kept_from` or the call's trim raised `kept_from` past it. Every frame the trim removes is held, so each of
+/// B's entries stamped below A's `kept_from` since A's last take is readable at A's next advance.
+#[test]
+fn a_member_without_a_spill_holds_every_frame_its_trim_removes_until_the_report_is_read() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::with(2, 405, |c| c.keep_s = 0.2);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)), None];
+    s.every_ms = vec![0, 20];
+    s.stamp_lag = vec![0, 60];
+    s.run(3_000);
+    let _ = s.nodes[0].take_changed_from();
+    let from = s.submitted[1].len();
+    let next = s.now / MS + 300;
+    s.run(next);
+    let kept = EntrySource::kept_from(&s.nodes[0]);
+    let mut below = 0;
+    for (id, at) in s.submitted[1][from..].iter().zip(&s.submitted_at[1][from..]) {
+        if *at >= kept {
+            continue;
+        }
+        below += 1;
+        let v = EntrySource::entries_held(&s.nodes[0], *at);
+        assert!(
+            v.as_ref().is_some_and(|v| v.iter().any(|e| e.id() == *id)),
+            "B's entry at {at:?} (kept_from {kept:?}): {v:?}"
+        );
+    }
+    eprintln!("A's kept_from {kept:?}; B's entries since the take stamped below it: {below}");
+    assert!(below > 0, "some of B's entries stamped below A's kept_from");
+    assert_eq!((s.nodes[0].held_below_dropped(), s.faults(0)), (0, 0), "{:?}", s.events[0]);
+}
+
+/// A member with a spill (@fable-reviewer's Medium on 0e04bef6c): a frame below `kept_from` that its spill no longer
+/// covers (below the spill's `low` once its cap dropped a segment) answers `None` from `entries_held`, never the
+/// part still in memory, so a note across it counts a miss instead of passing silently.
+#[test]
+fn a_frame_a_spill_no_longer_covers_answers_none_from_entries_held() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::with(2, 406, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 2];
+    let nodes = std::mem::take(&mut s.nodes);
+    s.nodes = nodes
+        .into_iter()
+        .map(|n| {
+            let spill = crate::spill::Spill::create_with(
+                crate::store::SimFs::new(),
+                std::path::Path::new("spill"),
+                4_096,
+                1_024,
+            )
+            .unwrap();
+            n.with_spill(Box::new(spill))
+        })
+        .collect();
+    s.run(8_000);
+    let kept = EntrySource::kept_from(&s.nodes[0]);
+    let f = Frame(10);
+    assert!(f < kept, "frame 10 below kept_from {kept:?}");
+    assert!(EntrySource::entries_spilled(&s.nodes[0], f).is_none(), "the small spill dropped frame 10");
+    assert_eq!(EntrySource::entries_held(&s.nodes[0], f), None, "None, never the part still in memory");
+}
+
 #[test]
 fn an_admin_admits_an_admin_leaves_and_the_new_admin_admits_a_third() {
     // Coordinator: governance is per epoch, so a line whose opener left can still admit. A admits B as

@@ -72,6 +72,9 @@ pub trait SpillLog: Send {
     fn index_bytes(&self) -> u64;
     /// Whether a write or read failed.
     fn broken(&self) -> bool;
+    /// (S2 v1.28) Whether `read` covers `frame` now: not broken, and at or above `low`. A frame the trim removes that
+    /// no spill covers goes to the node's hold instead (the joiner refresh item).
+    fn covers(&self, frame: Frame) -> bool;
 }
 
 /// The spill over a file system `F` ([`crate::store::StdFs`], or `SimFs` in tests).
@@ -292,6 +295,9 @@ where
 
     fn broken(&self) -> bool {
         self.broken
+    }
+    fn covers(&self, frame: Frame) -> bool {
+        !self.broken && self.low.is_some_and(|low| frame >= low)
     }
 }
 
