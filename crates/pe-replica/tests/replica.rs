@@ -1964,7 +1964,9 @@ fn a_root_far_above_the_first_difference_is_re_stepped_within_the_budget() {
 /// n = 2 with nothing final for 5 minutes, pe-agree rebuilt a cut's whole entry set on each tick's first read, which
 /// took longer than the walk's time (its allowance at the cost a frame), so a time-only walk read about a frame a
 /// tick and never ended within its proposal's life: finality never came back (c9, 2026-12-04). Here the first read
-/// of every call costs 10 ms against a time of about 4 ms; the root comes in a few calls, and it is the twin's.
+/// of every call costs 10 ms against a time of about 4 ms; the walk ends in a few calls, and the root is the twin's.
+/// Only the walk's calls are bounded: the re-step after it is sliced by wall time (the slice ceiling), so its calls
+/// depend on the build's speed (a debug build's frames are slower; @integrator-1's hosted Tier 1, 2026-12-05).
 #[test]
 fn a_root_s_walk_moves_on_by_its_frames_when_a_read_costs_more_than_its_time() {
     const AT: u64 = 2_000;
@@ -1980,7 +1982,7 @@ fn a_root_s_walk_moves_on_by_its_frames_when_a_read_costs_more_than_its_time() {
         w.advance(Frame(AT + 16), &mut without);
     }
     let want = w.grid_root(Frame(AT)).expect("the twin's root");
-    let (mut calls, mut root) = (0u64, None);
+    let (mut calls, mut walked, mut root) = (0u64, None, None);
     while root.is_none() {
         a.advance(Frame(AT + 16), &mut s);
         // An insert since the last tick: the first read rebuilds.
@@ -1991,7 +1993,12 @@ fn a_root_s_walk_moves_on_by_its_frames_when_a_read_costs_more_than_its_time() {
             Err(e) => panic!("call {calls}: {e:?}"),
         }
         calls += 1;
-        assert!(calls <= 10, "no root after {calls} calls: the walk is stuck behind the slow read");
+        // The walk is done once the re-step has begun (or the root came).
+        if walked.is_none() && (root.is_some() || a.rerun_status().root_slices > 0) {
+            walked = Some(calls);
+        }
+        assert!(walked.is_some() || calls <= 10, "the walk isn't done after {calls} calls: stuck behind the slow read");
+        assert!(calls <= AT, "no root after {calls} calls");
     }
     assert_eq!(root, Some(want), "the walked and re-stepped root is the twin's");
     assert_eq!(a.frame(), Frame(AT + 16), "the live state is untouched");
