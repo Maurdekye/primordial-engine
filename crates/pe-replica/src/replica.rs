@@ -1434,7 +1434,6 @@ pub struct ReplicaImpl<W: WorldModel> {
     swap_at_floor: bool,
     /// Test hook ([`Self::with_rebase_below_t`]): a re-base below a standing T rolls the live line back to the floor
     /// again, as before (ii), so fix (i)'s backstop keeps a row.
-    #[allow(dead_code)]
     rebase_below_t: bool,
     /// The spans of re-bases whose excuse lapsed unused (the newest few), for [`RerunCounts::excuse_lapsed`].
     excused_lapsed: Vec<(Frame, Frame)>,
@@ -2617,6 +2616,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // the covered cuts' vectors at T1 go with it: `rerun_root` folds each cut's set again, to T.
         self.rerun_floor = Some((t, root));
         self.rerun_live_rebased = false;
+        // (ii): T's key is pinned from the install on, replacing an earlier T's pin.
+        self.pin_floor(self.floor_frame());
         self.cut_vectors.clear();
         self.cut_vectors_t.clear();
         // The stranded run's first-seen frames stay (@fable-reviewer): a cut no line can root stays stranded across
@@ -2787,6 +2788,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_held_floor = None;
         self.rerun_live_rebased = false;
         self.cv_lacks_late = None;
+        // T unpinned with the re-run; nothing else changes (a replay's rewind has already unpinned the floor).
+        let floor = self.floor_frame();
+        let pins = self.ring.pinned();
+        if pins.iter().any(|p| *p > floor) {
+            self.ring.pin(pins.into_iter().filter(|p| *p <= floor));
+        }
         self.rerun_low = Frame(u64::MAX);
     }
 
@@ -6051,8 +6058,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         // `replay_to` dropped the floor's keyframe with the history it was replacing.
         self.ring.insert(at, key);
-        let cv = self.cv.as_ref().map(|c| c.0.at.frame);
-        self.ring.pin([Some(at), cv].into_iter().flatten());
+        self.pin_floor(at);
         if self.roll_back(at) != Some(at) {
             return false;
         }
@@ -7294,8 +7300,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.keep_final(at, root, live_exact && !left_out && !late);
         // The floor passed the keyframes held for a kept cut: kept or not, they go back to the policy.
         self.ring.settle_through(at);
-        let cv = self.cv.as_ref().map(|c| c.0.at.frame);
-        self.ring.pin([Some(at), cv].into_iter().flatten());
+        self.pin_floor(at);
         let tail = self.tail();
         let dropped = self.ring.trim(self.config.policy, self.frame, at, tail);
         self.derive(dropped);
@@ -7378,15 +7383,35 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// to the floor's cut-exact snapshot at once, with the cut-exact root and outcomes below the floor, and the next
     /// call re-simulates to `reached`. S3's change report inside `[g, floor)` is then expected, and excused once
     /// (@chunks-reviewer's M1 on 40f9cca4, option (a) by @coordinator-opus).
+    /// Pin the floor at `floor`, `Cv`, and a standing swap's T above the floor ((ii)): the trim never drops T's key, and
+    /// a debug build trips on a roll-back below it (`Ring::truncate_after`); every caller clamps at T itself.
+    fn pin_floor(&mut self, floor: Frame) {
+        let cv = self.cv.as_ref().map(|c| c.0.at.frame);
+        let t = self.rerun_floor.map(|(t, _)| t).filter(|t| *t > floor);
+        self.ring.pin([Some(floor), cv, t].into_iter().flatten());
+    }
+
     fn rebase_on_floor(&mut self, g: Frame, root: Hash) {
         let at = self.floor_frame();
-        if let Some(k) = self.roll_back(at) {
+        // (ii): while a swap stands above the floor, the live line at and above T is the swap's, which stepped what the
+        // source holds: a difference below the floor changes nothing there, so it isn't rolled back (before, the line
+        // from the floor up lost the late entries until the floor reached T, and the roll-back's report started a
+        // second job). The old line's keys and live roots in (floor, T) go: they were stepped from a history holding an
+        // entry the floor's cut leaves out, and a later cut there re-steps from the floor's cut-exact key instead.
+        let keep = self.rerun_floor.map(|(t, _)| t).filter(|t| at < *t && !self.rebase_below_t);
+        if let Some(t) = keep {
+            self.ring.drop_range(Frame(at.0 + 1), t);
+            self.live.retain(|f, _| *f <= at || *f >= t);
+            self.live_transfers.retain(|f, _| *f <= at || *f >= t);
+            self.root_work_changed_at(at);
+        } else if let Some(k) = self.roll_back(at) {
             self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
         }
         self.live.insert(at, root);
         self.record_floor_sig(at, root);
-        // finalize's my_root just re-stepped `[k, at)` with exactly the cut's entries, k at or before g.
-        self.outcomes.retain(|_, (f, _)| *f < g);
+        // finalize's my_root just re-stepped `[k, at)` with exactly the cut's entries, k at or before g. With the line
+        // kept, the live outcomes at and above the floor stand.
+        self.outcomes.retain(|_, (f, _)| *f < g || (keep.is_some() && *f >= at));
         let scratch = std::mem::take(&mut self.scratch_records);
         for (id, (r, seen)) in scratch.into_iter().filter(|(_, (r, _))| (g..at).contains(&r.frame)) {
             self.outcomes.insert(id, (r.frame, r.outcome.clone()));

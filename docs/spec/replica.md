@@ -784,9 +784,21 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     whether or not [T, at) shows a difference; before this, a floor at T moved onto T's held state with an empty range,
     the live keys above it were left stepped without the late entries, and the next cut rooted from them `Diverged` (the
     copy's passed root was right). The mark clears on that re-base, when the floor reaches T, on the next swap and on
-    `cancel_rerun`. A debug assertion checks the unmarked case: a live key at T has the held state's vector. Until the
-    floor reaches T the live line still lacks the late entries, and a re-base's change report starts a second job:
-    keeping the swap's line through such a roll-back is the next change.
+    `cancel_rerun`. A debug assertion checks the unmarked case: a live key at T has the held state's vector. That mark
+    is now a backstop: the live line no longer goes below a standing T ((ii), 2026-12-05). T's key is pinned from the
+    install on (`pin_floor`: the floor, `Cv`, and a standing T above the floor; a back-to-back swap moves the pin,
+    `cancel_rerun` drops it), so the trim never drops it and a late entry just above T rolls back to T. And a re-base
+    below T rolls nothing back: a difference below the floor changes nothing at or above T, whose line stepped what the
+    source holds. It drops the old line's keys and live roots in (floor, T), which were stepped from a history holding
+    an entry the floor's cut leaves out (a later cut there re-steps from the floor's cut-exact key), fixes the records
+    in [g, floor) as before, and keeps the live outcomes from the floor up. The late entries no longer vanish from the
+    live line until the floor reaches T, and the re-base starts no job. Every other roll-back already clamps at T
+    (`rollback_floor`); `abandon_replay` runs after `replay_to` cancelled the re-run. A debug build trips on a roll-back
+    below a pinned T (`Ring::truncate_after`), the pin being a tripwire, not a lock, in release.
+    `RerunCounts::live_rebased` counts the mark, so the backstop firing in a session shows (a test hook,
+    `with_rebase_below_t`, keeps its rows). A re-base's report excused only for the next advance and arriving later is
+    read as a real change and re-runs, wasted but correct (a lapsed excuse can't be told from a real late entry);
+    `RerunCounts::excuse_lapsed` counts it (seen only under a sliced read-out).
   - **A cut a running copy rooted** (C(1), 2026-12-03; the told row's member 1 at 4 ms, whose floor went to 3324 with no
     state and stayed there): my root at a cut can come from a follow-up's copy that no swap has handed over yet
     (`rerun_roots`), at or above T or below it, when a late entry landed below T after the swap. Such a cut waits
