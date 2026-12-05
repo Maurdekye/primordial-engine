@@ -2527,10 +2527,22 @@ fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall() {
 }
 
 /// [`a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall`] on the bounded path: the root far above the base
-/// is worked on across calls, so its walk and its slices meet the gap, not `state_at_cut` (@fable-reviewer's Low on
-/// bd2e3cb9b).
+/// is worked on across calls (@fable-reviewer's Low on bd2e3cb9b). Shed before finalize asks, the gap is met by the
+/// work's walk, on the live history.
 #[test]
 fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall_when_worked_across_calls() {
+    spilled_frame_lost_across_calls(false);
+}
+
+/// [`a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall_when_worked_across_calls`], with the log shedding
+/// once finalize's re-step has begun, so a slice meets the gap off the live history: its fault is still the live
+/// count's (@neon-reviewer's Low on the follow-up).
+#[test]
+fn a_spilled_frame_lost_under_a_begun_re_step_is_damaged_and_a_live_fault() {
+    spilled_frame_lost_across_calls(true);
+}
+
+fn spilled_frame_lost_across_calls(when_begun: bool) {
     const AT: u64 = 1_200;
     let want = twin_root(AT);
     let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
@@ -2550,10 +2562,16 @@ fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall_when_worked_acro
         calls += 1;
         assert!(calls < 4 * AT, "no root after {calls} calls");
     }
-    assert!(a.rerun_status().root_slices > 0, "worked on across calls: {:?}", a.rerun_status());
+    let slices = a.rerun_status().root_slices;
+    assert!(slices > 0, "worked on across calls: {:?}", a.rerun_status());
     let f0 = a.faults();
-    // The log sheds its oldest frames.
-    s.spill_from = Some(Frame(200));
+    // The log sheds its oldest frames: at once, or once finalize's re-step has stepped its first slice (a few frames a
+    // slice here, so it is still far below the gap's top).
+    let mut shed = false;
+    if !when_begun {
+        s.spill_from = Some(Frame(200));
+        shed = true;
+    }
     let fc = FinalCut { cut: c, root: want, voters: vec![] };
     let mut verdicts = Vec::new();
     for _ in 0..4 * AT {
@@ -2563,7 +2581,13 @@ fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall_when_worked_acro
         if v != Finalized::NotReady {
             break;
         }
+        // Above the scratch's frame, so the next slice meets the gap (@fable-reviewer).
+        if !shed && a.rerun_status().root_slices > slices {
+            s.spill_from = Some(Frame(299));
+            shed = true;
+        }
     }
+    assert!(shed, "finalize's re-step never began: {verdicts:?}");
     assert_eq!(verdicts.last(), Some(&Finalized::Damaged), "rung 2 is due, not a wait: {} verdicts", verdicts.len());
     assert_eq!(a.faults(), f0 + 1, "the lost frame is a live fault, counted once");
 }
@@ -2599,11 +2623,14 @@ fn a_far_root_asked_while_a_replay_runs_starts_no_work_until_it_ends() {
     // Rung 1 from Cv (16) to a cut at AT: under the budget it runs on across advances, past AT to the present.
     let split = cut(&all, 60, AT);
     let mut ticks = 0;
-    while a.replay_to(&split, &mut s) == Err(RootError::Pending) {
+    let mut replayed = a.replay_to(&split, &mut s);
+    while replayed == Err(RootError::Pending) {
         a.advance(Frame(LIVE), &mut s);
         ticks += 1;
         assert!(ticks < 4 * LIVE, "the replay didn't reach its cut");
+        replayed = a.replay_to(&split, &mut s);
     }
+    assert!(replayed.is_ok(), "the replay's root at its cut: {replayed:?}");
     assert!(a.frame() < Frame(LIVE), "the replay is still running: {:?}", a.frame());
     // A root far above the base and below the replay's cut, asked while it runs.
     let mut asked = 0;
