@@ -553,6 +553,9 @@ pub struct RerunCounts {
     /// Change reports inside a re-base's excused span that came after its excuse lapsed (one advance): read as a real
     /// change, they start a re-run (the second job of the glue item's (ii), seen only under a sliced read-out).
     pub excuse_lapsed: u64,
+    /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
+    /// going final after the swap.
+    pub kept_rebases: u64,
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).

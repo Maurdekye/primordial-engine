@@ -2576,6 +2576,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 None => self.entry_log_from = self.entry_log_from.max(Frame(t.0 + 1)),
             }
         }
+        // An earlier swap's T above this one (a back-to-back swap parked lower) is unpinned first: the trim below drops
+        // its key, which is the old line's (@neon-reviewer's 1a on (ii)). `pin_floor` pins this T below.
+        let pins = self.ring.pinned();
+        self.ring.pin(pins.into_iter().filter(|p| *p <= t));
         self.ring.truncate_after(t);
         self.keyframe(t);
         self.forget_after(t);
@@ -7391,7 +7395,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// a debug build trips on a roll-back below it (`Ring::truncate_after`); every caller clamps at T itself.
     fn pin_floor(&mut self, floor: Frame) {
         let cv = self.cv.as_ref().map(|c| c.0.at.frame);
-        let t = self.rerun_floor.map(|(t, _)| t).filter(|t| *t > floor);
+        // Not under the hook that restores the old re-base, which rolls the live line back below T.
+        let t = self.rerun_floor.map(|(t, _)| t).filter(|t| *t > floor && !self.rebase_below_t);
         self.ring.pin([Some(floor), cv, t].into_iter().flatten());
     }
 
@@ -7418,8 +7423,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(t) = keep {
             self.ring.drop_range(Frame(at.0 + 1), t);
             self.keys_dropped = Some((Frame(at.0 + 1), t));
+            self.reruns.kept_rebases += 1;
             self.live.retain(|f, _| *f <= at || *f >= t);
             self.live_transfers.retain(|f, _| *f <= at || *f >= t);
+            // And the ids stepped in [floor, T): they match a lacking cut's there while the state doesn't, so a second
+            // lacking cut below T would find no difference and keep the swap line's outcomes, records and signature
+            // heads in [floor, its frame) (@neon-reviewer's 2 on (ii)). Missing, they count as a difference.
+            self.stepped.retain(|f, _| *f < at || *f >= t);
             self.root_work_changed_at(at);
         } else if let Some(k) = self.roll_back(at) {
             self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
@@ -7863,10 +7873,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
-        // Every excuse lapses after this advance; the newest few are kept to count a report that comes later.
-        self.excused_lapsed.extend(excused.iter().copied());
-        let over = self.excused_lapsed.len().saturating_sub(8);
-        self.excused_lapsed.drain(..over);
         // The change this advance reports, taken before the horizon moves: a late change and the horizon that its own
         // arrival raised can come in one call, and the tail must not pass the change before its re-run finds a base
         // (P2-1's red in pe-app, 2026-12-01: a member back from 8 s dark sent its entries from frame 179 as the horizon
@@ -7931,6 +7937,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
             }
         }
+        // An excuse this advance's report didn't use lapses here; the newest few are kept, until the floor's next move,
+        // to count a report that comes later (@neon-reviewer's 3 on (ii)).
+        self.excused_lapsed
+            .extend(excused.iter().copied().filter(|&(g, floor)| changed.is_none_or(|f| !(g..floor).contains(&f))));
+        let over = self.excused_lapsed.len().saturating_sub(8);
+        self.excused_lapsed.drain(..over);
         self.replay_late_modules(&mut out);
         self.run(present, &*source, &mut budget, &mut out);
         // The local member's prediction of its own code commit ended (logic.md 6.2a's option (i)): step again from its
@@ -8513,6 +8525,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.spill_checked_to = Frame(0);
         // Row B: what this import holds, by chain; the entries it lacked before are held now if the cut includes them.
         self.import_at = Some(cut.at.frame);
+        self.excused_lapsed.clear();
+        self.keys_dropped = None;
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
         self.import_chain_heads = cut.heads.clone();
         self.import_root = Some(root);

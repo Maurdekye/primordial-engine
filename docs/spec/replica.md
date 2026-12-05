@@ -790,8 +790,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     `cancel_rerun` drops it), so the trim never drops it and a late entry just above T rolls back to T. And a re-base
     below T rolls nothing back: a difference below the floor changes nothing at or above T, whose line stepped what the
     source holds. It drops the old line's keys and live roots in (floor, T), which were stepped from a history holding
-    an entry the floor's cut leaves out (a later cut there re-steps from the floor's cut-exact key), fixes the records
-    in [g, floor) as before, and keeps the live outcomes from the floor up. The records in [g, floor) then describe the
+    an entry the floor's cut leaves out (a later cut there re-steps from the floor's cut-exact key), and the ids stepped
+    in [floor, T), which match a lacking cut's there while the state doesn't (missing, they count as a difference, so a
+    second lacking cut below T re-bases too; `RerunCounts::kept_rebases` counts these re-bases), fixes the records in
+    [g, floor) as before, and keeps the live outcomes from the floor up. The records in [g, floor) then describe the
     cut's history while the live state follows the swap's line, which holds the left-out entry: the held-over rule's
     normal state, which the next cut that includes the entry corrects. The re-base's own change report (S3 reports one
     at g; the unit source doesn't) still rolls the live line back to T and re-steps it to the present, the same state: a

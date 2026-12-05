@@ -1429,6 +1429,16 @@ fn rebased_below_t(o: Rebased) {
     height += 1;
     let lacking = cut_at(&ws, height, 64);
     let root = without.grid_root(Frame(64)).expect("the set without the pushes");
+    if report {
+        // The live line back at the present first, as in the app, so a report has a line above T to roll back.
+        for _ in 0..200 {
+            if live.frame() >= Frame(present) {
+                break;
+            }
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(live.frame() > t, "the live line above T {t:?}: {:?}", live.frame());
+    }
     let before = live.frame();
     assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
     let started = live.reruns().started;
@@ -1439,11 +1449,12 @@ fn rebased_below_t(o: Rebased) {
         if report {
             // The re-base's own report, below the floor and excused: it rolls the live line back to T, not below, and
             // the line steps to the present again with the same state (@fable-reviewer's needed 2 on (ii)).
-            s.changed = Some(Frame(36));
+            // At g, the re-base's first difference (the late push at 60; the one at 36 is below the old floor).
+            s.changed = Some(Frame(60));
             present += 2;
             let out = live.advance(Frame(present), &mut s);
             assert_eq!(out.rolled_back_to, Some(t), "(ii): the re-base's report rolls back to T only");
-            assert_eq!(out.changed_from, Some(Frame(36)));
+            assert_eq!(out.changed_from, Some(Frame(60)));
             for _ in 0..200 {
                 if live.frame() >= Frame(present) {
                     break;
@@ -1535,6 +1546,10 @@ fn rebased_below_t(o: Rebased) {
         assert!(counts.live_rebased > 0, "fix (i)'s backstop fired: {counts:?}");
     } else {
         assert_eq!(counts.live_rebased, 0, "(ii): the live line never went below T: {counts:?}");
+        // Each lacking cut re-based, the second too: the ids stepped in [64, T) went with the first re-base, so the
+        // second finds its difference (@neon-reviewer's 2 on (ii)).
+        let want = if two_lacking { 2 } else { 1 };
+        assert_eq!(counts.kept_rebases, want, "(ii): a kept re-base per lacking cut: {counts:?}");
     }
 }
 
