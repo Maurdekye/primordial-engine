@@ -3427,7 +3427,7 @@ impl Node {
                     // The world follows k's departure from this entry on: no member need sign another.
                     self.departed_due.remove(&key);
                 }
-                touched.push(e.entry.stamp);
+                // Its stamp is a judged one: `touched` takes it with the judged stamps below.
                 self.final_bytes += e.entry.payload.len() + 200;
                 self.final_at.insert(place_of(&e), at.height);
                 if e.entry.stamp < old_ff {
