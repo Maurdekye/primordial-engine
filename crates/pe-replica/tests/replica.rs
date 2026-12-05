@@ -2508,6 +2508,7 @@ fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall() {
     s.spill_below(Frame(300));
     let c = cut(&scene(), 7, AT);
     assert_eq!(a.root_at_cut(&c, &mut s), Ok(want), "read through the entry log on disk");
+    let f0 = a.faults();
     // The log sheds its oldest frames.
     s.spill_from = Some(Frame(200));
     let fc = FinalCut { cut: c, root: want, voters: vec![] };
@@ -2521,6 +2522,134 @@ fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall() {
         }
     }
     assert_eq!(verdicts.last(), Some(&Finalized::Damaged), "rung 2 is due, not a wait: {verdicts:?}");
+    // The live history lost a frame, not the re-step: the live count shows it (@neon-reviewer's Low on bd2e3cb9b).
+    assert_eq!(a.faults(), f0 + 1, "the lost frame is a live fault, counted once");
+}
+
+/// [`a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall`] on the bounded path: the root far above the base
+/// is worked on across calls (@fable-reviewer's Low on bd2e3cb9b). Shed before finalize asks, the gap is met by the
+/// work's walk, on the live history.
+#[test]
+fn a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall_when_worked_across_calls() {
+    spilled_frame_lost_across_calls(false);
+}
+
+/// [`a_spilled_frame_that_reads_none_later_is_damaged_not_a_stall_when_worked_across_calls`], with the log shedding
+/// once finalize's re-step has begun, so a slice meets the gap off the live history: its fault is still the live
+/// count's (@neon-reviewer's Low on the follow-up).
+#[test]
+fn a_spilled_frame_lost_under_a_begun_re_step_is_damaged_and_a_live_fault() {
+    spilled_frame_lost_across_calls(true);
+}
+
+fn spilled_frame_lost_across_calls(when_begun: bool) {
+    const AT: u64 = 1_200;
+    let want = twin_root(AT);
+    let (mut a, mut s) = far_unseen_with(AT, AT + 16, Some(Duration::from_millis(67)), 0, 2);
+    s.spill_below(Frame(300));
+    let c = cut(&scene(), 7, AT);
+    let mut calls = 0;
+    loop {
+        a.advance(Frame(AT + 16), &mut s);
+        match a.root_at_cut(&c, &mut s) {
+            Ok(root) => {
+                assert_eq!(root, want, "read through the entry log on disk");
+                break;
+            }
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("call {calls}: {e:?}"),
+        }
+        calls += 1;
+        assert!(calls < 4 * AT, "no root after {calls} calls");
+    }
+    let slices = a.rerun_status().root_slices;
+    assert!(slices > 0, "worked on across calls: {:?}", a.rerun_status());
+    let f0 = a.faults();
+    // The log sheds its oldest frames: at once, or once finalize's re-step has stepped its first slice (a few frames a
+    // slice here, so it is still far below the gap's top).
+    let mut shed = false;
+    if !when_begun {
+        s.spill_from = Some(Frame(200));
+        shed = true;
+    }
+    let fc = FinalCut { cut: c, root: want, voters: vec![] };
+    let mut verdicts = Vec::new();
+    for _ in 0..4 * AT {
+        a.advance(Frame(AT + 16), &mut s);
+        let v = a.finalize(&fc, &mut s);
+        verdicts.push(v);
+        if v != Finalized::NotReady {
+            break;
+        }
+        // Above the scratch's frame, so the next slice meets the gap (@fable-reviewer).
+        if !shed && a.rerun_status().root_slices > slices {
+            s.spill_from = Some(Frame(299));
+            shed = true;
+        }
+    }
+    assert!(shed, "finalize's re-step never began: {verdicts:?}");
+    assert_eq!(verdicts.last(), Some(&Finalized::Damaged), "rung 2 is due, not a wait: {} verdicts", verdicts.len());
+    assert_eq!(a.faults(), f0 + 1, "the lost frame is a live fault, counted once");
+}
+
+/// C (@fable-reviewer's Low on bd2e3cb9b): while a replay (rung 1) runs, a root far above the base waits for it and
+/// starts no work. The bounded path began the work, the next advance dropped it as stale (the replay rewrites the live
+/// history its walk compares), and the next call began it again: work thrown away on every tick of the replay. Once
+/// the replay ends, the root comes, the same as a replica that never replayed.
+#[test]
+fn a_far_root_asked_while_a_replay_runs_starts_no_work_until_it_ends() {
+    const AT: u64 = 800;
+    const LIVE: u64 = 1_600;
+    let all = scene();
+    let (mut twin, mut ts) = reference(LIVE);
+    let c = cut(&all, 50, 700);
+    let want = twin.root_at_cut(&c, &mut ts).expect("the twin's root, inline");
+    let mut s = Source::default();
+    all.iter().cloned().for_each(|e| s.add(e));
+    let world = MockWorld::new(DomainId(0), SimRate::DEFAULT);
+    let mut config =
+        ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(MockClock::new(SimRate::DEFAULT)));
+    config.cut_every = K;
+    config.root_pause_frames = Some(0);
+    config.root_frame_cost = Some(config.root_time / 2);
+    let mut a = ReplicaImpl::new(world, config).expect("a replica");
+    while a.frame() < Frame(LIVE) {
+        a.advance(Frame(LIVE), &mut s);
+    }
+    let c16 = cut(&all, 2, 16);
+    let r16 = twin.grid_root(Frame(16)).expect("live");
+    assert_eq!(a.finalize(&FinalCut { cut: c16, root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    a.set_budget(Duration::from_millis(67));
+    // Rung 1 from Cv (16) to a cut at AT: under the budget it runs on across advances, past AT to the present.
+    let split = cut(&all, 60, AT);
+    let mut ticks = 0;
+    let mut replayed = a.replay_to(&split, &mut s);
+    while replayed == Err(RootError::Pending) {
+        a.advance(Frame(LIVE), &mut s);
+        ticks += 1;
+        assert!(ticks < 4 * LIVE, "the replay didn't reach its cut");
+        replayed = a.replay_to(&split, &mut s);
+    }
+    assert!(replayed.is_ok(), "the replay's root at its cut: {replayed:?}");
+    assert!(a.frame() < Frame(LIVE), "the replay is still running: {:?}", a.frame());
+    // A root far above the base and below the replay's cut, asked while it runs.
+    let mut asked = 0;
+    let root = loop {
+        let running = a.frame() < Frame(LIVE);
+        match a.root_at_cut(&c, &mut s) {
+            Ok(root) => break root,
+            Err(RootError::Pending) => {}
+            Err(e) => panic!("call {asked}: {e:?}"),
+        }
+        if running {
+            assert_eq!(a.rerun_status().root_working, None, "call {asked}: work begun while the replay runs");
+        }
+        a.advance(Frame(LIVE), &mut s);
+        asked += 1;
+        assert!(asked < 4 * LIVE, "no root after {asked} calls");
+    };
+    assert_eq!(root, want, "the same root as a replica that never replayed");
+    assert_eq!(a.rerun_status().root_drops.replay, 0, "nothing begun, so nothing dropped: {:?}", a.rerun_status());
 }
 
 /// C (@neon-reviewer's pre-landing review, M3): a vote's work that a floor move made stale (its lineage) in the same

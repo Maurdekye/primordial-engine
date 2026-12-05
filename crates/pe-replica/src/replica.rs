@@ -1285,6 +1285,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     stuck_at: Option<Frame>,
     /// The last trimmed frame a root needed, counted as a fault once (the driver asks again on every tick).
     unkept_met: Option<Frame>,
+    /// Faults of the live history counted inside a re-step off it (a spilled frame the log lost, met by
+    /// [`Self::spill_lost`]): the re-step's tally gives them back to the live count (@neon-reviewer's Low on bd2e3cb9b).
+    /// Zeroed as each re-step starts its tally.
+    live_faults_in_step: u64,
     /// Frames below this one that [`Self::my_root`]'s check found in the source's entry log on disk: final entries,
     /// which never change there, so the check reads each such frame once rather than on every tick.
     spill_checked_to: Frame,
@@ -1732,6 +1736,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             view: Arc::new(empty_view(domain)),
             counters: ViewCounters::default(),
             faults: unbuilt,
+            live_faults_in_step: 0,
             stopped: 0,
             scratch: Scratch::default(),
             scratch_records: BTreeMap::new(),
@@ -6280,6 +6285,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(why) = stale {
             self.drop_root_work(why);
         }
+        // While a replay runs, it rewrites the live history a walk compares with: no work begins until it ends (the next
+        // advance would drop it as stale, and the call after begin it again; @fable-reviewer's Low on bd2e3cb9b).
+        if self.replay.is_some() {
+            return Err(RootError::Pending);
+        }
         if let Some(w) = &self.root_work
             && (w.cut.at != cut.at || (w.resume && !resume))
         {
@@ -6491,6 +6501,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let log = self.physics.suspend_couplings();
         let (stale, vector) = (self.stale_rows, self.vector.clone());
         let tally = (self.faults, self.stopped, self.counters.fp_resets);
+        self.live_faults_in_step = 0;
         let resumed = work.scratch.take();
         let paused = resumed.is_some();
         self.world.set_scratch(true);
@@ -6562,11 +6573,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.world.set_scratch(false);
-        // What the re-step counted is the scratch's: the live counts stay as they were (L1).
-        self.scratch.faults += self.faults - tally.0;
+        // What the re-step counted is the scratch's: the live counts stay as they were (L1), but for a fault of the
+        // live history it met (a spilled frame the log lost).
+        let live_faults = std::mem::take(&mut self.live_faults_in_step);
+        self.scratch.faults += self.faults - tally.0 - live_faults;
         self.scratch.stopped += self.stopped - tally.1;
         self.scratch.fp_resets += self.counters.fp_resets - tally.2;
         (self.faults, self.stopped, self.counters.fp_resets) = tally;
+        self.faults += live_faults;
         self.world.restore(&live.0);
         if self.physics.restore_image(&live.1).is_err() {
             self.faults += 1;
@@ -6612,7 +6626,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// C: a frame below S3's memory cap that its entry log on disk doesn't answer (any more: the log shed its oldest
     /// segment past its byte cap, or broke). The mark of how far the log was checked comes down to it, so the next
     /// check reads it again, and the fault is counted once per frame, as `my_root`'s check counts one
-    /// (@neon-reviewer's pre-landing review, H2). False for a frame in memory, or one the log has.
+    /// (@neon-reviewer's pre-landing review, H2), in the live count even when a re-step meets it. False for a frame in
+    /// memory, or one the log has.
     fn spill_lost(&mut self, f: Frame, source: &dyn EntrySource) -> bool {
         if f >= source.kept_from() || source.entries_spilled(f).is_some() {
             return false;
@@ -6620,6 +6635,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.spill_checked_to = self.spill_checked_to.min(f);
         if self.unkept_met != Some(f) {
             self.faults += 1;
+            self.live_faults_in_step += 1;
             self.unkept_met = Some(f);
         }
         true
@@ -6866,6 +6882,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let log = self.physics.suspend_couplings();
         let (stale, vector) = (self.stale_rows, self.vector.clone());
         let tally = (self.faults, self.stopped, self.counters.fp_resets);
+        self.live_faults_in_step = 0;
         self.scratch_records.clear();
         self.scratch_checks.clear();
         self.scratch_events.clear();
@@ -6880,11 +6897,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         let result = self.scratch_to(cut, start, source);
         self.world.set_scratch(false);
-        // What the re-step counted is the scratch's: the live counts stay as they were (L1).
-        self.scratch.faults += self.faults - tally.0;
+        // What the re-step counted is the scratch's: the live counts stay as they were (L1), but for a fault of the
+        // live history it met (a spilled frame the log lost).
+        let live_faults = std::mem::take(&mut self.live_faults_in_step);
+        self.scratch.faults += self.faults - tally.0 - live_faults;
         self.scratch.stopped += self.stopped - tally.1;
         self.scratch.fp_resets += self.counters.fp_resets - tally.2;
         (self.faults, self.stopped, self.counters.fp_resets) = tally;
+        self.faults += live_faults;
         self.world.restore(&live.0);
         if self.physics.restore_image(&live.1).is_err() {
             self.faults += 1;
