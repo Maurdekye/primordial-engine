@@ -6264,9 +6264,9 @@ impl EntrySource for Node {
     /// (S2 v1.28) Below `kept_from`: the frame's entries still in memory, final ones not trimmed yet, those the hold
     /// keeps (`held_below`, through the take that reports them) and the pending ones served at it, in `entries_at`'s
     /// order; `None` for a frame the hold's cap cut short (any frame, once the short set overflowed), or one a spill
-    /// no longer covers. Not the frame's set (a
-    /// joiner never received the log below its join cut): only the replica's note of entries its import lacks reads it
-    /// (@fable-reviewer's proposal, the joiner refresh item). `None` at or above `kept_from`.
+    /// no longer covers. Not the frame's set (a joiner never received the log below its join cut): only the replica's
+    /// note of entries its import lacks reads it (@fable-reviewer's proposal, the joiner refresh item). `None` at or
+    /// above `kept_from`.
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         if frame >= self.kept_from {
             return None;

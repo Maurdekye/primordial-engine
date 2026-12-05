@@ -1368,8 +1368,9 @@ one, a frame below its `low`, or below the node's start frame, where a joiner's 
 rotated by `take_changed_from`, so the advance that hears the change reads it, though finalize can trim such a frame in
 the same call that makes it final (an entry first seen final, as a joiner catching up meets them, or one whose stamp the
 call's trim passed). It never answers part of a frame: a frame its byte cap cut short, or one a spill held and no longer
-covers, answers `None`. A note that still can't read a frame below my import is counted in `RerunCounts::refresh_misses`
-and as a fault; honest runs keep it 0. Tests [V]:
+covers, answers `None`; and once a slot has recorded 1,024 frames cut short, every frame answers `None` until two takes
+rotate that slot out (`HELD_SHORT_FRAMES`: a node nobody takes changes from stays bounded). A note that still can't read
+a frame below my import is counted in `RerunCounts::refresh_misses` and as a fault; honest runs keep it 0. Tests [V]:
 `a_joiner_whose_source_keeps_nothing_below_its_import_still_wants_a_refresh_not_a_fault`,
 `a_rung_2_import_whose_source_keeps_nothing_below_it_wants_a_refresh_and_a_miss_is_counted`, and pe-agree's
 `a_joiner_holds_a_late_entry_below_its_join_cut_*`, `a_joiner_s_hold_at_its_cap_answers_none_for_a_frame_it_cut_short`,
