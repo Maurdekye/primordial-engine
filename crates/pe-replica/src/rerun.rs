@@ -550,8 +550,10 @@ pub struct RerunCounts {
     /// Times the live line was rolled back below a standing T (fix (i)'s mark set): none in normal flow since (ii)
     /// keeps the swap's line through a re-base; a backstop firing in a session shows here.
     pub live_rebased: u64,
-    /// Change reports inside a re-base's excused span that came after its excuse lapsed (one advance): read as a real
-    /// change, they start a re-run (the second job of the glue item's (ii), seen only under a sliced read-out).
+    /// Change reports inside a re-base's excused span that came after its excuse lapsed (one advance), until the
+    /// floor's next move: read as a real change, they start a re-run if one is due, as before the count. A lapsed excuse
+    /// can't be told from a real late entry. pe-app's dark rows on main show at most one per returner, with no more jobs
+    /// than before (ii).
     pub excuse_lapsed: u64,
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.

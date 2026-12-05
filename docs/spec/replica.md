@@ -807,9 +807,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     (`Ring::truncate_after`), the pin being a tripwire, not a lock, in release. `RerunCounts::live_rebased` counts the
     mark, so the backstop firing in a session shows (a test hook, `with_rebase_below_t`, keeps its rows). A re-base's
     report excused only for the next advance and arriving later is read as a real change and re-runs, wasted but correct
-    (a lapsed excuse can't be told from a real late entry); `RerunCounts::excuse_lapsed` counts it (seen only under a
-    sliced read-out); the spans expire at the next floor move. A later floor move onto a frame in (floor, T) finds no
-    live key there by design, and doesn't count it as a refused hold (`kept_key_unheld`).
+    (a lapsed excuse can't be told from a real late entry); `RerunCounts::excuse_lapsed` counts it (pe-app's dark rows
+    on main: at most one per returner, with no more jobs than before (ii)); the spans expire at the next floor move. A
+    later floor move onto a frame in (floor, T) finds no live key there by design, and doesn't count it as a refused
+    hold (`kept_key_unheld`).
   - **A cut a running copy rooted** (C(1), 2026-12-03; the told row's member 1 at 4 ms, whose floor went to 3324 with no
     state and stayed there): my root at a cut can come from a follow-up's copy that no swap has handed over yet
     (`rerun_roots`), at or above T or below it, when a late entry landed below T after the swap. Such a cut waits
