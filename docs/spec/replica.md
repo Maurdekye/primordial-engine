@@ -1376,6 +1376,20 @@ and as a fault; honest runs keep it 0. Tests [V]:
 `a_member_without_a_spill_holds_every_frame_its_trim_removes_until_the_report_is_read` and
 `a_frame_a_spill_no_longer_covers_answers_none_from_entries_held`.
 
+An entry stamped below C's frame can also reach this machine before the import lands (the rung-2 item, 2026-12-05): its
+change is taken then, the live line steps it, and the import replaces that state with C's, which lacks it, so no later
+report notes it and a cut that includes it would be rooted from a state that lacks it. Since S2 v1.29 the import itself
+notes them: `EntrySource::entries_past(C's heads, C's frame)` gives, per chain, every entry the source holds past C's
+head (from a chain's start where C doesn't name it) stamped below C's frame, and each goes to the lacked set, so a cut
+that includes one waits for the refresh as above. pe-agree answers it from its chain log, which it never prunes, ranged
+by seq (`ChainLog::after`), so a fork, a hole or a head it never held doesn't stop it, and no frame need still be kept:
+a final cut newer than C can include an entry stamped below pe-agree's `kept_from`. It notes forks and back-stamped
+entries too (too much costs a refresh, too little a wrong root); an entry not yet taken in is noted by its change report
+later. Tests [V]: `a_late_entry_below_a_rung_2_import_that_arrived_before_the_import_is_still_noted`,
+`a_rung_2_import_notes_an_earlier_late_entry_and_the_newer_final_cut_waits_for_the_refresh`, pe-log's
+`after_ranges_over_seqs_past_a_missing_head_a_hole_and_a_fork` and pe-agree's
+`a_joiner_s_by_chain_read_lists_the_late_entries_past_e_s_heads`.
+
 ### 6.2 What rung 2 and joining get from the replica
 
 - **The world-model part** is pe-world's: node hashes by path, export by `LeafKey`, and `World::import`

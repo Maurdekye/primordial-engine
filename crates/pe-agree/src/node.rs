@@ -6274,6 +6274,25 @@ impl EntrySource for Node {
         Some(self.with_pending(frame, v))
     }
 
+    /// (S2 v1.29) From the chain log, which nothing prunes: each chain's entries past `heads` (a chain they don't
+    /// name from its start), ranged by seq so a fork, a hole or a head this log never held (a joiner's below E)
+    /// doesn't stop it, filtered on a stamp below `below` along the whole chain (@shader-lang's read). Sorted.
+    fn entries_past(
+        &self,
+        heads: &[pe_seams::ChainHead],
+        below: Frame,
+    ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
+        let mut out = Vec::new();
+        for key in self.log.keys() {
+            let from = heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map_or(0, |h| h.seq);
+            let past = self.log.after(&key, from).into_iter().filter(|e| e.entry.stamp < below);
+            out.extend(past.map(|e| (key.chain, e.entry.seq, e.entry.stamp)));
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final
     /// cut voided, or one stamped below `kept_from`.
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::agree::VoidReason> {

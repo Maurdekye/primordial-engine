@@ -502,6 +502,9 @@ impl EntrySource for SetSource<'_> {
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.0.entries_held(frame)
     }
+    fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
+        self.0.entries_past(heads, below)
+    }
     fn held_from(&self) -> Option<Frame> {
         self.0.held_from()
     }
@@ -8597,6 +8600,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // (@engine-architect's L2) What it doesn't hold but is stamped at or past its frame, I step live after it.
         let (heads, j) = (&self.import_heads, cut.at.frame);
         self.lacked.retain(|(c, seq, stamp)| *stamp < j && heads.get(c).is_none_or(|h| *seq > *h));
+        // And what it lacks among the entries that reached this machine before it, read by chain (S2 v1.29; the
+        // rung-2 item): the live line may hold one, stepped before the import, whose change was taken then, so no
+        // later report notes it. A cut that includes one waits for a refresh, as row B's do.
+        if let Some(past) = source.entries_past(&cut.heads, j) {
+            self.lacked.extend(past);
+        }
         self.refresh_cut = None;
         // The imported state is the cut's, stepped by its sources with every module: nothing of mine below it is left.
         self.missing_from.clear();

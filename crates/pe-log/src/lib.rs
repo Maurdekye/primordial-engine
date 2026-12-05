@@ -141,6 +141,19 @@ impl ChainLog {
         k
     }
 
+    /// Every held entry of chain `key` with a seq above `seq`, whatever links them: each branch of a fork, and the
+    /// entries above a hole or a missing head (a joiner's log holds nothing below its join cut). In (seq, id) order.
+    pub fn after(&self, key: &ChainKey, seq: u64) -> Vec<&SignedEntry> {
+        let (Some(chain), Some(from)) = (self.chains.get(key), seq.checked_add(1)) else { return Vec::new() };
+        let mut out = Vec::new();
+        for ids in chain.by_seq.range(from..).map(|(_, ids)| ids) {
+            let mut es: Vec<&SignedEntry> = ids.iter().map(|id| &chain.by_id[id]).collect();
+            es.sort_by_key(|e| e.id());
+            out.extend(es);
+        }
+        out
+    }
+
     /// The held entries that directly follow `after` in chain `key` (the chain's first entries when `after` is
     /// None): one normally, more at a fork, none at a hole or the chain's end. Sorted by id.
     pub fn next_of(&self, key: &ChainKey, after: Option<EntryRef>) -> Vec<&SignedEntry> {
@@ -290,6 +303,31 @@ mod tests {
         assert_eq!(log.segment(&key, None, e3.id()), Ok(vec![e1.id(), e2.id(), e3.id()]));
         assert_eq!(log.segment(&key, Some(e1.id()), e3.id()), Ok(vec![e2.id(), e3.id()]));
         assert_eq!(log.insert(e2, &keys), Ok(Inserted::Duplicate));
+    }
+
+    /// `after` (S2 v1.29's by-chain read, the rung-2 item): every held entry above a seq, whatever links them: a
+    /// missing head (a joiner's log holds nothing below its join cut, where `next_of` finds nothing), a hole, and
+    /// each branch of a fork, in (seq, id) order.
+    #[test]
+    fn after_ranges_over_seqs_past_a_missing_head_a_hole_and_a_fork() {
+        let (keys, mut b, mut log) = setup();
+        let (e1, e2, e3, e4, e5) =
+            (next(&mut b, 1), next(&mut b, 2), next(&mut b, 3), next(&mut b, 4), next(&mut b, 5));
+        let key = ChainKey::of(&e1);
+        // The head, seq 2, is not held; seq 4 is a hole; seq 5 has a fork.
+        let mut fork = e5.entry.clone();
+        fork.payload = Bytes::from_static(b"y");
+        let fork = b.sign(fork);
+        for e in [&e3, &e5, &fork] {
+            log.insert((*e).clone(), &keys).unwrap();
+        }
+        assert!(log.next_of(&key, Some(e2.id())).is_empty(), "next_of finds nothing from a head it doesn't hold");
+        let ids: Vec<EntryRef> = log.after(&key, 2).into_iter().map(|e| e.id()).collect();
+        let mut five = vec![e5.id(), fork.id()];
+        five.sort();
+        assert_eq!(ids, [vec![e3.id()], five].concat(), "seq 3, then both branches of seq 5 past the hole at 4");
+        assert!(log.after(&key, 5).is_empty() && log.after(&key, u64::MAX).is_empty());
+        let _ = (e1, e4);
     }
 
     #[test]

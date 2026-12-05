@@ -4249,6 +4249,36 @@ fn a_joiner_holds_a_late_entry_below_its_join_cut_first_seen_final() {
     assert_eq!((s.nodes[2].held_below_dropped(), s.faults(2)), (0, 0), "{:?}", s.events[2]);
 }
 
+/// S2 v1.29's by-chain read on a joiner (@shader-lang's row; the rung-2 item): C's log holds nothing below E, not even
+/// E's heads, yet `entries_past(E's heads, E)` lists B's late entries below E past E's head on B's chain, which a walk
+/// from the head (`next_of`) can't reach. Each listed entry is stamped below E and past E's head, sorted.
+#[test]
+fn a_joiner_s_by_chain_read_lists_the_late_entries_past_e_s_heads() {
+    use pe_seams::EntrySource;
+    let (mut s, e_frame) = late_author_join(407, None);
+    let next = s.now / MS + 3_000;
+    s.run(next);
+    let e_cut = s.nodes[0].core().genesis().cut.clone();
+    let b = s.keys.key(1);
+    let h_b = e_cut.heads.iter().find(|h| h.author == b).map_or(0, |h| h.seq);
+    let past = EntrySource::entries_past(&s.nodes[2], &e_cut.heads, e_frame).expect("the Node answers");
+    let late: Vec<(u64, Frame)> = (e_frame.0.saturating_sub(120)..e_frame.0)
+        .map(Frame)
+        .flat_map(|f| {
+            EntrySource::entries_at(&s.nodes[0], f).map(<[pe_seams::SignedEntry]>::to_vec).unwrap_or_default()
+        })
+        .filter(|e| e.entry.author == b && e.entry.seq > h_b)
+        .map(|e| (e.entry.seq, e.entry.stamp))
+        .collect();
+    eprintln!("B's late entries below E: {}; listed by C: {}", late.len(), past.len());
+    assert!(!late.is_empty(), "B has late entries below E");
+    for (seq, stamp) in &late {
+        assert!(past.iter().any(|(_, q, f)| q == seq && f == stamp), "seq {seq} at {stamp:?} listed: {past:?}");
+    }
+    assert!(past.iter().all(|(_, _, f)| *f < e_frame), "all below E");
+    assert!(past.windows(2).all(|w| w[0] < w[1]), "sorted");
+}
+
 /// The hold's byte cap (@fable-reviewer's point 1): a frame the cap cut an entry of answers `None` (never part of the
 /// frame) until the rotation clears it, and the drop is counted.
 #[test]

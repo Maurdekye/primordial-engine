@@ -6623,6 +6623,13 @@ pub(crate) mod tests {
         fn entries_held(&self, frame: Frame) -> Option<Vec<pe_seams::SignedEntry>> {
             self.inner.entries_held(frame)
         }
+        fn entries_past(
+            &self,
+            heads: &[pe_seams::ChainHead],
+            below: Frame,
+        ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
+            self.inner.entries_past(heads, below)
+        }
     }
 
     impl Replica for Damaged {

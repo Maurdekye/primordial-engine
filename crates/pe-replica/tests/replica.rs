@@ -97,6 +97,21 @@ impl EntrySource for Source {
     fn horizon(&self) -> Option<Frame> {
         self.horizon
     }
+    /// Per chain, the entries past `heads` and stamped below `below` (S2 v1.29): every entry it was given.
+    fn entries_past(
+        &self,
+        heads: &[pe_seams::ChainHead],
+        below: Frame,
+    ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
+        let past = |e: &&SignedEntry| {
+            e.entry.stamp < below && heads.iter().find(|h| h.chain == e.entry.chain).is_none_or(|h| e.entry.seq > h.seq)
+        };
+        let mut v: Vec<_> =
+            self.entries.values().flatten().filter(past).map(|e| (e.entry.chain, e.entry.seq, e.entry.stamp)).collect();
+        v.sort();
+        v.dedup();
+        Some(v)
+    }
     /// Below `kept`, what it still holds there (S2 v1.28): every entry it was given, as the joiner refresh's rows
     /// need (pe-agree's own read is row-tested in pe-agree).
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
@@ -1049,6 +1064,43 @@ fn a_late_entry_below_a_rung_2_import_that_arrived_before_the_import_is_still_no
     );
     assert_eq!(asked, Err(RootError::Pending), "the cut holding the entry waits for a refresh");
     assert_eq!(wanted, Some(c40), "the refresh is wanted");
+}
+
+/// The rung-2 item's fix, with a newer final cut next (@fable-reviewer's row): the entry at 27 is stepped live, rung 2
+/// imports at 32 a state that lacks it, and the import notes it by chain (S2 v1.29). A newer final cut that includes
+/// it comes next: `finalize` waits (`NotReady`), the refresh is wanted at that cut, and the refresh import there
+/// settles it: the cut's root, `Agreed`, and nothing wanted any more.
+#[test]
+fn a_rung_2_import_notes_an_earlier_late_entry_and_the_newer_final_cut_waits_for_the_refresh() {
+    let mut early = scene();
+    let late = early.iter().position(|e| e.entry.stamp == Frame(27)).map(|i| early.remove(i)).expect("27");
+    let mut ds = Source::default();
+    early.iter().cloned().for_each(|e| ds.add(e));
+    let mut donor = replica();
+    donor.advance(Frame(48), &mut ds);
+    let c32 = cut(&early, 4, 32);
+    let import = import_from(&mut donor, &mut ds, &c32);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    early.iter().cloned().for_each(|e| s.add(e));
+    let mut member = replica().with_reruns();
+    member.advance(Frame(30), &mut s);
+    s.add(late.clone());
+    member.advance(Frame(36), &mut s);
+    assert_eq!(member.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    member.advance(Frame(48), &mut s);
+    let all: Vec<SignedEntry> = early.iter().cloned().chain([late.clone()]).collect();
+    let c40 = cut(&all, 5, 40);
+    let (mut good, mut gs) = reference(48);
+    let r40 = good.root_at_cut(&c40, &mut gs).expect("the reference's root");
+    let fc40 = FinalCut { cut: c40.clone(), root: r40, voters: vec![] };
+    assert_eq!(member.finalize(&fc40, &mut s), Finalized::NotReady, "the newer final cut waits");
+    assert_eq!(member.refresh_wanted(), Some(c40.clone()), "the refresh is wanted at it");
+    let refresh = import_from(&mut good, &mut gs, &c40);
+    import_until_done(&mut member, &mut s, &refresh, 48);
+    assert_eq!(member.refresh_wanted(), None, "the refresh import settled it");
+    assert_eq!(member.root_at_cut(&c40, &mut s), Ok(r40));
+    assert_eq!(member.finalize(&fc40, &mut s), Finalized::Agreed);
+    assert_eq!(member.reruns().refresh_misses, 0);
 }
 
 /// v0.1.3 row B, the joiner's refresh (the design note's 4): a joiner imports at 32 a state without the entry stamped

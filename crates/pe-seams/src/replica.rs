@@ -41,10 +41,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::agree::{Cut, CutRef, FinalCut, VoidReason};
+use crate::agree::{ChainHead, Cut, CutRef, FinalCut, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
 use crate::frames::{SigCounts, SigPoint};
-use crate::ids::{EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
+use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
 
@@ -329,6 +329,18 @@ pub trait EntrySource {
     /// holds none below it (the default).
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         let _ = frame;
+        None
+    }
+    /// (S2 v1.29; the rung-2 item.) Per chain, every entry this source holds past `heads` (by seq; from a chain's
+    /// start where `heads` doesn't name it) and stamped below `below`, as (chain, seq, stamp), sorted: what an import
+    /// at a cut with these heads and frame lacks among the entries that reached this machine, read by chain, so no
+    /// frame need still be kept. It includes forks, entries above a hole, and ones that may be void: noting too much
+    /// costs a refresh, too little a wrong root. Two things it doesn't cover: an entry not yet taken in (in an
+    /// author's admission queue, or not arrived), which its change report notes later; and, should the source ever
+    /// prune its chains, one it can't walk from the head, for which it must answer `None`. `None` from a source that
+    /// can't tell (the default): the replica then notes nothing more.
+    fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
+        let _ = (heads, below);
         None
     }
     /// When an entry arrived on this machine, if it came from the network: for "play a new effect only if its cause
