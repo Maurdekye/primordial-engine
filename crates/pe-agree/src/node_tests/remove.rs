@@ -148,6 +148,63 @@ fn removes_that_may_not_or_change_nothing_are_void_and_the_removed_members_later
     scale_same_final_log(&s, &live);
 }
 
+/// v0.1.3: the row above with member 0's inbound links 100 ms slower, so some members take in member 2's entries past
+/// E (it keeps signing) before they switch, while others have switched and refuse them. At the switch they leave the
+/// prediction, as at a member that switched first: every live member serves the same frames, predicts nothing of a
+/// non-member's, and a swept entry is void as `AfterLeave` at E where it was held (only there). A cut goes final after
+/// the switch (the next publish would have predicted them again without repredict's guard), at the siblings' pace.
+#[test]
+fn a_removed_members_entries_past_e_leave_every_prediction_at_the_switch() {
+    let keys = TestKeys::new(55, 6);
+    let mut s = Sim::build(6, 5, 55, |_, c| {
+        c.genesis_gov = pe_seams::GovState::genesis(
+            (0..5).map(|i| (keys.key(i), if i == 4 { 3 } else { crate::node::ROLE_ADMIN })),
+        );
+    });
+    s.slow_links = (1..5).map(|j| (j, 0, 100, 0)).collect();
+    s.run(1_500);
+    remove(&mut s, 4, 1, RemoveReason::Admin);
+    remove(&mut s, 0, 0, RemoveReason::Admin);
+    remove(&mut s, 0, 5, RemoveReason::Admin);
+    remove(&mut s, 0, 3, RemoveReason::Silent);
+    remove(&mut s, 0, 2, RemoveReason::Admin);
+    s.run(1_520);
+    remove(&mut s, 1, 2, RemoveReason::Admin);
+    let live = [0, 1, 3, 4];
+    for &i in &live {
+        s.run_to_epoch(i, 1, 4_000);
+    }
+    let switched: Vec<Frame> = live.iter().map(|&i| s.final_frame(i)).collect();
+    let t = s.now / MS;
+    s.run(t + 2_000);
+    for (k, &i) in live.iter().enumerate() {
+        assert!(s.final_frame(i) > switched[k], "member {i}: no cut went final after the switch");
+        s.nodes[i].check_predicted();
+    }
+    let fin = lowest_final(&s, &live);
+    let behind_ms = (s.clock.frame_at(HostTime(s.now)).unwrap().0 - fin.0) * 1000 / 60;
+    assert!(behind_ms < 700, "the four didn't go on: {behind_ms} ms behind");
+    let n = scale_same_final_log(&s, &live);
+    // Member 2's entries void as AfterLeave at some live member and not at another: swept where held, only there.
+    let after_leave = |i: usize| -> Vec<EntryRef> {
+        s.voids(i).iter().filter(|v| v.1 == VoidReason::AfterLeave).map(|v| v.0).collect()
+    };
+    let local: Vec<EntryRef> = s.submitted[2]
+        .iter()
+        .filter(|id| {
+            let at: Vec<bool> = live.iter().map(|&i| after_leave(i).contains(id)).collect();
+            at.iter().any(|b| *b) && !at.iter().all(|b| *b)
+        })
+        .copied()
+        .collect();
+    let fetches: Vec<(usize, usize)> = live.iter().map(|&i| s.nodes[i].fetches_open()).collect();
+    eprintln!(
+        "{n} entries served alike; {} of member 2's entries void as AfterLeave only where held; open fetches {fetches:?}; {behind_ms} ms behind",
+        local.len()
+    );
+    assert!(!local.is_empty(), "no member held one of member 2's entries past E: the row checks nothing");
+}
+
 #[test]
 fn at_2_each_removing_the_other_leaves_exactly_one() {
     for seed in [21u64, 22, 23] {

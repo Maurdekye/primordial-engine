@@ -1468,6 +1468,13 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
     member that missed E's finality finishes it. Past that, such a member fetches the epoch certificate (below).
   - Cuts advance only members' chains: a former member's chain keeps its head, and a cut that advances it is refused
     (`Reject::NotMember`). Its stray entries and messages are dropped without a fault.
+  - *What a leaver signed past E* (v0.1.3). A member that took such an entry in before it switched (a member that had
+    switched refuses it) served it pending; no cut will ever judge it. At the switch it leaves the prediction, as at a
+    member that switched first, and so does its chain's predicted head, so this member's vote and timeout heads claim
+    nothing a switched member can hold; the frame reports as changed. Each such entry is void as `AfterLeave` at E,
+    only where it was held: members' voids may differ there, their final logs and served frames don't. A non-member's
+    chain is never predicted again (a later cut still lists it at its head). Its pending count, and any fetch of its
+    entries, go with it. Row (node_tests/remove.rs): the removes row with one member's links 100 ms slower.
   - `submit` refuses anything after the member's own `Leave` (`SubmitError::AfterLeave`).
   - **A `Leave` that would empty the epoch is void as `LastMember`** (@design-reviewer's L1 on e3597563): the line
     keeps its last member, which stays a member and may sign again. With several in one cut, the earlier ones in the

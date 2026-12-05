@@ -425,7 +425,10 @@ pub enum VoidReason {
     BackStamped,
     /// (S3 v1.7; agreement.md 8.) An entry of a leaver's key that comes after its `Leave` in the final log's order, in
     /// the epoch of that `Leave`, on any chain. (S3 v1.13) Likewise a removed key's entries after the `Remove`. Only that epoch: a member admitted again in a later epoch starts a new
-    /// chain, whose entries this never voids.
+    /// chain, whose entries this never voids. (v0.1.3) Also, at E, each entry the key signed past E's heads that this
+    /// member held and served pending (taken in before it switched epoch), back-stamped below the `Leave`'s place
+    /// included: no cut will judge it. Local: only a member that held it records it, so members' voids may differ
+    /// there; their final logs don't.
     AfterLeave,
     /// (S3 v1.7; agreement.md 8, @design-reviewer's L1 on e3597563.) A `Leave` that would leave its epoch with no
     /// members: the line keeps its last member, which stays a member. (S3 v1.13) Also a `Remove` that would.

@@ -1887,6 +1887,11 @@ impl Node {
     fn hold_with(&mut self, e: SignedEntry, from: PeerId, at: HostTime, paid: bool) -> Result<bool, Fault> {
         let id = e.id();
         let author = e.entry.author;
+        if self.former.contains(&author) || !self.cfg.members.contains(&author) {
+            // Asked for before its author left (a cut of the old epoch named it): never fetched again.
+            self.wanted.remove(&id);
+            self.hinted.remove(&id);
+        }
         if self.former.contains(&author) {
             // A leaver's entry after its epoch ended: void anyway, and honest stragglers aren't faults.
             return Ok(false);
@@ -3144,8 +3149,12 @@ impl Node {
         }
     }
 
-    /// Extend the prediction along chain `key` from its predicted (or final) head.
+    /// Extend the prediction along chain `key` from its predicted (or final) head. Never a non-member's chain: a cut
+    /// after a leaver's E still lists its chain at its head, and nothing it signed past E is ever judged.
     fn repredict(&mut self, key: ChainKey) {
+        if !self.cfg.members.contains(&key.author) {
+            return;
+        }
         let fin = self
             .final_heads
             .heads
@@ -4120,6 +4129,40 @@ impl Node {
     /// E, the reconfiguring cut, became final with `changes`: the epoch ends at it, and the next starts from it with the
     /// members less the leavers and with the admitted keys (agreement.md 8). The old core is kept a while to finish E's
     /// suffix with members that lag.
+    /// At an epoch switch (E at `at`): what a leaver signed past E and this member took in before it switched (a
+    /// member that had switched refuses it as NotMember) leaves the prediction, as it would have at a member that
+    /// switched first, and its chain leaves `pred_head`, so this member's vote and timeout heads (`heads_beyond`) claim
+    /// nothing a switched member can hold. No cut will ever judge such an entry, so each is void as `AfterLeave` at E:
+    /// only here, where it was held and served (local: a member that never held it records nothing). Each frame that
+    /// lost one is reported changed.
+    fn sweep_non_members(&mut self, at: CutRef) {
+        let members = &self.cfg.members;
+        let mut swept: Vec<SignedEntry> = Vec::new();
+        let mut frames: Vec<Frame> = Vec::new();
+        for (f, v) in self.predicted.iter_mut() {
+            let before = v.len();
+            v.retain(|(_, e)| {
+                let keep = members.contains(&e.entry.author);
+                if !keep {
+                    swept.push(e.clone());
+                }
+                keep
+            });
+            if v.len() != before {
+                frames.push(*f);
+            }
+        }
+        self.predicted.retain(|_, v| !v.is_empty());
+        self.pred_head.retain(|k, _| members.contains(&k.author));
+        self.hinted.retain(|_, (author, _, _, _)| members.contains(author));
+        for e in &swept {
+            self.voided(e, pe_seams::agree::VoidReason::AfterLeave, at);
+        }
+        for f in frames {
+            self.rebuild_reporting(f, true);
+        }
+    }
+
     fn switch_epoch(&mut self, e: &Block, root: Hash, changes: Changes) {
         let old_members = self.cfg.members.clone();
         // The tally is per epoch; the world follows the silence tally's removals by `Remove{k, Departed}`, which every
@@ -4131,6 +4174,8 @@ impl Node {
             self.heard_new.remove(k);
             self.acting.remove(k);
             self.joined.remove(k);
+            // Its entries past E are never judged, so its count would never come down.
+            self.pending_by_author.remove(k);
         }
         let admitted_roles: Vec<(MemberKey, u32)> = changes.admits.into_iter().map(|(k, (_, r))| (k, r)).collect();
         let admitted: Vec<MemberKey> = admitted_roles.iter().map(|(k, _)| *k).collect();
@@ -4162,6 +4207,7 @@ impl Node {
         self.cfg.non_voters.sort();
         self.former.extend(leavers.iter().copied());
         self.former.retain(|m| !admitted.contains(m));
+        self.sweep_non_members(e.cut.at);
         self.start = self.core.certified_chain(e.id()).map(|chain| {
             let heads = e
                 .cut
@@ -5962,7 +6008,14 @@ impl Node {
         self.final_by_frame.range(..self.kept_from).count()
     }
 
-    /// Tests: every predicted entry keeps its own id, and none is also final at its frame. The predicted entries.
+    /// Tests: the entries asked for (`wanted`) and the hinted ones not yet held.
+    #[cfg(test)]
+    pub(crate) fn fetches_open(&self) -> (usize, usize) {
+        (self.wanted.len(), self.hinted.len())
+    }
+
+    /// Tests: every predicted entry keeps its own id, none is also final at its frame, and every predicted entry and
+    /// `pred_head` row is a member's. The predicted entries.
     #[cfg(test)]
     pub(crate) fn check_predicted(&self) -> usize {
         let mut n = 0;
@@ -5971,8 +6024,12 @@ impl Node {
             for (id, e) in v {
                 assert_eq!(*id, e.id(), "frame {f:?}: a predicted entry keeps another id");
                 assert!(!finals.contains(id), "frame {f:?}: an entry both final and predicted");
+                assert!(self.cfg.members.contains(&e.entry.author), "frame {f:?}: a non-member's entry predicted");
                 n += 1;
             }
+        }
+        for k in self.pred_head.keys() {
+            assert!(self.cfg.members.contains(&k.author), "a non-member's chain in pred_head");
         }
         n
     }
