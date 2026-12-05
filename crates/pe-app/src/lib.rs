@@ -74,4 +74,6 @@ pub mod standin;
 pub mod tower;
 pub mod trace;
 pub mod vr;
+#[cfg(test)]
+mod witness;
 pub mod world;
