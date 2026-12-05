@@ -2862,11 +2862,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // exact for its own cut, never passes a later cut's head on any chain. One that does (a state installed over the
         // floor's key) roots no cut that leaves those entries out, from either line: rung 2, counted, never the live
         // path (a wrong root) or `Pending` for good. Ahead of the live-or-held choice, so both answers are covered.
-        // Only chains the cut names: one it doesn't name (a member's chain a later cut dropped) says nothing here
-        // (@fable-reviewer's Low 2).
+        // A chain the cut doesn't name counts as head 0, as the heads rule below and the fold's `ends` check take it: a
+        // final cut never drops a chain its parent names (pe-agree's `Reject::DroppedChain`), so the floor's state may
+        // hold entries only on chains every later cut names, and one on a chain no cut has named yet is caught too
+        // (@fable-reviewer's Low 2 on fault 3).
         let floor_vector = self.ring.get(floor).map(|k| &k.vector);
-        let head = |chain: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(chain)).ok().map(|i| cut.heads[i].seq);
-        if floor_vector.is_some_and(|v| v.chains().any(|(c, m)| head(c).is_some_and(|h| h < m.seq))) {
+        let head = |chain: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(chain)).map_or(0, |i| cut.heads[i].seq);
+        if floor_vector.is_some_and(|v| v.chains().any(|(c, m)| head(c) < m.seq)) {
             self.reruns.floor_past_cut += 1;
             return Some(Err(RootError::Damaged));
         }

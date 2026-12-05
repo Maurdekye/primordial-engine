@@ -825,9 +825,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     mark at the floor agreed with the key (the live path) and `Pending` for good where it didn't. With the present
     waiting at the floor the job waits too; the swap comes at the first grid frame above it once the present moves on.
     While a late entry waits, a guard covers a floor state wrong for any reason: a covered cut whose head on some chain
-    it names is below the floor key's vector goes to rung 2 (`Damaged`, counted in `RerunCounts::floor_past_cut`), ahead
-    of the live-or-held choice. A cut that holds a late entry and leaves out my own held-over one matches neither line,
-    and waits as any held-over case does.
+    (a chain it doesn't name counting as 0: a final cut never drops a chain its parent names) is below the floor key's
+    vector goes to rung 2 (`Damaged`, counted in `RerunCounts::floor_past_cut`), ahead of the live-or-held choice. A cut
+    that holds a late entry and leaves out my own held-over one matches neither line, and waits as any held-over case
+    does.
   - **Scripts in the copy** (P4b) [V `logic.rs`]: the seed carries a fork of the live runner
     (`ScriptRunner::fork_runner`; pe-logic's `LogicRunner::fork`, one module library shared, its own per-frame state),
     and the job's thread gets the runner's stack (`stack_size`). A runner that can't fork gives no copy, and the job
