@@ -4516,6 +4516,7 @@ pub(crate) mod tests {
             budget_frames: None,
             hold_final_below: None,
             stalled: Some((60..120, gap)),
+            seen: None,
         });
         let status = Arc::new(pe_render::notices::StatusLine::default());
         let agree = Box::new(SoloAgreement::new(LineId::origin()));
@@ -4555,6 +4556,7 @@ pub(crate) mod tests {
             budget_frames: Some(60),
             hold_final_below: Some(Frame(360)),
             stalled: None,
+            seen: None,
         });
         let status = Arc::new(pe_render::notices::StatusLine::default());
         let agree = Box::new(SoloAgreement::new(LineId::origin()));
@@ -6250,6 +6252,9 @@ pub(crate) mod tests {
         /// then takes its usual delay, as packets a sender held and released together would (the E1 harness's burst
         /// mode, crate::resolve_cost). Unlike `dark`, nothing sent after `until` waits.
         pub(crate) hold: ByLink<(i64, i64)>,
+        /// If set, `hold` applies to this lane only: a member whose entry stream (Action) backs up while its small
+        /// protocol messages still pass, as pe-net's separate per-lane streams allow (the joiner refresh row).
+        pub(crate) hold_lane: Arc<std::sync::Mutex<Option<Lane>>>,
         /// v0.1.3 P2-4's lossy links, by (from, to), per mille: a message is lost with the first chance, and one that
         /// isn't arrives a second time, with its own delay, with the second. pe-net's streams never lose a message;
         /// these model the guarantee not resting on the transport (v0.1.3 design note 5).
@@ -6305,6 +6310,10 @@ pub(crate) mod tests {
             };
             let now = self.hub.now.load(Ordering::SeqCst);
             let held = self.hub.hold.lock().expect("the holds").get(&(self.me, to)).copied();
+            let held = match *self.hub.hold_lane.lock().expect("the hold lane") {
+                Some(l) if l != lane => None,
+                _ => held,
+            };
             let leaves = match held {
                 Some((from, until)) if from <= now && now < until => until,
                 _ => now,
@@ -6581,6 +6590,32 @@ pub(crate) mod tests {
         /// While the replica's frame is in this range, it reports a stalled late-entry re-run whose copy trails the
         /// present by `.1` frames (P5's status line).
         stalled: Option<(std::ops::Range<u64>, u64)>,
+        /// If set, the replica's protocol faults and re-run counts (`refresh_misses` among them), written after each
+        /// advance and finalize: a test reads what pe-replica counts but the seam doesn't carry.
+        seen: Option<Seen>,
+    }
+
+    impl Damaged {
+        /// Whether a running job, if one ran before `call`, was cancelled by it: it stopped neither done, failed nor
+        /// missed, and no job runs after, or another started in its place.
+        fn cancels<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+            let counts = |d: &Self| {
+                let r = d.inner.reruns();
+                (r.started, r.done + r.failed + r.missed)
+            };
+            let (had, before) = (Replica::rerun_status(&self.inner).job.is_some(), counts(self));
+            let out = call(self);
+            let after = counts(self);
+            let gone = Replica::rerun_status(&self.inner).job.is_none() || after.0 > before.0;
+            (out, had && after.1 == before.1 && gone)
+        }
+
+        fn note_seen(&self) {
+            if let Some(seen) = &self.seen {
+                let mut c = seen.lock().expect("the counts");
+                (c.faults, c.reruns) = (self.inner.faults(), self.inner.reruns());
+            }
+        }
     }
 
     /// The Sim's entry source, with a change reported at `from` once ([`Damaged::rewind`]).
@@ -6697,6 +6732,7 @@ pub(crate) mod tests {
                 let n = ids.into_iter().filter(|id| self.inner.damage_body(*id, [0.01, 0.0, 0.0])).count();
                 self.damaged.fetch_add(n as u64, Ordering::SeqCst);
             }
+            self.note_seen();
             a
         }
         fn outcome(&self, entry: &EntryRef) -> Option<(Frame, pe_seams::Outcome)> {
@@ -6717,14 +6753,21 @@ pub(crate) mod tests {
             if self.hold_final_below.is_some_and(|f| self.inner.frame() < f) {
                 return pe_seams::Finalized::NotReady;
             }
-            self.inner.finalize(cut, source)
+            let f = self.inner.finalize(cut, source);
+            self.note_seen();
+            f
         }
         fn replay_to(
             &mut self,
             cut: &Cut,
             source: &mut dyn pe_seams::EntrySource,
         ) -> Result<pe_seams::Hash, pe_seams::RootError> {
-            self.inner.replay_to(cut, source)
+            let (out, cancelled) = self.cancels(|d| d.inner.replay_to(cut, source));
+            if cancelled && let Some(seen) = &self.seen {
+                seen.lock().expect("the counts").replay_cancelled += 1;
+            }
+            self.note_seen();
+            out
         }
         fn tree(&self, root: &pe_seams::Hash) -> Option<Box<dyn pe_seams::Tree + '_>> {
             self.inner.tree(root)
@@ -6741,7 +6784,12 @@ pub(crate) mod tests {
             import: pe_seams::CutImport,
             source: &mut dyn pe_seams::EntrySource,
         ) -> Result<pe_seams::Hash, pe_seams::ImportError> {
-            self.inner.import_at_cut(group, import, source)
+            let (out, cancelled) = self.cancels(|d| d.inner.import_at_cut(group, import, source));
+            if cancelled && let Some(seen) = &self.seen {
+                seen.lock().expect("the counts").import_cancelled += 1;
+            }
+            self.note_seen();
+            out
         }
         fn view(&self) -> Arc<FrameView> {
             self.inner.view()
@@ -6841,6 +6889,7 @@ pub(crate) mod tests {
                 budget_frames: None,
                 hold_final_below: None,
                 stalled: None,
+                seen: None,
             });
             let slot = Arc::new(FrameSlot::new());
             let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
@@ -6855,6 +6904,470 @@ pub(crate) mod tests {
             sims.push((sim, slot, Vec::new()));
         }
         sims
+    }
+
+    /// The inviter's network hook in [`join_refresh_run`]: from `at` on, it writes one `Admit` of `joiner` (app.md 4's
+    /// inviter, without its messages), and keeps agreement's start record once the epoch that admits it began, as
+    /// net.rs's inviter sends it to the joiner. It keeps v0.1.3's join guard (U3 b, `Inviter::awaits_members`): the
+    /// joiner's ready frame is the stamp at `at`, and the `Admit` waits while agreement awaits a member other than the
+    /// joiner and this one at that frame (S3 v1.23's `awaited`). `written_at` is when it went.
+    struct AdmitOnce {
+        me: MemberKey,
+        joiner: MemberKey,
+        at: HostTime,
+        ready: Option<Frame>,
+        written_at: Arc<std::sync::Mutex<Option<HostTime>>>,
+        start: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl NetHook for AdmitOnce {
+        fn on_event(&mut self, _: &NetEvent, _: &mut dyn Agreement, _: &dyn WorldFacts) {}
+        fn on_tick(&mut self, _: HostTime, agree: &mut dyn Agreement, _: &dyn WorldFacts) {
+            let mut start = self.start.lock().expect("the start");
+            if start.is_none() && agree.epoch() >= 1 {
+                *start = agree.epoch_start();
+            }
+        }
+        /// pe-app's own messages (the joiner's `JoinImported`) are the hook's, as net.rs's hook takes them.
+        fn claim(&mut self, _: MemberKey, bytes: &[u8], _: HostTime, _: &dyn Agreement) -> bool {
+            crate::join::AppMsg::decode(bytes).is_some()
+        }
+        fn take_entry(&mut self, world: &dyn WorldFacts, agree: &dyn Agreement, now: HostTime) -> Option<Vec<u8>> {
+            let mut written = self.written_at.lock().expect("the Admit's time");
+            if written.is_some() || now < self.at {
+                return None;
+            }
+            let ready = *self.ready.get_or_insert(world.stamp().expect("take_entry's world names the stamp"));
+            if agree.awaited(ready).iter().any(|m| *m != self.joiner && *m != self.me) {
+                return None;
+            }
+            *written = Some(now);
+            Some(pe_seams::Admit::new(self.joiner, crate::genesis::Role::Joiner.perms()).encode().to_vec())
+        }
+    }
+
+    /// A member's replica counts in [`join_refresh_run`] ([`Damaged::seen`]): pe-replica's protocol faults and re-run
+    /// counts, and the running jobs an import or a rung-1 replay cancelled (pe-replica's `cancel_rerun`, which counts
+    /// none), each counted in the wrapper around the call that cancels.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct SeenCounts {
+        faults: u64,
+        reruns: pe_replica::rerun::RerunCounts,
+        import_cancelled: u64,
+        replay_cancelled: u64,
+    }
+
+    type Seen = Arc<std::sync::Mutex<SeenCounts>>;
+
+    /// A member of [`join_refresh_run`]: its Sim, its replica's counts and its agreement's events.
+    type JoinSim = (Sim, Seen, Arc<std::sync::Mutex<Vec<AgreeEvent>>>);
+
+    /// What one member of [`join_refresh_run`] saw.
+    #[derive(Debug, Default)]
+    struct JoinMember {
+        diverge: pe_diverge::Counters,
+        /// pe-replica's protocol faults and re-run counts ([`Damaged::seen`]).
+        replica_faults: u64,
+        reruns: pe_replica::rerun::RerunCounts,
+        /// Agreement's faults, as it reported them.
+        agree_faults: Vec<String>,
+        /// Running jobs an import, and a rung-1 replay, cancelled ([`SeenCounts`]).
+        import_cancelled: u64,
+        replay_cancelled: u64,
+        /// Whether a re-run job still ran at the end.
+        job_open: bool,
+        final_frame: Option<Frame>,
+    }
+
+    /// What [`join_refresh_run`] saw.
+    #[derive(Debug, Default)]
+    struct JoinSeen {
+        /// The frame of E, the cut that admitted B.
+        e: Frame,
+        /// When B's import ended (`Sim::joining` false), in frames after E; `None` if it hadn't by the end.
+        joined_after: Option<u64>,
+        a: JoinMember,
+        c: JoinMember,
+        /// D, in the three-founder run.
+        d: Option<JoinMember>,
+        b: JoinMember,
+        /// The most entries, and bytes as pe-agree's hold counts them (payload + 200), B's agreement held below E at
+        /// once (S2 v1.28's `entries_held`, read over the 4 s below E after each tick).
+        held_most: (usize, usize),
+        /// B's tick time while it held entries below E, and otherwise: (ticks, mean, longest), wall time.
+        tick_holding: (u64, Duration, Duration),
+        tick_rest: (u64, Duration, Duration),
+        /// Each member's final frame (A, C, B) at each whole second.
+        finality: Vec<(u64, [Option<u64>; 3])>,
+        /// When A's `Admit` went (the join guard may hold it past 3 s), and the run's last frame.
+        admit_at: Option<HostTime>,
+        last_frame: u64,
+    }
+
+    impl JoinSeen {
+        /// Every member, named.
+        fn members(&self) -> Vec<(&'static str, &JoinMember)> {
+            let mut v = vec![("A", &self.a), ("C", &self.c)];
+            v.extend(self.d.as_ref().map(|d| ("D", d)));
+            v.push(("B", &self.b));
+            v
+        }
+
+        /// Each member's longest stand-still of finality once B is in, in whole seconds (A, C, B).
+        fn longest_still(&self) -> [u64; 3] {
+            let after: Vec<_> = self.finality.iter().filter(|(_, ff)| ff[2].is_some()).collect();
+            std::array::from_fn(|i| {
+                let (mut run, mut most) = (0, 0);
+                for w in after.windows(2) {
+                    run = if w[1].1[i] == w[0].1[i] { run + 1 } else { 0 };
+                    most = most.max(run);
+                }
+                most
+            })
+        }
+    }
+
+    impl std::fmt::Display for JoinSeen {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            writeln!(
+                f,
+                "Admit at {:?} s, E at frame {}, B's import ended {:?} frames after it; last frame {}",
+                self.admit_at.map(|t| t.0 as f64 / 1e9),
+                self.e.0,
+                self.joined_after,
+                self.last_frame
+            )?;
+            for (who, m) in self.members() {
+                let (d, r) = (&m.diverge, &m.reruns);
+                writeln!(
+                    f,
+                    "{who}: final {:?}; cuts compared {} matched {}, damaged {}, diverged {}, splits {}, rung failures \
+                     {}, joins {} (failed {}), refreshes {} (trusted {}, failed {}, unservable {}, not yet {}); \
+                     replica faults {}, refresh misses {}; re-runs started {}, done {}, missed {}, failed {}, \
+                     no base {}, cancelled by an import {} or a replay {}, open at the end {}; agreement \
+                     faults {:?}",
+                    m.final_frame.map(|f| f.0),
+                    d.cuts_compared,
+                    d.cuts_matched,
+                    d.damaged,
+                    d.diverged,
+                    d.root_splits,
+                    d.rung_failures,
+                    d.joins,
+                    d.join_failures,
+                    d.refreshes,
+                    d.refresh_trusted,
+                    d.refresh_failures,
+                    d.refresh_unservable,
+                    d.refresh_not_yet,
+                    m.replica_faults,
+                    r.refresh_misses,
+                    r.started,
+                    r.done,
+                    r.missed,
+                    r.failed,
+                    r.no_base,
+                    m.import_cancelled,
+                    m.replay_cancelled,
+                    m.job_open,
+                    m.agree_faults
+                )?;
+            }
+            writeln!(f, "B held below E at most {} entries, {} bytes (cap 4 MiB)", self.held_most.0, self.held_most.1)?;
+            writeln!(
+                f,
+                "B's ticks while holding (n, mean, max) {:?}, otherwise {:?}",
+                self.tick_holding, self.tick_rest
+            )?;
+            writeln!(f, "longest finality stand-still once B is in, s (A, C, B): {:?}", self.longest_still())?;
+            write!(f, "final frames by second (A, C, B): {:?}", self.finality)
+        }
+    }
+
+    /// One tick of a [`join_refresh_run`] member, timed (wall time).
+    fn timed_tick(sim: &mut Sim, now: HostTime) -> Duration {
+        let t = Instant::now();
+        sim.tick(now);
+        t.elapsed()
+    }
+
+    /// The joiner refresh end to end (@ticket:primordial-engine/pe-app-row-for-the-joiner-refresh-at-n-2-no-app-t,
+    /// option (1)): A and a slow C (and D, `with_d`) over the test Hub on scripted host time, then joiner B, started as
+    /// net.rs starts one (pe-agree's `Node::join` from A's start record, an empty replica, pe-diverge's join at E). A's
+    /// `Admit` is due at 3 s and goes once v0.1.3's join guard lets it ([`AdmitOnce`]). Links take 25 ms. From the
+    /// moment the `Admit` goes, C's entry stream is slow for `c_hold_s` seconds: the entries it sends to A and to B
+    /// leave at the hold's end, while its votes and other protocol messages pass (the Hub's `hold` on the Action lane;
+    /// C's links deliver by arrival, the others first in, first out). That is the window the guard leaves open: entries
+    /// C stamps between the `Admit` and E reach A after E is proposed, so they may miss E's cut itself, as pe-agree's
+    /// `late_author_join` models with stamps late and votes on time. B's import at E lacks them, and they reach B after
+    /// it, below E. B's agreement keeps nothing below E but holds those (`entries_held`), and its replica notes them
+    /// (`note_lacked`) and refreshes at a later cut. Runs `after_s` seconds past B's start.
+    fn join_refresh_run(c_hold_s: f64, with_d: bool, after_s: u64) -> JoinSeen {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::test_util::TestKeys;
+        const LINK_NS: i64 = 25_000_000;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(23, 4);
+        let (a, c, b, d) = (keys.key(0), keys.key(1), keys.key(2), keys.key(3));
+        let founders: Vec<usize> = if with_d { vec![0, 1, 3] } else { vec![0, 1] };
+        let nf = founders.len();
+        let mut members: Vec<MemberKey> = founders.iter().map(|&i| keys.key(i)).collect();
+        members.sort();
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in [a, b, c, d] {
+            for to in [a, b, c, d] {
+                if from != to {
+                    hub.delay.lock().expect("the delays").insert((from, to), LINK_NS);
+                    if from != c {
+                        hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+                    }
+                }
+            }
+        }
+        let damaged = |inner| Damaged {
+            inner,
+            at: None,
+            damaged: Arc::default(),
+            half_from: None,
+            half_base: None,
+            rewind: None,
+            budget_frames: None,
+            hold_final_below: None,
+            stalled: None,
+            seen: Some(Seen::default()),
+        };
+        *hub.hold_lane.lock().expect("the hold lane") = Some(Lane::Action);
+        let start = Arc::new(std::sync::Mutex::new(None));
+        let written_at = Arc::new(std::sync::Mutex::new(None));
+        let mut sims: Vec<JoinSim> = Vec::new();
+        for &i in &founders {
+            let me = keys.key(i);
+            let node = Node::new(
+                NodeConfig::new(line, members.clone(), genesis.clone()),
+                Box::new(keys.signer(i)),
+                Box::new(keys.clone()),
+                HostTime(0),
+            );
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let inner =
+                crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let replica = damaged(inner);
+            let counts = replica.seen.clone().expect("counted");
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let hook: Option<Box<dyn NetHook>> = (me == a).then(|| {
+                Box::new(AdmitOnce {
+                    me: a,
+                    joiner: b,
+                    at: HostTime(3_000_000_000),
+                    ready: None,
+                    written_at: written_at.clone(),
+                    start: start.clone(),
+                }) as Box<dyn NetHook>
+            });
+            let slot = Arc::new(FrameSlot::new());
+            let sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot, Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), hook)
+                .with_event_log(log.clone())
+                .with_diverge(pe_diverge::Config::default(), None)
+                .expect("pe-diverge");
+            sims.push((sim, counts, log));
+        }
+        let mut seen = JoinSeen::default();
+        let mut joined_at = None;
+        let (mut holding, mut rest) = (Vec::new(), Vec::new());
+        let mut end = None;
+        for f in 1.. {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (sim, _, _) in sims.iter_mut().take(nf) {
+                timed_tick(sim, now);
+            }
+            if let (None, Some(t)) = (seen.admit_at, *written_at.lock().expect("the Admit's time")) {
+                // The Admit went this tick: C's entry stream is slow from now on, for `c_hold_s`.
+                seen.admit_at = Some(t);
+                let until = t.0 + (c_hold_s * 1e9) as i64;
+                for to in [a, b, d] {
+                    hub.hold.lock().expect("the holds").insert((c, to), (t.0, until));
+                }
+            }
+            if sims.len() > nf {
+                let took = timed_tick(&mut sims[nf].0, now);
+                let bs = &sims[nf].0;
+                let below = seen.e.0.saturating_sub(4 * hz)..seen.e.0;
+                let held: Vec<_> = below.flat_map(|g| bs.agree.entries_held(Frame(g)).unwrap_or_default()).collect();
+                let bytes = held.iter().map(|e| e.entry.payload.len() + 200).sum::<usize>();
+                seen.held_most = (seen.held_most.0.max(held.len()), seen.held_most.1.max(bytes));
+                if held.is_empty() {
+                    rest.push(took);
+                } else {
+                    holding.push(took);
+                }
+                if joined_at.is_none() && !bs.joining() {
+                    joined_at = Some(f);
+                }
+            } else if let Some(record) = start.lock().expect("the start").clone() {
+                // E is final at A: B starts from A's start record, as net.rs's joiner does.
+                let node = Node::join(
+                    NodeConfig::new(line, members.clone(), genesis.clone()),
+                    &record,
+                    0,
+                    &members,
+                    Box::new(keys.signer(2)),
+                    Box::new(keys.clone()),
+                    now,
+                )
+                .expect("B's start from A's record");
+                let mut world = pe_world::World::new(0, pe_world::BlobStore::default());
+                world.set_rate(RATE);
+                let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
+                config.local = Some(b);
+                let inner = ReplicaImpl::new(
+                    crate::fault::FaultWorld::new(pe_replica::PeWorld::new(world, DomainId(0)), None),
+                    config,
+                )
+                .expect("B's empty replica")
+                .with_runner(runner());
+                let replica = damaged(crate::world::with_reruns(inner));
+                let counts = replica.seen.clone().expect("counted");
+                let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let slot = Arc::new(FrameSlot::new());
+                let mut sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot, Budget::new(RATE))
+                    .with_local(b, keys.nonce(2, 0), Arc::new(StillHands([0.0, 1.0, 0.5])))
+                    .with_transport(Box::new(Port::new(b, hub.clone())), None)
+                    .with_event_log(log.clone())
+                    .with_diverge(pe_diverge::Config::default(), None)
+                    .expect("B's pe-diverge");
+                seen.e = sim.agree.final_cut().expect("B's E").cut.at.frame;
+                sim.join_at_final(a, now).expect("B's join starts");
+                end = Some(f + after_s * hz);
+                sims.push((sim, counts, log));
+            }
+            if f % hz == 0 {
+                let ff = |i: usize| sims.get(i).and_then(|s| s.0.agree.final_cut()).map(|c| c.cut.at.frame.0);
+                seen.finality.push((f / hz, [ff(0), ff(1), ff(nf)]));
+            }
+            assert!(f < 30 * hz || end.is_some(), "B never got a start record from A");
+            // Past `after_s`, on until every member's re-run jobs have ended (at most 10 s more), so the end state
+            // holds no job still running.
+            let jobs_open = || sims.iter().any(|(sim, _, _)| sim.replica.rerun_status().job.is_some());
+            if end.is_some_and(|e| f >= e && (f >= e + 10 * hz || !jobs_open())) {
+                seen.last_frame = f;
+                break;
+            }
+        }
+        let stats = |v: &[Duration]| {
+            let n = v.len() as u32;
+            let mean = if n == 0 { Duration::ZERO } else { v.iter().sum::<Duration>() / n };
+            (u64::from(n), mean, v.iter().max().copied().unwrap_or_default())
+        };
+        seen.tick_holding = stats(&holding);
+        seen.tick_rest = stats(&rest);
+        seen.joined_after = joined_at.map(|f: u64| f.saturating_sub(seen.e.0));
+        let member = |(sim, counts, log): &JoinSim| {
+            let c = *counts.lock().expect("the counts");
+            JoinMember {
+                diverge: sim.diverge_counters().cloned().unwrap_or_default(),
+                replica_faults: c.faults,
+                reruns: c.reruns,
+                agree_faults: log
+                    .lock()
+                    .expect("the log")
+                    .iter()
+                    .filter(|e| matches!(e, AgreeEvent::Fault(_)))
+                    .map(|e| format!("{e:?}"))
+                    .collect(),
+                final_frame: sim.agree.final_cut().map(|c| c.cut.at.frame),
+                import_cancelled: c.import_cancelled,
+                replay_cancelled: c.replay_cancelled,
+                job_open: sim.replica.rerun_status().job.is_some(),
+            }
+        };
+        seen.a = member(&sims[0]);
+        seen.c = member(&sims[1]);
+        seen.d = with_d.then(|| member(&sims[2]));
+        seen.b = member(&sims[nf]);
+        seen
+    }
+
+    /// Every member of a [`join_refresh_run`] (D too, in the three-founder run) counts no damage, divergence, split,
+    /// failed rung or fault, of its replica or its agreement, and ends with its final frame within 2 s of the run's
+    /// last frame: the end state, not each second, since re-runs step on threads of their own in wall time and a
+    /// loaded machine can hold finality for a scripted second (@fable-reviewer's Medium 2). Every member's re-run
+    /// jobs all ended (the run goes on until none runs): each done, missed (a lower late entry replaced it), or
+    /// cancelled by its member's own import, none failed, none without a base, none cancelled by a rung-1 replay. B
+    /// joined once and missed no refresh, and no refresh of B's failed or found nobody to serve it. The Node's
+    /// `held_below_dropped` (a held entry dropped at the hold's cap) can't be read through the seam here; its
+    /// consequence, a late entry the replica can't see, counts in `refresh_misses`.
+    fn assert_clean(seen: &JoinSeen) {
+        assert!(seen.joined_after.is_some(), "B's join never ended: {seen}");
+        let hz = u64::from(RATE.hz());
+        for (who, m) in seen.members() {
+            let d = &m.diverge;
+            assert_eq!(
+                (d.damaged, d.diverged, d.root_splits, d.rung_failures),
+                (0, 0, 0, 0),
+                "{who} was damaged, diverged or failed a rung: {seen}"
+            );
+            assert_eq!((m.replica_faults, m.agree_faults.len()), (0, 0), "{who} counted a fault: {seen}");
+            assert!(
+                m.final_frame.is_some_and(|f| f.0 + 2 * hz >= seen.last_frame),
+                "{who}'s finality ended more than 2 s behind: {seen}"
+            );
+            let r = &m.reruns;
+            assert_eq!(
+                (r.failed, r.no_base, m.replay_cancelled, m.job_open, r.started),
+                (0, 0, 0, false, r.done + r.missed + m.import_cancelled),
+                "{who}'s re-run jobs failed, had no base, were cancelled by a replay or didn't all end: {seen}"
+            );
+        }
+        let d = &seen.b.diverge;
+        assert_eq!(
+            (d.joins, d.join_failures, d.refresh_failures, d.refresh_unservable, seen.b.reruns.refresh_misses),
+            (1, 0, 0, 0, 0),
+            "B's join or refresh went wrong: {seen}"
+        );
+    }
+
+    /// [`join_refresh_run`] with three founders, A, a slow C and D (option (1) of the joiner refresh row, as the
+    /// coordinator ruled): C's entries are held 6 s from the `Admit`, and E goes final without C's vote, on A's and
+    /// D's (the quorum at n = 3 is 2), lacking the entries C stamped between the `Admit` and E. They reach B after its
+    /// import, below E, where its agreement holds them, and B refreshes on them with no miss. Nothing is damaged or
+    /// diverges, and nobody counts a fault. Prints the measurements the ruling asked for: the hold's most against its
+    /// 4 MiB cap (this row's own figure: a real world's import takes longer, and the backlog grows with it), and B's
+    /// tick time while it holds (wall time, an upper bound on the scan).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_whose_import_lacks_a_slow_member_s_late_entries_refreshes_and_nothing_diverges() {
+        let seen = join_refresh_run(6.0, true, 20);
+        println!("join refresh row, three founders (A, C, D): {seen}");
+        assert_clean(&seen);
+        assert!(
+            seen.held_most.0 > 0,
+            "C's late entries below E never reached B: the row doesn't test the refresh: {seen}"
+        );
+        assert!(seen.b.diverge.refreshes > 0, "B never refreshed: {seen}");
+    }
+
+    /// [`join_refresh_run`] at two founders, A and C, with C's entries held 6 s from the `Admit`: the ticket's own
+    /// n = 2 case, under v0.1.3's join guard. Every cut needs C's vote, and C abstains from a cut that omits its own
+    /// entries, but only twice between final cuts and for two views an entry (agreement.md 675-690). Past that bound C
+    /// votes, and E goes final without the entries C stamped after the `Admit`, so B's import at E lacks them and B
+    /// refreshes on them, with the same outcome as the three-founder row.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn at_two_players_entries_held_past_the_abstention_bound_miss_e_and_the_joiner_refreshes_on_them() {
+        let seen = join_refresh_run(6.0, false, 20);
+        println!("join refresh row, two founders (A, C): {seen}");
+        assert_clean(&seen);
+        assert!(
+            seen.held_most.0 > 0,
+            "C's late entries below E never reached B: the row doesn't test the refresh: {seen}"
+        );
+        assert!(seen.b.diverge.refreshes > 0, "B never refreshed: {seen}");
     }
 
     /// F3 at n = 2 (@engine-architect's L2 on fc24bc9c; F3 S5, the user's ruling "2"): member 1 at half speed. Every
@@ -7026,6 +7539,7 @@ pub(crate) mod tests {
                 budget_frames: None,
                 hold_final_below: None,
                 stalled: None,
+                seen: None,
             });
             let slot = Arc::new(FrameSlot::new());
             let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
