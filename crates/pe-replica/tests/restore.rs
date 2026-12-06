@@ -2597,6 +2597,116 @@ fn a_tail_held_past_the_time_cap_ends_in_rung_2_not_a_hang() {
     assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
 }
 
+/// The held-over item's run (pe-replica-a-held-over-re-run-job-seeded-from-a-b; @shader-lang's app trace i2r-trace3,
+/// @fable-reviewer's reading): a chain dark from 54 while the others' cuts go final to 288, then finality stalls while
+/// the present runs on to 1000. The dark chain's backlog arrives, and its job re-runs from below 54 and swaps in at T,
+/// more than eight seconds of frames above the floor, so the job's kept states (its newest eight, one a second) are
+/// all above the floor. Then a cut made before the backlog came, lacking it, goes final just above the floor, and the
+/// cuts holding it go final after, up past T. The held-over rule starts a job for the backlog's part in the lacking
+/// cut's span, from below every kept state of the first job's. `gone`: the source drops its frames below it after the
+/// swap, as pe-agree's time cap does. Returns the replica, its faults before the lacking cut, and each cut after it
+/// with its verdict.
+fn held_over_run(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, u64, Vec<(u64, Finalized)>) {
+    let (live, mut s, _) = small_pit(1200, 16, 10_000, Some(30), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
+    let mut held: Vec<SignedEntry> = Vec::new();
+    // Its entries from 54 up to 1000 are its backlog; from 1000 on it sends on time, as in the oracle's source.
+    for es in s.entries.range_mut(Frame(54)..Frame(1000)).map(|(_, es)| es) {
+        held.extend(es.iter().filter(|e| e.entry.chain == dark).cloned());
+        es.retain(|e| e.entry.chain != dark);
+    }
+    // The source without the backlog, for the cut made before it came.
+    let (mut without, mut ws, _) = small_pit(1200, 16, 10_000, None, None);
+    for es in ws.entries.range_mut(Frame(54)..).map(|(_, es)| es) {
+        es.retain(|e| e.entry.chain != dark || e.entry.stamp >= Frame(1000));
+    }
+    let (mut oracle, mut all, _) = small_pit(1200, 16, 10_000, None, None);
+    drive(&mut live, &mut s, 300, Some(1), None);
+    let floor = live.floor_frame();
+    assert!(floor >= Frame(288) && floor < Frame(300), "the others' cuts final to about 296: {floor:?}");
+    // Finality stalls; the present runs on.
+    let mut present = 300;
+    while present < 1000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let faults = live.faults();
+    let newest = held.iter().map(|e| e.entry.stamp).max().expect("held");
+    for e in held {
+        s.add(e);
+    }
+    s.horizon = Some(newest);
+    while live.reruns().swaps == 0 && present < 1400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("the backlog's job swapped in");
+    let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());
+    assert!(t.0 > floor.0 + 8 * hz, "T {t:?} more than eight seconds above the floor {floor:?}");
+    let first = live.reruns();
+    assert_eq!((first.started, first.swaps, first.failed), (1, 1, 0), "the backlog's job: {first:?}");
+    if let Some(g) = gone {
+        s.gone = Frame(g);
+    }
+    // The cut made before the backlog came, just above the floor: it lacks the backlog there.
+    let lacking_at = floor.0 + K;
+    without.advance(Frame(lacking_at + 2), &mut ws);
+    let lacking = cut_at(&ws, 2001, lacking_at);
+    let root = without.grid_root(Frame(lacking_at)).expect("the set without the backlog");
+    assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    // The cuts holding it, from the next one up past T, each at the oracle's root.
+    oracle.advance(Frame(t.0 + 4 * K + 2), &mut all);
+    let mut height = 2001;
+    let mut g = lacking_at + K;
+    let mut roots = Vec::new();
+    while g <= t.0 + 2 * K {
+        height += 1;
+        let cut = cut_at(&s, height, g);
+        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
+        let fc = FinalCut { cut, root: want, voters: vec![] };
+        let mut verdict = live.finalize(&fc, &mut s);
+        while verdict == Finalized::NotReady && present < 2000 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            verdict = live.finalize(&fc, &mut s);
+        }
+        roots.push((g, verdict));
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        g += if g < t.0 { (t.0 - g).min(8 * K) / K * K } else { K }.max(K);
+    }
+    let r = live.reruns();
+    eprintln!(
+        "held (a) gone {gone:?}: floor {floor:?}, T {t:?}, verdicts {roots:?}; {r:?}; faults {faults} -> {}",
+        live.faults()
+    );
+    (live, faults, roots)
+}
+
+/// [`held_over_run`] with the source capped at 200 after the swap, by the job the held-over rule starts
+/// (@fable-reviewer's question 2, fix (B)): its base frame is below the cap, which was knowable before it started. So
+/// no job starts to fail; the change takes the no-base path (counted, with its fault), and the cuts answer `Damaged`
+/// for rung 2.
+#[test]
+fn a_held_over_job_whose_base_frame_the_source_dropped_is_never_started() {
+    let (live, faults, verdicts) = held_over_run(Some(200));
+    let r = live.reruns();
+    assert_eq!(
+        (r.started, r.failed, r.no_base),
+        (1, 0, 1),
+        "no second job, none failed, one no-base for a dropped base frame: {r:?}"
+    );
+    assert_eq!(live.faults(), faults + 1, "the no-base path's one fault, and nothing else faulted");
+    assert!(!verdicts.is_empty(), "the cuts holding the backlog went final");
+    assert!(
+        verdicts.iter().all(|(_, v)| *v == Finalized::Damaged),
+        "none left NotReady; the cuts holding the backlog answer Damaged, for rung 2: {verdicts:?}"
+    );
+}
+
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
 /// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
 #[test]
