@@ -1204,7 +1204,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     counts and any epoch switch, in the order an unsliced finalize uses. Until then the cut stays at the head of the
     final queue, the state a cut waiting for an entry is in: `final_cut` and every read of the final log answer as
     before it, and `would_land` answers `None`. A change of the queue's head (an epoch switch clears it) drops what was
-    read out. The judge walk isn't bounded (about 0.3 us an entry [V]), and the publish stays linear in the cut's
+    read out. The judge spends the allowance too, so a cut of 2,500 to 5,000 entries publishes a tick later than before. The judge walk isn't bounded (about 0.3 us an entry [V]), and the publish stays linear in the cut's
     entries: one cut of a 5-minute backlog (55,094 entries) published in 44-48 ms on the development PC [V, one
     run], against ~205 ms for its whole finalize in one tick before. Rows (node_tests/sliced.rs): a member reading cuts out 7 entries a tick finalizes the same log as members reading
     them out at once, after a long return, with a fork arriving mid read-out, and with a Leave whose cut, read out over

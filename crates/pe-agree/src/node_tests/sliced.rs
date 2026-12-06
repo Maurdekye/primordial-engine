@@ -148,3 +148,36 @@ fn a_cut_read_out_over_ticks_switches_the_epoch_as_one_read_out_at_once() {
         assert!(st.switched_while_applying, "seed {seed}: the cut that switched member 0's epoch was read out at once");
     }
 }
+
+/// The publish's changed-frame test ((i-2)): an entry served pending, then void as back-stamped by its cut, isn't
+/// final, so its frame's view drops it at the publish. Member 2 is idle; two entries of its chain are made by hand,
+/// the second stamped below the first, and reach every member.
+#[test]
+fn a_served_entry_its_cut_voids_as_back_stamped_leaves_the_frames_view() {
+    for seed in [2111u64, 2112] {
+        let mut s = Sim::new(3, seed);
+        s.per_frame[2] = None;
+        s.every_ms[2] = 0;
+        s.run(1_000);
+        let p = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let first = s.builders[2].next(Class::Input, p, Bytes::from_static(b"first"));
+        let back = s.builders[2].next(Class::Input, Frame(p.0 - 10), Bytes::from_static(b"back"));
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![first, back.clone()])));
+        let from = s.keys.key(2);
+        for i in 0..3 {
+            let _ = s.nodes[i].receive(from, Lane::Action, &bytes, HostTime(s.now));
+        }
+        let (f, id) = (back.entry.stamp, back.id());
+        let served = |s: &Sim, i: usize| s.nodes[i].entries_at(f).is_some_and(|v| v.iter().any(|e| e.id() == id));
+        assert!(served(&s, 0) && served(&s, 1), "seed {seed}: the back-stamped entry isn't served pending");
+        while (0..2).any(|i| s.nodes[i].void_reason(&id).is_none()) {
+            assert!(s.now < 4_000 * MS, "seed {seed}: the back-stamped entry never became void");
+            let next = s.now / MS + 1;
+            s.run(next);
+        }
+        for i in 0..2 {
+            assert_eq!(s.nodes[i].void_reason(&id), Some(VoidReason::BackStamped), "seed {seed}: member {i}");
+            assert!(!served(&s, i), "seed {seed}: member {i} still serves the back-stamped entry at {f:?}");
+        }
+    }
+}
