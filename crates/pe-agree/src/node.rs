@@ -3408,7 +3408,10 @@ impl Node {
         // A cut that waits for entries it names, or went final after the batch's read-out began, was never published
         // with the ones before it.
         #[cfg(test)]
-        if self.published_in_call > 0 && !self.final_queue.is_empty() && !self.head_lacks_entries && !self.deferred_in_call
+        if self.published_in_call > 0
+            && !self.final_queue.is_empty()
+            && !self.head_lacks_entries
+            && !self.deferred_in_call
         {
             self.published_apart += 1;
         }
@@ -3649,14 +3652,12 @@ impl Node {
                     self.predicted.remove(&stamp);
                 }
             }
-            let served_set: Option<HashSet<EntryRef>> =
-                (served.len() > 16).then(|| served.iter().copied().collect());
+            let served_set: Option<HashSet<EntryRef>> = (served.len() > 16).then(|| served.iter().copied().collect());
             let was_served = |id: &EntryRef| match &served_set {
                 Some(set) => set.contains(id),
                 None => served.contains(id),
             };
-            if js.iter().any(|(place, id, _, candidate)| was_served(id) != (*candidate && !voided.contains(place)))
-            {
+            if js.iter().any(|(place, id, _, candidate)| was_served(id) != (*candidate && !voided.contains(place))) {
                 changed_below.insert(stamp);
             }
             touched.push(stamp);
