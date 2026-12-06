@@ -120,6 +120,22 @@ fn a_final_cut_read_out_over_ticks_finalizes_as_one_read_out_at_once() {
     }
 }
 
+/// Condition 1 on (i-2): the queued final cuts that can be judged are published in one call, as when every cut was
+/// published in the call that judged it, though one of them is read out over ticks (@fable-reviewer's main unit).
+/// pe-replica finalizes the newest final cut: handed the first of two cuts that went final together alone, it re-based
+/// on it, and the second started a held-over re-run of the whole backlog (pe-app's join row, jobs/i2r-trace2.log).
+#[test]
+fn the_judgeable_queued_cuts_are_published_together_though_one_is_read_out_over_ticks() {
+    for seed in [2101u64, 2102, 2103] {
+        let st = sliced(seed, 7, false, false);
+        same_log(&st, 3, &format!("seed {seed}"));
+        let (apart, batches, dropped) = st.s.nodes[0].batch_counts();
+        eprintln!("seed {seed}: member 0: published apart {apart}, batches read out over ticks {batches}, dropped {dropped}");
+        assert_eq!(apart, 0, "seed {seed}: member 0 published a cut while a queued cut it could judge waited");
+        assert!(batches > 0, "seed {seed}: no batch of two cuts or more was read out over ticks");
+    }
+}
+
 #[test]
 fn a_fork_arriving_while_a_cut_is_read_out_changes_nothing_final() {
     for seed in [2103u64, 2104] {
@@ -146,6 +162,7 @@ fn a_cut_read_out_over_ticks_switches_the_epoch_as_one_read_out_at_once() {
             st.applying_checks, st.applying_after_switch
         );
         assert!(st.switched_while_applying, "seed {seed}: the cut that switched member 0's epoch was read out at once");
+        eprintln!("seed {seed}: member 0 batch counts (apart, over ticks, dropped behind the switch) {:?}", st.s.nodes[0].batch_counts());
     }
 }
 

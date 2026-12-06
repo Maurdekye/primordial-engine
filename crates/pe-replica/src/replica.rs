@@ -8735,6 +8735,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             // The value my_root's `Damaged` below an import tests (`imported`, cleared once a final cut at or above it
             // is finalized), not row B's `import_at`.
             below_import: self.imported.map(|(c, _)| c.frame),
+            jobs_started: self.reruns.started,
+            jobs_failed: self.reruns.failed,
             root_longest_walk_ns: self.root_stats.longest_walk_ns,
             root_dropped_walking: self.root_stats.dropped_walking,
             root_dropped_frames: self.root_stats.dropped_frames,

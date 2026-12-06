@@ -468,15 +468,18 @@ const TRIM_PER_TICK: usize = 5_000;
 
 /// How many judged entries [`Node::finalize`] reads out of the log per tick, at most, before it publishes a final cut
 /// (v0.1.3 (i-2), the on-time ticks after a long return: one cut of a 5-minute backlog judged 55,094 entries, and its
-/// finalize took ~110 ms in one tick [V]). The judge walk is one call per cut; the cut is published, all at once, in
-/// the tick its read-out completes. Until then the cut stays at the head of the final queue: the state a cut waiting
-/// for an entry is in, so nothing reads a part of it.
+/// finalize took ~110 ms in one tick [V]). The judge walk is one call per cut. The final queue's cuts that can be judged
+/// are read out in order and published together, all at once, in the tick the last read-out completes, as one call
+/// published them all before. Until then they stay in the final queue: the state a cut waiting for an entry is in, so
+/// nothing reads a part of them.
 const APPLY_PER_TICK: usize = 5_000;
 
-/// The head of the final queue, judged and being read out of the log over several ticks ([`APPLY_PER_TICK`]). What
-/// it gathers takes effect only when it's published, in the order finalize has always used.
+/// A cut of the final queue, judged and being read out of the log over several ticks ([`APPLY_PER_TICK`]). What it
+/// gathers takes effect only when it's published, in the order finalize has always used.
 struct Applying {
     block: BlockId,
+    /// The `finalize` call that judged it: a batch whose read-out began in an earlier call was read out over ticks.
+    began: u64,
     verdicts: Vec<(ChainKey, EntryRef, Verdict)>,
     highs: Vec<(ChainKey, Frame)>,
     /// The verdicts read out so far.
@@ -791,13 +794,24 @@ pub struct Node {
     trim_per_tick: usize,
     trim_budget: usize,
     trim_pending: bool,
-    /// [`APPLY_PER_TICK`] (a setting), what this tick may still read out, the cut being read out, and the most read
-    /// out in one tick so far.
+    /// [`APPLY_PER_TICK`] (a setting), what this tick may still read out, the read-outs of the final queue's first cuts
+    /// (in queue order), and the most read out in one tick so far.
     apply_per_tick: usize,
     apply_budget: usize,
-    applying: Option<Applying>,
+    applying: Vec<Applying>,
     applied_this_tick: usize,
     max_applied_per_tick: usize,
+    /// `finalize` calls so far, the cuts the current one published, and whether it stopped at a cut naming an entry
+    /// not held.
+    finalize_calls: u64,
+    published_in_call: u64,
+    head_lacks_entries: bool,
+    /// Tests: `finalize` calls that published a cut while a queued cut it could judge waited (none: the queue's
+    /// judgeable cuts are published together); calls that published two cuts or more, one read out over ticks; and cuts
+    /// read out behind a cut that ended the epoch, dropped unpublished.
+    published_apart: u64,
+    batches_over_ticks: u64,
+    dropped_behind_switch: u64,
     /// (9.2, a deferred merge) The driver's held merges: each package's base, and the final frame past which the hold
     /// lapses (twice the window past the merge's final cut).
     held_merges: BTreeMap<PackageId, (Frame, Frame)>,
@@ -1725,9 +1739,15 @@ impl Node {
             trim_pending: false,
             apply_per_tick: APPLY_PER_TICK,
             apply_budget: APPLY_PER_TICK,
-            applying: None,
+            applying: Vec::new(),
             applied_this_tick: 0,
             max_applied_per_tick: 0,
+            finalize_calls: 0,
+            published_in_call: 0,
+            head_lacks_entries: false,
+            published_apart: 0,
+            batches_over_ticks: 0,
+            dropped_behind_switch: 0,
             held_merges: BTreeMap::new(),
             merges_lapsed: 0,
             led_m: BTreeMap::new(),
@@ -3289,10 +3309,12 @@ impl Node {
 
     // ---- finality ----
 
-    /// The final cut `block`'s judge walk from the final heads ([`Applying`]): `None` while an entry it names isn't
-    /// held (asked for), or for a chain that doesn't link (a fault).
-    fn judge_final(&mut self, block: &Block) -> Option<Applying> {
-        let parent = self.final_heads.clone();
+    /// The judge walk of `block`, the cut at `i` in the final queue ([`Applying`]), from the cut before it: the final
+    /// heads, or the queued cut at `i - 1`, with the chain highs the read-outs before it gather (a publish moves only
+    /// those two of what the judge reads; the log isn't trimmed). `None` while an entry it names isn't held (asked
+    /// for), or for a chain that doesn't link (a fault).
+    fn judge_final(&mut self, block: &Block, i: usize) -> Option<Applying> {
+        let parent = if i == 0 { self.final_heads.clone() } else { self.final_queue[i - 1].0.cut.clone() };
         let mut verdicts: Vec<(ChainKey, EntryRef, Verdict)> = Vec::new();
         let mut highs: Vec<(ChainKey, Frame)> = Vec::new();
         let mut missing = Vec::new();
@@ -3302,7 +3324,12 @@ impl Node {
             if from == Some(h.entry) {
                 continue;
             }
-            match self.log.judge(&key, from, h.entry, self.final_high.get(&key).copied()) {
+            let high = self.applying[..i]
+                .iter()
+                .rev()
+                .find_map(|a| a.highs.iter().rev().find(|(k, _)| *k == key).map(|(_, f)| *f))
+                .or_else(|| self.final_high.get(&key).copied());
+            match self.log.judge(&key, from, h.entry, high) {
                 Ok((v, high)) => {
                     verdicts.extend(v.into_iter().map(|(id, v)| (key, id, v)));
                     if let Some(f) = high {
@@ -3328,6 +3355,7 @@ impl Node {
         }
         Some(Applying {
             block: block.id(),
+            began: self.finalize_calls,
             verdicts,
             highs,
             next: 0,
@@ -3343,209 +3371,260 @@ impl Node {
     /// Report the core's final blocks whose entries are all held, in order: each judged, read out of the log over as
     /// many ticks as [`APPLY_PER_TICK`] needs, then published at once.
     fn finalize(&mut self) {
+        self.finalize_calls += 1;
+        self.published_in_call = 0;
+        self.head_lacks_entries = false;
+        self.finalize_queue();
+        // A cut that waits for entries it names was never published with the ones before it.
+        if self.published_in_call > 0 && !self.final_queue.is_empty() && !self.head_lacks_entries {
+            self.published_apart += 1;
+        }
+    }
+
+    fn finalize_queue(&mut self) {
         if !self.ticked {
             return;
         }
-        while let Some((block, qc)) = self.final_queue.first().cloned() {
-            let block_id = block.id();
-            if self.applying.as_ref().is_some_and(|a| a.block != block_id) {
-                // The queue's head changed under it: what's read out so far is dropped, and the new head judged.
-                self.applying = None;
-            }
-            if self.applying.is_none() {
+        // The read-outs follow the queue from its head: one the queue no longer holds there goes, with those after it.
+        let keep = self.applying.iter().zip(&self.final_queue).take_while(|(a, (b, _))| a.block == b.id()).count();
+        self.applying.truncate(keep);
+        // Every queued cut that can be judged is read out, in order, under this tick's allowance, and none is published
+        // until all are: as when each call published every queued cut it could judge, the cuts that went final
+        // together reach the replica together. pe-replica's driver finalizes the newest final cut; handed the first of
+        // them alone, it re-based on it, and the next started a held-over re-run of the whole backlog (condition 1 on
+        // (i-2), @fable-reviewer's main unit).
+        let mut ready = 0;
+        while ready < self.final_queue.len() {
+            if ready == self.applying.len() {
                 if self.apply_budget == 0 {
-                    // This tick's allowance is spent: the cut waits for the next tick.
+                    // This tick's allowance is spent: the cuts wait for the next tick.
                     return;
                 }
-                let Some(a) = self.judge_final(&block) else { return };
-                self.apply_budget = self.apply_budget.saturating_sub(a.verdicts.len());
-                self.applying = Some(a);
-            }
-            let mut a = self.applying.take().expect("set above");
-            while a.next < a.verdicts.len() {
-                if self.apply_budget == 0 {
-                    self.applying = Some(a);
-                    return;
-                }
-                let (key, id, v) = a.verdicts[a.next];
-                a.next += 1;
-                self.apply_budget -= 1;
-                self.applied_this_tick += 1;
-                self.max_applied_per_tick = self.max_applied_per_tick.max(self.applied_this_tick);
-                let Some(e) = self.log.get(&key, &id).cloned() else { continue };
-                let fork = v == Verdict::Void(pe_log::VoidReason::Fork);
-                let candidate = v == Verdict::Effective;
-                a.judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork, candidate));
-                *a.pending.entry(key.author).or_default() += 1;
-                match v {
-                    Verdict::Effective => {
-                        let (f, author) = (e.entry.stamp, e.entry.author);
-                        let line = self.cfg.line;
-                        let rank = *a.ranks.entry((f, author)).or_insert_with(|| tie_rank(line, f, &author));
-                        a.groups.entry(f).or_default().push(((rank, author, e.entry.chain, e.entry.seq), e.clone()));
-                        a.effective.push(e)
-                    }
-                    Verdict::Void(pe_log::VoidReason::BackStamped) => a.back_stamped.push(e),
-                    // A fork of an included entry: the equivocation was reported when it arrived; it never applies.
-                    Verdict::Void(pe_log::VoidReason::Fork) => {}
-                }
-            }
-            // Read out: publish the cut, all at once, in the order finalize has always used.
-            let Applying { highs, effective, back_stamped, judged, pending, groups, .. } = a;
-            let old_ff = self.final_heads.at.frame;
-            self.final_queue.remove(0);
-            self.final_high.extend(highs);
-            // A final cut can make a chain silent, or restore it: rebuild the reports (scale fix 5.3).
-            self.lateness_dirty = true;
-            let at = block.cut.at;
-            for (author, n) in pending {
-                if let Some(c) = self.pending_by_author.get_mut(&author) {
-                    *c = c.saturating_sub(n);
-                }
-            }
-            for e in &back_stamped {
-                self.voided(e, pe_seams::agree::VoidReason::BackStamped, at);
-            }
-            let mut touched: Vec<Frame> = Vec::new();
-            // The epoch's final log has no earlier change: the epoch ends at the first cut with one.
-            let mut changes = Changes::default();
-            let mut tally = std::mem::take(&mut self.tally);
-            let (effective, mut after) = self.membership_rules(effective, &mut changes, &mut tally);
-            self.tally = tally;
-            let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
-            // The rules split their input between what they keep and `after`: a judged entry is final iff it was
-            // effective before them and isn't among the places they voided.
-            let voided: HashSet<ChainPlace> = after.iter().map(|(e, _)| place_of(e)).collect();
-            self.final_at.reserve(effective.len());
-            // Late ones (below the previous final frame): per author, and the lowest stamp.
-            let mut late: Vec<(MemberKey, u64)> = Vec::new();
-            let mut late_low: Option<Frame> = None;
-            for e in effective {
-                if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
-                    pe_seams::Remove::of(&e)
-                {
-                    // The world follows k's departure from this entry on: no member need sign another.
-                    self.departed_due.remove(&key);
-                }
-                // Its stamp is a judged one: `touched` takes it with the judged stamps below.
-                self.final_bytes += e.entry.payload.len() + 200;
-                self.final_at.insert(place_of(&e), at.height);
-                if e.entry.stamp < old_ff {
-                    match late.iter_mut().find(|(a, _)| *a == e.entry.author) {
-                        Some((_, n)) => *n += 1,
-                        None => late.push((e.entry.author, 1)),
-                    }
-                    late_low = Some(late_low.map_or(e.entry.stamp, |l| l.min(e.entry.stamp)));
-                }
-            }
-            // Into final_by_frame, a frame at a time: a frame with no final entries yet takes its group in order (by the
-            // keys the read-out made: no hashing), and needs no ordering below; one with some is put in order below.
-            let mut in_order: HashSet<Frame> = HashSet::new();
-            for (f, mut g) in groups {
-                if !voided.is_empty() {
-                    g.retain(|(_, e)| !voided.contains(&place_of(e)));
-                }
-                if g.is_empty() {
-                    continue;
-                }
-                g.sort_by_key(|x| x.0);
-                let fv = self.final_by_frame.entry(f).or_default();
-                if fv.is_empty() {
-                    in_order.insert(f);
-                }
-                fv.extend(g.into_iter().map(|(_, e)| e));
-            }
-            for (a, n) in late {
-                *self.late_finals.entry(a).or_default() += n;
-            }
-            if let Some(low) = late_low {
-                let row = self.late_low.entry(at.height).or_insert((at.frame, low));
-                row.1 = row.1.min(low);
-            }
-            for (e, reason) in after {
-                if reason == pe_seams::agree::VoidReason::LastMember && e.entry.author == self.me {
-                    // This member's Leave didn't apply: it stays, and may sign again.
-                    self.left = false;
-                }
-                self.voided(&e, reason, at);
-            }
-            if changes.leaves.contains_key(&self.me) {
-                // This member departs at this cut: its own Leave, or another's Remove of it (@chunks-reviewer's
-                // Medium on b5343f29). From here `submit` refuses as after a Leave, and `leave_settled` waits for the
-                // remaining members' word that E is final, as a leaver's does. Its app sees `members()` without it.
-                self.left = true;
-            }
-            self.final_heads = block.cut.clone();
-            let own_final = self.my_head.map_or(0, |(key, _, _)| {
-                let i = self.final_heads.heads.binary_search_by(|h| h.chain.cmp(&key.chain)).ok();
-                i.map(|i| self.final_heads.heads[i]).filter(|h| h.author == key.author).map_or(0, |h| h.seq)
-            });
-            self.abstained.progressed(own_final);
-            self.final_block = block.id();
-            self.final_cut = Some(FinalCut { cut: block.cut.clone(), root: qc.root, voters: qc.votes.clone() });
-            // The entries this cut judged leave the prediction: final now, or void. The rest stay predicted at their
-            // stamps, pending ones below the new final frame included (S2 v1.15). Below `kept_from` no view is kept to
-            // compare, so a frame is reported only if its set changed: an entry served and now final, or never served
-            // and now void, changes nothing (@fable-reviewer's M1 on 67e61e31b: it was reported on arrival and again here).
-            // A frame's view (final and predicted, in an order that depends on the set alone) changes only where a
-            // judged entry was served and isn't final, or is final and wasn't served; elsewhere a predicted entry became
-            // final, so only the frame's final entries are put in order. One pass per stamp, by the ids the prediction
-            // keeps: nothing is hashed here.
-            let mut changed_below: HashSet<Frame> = HashSet::new();
-            for (stamp, js) in judged {
-                // A stamp's judged entries are usually a handful: a short scan, no set built per stamp (a set past 16,
-                // so a burst at one stamp stays linear).
-                let mut served: Vec<EntryRef> = Vec::new();
-                if let Some(v) = self.predicted.get_mut(&stamp) {
-                    let big: Option<HashSet<EntryRef>> = (js.len() > 16).then(|| js.iter().map(|j| j.1).collect());
-                    let judged_id = |id: &EntryRef| match &big {
-                        Some(set) => set.contains(id),
-                        None => js.iter().any(|j| j.1 == *id),
-                    };
-                    v.retain(|(id, _)| {
-                        if judged_id(id) {
-                            served.push(*id);
-                            return false;
-                        }
-                        true
-                    });
-                    if v.is_empty() {
-                        self.predicted.remove(&stamp);
-                    }
-                }
-                let served_set: Option<HashSet<EntryRef>> =
-                    (served.len() > 16).then(|| served.iter().copied().collect());
-                let was_served = |id: &EntryRef| match &served_set {
-                    Some(set) => set.contains(id),
-                    None => served.contains(id),
+                let block = self.final_queue[ready].0.clone();
+                let Some(a) = self.judge_final(&block, ready) else {
+                    // It names an entry not held (asked for): the cuts before it are published, as before.
+                    self.head_lacks_entries = true;
+                    break;
                 };
-                if js.iter().any(|(place, id, _, candidate)| was_served(id) != (*candidate && !voided.contains(place)))
-                {
-                    changed_below.insert(stamp);
+                self.apply_budget = self.apply_budget.saturating_sub(a.verdicts.len());
+                self.applying.push(a);
+            }
+            if !self.read_out(ready) {
+                return;
+            }
+            ready += 1;
+        }
+        let over_ticks = self.applying[..ready].iter().any(|a| a.began < self.finalize_calls);
+        // Published together, in order. A cut that ends the epoch clears the queue: those read out behind it go.
+        for n in 0..ready {
+            let Some((block, qc)) = self.final_queue.first().cloned() else { break };
+            if self.applying.first().is_none_or(|a| a.block != block.id()) {
+                self.dropped_behind_switch += (ready - n) as u64;
+                self.applying.clear();
+                break;
+            }
+            let a = self.applying.remove(0);
+            self.publish(block, qc, a);
+        }
+        if ready > 1 && over_ticks {
+            self.batches_over_ticks += 1;
+        }
+    }
+
+    /// Read the judged cut at `i` in the queue out of the log, under this tick's allowance: whether it is read out.
+    fn read_out(&mut self, i: usize) -> bool {
+        let mut a = self.applying.remove(i);
+        let done = loop {
+            if a.next >= a.verdicts.len() {
+                break true;
+            }
+            if self.apply_budget == 0 {
+                break false;
+            }
+            let (key, id, v) = a.verdicts[a.next];
+            a.next += 1;
+            self.apply_budget -= 1;
+            self.applied_this_tick += 1;
+            self.max_applied_per_tick = self.max_applied_per_tick.max(self.applied_this_tick);
+            let Some(e) = self.log.get(&key, &id).cloned() else { continue };
+            let fork = v == Verdict::Void(pe_log::VoidReason::Fork);
+            let candidate = v == Verdict::Effective;
+            a.judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork, candidate));
+            *a.pending.entry(key.author).or_default() += 1;
+            match v {
+                Verdict::Effective => {
+                    let (f, author) = (e.entry.stamp, e.entry.author);
+                    let line = self.cfg.line;
+                    let rank = *a.ranks.entry((f, author)).or_insert_with(|| tie_rank(line, f, &author));
+                    a.groups.entry(f).or_default().push(((rank, author, e.entry.chain, e.entry.seq), e.clone()));
+                    a.effective.push(e)
                 }
-                touched.push(stamp);
+                Verdict::Void(pe_log::VoidReason::BackStamped) => a.back_stamped.push(e),
+                // A fork of an included entry: the equivocation was reported when it arrived; it never applies.
+                Verdict::Void(pe_log::VoidReason::Fork) => {}
             }
-            touched.sort();
-            touched.dedup();
-            for f in touched {
-                if changed_below.contains(&f) {
-                    self.rebuild_reporting(f, true);
-                } else if in_order.contains(&f) {
-                    // Put in order as it went in.
-                } else if let Some(mut fv) = self.final_by_frame.remove(&f) {
-                    self.order(&mut fv);
-                    self.final_by_frame.insert(f, fv);
+        };
+        self.applying.insert(i, a);
+        done
+    }
+
+    /// Publish a read-out cut, all at once, in the order finalize has always used.
+    fn publish(&mut self, block: Block, qc: Qc, a: Applying) {
+        let Applying { highs, effective, back_stamped, judged, pending, groups, .. } = a;
+        let old_ff = self.final_heads.at.frame;
+        self.final_queue.remove(0);
+        self.published_in_call += 1;
+        self.final_high.extend(highs);
+        // A final cut can make a chain silent, or restore it: rebuild the reports (scale fix 5.3).
+        self.lateness_dirty = true;
+        let at = block.cut.at;
+        for (author, n) in pending {
+            if let Some(c) = self.pending_by_author.get_mut(&author) {
+                *c = c.saturating_sub(n);
+            }
+        }
+        for e in &back_stamped {
+            self.voided(e, pe_seams::agree::VoidReason::BackStamped, at);
+        }
+        let mut touched: Vec<Frame> = Vec::new();
+        // The epoch's final log has no earlier change: the epoch ends at the first cut with one.
+        let mut changes = Changes::default();
+        let mut tally = std::mem::take(&mut self.tally);
+        let (effective, mut after) = self.membership_rules(effective, &mut changes, &mut tally);
+        self.tally = tally;
+        let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
+        // The rules split their input between what they keep and `after`: a judged entry is final iff it was
+        // effective before them and isn't among the places they voided.
+        let voided: HashSet<ChainPlace> = after.iter().map(|(e, _)| place_of(e)).collect();
+        self.final_at.reserve(effective.len());
+        // Late ones (below the previous final frame): per author, and the lowest stamp.
+        let mut late: Vec<(MemberKey, u64)> = Vec::new();
+        let mut late_low: Option<Frame> = None;
+        for e in effective {
+            if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
+                pe_seams::Remove::of(&e)
+            {
+                // The world follows k's departure from this entry on: no member need sign another.
+                self.departed_due.remove(&key);
+            }
+            // Its stamp is a judged one: `touched` takes it with the judged stamps below.
+            self.final_bytes += e.entry.payload.len() + 200;
+            self.final_at.insert(place_of(&e), at.height);
+            if e.entry.stamp < old_ff {
+                match late.iter_mut().find(|(a, _)| *a == e.entry.author) {
+                    Some((_, n)) => *n += 1,
+                    None => late.push((e.entry.author, 1)),
+                }
+                late_low = Some(late_low.map_or(e.entry.stamp, |l| l.min(e.entry.stamp)));
+            }
+        }
+        // Into final_by_frame, a frame at a time: a frame with no final entries yet takes its group in order (by the
+        // keys the read-out made: no hashing), and needs no ordering below; one with some is put in order below.
+        let mut in_order: HashSet<Frame> = HashSet::new();
+        for (f, mut g) in groups {
+            if !voided.is_empty() {
+                g.retain(|(_, e)| !voided.contains(&place_of(e)));
+            }
+            if g.is_empty() {
+                continue;
+            }
+            g.sort_by_key(|x| x.0);
+            let fv = self.final_by_frame.entry(f).or_default();
+            if fv.is_empty() {
+                in_order.insert(f);
+            }
+            fv.extend(g.into_iter().map(|(_, e)| e));
+        }
+        for (a, n) in late {
+            *self.late_finals.entry(a).or_default() += n;
+        }
+        if let Some(low) = late_low {
+            let row = self.late_low.entry(at.height).or_insert((at.frame, low));
+            row.1 = row.1.min(low);
+        }
+        for (e, reason) in after {
+            if reason == pe_seams::agree::VoidReason::LastMember && e.entry.author == self.me {
+                // This member's Leave didn't apply: it stays, and may sign again.
+                self.left = false;
+            }
+            self.voided(&e, reason, at);
+        }
+        if changes.leaves.contains_key(&self.me) {
+            // This member departs at this cut: its own Leave, or another's Remove of it (@chunks-reviewer's
+            // Medium on b5343f29). From here `submit` refuses as after a Leave, and `leave_settled` waits for the
+            // remaining members' word that E is final, as a leaver's does. Its app sees `members()` without it.
+            self.left = true;
+        }
+        self.final_heads = block.cut.clone();
+        let own_final = self.my_head.map_or(0, |(key, _, _)| {
+            let i = self.final_heads.heads.binary_search_by(|h| h.chain.cmp(&key.chain)).ok();
+            i.map(|i| self.final_heads.heads[i]).filter(|h| h.author == key.author).map_or(0, |h| h.seq)
+        });
+        self.abstained.progressed(own_final);
+        self.final_block = block.id();
+        self.final_cut = Some(FinalCut { cut: block.cut.clone(), root: qc.root, voters: qc.votes.clone() });
+        // The entries this cut judged leave the prediction: final now, or void. The rest stay predicted at their
+        // stamps, pending ones below the new final frame included (S2 v1.15). Below `kept_from` no view is kept to
+        // compare, so a frame is reported only if its set changed: an entry served and now final, or never served
+        // and now void, changes nothing (@fable-reviewer's M1 on 67e61e31b: it was reported on arrival and again here).
+        // A frame's view (final and predicted, in an order that depends on the set alone) changes only where a
+        // judged entry was served and isn't final, or is final and wasn't served; elsewhere a predicted entry became
+        // final, so only the frame's final entries are put in order. One pass per stamp, by the ids the prediction
+        // keeps: nothing is hashed here.
+        let mut changed_below: HashSet<Frame> = HashSet::new();
+        for (stamp, js) in judged {
+            // A stamp's judged entries are usually a handful: a short scan, no set built per stamp (a set past 16,
+            // so a burst at one stamp stays linear).
+            let mut served: Vec<EntryRef> = Vec::new();
+            if let Some(v) = self.predicted.get_mut(&stamp) {
+                let big: Option<HashSet<EntryRef>> = (js.len() > 16).then(|| js.iter().map(|j| j.1).collect());
+                let judged_id = |id: &EntryRef| match &big {
+                    Some(set) => set.contains(id),
+                    None => js.iter().any(|j| j.1 == *id),
+                };
+                v.retain(|(id, _)| {
+                    if judged_id(id) {
+                        served.push(*id);
+                        return false;
+                    }
+                    true
+                });
+                if v.is_empty() {
+                    self.predicted.remove(&stamp);
                 }
             }
-            let keys: Vec<ChainKey> =
-                block.cut.heads.iter().map(|h| ChainKey { author: h.author, chain: h.chain }).collect();
-            for k in keys {
-                self.repredict(k);
+            let served_set: Option<HashSet<EntryRef>> =
+                (served.len() > 16).then(|| served.iter().copied().collect());
+            let was_served = |id: &EntryRef| match &served_set {
+                Some(set) => set.contains(id),
+                None => served.contains(id),
+            };
+            if js.iter().any(|(place, id, _, candidate)| was_served(id) != (*candidate && !voided.contains(place)))
+            {
+                changed_below.insert(stamp);
             }
-            self.trim();
-            if !changes.is_empty() {
-                self.switch_epoch(&block, qc.root, changes);
+            touched.push(stamp);
+        }
+        touched.sort();
+        touched.dedup();
+        for f in touched {
+            if changed_below.contains(&f) {
+                self.rebuild_reporting(f, true);
+            } else if in_order.contains(&f) {
+                // Put in order as it went in.
+            } else if let Some(mut fv) = self.final_by_frame.remove(&f) {
+                self.order(&mut fv);
+                self.final_by_frame.insert(f, fv);
             }
+        }
+        let keys: Vec<ChainKey> =
+            block.cut.heads.iter().map(|h| ChainKey { author: h.author, chain: h.chain }).collect();
+        for k in keys {
+            self.repredict(k);
+        }
+        self.trim();
+        if !changes.is_empty() {
+            self.switch_epoch(&block, qc.root, changes);
         }
     }
 
@@ -6223,10 +6302,17 @@ impl Node {
         self.max_applied_per_tick
     }
 
+    /// Tests: `finalize` calls that published a cut while a queued cut it could judge waited (none), calls that
+    /// published a batch read out over ticks, and cuts dropped behind a cut that ended the epoch.
+    #[cfg(test)]
+    pub(crate) fn batch_counts(&self) -> (u64, u64, u64) {
+        (self.published_apart, self.batches_over_ticks, self.dropped_behind_switch)
+    }
+
     /// Tests: whether a final cut is being read out (judged, not yet published).
     #[cfg(test)]
     pub(crate) fn applying(&self) -> bool {
-        self.applying.is_some()
+        !self.applying.is_empty()
     }
 
     /// Tests: how many final entries a tick may trim ([`TRIM_PER_TICK`]), from now on.

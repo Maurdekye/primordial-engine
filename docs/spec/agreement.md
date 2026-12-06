@@ -1198,17 +1198,24 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   - A cut can be final on the line before this member holds its entries (`AgreeEvent::CutFinal` comes first);
     `EntrySource::final_cut` reports it only once they are held. A driver that reads `final_entries` must do it
     from `final_cut`, before `Replica::finalize` lets the trim pass.
-  - *Read out over ticks* (v0.1.3, the on-time ticks after a long return). A final cut whose entries are held is judged
-    in one walk, then read out of the log at most `APPLY_PER_TICK` (5,000) entries a tick, and published at once in
-    the tick its read-out completes: the final heads, the final log, the voids (back-stamped ones included), the pending
-    counts and any epoch switch, in the order an unsliced finalize uses. Until then the cut stays at the head of the
-    final queue, the state a cut waiting for an entry is in: `final_cut` and every read of the final log answer as
-    before it, and `would_land` answers `None`. A change of the queue's head (an epoch switch clears it) drops what was
-    read out. The judge spends the allowance too, so a cut of 2,500 to 5,000 entries publishes a tick later than before. The judge walk isn't bounded (about 0.3 us an entry [V]), and the publish stays linear in the cut's
-    entries: one cut of a 5-minute backlog (55,094 entries) published in 44-48 ms on the development PC [V, one
-    run], against ~205 ms for its whole finalize in one tick before. Rows (node_tests/sliced.rs): a member reading cuts out 7 entries a tick finalizes the same log as members reading
-    them out at once, after a long return, with a fork arriving mid read-out, and with a Leave whose cut, read out over
-    ticks, switches the epoch.
+  - *Read out over ticks* (v0.1.3, the on-time ticks after a long return). Each final cut whose entries are held is
+    judged in one walk, then read out of the log, at most `APPLY_PER_TICK` (5,000) entries a tick for all of them. The
+    final queue's cuts that can be judged are read out in order (each judged from the cut queued before it, with the
+    chain highs the read-outs before it gather) and published together in the tick the last read-out completes, as one
+    call published them all before: the final heads, the final log, the voids (back-stamped ones included), the pending
+    counts and any epoch switch, cut by cut, in the order an unsliced finalize uses. A cut that names an entry not held
+    ends the batch, as before. Until then the cuts stay in the final queue, the state a cut waiting for an entry is
+    in: `final_cut` and every read of the final log answer as before them, and `would_land` answers `None`. The cuts
+    that went final together reach the replica together: pe-replica's driver finalizes the newest final cut, and
+    handed the first of two such cuts alone, it re-based on it and the second started a held-over re-run of the whole
+    backlog, with a fault when its base was past the entry log's cap [V, pe-app's join row]. A cut that ends the epoch
+    clears the queue, and what was read out behind it goes unpublished. The judge spends the allowance too, so a cut of
+    2,500 to 5,000 entries publishes a tick later than before. The judge walk isn't bounded (about 0.3 us an entry
+    [V]), and the publish stays linear in the cuts' entries: one cut of a 5-minute backlog (55,094 entries) published
+    in 44-48 ms on the development PC [V, one run], against ~205 ms for its whole finalize in one tick before. Rows
+    (node_tests/sliced.rs): a member reading cuts out 7 entries a tick finalizes the same log as members reading them
+    out at once, after a long return, with a fork arriving mid read-out, and with a Leave whose cut, read out over
+    ticks, switches the epoch; and it publishes the queue's judgeable cuts together.
   - Tests: the root = final log property over every rooted cut that becomes final, in sims with late authors,
     partitions, slow and jittery links; pipelines three deep, abandoned cuts (one whose replacement includes an
     entry below the abandoned cut's frame) and blocks that reach a member before their parent each occur in them.

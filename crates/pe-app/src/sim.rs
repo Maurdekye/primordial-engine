@@ -9849,6 +9849,8 @@ pub(crate) mod tests {
     #[derive(Debug)]
     struct GuardSeen {
         cleared_s: Option<f64>,
+        /// Per member, the replica's re-run jobs started and failed by the end (S2 v1.30).
+        jobs: Vec<(u64, u64)>,
         notices: Vec<(f64, String)>,
         told: Vec<(f64, Vec<MemberKey>)>,
         dark_member: MemberKey,
@@ -9920,6 +9922,13 @@ pub(crate) mod tests {
         let g = log.lock().expect("the guard's log");
         GuardSeen {
             cleared_s: g.cleared.map(secs_of),
+            jobs: sims
+                .iter()
+                .map(|sim| {
+                    let r = sim.replica.rerun_status();
+                    (r.jobs_started, r.jobs_failed)
+                })
+                .collect(),
             notices: g.notices.iter().map(|(t, n)| (secs_of(*t), n.clone())).collect(),
             told: g.told.iter().map(|(t, m)| (secs_of(*t), m.clone())).collect(),
             dark_member: k[2],
@@ -9946,6 +9955,11 @@ pub(crate) mod tests {
     fn a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back() {
         let seen = guard_run(Some((3.0, 68.0)), 5.0, 100.0);
         println!("{seen:?}");
+        // Condition 1 on (i-2): each member re-runs the dark member's backlog once, as on main [V, 51198d66b], and no
+        // job fails. A final cut published apart from the rest of its core drain started a second job that failed.
+        for (i, &(started, failed)) in seen.jobs.iter().enumerate() {
+            assert_eq!((started, failed), (1, 0), "member {i}: re-run jobs (started, failed)");
+        }
         let cleared = seen.cleared_s.expect("the Admit went after member 2 came back");
         assert!(cleared > 68.0 && cleared < 95.0, "the Admit went at {cleared} s (dark until 68 s)");
         let t_join = crate::join::T_JOIN.as_secs_f64();
