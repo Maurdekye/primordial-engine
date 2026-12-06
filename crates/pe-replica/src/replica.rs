@@ -2383,14 +2383,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // would send the tail back (@engine-architect's L1 on P2-1): a kept cut is held below the tail, and the newest
         // state at or below `f` may not be a valid base.
         let fed_from = self.reported_tail.unwrap_or(Frame(0));
-        let base = self
-            .candidate_frames(f)
-            .into_iter()
-            .find(|&k| k >= fed_from && self.fold_marks.get(&k).is_some_and(|set| self.valid_base(k, set)));
+        // The job's first feed is the base's own frame: a base whose frame the source keeps neither in memory nor
+        // on disk would fail at once, counting a fault, and a fold mark can outlive the frame it was taken at (the
+        // source's time cap moved past it since). So it is no base, and the change takes the no-base path below,
+        // counted in `base_gone` too (the held-over item: pe-app's join-wait row seeded a job from frame 6 past
+        // `keep_s`, and it failed). The check reads as the feed does, once per candidate, without the replica's own
+        // spill-read count (a source may count its misses, as pe-agree's does). The search goes on past a frame the
+        // source dropped: a source needn't drop a prefix.
+        let feedable = |k: Frame| source.entries_at(k).is_some() || source.entries_spilled(k).is_some();
+        let mut gone = false;
+        let base = self.candidate_frames(f).into_iter().find(|&k| {
+            if k < fed_from || !self.fold_marks.get(&k).is_some_and(|set| self.valid_base(k, set)) {
+                return false;
+            }
+            let fed = feedable(k);
+            gone |= !fed;
+            fed
+        });
         let (Some(k), Some(start)) = (base, self.rerun_start) else {
             self.dropped_tail.clear();
             self.lose_rerun(f);
             self.reruns.no_base += 1;
+            self.reruns.base_gone += u64::from(gone);
             self.followup_start = false;
             self.faults += 1;
             return;

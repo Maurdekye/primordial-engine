@@ -2695,8 +2695,8 @@ fn a_held_over_job_whose_base_frame_the_source_dropped_is_never_started() {
     let (live, faults, verdicts) = held_over_run(Some(200));
     let r = live.reruns();
     assert_eq!(
-        (r.started, r.failed, r.no_base),
-        (1, 0, 1),
+        (r.started, r.failed, r.no_base, r.base_gone),
+        (1, 0, 1, 1),
         "no second job, none failed, one no-base for a dropped base frame: {r:?}"
     );
     assert_eq!(live.faults(), faults + 1, "the no-base path's one fault, and nothing else faulted");

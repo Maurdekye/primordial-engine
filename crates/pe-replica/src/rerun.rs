@@ -559,6 +559,9 @@ pub struct RerunCounts {
     /// `entries_spilled` nor `entries_held`, S2 v1.28): a refresh missed, counted as a protocol fault too. Nonzero is
     /// a bug to report (the joiner refresh item).
     pub refresh_misses: u64,
+    /// Of `no_base`: changes whose valid bases the source could no longer feed (its time cap moved past their frames
+    /// since the fold marked them), so no job was started to fail at its first feed (the held-over item, fix (B)).
+    pub base_gone: u64,
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.
     pub kept_rebases: u64,
