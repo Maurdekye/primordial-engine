@@ -478,7 +478,9 @@ const APPLY_PER_TICK: usize = 5_000;
 /// gathers takes effect only when it's published, in the order finalize has always used.
 struct Applying {
     block: BlockId,
-    /// The `finalize` call that judged it: a batch whose read-out began in an earlier call was read out over ticks.
+    /// Tests: the `finalize` call that judged it (a batch whose read-out began in an earlier call was read out over
+    /// ticks).
+    #[cfg(test)]
     began: u64,
     verdicts: Vec<(ChainKey, EntryRef, Verdict)>,
     highs: Vec<(ChainKey, Frame)>,
@@ -801,16 +803,28 @@ pub struct Node {
     applying: Vec<Applying>,
     applied_this_tick: usize,
     max_applied_per_tick: usize,
-    /// `finalize` calls so far, the cuts the current one published, and whether it stopped at a cut naming an entry
-    /// not held.
+    /// How many queued cuts the batch being read out takes: those queued when its read-out began.
+    batch_cuts: usize,
+    /// Tests: `finalize` calls so far, the cuts the current one published, whether it stopped at a cut naming an entry
+    /// not held, and whether cuts that went final after its batch's read-out began waited for the next batch.
+    #[cfg(test)]
     finalize_calls: u64,
+    #[cfg(test)]
     published_in_call: u64,
+    #[cfg(test)]
     head_lacks_entries: bool,
-    /// Tests: `finalize` calls that published a cut while a queued cut it could judge waited (none: the queue's
-    /// judgeable cuts are published together); calls that published two cuts or more, one read out over ticks; and cuts
-    /// read out behind a cut that ended the epoch, dropped unpublished.
+    #[cfg(test)]
+    deferred_in_call: bool,
+    /// Tests: `finalize` calls that published a cut while a cut of its batch it could judge waited (none); calls that
+    /// published two cuts or more, one read out over ticks; cuts left for the next batch; and cuts read out behind a cut
+    /// that ended the epoch, dropped unpublished.
+    #[cfg(test)]
     published_apart: u64,
+    #[cfg(test)]
     batches_over_ticks: u64,
+    #[cfg(test)]
+    deferred_to_next_batch: u64,
+    #[cfg(test)]
     dropped_behind_switch: u64,
     /// (9.2, a deferred merge) The driver's held merges: each package's base, and the final frame past which the hold
     /// lapses (twice the window past the merge's final cut).
@@ -1742,11 +1756,22 @@ impl Node {
             applying: Vec::new(),
             applied_this_tick: 0,
             max_applied_per_tick: 0,
+            batch_cuts: 0,
+            #[cfg(test)]
             finalize_calls: 0,
+            #[cfg(test)]
             published_in_call: 0,
+            #[cfg(test)]
             head_lacks_entries: false,
+            #[cfg(test)]
+            deferred_in_call: false,
+            #[cfg(test)]
             published_apart: 0,
+            #[cfg(test)]
             batches_over_ticks: 0,
+            #[cfg(test)]
+            deferred_to_next_batch: 0,
+            #[cfg(test)]
             dropped_behind_switch: 0,
             held_merges: BTreeMap::new(),
             merges_lapsed: 0,
@@ -3355,6 +3380,7 @@ impl Node {
         }
         Some(Applying {
             block: block.id(),
+            #[cfg(test)]
             began: self.finalize_calls,
             verdicts,
             highs,
@@ -3371,12 +3397,19 @@ impl Node {
     /// Report the core's final blocks whose entries are all held, in order: each judged, read out of the log over as
     /// many ticks as [`APPLY_PER_TICK`] needs, then published at once.
     fn finalize(&mut self) {
-        self.finalize_calls += 1;
-        self.published_in_call = 0;
-        self.head_lacks_entries = false;
+        #[cfg(test)]
+        {
+            self.finalize_calls += 1;
+            self.published_in_call = 0;
+            self.head_lacks_entries = false;
+            self.deferred_in_call = false;
+        }
         self.finalize_queue();
-        // A cut that waits for entries it names was never published with the ones before it.
-        if self.published_in_call > 0 && !self.final_queue.is_empty() && !self.head_lacks_entries {
+        // A cut that waits for entries it names, or went final after the batch's read-out began, was never published
+        // with the ones before it.
+        #[cfg(test)]
+        if self.published_in_call > 0 && !self.final_queue.is_empty() && !self.head_lacks_entries && !self.deferred_in_call
+        {
             self.published_apart += 1;
         }
     }
@@ -3388,13 +3421,18 @@ impl Node {
         // The read-outs follow the queue from its head: one the queue no longer holds there goes, with those after it.
         let keep = self.applying.iter().zip(&self.final_queue).take_while(|(a, (b, _))| a.block == b.id()).count();
         self.applying.truncate(keep);
-        // Every queued cut that can be judged is read out, in order, under this tick's allowance, and none is published
-        // until all are: as when each call published every queued cut it could judge, the cuts that went final
-        // together reach the replica together. pe-replica's driver finalizes the newest final cut; handed the first of
-        // them alone, it re-based on it, and the next started a held-over re-run of the whole backlog (condition 1 on
-        // (i-2), @fable-reviewer's main unit).
+        // The batch: every cut queued when its read-out begins that can be judged, read out in order under this tick's
+        // allowance, none published until all are. That is what one call published before reading out, so the cuts
+        // that went final together reach the replica together: pe-replica's driver finalizes the newest final cut, and
+        // handed the first of them alone, it re-based on it and the next started a held-over re-run of the whole
+        // backlog (condition 1 on (i-2), @fable-reviewer's main unit). Cuts that go final meanwhile form the next
+        // batch, so finality lags under a flood of cuts but never stops (@fable-reviewer's Low 1).
+        if self.applying.is_empty() {
+            self.batch_cuts = self.final_queue.len();
+        }
+        let cuts = self.final_queue.len().min(self.batch_cuts);
         let mut ready = 0;
-        while ready < self.final_queue.len() {
+        while ready < cuts {
             if ready == self.applying.len() {
                 if self.apply_budget == 0 {
                     // This tick's allowance is spent: the cuts wait for the next tick.
@@ -3403,7 +3441,10 @@ impl Node {
                 let block = self.final_queue[ready].0.clone();
                 let Some(a) = self.judge_final(&block, ready) else {
                     // It names an entry not held (asked for): the cuts before it are published, as before.
-                    self.head_lacks_entries = true;
+                    #[cfg(test)]
+                    {
+                        self.head_lacks_entries = true;
+                    }
                     break;
                 };
                 self.apply_budget = self.apply_budget.saturating_sub(a.verdicts.len());
@@ -3414,21 +3455,33 @@ impl Node {
             }
             ready += 1;
         }
-        let over_ticks = self.applying[..ready].iter().any(|a| a.began < self.finalize_calls);
-        // Published together, in order. A cut that ends the epoch clears the queue: those read out behind it go.
-        for n in 0..ready {
+        #[cfg(test)]
+        {
+            if ready > 1 && self.applying[..ready].iter().any(|a| a.began < self.finalize_calls) {
+                self.batches_over_ticks += 1;
+            }
+            if self.final_queue.len() > cuts {
+                self.deferred_in_call = true;
+                self.deferred_to_next_batch += (self.final_queue.len() - cuts) as u64;
+            }
+        }
+        // Published together, in order.
+        for _ in 0..ready {
             let Some((block, qc)) = self.final_queue.first().cloned() else { break };
             if self.applying.first().is_none_or(|a| a.block != block.id()) {
-                self.dropped_behind_switch += (ready - n) as u64;
-                self.applying.clear();
                 break;
             }
             let a = self.applying.remove(0);
             self.publish(block, qc, a);
         }
-        if ready > 1 && over_ticks {
-            self.batches_over_ticks += 1;
+        // A cut that ends the epoch clears the queue, and what was read out behind it goes unpublished. A defence: the
+        // core never queues a cut behind one that ends the epoch (the cuts after E carry E's heads and aren't
+        // reported), so it never fires in the rows.
+        #[cfg(test)]
+        {
+            self.dropped_behind_switch += self.applying.len() as u64;
         }
+        self.applying.clear();
     }
 
     /// Read the judged cut at `i` in the queue out of the log, under this tick's allowance: whether it is read out.
@@ -3473,7 +3526,10 @@ impl Node {
         let Applying { highs, effective, back_stamped, judged, pending, groups, .. } = a;
         let old_ff = self.final_heads.at.frame;
         self.final_queue.remove(0);
-        self.published_in_call += 1;
+        #[cfg(test)]
+        {
+            self.published_in_call += 1;
+        }
         self.final_high.extend(highs);
         // A final cut can make a chain silent, or restore it: rebuild the reports (scale fix 5.3).
         self.lateness_dirty = true;
@@ -6302,11 +6358,12 @@ impl Node {
         self.max_applied_per_tick
     }
 
-    /// Tests: `finalize` calls that published a cut while a queued cut it could judge waited (none), calls that
-    /// published a batch read out over ticks, and cuts dropped behind a cut that ended the epoch.
+    /// Tests: `finalize` calls that published a cut while a cut of its batch it could judge waited (none), calls that
+    /// published a batch read out over ticks, cuts left for the next batch, and cuts dropped behind a cut that ended the
+    /// epoch.
     #[cfg(test)]
-    pub(crate) fn batch_counts(&self) -> (u64, u64, u64) {
-        (self.published_apart, self.batches_over_ticks, self.dropped_behind_switch)
+    pub(crate) fn batch_counts(&self) -> (u64, u64, u64, u64) {
+        (self.published_apart, self.batches_over_ticks, self.deferred_to_next_batch, self.dropped_behind_switch)
     }
 
     /// Tests: whether a final cut is being read out (judged, not yet published).

@@ -129,10 +129,29 @@ fn the_judgeable_queued_cuts_are_published_together_though_one_is_read_out_over_
     for seed in [2101u64, 2102, 2103] {
         let st = sliced(seed, 7, false, false);
         same_log(&st, 3, &format!("seed {seed}"));
-        let (apart, batches, dropped) = st.s.nodes[0].batch_counts();
-        eprintln!("seed {seed}: member 0: published apart {apart}, batches read out over ticks {batches}, dropped {dropped}");
-        assert_eq!(apart, 0, "seed {seed}: member 0 published a cut while a queued cut it could judge waited");
+        let (apart, batches, deferred, dropped) = st.s.nodes[0].batch_counts();
+        eprintln!(
+            "seed {seed}: member 0: published apart {apart}, batches read out over ticks {batches}, left for the next \
+             batch {deferred}, dropped {dropped}"
+        );
+        assert_eq!(apart, 0, "seed {seed}: member 0 published a cut while a cut of its batch it could judge waited");
         assert!(batches > 0, "seed {seed}: no batch of two cuts or more was read out over ticks");
+    }
+}
+
+/// @fable-reviewer's Low 1 on (a): a batch takes the cuts queued when its read-out began, as one call before reading
+/// out saw them, and the cuts that go final meanwhile wait for the next batch. So under a stream of final cuts finality
+/// lags by a batch, and never stops: member 0, reading 1 entry a tick while a returner's backlog goes final, finalizes
+/// the same log as the others, and close to the present at the end.
+#[test]
+fn cuts_final_during_a_batch_s_read_out_are_published_in_the_next_batch() {
+    for seed in [2101u64, 2102, 2103] {
+        let st = sliced(seed, 1, false, false);
+        same_log(&st, 3, &format!("seed {seed}"));
+        let (apart, _, deferred, _) = st.s.nodes[0].batch_counts();
+        eprintln!("seed {seed}: member 0: {deferred} cuts left for the next batch, published apart {apart}");
+        assert!(deferred > 0, "seed {seed}: no cut went final during a batch's read-out");
+        assert_eq!(apart, 0, "seed {seed}");
     }
 }
 
@@ -162,7 +181,10 @@ fn a_cut_read_out_over_ticks_switches_the_epoch_as_one_read_out_at_once() {
             st.applying_checks, st.applying_after_switch
         );
         assert!(st.switched_while_applying, "seed {seed}: the cut that switched member 0's epoch was read out at once");
-        eprintln!("seed {seed}: member 0 batch counts (apart, over ticks, dropped behind the switch) {:?}", st.s.nodes[0].batch_counts());
+        eprintln!(
+            "seed {seed}: member 0 batch counts (apart, over ticks, left for the next, dropped behind the switch) {:?}",
+            st.s.nodes[0].batch_counts()
+        );
     }
 }
 

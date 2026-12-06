@@ -1204,18 +1204,22 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     chain highs the read-outs before it gather) and published together in the tick the last read-out completes, as one
     call published them all before: the final heads, the final log, the voids (back-stamped ones included), the pending
     counts and any epoch switch, cut by cut, in the order an unsliced finalize uses. A cut that names an entry not held
-    ends the batch, as before. Until then the cuts stay in the final queue, the state a cut waiting for an entry is
+    ends the batch, as before, and the batch takes only the cuts queued when its read-out began, as one call saw them:
+    the cuts that go final meanwhile form the next batch, so under a stream of final cuts finality lags by a batch and
+    never stops. Until then the cuts stay in the final queue, the state a cut waiting for an entry is
     in: `final_cut` and every read of the final log answer as before them, and `would_land` answers `None`. The cuts
     that went final together reach the replica together: pe-replica's driver finalizes the newest final cut, and
     handed the first of two such cuts alone, it re-based on it and the second started a held-over re-run of the whole
     backlog, with a fault when its base was past the entry log's cap [V, pe-app's join row]. A cut that ends the epoch
-    clears the queue, and what was read out behind it goes unpublished. The judge spends the allowance too, so a cut of
-    2,500 to 5,000 entries publishes a tick later than before. The judge walk isn't bounded (about 0.3 us an entry
-    [V]), and the publish stays linear in the cuts' entries: one cut of a 5-minute backlog (55,094 entries) published
-    in 44-48 ms on the development PC [V, one run], against ~205 ms for its whole finalize in one tick before. Rows
-    (node_tests/sliced.rs): a member reading cuts out 7 entries a tick finalizes the same log as members reading them
-    out at once, after a long return, with a fork arriving mid read-out, and with a Leave whose cut, read out over
-    ticks, switches the epoch; and it publishes the queue's judgeable cuts together.
+    clears the queue, and what was read out behind it goes unpublished: a defence, as the core never queues a cut behind
+    one that ends the epoch (the cuts after E carry E's heads and aren't reported). The judge spends the allowance
+    too, so a cut of 2,500 to 5,000 entries publishes a tick later than before. The judge walk isn't bounded (about
+    0.3 us an entry [V]), and the publish stays linear in the cuts' entries: one cut of a 5-minute backlog (55,094
+    entries) published in 44-48 ms on the development PC [V, one run], against ~205 ms for its whole finalize in one
+    tick before. Rows (node_tests/sliced.rs): a member reading cuts out 7 entries a tick finalizes the same log as
+    members reading them out at once, after a long return, with a fork arriving mid read-out, and with a Leave whose
+    cut, read out over ticks, switches the epoch; it publishes the queue's judgeable cuts together; and the cuts that go
+    final during a batch's read-out are published in the next batch.
   - Tests: the root = final log property over every rooted cut that becomes final, in sims with late authors,
     partitions, slow and jittery links; pipelines three deep, abandoned cuts (one whose replacement includes an
     entry below the abandoned cut's frame) and blocks that reach a member before their parent each occur in them.
