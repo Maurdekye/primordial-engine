@@ -797,20 +797,24 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     whose only difference is that span arms no excuse, since no change report is coming for it and an armed excuse would
     take a real late entry in its span for one, fixes the records in [g, floor) as before, and keeps the live outcomes
     from the floor up. The records in [g, floor) then describe the cut's history while the live state follows the swap's
-    line, which holds the left-out entry: the held-over rule's normal state, which the next cut that includes the entry
-    corrects. The re-base's own change report (S3 reports one at g; the unit source doesn't) still rolls the live line
-    back to T and re-steps it to the present, the same state: a report names only its lowest frame, so it can't tell a
-    real change at or above T in the same report from the re-base's. That is one roll-back to T per re-base, where
-    before there was one to the floor and a second job. The late entries no longer vanish from the live line until the
-    floor reaches T, and the re-base starts no job. Every other roll-back already clamps at T (`rollback_floor`);
-    `abandon_replay` runs after `replay_to` cancelled the re-run. A debug build trips on a roll-back below a pinned T
-    (`Ring::truncate_after`), the pin being a tripwire, not a lock, in release. `RerunCounts::live_rebased` counts the
-    mark, so the backstop firing in a session shows (a test hook, `with_rebase_below_t`, keeps its rows). A re-base's
-    report excused only for the next advance and arriving later is read as a real change and re-runs, wasted but correct
-    (a lapsed excuse can't be told from a real late entry); `RerunCounts::excuse_lapsed` counts it (pe-app's dark rows
-    on main: at most one per returner, with no more jobs than before (ii)); the spans expire at the next floor move. A
-    later floor move onto a frame in (floor, T) finds no live key there by design, and doesn't count it as a refused
-    hold (`kept_key_unheld`).
+    line, which holds the left-out entry: the held-over rule's normal state. The next cut that includes the entry goes
+    final from the swap's line (below T from the copy's root, at or above it from T's held state) with no job, and gives
+    the span the swap's records back as a replay's: its change and activation records, kept from the install (the view
+    consumed them there), and the signature records the re-bases took out (`restore_kept`, (A) on the held-over item;
+    `RerunCounts::kept_restores`). A later swap whose lowest late entry falls inside the span shortens it to end there
+    (its own install noted the rest). The re-base's own change report (S3 reports one at g; the unit source doesn't)
+    still rolls the live line back to T and re-steps it to the present, the same state: a report names only its lowest
+    frame, so it can't tell a real change at or above T in the same report from the re-base's. That is one roll-back to
+    T per re-base, where before there was one to the floor and a second job. The late entries no longer vanish from the
+    live line until the floor reaches T, and the re-base starts no job. Every other roll-back already clamps at T
+    (`rollback_floor`); `abandon_replay` runs after `replay_to` cancelled the re-run. A debug build trips on a roll-back
+    below a pinned T (`Ring::truncate_after`), the pin being a tripwire, not a lock, in release.
+    `RerunCounts::live_rebased` counts the mark, so the backstop firing in a session shows (a test hook,
+    `with_rebase_below_t`, keeps its rows). A re-base's report excused only for the next advance and arriving later is
+    read as a real change and re-runs, wasted but correct (a lapsed excuse can't be told from a real late entry);
+    `RerunCounts::excuse_lapsed` counts it (pe-app's dark rows on main: at most one per returner, with no more jobs than
+    before (ii)); the spans expire at the next floor move. A later floor move onto a frame in (floor, T) finds no live
+    key there by design, and doesn't count it as a refused hold (`kept_key_unheld`).
   - **A cut a running copy rooted** (C(1), 2026-12-03; the told row's member 1 at 4 ms, whose floor went to 3324 with no
     state and stayed there): my root at a cut can come from a follow-up's copy that no swap has handed over yet
     (`rerun_roots`), at or above T or below it, when a late entry landed below T after the swap. Such a cut waits
@@ -831,7 +835,13 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     final frame views carried marked `corrected`. With swaps on, an entry a final cut left out and nothing voided is
     held over, never `Dropped { Late }` (pe-api re-sends its own `Late` voids, which would do the action twice): it is
     `Dropped` once S3 voids it and forgotten once a final cut includes it. A cut that includes one I stepped (the
-    author's case, which no source change reports, as the entry never left my source) starts its re-run. Effects, hits
+    author's case, which no source change reports, as the entry never left my source) starts its re-run, unless the
+    swap's line already holds it ((A) on the held-over item; pe-app's join-wait row in debug re-ran ~4,900 frames from
+    frame 6 for 4,096 such entries before it). While a swap stands and the live line is still its line (not rolled back
+    below T), a cut below T roots from the copy (C2) when the copy's vector names its heads where it passed the cut's
+    frame, and a cut at or above T roots from T's held state (C1) when that state holds every such entry it includes,
+    with no job; below T nothing is decided while a job runs or waits. If that line then can't root the cut, the job
+    starts as before. `RerunCounts::held_in_swap` counts such cuts, once each as they go final. Effects, hits
     and activation records come only from live steps at or above T, so the swap publishes none below the final frame
     [I: by construction; the swap test asserts it, but its pit has no hits near the swap].
   - **Rung 1:** `Cv`'s held state predates the swap and lacks the late entries, which are stamped below the old floor,
@@ -928,8 +938,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     `Pending` and counted (`set_mismatch`, @engine-architect's L1), never rooted from a wrong set. A copy's states
     below the tail are dropped as the tail rises (L2).
   - **Reported** (S2 v1.14, `Advance::corrected_from`): the advance that swaps reports `rolled_back_to` T and `corrected_from`
-    the lowest late entry's frame; pe-app drops pe-api's kept snapshots from the lower (@api-eng). [I] For one tick
-    after it, pe-api's latest snapshot is still the replaced line's, until the next view is published.
+    the lowest late entry's frame; pe-app drops pe-api's kept snapshots from the lower (@api-eng). Since S2 v1.31 it
+    also comes alone, with the live line unchanged, on the advance after a cut on the swap's line went final over a kept
+    re-base's span: the span's records are the swap's again from its first frame ((A) on the held-over item). [I] For
+    one tick after it, pe-api's latest snapshot is still the replaced line's, until the next view is published.
   - **Bound** [V test]: a member whose every action is L frames late gives chained follow-ups whose spans stay within
     L r / (r - 1) plus the cut grid and the copy's state spacing (a second); r is the job's speed over the live
     line's.

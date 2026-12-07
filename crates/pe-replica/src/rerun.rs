@@ -571,6 +571,13 @@ pub struct RerunCounts {
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.
     pub kept_rebases: u64,
+    /// Kept re-bases' spans given the swap's records back ((A) on the held-over item): a cut holding what the lacking
+    /// cut left out went final on the swap's line, below T from the copy's root (C2) or at or above it from T's held
+    /// state (C1).
+    pub kept_restores: u64,
+    /// Cuts that went final from the swap's line (below T or at or above it) holding held-over entries no job had
+    /// started for ((A)): each one a second job no longer re-ran. Counted once per final cut.
+    pub held_in_swap: u64,
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).

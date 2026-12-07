@@ -377,7 +377,9 @@ pub struct Advance {
     /// whose step records it corrected, the late entry's stamp. The live line went back to the swap frame, in
     /// `rolled_back_to`, and steps on from there; below it the copy's history replaced the live one from this frame
     /// up, so a driver's caches of anything at or above it (pe-api's kept snapshots) are stale, as after a rollback to
-    /// it.
+    /// it. (S2 v1.31) Also set, with the live line unchanged, when a cut on the swap's line went final over a span that
+    /// a re-base below T had given a lacking cut's history: that span's step records are the swap's again from this
+    /// frame (the held-over item's (A)).
     pub corrected_from: Option<Frame>,
     /// Frames simulated again below the previous present.
     pub resimulated: u64,

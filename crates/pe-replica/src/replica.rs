@@ -457,6 +457,36 @@ fn digest_of(heads: &[ChainHead]) -> Hash {
     set_digest(heads.iter().map(|h| (h.chain, h.seq, h.entry)))
 }
 
+/// Whether `v` ends at `cut`'s heads: each chain's mark is the cut's head seq there (a chain the cut doesn't name
+/// counts as head 0), and the cut names no chain `v` lacks, unless an import's base holds the rest. The fold's check
+/// that a set folded for a cut ends at its heads (L1), and (A)'s test of the copy's vector where it passed the cut's
+/// frame (the held-over item): a vector that does holds every entry the cut includes and no other.
+fn names_heads(v: &Vector, cut: &Cut) -> bool {
+    let head = |c: &ChainId| cut.heads.binary_search_by(|h| h.chain.cmp(c)).map_or(0, |i| cut.heads[i].seq);
+    v.chains().all(|(c, m)| m.seq == head(c))
+        && (v.base().is_some() || cut.heads.iter().all(|h| v.chain(&h.chain).is_some()))
+}
+
+/// (A) on the held-over item (pe-replica-a-held-over-entry-already-in-the-swap): what a kept re-base ((ii)) replaces
+/// that the swap's line had, for a later cut on the swap's line (below T or at or above it) that holds what the lacking
+/// cut left out to give back ([`ReplicaImpl::restore_kept`]). It ends with the re-run.
+#[derive(Default)]
+struct SwapKept {
+    /// The swaps' change records below their T, from each install on (the view consumed them there; an earlier swap's
+    /// below a later one's late entry stay).
+    records: Vec<(StepRecord, Seen)>,
+    /// Their activation records, by frame, likewise.
+    acts: BTreeMap<Frame, Vec<Activation>>,
+    /// The span `[g, floor)` kept re-bases replaced with a lacking cut's history: the lowest `g`, the newest floor.
+    span: Option<(Frame, Frame)>,
+    /// The signature records those re-bases took out at their floors (`record_floor_sig`).
+    sigs: BTreeMap<Frame, SigState>,
+    /// The lowest frame `records` and `acts` cover: the lowest late entry of the swaps kept, raised as the floor
+    /// passes frames no span needs ([`ReplicaImpl::trim_swap_kept`]). Below it nothing was kept, so a restore gives
+    /// nothing back there (an empty frame would retract what views carried).
+    from: Option<Frame>,
+}
+
 /// The entries at `f` wherever the replica reads them (a re-run's fold and feed, a lacked import's frames, L4's dry
 /// input; above the floor, the live history's steps, for a replica whose agreement made a long backlog final at once,
 /// so `kept_from` passed its floor): the source's memory, else, below [`EntrySource::kept_from`], its entry log on disk
@@ -1451,6 +1481,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// ([`Self::kept_line_from`]; a second such cut re-bases too), and a later floor move onto a frame there finds no
     /// live key by design, not a refused hold ([`Self::kept_key_unheld`]). It ends with the re-run.
     kept_line: Option<(Frame, Frame)>,
+    /// (A): the swap's records a kept re-base's span replaced, until a cut holding the left-out entries restores them.
+    swap_kept: SwapKept,
+    /// (A): the lowest frame whose step records a restore corrected since the last advance's report
+    /// ([`Advance::corrected_from`]).
+    kept_corrected: Option<Frame>,
     swap_within: Option<u64>,
     /// The frame of the last swap and my root there, while the floor is below it: no on-loop rollback goes below it,
     /// and votes at or above it re-step from its held state (P4).
@@ -1839,6 +1874,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rebase_below_t: false,
             excused_lapsed: Vec::new(),
             kept_line: None,
+            swap_kept: SwapKept::default(),
+            kept_corrected: None,
             swap_within: None,
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
@@ -2694,6 +2731,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.cv_lacks_late = Some(self.cv_lacks_late.map_or((t, low), |(t0, l0)| (t0.max(t), l0.min(low))));
         // S5 v1.13: a record below the `final_frame` views carried (my last agreed cut's) corrects a final verdict.
         let told = self.cv.as_ref().map_or(Frame(0), |c| c.0.at.frame);
+        // (A): the copy's records and activation records below T, kept for a kept re-base's span to get back. An
+        // earlier swap's below this one's late entry stay, this one's replace the rest, and a kept span ends at that
+        // entry: from it up the span is this swap's now, its records just noted (the newest there), and its signature
+        // records above it this swap's (@neon-reviewer). A span from at or above the entry goes whole.
+        self.swap_kept.records.retain(|(r, _)| r.frame < low);
+        self.swap_kept.records.extend(swap.records.iter().filter(|(r, _)| r.frame >= low && r.frame < t).cloned());
+        let _ = self.swap_kept.acts.split_off(&low);
+        self.swap_kept.acts.extend(swap.acts.range(low..t).map(|(f, a)| (*f, a.clone())));
+        self.swap_kept.from = Some(self.swap_kept.from.map_or(low, |f| f.min(low)));
+        self.swap_kept.span = self.swap_kept.span.map(|(g, end)| (g, end.min(low))).filter(|(g, end)| g < end);
+        if self.swap_kept.span.is_some() {
+            self.swap_kept.sigs.retain(|f, _| *f <= low);
+        } else {
+            self.swap_kept.sigs.clear();
+        }
         // P4b: the copy's activation records there, as a replay's: each frame's supersede what views carried for it,
         // and its keys the copy didn't produce are retracted (S5 v1.8; pe-api's told activations take the newest).
         let mut acts = swap.acts;
@@ -2795,6 +2847,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.live_transfers.retain(|f, _| *f >= at.frame);
             self.stepped.retain(|f, _| *f >= at.frame);
         }
+        // (A): held-over entries this cut includes with no job started for them went final from the swap's line.
+        if (self.held_over.values()).any(|(_, seen, started)| !*started && cut.cut.includes(&seen.chain, seen.seq)) {
+            self.reruns.held_in_swap += 1;
+        }
+        // (A): a cut on the swap's line went final over a kept re-base's span, so the history below it holds what the
+        // lacking cut left out, as the swap's line does: the span gets the swap's records back.
+        if matches!(verdict, Finalized::Agreed)
+            && let Some((g, end)) = self.swap_kept.span.filter(|(_, end)| at.frame >= *end)
+        {
+            self.restore_kept(g, end);
+        }
         if matches!(verdict, Finalized::Agreed) {
             self.settle(&cut.cut, at.frame, &*source, None);
         }
@@ -2812,6 +2875,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if at.frame >= t {
             self.rerun_floor = None;
             self.kept_line = None;
+            self.swap_kept = SwapKept::default();
             self.rerun_live_rebased = false;
             self.rerun_held_floor = None;
             self.rerun_late = self.rerun.is_some() || self.rerun_pending.is_some();
@@ -2827,8 +2891,52 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // cuts counted as stranded alone at or below it are past.
             self.stranded_alone.retain(|c| c.frame > at.frame);
         }
+        self.trim_swap_kept();
         self.release();
         verdict
+    }
+
+    /// (A) on the held-over item: a cut on the swap's line (below T or at or above it) went final over the span
+    /// `[g, end)` that kept re-bases ((ii)) gave a lacking cut's history. The final history there now holds what that
+    /// cut left out, as the swap's line does, so the span's records are the swap's again, as a replay's: its change
+    /// records (each entry's outcome, a correction below the final frame views carried), its activation records, and
+    /// the signature records the re-bases took out at their floors. Its events, hits and check digests stay: the swap
+    /// gave none below T, so they were the line without the late entries' before the re-base too.
+    fn restore_kept(&mut self, g: Frame, end: Frame) {
+        let told = self.cv.as_ref().map_or(Frame(0), |c| c.0.at.frame);
+        let span = g..end;
+        let records: Vec<(StepRecord, Seen)> =
+            self.swap_kept.records.iter().filter(|(r, _)| span.contains(&r.frame)).cloned().collect();
+        for (mut record, seen) in records {
+            record.corrected = record.frame < told;
+            self.outcomes.insert(record.entry, (record.frame, record.outcome.clone()));
+            self.note(record, seen);
+        }
+        let covered = self.swap_kept.from.map_or(end, |f| f.max(g));
+        for f in (covered.0..end.0).map(Frame) {
+            let acts = self.swap_kept.acts.get(&f).cloned().unwrap_or_default();
+            self.note_acts(f, acts);
+        }
+        // A record taken there since (a step through that frame) stands.
+        for (f, sig) in std::mem::take(&mut self.swap_kept.sigs) {
+            self.sig_heads.entry(f).or_insert(sig);
+        }
+        self.trim_sig_heads();
+        self.swap_kept.span = None;
+        self.reruns.kept_restores += 1;
+        // The driver's caches from `g` up are stale, as after a swap (S2's `corrected_from`); the live line stays.
+        self.kept_corrected = Some(self.kept_corrected.map_or(g, |c| c.min(g)));
+    }
+
+    /// (A): the floor moved. The swap's records below it serve no restore unless a kept span still starts lower (a
+    /// kept re-base's span starts at or above the floor of its time), so they go: a long stall with chained swaps would
+    /// otherwise hold every copy's records from the first late entry to the newest T (@fable-reviewer).
+    fn trim_swap_kept(&mut self) {
+        let floor = self.floor_frame();
+        let keep = self.swap_kept.span.map_or(floor, |(g, _)| g.min(floor));
+        self.swap_kept.records.retain(|(r, _)| r.frame >= keep);
+        self.swap_kept.acts = self.swap_kept.acts.split_off(&keep);
+        self.swap_kept.from = self.swap_kept.from.map(|f| f.max(keep));
     }
 
     /// An import or a rung-1 replay replaces the history a job was re-running (fable's point 5).
@@ -2846,6 +2954,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_wanted.clear();
         self.rerun_floor = None;
         self.kept_line = None;
+        self.swap_kept = SwapKept::default();
         self.rerun_passed.clear();
         self.cut_vectors_t.clear();
         self.stranded_cuts.clear();
@@ -2889,27 +2998,37 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn rerun_root_at(&mut self, cut: &Cut, source: &dyn EntrySource) -> Option<Result<Hash, RootError>> {
         // An entry I stepped that a final cut left out (held over, the author's case): no source change says a later
         // cut includes it, as it never left my source; the first cut that does starts its re-run.
-        let rerun = self.rerun_start.is_some() && self.horizon.is_some();
-        let (tail, base) = (self.tail(), self.base_frame());
-        let due = (self.held_over.iter_mut())
-            .filter(|(_, (f, seen, started))| {
-                rerun && !*started && *f >= tail && *f < base && cut.includes(&seen.chain, seen.seq)
+        //
+        // (A) on the held-over item: not while a swap stands and the live line is still its line (not rolled back
+        // below T, `rerun_live_rebased`, after which the job gives the live line the entries back), where that line
+        // may already hold what the cut includes. Such a job re-ran from below every state the copy kept, often from
+        // the first one (pe-app's join-wait row in debug: the dark member's ~4,900 frames from frame 6 for 4,096
+        // held-over entries T's held state held, 2026-12-07).
+        // - Below T: while a job runs or waits to start nothing is decided (its swap may hand over the cut's frame);
+        //   after, a cut whose heads the copy's vector names where it passed the cut's frame roots from the copy (C2
+        //   below). If C2 then finds the copy's vector isn't the cut's set, the job starts there, as before.
+        // - At or above T: with no job running or waiting, when T's held state holds every due entry, the cut roots
+        //   from it (C1 below). If C1 then finds the cut's set at T isn't that state's vector, the job starts there.
+        // Either way the cut's going final gives a kept re-base's span the swap's records ([`Self::restore_kept`]).
+        let swap_line = self.rerun_floor.is_some() && !self.rerun_live_rebased;
+        let below_t = self.rerun_floor.is_some_and(|(t, _)| cut.at.frame < t);
+        let running = self.rerun.is_some() || self.rerun_pending.is_some();
+        let passed = || self.rerun_passed.get(&cut.at.frame).is_some_and(|(v, _)| names_heads(v, cut));
+        let t_holds = || {
+            let held = self.rerun_floor.and_then(|(_, root)| self.held_here(&root));
+            held.is_some_and(|h| {
+                (self.held_over.values())
+                    .filter(|(_, seen, started)| !*started && cut.includes(&seen.chain, seen.seq))
+                    .all(|(_, seen, _)| h.vector.chain(&seen.chain).is_some_and(|m| m.seq >= seen.seq))
             })
-            .map(|(_, (f, _, started))| {
-                *started = true;
-                *f
-            })
-            .min();
-        if let Some(f) = due {
-            // As for a change the source reports ([`Self::advance`]): every state kept above `f` lacks the entry, and
-            // the derived states and the ring's tail keyframes above it go, so the tail can't rise onto one before the
-            // fold marks it (@neon-reviewer).
-            for (_, k) in self.kept.range_mut(Frame(f.0 + 1)..) {
-                k.valid = false;
-            }
-            self.drop_history_above(f, false);
-            self.rerun_change(f, source);
-        }
+        };
+        let decline = swap_line
+            && if below_t {
+                running || (self.rerun_late && passed())
+            } else {
+                !running && self.rerun_late && t_holds()
+            };
+        self.held_over_due(cut, decline, source);
         if !self.rerun_late {
             return None;
         }
@@ -3034,9 +3153,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 // L1: the set folded from the mark must end at the cut's heads, chain by chain (a cut names entries
                 // stamped below its frame). Otherwise a source broke a promise the start leans on: never root a wrong
                 // set, count it.
-                let ends = v.chains().all(|(c, m)| m.seq == head(c))
-                    && (v.base().is_some() || cut.heads.iter().all(|h| v.chain(&h.chain).is_some()));
-                if !ends {
+                if !names_heads(&v, cut) {
                     self.reruns.set_mismatch += 1;
                     return Some(Err(RootError::Pending));
                 }
@@ -3066,6 +3183,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let passed = self.rerun_passed.get(&at).filter(|(v, _)| *v == set).map(|(_, root)| *root);
             return Some(match passed {
                 Some(root) => Ok(root),
+                // (A) declined a held-over entry's job for this cut, and the copy's vector isn't its set: the job
+                // starts now, as it did before (A).
+                // Not while a run that can still pass the cut's frame waits (a pending start): (A) declined for it.
+                None if !self.a_run_can_reach(at) && self.held_over_due(cut, false, source) => Err(RootError::Pending),
                 // The copy is gone, so what it passed won't change: stranded unless something runs.
                 None => self.stranded_cut(cut.at, floor, true),
             });
@@ -3073,6 +3194,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // C1: at or above T, the held state at T is a base only if the cut's set has its vector there.
         let base = self.held_here(&root_t).map(|h| h.vector.clone());
         if base.is_none() || self.cut_vectors_t.get(&cut.at) != base.as_ref() {
+            // (A) declined a held-over entry's job for this cut, and T's held state isn't its set there: the job
+            // starts now, as it did before (A).
+            if self.held_over_due(cut, false, source) {
+                return Some(Err(RootError::Pending));
+            }
             return Some(self.stranded_cut(cut.at, floor, true));
         }
         self.stranded_cuts.remove(&cut.at);
@@ -3084,6 +3210,37 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.voted.insert(cut.at, root);
             root
         }))
+    }
+
+    /// The held-over rule ([`Self::rerun_root_at`]): the held-over entries of mine `cut` includes whose re-run hasn't
+    /// started, at or above the tail and below the base. As for a change the source reports ([`Self::advance`]):
+    /// every state kept above the lowest lacks the entry, and the derived states and the ring's tail keyframes above
+    /// it go, so the tail can't rise onto one before the fold marks it (@neon-reviewer). Then their re-run starts from
+    /// it, and they are marked started, unless `decline` ((A)): then they stay unmarked, so the tail stays at or below
+    /// them and the source keeps their frames until a cut that includes them goes final ([`Self::settle`] forgets
+    /// them) or a later call starts their job. Whether a job started.
+    fn held_over_due(&mut self, cut: &Cut, decline: bool, source: &dyn EntrySource) -> bool {
+        let rerun = self.rerun_start.is_some() && self.horizon.is_some();
+        let (tail, base) = (self.tail(), self.base_frame());
+        let due = (self.held_over.iter_mut())
+            .filter(|(_, (f, seen, started))| {
+                rerun && !*started && *f >= tail && *f < base && cut.includes(&seen.chain, seen.seq)
+            })
+            .map(|(_, (f, _, started))| {
+                *started |= !decline;
+                *f
+            })
+            .min();
+        let Some(f) = due else { return false };
+        for (_, k) in self.kept.range_mut(Frame(f.0 + 1)..) {
+            k.valid = false;
+        }
+        self.drop_history_above(f, false);
+        if decline {
+            return false;
+        }
+        self.rerun_change(f, source);
+        true
     }
 
     /// A covered cut that can't root from the swap's line: at or above T, its set there isn't T's held state's vector
@@ -7523,6 +7680,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.ring.drop_range(Frame(at.0 + 1), t);
             self.kept_line = Some((at, t));
             self.reruns.kept_rebases += 1;
+            // (A): the span whose records this re-base replaces below, and the floor's signature record that
+            // `record_floor_sig` takes out: a later cut on the swap's line holding what this one left out gives the
+            // swap's back.
+            self.swap_kept.span = Some(self.swap_kept.span.map_or((g, at), |(g0, _)| (g0.min(g), at)));
+            if let Some(sig) = self.sig_heads.get(&at) {
+                self.swap_kept.sigs.insert(at, sig.clone());
+            }
             self.live.retain(|f, _| *f <= at || *f >= t);
             self.live_transfers.retain(|f, _| *f <= at || *f >= t);
             // And [floor, T) counts as a difference from here on (`kept_line`): its ids match a lacking cut's there
@@ -8105,6 +8269,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             out.rolled_back_to = Some(out.rolled_back_to.map_or(t, |r| r.min(t)));
             out.corrected_from = Some(low);
         }
+        // (A): a kept span's records restored, with the live line unchanged.
+        if let Some(g) = self.kept_corrected.take() {
+            out.corrected_from = Some(out.corrected_from.map_or(g, |c| c.min(g)));
+        }
         let (back, floor) = (self.frame >= self.reached, self.rollback_floor());
         if let Some(p) = self.costs.as_deref_mut() {
             if back {
@@ -8336,6 +8504,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if matches!(verdict, Finalized::Agreed) {
             self.judge_checks(at.frame);
         }
+        self.trim_swap_kept();
         self.release();
         verdict
     }
@@ -8633,6 +8802,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.import_at = Some(cut.at.frame);
         self.excused_lapsed.clear();
         self.kept_line = None;
+        self.swap_kept = SwapKept::default();
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
         self.import_chain_heads = cut.heads.clone();
         self.import_root = Some(root);

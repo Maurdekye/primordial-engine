@@ -2701,6 +2701,7 @@ fn held_over_run(o: HeldRun) -> HeldOver {
     let mut g = if from_t { t.0 } else { lacking_at + K };
     let mut roots = Vec::new();
     let mut outcomes_differ = None;
+    let mut corrected = None;
     while g <= t.0 + 2 * K {
         height += 1;
         let cut = cut_at(&s, height, g);
@@ -2714,10 +2715,11 @@ fn held_over_run(o: HeldRun) -> HeldOver {
         }
         roots.push((g, verdict));
         present += 2;
-        live.advance(Frame(present), &mut s);
+        let out = live.advance(Frame(present), &mut s);
         // Right after the first cut holding the backlog: the outcomes in the kept re-base's span are the history's
         // that holds it, the reference's, not the lacking cut's.
         if outcomes_differ.is_none() {
+            corrected = out.corrected_from;
             let ids = span(&s, lacking_at);
             outcomes_differ = Some(ids.into_iter().filter(|e| live.outcome(e) != oracle.outcome(e)).collect());
         }
@@ -2731,7 +2733,9 @@ fn held_over_run(o: HeldRun) -> HeldOver {
         s.tails.last()
     );
     let tail = s.tails.last().copied();
-    HeldOver { live, faults, verdicts: roots, tail, outcomes_differ: outcomes_differ.unwrap_or_default() }
+    let outcomes_differ = outcomes_differ.unwrap_or_default();
+    let span = (floor, Frame(lacking_at));
+    HeldOver { live, faults, verdicts: roots, tail, outcomes_differ, corrected, span }
 }
 
 /// [`held_over_run`]'s choices (see there).
@@ -2752,6 +2756,10 @@ struct HeldOver {
     verdicts: Vec<(u64, Finalized)>,
     tail: Option<Frame>,
     outcomes_differ: Vec<pe_seams::EntryRef>,
+    /// The `corrected_from` the advance right after the first cut holding the backlog reported.
+    corrected: Option<Frame>,
+    /// The kept re-base's span as far as it can reach: the floor before the lacking cut to the lacking cut's frame.
+    span: (Frame, Frame),
 }
 
 /// [`held_over_run`] with the source capped at 200 after the swap, by the job the held-over rule starts
@@ -2777,22 +2785,22 @@ fn a_held_over_job_whose_base_frame_the_source_dropped_is_never_started() {
     );
 }
 
-/// (A) on the held-over item (pe-replica-a-held-over-entry-already-in-the-swap; pe-app's join-wait row, where the dark
-/// member's second job re-ran ~77 s from frame 6): the cuts holding the backlog go final below T, and the swap's copy
-/// passed each of their frames with exactly their set. The swap's line already holds what they include, so no second
-/// job starts; each roots from the copy (C2), and the kept re-base's span gets the swap's records back. With the
-/// source capped at 200 too, as nothing needs the dropped frames. The tail rests on the kept cut at 40, above the
-/// first state: the horizon (the backlog's newest stamp) keeps it below 1000.
+/// (A) on the held-over item (pe-replica-a-held-over-entry-already-in-the-swap), below T: the cuts holding the
+/// backlog go final below T, and the swap's copy passed each of their frames with exactly their set. The swap's line
+/// already holds what they include, so no second job starts; each roots from the copy (C2), and the kept re-base's
+/// span gets the swap's records back. With the source capped at 200 too, as nothing needs the dropped frames. The
+/// tail rests on the kept cut at 40, above the first state: the horizon (the backlog's newest stamp) keeps it below
+/// 1000.
 #[test]
 fn a_held_over_entry_the_swap_already_stepped_starts_no_second_job() {
     for gone in [None, Some(200)] {
-        let HeldOver { live, faults, verdicts, tail, outcomes_differ } =
+        let HeldOver { live, faults, verdicts, tail, outcomes_differ, corrected, span } =
             held_over_run(HeldRun { gone, ..HeldRun::default() });
         let r = live.reruns();
         assert_eq!(
-            (r.started, r.failed, r.no_base, r.feed_gone),
-            (1, 0, 0, 0),
-            "gone {gone:?}: the backlog's job only, none failed, no no-base: {r:?}"
+            (r.started, r.failed, r.no_base, r.feed_gone, r.kept_restores, r.held_in_swap),
+            (1, 0, 0, 0, 1, 1),
+            "gone {gone:?}: the backlog's job only, none failed, no no-base, the span restored once: {r:?}"
         );
         assert_eq!(live.faults(), faults, "gone {gone:?}: no fault");
         assert!(
@@ -2801,6 +2809,8 @@ fn a_held_over_entry_the_swap_already_stepped_starts_no_second_job() {
         );
         assert!(tail.is_some_and(|t| t > Frame(6)), "gone {gone:?}: the tail left the first state: {tail:?}");
         assert!(outcomes_differ.is_empty(), "gone {gone:?}: outcomes in the re-based span: {outcomes_differ:?}");
+        let inside = corrected.is_some_and(|c| c > span.0 && c < span.1);
+        assert!(inside, "gone {gone:?}: the driver told of the restore from the span's start: {corrected:?} {span:?}");
     }
 }
 
@@ -2811,12 +2821,12 @@ fn a_held_over_entry_the_swap_already_stepped_starts_no_second_job() {
 fn a_held_over_entry_t_s_held_state_holds_starts_no_job_at_or_above_t() {
     for gone in [None, Some(200)] {
         let run = HeldRun { gone, from_t: true, ..HeldRun::default() };
-        let HeldOver { live, faults, verdicts, outcomes_differ, .. } = held_over_run(run);
+        let HeldOver { live, faults, verdicts, outcomes_differ, corrected, span, .. } = held_over_run(run);
         let r = live.reruns();
         assert_eq!(
-            (r.started, r.failed, r.no_base, r.feed_gone),
-            (1, 0, 0, 0),
-            "gone {gone:?}: the backlog's job only, none failed, no no-base: {r:?}"
+            (r.started, r.failed, r.no_base, r.feed_gone, r.kept_restores, r.held_in_swap),
+            (1, 0, 0, 0, 1, 1),
+            "gone {gone:?}: the backlog's job only, none failed, no no-base, the span restored once: {r:?}"
         );
         assert_eq!(live.faults(), faults, "gone {gone:?}: no fault");
         assert!(
@@ -2824,24 +2834,28 @@ fn a_held_over_entry_t_s_held_state_holds_starts_no_job_at_or_above_t() {
             "gone {gone:?}: every cut from T agreed with the reference: {verdicts:?}"
         );
         assert!(outcomes_differ.is_empty(), "gone {gone:?}: outcomes in the re-based span: {outcomes_differ:?}");
+        let inside = corrected.is_some_and(|c| c > span.0 && c < span.1);
+        assert!(inside, "gone {gone:?}: the driver told of the restore from the span's start: {corrected:?} {span:?}");
     }
 }
 
 /// (A) with a second swap between the lacking cut and the cuts holding the first backlog (@fable-reviewer's rows for
 /// the kept records' rules): another chain's backlog arrives after the lacking cut, and its job swaps in at a later T.
 /// From 600, above the kept re-base's span, the span still gets the first copy's records back (the second swap's
-/// replace them only from its own late entry up). From 200, below the span, the second swap's install re-noted the
-/// span itself, so nothing is restored. Either way no job starts for the first backlog again, and every cut agrees with
-/// the reference.
+/// replace them only from its own late entry up). From 324, inside the span (about 294 to 352), the span ends there:
+/// below it the first copy's records come back, above it the second swap's install re-noted it, and its signature
+/// records above 324 are the second's (@neon-reviewer). From 200, below the span, the second swap's install re-noted
+/// the span itself, so nothing is restored. Either way no job starts for the first backlog again, and every cut agrees
+/// with the reference.
 #[test]
 fn a_second_swap_between_the_lacking_cut_and_the_cuts_holding_the_backlog_keeps_the_right_records() {
-    for x in [600, 200] {
+    for (x, restores) in [(600, 1), (324, 1), (200, 0)] {
         let run = HeldRun { second: Some(x), ..HeldRun::default() };
-        let HeldOver { live, faults, verdicts, outcomes_differ, .. } = held_over_run(run);
+        let HeldOver { live, faults, verdicts, outcomes_differ, corrected, span, .. } = held_over_run(run);
         let r = live.reruns();
         assert_eq!(
-            (r.started, r.failed, r.no_base, r.feed_gone, r.swaps),
-            (2, 0, 0, 0, 2),
+            (r.started, r.failed, r.no_base, r.feed_gone, r.swaps, r.kept_restores),
+            (2, 0, 0, 0, 2, restores),
             "second from {x}: the two backlogs' jobs only: {r:?}"
         );
         assert_eq!(live.faults(), faults, "second from {x}: no fault");
@@ -2850,6 +2864,9 @@ fn a_second_swap_between_the_lacking_cut_and_the_cuts_holding_the_backlog_keeps_
             "second from {x}: every cut agreed with the reference, up past T: {verdicts:?}"
         );
         assert!(outcomes_differ.is_empty(), "second from {x}: outcomes in the re-based span: {outcomes_differ:?}");
+        // The driver is told of a restore (from the span's start), and of nothing when the second swap took the span.
+        let told = corrected.filter(|c| *c > span.0 && *c < span.1);
+        assert_eq!(told.is_some(), restores == 1, "second from {x}: corrected_from {corrected:?}, span {span:?}");
     }
 }
 
