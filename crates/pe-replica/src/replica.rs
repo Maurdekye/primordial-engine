@@ -1330,6 +1330,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     counters: ViewCounters,
     /// Refused physics calls, requests below the floor, and other faults that 3.1 reports instead of panicking.
     faults: u64,
+    /// Roll-backs that restored a key above `reached`, the furthest frame the live line stepped
+    /// ([`ReplicaImpl::rollbacks_above_reached`]).
+    rollbacks_above_reached: u64,
     /// Bodies stopped at their last valid pose because the step took them out of range (3, step 7).
     stopped: u64,
     /// What re-steps off the live history counted, kept apart from the live counts (@chunks-reviewer's L1 on
@@ -1760,6 +1763,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             view: Arc::new(empty_view(domain)),
             counters: ViewCounters::default(),
             faults: unbuilt,
+            rollbacks_above_reached: 0,
             live_faults_in_step: 0,
             stopped: 0,
             scratch: Scratch::default(),
@@ -1878,6 +1882,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Faults counted so far.
     pub fn faults(&self) -> u64 {
         self.faults
+    }
+
+    /// Roll-backs that restored a key above `reached`, the furthest frame the live line has stepped (the macOS overflow,
+    /// pe-replica-rebase-on-floor-roll-back-returns-a-f). Such a roll-back discards no live history, so its depth counts
+    /// as 0; but the live frame passing `reached` breaks an invariant (`reached` tells `Pending` from not yet simulated,
+    /// and is where an abandoned replay re-simulates to), so it is counted to be seen. Nonzero is a bug to report.
+    pub fn rollbacks_above_reached(&self) -> u64 {
+        self.rollbacks_above_reached
+    }
+
+    /// The view's deepest roll-back, after one to `k`: how far below `reached` it went, 0 if it went above (which is
+    /// counted in [`ReplicaImpl::rollbacks_above_reached`]). The subtraction overflowed there before (a debug panic on
+    /// macOS; release wrapped to a huge depth, which pe-render read as the deepest possible roll-back).
+    fn note_rollback_depth(&mut self, k: Frame) {
+        if k > self.reached {
+            self.rollbacks_above_reached += 1;
+        }
+        self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0.saturating_sub(k.0));
     }
 
     /// The disagreements between the hand sync's active passes and the full ones, counted only with
@@ -6044,7 +6066,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             out.rolled_back_to = Some(out.rolled_back_to.map_or(k, |r| r.min(k)));
             self.script_counts.module_replays += 1;
             self.script_counts.module_replay_frames += reached.0.saturating_sub(k.0);
-            self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
+            self.note_rollback_depth(k);
         }
     }
 
@@ -7499,7 +7521,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // line's outcomes, records and signature heads in [floor, its frame) (@neon-reviewer's 2 on (ii)).
             self.root_work_changed_at(at);
         } else if let Some(k) = self.roll_back(at) {
-            self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
+            self.note_rollback_depth(k);
         }
         self.live.insert(at, root);
         self.record_floor_sig(at, root);
@@ -8003,7 +8025,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 }
                 out.rolled_back_to = Some(k);
                 out.changed_from = Some(f);
-                self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
+                self.note_rollback_depth(k);
             }
         }
         // An excuse this advance's report didn't use lapses here; the newest few are kept, until the floor's next move,
@@ -8033,7 +8055,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 }
                 out.rolled_back_to = Some(out.rolled_back_to.map_or(k, |r| r.min(k)));
                 out.replay_from = Some(c);
-                self.counters.deepest_rollback = self.counters.deepest_rollback.max(self.reached.0 - k.0);
+                self.note_rollback_depth(k);
             }
             self.run(present, &*source, &mut budget, &mut out);
         }
