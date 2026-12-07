@@ -2601,14 +2601,21 @@ fn a_tail_held_past_the_time_cap_ends_in_rung_2_not_a_hang() {
 /// @fable-reviewer's reading): a chain dark from 54 while the others' cuts go final to 288, then finality stalls while
 /// the present runs on to 1000. The dark chain's backlog arrives, and its job re-runs from below 54 and swaps in at T,
 /// more than eight seconds of frames above the floor, so the job's kept states (its newest eight, one a second) are
-/// all above the floor. Then a cut made before the backlog came, lacking it, goes final just above the floor, and the
-/// cuts holding it go final after, up past T. The held-over rule starts a job for the backlog's part in the lacking
-/// cut's span, from below every kept state of the first job's. `gone`: the source drops its frames below it after the
-/// swap, as pe-agree's time cap does. Returns the replica, its faults before the lacking cut, and each cut after it
-/// with its verdict.
-fn held_over_run(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, u64, Vec<(u64, Finalized)>) {
+/// all above the floor. Then a cut made before the backlog came, lacking it, goes final eight grid steps above the
+/// floor (a kept re-base, (ii)), and the cuts holding it go final after, up past T: from the next grid frame, or with
+/// `from_t` from T. Before (A) the held-over rule started a job for the backlog's part in the lacking cut's span, from
+/// below every kept state of the first job's. `gone`: the source drops its frames below it after the swap, as
+/// pe-agree's time cap does. `second`: another chain is dark from that frame to 1000 too (in the lacking cut's source
+/// as well), and its backlog arrives after the lacking cut goes final, so a second job swaps in before the cuts holding
+/// the first backlog go final, from above the kept re-base's span or from below it. `old_rebase`: the lacking cut's
+/// re-base rolls the live line back below T, as before (ii).
+fn held_over_run(o: HeldRun) -> HeldOver {
+    let HeldRun { gone, from_t, second, old_rebase } = o;
     let (live, mut s, _) = small_pit(1200, 16, 10_000, Some(30), None);
     let mut live = live.with_reruns().with_swaps(15);
+    if old_rebase {
+        live = live.with_rebase_below_t();
+    }
     let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
     let mut held: Vec<SignedEntry> = Vec::new();
     // Its entries from 54 up to 1000 are its backlog; from 1000 on it sends on time, as in the oracle's source.
@@ -2616,15 +2623,32 @@ fn held_over_run(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, u64, Vec<(u64, Fin
         held.extend(es.iter().filter(|e| e.entry.chain == dark).cloned());
         es.retain(|e| e.entry.chain != dark);
     }
-    // The source without the backlog, for the cut made before it came.
+    let other = second.map(|x| {
+        let found = s.entries.range(Frame(x)..).flat_map(|(_, es)| es).find(|e| e.entry.chain != dark);
+        (x, found.expect("another chain's push").entry.chain)
+    });
+    let mut held2: Vec<SignedEntry> = Vec::new();
+    if let Some((x, b)) = other {
+        for es in s.entries.range_mut(Frame(x)..Frame(1000)).map(|(_, es)| es) {
+            held2.extend(es.iter().filter(|e| e.entry.chain == b).cloned());
+            es.retain(|e| e.entry.chain != b);
+        }
+    }
+    // The source without the backlogs, for the cut made before they came.
     let (mut without, mut ws, _) = small_pit(1200, 16, 10_000, None, None);
     for es in ws.entries.range_mut(Frame(54)..).map(|(_, es)| es) {
         es.retain(|e| e.entry.chain != dark || e.entry.stamp >= Frame(1000));
+        if let Some((x, b)) = other {
+            es.retain(|e| e.entry.chain != b || e.entry.stamp < Frame(x) || e.entry.stamp >= Frame(1000));
+        }
     }
     let (mut oracle, mut all, _) = small_pit(1200, 16, 10_000, None, None);
     drive(&mut live, &mut s, 300, Some(1), None);
     let floor = live.floor_frame();
     assert!(floor >= Frame(288) && floor < Frame(300), "the others' cuts final to about 296: {floor:?}");
+    let span = |src: &Source, to: u64| -> Vec<pe_seams::EntryRef> {
+        src.entries.range(floor..Frame(to)).flat_map(|(_, es)| es.iter().map(SignedEntry::id)).collect()
+    };
     // Finality stalls; the present runs on.
     let mut present = 300;
     while present < 1000 {
@@ -2649,19 +2673,34 @@ fn held_over_run(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, u64, Vec<(u64, Fin
     if let Some(g) = gone {
         s.gone = Frame(g);
     }
-    // The cut made before the backlog came, just above the floor: it lacks the backlog there.
-    let lacking_at = floor.0 + K;
+    // The cut made before the backlog came, eight grid steps above the floor: it lacks the backlog there.
+    let lacking_at = floor.0 + 8 * K;
     without.advance(Frame(lacking_at + 2), &mut ws);
     let lacking = cut_at(&ws, 2001, lacking_at);
     let root = without.grid_root(Frame(lacking_at)).expect("the set without the backlog");
     assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
     present += 2;
     live.advance(Frame(present), &mut s);
+    // The second backlog: its job swaps in at a later T before the cuts holding the first go final.
+    let t = if held2.is_empty() {
+        t
+    } else {
+        for e in held2 {
+            s.add(e);
+        }
+        while (live.reruns().swaps < 2 || live.rerun_status().job.is_some()) && present < 3000 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 2, "the second backlog's job swapped in: {:?}", live.reruns());
+        live.rerun_floor().expect("a swap stands")
+    };
     // The cuts holding it, from the next one up past T, each at the oracle's root.
     oracle.advance(Frame(t.0 + 4 * K + 2), &mut all);
     let mut height = 2001;
-    let mut g = lacking_at + K;
+    let mut g = if from_t { t.0 } else { lacking_at + K };
     let mut roots = Vec::new();
+    let mut outcomes_differ = None;
     while g <= t.0 + 2 * K {
         height += 1;
         let cut = cut_at(&s, height, g);
@@ -2676,23 +2715,54 @@ fn held_over_run(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, u64, Vec<(u64, Fin
         roots.push((g, verdict));
         present += 2;
         live.advance(Frame(present), &mut s);
+        // Right after the first cut holding the backlog: the outcomes in the kept re-base's span are the history's
+        // that holds it, the reference's, not the lacking cut's.
+        if outcomes_differ.is_none() {
+            let ids = span(&s, lacking_at);
+            outcomes_differ = Some(ids.into_iter().filter(|e| live.outcome(e) != oracle.outcome(e)).collect());
+        }
         g += if g < t.0 { (t.0 - g).min(8 * K) / K * K } else { K }.max(K);
     }
     let r = live.reruns();
     eprintln!(
-        "held (a) gone {gone:?}: floor {floor:?}, T {t:?}, verdicts {roots:?}; {r:?}; faults {faults} -> {}",
-        live.faults()
+        "held (a) gone {gone:?} from_t {from_t} second {second:?}: floor {floor:?}, T {t:?}, verdicts {roots:?}; \
+         {r:?}; faults {faults} -> {}, tail {:?}",
+        live.faults(),
+        s.tails.last()
     );
-    (live, faults, roots)
+    let tail = s.tails.last().copied();
+    HeldOver { live, faults, verdicts: roots, tail, outcomes_differ: outcomes_differ.unwrap_or_default() }
+}
+
+/// [`held_over_run`]'s choices (see there).
+#[derive(Clone, Copy, Default)]
+struct HeldRun {
+    gone: Option<u64>,
+    from_t: bool,
+    second: Option<u64>,
+    old_rebase: bool,
+}
+
+/// [`held_over_run`]'s result: the replica, its faults before the lacking cut, each cut after it with its verdict, the
+/// last tail the source was told, and the entries in the kept re-base's span (floor to the lacking cut) whose outcome
+/// differed from the reference's right after the first cut holding the backlog went final.
+struct HeldOver {
+    live: ReplicaImpl<PeWorld>,
+    faults: u64,
+    verdicts: Vec<(u64, Finalized)>,
+    tail: Option<Frame>,
+    outcomes_differ: Vec<pe_seams::EntryRef>,
 }
 
 /// [`held_over_run`] with the source capped at 200 after the swap, by the job the held-over rule starts
 /// (@fable-reviewer's question 2, fix (B)): its base frame is below the cap, which was knowable before it started. So
 /// no job starts to fail; the change takes the no-base path (counted, with its fault), and the cuts answer `Damaged`
-/// for rung 2.
+/// for rung 2. The cuts holding the backlog start at T, and the lacking cut's re-base rolls the live line back below T
+/// (`old_rebase`), where (A) leaves the held-over rule as it was: the live line no longer holds the swap's line.
 #[test]
 fn a_held_over_job_whose_base_frame_the_source_dropped_is_never_started() {
-    let (live, faults, verdicts) = held_over_run(Some(200));
+    let run = HeldRun { gone: Some(200), from_t: true, old_rebase: true, ..HeldRun::default() };
+    let HeldOver { live, faults, verdicts, .. } = held_over_run(run);
     let r = live.reruns();
     assert_eq!(
         (r.started, r.failed, r.no_base, r.base_gone),
@@ -2705,6 +2775,82 @@ fn a_held_over_job_whose_base_frame_the_source_dropped_is_never_started() {
         verdicts.iter().all(|(_, v)| *v == Finalized::Damaged),
         "none left NotReady; the cuts holding the backlog answer Damaged, for rung 2: {verdicts:?}"
     );
+}
+
+/// (A) on the held-over item (pe-replica-a-held-over-entry-already-in-the-swap; pe-app's join-wait row, where the dark
+/// member's second job re-ran ~77 s from frame 6): the cuts holding the backlog go final below T, and the swap's copy
+/// passed each of their frames with exactly their set. The swap's line already holds what they include, so no second
+/// job starts; each roots from the copy (C2), and the kept re-base's span gets the swap's records back. With the
+/// source capped at 200 too, as nothing needs the dropped frames. The tail rests on the kept cut at 40, above the
+/// first state: the horizon (the backlog's newest stamp) keeps it below 1000.
+#[test]
+fn a_held_over_entry_the_swap_already_stepped_starts_no_second_job() {
+    for gone in [None, Some(200)] {
+        let HeldOver { live, faults, verdicts, tail, outcomes_differ } =
+            held_over_run(HeldRun { gone, ..HeldRun::default() });
+        let r = live.reruns();
+        assert_eq!(
+            (r.started, r.failed, r.no_base, r.feed_gone),
+            (1, 0, 0, 0),
+            "gone {gone:?}: the backlog's job only, none failed, no no-base: {r:?}"
+        );
+        assert_eq!(live.faults(), faults, "gone {gone:?}: no fault");
+        assert!(
+            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
+            "gone {gone:?}: every cut holding the backlog agreed with the reference, up past T: {verdicts:?}"
+        );
+        assert!(tail.is_some_and(|t| t > Frame(6)), "gone {gone:?}: the tail left the first state: {tail:?}");
+        assert!(outcomes_differ.is_empty(), "gone {gone:?}: outcomes in the re-based span: {outcomes_differ:?}");
+    }
+}
+
+/// (A) at and above T (pe-app's join-wait row in debug, 2026-12-07: the dark member's held-over job started at a cut
+/// above T and re-ran ~4,900 frames from frame 6, though T's held state held all 4,096 due entries): the cuts holding
+/// the backlog go final from T up, rooted from T's held state (C1), with no second job; uncapped and capped at 200.
+#[test]
+fn a_held_over_entry_t_s_held_state_holds_starts_no_job_at_or_above_t() {
+    for gone in [None, Some(200)] {
+        let run = HeldRun { gone, from_t: true, ..HeldRun::default() };
+        let HeldOver { live, faults, verdicts, outcomes_differ, .. } = held_over_run(run);
+        let r = live.reruns();
+        assert_eq!(
+            (r.started, r.failed, r.no_base, r.feed_gone),
+            (1, 0, 0, 0),
+            "gone {gone:?}: the backlog's job only, none failed, no no-base: {r:?}"
+        );
+        assert_eq!(live.faults(), faults, "gone {gone:?}: no fault");
+        assert!(
+            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
+            "gone {gone:?}: every cut from T agreed with the reference: {verdicts:?}"
+        );
+        assert!(outcomes_differ.is_empty(), "gone {gone:?}: outcomes in the re-based span: {outcomes_differ:?}");
+    }
+}
+
+/// (A) with a second swap between the lacking cut and the cuts holding the first backlog (@fable-reviewer's rows for
+/// the kept records' rules): another chain's backlog arrives after the lacking cut, and its job swaps in at a later T.
+/// From 600, above the kept re-base's span, the span still gets the first copy's records back (the second swap's
+/// replace them only from its own late entry up). From 200, below the span, the second swap's install re-noted the
+/// span itself, so nothing is restored. Either way no job starts for the first backlog again, and every cut agrees with
+/// the reference.
+#[test]
+fn a_second_swap_between_the_lacking_cut_and_the_cuts_holding_the_backlog_keeps_the_right_records() {
+    for x in [600, 200] {
+        let run = HeldRun { second: Some(x), ..HeldRun::default() };
+        let HeldOver { live, faults, verdicts, outcomes_differ, .. } = held_over_run(run);
+        let r = live.reruns();
+        assert_eq!(
+            (r.started, r.failed, r.no_base, r.feed_gone, r.swaps),
+            (2, 0, 0, 0, 2),
+            "second from {x}: the two backlogs' jobs only: {r:?}"
+        );
+        assert_eq!(live.faults(), faults, "second from {x}: no fault");
+        assert!(
+            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
+            "second from {x}: every cut agreed with the reference, up past T: {verdicts:?}"
+        );
+        assert!(outcomes_differ.is_empty(), "second from {x}: outcomes in the re-based span: {outcomes_differ:?}");
+    }
 }
 
 /// (B2) on the held-over item (pe-replica-a-held-over-re-run-job-seeded-from-a-b; pe-app's join-wait row in debug,
