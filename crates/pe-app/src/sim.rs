@@ -9906,6 +9906,7 @@ pub(crate) mod tests {
 
     /// Three members of the ball pit on scripted time, 25 ms apart each way, all sweeping their hands; member 2 dark
     /// both ways over `dark` seconds, if any. Member 0's inviter has a joiner ready from `ready_s` ([`GuardHook`]).
+    /// Every member keeps its entry log on disk (on SimFs), as the app does.
     fn guard_run(dark: Option<(f64, f64)>, ready_s: f64, secs: f64) -> GuardSeen {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
@@ -9941,7 +9942,16 @@ pub(crate) mod tests {
             // a silent member is never removed, so the guard holds the join for as long as it stays silent.
             let mut config = NodeConfig::new(line, members.clone(), genesis);
             config.silence_s = f64::INFINITY;
-            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            // Every member keeps its entry log on disk (P2-8's spill, on SimFs), as the app does (`net::with_spill`),
+            // so a re-run job's feed below pe-agree's kept_from reads from the log as it does in the app.
+            let spill = pe_agree::spill::Spill::create(
+                pe_agree::store::SimFs::new(),
+                std::path::Path::new("spill"),
+                pe_agree::spill::DEFAULT_CAP_BYTES,
+            )
+            .expect("a spill");
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0))
+                .with_spill(Box::new(spill));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
             let replica = counted(
                 crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner()).expect("a replica"),
@@ -10019,12 +10029,15 @@ pub(crate) mod tests {
         // [V, 51198d66b]; the count moves with publish timing), and none of their late changes ends in a failed job or
         // the no-base path. A final cut published apart from the cut that went final with it started a held-over job
         // from a base the source had dropped: a failed job, and since the held-over item's fix (B), the no-base path.
-        // The dark member's counts are only printed: under debug timing its held-over job meets that on main as well
-        // (pe-replica-a-held-over-re-run-job-seeded-from-a-b).
+        // No member's job fails, the dark member's included. Its held-over job (debug timing) is seeded from an early
+        // base and fed past pe-agree's kept_from, which the members' entry log serves as in the app; without the log
+        // it failed mid-feed (pe-replica-a-held-over-re-run-job-seeded-from-a-b, (B2)). Its other counts move with
+        // timing, so they're only printed.
         for (i, &(key, started, failed, no_base)) in seen.jobs.iter().enumerate() {
             let counts = format!("re-run jobs (started, failed) ({started}, {failed}), no base {no_base}");
             if key == seen.dark_member {
                 println!("member {i} (dark): {counts}");
+                assert_eq!(failed, 0, "member {i} (dark): {counts}");
                 continue;
             }
             assert!(started <= 1 && failed == 0 && no_base == 0, "member {i}: {counts}");
