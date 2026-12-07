@@ -31,7 +31,7 @@ const MAX_LIGHTS: usize = 16;
 /// One view's uniform slot, a multiple of every adapter's uniform offset alignment (256).
 const SLOT: u64 = 1536;
 
-/// The appearance of an object with none (world-model.md 3.2 makes `Appearance` optional).
+/// A plain grey appearance, for tests, examples and the hand spheres (world-model.md 3.2 makes `Appearance` optional).
 pub const DEFAULT_APPEARANCE: Appearance =
     Appearance { base_color: [0.7, 0.7, 0.7, 1.0], emissive: [0.0; 3], roughness: 0.6, metalness: 0.0, material: None };
 
@@ -170,6 +170,14 @@ fn head_item(pose: WorldPose) -> DrawItem {
     }
 }
 
+/// The appearance an object is drawn with, or `None` if it isn't drawn: invisible by default (the user's rule
+/// "all things that do not directly render should be invisible by default"; render.md 6). A shape without an
+/// `Appearance` is a collider only (a trigger, a shape made by a script or the API), and draws nothing. A hand still
+/// draws as the grey sphere it pushes with: its own rule follows separately.
+fn drawn_appearance(o: &pe_seams::ViewObject) -> Option<Appearance> {
+    o.appearance.or_else(|| o.hand_of.map(|_| DEFAULT_APPEARANCE))
+}
+
 /// The local player's own body: never drawn, in VR or on the desktop, since the camera is in it (first person;
 /// locomotion L4b). Other players' bodies are ordinary objects.
 fn own_body(o: &pe_seams::ViewObject) -> bool {
@@ -201,13 +209,13 @@ impl Scene {
             if let Some(l) = o.light {
                 s.lights.push(LightItem { pose, light: l });
             }
-            if let Some(shape) = o.shape {
+            if let (Some(shape), Some(appearance)) = (o.shape, drawn_appearance(o)) {
                 s.items.push(DrawItem {
                     id: o.id,
                     pose,
                     scale: o.scale,
                     shape,
-                    appearance: o.appearance.unwrap_or(DEFAULT_APPEARANCE),
+                    appearance,
                     radius: o.radius,
                     outline: None,
                     ghost: None,
@@ -228,13 +236,13 @@ impl Scene {
             if let Some(l) = o.light {
                 s.lights.push(LightItem { pose: d.pose, light: l });
             }
-            let Some(shape) = o.shape else { continue };
+            let (Some(shape), Some(appearance)) = (o.shape, drawn_appearance(o)) else { continue };
             let item = DrawItem {
                 id: o.id,
                 pose: d.pose,
                 scale: o.scale,
                 shape,
-                appearance: o.appearance.unwrap_or(DEFAULT_APPEARANCE),
+                appearance,
                 radius: o.radius,
                 outline: d.cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
                 ghost: d.cue.filter(|c| c.ghost_alpha > 0.0).map(|c| (c.ghost, c.ghost_alpha)),
