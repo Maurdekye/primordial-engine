@@ -2707,6 +2707,55 @@ fn a_held_over_job_whose_base_frame_the_source_dropped_is_never_started() {
     );
 }
 
+/// (B2) on the held-over item (pe-replica-a-held-over-re-run-job-seeded-from-a-b; pe-app's join-wait row in debug,
+/// "feed has no set at Frame(246)"): a job starts from a base the source still feeds, and the source's time cap passes
+/// the job's feed while it runs, as pe-agree's trim does a few ticks after a dark member's backlog goes final (budgeted
+/// per tick, so no check at the start sees it). Here the backlog's job starts from below 54 and the source drops every
+/// frame below 200 once it has. The feed meets that frame: the same cause as fix (B)'s dropped base, met later, so the
+/// job is dropped as a failed one is and the change counts its fault, but as `feed_gone`, never as a failed job, and
+/// the seam's `jobs_no_base` carries it.
+#[test]
+fn a_job_whose_feed_meets_a_frame_the_source_dropped_after_it_started_counts_feed_gone_not_a_failed_job() {
+    let (live, mut s, _) = small_pit(1200, 16, 10_000, Some(30), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
+    let mut held: Vec<SignedEntry> = Vec::new();
+    for es in s.entries.range_mut(Frame(54)..Frame(1000)).map(|(_, es)| es) {
+        held.extend(es.iter().filter(|e| e.entry.chain == dark).cloned());
+        es.retain(|e| e.entry.chain != dark);
+    }
+    drive(&mut live, &mut s, 300, Some(1), None);
+    let mut present = 300;
+    while present < 1000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let faults = live.faults();
+    let newest = held.iter().map(|e| e.entry.stamp).max().expect("held");
+    for e in held {
+        s.add(e);
+    }
+    s.horizon = Some(newest);
+    while live.reruns().started == 0 && present < 1100 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert!(live.rerun_status().job.is_some(), "the backlog's job runs: {:?}", live.reruns());
+    // Its first advance fed at most RERUN_FEED_FRAMES (120) from its base below 54, so 200 is still ahead of it.
+    s.gone = Frame(200);
+    while live.rerun_status().job.is_some() && present < 1400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let r = live.reruns();
+    assert_eq!(
+        (r.started, r.done, r.failed, live.rerun_status().jobs_no_base),
+        (1, 0, 0, 1),
+        "the job ended at the dropped frame, not as a failed job: {r:?}"
+    );
+    assert_eq!(live.faults(), faults + 1, "one fault for the change, as the no-base path counts");
+}
+
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
 /// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
 #[test]
