@@ -9849,8 +9849,9 @@ pub(crate) mod tests {
     #[derive(Debug)]
     struct GuardSeen {
         cleared_s: Option<f64>,
-        /// Per member, its key and the replica's re-run jobs started and failed by the end (S2 v1.30).
-        jobs: Vec<(MemberKey, u64, u64)>,
+        /// Per member, its key and the replica's re-run jobs started and failed, and the late changes that took the
+        /// no-base path instead of a job, by the end (S2 v1.30).
+        jobs: Vec<(MemberKey, u64, u64, u64)>,
         notices: Vec<(f64, String)>,
         told: Vec<(f64, Vec<MemberKey>)>,
         dark_member: MemberKey,
@@ -9927,7 +9928,7 @@ pub(crate) mod tests {
                 .enumerate()
                 .map(|(i, sim)| {
                     let r = sim.replica.rerun_status();
-                    (k[i], r.jobs_started, r.jobs_failed)
+                    (k[i], r.jobs_started, r.jobs_failed, r.jobs_no_base)
                 })
                 .collect(),
             notices: g.notices.iter().map(|(t, n)| (secs_of(*t), n.clone())).collect(),
@@ -9957,16 +9958,18 @@ pub(crate) mod tests {
         let seen = guard_run(Some((3.0, 68.0)), 5.0, 100.0);
         println!("{seen:?}");
         // Condition 1 on (i-2): neither on-time member re-runs the dark member's backlog more than once (once on main
-        // [V, 51198d66b]; the count moves with publish timing), and no job of theirs fails. A final cut published apart
-        // from the cut that went final with it started a second job that failed. The dark member's own counts are only
-        // printed: under debug timing its held-over job fails on main as well, the open held-over item
-        // (pe-replica-a-held-over-re-run-job-seeded-from-a-b); tighten this to every member once that is fixed.
-        for (i, &(key, started, failed)) in seen.jobs.iter().enumerate() {
+        // [V, 51198d66b]; the count moves with publish timing), and none of their late changes ends in a failed job or
+        // the no-base path. A final cut published apart from the cut that went final with it started a held-over job
+        // from a base the source had dropped: a failed job, and since the held-over item's fix (B), the no-base path.
+        // The dark member's counts are only printed: under debug timing its held-over job meets that on main as well
+        // (pe-replica-a-held-over-re-run-job-seeded-from-a-b).
+        for (i, &(key, started, failed, no_base)) in seen.jobs.iter().enumerate() {
+            let counts = format!("re-run jobs (started, failed) ({started}, {failed}), no base {no_base}");
             if key == seen.dark_member {
-                println!("member {i} (dark): re-run jobs (started, failed) ({started}, {failed})");
+                println!("member {i} (dark): {counts}");
                 continue;
             }
-            assert!(started <= 1 && failed == 0, "member {i}: re-run jobs (started, failed) ({started}, {failed})");
+            assert!(started <= 1 && failed == 0 && no_base == 0, "member {i}: {counts}");
         }
         let cleared = seen.cleared_s.expect("the Admit went after member 2 came back");
         assert!(cleared > 68.0 && cleared < 95.0, "the Admit went at {cleared} s (dark until 68 s)");

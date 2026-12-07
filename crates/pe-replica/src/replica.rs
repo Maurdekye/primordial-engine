@@ -8737,6 +8737,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             below_import: self.imported.map(|(c, _)| c.frame),
             jobs_started: self.reruns.started,
             jobs_failed: self.reruns.failed,
+            jobs_no_base: self.reruns.no_base,
             root_longest_walk_ns: self.root_stats.longest_walk_ns,
             root_dropped_walking: self.root_stats.dropped_walking,
             root_dropped_frames: self.root_stats.dropped_frames,

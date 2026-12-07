@@ -1171,10 +1171,13 @@ pub struct RerunStatus {
     /// driver skips a final cut below it, as a height `final_cut()` jumps over (glue item, fault 2). `None` with no
     /// such import, and in every implementation without imports.
     pub below_import: Option<Frame>,
-    /// (S2 v1.30) Re-run jobs started so far, and how many of them failed (each also counted as a fault). Honest runs
-    /// fail none; pe-app's join row asserts both against main's (pe-agree's read-out, condition 1 on (i-2)).
+    /// (S2 v1.30) Re-run jobs started so far, how many of them failed, and how many late changes took the no-base path
+    /// instead of a job (no valid base, or one the source can no longer feed; each failure and each no-base also counted
+    /// as a fault). Honest runs have none of the last two on a member that stayed on time; pe-app's join row asserts
+    /// them against main's (pe-agree's read-out, condition 1 on (i-2)).
     pub jobs_started: u64,
     pub jobs_failed: u64,
+    pub jobs_no_base: u64,
 }
 
 /// (S2 v1.26) Why roots' works were dropped ([`RerunStatus::root_drops`]).
