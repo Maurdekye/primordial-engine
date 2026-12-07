@@ -633,12 +633,43 @@ mod tests {
         p.set_reveal(Some(4.0));
         let veil = |p: &mut Presenter, ms| p.frame(&v, &at(ms), &[]).scene.environment.veil;
         assert_eq!(veil(&mut p, 7_000), 1.0, "the first frame is the white void");
-        assert!(veil(&mut p, 8_000) > 0.5, "it eases down");
-        assert_eq!(veil(&mut p, 9_000), 0.5, "halfway through, half");
-        assert!(veil(&mut p, 10_000) < 0.5);
+        assert_eq!(veil(&mut p, 8_000), 1.0, "held white for the first second");
+        assert!((veil(&mut p, 9_000) - 0.334_76).abs() < 1e-4, "then it falls fast");
+        assert!(veil(&mut p, 10_000) < 0.1);
         assert_eq!(veil(&mut p, 11_000), 0.0);
         assert_eq!(veil(&mut p, 60_000), 0.0, "and stays lifted");
         assert_eq!(veil_at(0.0, 0.0), 0.0, "a zero-length reveal shows the world at once");
+    }
+
+    /// The reveal's curve (the user's choice, after VRChat's): white held for the first quarter, then an exponential
+    /// ease-out whose time constant is a quarter of the reveal, ending after three time constants, scaled to reach
+    /// exactly 0. For 4 s: a 1 s hold, tau 1 s, done at 4 s. Continuous at the hold's end, never rising, and 0 from the
+    /// end on.
+    #[test]
+    fn the_veil_holds_white_then_eases_out_exponentially() {
+        let curve = |t: f64| ((-(t - 1.0)).exp() - (-3.0f64).exp()) / (1.0 - (-3.0f64).exp());
+        for t in [0.0, 0.5, 0.999, 1.0] {
+            assert_eq!(veil_at(t, 4.0), 1.0, "held at {t} s");
+        }
+        for t in [1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 3.9] {
+            assert!((veil_at(t, 4.0) as f64 - curve(t)).abs() < 1e-6, "at {t} s: {} vs {}", veil_at(t, 4.0), curve(t));
+        }
+        assert!((veil_at(2.0, 4.0) - 0.334_76).abs() < 1e-4, "one tau into the ease, about a third is left");
+        for t in [4.0, 4.5, 100.0] {
+            assert_eq!(veil_at(t, 4.0), 0.0, "lifted at {t} s");
+        }
+        assert_eq!(veil_at(-1.0, 4.0), 1.0, "before the first frame: white");
+        // It scales with the reveal's length: the same shape at twice the time.
+        assert_eq!(veil_at(1.9, 8.0), 1.0);
+        assert!((veil_at(4.0, 8.0) - veil_at(2.0, 4.0)).abs() < 1e-6);
+        // Monotone, and continuous at the hold's end: no step larger than the fastest slope allows.
+        let mut last = 1.0f32;
+        for i in 0..=4_000 {
+            let v = veil_at(i as f64 * 1e-3, 4.0);
+            assert!(v <= last, "rises at {i} ms");
+            assert!(last - v < 1.1e-3 * 1.06, "jumps at {i} ms: {last} -> {v}");
+            last = v;
+        }
     }
 
     #[test]
