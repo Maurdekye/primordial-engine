@@ -7080,9 +7080,9 @@ pub(crate) mod tests {
                     f,
                     "{who}: final {:?}; cuts compared {} matched {}, damaged {}, diverged {}, splits {}, rung failures \
                      {}, joins {} (failed {}), refreshes {} (trusted {}, failed {}, unservable {}, not yet {}); \
-                     replica faults {}, refresh misses {}; re-runs started {}, done {}, missed {}, failed {}, \
-                     no base {}, cancelled by an import {} or a replay {}, open at the end {}; agreement \
-                     faults {:?}",
+                     replica faults {}, roll-backs above reached {}, refresh misses {}; re-runs started {}, done {}, \
+                     missed {}, failed {}, no base {}, cancelled by an import {} or a replay {}, open at the end {}; \
+                     agreement faults {:?}",
                     m.final_frame.map(|f| f.0),
                     d.cuts_compared,
                     d.cuts_matched,
@@ -7098,6 +7098,7 @@ pub(crate) mod tests {
                     d.refresh_unservable,
                     d.refresh_not_yet,
                     m.replica_faults,
+                    m.rollbacks_above_reached,
                     r.refresh_misses,
                     r.started,
                     r.done,
