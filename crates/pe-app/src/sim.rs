@@ -7081,8 +7081,8 @@ pub(crate) mod tests {
                     "{who}: final {:?}; cuts compared {} matched {}, damaged {}, diverged {}, splits {}, rung failures \
                      {}, joins {} (failed {}), refreshes {} (trusted {}, failed {}, unservable {}, not yet {}); \
                      replica faults {}, roll-backs above reached {}, refresh misses {}; re-runs started {}, done {}, \
-                     missed {}, failed {}, no base {}, cancelled by an import {} or a replay {}, open at the end {}; \
-                     agreement faults {:?}",
+                     missed {}, failed {}, no base {}, feed gone {}, cancelled by an import {} or a replay {}, open at \
+                     the end {}; agreement faults {:?}",
                     m.final_frame.map(|f| f.0),
                     d.cuts_compared,
                     d.cuts_matched,
@@ -7105,6 +7105,7 @@ pub(crate) mod tests {
                     r.missed,
                     r.failed,
                     r.no_base,
+                    r.feed_gone,
                     m.import_cancelled,
                     m.replay_cancelled,
                     m.job_open,
@@ -7348,9 +7349,10 @@ pub(crate) mod tests {
             );
             let r = &m.reruns;
             assert_eq!(
-                (r.failed, r.no_base, m.replay_cancelled, m.job_open, r.started),
-                (0, 0, 0, false, r.done + r.missed + m.import_cancelled),
-                "{who}'s re-run jobs failed, had no base, were cancelled by a replay or didn't all end: {seen}"
+                (r.failed, r.no_base, r.feed_gone, m.replay_cancelled, m.job_open, r.started),
+                (0, 0, 0, 0, false, r.done + r.missed + m.import_cancelled),
+                "{who}'s re-run jobs failed, had no base, were fed past a dropped frame, were cancelled by a replay or \
+                 didn't all end: {seen}"
             );
         }
         let d = &seen.b.diverge;
