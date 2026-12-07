@@ -814,7 +814,8 @@ impl WorldModel for PeWorld {
                     s.parent(id).filter(|_| !s.has::<Hand>(id)).and_then(|b| s.get::<Player>(b)).map(|p| p.owner)
                 });
                 let own = s.get::<Shape>(id).filter(|sh| view_shape(sh).is_some());
-                // A hand without a shape of its own is drawn as the sphere it will push with.
+                // A hand without a shape of its own carries the sphere it will push with: a collider, which pe-render
+                // doesn't draw (it draws the avatar's hand marker instead: render.md 6).
                 let shape =
                     own.and_then(view_shape).or_else(|| hand.map(|_| pe_seams::Shape::Sphere { radius: HAND_RADIUS }));
                 let radius = match (own, hand) {
