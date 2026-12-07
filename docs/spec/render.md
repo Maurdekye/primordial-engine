@@ -291,8 +291,11 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   on captures; the user judges].
 - **The white void (entry):** the environment's `veil`, 0 to 1, thickens the fog toward a density whose reach is
   0.5 m (at 1 the world is white but for the player's own hands), evenly in the density's logarithm. The presenter
-  lifts it from 1 to 0 by a smoothstep over the reveal (pe-app: 4 s), from the first frame drawn of each world, by
-  this machine's display clock. It is display only: nothing simulated reads it, and no machine sets it for another.
+  lifts it from 1 to 0 over the reveal (pe-app: 4 s), from the first frame drawn of each world, by this machine's
+  display clock: held white for the first quarter, then an exponential ease-out with a time constant of a quarter of
+  the reveal, ending after three time constants and rescaled to end at exactly 0 (for 4 s: a 1 s hold, tau 1 s;
+  VRChat's hold and time constant, the user's choice, kept within the 4 s). It is display only: nothing simulated
+  reads it, and no machine sets it for another.
 - **Markers for the user:** an outline pass (for `view_capture`'s highlight, and for the correction cue, D3): the back
   faces of a shell pushed out along the normals by a width that grows with distance, alpha-blended, no stencil.
   Box faces have flat normals, so a box's outline can crack at its edges and corners [I]; smoothed shell normals fix

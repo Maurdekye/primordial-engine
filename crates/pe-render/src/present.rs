@@ -218,14 +218,24 @@ pub struct Presenter {
     audio_observer: Option<AudioObserver>,
 }
 
-/// How much of the world the veil hides `t` seconds into a reveal lasting `secs`: 1 at the start, 0 at the end, and
-/// eased at both (smoothstep), so the fog begins and ends its recession gently.
+/// How much of the world the veil hides `t` seconds into a reveal lasting `secs` (render.md 6; the user's choice of
+/// VRChat's hold and time constant, kept within the reveal's length): held at 1 (white) for the first quarter, then an
+/// exponential ease-out whose time constant is a quarter of the reveal, ending after three time constants and rescaled
+/// so it is 1 at the hold's end and exactly 0 at the reveal's end. For 4 s: a 1 s hold, tau 1 s, done at 4 s, with
+/// about a third left 2 s in. It falls fastest just after the hold and settles gently.
 pub fn veil_at(t: f64, secs: f64) -> f32 {
     if secs <= 0.0 {
         return 0.0;
     }
-    let x = (t / secs).clamp(0.0, 1.0);
-    (1.0 - x * x * (3.0 - 2.0 * x)) as f32
+    let (hold, tau) = (secs * 0.25, secs * 0.25);
+    if t <= hold {
+        return 1.0;
+    }
+    if t >= secs {
+        return 0.0;
+    }
+    let floor = (-(secs - hold) / tau).exp();
+    (((-(t - hold) / tau).exp() - floor) / (1.0 - floor)).clamp(0.0, 1.0) as f32
 }
 
 impl Presenter {
