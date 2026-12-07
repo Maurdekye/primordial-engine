@@ -6596,12 +6596,12 @@ pub(crate) mod tests {
     }
 
     impl Damaged {
-        /// Whether a running job, if one ran before `call`, was cancelled by it: it stopped neither done, failed nor
-        /// missed, and no job runs after, or another started in its place.
+        /// Whether a running job, if one ran before `call`, was cancelled by it: it stopped neither done, failed,
+        /// missed nor fed past a frame the source dropped, and no job runs after, or another started in its place.
         fn cancels<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> (T, bool) {
             let counts = |d: &Self| {
                 let r = d.inner.reruns();
-                (r.started, r.done + r.failed + r.missed)
+                (r.started, r.done + r.failed + r.missed + r.feed_gone)
             };
             let (had, before) = (Replica::rerun_status(&self.inner).job.is_some(), counts(self));
             let out = call(self);

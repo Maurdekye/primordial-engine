@@ -562,6 +562,12 @@ pub struct RerunCounts {
     /// Of `no_base`: changes whose valid bases the source could no longer feed (its time cap moved past their frames
     /// since the fold marked them), so no job was started to fail at its first feed (the held-over item, fix (B)).
     pub base_gone: u64,
+    /// Jobs whose feed met a frame the source no longer keeps, in memory or on disk, though it fed the job's base when
+    /// it started (the held-over item, (B2)): its time cap passed the feed while the job ran, as pe-agree's budgeted
+    /// trim does a few ticks after a long backlog goes final. The same cause as `base_gone`, met later: the job is
+    /// dropped as a failed one is, its change counted as a protocol fault, but it is not counted in `failed`, so
+    /// `started` = `done` + `failed` + `missed` + `feed_gone` + the jobs cancelled or still running.
+    pub feed_gone: u64,
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.
     pub kept_rebases: u64,

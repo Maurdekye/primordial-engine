@@ -2176,9 +2176,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let g = self.rerun_fed;
             debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
             // A frame the source keeps neither in memory nor on disk is never stepped as an empty one: the copy would
-            // be wrong.
+            // be wrong. The source fed the base, so its cap passed the feed since the job started (the held-over item,
+            // (B2)): the job ends as a failed one does, counted as `feed_gone`.
             let Some(set) = entries_kept(source, g, &self.spill_reads).map(Cow::into_owned) else {
-                return self.fail_rerun();
+                self.end_rerun_lost();
+                self.reruns.feed_gone += 1;
+                return;
             };
             // (M2 F1, M3) The copy steps these, not this replica: their chains' authors are learnt here.
             for e in &set {
@@ -2501,6 +2504,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     fn fail_rerun(&mut self) {
+        self.end_rerun_lost();
+        self.reruns.failed += 1;
+    }
+
+    /// The running job dropped without a result, its change (and its follow-up's) kept as lost, and the protocol fault
+    /// counted: a failed job's end, and a feed that met a frame the source dropped (`feed_gone`).
+    fn end_rerun_lost(&mut self) {
         self.swap_wait = None;
         self.followup_start = false;
         let lost = [Some(self.rerun_base), self.rerun_followup].into_iter().flatten().min();
@@ -2509,7 +2519,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.rerun = None;
         self.rerun_followup = None;
-        self.reruns.failed += 1;
         self.faults += 1;
     }
 
@@ -8737,7 +8746,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             below_import: self.imported.map(|(c, _)| c.frame),
             jobs_started: self.reruns.started,
             jobs_failed: self.reruns.failed,
-            jobs_no_base: self.reruns.no_base,
+            jobs_no_base: self.reruns.no_base + self.reruns.feed_gone,
             root_longest_walk_ns: self.root_stats.longest_walk_ns,
             root_dropped_walking: self.root_stats.dropped_walking,
             root_dropped_frames: self.root_stats.dropped_frames,

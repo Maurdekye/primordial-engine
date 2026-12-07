@@ -2749,8 +2749,8 @@ fn a_job_whose_feed_meets_a_frame_the_source_dropped_after_it_started_counts_fee
     }
     let r = live.reruns();
     assert_eq!(
-        (r.started, r.done, r.failed, live.rerun_status().jobs_no_base),
-        (1, 0, 0, 1),
+        (r.started, r.done, r.failed, r.feed_gone, live.rerun_status().jobs_no_base),
+        (1, 0, 0, 1, 1),
         "the job ended at the dropped frame, not as a failed job: {r:?}"
     );
     assert_eq!(live.faults(), faults + 1, "one fault for the change, as the no-base path counts");
