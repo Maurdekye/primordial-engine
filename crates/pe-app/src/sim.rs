@@ -6614,6 +6614,7 @@ pub(crate) mod tests {
             if let Some(seen) = &self.seen {
                 let mut c = seen.lock().expect("the counts");
                 (c.faults, c.reruns) = (self.inner.faults(), self.inner.reruns());
+                c.rollbacks_above_reached = self.inner.rollbacks_above_reached();
             }
         }
     }
@@ -6694,6 +6695,9 @@ pub(crate) mod tests {
     impl Replica for Damaged {
         fn domain(&self) -> DomainId {
             self.inner.domain()
+        }
+        fn physics_groups(&self) -> Option<pe_seams::PhysicsGroups> {
+            self.inner.physics_groups()
         }
         fn frame(&self) -> Frame {
             self.inner.frame()
@@ -6955,9 +6959,40 @@ pub(crate) mod tests {
         reruns: pe_replica::rerun::RerunCounts,
         import_cancelled: u64,
         replay_cancelled: u64,
+        /// pe-replica's roll-backs to a key above `reached` (`rollbacks_above_reached`): nonzero means the live frame
+        /// passed `reached`, a bug ([`assert_no_rollback_above_reached`]).
+        rollbacks_above_reached: u64,
     }
 
     type Seen = Arc<std::sync::Mutex<SeenCounts>>;
+
+    /// [`Damaged`] over `inner` with no damage, its counts kept ([`Damaged::seen`]): the replica as `ball_pit` makes
+    /// it, and a row reads what pe-replica counts but the seam doesn't carry.
+    fn counted(inner: ReplicaImpl<crate::fault::FaultWorld>) -> Damaged {
+        Damaged {
+            inner,
+            at: None,
+            damaged: Arc::default(),
+            half_from: None,
+            half_base: None,
+            rewind: None,
+            budget_frames: None,
+            hold_final_below: None,
+            stalled: None,
+            seen: Some(Seen::default()),
+        }
+    }
+
+    /// The tripwire for the live frame passing `reached` (the macOS overflow of pe-replica's roll-back depth, ticket
+    /// pe-replica-rebase-on-floor-roll-back-returns-a-f): pe-replica clamps such a roll-back's depth to 0 and counts
+    /// it, and a row that reads the count fails on any, in every build, so a red run points at the ticket.
+    fn assert_no_rollback_above_reached(who: &str, n: u64, seen: &str) {
+        assert_eq!(
+            n, 0,
+            "{who} rolled back to a key above `reached` {n} time(s): the live frame passed `reached` (pe-replica's \
+             rollbacks_above_reached; ticket pe-replica-rebase-on-floor-roll-back-returns-a-f): {seen}"
+        );
+    }
 
     /// A member of [`join_refresh_run`]: its Sim, its replica's counts and its agreement's events.
     type JoinSim = (Sim, Seen, Arc<std::sync::Mutex<Vec<AgreeEvent>>>);
@@ -6977,6 +7012,8 @@ pub(crate) mod tests {
         /// Whether a re-run job still ran at the end.
         job_open: bool,
         final_frame: Option<Frame>,
+        /// Roll-backs to a key above `reached` ([`SeenCounts`]).
+        rollbacks_above_reached: u64,
     }
 
     /// What [`join_refresh_run`] saw.
@@ -7127,18 +7164,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        let damaged = |inner| Damaged {
-            inner,
-            at: None,
-            damaged: Arc::default(),
-            half_from: None,
-            half_base: None,
-            rewind: None,
-            budget_frames: None,
-            hold_final_below: None,
-            stalled: None,
-            seen: Some(Seen::default()),
-        };
+        let damaged = counted;
         *hub.hold_lane.lock().expect("the hold lane") = Some(Lane::Action);
         let start = Arc::new(std::sync::Mutex::new(None));
         let written_at = Arc::new(std::sync::Mutex::new(None));
@@ -7284,6 +7310,7 @@ pub(crate) mod tests {
                 import_cancelled: c.import_cancelled,
                 replay_cancelled: c.replay_cancelled,
                 job_open: sim.replica.rerun_status().job.is_some(),
+                rollbacks_above_reached: c.rollbacks_above_reached,
             }
         };
         seen.a = member(&sims[0]);
@@ -7313,6 +7340,7 @@ pub(crate) mod tests {
                 "{who} was damaged, diverged or failed a rung: {seen}"
             );
             assert_eq!((m.replica_faults, m.agree_faults.len()), (0, 0), "{who} counted a fault: {seen}");
+            assert_no_rollback_above_reached(who, m.rollbacks_above_reached, &seen.to_string());
             assert!(
                 m.final_frame.is_some_and(|f| f.0 + 2 * hz >= seen.last_frame),
                 "{who}'s finality ended more than 2 s behind: {seen}"
@@ -8440,6 +8468,8 @@ pub(crate) mod tests {
         verdicts: u64,
         /// Its replica's re-run readings at the end (S2 v1.23 included).
         rerun: pe_seams::RerunStatus,
+        /// Roll-backs to a key above `reached` ([`SeenCounts`]).
+        rollbacks_above_reached: u64,
         /// Its agreement's pending entries at the end of each whole second (index 0 is second 1).
         pending: Vec<usize>,
         /// Its agreement's reads below `kept_from` with nothing to give (`AgreeStats::spill_misses`), and how often
@@ -8563,6 +8593,7 @@ pub(crate) mod tests {
             hub.dark.lock().expect("the dark windows").extend([((k[a], k[d]), w), ((k[d], k[a]), w)]);
         }
         let mut sims = Vec::new();
+        let mut counts: Vec<Seen> = Vec::new();
         for i in 0..n {
             let me = keys.key(i);
             let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
@@ -8585,8 +8616,11 @@ pub(crate) mod tests {
                 node = node.with_spill(Box::new(log));
             }
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let replica =
-                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let replica = counted(
+                crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner()).expect("a replica"),
+            );
+            counts.push(replica.seen.clone().expect("counted"));
+            let replica: Box<dyn Replica> = Box::new(replica);
             let slot = Arc::new(FrameSlot::new());
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             let budget = cost.map_or(Budget::new(RATE), |c| Budget::new(RATE).with_fixed_cost(c));
@@ -8698,7 +8732,7 @@ pub(crate) mod tests {
         if a.no_cap_empties {
             assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "the 40 s dark row");
         }
-        let members = sims
+        let mut members: Vec<CliffSeen> = sims
             .iter()
             .zip(pending.into_iter().zip(verdicts))
             .zip(spill_told.into_iter().zip(lost_told).zip(tick_max_after))
@@ -8733,9 +8767,18 @@ pub(crate) mod tests {
                     lost_told,
                     tick_max_after,
                     told,
+                    rollbacks_above_reached: 0,
                 }
             })
             .collect();
+        for (i, (m, c)) in members.iter_mut().zip(&counts).enumerate() {
+            m.rollbacks_above_reached = c.lock().expect("the counts").rollbacks_above_reached;
+            assert_no_rollback_above_reached(
+                &format!("member {i}"),
+                m.rollbacks_above_reached,
+                &format!("{a:?}: {m:#?}"),
+            );
+        }
         let back = match last_over {
             None => Some(returned),
             Some(f) if f < frames => Some(f + 1),
@@ -9849,6 +9892,8 @@ pub(crate) mod tests {
     #[derive(Debug)]
     struct GuardSeen {
         cleared_s: Option<f64>,
+        /// Per member, its roll-backs to a key above `reached` ([`SeenCounts`]).
+        rollbacks_above_reached: Vec<u64>,
         /// Per member, its key and the replica's re-run jobs started and failed, and the late changes that took the
         /// no-base path instead of a job, by the end (S2 v1.30).
         jobs: Vec<(MemberKey, u64, u64, u64)>,
@@ -9887,6 +9932,7 @@ pub(crate) mod tests {
         }
         let log = Arc::new(std::sync::Mutex::new(GuardLog::default()));
         let mut sims = Vec::new();
+        let mut counts: Vec<Seen> = Vec::new();
         for i in 0..3 {
             let me = keys.key(i);
             let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
@@ -9896,8 +9942,11 @@ pub(crate) mod tests {
             config.silence_s = f64::INFINITY;
             let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let replica =
-                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let replica = counted(
+                crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner()).expect("a replica"),
+            );
+            counts.push(replica.seen.clone().expect("counted"));
+            let replica: Box<dyn Replica> = Box::new(replica);
             let slot = Arc::new(FrameSlot::new());
             let guard: Option<Box<dyn NetHook>> = (i == 0).then(|| {
                 Box::new(GuardHook {
@@ -9921,7 +9970,11 @@ pub(crate) mod tests {
         }
         let secs_of = |t: HostTime| t.0 as f64 / 1e9;
         let g = log.lock().expect("the guard's log");
-        GuardSeen {
+        let seen = GuardSeen {
+            rollbacks_above_reached: counts
+                .iter()
+                .map(|c| c.lock().expect("the counts").rollbacks_above_reached)
+                .collect(),
             cleared_s: g.cleared.map(secs_of),
             jobs: sims
                 .iter()
@@ -9935,7 +9988,11 @@ pub(crate) mod tests {
             told: g.told.iter().map(|(t, m)| (secs_of(*t), m.clone())).collect(),
             dark_member: k[2],
             joiner: k[3],
+        };
+        for (i, &n) in seen.rollbacks_above_reached.iter().enumerate() {
+            assert_no_rollback_above_reached(&format!("member {i}"), n, &format!("{seen:?}"));
         }
+        seen
     }
 
     /// P2-6' (@fable-reviewer's M1/M2): a join into a live session of three waits less than `WAIT_TOLD_AFTER`, and
