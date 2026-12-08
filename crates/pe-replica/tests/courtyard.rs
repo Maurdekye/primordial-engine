@@ -14,7 +14,7 @@ use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     Class, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Pos, SignedEntry,
 };
-use pe_world::preset::courtyard::{ARRIVAL_AT, BASIN_FLOOR_Y, courtyard};
+use pe_world::preset::courtyard::{ARRIVAL_AT, BASIN_FLOOR_Y, COURT_FLOOR_Y, courtyard};
 use pe_world::preset::{Preset, Session, m1_session_with};
 use pe_world::{BlobStore, Input, MoveSample, World, perm};
 
@@ -149,38 +149,43 @@ impl Walker {
     }
 }
 
-/// Arrival, the pond, both terraces (the item's acceptance, logged positions): the feet land on the court floor at the
-/// arrival marker, wade down onto the basin floor (the water surface doesn't hold them), climb back out over the
-/// kerb, and climb each stair flight onto its terrace, 1.3 m and 2.6 m up. No faults: every mesh piece built.
+/// Arrival, the pond, the three terraces (the item's acceptance, logged positions): the feet land on the court floor
+/// at the arrival marker, wade down onto the basin floor (the water surface doesn't hold them), climb back out over
+/// the kerb, and climb each stair flight onto its terrace, 1.3 m, 2.6 m and 3.9 m above the court, the third level
+/// with the platform at the origin's height (y 0; the court floor is at `COURT_FLOOR_Y`, m8). No faults: every mesh
+/// piece built.
 #[test]
-fn a_member_arrives_on_the_court_wades_the_pond_and_climbs_both_terraces() {
+fn a_member_arrives_on_the_court_wades_the_pond_and_climbs_the_terraces() {
     let mut w = Walker::new();
     w.settle(60);
+    let court = COURT_FLOOR_Y;
     let p = w.feet();
     println!("arrival: ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]);
     assert!((p[0] - ARRIVAL_AT[0]).abs() < 0.05 && (p[2] - ARRIVAL_AT[2]).abs() < 0.05, "at the marker: {p:?}");
-    assert!(p[1].abs() < 0.05, "standing on the court floor, y 0: {p:?}");
+    assert!((p[1] - court).abs() < 0.05, "standing on the court floor, 3.9 m below the origin: {p:?}");
 
     let p = w.walk_to("into the pond", [0.0, 0.0], 400);
-    assert!((p[1] - f64::from(BASIN_FLOOR_Y)).abs() < 0.05, "on the basin floor, under the water: {p:?}");
+    // The basin floor's y is in the pond's frame, which stands on the court floor.
+    assert!((p[1] - (court + f64::from(BASIN_FLOOR_Y))).abs() < 0.05, "on the basin floor, under the water: {p:?}");
     let p = w.walk_to("out of the pond", [0.0, 3.2], 400);
-    assert!(p[1].abs() < 0.05 && p[2] > 2.5, "back on the court floor over the kerb: {p:?}");
+    assert!((p[1] - court).abs() < 0.05 && p[2] > 2.5, "back on the court floor over the kerb: {p:?}");
 
     // The south-east flights: the first from the court's corner (8 m out on the diagonal) up 2.24 m outward to the
-    // first terrace, the second from there to the second.
+    // first terrace, the second from there to the second, the third to the third.
     let p = w.walk_to("to the first flight's foot", [5.0, 5.0], 600);
-    assert!(p[1].abs() < 0.1, "still on the court: {p:?}");
+    assert!((p[1] - court).abs() < 0.1, "still on the court: {p:?}");
     // The first terrace's landing runs from the first flight's top (7.24 m along each axis) to the second's foot
     // (8.06 m): its middle, not onto the second flight's first step (1.46 m).
     let p = w.walk_to("up to the first terrace", [7.65, 7.65], 600);
-    assert!((p[1] - 1.3).abs() < 0.1, "on the first terrace, 1.3 m up: {p:?}");
+    assert!((p[1] - (court + 1.3)).abs() < 0.1, "on the first terrace, 1.3 m up: {p:?}");
+    // The second terrace's landing: from the second flight's top (9.64 m) to the third's foot (10.47 m).
     let p = w.walk_to("up to the second terrace", [10.0, 10.0], 600);
-    assert!((p[1] - 2.6).abs() < 0.1, "on the second terrace, 2.6 m up: {p:?}");
+    assert!((p[1] - (court + 2.6)).abs() < 0.1, "on the second terrace, 2.6 m up: {p:?}");
+    // The third terrace's landing: from the third flight's top (12.05 m) to its outer edge (12.87 m on the diagonal).
+    let p = w.walk_to("up to the third terrace", [12.45, 12.45], 600);
+    assert!(p[1].abs() < 0.1, "on the third terrace, 3.9 m up, at the origin's height: {p:?}");
     let p = w.walk_to("out onto the platform", [18.0, 18.0], 600);
-    assert!(
-        (p[1] - 2.6).abs() < 0.1,
-        "on the platform the courtyard is recessed in, level with the top terrace: {p:?}"
-    );
+    assert!(p[1].abs() < 0.1, "on the platform the courtyard is recessed in, level with the top terrace: {p:?}");
     assert_eq!(w.r.faults(), 0, "every piece built: {:?}", w.log);
 }
 
@@ -204,8 +209,8 @@ fn every_piece_builds_an_absent_blob_is_local_and_the_join_transfer_is_small() {
     let physical = world.physical().len();
     assert_eq!(
         physical,
-        63 + 2 + 1,
-        "63 solid pieces, the pond's basin wall and floor, and the home's floor under them (the member has no body          before it arrives)"
+        99 + 2 + 1,
+        "99 solid pieces, the pond's basin wall and floor, and the home's floor under them (the member has no body          before it arrives)"
     );
     let transfer = r.physics().save_transfer().expect("a transfer").to_bytes().len();
     let blobs: usize = pe_world::preset::courtyard::MESHES.iter().flat_map(|m| m.1).map(|p| p.blob.len()).sum();
@@ -225,10 +230,10 @@ fn every_piece_builds_an_absent_blob_is_local_and_the_join_transfer_is_small() {
 }
 
 /// An older home given the courtyard (@vdw-physics's M1, @coordinator-opus's row). pe-app moves its objects that were
-/// off the court onto the kept rows on the court's clear ground, at their old heights (pe-app `home::tests`): there
-/// they rest on the court. One left where it stood on the old floor, now inside the first terrace's hollow shell at
-/// (-12, -2.5) (the earliest kept copies' row), lands on the home's floor under the courtyard: nothing falls into the
-/// void.
+/// off the court onto the kept rows on the court's clear ground, keeping their heights over the old floor, and lowers
+/// the whole home by the court's depth (`COURT_FLOOR_Y`, the origin at the platform's top; pe-app `home::tests`): there
+/// they rest on the court. One left where it stood on the old floor, now inside a terrace's hollow shell at (-12,
+/// -2.5) (the earliest kept copies' row), lands on the home's floor under the courtyard: nothing falls into the void.
 #[test]
 fn an_older_home_s_objects_rest_on_the_court_and_none_falls_into_the_void() {
     use pe_world::preset::{find, home::FLOOR_UNDER, home::starter, plane_names as n};
@@ -244,6 +249,8 @@ fn an_older_home_s_objects_rest_on_the_court_and_none_falls_into_the_void() {
         let t = top(&old, name);
         assert!(old.move_top(t, at[0], at[1]));
     }
+    // The old floor's top was the origin; the court floor is 3.9 m below it.
+    assert_eq!(old.raise(COURT_FLOOR_Y), starter().tops().count());
     old.append(&courtyard());
     let world = home_with(&old);
     let at = |w: &World, name: &str| {
@@ -260,10 +267,43 @@ fn an_older_home_s_objects_rest_on_the_court_and_none_falls_into_the_void() {
         let p = at(w, name);
         println!("{name}: from ({:.2}, {:.2}, {:.2}) to ({:.2}, {:.2}, {:.2})", b[0], b[1], b[2], p[0], p[1], p[2]);
         if *name == n::CAPSULE {
-            assert!(p[1] > -FLOOR_UNDER && p[1] < b[1], "on the floor under the courtyard, inside the shell: {p:?}");
+            let floor = COURT_FLOOR_Y - FLOOR_UNDER;
+            assert!(p[1] > floor && p[1] < b[1], "on the floor under the courtyard, inside the shell: {p:?}");
         } else {
             assert!((p[1] - b[1]).abs() < 0.1, "{name} rests on the court: {b:?} -> {p:?}");
         }
     }
+    assert_eq!(r.faults(), 0);
+}
+
+/// A home given the courtyard by v0.2.0, once lowered (the coordinator's ruling A, 2026-12-08; pe-app `home::tests`):
+/// its two rings kept, its platform's level at the origin and its court 2.6 m below. Its objects on the court rest
+/// there.
+#[test]
+fn an_older_courtyard_lowered_keeps_its_two_rings_and_its_objects_rest_on_its_court() {
+    use pe_world::preset::courtyard::{RING_RISE, top_y, v0_2_0_courtyard};
+    use pe_world::preset::{find, home::starter, plane_names as n};
+    let mut old = v0_2_0_courtyard();
+    let mut objects = starter();
+    objects.items.truncate(1);
+    // Onto the court's clear ground, off the pond (the starter row's box stands where the pond is).
+    assert!(objects.move_top(0, -4.5, -2.5));
+    old.append(&objects);
+    let top = top_y(&old).expect("its pieces");
+    assert!((top - 2.0 * RING_RISE).abs() < 1e-6, "two rings: {top}");
+    old.raise(-top);
+    let court = -2.0 * RING_RISE;
+    let world = home_with(&old);
+    assert!(world.court_y().is_some_and(|y| (y - court).abs() < 1e-6), "{:?}", world.court_y());
+    let at = |w: &World, name: &str| {
+        (w.store().world_transform(find(w, name).expect(name)).expect("placed").pos - Pos::ORIGIN).0
+    };
+    let before = at(&world, n::BOX);
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.local = Some(keys().key(0));
+    let mut r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    r.advance(Frame(240), &mut Source::default());
+    let p = at(r.world().world(), n::BOX);
+    assert!((p[1] - before[1]).abs() < 0.1, "the box rests on its court: {before:?} -> {p:?}");
     assert_eq!(r.faults(), 0);
 }

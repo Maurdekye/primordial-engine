@@ -24,11 +24,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pe_world::content::Content;
-use pe_world::preset::courtyard::courtyard;
+use pe_world::preset::courtyard::{COURT_FLOOR_Y, court_y, courtyard, dawn_ambience, top_y};
 use pe_world::preset::home::has_ground;
 
 /// The settings key saying the home has been given the courtyard (v0.2.0), once.
 const COURTYARD_KEY: &str = "courtyard";
+/// How near the origin a courtyard's court floor must be to count as placed before the origin moved (it was exactly
+/// 0 then; now it is 3.9 m below).
+const OLD_COURT_TOLERANCE: f64 = 0.01;
 
 /// The home's folder, relative to the per-user data folder.
 pub const DIR: [&str; 2] = ["domains", "home"];
@@ -189,7 +192,8 @@ impl Store {
 
     /// The home's content and settings. With no content file (the first run) it is the courtyard
     /// (`pe_world::preset::courtyard`), written at once so the home exists from now on; a home saved before the
-    /// courtyard gets it added once (`COURTYARD_KEY`).
+    /// courtyard gets it added once (`COURTYARD_KEY`), and a home whose courtyard has the court floor at the origin
+    /// (saved before the origin moved to the platform's top) is lowered onto it.
     pub fn load(&self) -> io::Result<Loaded> {
         fs::create_dir_all(&self.dir)?;
         let mut settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
@@ -244,17 +248,39 @@ impl Store {
         };
         // The courtyard (v0.2.0) comes to a home once: a new home starts in it, and one saved before it gets it added,
         // its own objects kept. A home whose owner later removes it keeps it removed (and gets the plain floor back).
-        if settings.get(COURTYARD_KEY).is_none() {
-            if !has_ground(&content) {
-                // Its objects stood anywhere on the old 32 m floor: those off the court go onto the kept rows first.
-                let moved = crate::mydomain::onto_the_court(&mut content);
-                content.append(&courtyard());
-                self.save(&content)?;
-                note.push_str("; the courtyard added");
-                if moved > 0 {
-                    note.push_str(&format!(", {moved} of its objects moved onto the court"));
-                }
+        // The origin moved to the platform's top (m6 rebased; the court floor at COURT_FLOOR_Y, 3.9 m below, under
+        // m8's three rings): a home whose courtyard still has its court floor at the origin, as the content itself
+        // says (`court_y`; whatever the settings file says, so a restored or fallen-back older save is lowered too;
+        // @engine-architect's M1), is lowered as a whole by its own top ring's height (`top_y`: 2.6 m for the two
+        // rings it was made with), so its platform comes to the origin, every object keeps its place, the floor under
+        // the courtyard moves with it, and it keeps its rings (the coordinator's ruling A, 2026-12-08: no third ring
+        // is added to what people built). The same once-only step gives it the dawn ambience at its court's centre,
+        // as a new courtyard has it, so no settings key is needed for it (the coordinator, 2026-12-03). A home
+        // without the courtyard keeps its plain floor at the origin and stays as it is, without the ambience.
+        if settings.get(COURTYARD_KEY).is_none() && !has_ground(&content) {
+            // Its objects stood anywhere on the old 32 m floor at the origin: those off the court go onto the kept
+            // rows first, then all go down onto the new courtyard's court.
+            let moved = crate::mydomain::onto_the_court(&mut content);
+            content.raise(COURT_FLOOR_Y);
+            content.append(&courtyard());
+            self.save(&content)?;
+            note.push_str("; the courtyard added");
+            if moved > 0 {
+                note.push_str(&format!(", {moved} of its objects moved onto the court"));
             }
+        } else if court_y(&content).is_some_and(|y| y.abs() < OLD_COURT_TOLERANCE)
+            && let Some(top) = top_y(&content)
+        {
+            content.raise(-top);
+            if let Some(court) = court_y(&content) {
+                content.append(&dawn_ambience(court));
+            }
+            self.save(&content)?;
+            note.push_str(&format!(
+                "; moved {top:.1} m down onto the courtyard's new origin, the platform's top, and given its dawn ambience"
+            ));
+        }
+        if settings.get(COURTYARD_KEY).is_none() {
             settings.set(COURTYARD_KEY, "1");
             self.save_settings(&settings)?;
         }
@@ -476,7 +502,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A home already given the courtyard (its settings say so), so a load leaves its content as saved.
+    /// A home already given the courtyard (its settings say so), so a load leaves content without the courtyard's
+    /// old court as saved.
     fn given(dir: PathBuf) -> Store {
         let store = Store::at(dir);
         let mut s = Settings::default();
@@ -486,8 +513,9 @@ mod tests {
         store
     }
 
-    /// A home saved before v0.2.0 gets the courtyard once: appended after its own objects, which keep their places;
-    /// a home whose owner then removes it keeps it removed.
+    /// A home saved before v0.2.0 gets the courtyard once: appended after its own objects, which keep their places on
+    /// the court (lowered with the old floor onto the court floor, 3.9 m below the origin); a home whose owner then
+    /// removes it keeps it removed.
     #[test]
     fn an_older_home_gets_the_courtyard_once() {
         let dir = temp("older");
@@ -498,10 +526,15 @@ mod tests {
         // The row's last object, the slab at x 6.15 m, would start in the east bench: it goes onto the kept row.
         let mut want = starter.clone();
         assert_eq!(crate::mydomain::onto_the_court(&mut want), 1);
+        assert_eq!(want.raise(COURT_FLOOR_Y), starter.tops().count());
         want.append(&courtyard());
         assert_eq!(l.content, want);
         assert!(l.note.ends_with("the courtyard added, 1 of its objects moved onto the court"), "{}", l.note);
         assert_eq!(l.settings.get(COURTYARD_KEY), Some("1"));
+        assert!(
+            court_y(&l.content).is_some_and(|y| (y - COURT_FLOOR_Y).abs() < 1e-6),
+            "the court lies below the origin"
+        );
         assert_eq!(store.load().unwrap().content, want, "saved, and not added twice");
         store.save(&starter).unwrap();
         assert_eq!(store.load().unwrap().content, starter, "removed by its owner, it stays removed");
@@ -509,8 +542,8 @@ mod tests {
     }
 
     /// An older home's objects off the court (on the old floor, now a terrace's hollow shell or the platform's
-    /// underside) go onto the kept rows when it is given the courtyard, keeping their height; the rest stay put
-    /// (@vdw-physics's M1).
+    /// underside) go onto the kept rows when it is given the courtyard, keeping their height over the floor; the rest
+    /// stay put. All go down onto the court floor with the old floor (@vdw-physics's M1).
     #[test]
     fn an_older_home_s_objects_off_the_court_move_onto_it() {
         use pe_world::preset::courtyard::on_the_court;
@@ -529,10 +562,100 @@ mod tests {
             let p = at(&l.content, t);
             assert!(on_the_court(p[0], p[2]), "top {t} at {p:?}");
         }
-        assert_eq!([at(&l.content, tops[0])[1], at(&l.content, tops[1])[1]], heights, "heights kept");
-        assert_eq!(at(&l.content, tops[2]), stay, "an object on the court stays put");
+        let lowered = heights.map(|y| y + COURT_FLOOR_Y);
+        assert_eq!([at(&l.content, tops[0])[1], at(&l.content, tops[1])[1]], lowered, "heights over the floor kept");
+        assert_eq!(at(&l.content, tops[2]), [stay[0], stay[1] + COURT_FLOOR_Y, stay[2]], "on the court, it stays put");
         assert_ne!(at(&l.content, tops[0]), at(&l.content, tops[1]), "each to its own spot");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A home given the courtyard before the origin moved (v0.2.0's first builds) has the court floor at its origin
+    /// and two rings. It is lowered once, as a whole, by its top ring's height (2.6 m), so its platform comes to the
+    /// origin as a new home's is; it keeps its two rings (the coordinator's ruling A, 2026-12-08), and its own objects
+    /// keep their places on the court. Not again on the next load; and one whose owner removed the courtyard keeps the
+    /// plain floor at the origin and isn't lowered.
+    #[test]
+    fn a_home_saved_with_the_origin_on_the_court_is_lowered_once() {
+        let dir = temp("origin");
+        let (store, old, box_) = old_origin_home(dir.clone());
+        assert!(court_y(&old).is_some_and(|y| y.abs() < 1e-6), "the old court floor at the origin");
+        let l = store.load().unwrap();
+        assert!(l.note.ends_with(LOWERED), "{}", l.note);
+        assert_lowered(&l.content, &box_);
+        let again = store.load().unwrap();
+        assert_eq!((again.content, again.note.as_str()), (l.content, "opened"), "lowered once");
+        // The courtyard removed before the origin moved: the plain floor, at the origin, under its own objects.
+        let dir2 = temp("origin-bare");
+        let bare = given(dir2.clone());
+        bare.save(&box_).unwrap();
+        let l = bare.load().unwrap();
+        assert_eq!((l.content, l.note.as_str()), (box_, "opened"));
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir2);
+    }
+
+    /// The content decides, not the settings (@engine-architect's M1): a lowered home whose `content.bin` is then
+    /// damaged falls back to the save before the lowering, with the old court at the origin, and is lowered again; a
+    /// kept object then rests on the court floor, not inside it.
+    #[test]
+    fn a_fallen_back_older_save_is_lowered_too_and_keeps_rest_on_the_court() {
+        let dir = temp("origin-damaged");
+        let (store, _, box_) = old_origin_home(dir.clone());
+        let l = store.load().unwrap();
+        assert_lowered(&l.content, &box_);
+        fs::write(dir.join(CONTENT), b"not a home").unwrap();
+        let l = store.load().unwrap();
+        assert!(l.note.contains("opened the save before it (content.bin.1)"), "{}", l.note);
+        assert!(l.note.ends_with(LOWERED), "{}", l.note);
+        assert_lowered(&l.content, &box_);
+        crate::mydomain::keep(&store, &box_).unwrap();
+        let saved = store.load().unwrap().content;
+        let kept = saved.tops().last().unwrap();
+        let rests = box_.top_view(0).unwrap().pos[1] + OLD_COURT;
+        assert!((saved.top_view(kept).unwrap().pos[1] - rests).abs() < 1e-6, "{:?}", saved.top_view(kept));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Where an older home's court lands once lowered: two rings below the origin.
+    const OLD_COURT: f64 = -2.0 * pe_world::preset::courtyard::RING_RISE;
+    /// The load's note for an older home lowered.
+    const LOWERED: &str =
+        "moved 2.6 m down onto the courtyard's new origin, the platform's top, and given its dawn ambience";
+
+    /// A home as v0.2.0's first builds saved it, laid out as they laid it (@neon-reviewer's 2): the `Courtyard` root at
+    /// the origin with two rings (`v0_2_0_courtyard`: the court floor at the origin, the platform 2.6 m up), the
+    /// arrival marker on that court, and a box on the court, with the courtyard key set. Returns the store, that
+    /// content and the box alone.
+    fn old_origin_home(dir: PathBuf) -> (Store, Content, Content) {
+        let store = given(dir);
+        let mut box_ = pe_world::preset::home::starter();
+        box_.items.truncate(1);
+        let mut old = pe_world::preset::courtyard::v0_2_0_courtyard();
+        old.append(&box_);
+        store.save(&old).unwrap();
+        (store, old, box_)
+    }
+
+    /// `content` is [`old_origin_home`]'s, lowered: its platform at the origin (`top_y`), its court floor and
+    /// arrival marker two rings below, the box on the court, then the dawn ambience added at its court's centre.
+    fn assert_lowered(content: &Content, box_: &Content) {
+        use pe_sim::Component;
+        use pe_world::components::Sound;
+        use pe_world::preset::courtyard::{AMBIENCE, dawn_ambience};
+        let y = |c: &Content, t: u32| c.top_view(t).unwrap().pos[1];
+        assert!((court_y(content).unwrap() - OLD_COURT).abs() < 1e-6, "{:?}", court_y(content));
+        assert!(pe_world::preset::courtyard::top_y(content).unwrap().abs() < 1e-6, "its platform at the origin");
+        let tops: Vec<u32> = content.tops().collect();
+        assert_eq!(tops.len(), 4, "the courtyard, the arrival, the box and the ambience");
+        assert!((y(content, tops[1]) - OLD_COURT).abs() < 1e-6, "the arrival");
+        assert!((y(content, tops[2]) - (y(box_, 0) + OLD_COURT)).abs() < 1e-6, "the box on the court floor");
+        let amb = content.top_view(tops[3]).unwrap();
+        assert_eq!(amb.name, AMBIENCE);
+        assert!(amb.pos[0] == 0.0 && (amb.pos[1] - OLD_COURT).abs() < 1e-6 && amb.pos[2] == 0.0, "{:?}", amb.pos);
+        let want = dawn_ambience(OLD_COURT);
+        let sound =
+            |c: &Content, i: u32| c.items[i as usize].rows.iter().find(|r| r.0 == Sound::ID).map(|r| r.1.clone());
+        assert_eq!(sound(content, tops[3]), sound(&want, 0), "the dawn sound, as a new courtyard has it");
     }
 
     #[test]

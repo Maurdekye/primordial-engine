@@ -445,25 +445,53 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
 - **The home domain** (`preset::home`, the genesis record's preset `home` v1; the user's rulings, 11-27): the player's
   local "My Domain", an ordinary world built at frame 0 from its scenery (a static floor 32 m square, a lamp and the
   `World settings` root with its limits: one transaction by world logic, as the plane's; when the content brings its
-  own ground, a static body, the floor's top lies 0.3 m under the origin, below the courtyard's lowest surface, where
-  it catches whatever a removed piece no longer holds up) and then its content (further transactions on the same
+  own ground, a static body, the floor's top lies 0.3 m under the court floor (`home::FLOOR_UNDER` below
+  `courtyard::COURT_FLOOR_Y`), below the courtyard's lowest surface, where it catches whatever a removed piece no
+  longer holds up, and the lamp hangs 3 m over the court) and then its content (further transactions on the same
   chain, built from this machine's own store and never sent, so they carry no inline bytes and the courtyard's one
   subtree is not held to an entry's 2 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
   only: every root except the scenery (`home::scenery_ids`, a function of the line and seed) and members' hands and
   bodies (`World::content_roots`). Ids re-derive in each session; a save and reopen keeps every object and row, and
   its placement to within rounding [V `crates/pe-world/tests/content.rs`].
-- **The courtyard** (`preset::courtyard`, v0.2.0; the user's accepted model, m6): a new home's content. One top-level
-  `Courtyard` object holds 64 pieces, one object per piece named as in the model, at its place and turn, with one
+- **The courtyard** (`preset::courtyard`, v0.2.0; the user's accepted model, m8): a new home's content. One top-level
+  `Courtyard` object holds 100 pieces, one object per piece named as in the model, at its place and turn, with one
   child per material (a mesh `Shape` naming a `PEM1` blob and a flat-colour `Appearance`); a piece whose parts all
   collide carries a static `Body`. The pond's water surface is drawn and never collides; its basin's wall and floor
   (0.27 m below the court, under the mover's 0.3 m step-up) carry their own bodies. Beside it an `Arrival` marker on
-  the court floor, where members arrive. The court floor is at y 0, the terraces at 1.3 and 2.6 m, and the outer
-  ground is a 1 km octagon level with the top terrace. `scripts/home_glb.py` converts the model offline (copying bytes
+  the court floor, where members arrive, and the `Dawn ambience` (`courtyard::dawn_ambience`): one object at the
+  court's centre on its floor with a `Sound` row, the dawn generator at its reference mix, enabled, unpositioned,
+  over a 24 m radius that covers every ring (3.2's **Sound**). It draws nothing and is found through the inspector. The home's origin is the outer ground's top, straight above the pond's centre
+  (m6 rebased 2026-12-03; the user's rulings that the origin be "at the level of the surrounding plane rather than the
+  pool" and that the source model share the basis), with three terrace rings each 1.3 m above the one inside it (m8,
+  2026-12-04, `RING_RISE`): the court floor is at y -3.9 (`COURT_FLOOR_Y`), the first terrace at -2.6, the second at
+  -1.3, the third and the outer ground, a 1 km octagon, at 0. `scripts/home_glb.py` converts the model offline (copying bytes
   only, so every machine has identical blobs; `--check` confirms they reproduce) into the blobs and a generated piece
-  table [V `crates/pe-world/tests/courtyard.rs`; walked on the mover from the arrival through the pond onto both
+  table [V `crates/pe-world/tests/courtyard.rs`; walked on the mover from the arrival through the pond onto the three
   terraces and the platform, `crates/pe-replica/tests/courtyard.rs`]. pe-app's home appends it once to a save from
   before it, first moving that save's objects off the court's clear ground (`on_the_court`; outside it the old floor's
-  level is now inside a terrace's hollow shell) onto My Domain's kept rows, which lie on it. Taking the whole
+  level is now inside a terrace's hollow shell) onto My Domain's kept rows, which lie on it, then lowering them all by
+  the court's depth onto the court floor. Where the court floor is comes from the content itself (`courtyard::court_y`:
+  each object shaped as a courtyard piece of one level, matched by its mesh's bytes, says the court lies where it
+  stands, through its parents, less its level in the model; the height most agree on to the centimetre counts, the
+  lower on a tie, so names, the order objects are found in, a stray copy or a few moved or removed pieces don't
+  decide), not from the settings file, so a save and its settings can't disagree: a courtyard with its court floor at
+  the origin was placed before the origin moved (v0.2.0: two rings, the platform 2.6 m up) and is lowered once as a
+  whole by its own top ring's height (`courtyard::top_y`: the highest level of the pieces that agree on its court), so
+  its platform comes to the origin as a new home's is and every object keeps its place on it. It keeps its two rings:
+  no third ring is added to what a player built (the coordinator's ruling A, 2026-12-08, for verisimilitude), so its
+  court lies 2.6 m below the origin, not 3.9; everything that needs the court reads it from the content or world.
+  The same once-only step appends the dawn ambience at its court's centre, as a new courtyard has it, so no settings
+  key marks it (the coordinator, 2026-12-03).
+  That holds too for an older save restored by hand or fallen back to after damage. A home without
+  the courtyard keeps the plain floor at the origin and is left as it is [V pe-app `home::tests`, pe-world
+  `an_older_courtyard_reads_its_two_rings_and_a_new_one_its_three`, and the lowered objects resting on the court on
+  the mover, `crates/pe-replica/tests/courtyard.rs`]. The home's ground
+  (`home::ground_y`, or `World::court_y` on a running world) is that court floor, else the origin: My Domain moves an
+  object to 0.3 m above it, keeps one resting on it, and takes one out onto it when no head pose is known yet; the
+  floor under ground lies 0.3 m under it (under the origin when the ground is the owner's own static object and no
+  courtyard piece is left). An older build opening a lowered
+  home finds its floor above the court (it puts the floor under the old origin); the save from before the lowering
+  stays among the five older saves (`content.bin.1` to `.5`) as the way back. Taking the whole
   `Courtyard` out of My Domain as one member edit exceeds the inline caps and is refused; single pieces are not [I,
   from the caps].
 - **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable

@@ -88,7 +88,7 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     crate::components::register_folder(&mut w.store);
     w.set_blob_shapes(true);
     let draft = draft_in(CHAIN, line, seed);
-    let tx = scenery(&blobs, origin, has_ground(content));
+    let tx = scenery(&blobs, origin, floor_top(content), ground_y(content));
     let scenery = scenery_ids(line, seed).to_vec();
     debug_assert_eq!(tx.ops.len(), scenery.len());
     w.set_member(MemberKey::LOGIC, perm::EDIT);
@@ -119,13 +119,14 @@ pub fn scenery_ids(line: LineId, seed: u64) -> [ObjectId; 3] {
     [0, 1, 2].map(|k| ObjectId::created(line, d.author, d.chain, 0, k))
 }
 
-/// How far under the origin the floor's top lies when the content brings its own ground ([`has_ground`]), in metres:
-/// below the pond's basin floor (0.27 m down), so it never shows through the court.
+/// How far under the court floor ([`super::courtyard::COURT_FLOOR_Y`]) the floor's top lies when the content brings
+/// its own ground ([`has_ground`]), in metres: below the pond's basin floor (0.27 m under the court), so it never shows
+/// through the court.
 pub const FLOOR_UNDER: f64 = 0.3;
 
 /// Whether `content` brings its own ground: an object with a static `Body` (the courtyard's pieces). Then the home's
-/// floor lies [`FLOOR_UNDER`] the origin, under it. A function of the content alone, so every member building the home
-/// agrees.
+/// floor lies [`FLOOR_UNDER`] the court floor, under it. A function of the content alone, so every member building the
+/// home agrees.
 pub fn has_ground(content: &Content) -> bool {
     content.items.iter().any(|it| {
         it.rows.iter().any(|(c, bytes)| {
@@ -136,17 +137,30 @@ pub fn has_ground(content: &Content) -> bool {
     })
 }
 
+/// The height things stand at in a home with `content`, in metres from the origin: the court floor where the content
+/// has the courtyard's ([`super::courtyard::court_y`], read from the content), else the origin. One rule for every
+/// reader (pe-app's moves and keeps read it too, on the content or the running world; @engine-architect's L1).
+pub fn ground_y(content: &Content) -> f64 {
+    super::courtyard::court_y(content).unwrap_or(0.0)
+}
+
+/// The floor's top in a home with `content`, in metres from the origin: [`FLOOR_UNDER`] under the ground the content
+/// brings ([`has_ground`]): under its court floor where it has the courtyard's ([`ground_y`]), under the origin where
+/// its ground is something else (as before the origin moved, @engine-architect's Low A); at the origin without ground.
+pub fn floor_top(content: &Content) -> f64 {
+    if has_ground(content) { ground_y(content) - FLOOR_UNDER } else { 0.0 }
+}
+
 /// The scenery's one transaction: `Floor`, `Lamp` and `World settings`, each a root, in that order; the floor's top at
-/// the origin, or [`FLOOR_UNDER`] it `under` ground the content brings.
-fn scenery(blobs: &BlobStore, origin: Pos, under: bool) -> Transaction {
+/// `top` ([`floor_top`]) and the lamp 3 m over `ground` ([`ground_y`]).
+fn scenery(blobs: &BlobStore, origin: Pos, top: f64, ground: f64) -> Transaction {
     let mut used = Vec::new();
     let half = (HOME_SIDE / 2.0) as f32;
-    let top = if under { -FLOOR_UNDER } else { 0.0 };
     let floor_at = origin.checked_add(pe_core::Offset([0.0, top - 0.5, 0.0])).expect("the home's floor fits");
     let mut floor = vec![row(Transform::at(floor_at)), name(blobs, &mut used, names::FLOOR)];
     floor.push(colour([0.42, 0.46, 0.44]));
     floor.extend(static_box([half, 0.5, half]));
-    let lamp_at = origin.checked_add(pe_core::Offset([0.0, 3.0, 0.0])).expect("the home's lamp fits");
+    let lamp_at = origin.checked_add(pe_core::Offset([0.0, ground + 3.0, 0.0])).expect("the home's lamp fits");
     let lamp =
         Light { kind: light_kind::POINT, intensity: 80.0, range: 16.0, color: [1.0, 0.95, 0.85], ..Light::default() };
     let lamp = vec![row(Transform::at(lamp_at)), name(blobs, &mut used, names::LAMP), row(lamp)];

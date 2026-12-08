@@ -63,7 +63,18 @@ fn shape_extent(shape: &Shape, transform: &WorldTransform) -> DVec3 {
     }
 }
 
-pub(super) fn take_out_at(content: &Content, head: Option<TakeOutPose>) -> Option<[f64; 3]> {
+/// The height `content`'s top-level object stands at, resting on ground at `ground`: its shapes' lowest point on it,
+/// in their authored orientation (as [`take_out_at`] puts it down); at `ground` itself with no shape.
+pub(super) fn resting_y(content: &Content, ground: f64) -> Option<f64> {
+    let (min, _) = shape_bounds(content)?;
+    Some(ground - min.y)
+}
+
+/// Where a take-out puts `content`'s top-level object: its footprint ahead of the head, at the floor the rig gives
+/// (or the head's height less the player's); with no head pose yet (a menu opened before the first one, so reachable
+/// outside tests), ahead of the origin on `ground`, the destination's ground (`super::ground_of`; @engine-architect's
+/// L2).
+pub(super) fn take_out_at(content: &Content, head: Option<TakeOutPose>, ground: f64) -> Option<[f64; 3]> {
     let (min, max) = shape_bounds(content)?;
     let (centre, forward, floor) = match head {
         Some(TakeOutPose { head, floor_y }) => {
@@ -73,7 +84,7 @@ pub(super) fn take_out_at(content: &Content, head: Option<TakeOutPose>) -> Optio
             let guess = eye.y - f64::from(pe_physics::PLAYER.height) + super::DROP_HEIGHT;
             (DVec3::new(eye.x, 0.0, eye.z), forward, floor_y.unwrap_or(guess))
         }
-        None => (DVec3::ZERO, DVec3::NEG_Z, 0.0),
+        None => (DVec3::ZERO, DVec3::NEG_Z, ground),
     };
     // Centre the footprint across the view and translate its near edge past the player's body.
     let middle = (min + max) * 0.5;

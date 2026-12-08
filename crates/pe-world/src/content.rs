@@ -451,6 +451,30 @@ impl Content {
         row.1 = bytemuck::bytes_of(&t).to_vec();
         true
     }
+
+    /// Raises top-level item `top` by `dy` metres (lowers it for a negative `dy`), keeping the rest of its transform.
+    /// Whether it moved: an index that isn't a top-level item with a transform doesn't.
+    pub fn raise_top(&mut self, top: u32, dy: f64) -> bool {
+        self.items.get(top as usize).is_some_and(|it| it.parent.is_none()) && self.raise_item(top, dy)
+    }
+
+    /// Raises item `item`, top-level or not, by `dy` metres in its parent's frame (its local transform's y), keeping
+    /// the rest of its transform. Whether it moved: an index without a transform doesn't.
+    pub fn raise_item(&mut self, item: u32, dy: f64) -> bool {
+        let Some(it) = self.items.get_mut(item as usize) else { return false };
+        let Some(row) = it.rows.iter_mut().find(|r| r.0 == ComponentId::TRANSFORM) else { return false };
+        let Ok(mut t) = bytemuck::try_pod_read_unaligned::<Transform>(&row.1) else { return false };
+        t.pos[1] += dy;
+        row.1 = bytemuck::bytes_of(&t).to_vec();
+        true
+    }
+
+    /// Raises every top-level item by `dy` metres ([`Content::raise_top`]), so the whole content moves as one; returns
+    /// how many moved.
+    pub fn raise(&mut self, dy: f64) -> usize {
+        let tops: Vec<u32> = self.tops().collect();
+        tops.into_iter().filter(|&t| self.raise_top(t, dy)).count()
+    }
 }
 
 impl crate::WorldSnapshot {

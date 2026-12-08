@@ -151,14 +151,21 @@ pub fn offline_items(content: &Content) -> Vec<MapItem> {
 }
 
 /// The edit that moves root `id` of the running home to `at` (x, z in metres from the origin), [`DROP_HEIGHT`] above
-/// the floor.
-pub fn move_tx(id: ObjectId, at: [f64; 2]) -> Transaction {
+/// the home's ground at height `ground` ([`ground_of`]).
+pub fn move_tx(id: ObjectId, at: [f64; 2], ground: f64) -> Transaction {
     let id = pe_seams::world_api::ObjectId::from(id).to_string();
     serde_json::from_value(json!({"label": "Move in My Domain", "ops": [{
         "op": "set", "id": id, "if_version": "any",
-        "fields": {"Transform.position": {"relative_to": "world_origin", "offset": [at[0], DROP_HEIGHT, at[1]]}}
+        "fields": {"Transform.position": {"relative_to": "world_origin", "offset": [at[0], ground + DROP_HEIGHT, at[1]]}}
     }]}))
     .expect("a move is a transaction")
+}
+
+/// The height things stand at in the world `snap` shows, in metres from its origin: its court floor where it has the
+/// courtyard's (`World::court_y`, 3.9 m under the platform-top origin in a new home), else the origin. The rule
+/// `pe_world::preset::home::ground_y` applies to saved content, so a move and a keep agree (@engine-architect's L1).
+pub fn ground_of(snap: &WorldSnapshot) -> f64 {
+    snap.court_y().unwrap_or(0.0)
 }
 
 /// Moves top-level item `top` of the saved `content` to `at` (x, z in metres), keeping its height, rotation and
@@ -608,7 +615,9 @@ impl Service {
                     Err("Clear: this session takes no changes".into())
                 }
             }
-            Act::Move(Key::Live(id), at) if self.here => Ok(queue("Move".into(), move_tx(id, at))),
+            Act::Move(Key::Live(id), at) if self.here => {
+                Ok(queue("Move".into(), move_tx(id, at, ground_of(&self.snapshot()))))
+            }
             Act::Move(Key::Saved(i), at) if !self.here => self.write("Moving", move |store| {
                 let mut s = store.load().map_err(|e| format!("My Domain couldn't be read: {e}"))?.content;
                 if !move_offline(&mut s, i, at) {
@@ -717,7 +726,7 @@ pub fn take_out_tx(
     head: Option<TakeOutPose>,
 ) -> Option<Transaction> {
     let one = content.subtree(top, snap.registry())?;
-    let at = placement::take_out_at(&one, head)?;
+    let at = placement::take_out_at(&one, head, ground_of(snap))?;
     let name = offline_items(&one).first().map(|i| i.name.clone()).unwrap_or_default();
     let mut op = json!({
         "op": "insert", "content": one.to_text(), "as": TAKEN_OUT_REF,
@@ -775,7 +784,9 @@ pub fn onto_the_court(content: &mut Content) -> usize {
 }
 
 /// "Keep in My Domain" (C9, from any domain): `piece` (one object and its subtree, from the domain this machine is
-/// in) appended to the saved home at [`next_kept_spot`]. Returns where it went.
+/// in) appended to the saved home at [`next_kept_spot`], resting on the home's ground (the court floor, 3.9 m under
+/// the origin, in the courtyard; `pe_world::preset::home::ground_y`) whatever height it had where it was kept.
+/// Returns where it went.
 pub fn keep(store: &crate::home::Store, piece: &Content) -> std::io::Result<[f64; 2]> {
     let mut home = store.load()?.content;
     let at = next_kept_spot(&home);
@@ -790,6 +801,11 @@ pub fn keep(store: &crate::home::Store, piece: &Content) -> std::io::Result<[f64
                 return Err(std::io::Error::other("the kept object has no transform"));
             }
         }
+    }
+    let ground = pe_world::preset::home::ground_y(&home);
+    let top = base;
+    if let (Some(rest), Some(v)) = (placement::resting_y(piece, ground), home.top_view(top)) {
+        home.raise_top(top, rest - v.pos[1]);
     }
     home.blobs.extend(piece.blobs.iter().map(|(h, b)| (*h, b.clone())));
     store.save(&home)?;
@@ -945,8 +961,29 @@ mod tests {
             full.append(&sphere);
             assert!(move_offline(&mut full, top, at));
         }
-        let after = offline_items(&store.load().unwrap().content);
+        let saved = store.load().unwrap().content;
+        let after = offline_items(&saved);
         assert_eq!(after.len(), home.tops().count() + 2);
+        // A copy kept from another domain, held 1.5 m up there (@neon-reviewer's 1): it rests on the court floor, 3.9 m
+        // under the origin, as the starter sphere rests on its own floor; in a home without the courtyard, on the
+        // plain floor at the origin.
+        let mut held = starter().subtree(1, snap.registry()).unwrap();
+        assert!(held.raise_top(0, 1.5));
+        let on_its_floor = starter().top_view(1).unwrap().pos[1];
+        keep(&store, &held).unwrap();
+        let saved = store.load().unwrap().content;
+        let kept = saved.tops().last().unwrap();
+        let rests = on_its_floor + pe_world::preset::courtyard::COURT_FLOOR_Y;
+        assert!((saved.top_view(kept).unwrap().pos[1] - rests).abs() < 1e-6, "{:?}", saved.top_view(kept));
+        let bare = crate::home::Store::at(dir.join("bare"));
+        bare.save(&Content::default()).unwrap();
+        let mut given = crate::home::Settings::default();
+        given.set("courtyard", "1");
+        bare.save_settings(&given).unwrap();
+        keep(&bare, &held).unwrap();
+        let saved = bare.load().unwrap().content;
+        let kept = saved.tops().last().unwrap();
+        assert!((saved.top_view(kept).unwrap().pos[1] - on_its_floor).abs() < 1e-6, "{:?}", saved.top_view(kept));
         let tx = take_out_tx(&home, 1, &snap, Some("/Spawned"), None).unwrap();
         assert_eq!(tx.ops.len(), 1);
         assert!(take_out_tx(&home, 9999, &snap, None, None).is_none());
@@ -963,8 +1000,31 @@ mod tests {
         assert_eq!(after[1].at, [3.0, -5.0]);
         assert_eq!((&after[0], &after[2]), (&before[0], &before[2]));
         assert!(!move_offline(&mut c, t + 100, [0.0, 0.0]));
-        let tx = move_tx(ObjectId::from_u128(5), [1.0, 2.0]);
+        let tx = move_tx(ObjectId::from_u128(5), [1.0, 2.0], pe_world::preset::courtyard::COURT_FLOOR_Y);
         assert_eq!(tx.ops.len(), 1);
+        // Put down DROP_HEIGHT over the ground it is given (@neon-reviewer's 1).
+        let v = serde_json::to_value(&tx).unwrap();
+        let offset = &v["ops"][0]["fields"]["Transform.position"]["offset"];
+        let want = [1.0, pe_world::preset::courtyard::COURT_FLOOR_Y + DROP_HEIGHT, 2.0];
+        let got: Vec<f64> = offset.as_array().expect("an offset").iter().map(|x| x.as_f64().unwrap()).collect();
+        assert_eq!(got, want, "{v}");
+    }
+
+    /// The running home's ground (`ground_of`, @neon-reviewer's 1): the court floor in a courtyard home, read from the
+    /// world, wherever its owner moved it; the origin in a home without it.
+    #[test]
+    fn a_move_in_the_home_drops_over_its_court_or_its_floor() {
+        use pe_world::preset::courtyard::{COURT_FLOOR_Y, courtyard};
+        let line = pe_seams::LineId(pe_seams::Hash([1; 32]));
+        let snap = |c: &Content| {
+            let h = pe_world::preset::home::home_on(line, 1, pe_world::BlobStore::default(), Pos::ORIGIN, c).unwrap();
+            h.world.snapshot(pe_seams::Frame(0))
+        };
+        assert!((ground_of(&snap(&courtyard())) - COURT_FLOOR_Y).abs() < 1e-6);
+        let mut raised = courtyard();
+        assert!(raised.raise_top(0, 1.0));
+        assert!((ground_of(&snap(&raised)) - (COURT_FLOOR_Y + 1.0)).abs() < 1e-6);
+        assert_eq!(ground_of(&snap(&starter())), 0.0);
     }
 
     /// Away from home, the page reads the saved home without writing anything, and a move is written off the
