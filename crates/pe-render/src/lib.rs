@@ -37,6 +37,7 @@ pub mod gpu;
 pub mod groups;
 pub mod hands;
 pub mod labels;
+pub mod markers;
 pub mod menu;
 pub mod mesh;
 pub mod notices;

@@ -552,6 +552,14 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 }
                 continue;
             }
+            // `markers on|off`: the debug markers on objects that draw nothing (pe_render::markers).
+            if let Some(said) = pe_render::markers::on_command(line) {
+                match said {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
             // `lag on|off`: the lag readout under the frame rate (pe_app::lag).
             if let Some(said) = pe_app::lag::on_command(line) {
                 match said {
@@ -572,8 +580,8 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <address>`, `cancel`, \
                  `status <address>`, `visibility closed|lan|internet`, `hands <routine|file|stop>`, \
                  `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `slow <ms>` (with \
-                 --slow-frame), `replay` (--check-replay), `hand-mode closed|reach`, `draw latched|simulated` or \
-                 `lag on|off`"
+                 --slow-frame), `replay` (--check-replay), `hand-mode closed|reach`, `draw latched|simulated`, \
+                 `groups on|off`, `markers on|off` or `lag on|off`"
             );
         }
     };

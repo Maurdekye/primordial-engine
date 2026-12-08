@@ -154,15 +154,33 @@ pub fn paged(lines: &[String], page: usize) -> Vec<String> {
 }
 
 /// The nearest object a ray from `origin` along `dir` (unit) meets within `reach`, by bounding sphere, and how far
-/// along: the player's own body and hands, `skip`, and spheres the ray starts inside are passed over.
-pub fn pick(view: &FrameView, origin: Pos, dir: DVec3, reach: f64, skip: ObjectId) -> Option<(ObjectId, f64)> {
+/// along: the player's own body and hands, `skip`, and spheres the ray starts inside are passed over. While the debug
+/// markers are shown (`markers`; pe-render's `markers`, render.md 6), an object that draws nothing is picked by its
+/// marker too, so the inspector reaches lights, groups and spawn points.
+pub fn pick(
+    view: &FrameView,
+    origin: Pos,
+    dir: DVec3,
+    reach: f64,
+    skip: ObjectId,
+    markers: bool,
+) -> Option<(ObjectId, f64)> {
     let mut best: Option<(ObjectId, f64)> = None;
     for o in &view.objects {
-        if o.id == skip || o.hand_of.is_some() || o.flags.contains(ViewFlags::OWN_BODY) || o.radius <= 0.0 {
+        if o.id == skip || o.hand_of.is_some() || o.flags.contains(ViewFlags::OWN_BODY) {
+            continue;
+        }
+        // What draws nothing (a collider without a look included) is reached only by its marker, while shown.
+        let radius = match (pe_render::markers::kind_of(o).is_some(), markers) {
+            (true, true) => o.radius.max(pe_render::markers::MARKER_RADIUS),
+            (true, false) => 0.0,
+            (false, _) => o.radius,
+        };
+        if radius <= 0.0 {
             continue;
         }
         let oc = offset_vec(o.pos - origin);
-        let r = f64::from(o.radius);
+        let r = f64::from(radius);
         let c2 = oc.length_squared();
         if c2 <= r * r {
             continue;
@@ -460,7 +478,8 @@ impl Ui for IndexUi {
             input.rays.iter().find(|r| r.pointer == hand).or_else(|| input.rays.iter().find(|r| r.pointer == 2));
         let Some(ray) = ray else { return out };
         let reach = REACH * input.scale;
-        let hit = pick(view, ray.origin, ray.dir, reach, id);
+        let markers = pe_render::markers::shown().load(std::sync::atomic::Ordering::Relaxed);
+        let hit = pick(view, ray.origin, ray.dir, reach, id, markers);
         let shown = index.aim(hit.map(|h| h.0));
         // A page turn: the window's R, or in VR the holding hand's trigger (the squeeze holds), which is the Index's.
         let mut turns = input.turns;
@@ -627,8 +646,15 @@ mod tests {
             scale: [1.0; 3],
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
-            shape: None,
-            appearance: None,
+            // A drawn ball, as the presets' are (render.md 6).
+            shape: Some(pe_seams::Shape::Sphere { radius }),
+            appearance: Some(pe_seams::Appearance {
+                base_color: [0.7, 0.7, 0.7, 1.0],
+                emissive: [0.0; 3],
+                roughness: 0.6,
+                metalness: 0.0,
+                material: None,
+            }),
             light: None,
             radius,
             hand_of: None,
@@ -685,10 +711,36 @@ mod tests {
             body,
         ];
         let v = view(objects);
-        let (id, d) = pick(&v, at(0.0, 1.0, 0.0), DVec3::NEG_Z, REACH, ObjectId::from_u128(9)).unwrap();
+        let (id, d) = pick(&v, at(0.0, 1.0, 0.0), DVec3::NEG_Z, REACH, ObjectId::from_u128(9), false).unwrap();
         assert_eq!(id, ObjectId::from_u128(2));
         assert!((d - 1.9).abs() < 1e-6, "{d}");
-        assert_eq!(pick(&v, at(0.0, 1.0, 0.0), DVec3::Z, 1.0, ObjectId::NONE), None, "behind, out of a 1 m reach");
+        assert_eq!(
+            pick(&v, at(0.0, 1.0, 0.0), DVec3::Z, 1.0, ObjectId::NONE, false),
+            None,
+            "behind, out of a 1 m reach"
+        );
+    }
+
+    /// Inspector reach (render.md 6, "Debug markers"): an object that draws nothing (a group, a spawn point, a light)
+    /// has no bounding sphere of its own, so the ray passes it, until the debug markers are shown; then it is picked
+    /// by its marker, ahead of what lies behind it. A collider without a look draws nothing either: with the markers
+    /// off the ray passes it too, though it has a radius (@neon-reviewer's Low).
+    #[test]
+    fn with_the_markers_shown_the_ray_picks_what_draws_nothing() {
+        let group = pe_seams::ViewObject { shape: None, appearance: None, ..obj(2, at(0.0, 1.0, -1.5), 0.0) };
+        let collider = pe_seams::ViewObject { appearance: None, ..obj(3, at(0.0, 1.0, -2.0), 0.3) };
+        // A ball 3 m ahead; a group or spawn point 1.5 m ahead (no shape, no radius); a trigger 2 m ahead.
+        let v = view(vec![obj(1, at(0.0, 1.0, -3.0), 0.1), group, collider]);
+        let origin = at(0.0, 1.0, 0.0);
+        let hit = |markers| pick(&v, origin, DVec3::NEG_Z, REACH, ObjectId::NONE, markers).map(|(id, _)| id);
+        assert_eq!(hit(false), Some(ObjectId::from_u128(1)), "markers off: the ray passes what draws nothing");
+        assert_eq!(hit(true), Some(ObjectId::from_u128(2)), "markers on: picked by its marker");
+        let v = view(vec![
+            obj(1, at(0.0, 1.0, -3.0), 0.1),
+            pe_seams::ViewObject { appearance: None, ..obj(3, at(0.0, 1.0, -2.0), 0.3) },
+        ]);
+        let hit = |markers| pick(&v, origin, DVec3::NEG_Z, REACH, ObjectId::NONE, markers).map(|(id, _)| id);
+        assert_eq!(hit(true), Some(ObjectId::from_u128(3)), "markers on: the trigger, by its own radius");
     }
 
     #[test]

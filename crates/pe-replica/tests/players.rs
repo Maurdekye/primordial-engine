@@ -946,6 +946,9 @@ fn every_shipped_preset_s_shapes_carry_an_appearance() {
         let mut r = replica_of(world, Some(member(0)));
         r.advance(Frame(1), &mut Source::default());
         let view = r.view();
+        let marker_only = view.objects.iter().filter(|o| o.shape.is_none() && o.light.is_none() && o.hand_of.is_none());
+        // The marker-only entries this world adds to every view (S5 v1.16), for the record (@fable-reviewer).
+        eprintln!("{name}: {} view entries, {} marker-only", view.objects.len(), marker_only.count());
         let shaped: Vec<_> = view.objects.iter().filter(|o| o.shape.is_some()).collect();
         assert!(shaped.len() > 1, "{name}: a world with shapes");
         for o in shaped {
@@ -967,4 +970,29 @@ fn session() -> Session {
         agree: b"pe-agree's settings".to_vec(),
         members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
     }
+}
+
+/// Marker-only entries (replica.md, S5 v1.16; render.md 6, "Debug markers"): an object that draws nothing and has no
+/// light or hand (an empty group) is in the view with no shape and radius 0, so the debug markers and the inspector
+/// can reach it; a player's body root, which the avatar stands for, stays out; and the world's root is unchanged.
+#[test]
+fn the_view_carries_what_draws_nothing_as_marker_only_entries() {
+    let world = plane();
+    let spawned = pe_world::preset::find(&world, pe_world::preset::plane_names::SPAWNED).expect("the Spawned group");
+    let root = world.root_hash(DomainId(0));
+    let mut r = replica_of(world, Some(member(0)));
+    r.advance(Frame(1), &mut Source::default());
+    let view = r.view();
+    let group = view.object(spawned).expect("the empty group is in the view");
+    assert_eq!((group.shape, group.light, group.hand_of, group.radius), (None, None, None, 0.0));
+    assert!(
+        view.objects.iter().filter(|o| o.body_of.is_some()).all(|o| o.shape.is_some()),
+        "no body root: a body's entries are its drawn parts"
+    );
+    let mut again = replica_of(plane(), Some(member(0)));
+    again.advance(Frame(1), &mut Source::default());
+    assert_eq!(root, plane().root_hash(DomainId(0)), "the same world from the same session");
+    let (read, unread) = (roots(&mut r, 0), roots(&mut again, 0));
+    assert!(!read.is_empty(), "a root at frame 0");
+    assert_eq!(read, unread, "the same root with or without reading the view");
 }
