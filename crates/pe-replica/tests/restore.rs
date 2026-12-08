@@ -896,37 +896,114 @@ fn a_static_made_between_k_and_p0_runs_the_job_whole() {
     assert_eq!(faults_on, faults_off);
 }
 
-/// L4's default-on piece 1: a job's masked report is counted even when the job ends with no swap and no present
-/// reached. The late push's job (based below a static made at 100, so refused `statics_changed`, as in
-/// [`a_static_made_between_k_and_p0_runs_the_job_whole`]) is cancelled by an import right after the advance that started
-/// it, before a later advance could take its report: the refusal is still counted (`drop_rerun`).
+/// [`a_dropped_job_s_refusal_is_still_counted`]'s job: it withholds its masked report until the first job reports
+/// itself missed, which it does at its first feed (once in the test binary): a job dropped while holding a report, as
+/// a threaded job whose thread posted it after the live side's last take is.
+struct MissesOnce {
+    job: Box<dyn pe_replica::rerun::Job>,
+}
+
+static MISSED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn misses_once(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+    Box::new(MissesOnce { job })
+}
+
+impl pe_replica::rerun::Job for MissesOnce {
+    fn feed(
+        &mut self,
+        frame: Frame,
+        set: Vec<SignedEntry>,
+        present: Frame,
+    ) -> Result<pe_replica::rerun::Fed, pe_replica::offloop::OffLoopError> {
+        self.job.feed(frame, set, present)
+    }
+    fn set_present(&mut self, present: Frame) {
+        self.job.set_present(present);
+    }
+    fn set_hold(&mut self, hold: Option<Frame>) {
+        self.job.set_hold(hold);
+    }
+    fn want(&mut self, cut: pe_seams::CutRef, set: Vector) {
+        self.job.want(cut, set);
+    }
+    fn take_roots(&mut self) -> Vec<(pe_seams::CutRef, pe_seams::Hash)> {
+        self.job.take_roots()
+    }
+    fn step(&mut self, budget: u64) -> Result<pe_replica::rerun::Report, pe_replica::offloop::OffLoopError> {
+        self.job.step(budget)
+    }
+    fn frame(&self) -> Frame {
+        self.job.frame()
+    }
+    fn vector(&self) -> Vector {
+        self.job.vector()
+    }
+    fn root(&self) -> Option<(Frame, pe_seams::Hash)> {
+        self.job.root()
+    }
+    fn counts(&self) -> (u64, u64, u64) {
+        self.job.counts()
+    }
+    fn take_missed(&mut self) -> Option<Frame> {
+        if !MISSED_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Some(self.job.frame());
+        }
+        self.job.take_missed()
+    }
+    fn take_dry(&mut self) -> Option<pe_replica::l4dry::DryReport> {
+        self.job.take_dry()
+    }
+    fn take_masked(&mut self) -> Option<pe_replica::rerun::MaskReport> {
+        if MISSED_ONCE.load(std::sync::atomic::Ordering::Relaxed) { self.job.take_masked() } else { None }
+    }
+    fn set_swap_within(&mut self, within: Option<u64>) {
+        self.job.set_swap_within(within);
+    }
+    fn set_swap_floor(&mut self, floor: Frame) {
+        self.job.set_swap_floor(floor);
+    }
+    fn take_swap(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.job.take_swap()
+    }
+    fn rewind_feed(&mut self, k: Frame) -> bool {
+        self.job.rewind_feed(k)
+    }
+    fn parked_swap(&self) -> Option<Frame> {
+        self.job.parked_swap()
+    }
+    fn take_swap_at_or_below(&mut self, max: Frame) -> Option<Box<dyn std::any::Any + Send>> {
+        self.job.take_swap_at_or_below(max)
+    }
+    fn pin(&mut self, pin: Option<Frame>) {
+        self.job.pin(pin);
+    }
+}
+
+/// L4's default-on piece 1: a job's masked report is counted even when the job is dropped with no swap and no
+/// present reached (missed, lost or cancelled; `drop_rerun`). The late push's job is based below a static made at 100,
+/// so it is refused `statics_changed` at its start (as in [`a_static_made_between_k_and_p0_runs_the_job_whole`]); its
+/// wrapper ([`MissesOnce`]) holds the report back and reports the job missed at its first feed. The replica drops it,
+/// takes its report there, and starts the next job, which is refused as well: both refusals count.
 #[test]
-fn a_cancelled_job_s_refusal_is_still_counted() {
+fn a_dropped_job_s_refusal_is_still_counted() {
     let (live, mut s, late) =
         small_pit_masked(400, 16, 10_000, Some(0), Some(60), true, pe_physics::GROUPED_MIN_RESTING);
     s.add(static_box(100));
-    let mut live = live.with_reruns();
+    let mut live = live.with_reruns().with_job_wrapper(misses_once);
     drive(&mut live, &mut s, 160, Some(0), None);
     s.add(late.expect("held back"));
     let mut present = 160;
-    while live.reruns().started == 0 && present < 400 {
+    while live.last_rerun().is_none() && present < 400 {
         present += 2;
         live.advance(Frame(present), &mut s);
     }
-    assert_eq!(live.reruns().started, 1, "the late push's job started");
-    let taken = live.l4_masked_runs().len();
-    println!("cancelled job: reports taken before the import {taken}");
-    let (mut oracle, mut all, _) =
-        small_pit_masked(400, 16, 10_000, None, None, false, pe_physics::GROUPED_MIN_RESTING);
-    all.add(static_box(100));
-    oracle.advance(Frame(present), &mut all);
-    let c = cut_at(&s, 900, 64);
-    let import = full_import(&mut oracle, &mut all, &c);
-    assert!(live.import_at_cut(&GroupSel::Domain, import, &mut s).is_ok(), "the import");
-    assert!(live.rerun_status().job.is_none(), "the import ended the job");
+    let counts = live.reruns();
+    assert!(MISSED_ONCE.load(std::sync::atomic::Ordering::Relaxed), "the first job was reported missed");
+    assert_eq!((counts.started, counts.missed, counts.done), (2, 1, 1), "{counts:?}");
     let reports = masked_runs(&live);
-    let m = live.reruns().mask;
-    assert_eq!((m.reports, m.refused_for("statics_changed")), (1, 1), "the cancelled job's refusal: {reports:?}");
+    let m = counts.mask;
+    assert_eq!((m.reports, m.refused_for("statics_changed")), (2, 2), "both jobs' refusals: {reports:?}");
 }
 
 /// The pit with two balls 0.3 m in radius and no gravity: A floating at z = -0.8 on x = 0, B at z = 0 on x = 0.65, so
