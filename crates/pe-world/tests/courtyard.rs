@@ -364,7 +364,7 @@ fn a_new_courtyard_brings_the_dawn_ambience_at_its_court_s_centre() {
     assert_eq!(alone.items.len(), 1);
     assert_eq!(alone.top_view(0).unwrap().pos, [0.0, -2.6, 0.0]);
     assert_eq!(court_y(&alone), None, "no courtyard piece: it says nothing of the court");
-    assert!(AMBIENCE_RADIUS > 19.7, "every ring within it");
+    const { assert!(AMBIENCE_RADIUS > 19.7, "every ring within it") };
     let h = home_on(line(), 7, BlobStore::default(), Pos::ORIGIN, &c).expect("the home");
     let id = pe_world::preset::find(&h.world, AMBIENCE).expect("in the world");
     assert_eq!(h.world.store().get::<Sound>(id), Some(&s));

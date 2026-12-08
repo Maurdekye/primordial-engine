@@ -643,6 +643,7 @@ mod tests {
         assert_eq!(second.content, first.content);
         let _ = fs::remove_dir_all(dir);
     }
+
     /// The load's note for an older home lowered.
     const LOWERED: &str =
         "moved 2.6 m down onto the courtyard's new origin, the platform's top, and given its dawn ambience";
