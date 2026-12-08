@@ -688,7 +688,7 @@ mod tests {
                 linear_velocity: [0.0; 3],
                 angular_velocity: [0.0; 3],
                 shape: Some(Shape::Sphere { radius: 0.2 }),
-                appearance: None,
+                appearance: Some(crate::scene::DEFAULT_APPEARANCE),
                 light: None,
                 radius: 0.2,
                 hand_of: None,

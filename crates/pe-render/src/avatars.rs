@@ -269,7 +269,8 @@ mod tests {
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
             shape,
-            appearance: None,
+            // As every shipped preset's drawn shapes have one (a shape without one draws nothing).
+            appearance: Some(crate::scene::DEFAULT_APPEARANCE),
             light: None,
             radius: 0.3,
             hand_of: None,
@@ -367,6 +368,47 @@ mod tests {
             }],
         };
         (view, frame)
+    }
+
+    /// Invisible by default (the user's rule; render.md 6): a shape without an `Appearance` (a collider only) draws
+    /// nothing, at the simulated poses or the drawn ones, while a light still lights; a hand without one still draws
+    /// as its grey sphere.
+    #[test]
+    fn a_shape_without_an_appearance_draws_nothing_and_a_hand_still_does() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (mut view, mut frame) = world(own, other);
+        let collider =
+            ViewObject { appearance: None, ..object(9, at([2.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 })) };
+        let lamp = ViewObject {
+            appearance: None,
+            light: Some(pe_seams::Light {
+                kind: pe_seams::LightKind::Point,
+                color: [1.0; 3],
+                intensity: 1.0,
+                range: 5.0,
+            }),
+            ..object(10, at([0.0, 2.5, -2.0]), None)
+        };
+        let bare_hand = ViewObject {
+            hand_of: Some((other, Hand::Left)),
+            appearance: None,
+            ..object(11, at([-0.25, 1.1, -3.35]), Some(Shape::Sphere { radius: 0.09 }))
+        };
+        for o in [collider, lamp, bare_hand] {
+            let pose = WorldPose::of(&o);
+            frame.objects.push(DrawnObject { id: o.id, pose, target: pose, cue: None });
+            view.objects.push(o);
+        }
+        let ids = |s: &Scene| s.items.iter().chain(&s.front).map(|it| it.id).collect::<Vec<_>>();
+        for scene in [Scene::simulated(&view), Scene::displayed(&view, &frame)] {
+            let drawn = ids(&scene);
+            assert!(!drawn.contains(&ObjectId::from_u128(9)), "a collider only: not drawn");
+            assert!(!drawn.contains(&ObjectId::from_u128(10)), "a light only: not drawn");
+            assert_eq!(scene.lights.len(), 1, "but it lights");
+            let hand = scene.items.iter().find(|it| it.id == ObjectId::from_u128(11)).expect("a hand still draws");
+            assert_eq!(hand.appearance, crate::scene::DEFAULT_APPEARANCE);
+            assert!(drawn.contains(&ObjectId::from_u128(5)), "a shape with an appearance draws");
+        }
     }
 
     #[test]

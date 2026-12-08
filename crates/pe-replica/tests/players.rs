@@ -923,3 +923,48 @@ fn an_off_loop_copy_forked_while_a_player_walks_holding_a_body_has_the_live_root
     assert_eq!(copy.replica().active_misses(), 0, "the copy's active passes missed nothing");
     assert_eq!((copy.faults(), live.faults()), (0, 0));
 }
+
+/// Invisible by default (render.md 6): pe-render draws a shape only with an appearance, so a shipped world's drawn
+/// shapes must each carry one, or the world ships an invisible wall with no test failing (@fable-reviewer). Every
+/// preset, with its players admitted: each object of the view with a shape has an appearance, or is a hand (whose
+/// sphere is the view's own, drawn by its own rule).
+#[test]
+fn every_shipped_preset_s_shapes_carry_an_appearance() {
+    let homes =
+        [("starter", pe_world::preset::home::starter()), ("courtyard", pe_world::preset::courtyard::courtyard())];
+    let mut worlds: Vec<(String, World)> = Vec::new();
+    for preset in [Preset::BallPit { balls: pe_world::preset::BALLS }, Preset::Plane, Preset::Tower] {
+        let s = Session { preset, ..session() };
+        worlds.push((format!("{preset:?}"), m1_session(&s, BlobStore::default()).expect("the preset")));
+    }
+    for (name, content) in &homes {
+        let s = Session { preset: Preset::Home, ..session() };
+        let w = pe_world::preset::m1_session_with(&s, BlobStore::default(), Some(content)).expect("the home");
+        worlds.push((format!("Home ({name})"), w));
+    }
+    for (name, world) in worlds {
+        let mut r = replica_of(world, Some(member(0)));
+        r.advance(Frame(1), &mut Source::default());
+        let view = r.view();
+        let shaped: Vec<_> = view.objects.iter().filter(|o| o.shape.is_some()).collect();
+        assert!(shaped.len() > 1, "{name}: a world with shapes");
+        for o in shaped {
+            assert!(o.appearance.is_some() || o.hand_of.is_some(), "{name}: {:?} has a shape and no appearance", o.id);
+        }
+    }
+}
+
+/// The plane's session, as [`plane`] builds it.
+fn session() -> Session {
+    let keys = keys();
+    Session {
+        seed: 5,
+        origin: Pos::ORIGIN,
+        preset: Preset::Plane,
+        line: LINE,
+        rate: pe_seams::SimRate::DEFAULT,
+        gravity: pe_world::GRAVITY,
+        agree: b"pe-agree's settings".to_vec(),
+        members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+    }
+}

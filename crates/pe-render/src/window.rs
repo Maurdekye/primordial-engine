@@ -635,7 +635,8 @@ impl DesktopView {
         for c in &frame.effects {
             self.sink.command(c);
         }
-        // The hand hits what is drawn, never its own hand or what it holds.
+        // The hand hits every shape in the view, drawn or not (a collider without an appearance still stops it:
+        // render.md 6), never its own hand or what it holds.
         self.targets =
             frame.display.objects.iter().filter_map(|d| Target::of_object(view.object(d.id)?, d.pose)).collect();
         self.held = frame.display.objects.iter().find_map(|d| {

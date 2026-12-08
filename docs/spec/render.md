@@ -264,6 +264,12 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 | `Light` | Forward-lit: up to 16 point and spot lights per frame, picked by distance and intensity, plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
 | Hands (`hand_of`) and the own hands | Section 8 |
 
+- **Invisible by default** (the user: "all things that do not directly render should be invisible by default, as in
+  resonite"): a `Shape` draws only with an `Appearance`. A shape without one is a collider only (a trigger, a shape a
+  script or the API made without a look) and draws nothing, in the window, in VR and in captures; it still collides,
+  and the desktop hand's hover and the Index's ray still hit it. A `Light` lights without drawing anything. Hands keep
+  their grey push sphere for now (section 8). Nothing in the simulation changes: this is the renderer's choice alone.
+
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.
 - **Shadows:** one shadow map for the key light (2048², 3×3 PCF), as in the video renderer. Contact matters in VR
