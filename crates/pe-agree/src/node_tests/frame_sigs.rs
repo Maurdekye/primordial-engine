@@ -135,3 +135,58 @@ fn a_rate_change_moves_signing_to_the_new_interval() {
         assert!(!events.iter().any(|e| matches!(e, SigEvent::Misbehaviour { .. })), "member {node}: {events:?}");
     }
 }
+
+/// M2 F5 C and D (agreed with @diverge-eng): a donor's frame signature, signed on demand at an off-grid frame,
+/// travels as opaque bytes beside its state image and chain heads, and the joiner takes it only if the donor signed
+/// exactly that frame and root for this line, over the digest of those heads. Anything else is refused, saying which
+/// check failed.
+#[test]
+fn an_offered_frame_signature_is_taken_only_for_its_donors_image() {
+    use crate::sigs::{MAX_OFFERED_BYTES, OfferRefused, encode_offered, offered};
+    use pe_seams::{ChainHead, ChainId, EntryRef};
+    let (keys, mut node, _) = lone_node(2512);
+    let line = Agreement::line(&node);
+    let donor = keys.key(0);
+    let head = |c: u8, seq: u64| ChainHead {
+        chain: ChainId(Hash([c; 32])),
+        author: donor,
+        seq,
+        entry: EntryRef(Hash([c + 50; 32])),
+    };
+    let heads = vec![head(1, 4), head(2, 9)];
+    let digest = pe_seams::frames::set_digest(heads.iter().map(|c| (c.chain, c.seq, c.entry)));
+    let p = SigPoint { frame: Frame(1_234), digest, root: Hash([4; 32]) };
+    let f = node.sign_on_demand(p);
+    let bytes = encode_offered(&f);
+    assert!(bytes.len() <= MAX_OFFERED_BYTES, "{} bytes", bytes.len());
+    assert_eq!(offered(line, &bytes, donor, p.frame, p.root, &heads, &keys), Ok(f.clone()));
+    // The heads in another order are the same set.
+    let swapped = vec![heads[1], heads[0]];
+    assert_eq!(offered(line, &bytes, donor, p.frame, p.root, &swapped, &keys), Ok(f.clone()));
+    // The same point signed again offers the same bytes.
+    assert_eq!(encode_offered(&node.sign_on_demand(p)), bytes);
+    let refused = |b: &[u8], who: MemberKey, frame: u64, root: Hash, hs: &[ChainHead], line: LineId| {
+        offered(line, b, who, Frame(frame), root, hs, &keys).unwrap_err()
+    };
+    assert_eq!(refused(&bytes, keys.key(1), 1_234, p.root, &heads, line), OfferRefused::NotTheDonors);
+    assert_eq!(refused(&bytes, donor, 1_235, p.root, &heads, line), OfferRefused::NotThisImage);
+    assert_eq!(refused(&bytes, donor, 1_234, Hash([5; 32]), &heads, line), OfferRefused::NotThisImage);
+    // Other heads: one moved on, one missing, one named twice.
+    for hs in [vec![head(1, 5), head(2, 9)], vec![head(1, 4)], vec![head(1, 4), head(1, 4), head(2, 9)]] {
+        assert_eq!(refused(&bytes, donor, 1_234, p.root, &hs, line), OfferRefused::NotTheseHeads, "{hs:?}");
+    }
+    assert_eq!(refused(&bytes, donor, 1_234, p.root, &heads, LineId(Hash([6; 32]))), OfferRefused::BadSignature);
+    let mut flipped = bytes.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    assert_eq!(refused(&flipped, donor, 1_234, p.root, &heads, line), OfferRefused::BadSignature);
+    // Another signer's signature on the same fields, offered as the donor's: not the donor's.
+    let mut other = f.clone();
+    other.signer = keys.key(1);
+    other.sig = keys.signer(1).sign(&frame_sig_signing_bytes(line, &other));
+    assert_eq!(refused(&encode_offered(&other), donor, 1_234, p.root, &heads, line), OfferRefused::NotTheDonors);
+    // Not a frame signature, cut short, or too long.
+    let ann = encode(&Wire::Heads(crate::codec::Heads { author: donor, next: Frame(1), chains: vec![], sig: f.sig }));
+    assert_eq!(refused(&ann, donor, 1_234, p.root, &heads, line), OfferRefused::Malformed);
+    assert_eq!(refused(&bytes[..bytes.len() - 1], donor, 1_234, p.root, &heads, line), OfferRefused::Malformed);
+    assert_eq!(refused(&[0; MAX_OFFERED_BYTES + 1], donor, 1_234, p.root, &heads, line), OfferRefused::Malformed);
+}

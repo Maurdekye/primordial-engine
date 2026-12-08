@@ -61,6 +61,70 @@ impl FrameSig {
     }
 }
 
+/// The most bytes an offered frame signature may take ([`offered`]): an encoded one is under 200.
+pub const MAX_OFFERED_BYTES: usize = 512;
+
+/// (M2 F5 C and D, agreed with @diverge-eng) A frame signature on its own, as a donor offers it with a state image
+/// signed on demand ([`crate::Node::sign_on_demand`]). pe-diverge carries these bytes without reading them, since it
+/// knows nothing of pe-agree; the joiner checks them with [`offered`].
+pub fn encode_offered(f: &FrameSig) -> Vec<u8> {
+    crate::codec::encode(&crate::codec::Wire::FrameSig(f.clone()))
+}
+
+/// Why an offered frame signature isn't taken ([`offered`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferRefused {
+    /// Not a frame signature, too long, or malformed.
+    Malformed,
+    /// Signed by someone other than the member that offered the image.
+    NotTheDonors,
+    /// For another frame or root than the image offered.
+    NotThisImage,
+    /// Its set digest isn't the digest of the chain heads sent with the image (or they name a chain twice).
+    NotTheseHeads,
+    /// Its signature doesn't check against the signer's key for this line.
+    BadSignature,
+}
+
+/// (M2 F5 C and D) The frame signature a donor offered with its state image at `frame` with root `root` and the chain
+/// heads `heads`: decoded, and taken only if `donor` signed exactly that frame and root for this line, and its set
+/// digest is that of `heads` (@fable-reviewer's check: otherwise the heads, the joiner's digest base, would be
+/// unchecked, and a wrong set would leave it catching up for ever, never shown as desynced).
+pub fn offered(
+    line: pe_seams::LineId,
+    bytes: &[u8],
+    donor: MemberKey,
+    frame: Frame,
+    root: Hash,
+    heads: &[pe_seams::ChainHead],
+    verifier: &dyn pe_seams::Verifier,
+) -> Result<FrameSig, OfferRefused> {
+    if bytes.len() > MAX_OFFERED_BYTES {
+        return Err(OfferRefused::Malformed);
+    }
+    let Ok(crate::codec::Wire::FrameSig(f)) = crate::codec::decode(bytes) else {
+        return Err(OfferRefused::Malformed);
+    };
+    if f.signer != donor {
+        return Err(OfferRefused::NotTheDonors);
+    }
+    if f.frame != frame || f.root != root {
+        return Err(OfferRefused::NotThisImage);
+    }
+    // One head per chain, checked before `set_digest`, which assumes it: the heads come from the donor.
+    let chains: std::collections::BTreeSet<_> = heads.iter().map(|c| c.chain).collect();
+    if chains.len() != heads.len() {
+        return Err(OfferRefused::NotTheseHeads);
+    }
+    if f.digest != pe_seams::frames::set_digest(heads.iter().map(|c| (c.chain, c.seq, c.entry))) {
+        return Err(OfferRefused::NotTheseHeads);
+    }
+    if !verifier.verify(&f.signer, &crate::codec::frame_sig_signing_bytes(line, &f), &f.sig) {
+        return Err(OfferRefused::BadSignature);
+    }
+    Ok(f)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Held {
     root: Hash,
