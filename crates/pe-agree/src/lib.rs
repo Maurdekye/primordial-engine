@@ -17,6 +17,7 @@ pub mod codec;
 pub mod core;
 pub mod cuts;
 pub mod defer_store;
+pub mod donor;
 pub mod epoch;
 pub mod journal;
 pub mod node;

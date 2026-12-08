@@ -5331,6 +5331,8 @@ mod silence;
 mod voters;
 // v0.1.3 part 2, P2-1: no entry is late.
 mod stamps;
+// M2 F5 piece B: the announcements a joiner picks its donor by.
+mod donor;
 // v0.1.3 part 2, P2-2: admission never drops.
 mod admission;
 // v0.1.3 part 2, P2-4: delivery through loss, duplicates and reordering.

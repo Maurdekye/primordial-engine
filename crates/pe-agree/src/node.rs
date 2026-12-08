@@ -770,6 +770,9 @@ pub struct Node {
     /// (v0.1.3 P2-3) Each other member's latest verified head announcement, its next-stamp frame and its chains' heads,
     /// and when it came (one is checked per [`HEADS_MIN_NS`] per author).
     announced: BTreeMap<MemberKey, (Frame, Vec<pe_seams::ChainHead>, HostTime)>,
+    /// (M2 F5 B) The author's signature on each of `announced`, so this member can pass the announcement on to a joiner
+    /// as it was signed ([`Node::announcements`]).
+    announced_sigs: BTreeMap<MemberKey, pe_seams::Signature>,
     /// (S3 v1.17; agreement.md 8a) The packages this member holds or is fetching.
     packages: crate::packages::Packages,
     /// Each other member's latest holder hint (ruling B): counted only while that member votes.
@@ -1737,6 +1740,7 @@ impl Node {
             // holds until the first tick sets the session's.
             sigs: crate::sigs::Sigs::new(pe_seams::sig_interval(cfg.sig_every, cfg.cut_every(60))),
             announced: BTreeMap::new(),
+            announced_sigs: BTreeMap::new(),
             packages: crate::packages::Packages::default(),
             holder_hints: BTreeMap::new(),
             pending_m: BTreeMap::new(),
@@ -5251,8 +5255,8 @@ impl Node {
         [last, self.stepped].into_iter().flatten().fold(floor, Frame::max)
     }
 
-    /// (v0.1.3 P2-3) Send this member's head announcement: to `to`, or to every other member (the timer's).
-    fn send_heads(&mut self, to: Option<MemberKey>) {
+    /// (v0.1.3 P2-3) This member's head announcement, signed now.
+    fn own_heads(&self) -> codec::Heads {
         let mut chains: Vec<pe_seams::ChainHead> = self
             .pred_head
             .iter()
@@ -5275,7 +5279,28 @@ impl Node {
         chains.sort();
         let mut h = codec::Heads { author: self.me, next: self.own_next(), chains, sig: pe_seams::Signature([0; 64]) };
         h.sig = self.signer.sign(&codec::heads_signing_bytes(self.cfg.line, &h));
-        let w = Wire::Heads(h);
+        h
+    }
+
+    /// (M2 F5 B; design note 6.1 step 2) The signed head announcements this member can pass to a joiner, to pick its
+    /// donor by ([`crate::donor`]): each other member's latest, as its author signed it, and this member's own, signed
+    /// now. A joiner isn't a member, so no announcement reaches it otherwise.
+    pub fn announcements(&self) -> Vec<codec::Heads> {
+        let mut all: Vec<codec::Heads> = self
+            .announced
+            .iter()
+            .filter_map(|(author, (next, chains, _))| {
+                let sig = *self.announced_sigs.get(author)?;
+                Some(codec::Heads { author: *author, next: *next, chains: chains.clone(), sig })
+            })
+            .collect();
+        all.push(self.own_heads());
+        all
+    }
+
+    /// (v0.1.3 P2-3) Send this member's head announcement: to `to`, or to every other member (the timer's).
+    fn send_heads(&mut self, to: Option<MemberKey>) {
+        let w = Wire::Heads(self.own_heads());
         match to {
             Some(m) => {
                 let bytes = Bytes::from(codec::encode(&w));
@@ -5312,6 +5337,7 @@ impl Node {
         // be a stamp lead (up to 3 s) past this member's present, so it is no fault: the horizon clamps it where it
         // counts it, at the present plus the frame tolerance, as `Progress` is clamped, so one lie moves the horizon no
         // further than that (@fable-reviewer and @engine-architect on e69000341).
+        self.announced_sigs.insert(h.author, h.sig);
         self.announced.insert(h.author, (h.next, h.chains, at));
         Ok(())
     }
@@ -7045,6 +7071,7 @@ impl Agreement for Node {
         // A member that left takes its announced chains out of the refetch (@fable-reviewer's Low).
         let members = &self.cfg.members;
         self.announced.retain(|k, _| members.contains(k));
+        self.announced_sigs.retain(|k, _| members.contains(k));
         self.judge_led();
         self.ask_packages(now);
         self.push_offers(now);
