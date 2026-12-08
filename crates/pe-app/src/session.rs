@@ -2328,6 +2328,10 @@ mod tests {
         joined(&mc, "C");
         let asked = Instant::now();
         let outcome = mc.quit();
+        if asked.elapsed() > crate::leave::MIN_WAIT {
+            // Past the link's bound on loopback: the watch on this row greps for it (it passes either way).
+            eprintln!("a_quit_at_three_players: C's quit took {:?}, past MIN_WAIT", asked.elapsed());
+        }
         // The quit's time tells a slow confirmation (past the old 5 s bound) from a leave that never settles.
         assert!(
             matches!(outcome, Some(sim::LeaveOutcome::Settled { .. })),
