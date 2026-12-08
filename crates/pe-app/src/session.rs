@@ -2328,7 +2328,12 @@ mod tests {
         joined(&mc, "C");
         let asked = Instant::now();
         let outcome = mc.quit();
-        assert!(matches!(outcome, Some(sim::LeaveOutcome::Settled { .. })), "C's leave: {outcome:?}");
+        // The quit's time tells a slow confirmation (past the old 5 s bound) from a leave that never settles.
+        assert!(
+            matches!(outcome, Some(sim::LeaveOutcome::Settled { .. })),
+            "C's leave after {:?}: {outcome:?}",
+            asked.elapsed()
+        );
         assert!(asked.elapsed() < QUIT_WAIT, "the quit took {:?}", asked.elapsed());
         mb.quit();
         let _ = a.stop(&AtomicBool::new(false));
