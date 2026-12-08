@@ -256,6 +256,22 @@ pub struct Menu {
     others: Vec<pe_seams::MemberKey>,
 }
 
+/// The other players in `view`, in key order: those with a body (`heads`, not `own`) and the owners of the hands that
+/// aren't this player's. Every admitted member has hands in every world, so a world without bodies (the ball pit)
+/// lists its players too, as voice plays them (@fable-reviewer).
+fn others_in(view: &pe_seams::view::FrameView) -> Vec<pe_seams::MemberKey> {
+    let heads = view.heads.iter().filter(|h| !h.own).map(|h| h.member);
+    let hands = view
+        .objects
+        .iter()
+        .filter(|o| !o.flags.contains(pe_seams::ViewFlags::OWN_HAND))
+        .filter_map(|o| o.hand_of.map(|(m, _)| m));
+    let mut others: Vec<_> = heads.chain(hands).collect();
+    others.sort();
+    others.dedup();
+    others
+}
+
 /// The wrist button's size against a main panel's (about 12 cm wide).
 const WRIST_SCALE: f64 = 0.35;
 /// A press of Voices quieter or louder, in percent.
@@ -737,9 +753,11 @@ impl Menu {
             id::MIC => Some(match self.host.settings() {
                 Some(s) => {
                     let on = !self.mic_on();
+                    let said = if on { "Mic on: players near you hear you" } else { "Mic off: no one hears you" };
                     match s.set("voice.mic", crate::settings::SettingValue::Bool(on)) {
-                        Ok(()) if on => "Mic on: players near you hear you".into(),
-                        Ok(()) => "Mic off: no one hears you".into(),
+                        Ok(()) => said.into(),
+                        // Set in memory, so the switch did switch; only the file failed.
+                        Err(crate::settings::SetError::Save(e)) => format!("{said} (for this run: not saved, {e})"),
                         Err(e) => format!("Couldn't switch the mic: {e}"),
                     }
                 }
@@ -751,6 +769,9 @@ impl Menu {
                 let v = (now + step).clamp(0, 200);
                 match s.set("voice.volume", crate::settings::SettingValue::Int(v)) {
                     Ok(()) => format!("Voice volume {v}%"),
+                    Err(crate::settings::SetError::Save(e)) => {
+                        format!("Voice volume {v}% (for this run: not saved, {e})")
+                    }
                     Err(e) => format!("Couldn't change it: {e}"),
                 }
             }),
@@ -838,12 +859,13 @@ impl Ui for Menu {
         self.keyboard = input.keyboard;
         let head = input.head;
         let scale = input.scale;
-        // The other players for People: those whose bodies the shown frame holds, in key order. Kept when a frame has
-        // no view, so the list doesn't flicker.
-        if let Some(view) = &input.view {
-            self.others = view.heads.iter().filter(|h| !h.own).map(|h| h.member).collect();
-            self.others.sort();
-            self.others.dedup();
+        // The other players for People, read only while it shows (the object list is long). Kept when a frame has no
+        // view, so the list doesn't flicker.
+        if self.open
+            && self.section == Section::People
+            && let Some(view) = &input.view
+        {
+            self.others = others_in(view);
         }
         // The dash while open: placed where the player last put it, relative to their head, or by default in front.
         // The window draws no rays: it gets the flat arrangement.
@@ -1692,6 +1714,62 @@ mod tests {
         fn settings(&self) -> Option<crate::settings::Settings> {
             Some(self.settings.clone())
         }
+    }
+
+    /// People's list: other players' bodies and other players' hands, each once, in key order; this player's own head
+    /// and hands are left out. With no heads at all (a world without bodies, the ball pit), the hands still name them.
+    #[test]
+    fn people_lists_bodies_and_hand_owners_but_not_this_player() {
+        use pe_seams::{Hand, MemberKey, ObjectId, ViewFlags, ViewObject};
+        let (me, a, b) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let hand = |n: u128, of: MemberKey, own: bool| ViewObject {
+            id: ObjectId::from_u128(n),
+            class: pe_seams::ObjectClass::World,
+            pos: Pos::ORIGIN,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            shape: None,
+            appearance: None,
+            light: None,
+            radius: 0.05,
+            hand_of: Some((of, Hand::Left)),
+            body_of: None,
+            held_by: None,
+            grip: None,
+            fingers: None,
+            flags: if own { ViewFlags::OWN_HAND } else { ViewFlags::default() },
+            version: None,
+        };
+        let head = |member, own| pe_seams::view::HeadView {
+            member,
+            body: ObjectId::from_u128(99),
+            pos: Pos::ORIGIN,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            own,
+        };
+        let mut v = pe_seams::view::FrameView {
+            frame: pe_seams::Frame(1),
+            domain: pe_seams::DomainId(0),
+            sim_time: HostTime(0),
+            final_frame: None,
+            health: pe_seams::Health::Agreed,
+            local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
+            objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)],
+            effects: vec![],
+            retracted: vec![],
+            counters: pe_seams::ViewCounters::default(),
+            changes: vec![],
+            activations: vec![],
+            activations_retracted: vec![],
+            hits: vec![],
+            hits_from: None,
+            heads: vec![],
+        };
+        assert_eq!(others_in(&v), vec![b], "no bodies: the other player's hands name them, once");
+        v.heads = vec![head(me, true), head(a, false), head(b, false)];
+        assert_eq!(others_in(&v), vec![a, b]);
     }
 
     /// With voice, the mic switch turns `voice.mic` off and on and the dial says which; Settings' voice buttons step

@@ -4,8 +4,8 @@
 //! (crate::settings): local, never sent, never shown to the other player. The voice thread reads them when the
 //! store's generation changes, so the page needs no voice API.
 //!
-//! - **Who:** the players whose bodies the shown frame holds (`FrameView::heads`, not `own`). A world without
-//!   bodies lists no one yet [P: the agreed member set would cover it, @engine-architect's].
+//! - **Who:** the other players in the shown frame: those with a body (`FrameView::heads`, not `own`) and the owners
+//!   of the hands that aren't this player's, so a world without bodies lists its players too (menu.rs `others_in`).
 //! - **Names:** the engine has none yet, so a player shows as "Player" and the first 4 bytes of their key, as the
 //!   console does, until contacts give names.
 //! - **Without voice** (a build without Steam Audio, or voice didn't start): the rows show, with no buttons, and say
@@ -102,7 +102,8 @@ impl PeoplePage {
 
     fn slot(&mut self, k: &MemberKey) -> u32 {
         if self.slots.len() as u32 >= SLOTS && !self.slots.contains_key(k) {
-            // A page open for very long: start over (a press of an old slot then finds no one).
+            // A page open for very long (4,096 players in one run): start over. A press of an old slot then names
+            // whoever took that slot since.
             self.slots.clear();
         }
         let next = self.slots.len() as u32;
@@ -163,6 +164,8 @@ impl PeoplePage {
         };
         let said = match s.set(&key, value) {
             Ok(()) => said,
+            // Set in memory, so it took effect; only the file failed.
+            Err(crate::settings::SetError::Save(e)) => format!("{said} (for this run: not saved, {e})"),
             Err(e) => format!("Couldn't change it: {e}"),
         };
         self.message = Some(said.clone());
