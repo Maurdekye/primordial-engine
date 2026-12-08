@@ -1505,13 +1505,16 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
     value, so a per-player value would show a player a rule that doesn't apply to them;
   - every reference field (object, blob and simulation-blob references), until a later ruling. A per-player reference
     would have to keep its target alive and fetched for each player.
-  - four single fields (@coordinator-opus, 2026-12-01): `Light.kind`, an enum stored as a number, so a gathered value
+  - single fields (@coordinator-opus, 2026-12-01): `Light.kind`, an enum stored as a number, so a gathered value
     (two spots summed) would read as another kind; `Light.inner_angle` and `Light.outer_angle`, which one rule spans
     with the kind, so a row assembled field by field could read as a light that can't exist; and `Folder.flags`,
-    reserved and always 0.
+    reserved and always 0. `Sound.kind`, `Sound.generator` and `Sound.flags` are enums and bits, for the same
+    reason as `Light.kind`, and `Sound.params`, whose range and unused slots the generator decides, is spanned by
+    one rule like a light's angles.
   A script's tag and padding fields are never eligible. The numeric selectors (sum, average, min, max) read numbers
   only. A published value keeps its row's own rules, as an edit would (a light's angles fit its kind, a folder's
-  reserved flags stay 0). Only scripts read per-player values: the renderer and every other shared path draw a
+  reserved flags stay 0, a sound's fields fit its kind and generator). Only scripts read per-player values: the
+  renderer and every other shared path draw a
   decoupled or desynchronized field as its shared value, until a display path for a player's own value is built. The inspector's mark comes from the mode row, so it shows on a decoupled field whether or not a script
   drives it.
 - Q-A5: local values live in session memory.

@@ -12,7 +12,7 @@ use pe_seams::{Reason, Version};
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, RowVersion, SimStore};
 
 use crate::apply::Footprint;
-use crate::components::{BlobRef, Body, Light, SimSize, ids};
+use crate::components::{BlobRef, Body, Light, SimSize, Sound, ids};
 use crate::world::{TOMBSTONE_SECONDS, World};
 
 pub use crate::source::{
@@ -495,10 +495,11 @@ pub struct EngineComponent {
 }
 
 /// The engine components a script may name (3.2): read any, write only those marked.
-pub const ENGINE_COMPONENTS: [EngineComponent; 11] = [
+pub const ENGINE_COMPONENTS: [EngineComponent; 12] = [
     EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
     EngineComponent { name: "pe.Light", id: ids::LIGHT, scripts_may_write: true },
     EngineComponent { name: "pe.Appearance", id: ids::APPEARANCE, scripts_may_write: true },
+    EngineComponent { name: "pe.Sound", id: ids::SOUND, scripts_may_write: true },
     EngineComponent { name: "pe.Name", id: ids::NAME, scripts_may_write: false },
     EngineComponent { name: "pe.Shape", id: ids::SHAPE, scripts_may_write: false },
     EngineComponent { name: "pe.Body", id: ids::BODY, scripts_may_write: false },
@@ -1073,6 +1074,12 @@ impl World {
                 let l: Light = bytemuck::try_pod_read_unaligned(bytes).map_err(|_| "Light size")?;
                 if let Some(f) = l.invalid_angle() {
                     return Err(format!("Light field {f}"));
+                }
+            }
+            if c == ids::SOUND {
+                let s: Sound = bytemuck::try_pod_read_unaligned(bytes).map_err(|_| "Sound size")?;
+                if let Some(f) = s.invalid_field() {
+                    return Err(format!("Sound field {f}"));
                 }
             }
             Ok(())

@@ -53,8 +53,10 @@ pub mod ids {
     pub const STARTER: ComponentId = ComponentId(15);
     /// Registered only in worlds whose preset sets who may join as a row ([`register_access`]).
     pub const ACCESS: ComponentId = ComponentId(16);
+    /// A sound source (3.2): registered in every world, like [`LIGHT`], so a sounding object can be carried anywhere.
+    pub const SOUND: ComponentId = ComponentId(17);
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = ACCESS;
+    pub const LAST: ComponentId = SOUND;
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -335,6 +337,125 @@ impl Component for Light {
             "outer_angle": outer_angle, F32, 1, "rad";
         ];
         colours(f, &["color"])
+    }
+}
+
+/// What a [`Sound`] plays.
+pub mod sound_kind {
+    /// One of the engine's built-in generators, named by [`Sound::generator`](super::Sound::generator).
+    pub const GENERATOR: u32 = 0;
+    /// Reserved for a clip in [`Sound::asset`](super::Sound::asset): refused until it exists.
+    pub const CLIP: u32 = 1;
+    /// Reserved for a script's generator, its payload not yet designed: refused until it exists.
+    pub const SCRIPT: u32 = 2;
+}
+
+/// The engine's built-in sound generators ([`sound_kind::GENERATOR`](super::sound_kind::GENERATOR)).
+pub mod sound_gen {
+    /// No generator: the only value a kind other than a generator may hold.
+    pub const NONE: u32 = 0;
+    /// The procedural dawn ambience (breeze, distant birds, faint crickets), synthesized in realtime. `params[0..3]`
+    /// are its breeze, bird and cricket layers' linear gains, each 0 to [`DAWN_V8_PARAM_MAX`] (1 is the reference mix).
+    pub const DAWN_V8: u32 = 1;
+    /// The largest layer gain [`DAWN_V8`] takes.
+    pub const DAWN_V8_PARAM_MAX: f32 = 4.0;
+}
+
+/// [`Sound::flags`](super::Sound::flags)' bits; every other bit is 0.
+pub mod sound_flags {
+    /// Sounding. Clear, the source is muted for everyone (the world's mute; a player's own volume is a local setting).
+    pub const ENABLED: u32 = 1;
+    /// A point source heard from the object's position. Clear, an ambient bed heard near the object (3.2).
+    pub const SPATIAL: u32 = 2;
+    /// Every defined bit.
+    pub const ALL: u32 = ENABLED | SPATIAL;
+}
+
+/// A sound source on an object (3.2): what it plays and how it is heard. World state like [`Light`]: written by edits
+/// and scripts, hashed and saved, never read by the step. Each machine renders it locally, from its own playback
+/// clock, so nothing about it is agreed beyond the row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Sound {
+    /// [`sound_kind`].
+    pub kind: u32,
+    /// [`sound_gen`]: which built-in generator, for [`sound_kind::GENERATOR`]; [`sound_gen::NONE`] otherwise.
+    pub generator: u32,
+    /// [`sound_flags`].
+    pub flags: u32,
+    /// Chooses the generator's variation, never its phase: 0 is the generator's reference output.
+    pub seed: u32,
+    /// Linear, 0 to [`MAX_GAIN`](Sound::MAX_GAIN); 1 is the generator's calibrated level.
+    pub gain: f32,
+    /// Metres, above 0: an ambient bed is at full level within it of the object and fades to silence by 1.5 times it;
+    /// a spatial source's reference distance.
+    pub radius: f32,
+    /// The generator's own parameters; every slot it doesn't use is exactly 0, so two equal sounds hash equal.
+    pub params: [f32; 8],
+    /// A clip's blob, for the reserved [`sound_kind::CLIP`]; [`BlobRef::NONE`] otherwise.
+    pub asset: BlobRef,
+}
+
+impl Sound {
+    /// The loudest a row may ask for: +12 dB over the generator's calibrated level. Every machine plays what the row
+    /// says, so the shared rule caps it; a player's own volume is local.
+    pub const MAX_GAIN: f32 = 4.0;
+
+    /// How many of `params` a generator uses and the largest each may be, if `generator` is one; the rest are exactly 0.
+    fn params_used(generator: u32) -> Option<(usize, f32)> {
+        match generator {
+            sound_gen::DAWN_V8 => Some((3, sound_gen::DAWN_V8_PARAM_MAX)),
+            _ => None,
+        }
+    }
+
+    /// The field index of the first field an edit may not write, if any (3.2): 0 a kind other than
+    /// [`sound_kind::GENERATOR`] (the others are reserved), 1 an unknown generator, 2 an undefined flag, 4 a gain not
+    /// finite, below +0 or above [`Sound::MAX_GAIN`], 5 a radius not finite or not above 0, 6 a parameter not finite,
+    /// out of its generator's range, or unused and not exactly +0, 7 an asset where the kind takes none. -0 is refused
+    /// wherever 0 is allowed, so two equal sounds hash equal.
+    pub fn invalid_field(&self) -> Option<u32> {
+        if self.kind != sound_kind::GENERATOR {
+            return Some(0);
+        }
+        let Some((used, max)) = Self::params_used(self.generator) else {
+            return Some(1);
+        };
+        if self.flags & !sound_flags::ALL != 0 {
+            return Some(2);
+        }
+        if !(self.gain.is_sign_positive() && self.gain <= Self::MAX_GAIN) {
+            return Some(4);
+        }
+        if !(self.radius.is_finite() && self.radius > 0.0) {
+            return Some(5);
+        }
+        let (on, off) = self.params.split_at(used);
+        let in_range = |p: &f32| p.is_sign_positive() && *p <= max;
+        if !on.iter().all(in_range) || off.iter().any(|p| p.to_bits() != 0) {
+            return Some(6);
+        }
+        if !self.asset.is_none() {
+            return Some(7);
+        }
+        None
+    }
+}
+
+impl Component for Sound {
+    const ID: ComponentId = ids::SOUND;
+    const NAME: &'static str = "Sound";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Sound;
+            "kind": kind, U32, 1;
+            "generator": generator, U32, 1;
+            "flags": flags, U32, 1;
+            "seed": seed, U32, 1;
+            "gain": gain, F32, 1;
+            "radius": radius, F32, 1, "m";
+            "params": params, F32, 8;
+            "asset": asset, BlobRef, 1;
+        ]
     }
 }
 
@@ -731,6 +852,7 @@ pub fn engine_registry() -> Registry {
     r.register_type::<Hand>().expect("engine component");
     r.register_type::<SimSize>().expect("engine component");
     r.register_type::<Protection>().expect("engine component");
+    r.register_type::<Sound>().expect("engine component");
     r
 }
 
@@ -757,6 +879,7 @@ mod tests {
                 ("Hand", 72),
                 ("SimSize", 8),
                 ("Protection", 32),
+                ("Sound", 96),
             ]
         );
     }
@@ -772,6 +895,52 @@ mod tests {
             .collect();
         assert_eq!(colours, [("Appearance", "base"), ("Appearance", "emissive"), ("Light", "color")]);
         assert!(r.iter().flat_map(|d| d.fields()).all(|f| f.color.is_none_or(|c| c == pe_sim::ColorSpace::LinearSrgb)));
+    }
+
+    /// A sound's edit rules (3.2): the dawn ambience's row passes, and each broken field is named by its index.
+    #[test]
+    fn a_sound_names_the_field_an_edit_may_not_write() {
+        let dawn = Sound {
+            kind: sound_kind::GENERATOR,
+            generator: sound_gen::DAWN_V8,
+            flags: sound_flags::ENABLED,
+            seed: 0,
+            gain: 1.0,
+            radius: 40.0,
+            params: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            asset: BlobRef::NONE,
+        };
+        assert_eq!(dawn.invalid_field(), None);
+        let quiet = Sound { flags: sound_flags::ALL, gain: 0.0, params: [0.0; 8], seed: 7, ..dawn };
+        assert_eq!(quiet.invalid_field(), None, "every flag, silent, another seed");
+        assert_eq!(Sound { params: [4.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0], ..dawn }.invalid_field(), None);
+        let bad = |f: &dyn Fn(&mut Sound)| {
+            let mut s = dawn;
+            f(&mut s);
+            s.invalid_field()
+        };
+        assert_eq!(bad(&|s| s.kind = sound_kind::CLIP), Some(0), "a reserved kind");
+        assert_eq!(bad(&|s| s.kind = sound_kind::SCRIPT), Some(0));
+        assert_eq!(bad(&|s| s.generator = sound_gen::NONE), Some(1));
+        assert_eq!(bad(&|s| s.generator = 2), Some(1));
+        assert_eq!(bad(&|s| s.flags = 4), Some(2));
+        assert_eq!(bad(&|s| s.gain = -0.5), Some(4));
+        assert_eq!(bad(&|s| s.gain = f32::NAN), Some(4));
+        assert_eq!(bad(&|s| s.gain = f32::INFINITY), Some(4));
+        assert_eq!(bad(&|s| s.gain = -0.0), Some(4), "-0: equal sounds hash equal");
+        assert_eq!(bad(&|s| s.gain = 4.5), Some(4), "louder than the cap");
+        assert_eq!(bad(&|s| s.gain = 1e30), Some(4));
+        assert_eq!(Sound { gain: Sound::MAX_GAIN, ..dawn }.invalid_field(), None, "the cap itself");
+        assert_eq!(bad(&|s| s.radius = 0.0), Some(5));
+        assert_eq!(bad(&|s| s.radius = f32::INFINITY), Some(5));
+        assert_eq!(bad(&|s| s.params[0] = -1.0), Some(6), "a layer gain below 0");
+        assert_eq!(bad(&|s| s.params[2] = 4.5), Some(6), "above the range");
+        assert_eq!(bad(&|s| s.params[1] = f32::NAN), Some(6));
+        assert_eq!(bad(&|s| s.params[0] = -0.0), Some(6), "-0 in a used slot too");
+        assert_eq!(bad(&|s| s.params[3] = 1.0), Some(6), "an unused slot");
+        assert_eq!(bad(&|s| s.params[7] = -0.0), Some(6), "-0 in an unused slot: equal sounds hash equal");
+        assert_eq!(bad(&|s| s.asset = BlobRef::of(b"clip")), Some(7));
+        assert_eq!(Sound::zeroed().invalid_field(), Some(1), "the zero row names no generator");
     }
 
     #[test]

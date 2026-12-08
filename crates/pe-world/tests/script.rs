@@ -414,6 +414,14 @@ fn the_logic_hooks_guard_check_tombstone_size_and_fault() {
         assert!(check(ids::SHAPE, oid(LAMP), &[0; 4]).is_err(), "not marked writable");
         let bad = Light { kind: pe_world::components::light_kind::POINT, inner_angle: 0.5, ..Light::default() };
         assert!(check(ids::LIGHT, oid(LAMP), bytemuck::bytes_of(&bad)).is_err(), "Light's angle rule");
+        let sound = pe_world::components::Sound {
+            generator: pe_world::components::sound_gen::DAWN_V8,
+            radius: 1.0,
+            ..Default::default()
+        };
+        assert!(check(ids::SOUND, oid(LAMP), bytemuck::bytes_of(&sound)).is_ok(), "scripts may write a sound");
+        let bad = pe_world::components::Sound { radius: 0.0, ..sound };
+        assert!(check(ids::SOUND, oid(LAMP), bytemuck::bytes_of(&bad)).is_err(), "Sound's field rules");
         // The runner's work: a spawn with the tag, and a destroy of the lamp.
         store.create(spawned).unwrap();
         store.insert_raw(tag(1), spawned, &[]).unwrap();

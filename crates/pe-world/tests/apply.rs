@@ -1052,6 +1052,52 @@ fn light_angles_are_checked_on_edit() {
     }
 }
 
+/// 3.2's `Sound`: an edit writing a sound its kind or generator doesn't allow is refused, naming the field; a valid
+/// one applies, and the row is world state like any other.
+#[test]
+fn sound_fields_are_checked_on_edit() {
+    use pe_world::components::{BlobRef, Sound, sound_flags, sound_gen, sound_kind};
+    let mut f = fx();
+    let (_, ball, _) = table_and_ball(&mut f);
+    let dawn = Sound {
+        kind: sound_kind::GENERATOR,
+        generator: sound_gen::DAWN_V8,
+        flags: sound_flags::ENABLED,
+        seed: 0,
+        gain: 1.0,
+        radius: 40.0,
+        params: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        asset: BlobRef::NONE,
+    };
+    let mut unused = dawn;
+    unused.params[5] = -0.0;
+    for (s, field) in [
+        (dawn, None),
+        (Sound { kind: sound_kind::CLIP, ..dawn }, Some(0)),
+        (Sound { generator: 9, ..dawn }, Some(1)),
+        (Sound { flags: 8, ..dawn }, Some(2)),
+        (Sound { gain: -1.0, ..dawn }, Some(4)),
+        (Sound { radius: 0.0, ..dawn }, Some(5)),
+        (unused, Some(6)),
+        (Sound { asset: BlobRef::of(b"clip"), ..dawn }, Some(7)),
+    ] {
+        let e = entry(&mut f.a, &tx(vec![Op::SetRow { id: pe_world::edit::Target::Existing(ball), row: row(s) }]));
+        let (o, _) = apply(&mut f.w, &e);
+        match field {
+            None => assert!(matches!(o, Outcome::Applied { .. }), "{s:?}: {o:?}"),
+            Some(i) => {
+                let (_, r) = refused(&o);
+                assert_eq!(
+                    r,
+                    Reason::Invalid { field: Some(pe_seams::FieldPath { component: ids::SOUND.0, field: i }) },
+                    "{s:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(f.w.store().get::<Sound>(ball), Some(&dawn), "only the valid row was written");
+}
+
 /// The world's limits as a row (7.1; the friend test 11-27, @coordinator-opus): an admin's edit changes
 /// the shape limit, and one edit may raise it and add shapes together; a non-admin's change is refused, and so is a
 /// limit of 0 or past the ceiling. Without a row, the build's `MAX_SHAPES` counts.

@@ -734,7 +734,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   UTF-8 bytes. A list of objects is children, or a blob. That keeps rows fixed-size, which is what makes them cheap
   to copy, hash and roll back.
 - **Engine components for M1** [I; each is one row, the exact fields are in the code and the schema:
-  `crates/pe-world/src/components.rs`, reserved ids 3 to 11 after pe-sim's `Node` (1) and `Transform` (2)]:
+  `crates/pe-world/src/components.rs`, reserved ids 3 to 11 after pe-sim's `Node` (1) and `Transform` (2), and
+  `Sound` at 17 (ids 12 to 16 are the per-preset components)]:
 
   | Component | Holds | Who writes it |
   |---|---|---|
@@ -746,6 +747,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `BodyState` | derived: the simulated state of a bound body (linear and angular velocity, awake flag and sleep timer) and the physics digest of section 6.3 | pe-replica, at cut frames and on export |
   | `Appearance` | base colour, emissive colour, roughness, metalness, an optional material `BlobRef` | edits |
   | `Light` | kind, colour, intensity, range, a spot light's inner and outer cone angles (radians from the local -z axis, 0 ≤ inner ≤ outer ≤ π/2; exactly 0 for other kinds, so unused angles never hash two ways; an edit outside these is refused `Invalid` naming the angle; a `SetRow` changes the kind and the angles together, while field by field a spot becomes a point light by zeroing inner, then outer, then setting the kind) | edits |
+  | `Sound` | a sound source: its kind (a built-in generator; a clip and a script's generator are reserved and refused until they exist), the generator (the procedural dawn ambience), flags (enabled, spatial), a seed, a gain, a radius in metres, eight generator parameters and a clip's `BlobRef` (see **Sound** below) | edits |
   | `Hand` | the owning `MemberKey`, side, grip, engaged, mode, strength (8.1) | created by world logic at admission, with its strength; then inputs of its owner only (section 8), which never write the strength |
   | `SimSize` | the simulation size of 3.5 | set at creation; edits |
   | `Protection` | the owning `MemberKey` (7.8) | edits by its owner |
@@ -759,6 +761,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Transform` | yes, never a hand's (a hand carries no tag, 7.9) | moving things is what logic is for; a written pose of a body is a physics effect (9.2a) |
   | `Light` | yes | the demo's lamp; checked like an edit (the cone-angle rule) |
   | `Appearance` | yes | display only |
+  | `Sound` | yes | display only (heard, never read by the step); checked like an edit (its field rules) |
   | `Node` | no | the hierarchy API only; scripts create, destroy and orphan through the runner's commands |
   | `Name` | no | a `BlobRef`, and a script has no way to bring a blob into the world |
   | `Shape`, `Body` | no | pe-replica binds bodies from edits' footprints in M1; a later slice may report them as effects |
@@ -768,6 +771,30 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Protection` | no | rewriting `owner` would be an ownership change through logic (@iter-bench's question) |
   | another script's components or tag | no | a script writes only its own components and the engine ones marked here |
 
+- **Sound** (the home ambience item; registered in every world by the engine registry, so a sounding object can be
+  carried into any world): a source on an object, world state like `Light`, written by edits and scripts, hashed and
+  saved, and never read by the step. Each machine renders it locally from its own copy of the row, on its own
+  playback clock from a random local offset at entry, so no host and no shared now are involved; nothing about it
+  is sent beyond the edits. Its fields:
+  - `kind`: 0, a built-in generator. 1 (a clip in `asset`) and 2 (a script's generator, its payload undesigned) are
+    reserved, and an edit naming them is refused until they exist.
+  - `generator`: 1, the procedural dawn ambience (breeze, distant birds, faint crickets), synthesized in realtime.
+    0 is "none", for the reserved kinds.
+  - `flags`: bit 0 enabled (clear: muted for everyone, the world's mute; a player's own volume is a local setting,
+    not in the row), bit 1 spatial. Every other bit is 0.
+  - `seed`: chooses the generator's variation, never its phase; 0 is the generator's reference output.
+  - `gain`: linear, 0 to 4 (+12 dB); 1 is the generator's calibrated level. Every machine plays what the row says,
+    so the shared rule caps it; a player's own volume is local.
+  - `radius` (m), above 0. An ambient source (spatial clear) is an unpositioned bed at full level while the
+    listener is within `radius` of the object, fading smoothly to silence by 1.5 times it. A spatial source is a
+    point source from the object's position, with `radius` its reference distance.
+  - `params`: eight, the generator's own. The dawn ambience uses three, its breeze, bird and cricket layers' linear
+    gains, each 0 to 4 (1 is the reference mix). Every unused slot is exactly 0. -0 is refused here and in `gain`,
+    so two equal sounds hash equal.
+  - `asset`: a clip's blob, for the reserved clip kind; `BlobRef::NONE` otherwise.
+  An edit outside these is refused `Invalid` naming the field (0 kind, 1 generator, 2 flags, 4 gain, 5 radius,
+  6 params, 7 asset). The source draws nothing in the world (invisible by default); it is found through the
+  inspector, and it can sit on a visible object.
 - **The registry is world state** [I]. Today it is configuration shared by every peer [V `registry.rs:216-218`]. With
   a logic edit in M1 [U, U1], a script that declares components changes the schema at a frame. So:
   - engine components are registered by a line's first branch from the origin, under their reserved ids (2.3);
@@ -992,6 +1019,7 @@ hashed bytes.
   reduces them to base dimensions itself.
 - **The engine's components** carry: `Transform.pos` m; `Shape.density` kg/m^3, `Shape.size` m; `Body.linear_damping`
   and `angular_damping` 1/s; `BodyState.linear` m/s, `angular` rad/s, `sleep_time` s; `Light.range` m, `inner_angle` and `outer_angle` rad;
+  `Sound.radius` m;
   `SimSize.metres` m. Every other engine field has none.
 - **Scripted components** (logic.md) declare units through the same description; pe-logic passes them into
   `FieldDesc`, and the same check applies.
@@ -2233,7 +2261,7 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   @coordinator-opus): the holder's pose wins, the row keeps its value, the runner reports it, and the script runs on,
   since a script can't see holds and a fault would let any player kill it by grabbing. pe-world exports the table of
   engine components a script may name: the
-  manifest name (`pe.Transform`, `pe.Light`, `pe.Appearance`, and the read-only ones), the id and the mark.
+  manifest name (`pe.Transform`, `pe.Light`, `pe.Appearance`, `pe.Sound`, and the read-only ones), the id and the mark.
 - **Physical commands** (G2, G3 of the tower world, v0.1.2; @ticket:primordial-engine/tower-gaps-g2-g3-logic-places-bodies-seat-return;
   @coordinator-opus's rulings after @fable-reviewer, agreed with @world-model and @vdw-physics). A script places
   bodies and makes physical objects only through three commands, never by writing `Body`, `Shape`, `BodyState` or a

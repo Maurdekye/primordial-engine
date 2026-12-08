@@ -13,7 +13,7 @@ use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
 use pe_seams::{Class, FieldPath, Note, Outcome, Reason, SignedEntry, Version};
 use pe_sim::{ComponentId, Node, RowVersion, Transform};
 
-use crate::components::{Folder, Light, Protection, SimSize, ids};
+use crate::components::{Folder, Light, Protection, SimSize, Sound, ids};
 use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
 };
@@ -308,11 +308,17 @@ fn held_rows(c: ComponentId) -> bool {
 
 /// The rules a component's whole row keeps beyond its fields' own (`invalid_field`), whoever writes it: an edit
 /// ([`World::write_row`]) or a member's published per-player value, checked on the row it patches (logic.md 7.4). A
-/// light's angles fit its kind, and a folder's reserved flags stay 0.
+/// light's angles fit its kind, a sound's fields fit its kind and generator, and a folder's reserved flags stay 0.
 pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
     if c == ids::LIGHT {
         let l: Light = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
         if let Some(field) = l.invalid_angle() {
+            return Err(invalid_field(c, field));
+        }
+    }
+    if c == ids::SOUND {
+        let s: Sound = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
+        if let Some(field) = s.invalid_field() {
             return Err(invalid_field(c, field));
         }
     }
