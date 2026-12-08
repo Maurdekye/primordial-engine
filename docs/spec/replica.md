@@ -839,9 +839,13 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     swap's line already holds it ((A) on the held-over item; pe-app's join-wait row in debug re-ran ~4,900 frames from
     frame 6 for 4,096 such entries before it). While a swap stands and the live line is still its line (not rolled back
     below T), a cut below T roots from the copy (C2) when the copy's vector names its heads where it passed the cut's
-    frame, and a cut at or above T roots from T's held state (C1) when that state holds every such entry it includes,
-    with no job; below T nothing is decided while a job runs or waits. If that line then can't root the cut, the job
-    starts as before. `RerunCounts::held_in_swap` counts such cuts, once each as they go final. Effects, hits
+    frame, and a cut at or above T roots from T's held state (C1) when, with no job running or waiting, that state
+    holds every such entry it includes; below T nothing is decided while a job runs or waits. Both only where the
+    records there are the swap's line's: an install since the last ordinary re-base (one with no swap kept) noted
+    records from at or below the lowest such entry. An ordinary re-base gives its span the lacking cut's outcomes, and a
+    later late entry's install notes from that entry up only, so below it they would stay (@fable-reviewer's records
+    gap, a unit row). If that line can't root the cut, or the records aren't its, the job starts as before.
+    `RerunCounts::held_in_swap` counts such cuts, once each as they go final. Effects, hits
     and activation records come only from live steps at or above T, so the swap publishes none below the final frame
     [I: by construction; the swap test asserts it, but its pit has no hits near the swap].
   - **Rung 1:** `Cv`'s held state predates the swap and lacks the late entries, which are stamped below the old floor,
