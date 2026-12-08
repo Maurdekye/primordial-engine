@@ -1,9 +1,10 @@
 //! The players' foxes (render.md 8.5): each player in the view, posed from what is drawn for them this display frame
 //! (their body's feet and velocity, their head, their hands), drawn as the fox in place of their capsule and head
-//! sphere and hand spheres (the user's ruling for v0.1.3: the fox's own hands show where they are). The hand bodies
+//! sphere and hand markers (the user's ruling for v0.1.3: the fox's own hands show where they are). The hand bodies
 //! stay in the simulation, unchanged: only their drawing goes. What a hand holds is its own object and stays drawn.
-//! A player not drawn as the fox keeps their hand spheres: the desktop's own hand, the first-person reach, has no fox
-//! around it. [`Avatars::set_hand_spheres`] keeps them all, as a debug view.
+//! A player not drawn as the fox keeps their hand markers ([`hand_marker`], an avatar fallback: render.md 6): a player
+//! with no body (the ball pit), and the desktop's own hand, the first-person reach, which has no fox around it.
+//! [`Avatars::set_hand_spheres`] keeps them all, as a debug view.
 //!
 //! Display only: nothing here changes what the simulation computes. Each machine poses the foxes from its own view
 //! and its own display clock; there is no shared "now" and nothing to agree on.
@@ -28,6 +29,24 @@ pub enum OwnFox {
     /// Without its head (the camera is in it), its head following this pose: VR, where you see your own body and
     /// arms.
     HeadHidden(WorldPose),
+}
+
+/// The radius of a hand's marker: the reach the hand pushes with (pe-replica's push sphere, 9 cm), so what is seen
+/// is what touches.
+pub const HAND_MARKER_RADIUS: f32 = 0.09;
+
+/// A hand's marker, where no fox covers it: an avatar fallback, as the head sphere is (render.md 8: the ball pit gives
+/// players no body, and the desktop's own hand has no fox). A sphere of the hand's reach, in the player's palette's
+/// mantle colour, so each player's hands read as theirs. The hand's push sphere itself is a collider and draws
+/// nothing (render.md 6).
+pub fn hand_marker(member: &MemberKey) -> (pe_seams::Shape, pe_seams::Appearance) {
+    let fox = AvatarAsset::fox();
+    let mantle = fox.slots.iter().position(|s| s == "Mantle");
+    let palette = palette_of(member, fox.palettes.len() as u32) as usize;
+    let colour = mantle.and_then(|i| fox.palettes.get(palette)?.1.get(i).copied());
+    let head = crate::scene::HEAD_APPEARANCE;
+    let look = pe_seams::Appearance { base_color: colour.unwrap_or(head.base_color), ..head };
+    (pe_seams::Shape::Sphere { radius: HAND_MARKER_RADIUS }, look)
 }
 
 /// The palette for a member: a deterministic choice from their key, until a chooser exists (the same on every
@@ -126,7 +145,7 @@ impl Avatars {
     }
 
     /// Pose every player's fox for this display frame and put it in `scene` (built by [`Scene::displayed`] from
-    /// `view` and `frame`), removing their capsule, head sphere and hand spheres.
+    /// `view` and `frame`), removing their capsule, head sphere and hand markers.
     pub fn apply(&mut self, scene: &mut Scene, view: &FrameView, frame: &DisplayFrame, own: OwnFox) {
         let Some(rig) = &self.rig else { return };
         let fox = AvatarAsset::fox();
@@ -371,8 +390,8 @@ mod tests {
     }
 
     /// Invisible by default (the user's rule; render.md 6): a shape without an `Appearance` (a collider only) draws
-    /// nothing, at the simulated poses or the drawn ones, while a light still lights; a hand without one still draws
-    /// as its grey sphere.
+    /// nothing, at the simulated poses or the drawn ones, while a light still lights; a hand without one draws as its
+    /// avatar's hand marker, not as its push sphere.
     #[test]
     fn a_shape_without_an_appearance_draws_nothing_and_a_hand_still_does() {
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
@@ -406,7 +425,7 @@ mod tests {
             assert!(!drawn.contains(&ObjectId::from_u128(10)), "a light only: not drawn");
             assert_eq!(scene.lights.len(), 1, "but it lights");
             let hand = scene.items.iter().find(|it| it.id == ObjectId::from_u128(11)).expect("a hand still draws");
-            assert_eq!(hand.appearance, crate::scene::DEFAULT_APPEARANCE);
+            assert_eq!((hand.shape, hand.appearance), hand_marker(&other), "as its avatar's hand marker");
             assert!(drawn.contains(&ObjectId::from_u128(5)), "a shape with an appearance draws");
         }
     }
@@ -662,6 +681,53 @@ mod tests {
         let joints = posed.model.iter().zip(&agreed.model);
         let worst = joints.map(|(a, b)| pe_anim::math::len(pe_anim::math::sub(a.t, b.t))).fold(0f32, f32::max);
         assert!(worst < 1e-4, "the pose over its feet moved by up to {worst} m");
+    }
+
+    /// A hand's marker is its avatar's (render.md 8, option A of @coordinator-opus's ruling): the mantle colour of the
+    /// player's palette, never the grey of a shape without a look, at the hand's reach whatever size the view's push
+    /// sphere has. After the fox pass it stays where no fox covers the hand (a player with no body, as in the ball
+    /// pit, and the desktop's own hand) and goes where one does.
+    #[test]
+    fn a_bare_hand_draws_as_its_players_marker_until_a_fox_covers_it() {
+        let fox = AvatarAsset::fox();
+        let mantle = fox.slots.iter().position(|s| s == "Mantle").expect("a Mantle slot");
+        let mut colours = std::collections::BTreeSet::new();
+        for i in 0..64u8 {
+            let m = MemberKey([i; 32]);
+            let (shape, look) = hand_marker(&m);
+            assert_eq!(shape, Shape::Sphere { radius: HAND_MARKER_RADIUS });
+            assert_eq!(look.base_color, fox.palettes[palette_of(&m, 7) as usize].1[mantle]);
+            assert_ne!(look.base_color, crate::scene::DEFAULT_APPEARANCE.base_color);
+            colours.insert(look.base_color.map(f32::to_bits));
+        }
+        assert_eq!(colours.len(), 7, "one colour per palette");
+
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let stranger = MemberKey([3; 32]);
+        let (mut view, mut frame) = world(own, other);
+        let bare = |id: u128, who: MemberKey, hand: Hand, x: f64| ViewObject {
+            hand_of: Some((who, hand)),
+            appearance: None,
+            // The view's push sphere: never what is drawn.
+            ..object(id, at([x, 1.2, -1.0]), Some(Shape::Sphere { radius: 0.3 }))
+        };
+        // The stranger has no body (the ball pit): a hand and a head, no capsule. The other player's left hand is bare.
+        for o in [bare(12, other, Hand::Left, 0.4), bare(13, stranger, Hand::Right, 1.5)] {
+            let pose = WorldPose::of(&o);
+            frame.objects.push(DrawnObject { id: o.id, pose, target: pose, cue: None });
+            view.objects.push(o);
+        }
+        let mut scene = Scene::displayed(&view, &frame);
+        for id in [12, 13] {
+            let it = scene.items.iter().find(|it| it.id == ObjectId::from_u128(id)).expect("drawn before the fox pass");
+            let who = if id == 12 { other } else { stranger };
+            assert_eq!((it.shape, it.appearance), hand_marker(&who), "hand {id}");
+            assert_eq!(it.radius, HAND_MARKER_RADIUS, "hand {id}: the marker's radius, not the push sphere's");
+        }
+        Avatars::default().apply(&mut scene, &view, &frame, OwnFox::Hidden);
+        let drawn = |id: u128| scene.items.iter().chain(&scene.front).any(|it| it.id == ObjectId::from_u128(id));
+        assert!(!drawn(12), "the other player's fox covers their hand");
+        assert!(drawn(13), "no fox for a player with no body: the marker stays");
     }
 
     #[test]

@@ -166,9 +166,9 @@ pub fn joint_items(hand: Hand, joints: &HandJoints, rig: &RigTransform) -> Vec<D
     items
 }
 
-/// Draw each own hand that has tracked joints as its joints, in place of its `OWN_HAND` object's own shape (the
-/// simulation's 9 cm sphere). Only while the own hands are late-latched, since the joints are; a hand without
-/// joints, and every held object, stay as drawn. `scene` is the display layer's (`Scene::displayed`) for `view`.
+/// Draw each own hand that has tracked joints as its joints, in place of its `OWN_HAND` object's drawn item (its
+/// avatar's hand marker, `avatars::hand_marker`). Only while the own hands are late-latched, since the joints are; a
+/// hand without joints, and every held object, stay as drawn. `scene` is the display layer's (`Scene::displayed`) for `view`.
 pub fn draw_tracked_joints(scene: &mut Scene, view: &FrameView, local: &LocalPresentation, rig: &RigTransform) {
     let mut joints = Vec::new();
     scene.front.retain(|item| {

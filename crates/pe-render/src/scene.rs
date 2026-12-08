@@ -31,7 +31,7 @@ const MAX_LIGHTS: usize = 16;
 /// One view's uniform slot, a multiple of every adapter's uniform offset alignment (256).
 const SLOT: u64 = 1536;
 
-/// A plain grey appearance, for tests, examples and the hand spheres (world-model.md 3.2 makes `Appearance` optional).
+/// A plain grey appearance, for tests and examples (world-model.md 3.2 makes `Appearance` optional).
 pub const DEFAULT_APPEARANCE: Appearance =
     Appearance { base_color: [0.7, 0.7, 0.7, 1.0], emissive: [0.0; 3], roughness: 0.6, metalness: 0.0, material: None };
 
@@ -170,12 +170,23 @@ fn head_item(pose: WorldPose) -> DrawItem {
     }
 }
 
-/// The appearance an object is drawn with, or `None` if it isn't drawn: invisible by default (the user's rule
-/// "all things that do not directly render should be invisible by default"; render.md 6). A shape without an
-/// `Appearance` is a collider only (a trigger, a shape made by a script or the API), and draws nothing. A hand still
-/// draws as the grey sphere it pushes with: its own rule follows separately.
-fn drawn_appearance(o: &pe_seams::ViewObject) -> Option<Appearance> {
-    o.appearance.or_else(|| o.hand_of.map(|_| DEFAULT_APPEARANCE))
+/// What an object is drawn as, or `None` if it isn't drawn: invisible by default (the user's rule "all things that
+/// do not directly render should be invisible by default"; render.md 6). A shape draws only with an `Appearance`: a
+/// shape without one is a collider only (a trigger, a shape made by a script or the API, a hand's push sphere) and
+/// draws nothing. A hand without a look of its own is part of its player's avatar instead, and draws as the avatar's
+/// hand marker ([`crate::avatars::hand_marker`]) wherever no fox covers it (the fox removes it).
+/// With the shape and look, the drawn radius (the bounding sphere's, scaled): the view's for a shape drawn as
+/// itself, the marker's own for a hand, whatever the view gives (a bare hand with no shape has radius 0).
+fn drawn_look(o: &pe_seams::ViewObject) -> Option<(Shape, Appearance, f32)> {
+    match (o.shape, o.appearance, o.hand_of) {
+        (Some(shape), Some(appearance), _) => Some((shape, appearance, o.radius)),
+        (_, None, Some((member, _))) => {
+            let (shape, look) = crate::avatars::hand_marker(&member);
+            let largest = o.scale.into_iter().fold(0f32, |a, b| a.max(b.abs()));
+            Some((shape, look, crate::avatars::HAND_MARKER_RADIUS * largest))
+        }
+        _ => None,
+    }
 }
 
 /// The local player's own body: never drawn, in VR or on the desktop, since the camera is in it (first person;
@@ -209,14 +220,14 @@ impl Scene {
             if let Some(l) = o.light {
                 s.lights.push(LightItem { pose, light: l });
             }
-            if let (Some(shape), Some(appearance)) = (o.shape, drawn_appearance(o)) {
+            if let Some((shape, appearance, radius)) = drawn_look(o) {
                 s.items.push(DrawItem {
                     id: o.id,
                     pose,
                     scale: o.scale,
                     shape,
                     appearance,
-                    radius: o.radius,
+                    radius,
                     outline: None,
                     ghost: None,
                 });
@@ -236,14 +247,14 @@ impl Scene {
             if let Some(l) = o.light {
                 s.lights.push(LightItem { pose: d.pose, light: l });
             }
-            let (Some(shape), Some(appearance)) = (o.shape, drawn_appearance(o)) else { continue };
+            let Some((shape, appearance, radius)) = drawn_look(o) else { continue };
             let item = DrawItem {
                 id: o.id,
                 pose: d.pose,
                 scale: o.scale,
                 shape,
                 appearance,
-                radius: o.radius,
+                radius,
                 outline: d.cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
                 ghost: d.cue.filter(|c| c.ghost_alpha > 0.0).map(|c| (c.ghost, c.ghost_alpha)),
             };

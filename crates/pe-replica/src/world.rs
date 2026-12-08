@@ -280,9 +280,10 @@ impl std::fmt::Display for ShapeReason {
     }
 }
 
-/// A hand's radius in metres: the sphere a hand without a `Shape` of its own is drawn as (S5), and the body it will
-/// push with once the replica steps hand inputs. pe-session's `HAND_R` (archive/crates/pe-session/src/session/
-/// sim.rs:29), until avatars give hands a look of their own.
+/// A hand's radius in metres: the sphere a hand without a `Shape` of its own carries in the view (S5; a collider,
+/// which pe-render doesn't draw: it draws the avatar's hand marker of the same reach, render.md 6), and the body it
+/// will push with once the replica steps hand inputs. pe-session's `HAND_R` (archive/crates/pe-session/src/session/
+/// sim.rs:29).
 pub const HAND_RADIUS: f32 = 0.09;
 
 /// A hand's row (world-model.md 8): what its owner's newest input set.
