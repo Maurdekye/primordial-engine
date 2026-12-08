@@ -21,8 +21,11 @@
 //!   lines, Leave · Quit, Settings, Sessions, My Domain and People, with the mic switch and Close at the ends of its
 //!   diameter. The chosen section's page stands on the gnomon. Sessions opens first. Grabbing the gnomon's tip moves
 //!   the dash, and it keeps that place relative to the player from then on. The spawn panel's test objects are on
-//!   the My Domain page (the user renamed Inventory; @domain-eng owns what it holds). People and Settings say what they will hold, and the mic switch says voice isn't built yet
-//!   [P: the placeholders' wording].
+//!   the My Domain page (the user renamed Inventory; @domain-eng owns what it holds).
+//! - **Voice on the dash** (slice 2; the local settings store, crate::settings, agreed with @voice-eng): the mic
+//!   switch turns `voice.mic` on and off and says which it is; People lists the other players with Quieter, Louder and
+//!   Mute (crate::people_page); Settings has the voice volume. Without voice in the build, the switch and the page say
+//!   so [P: the wording].
 
 use glam::DVec3;
 use pe_render::gnomon::{Arrangement, DialSpec, Glyph, Gnomon, Grip, Node, PageHit, Part, Place};
@@ -173,6 +176,11 @@ pub trait MenuHost: Send {
     }
     /// Change it (an admin's edit, crate::address::AccessEdit).
     fn set_visibility(&mut self, _v: pe_world::components::Visibility) {}
+    /// The local settings store (crate::settings), while voice runs: the mic switch, People and the voice volume
+    /// read and write it. `None`: voice isn't in this build or didn't start.
+    fn settings(&self) -> Option<crate::settings::Settings> {
+        None
+    }
 }
 
 /// Button ids.
@@ -192,6 +200,9 @@ pub mod id {
     pub const GROUPS: u32 = 12;
     /// Settings: the debug markers on or off (pe_render::markers).
     pub const MARKERS: u32 = 13;
+    /// Settings: the voice volume (`voice.volume`) down and up a step.
+    pub const VOICE_DOWN: u32 = 14;
+    pub const VOICE_UP: u32 = 15;
     /// The spawn panel's (S4): one per template, in `spawn::Kind::ALL`'s order, then Clear.
     pub const SPAWN: u32 = 20;
     pub const CLEAR: u32 = 31;
@@ -239,10 +250,16 @@ pub struct Menu {
     sessions_page: crate::sessions_page::SessionsPage,
     /// The last frame came from the window, which has a keyboard (VR has none): the address box can take it.
     keyboard: bool,
+    /// The People page (crate::people_page).
+    people_page: crate::people_page::PeoplePage,
+    /// The other players whose bodies the shown frame holds, for People.
+    others: Vec<pe_seams::MemberKey>,
 }
 
 /// The wrist button's size against a main panel's (about 12 cm wide).
 const WRIST_SCALE: f64 = 0.35;
+/// A press of Voices quieter or louder, in percent.
+const VOICE_STEP: i64 = 10;
 /// A held tip moves only when its ray's point is this far from it, in metres at scale 1.
 const DRAG_DEADBAND_M: f64 = 0.002;
 /// A ray that meets nothing is drawn this long (metres at a rig scale of 1).
@@ -292,6 +309,8 @@ fn button_name(b: u32) -> String {
         id::LAG => "Lag readout".into(),
         id::GROUPS => "Physics groups".into(),
         id::MARKERS => "Debug markers".into(),
+        id::VOICE_DOWN => "Voices quieter".into(),
+        id::VOICE_UP => "Voices louder".into(),
         b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
             format!("section {}", Section::ALL[(b - id::SECTION) as usize].name())
         }
@@ -324,6 +343,8 @@ impl Menu {
             my_domain: Default::default(),
             sessions_page: Default::default(),
             keyboard: false,
+            people_page: Default::default(),
+            others: Vec::new(),
         }
     }
 
@@ -379,6 +400,10 @@ impl Menu {
                     keyboard: self.keyboard,
                 };
                 Some(self.sessions_page.view(&ctx))
+            }
+            Section::People => {
+                let settings = self.host.settings();
+                Some(self.people_page.view(&self.others, settings.as_ref()))
             }
             Section::MyDomain => {
                 let p = self.host.my_domain()?;
@@ -493,16 +518,22 @@ impl Menu {
                 buttons: Vec::new(),
                 lines: vec!["Your contacts will be here:".into(), "friends, requests, confidants, blocked".into()],
             },
-            Section::Settings => PanelSpec {
-                left: false,
-                title: None,
-                buttons: vec![
+            Section::Settings => {
+                let mut buttons = Vec::new();
+                let mut lines = Vec::new();
+                if let Some(v) = self.host.settings().and_then(|s| s.get_int("voice.volume")) {
+                    buttons.push(Button { id: id::VOICE_DOWN, label: "Voices quieter".into(), enabled: v > 0 });
+                    buttons.push(Button { id: id::VOICE_UP, label: "Voices louder".into(), enabled: v < 200 });
+                    lines.push(format!("Voice volume: {v}%"));
+                }
+                buttons.extend([
                     Button::new(id::LAG, lag_label()),
                     Button::new(id::GROUPS, groups_label()),
                     Button::new(id::MARKERS, markers_label()),
-                ],
-                lines: vec!["Settings will be here: volume, voice,".into(), "comfort, controls, graphics".into()],
-            },
+                ]);
+                lines.push("Settings will be here: comfort, controls, graphics".into());
+                PanelSpec { left: false, title: None, buttons, lines }
+            }
         };
         spec.title = Some(s.name().into());
         self.confirming(&mut spec.buttons, now_unix);
@@ -525,6 +556,11 @@ impl Menu {
         }
     }
 
+    /// Whether the world mic is open: the store's `voice.mic`, off without voice.
+    fn mic_on(&self) -> bool {
+        self.host.settings().and_then(|s| s.get_bool("voice.mic")).unwrap_or(false)
+    }
+
     /// The dial now.
     pub fn dial(&self) -> DialSpec {
         let places = [150.0, 120.0, 90.0, 60.0, 30.0];
@@ -533,7 +569,8 @@ impl Menu {
             .zip(places)
             .map(|(s, t)| Node { id: s.node(), label: s.name().into(), glyph: s.glyph(), place: Place::Hour(t) })
             .collect();
-        nodes.push(Node { id: id::MIC, label: "Mic off".into(), glyph: Glyph::MicOff, place: Place::Left });
+        let (label, glyph) = if self.mic_on() { ("Mic on", Glyph::Mic) } else { ("Mic off", Glyph::MicOff) };
+        nodes.push(Node { id: id::MIC, label: label.into(), glyph, place: Place::Left });
         nodes.push(Node { id: id::CLOSE, label: "Close".into(), glyph: Glyph::Close, place: Place::Right });
         DialSpec { nodes, selected: Some(self.section.node()) }
     }
@@ -627,6 +664,13 @@ impl Menu {
         }
         // A press of anything else lets go of the keyboard.
         self.sessions_page.unfocus();
+        if crate::people_page::owns(b) {
+            let settings = self.host.settings();
+            if let Some(said) = self.people_page.press(b, settings.as_ref()) {
+                self.host.log(&format!("menu: people: {said}"));
+            }
+            return;
+        }
         if self.section == Section::MyDomain
             && self.dash.as_ref().is_some_and(Gnomon::has_custom)
             && crate::mydomain::bid::is_mine(b)
@@ -690,13 +734,33 @@ impl Menu {
                 self.toggle();
                 None
             }
-            id::MIC => Some("Voice chat isn't built yet: this switch will mute you".into()),
+            id::MIC => Some(match self.host.settings() {
+                Some(s) => {
+                    let on = !self.mic_on();
+                    match s.set("voice.mic", crate::settings::SettingValue::Bool(on)) {
+                        Ok(()) if on => "Mic on: players near you hear you".into(),
+                        Ok(()) => "Mic off: no one hears you".into(),
+                        Err(e) => format!("Couldn't switch the mic: {e}"),
+                    }
+                }
+                None => "Voice chat isn't in this build".into(),
+            }),
+            id::VOICE_DOWN | id::VOICE_UP => self.host.settings().map(|s| {
+                let now = s.get_int("voice.volume").unwrap_or(100);
+                let step = if b == id::VOICE_UP { VOICE_STEP } else { -VOICE_STEP };
+                let v = (now + step).clamp(0, 200);
+                match s.set("voice.volume", crate::settings::SettingValue::Int(v)) {
+                    Ok(()) => format!("Voice volume {v}%"),
+                    Err(e) => format!("Couldn't change it: {e}"),
+                }
+            }),
             id::LAG => Some(crate::lag::set_shown(!crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed))),
             id::GROUPS => Some(pe_render::groups::toggle()),
             id::MARKERS => Some(pe_render::markers::toggle()),
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
                 self.message = None;
+                self.people_page.clear();
                 None
             }
             _ => None,
@@ -774,6 +838,13 @@ impl Ui for Menu {
         self.keyboard = input.keyboard;
         let head = input.head;
         let scale = input.scale;
+        // The other players for People: those whose bodies the shown frame holds, in key order. Kept when a frame has
+        // no view, so the list doesn't flicker.
+        if let Some(view) = &input.view {
+            self.others = view.heads.iter().filter(|h| !h.own).map(|h| h.member).collect();
+            self.others.sort();
+            self.others.dedup();
+        }
         // The dash while open: placed where the player last put it, relative to their head, or by default in front.
         // The window draws no rays: it gets the flat arrangement.
         if self.open {
@@ -1017,17 +1088,25 @@ pub struct AppHost {
     notes: Option<crate::leave::LinkNotes>,
     /// The server browser (M2 F1), for the Sessions page.
     browser: Option<std::sync::Arc<crate::browse::Browser>>,
+    /// The local settings store while voice runs (crate::settings).
+    settings: Option<crate::settings::Settings>,
 }
 
 impl AppHost {
     pub fn new(dir: std::path::PathBuf, quit: std::sync::Arc<crate::console::Quit>) -> AppHost {
-        AppHost { dir, quit, sessions: None, notes: None, browser: None }
+        AppHost { dir, quit, sessions: None, notes: None, browser: None, settings: None }
     }
 
     /// Show the simulation's note about members' links: the same `notes` as [`crate::sim::Sim::with_link_notes`].
     /// The Sessions page lists favourites and the LAN's domains through `browser` (M2 F1).
     pub fn with_browser(mut self, browser: std::sync::Arc<crate::browse::Browser>) -> AppHost {
         self.browser = Some(browser);
+        self
+    }
+
+    /// The mic switch, People and the voice volume use `settings`, the store voice reads (crate::settings).
+    pub fn with_settings(mut self, settings: crate::settings::Settings) -> AppHost {
+        self.settings = Some(settings);
         self
     }
 
@@ -1095,6 +1174,10 @@ impl MenuHost for AppHost {
 
     fn browser(&self) -> Option<std::sync::Arc<crate::browse::Browser>> {
         self.browser.clone()
+    }
+
+    fn settings(&self) -> Option<crate::settings::Settings> {
+        self.settings.clone()
     }
 
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
@@ -1584,6 +1667,83 @@ mod tests {
         }
     }
 
+    /// A host with voice: `FakeHost` with a settings store (crate::settings).
+    struct Voiced {
+        inner: FakeHost,
+        settings: crate::settings::Settings,
+    }
+
+    impl MenuHost for Voiced {
+        fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
+            self.inner.paste_in(prefix)
+        }
+        fn relaunch(&mut self, r: Relaunch) {
+            self.inner.relaunch(r)
+        }
+        fn quit(&mut self) {
+            self.inner.quit()
+        }
+        fn log(&mut self, line: &str) {
+            self.inner.log(line)
+        }
+        fn unix_now(&self) -> u64 {
+            self.inner.unix_now()
+        }
+        fn settings(&self) -> Option<crate::settings::Settings> {
+            Some(self.settings.clone())
+        }
+    }
+
+    /// With voice, the mic switch turns `voice.mic` off and on and the dial says which; Settings' voice buttons step
+    /// `voice.volume`; People lists the other players and its presses reach their keys in the same store.
+    #[test]
+    fn the_dash_s_voice_controls_write_the_local_settings_store() {
+        let log = Log::default();
+        let settings = crate::settings::Settings::in_memory();
+        let inner = FakeHost {
+            log: log.clone(),
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
+        let mut m = Menu::new(Role::Opener, Box::new(Voiced { inner, settings: settings.clone() }));
+        let mic =
+            |m: &Menu| m.dial().nodes.iter().find(|n| n.id == id::MIC).map(|n| (n.label.clone(), n.glyph)).unwrap();
+        assert_eq!(mic(&m), ("Mic on".into(), Glyph::Mic), "the world mic is open by default (Q14)");
+        m.press(id::MIC);
+        assert_eq!(settings.get_bool("voice.mic"), Some(false));
+        assert_eq!(mic(&m), ("Mic off".into(), Glyph::MicOff));
+        assert_eq!(m.message.as_deref(), Some("Mic off: no one hears you"));
+        m.press(id::MIC);
+        assert_eq!(settings.get_bool("voice.mic"), Some(true));
+
+        m.press(Section::Settings.node());
+        let spec = m.page(1_000);
+        assert_eq!(spec.buttons[0].label, "Voices quieter");
+        assert!(spec.lines.iter().any(|l| l == "Voice volume: 100%"), "{:?}", spec.lines);
+        m.press(id::VOICE_UP);
+        assert_eq!(settings.get_int("voice.volume"), Some(110));
+        m.press(id::VOICE_DOWN);
+        m.press(id::VOICE_DOWN);
+        assert_eq!(settings.get_int("voice.volume"), Some(90));
+
+        let other = pe_seams::MemberKey([7; 32]);
+        m.others = vec![other];
+        m.press(Section::People.node());
+        assert!(m.sync_custom(1_000).is_some(), "People draws its own page");
+        let spec = m.people_page.spec(&m.others, Some(&settings));
+        let mute = spec.sections[0].rows[0].buttons[2].id;
+        m.press(mute);
+        assert_eq!(crate::people_page::player(&settings, &other), (100, true));
+        assert!(
+            logged(&log).iter().any(|l| l == "menu: people: Player 07070707 muted, for you only"),
+            "{:?}",
+            logged(&log)
+        );
+    }
+
     /// A menu in-game: the manager's view says it is in its own session, whose invite is `pe1:mine`.
     fn in_game(paste: Result<String, String>) -> (Menu, Log, Arc<Mutex<crate::session::View>>) {
         let log = Log::default();
@@ -1920,9 +2080,9 @@ mod tests {
         // Another section takes the question back.
         m.frame(&input(node(&m, Section::People.node()), 1, false, false));
         assert!(m.confirm.is_none());
-        // The mic switch says voice isn't built yet, on the open page.
+        // Without voice, the mic switch says so, on the open page.
         m.frame(&input(node(&m, id::MIC), 1, false, false));
-        assert!(m.page(1_000).lines.last().unwrap().contains("Voice chat isn't built yet"));
+        assert!(m.page(1_000).lines.last().unwrap().contains("Voice chat isn't in this build"));
         // Close, at the diameter's right end.
         m.frame(&input(node(&m, id::CLOSE), 1, false, false));
         assert!(!m.is_open());

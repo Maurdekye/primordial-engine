@@ -95,6 +95,8 @@ struct MenuSeed {
     /// listed on the LAN.
     data_dir: std::path::PathBuf,
     me: pe_seams::MemberKey,
+    /// The local settings store while voice runs: the dash's mic switch, People and voice volume write it.
+    settings: Option<pe_app::settings::Settings>,
 }
 
 impl MenuSeed {
@@ -102,6 +104,10 @@ impl MenuSeed {
         let host = pe_app::menu::AppHost::new(self.files, console.clone())
             .with_sessions(self.asker)
             .with_link_notes(self.link_notes);
+        let host = match self.settings {
+            Some(s) => host.with_settings(s),
+            None => host,
+        };
         let host = match pe_app::browse::Browser::start(self.data_dir, Some(self.me)) {
             Ok(b) => host.with_browser(Arc::new(b)),
             Err(e) => {
@@ -594,8 +600,8 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The player's local settings (pe_app::settings). Voice is their only reader so far, so they load only where voice
-/// runs; a store that doesn't load leaves this run on the defaults.
+/// The player's local settings (pe_app::settings). Voice and the dash's voice controls are their only users so far,
+/// so they load only where voice runs; a store that doesn't load leaves this run on the defaults.
 #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn load_settings() -> pe_app::settings::Settings {
     match pe_app::settings::default_settings_path().and_then(|p| pe_app::settings::Settings::load(&p)) {
@@ -722,7 +728,14 @@ fn main() {
     // run, a world alone included, since the console's `new` and `join` can start a shared session later: each
     // networked session hands it that session's voice end (session.rs), and the mic is open only while one does.
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let voice = audio_trial.as_mut().and_then(|trial| steam_audio::voice::start(trial, load_settings()));
+    let settings = load_settings();
+    #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let voice = audio_trial.as_mut().and_then(|trial| steam_audio::voice::start(trial, settings.clone()));
+    // The dash's voice controls write the store voice reads, only while voice runs.
+    #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let voice_settings = voice.as_ref().map(|_| settings);
+    #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    let voice_settings: Option<pe_app::settings::Settings> = None;
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let voice_attach = voice.as_ref().map(steam_audio::voice::Voice::attacher);
     #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
@@ -868,6 +881,7 @@ fn main() {
         link_notes: link_notes.clone(),
         data_dir: identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
+        settings: voice_settings.clone(),
     });
 
     // The quit (app.md 4), run once: by the main thread at the end of the run, or by the console's request. The
