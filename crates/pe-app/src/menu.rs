@@ -237,6 +237,8 @@ pub struct Menu {
     my_domain: crate::mydomain::Screen,
     /// The Sessions page with the server browser (M2 F2, crate::sessions_page).
     sessions_page: crate::sessions_page::SessionsPage,
+    /// The last frame came from the window, which has a keyboard (VR has none): the address box can take it.
+    keyboard: bool,
 }
 
 /// The wrist button's size against a main panel's (about 12 cm wide).
@@ -321,6 +323,7 @@ impl Menu {
             latch: [None; 3],
             my_domain: Default::default(),
             sessions_page: Default::default(),
+            keyboard: false,
         }
     }
 
@@ -373,6 +376,7 @@ impl Menu {
                     session_buttons: plain.buttons,
                     session_lines: plain.lines,
                     now_unix,
+                    keyboard: self.keyboard,
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -388,11 +392,32 @@ impl Menu {
 
     /// A press of one of the Sessions page's own buttons (crate::sessions_page).
     fn press_sessions(&mut self, b: u32) {
-        use crate::sessions_page::Action;
         let now = self.host.unix_now();
         self.host.log(&format!("menu: sessions page {b:#x}"));
         self.host.dismiss();
-        let Some(action) = self.sessions_page.press(b, now) else { return };
+        if let Some(action) = self.sessions_page.press(b, now) {
+            self.sessions_action(action);
+        }
+    }
+
+    /// Whether the Sessions page with the server browser is what the open dash shows.
+    fn sessions_shown(&self) -> bool {
+        self.open && self.section == Section::Sessions && self.host.browser().is_some()
+    }
+
+    /// Keys typed on the window while the Sessions page's address box has the keyboard (crate::sessions_page).
+    fn type_sessions(&mut self, keys: &[pe_render::menu::Typed]) {
+        let now = self.host.unix_now();
+        let busy = self.leaving || self.host.sessions().is_some_and(|v| v.step.is_some());
+        if let Some(action) = self.sessions_page.type_keys(keys, busy, now) {
+            self.host.log("menu: sessions page typed");
+            self.sessions_action(action);
+        }
+    }
+
+    /// What a press on the Sessions page asked for.
+    fn sessions_action(&mut self, action: crate::sessions_page::Action) {
+        use crate::sessions_page::Action;
         let browser = self.host.browser();
         let said = match action {
             Action::Join(addr, pinned) => {
@@ -600,6 +625,8 @@ impl Menu {
         if crate::sessions_page::owns(b) {
             return self.press_sessions(b);
         }
+        // A press of anything else lets go of the keyboard.
+        self.sessions_page.unfocus();
         if self.section == Section::MyDomain
             && self.dash.as_ref().is_some_and(Gnomon::has_custom)
             && crate::mydomain::bid::is_mine(b)
@@ -744,6 +771,7 @@ impl Ui for Menu {
         }
         let now = self.host.unix_now();
         let mut out = UiOutput::default();
+        self.keyboard = input.keyboard;
         let head = input.head;
         let scale = input.scale;
         // The dash while open: placed where the player last put it, relative to their head, or by default in front.
@@ -926,9 +954,19 @@ impl Ui for Menu {
                 self.latch[p] = None;
             }
         }
+        // A click that met no button lets go of the keyboard; a button's press decides for itself (Self::press).
+        if presses.is_empty() && input.rays.iter().any(|r| r.clicks > 0) {
+            self.sessions_page.unfocus();
+        }
         for b in presses {
             self.press(b);
         }
+        if !self.sessions_shown() {
+            self.sessions_page.unfocus();
+        } else if !input.typed.is_empty() {
+            self.type_sessions(&input.typed);
+        }
+        out.text = self.keyboard && self.sessions_shown() && self.sessions_page.focused();
         if self.section == Section::MyDomain {
             for uv in points {
                 self.my_domain_hit(PageHit::Point(uv));
@@ -1419,6 +1457,7 @@ mod tests {
                 session_buttons: plain.buttons,
                 session_lines: plain.lines,
                 now_unix: now,
+                keyboard: true,
             };
             menu.sessions_page.view(&ctx)
         };
@@ -1823,6 +1862,8 @@ mod tests {
             draw_rays: true,
             view: None,
             turns: 0,
+            typed: Vec::new(),
+            keyboard: false,
         }
     }
 

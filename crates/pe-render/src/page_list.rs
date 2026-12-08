@@ -63,6 +63,11 @@ pub struct Field {
     pub text: String,
     pub placeholder: String,
     pub buttons: Vec<Button>,
+    /// The text box's own id: a press on the box comes back as this button (the window's keyboard types into it).
+    /// `None`: the box is no button.
+    pub id: Option<u32>,
+    /// The box has the keyboard: drawn with a caret after the text and a brighter outline.
+    pub focused: bool,
 }
 
 /// What the page shows, top to bottom.
@@ -217,9 +222,13 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
         c.text_left(*head, &f.label, SMALL_PX, GOLD);
         c.fill(*field, INK, 0.95);
         let e = [field[0] as f32 + 0.5, field[1] as f32 + 0.5, field[2] as f32 - 0.5, field[3] as f32 - 0.5];
-        c.outline(e, 1.2, GOLD, 0.6);
-        let (shown, colour) = if f.text.is_empty() { (f.placeholder.as_str(), DIM) } else { (f.text.as_str(), CHALK) };
-        c.text_left(*field, shown, TEXT_PX * 0.9, colour);
+        c.outline(e, if f.focused { 2.0 } else { 1.2 }, GOLD, if f.focused { 1.0 } else { 0.6 });
+        let (shown, colour) = match (f.focused, f.text.is_empty()) {
+            (true, _) => (format!("{}|", f.text), CHALK),
+            (false, true) => (f.placeholder.clone(), DIM),
+            (false, false) => (f.text.clone(), CHALK),
+        };
+        c.text_left(*field, &shown, TEXT_PX * 0.9, colour);
         for (b, (id, br)) in f.buttons.iter().zip(bs) {
             button(&mut c, *br, &b.label, enabled_of(&f.buttons, *id), glow(*id), SMALL_PX);
         }
@@ -249,11 +258,14 @@ fn button_at(spec: &ListSpec, l: &Layout, x: f64, y: f64) -> Option<u32> {
             }
         }
     }
-    if let (Some(f), Some((_, _, bs))) = (&spec.field, &l.field) {
+    if let (Some(f), Some((_, field, bs))) = (&spec.field, &l.field) {
         for (b, (id, r)) in f.buttons.iter().zip(bs) {
             if b.enabled && inside(r, x, y) {
                 return Some(*id);
             }
+        }
+        if let Some(id) = f.id.filter(|_| inside(field, x, y)) {
+            return Some(id);
         }
     }
     l.keys.iter().find(|(_, r)| inside(r, x, y)).map(|(id, _)| *id)
@@ -445,6 +457,7 @@ mod tests {
                 text: "192.168.".into(),
                 placeholder: "192.168.1.20".into(),
                 buttons: vec![Button::new(3, "Join"), Button::new(4, "Save")],
+                ..Default::default()
             }),
             keypad: true,
             lines: vec!["Joining…".into()],
@@ -466,7 +479,15 @@ mod tests {
         let (_, field, bs) = p.layout.field.clone().unwrap();
         assert_eq!(p.hit(centre(&p, bs[0].1)), Some(PageHit::Button(3)));
         assert_eq!(p.hit(centre(&p, bs[1].1)), Some(PageHit::Button(4)));
-        assert_eq!(p.hit(centre(&p, field)), None, "the text box itself is no button");
+        assert_eq!(p.hit(centre(&p, field)), None, "a text box with no id is no button");
+        let mut typed = spec();
+        typed.field.as_mut().unwrap().id = Some(5);
+        let q = ListPage::new(typed, 1.0);
+        assert_eq!(
+            q.hit(centre(&q, field)),
+            Some(PageHit::Button(5)),
+            "a press on a box with an id takes the keyboard"
+        );
         for (i, (id, r)) in p.layout.keys.iter().enumerate() {
             assert_eq!((*id, p.hit(centre(&p, *r))), (KEY_BASE + i as u32, Some(PageHit::Button(KEY_BASE + i as u32))));
         }

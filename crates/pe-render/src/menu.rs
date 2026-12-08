@@ -436,6 +436,24 @@ pub struct UiInput {
     /// The window's page turns since the last frame (the R key), for the held Index; in VR the holding hand's trigger
     /// turns its page instead, so this is 0.
     pub turns: u32,
+    /// The keys typed since the last frame while the UI took the keyboard ([`UiOutput::text`]), in order. Only the
+    /// window has a keyboard: empty in VR.
+    pub typed: Vec<Typed>,
+    /// The input has a keyboard (the window; VR has none): a text field may take it ([`UiOutput::text`]).
+    pub keyboard: bool,
+}
+
+/// A key typed into a text field that has the keyboard (the window's; VR has none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// A printable character, as the keyboard layout gives it.
+    Char(char),
+    Backspace,
+    Enter,
+    /// The field lets go of the keyboard.
+    Escape,
+    /// Ctrl+V: paste.
+    Paste,
 }
 
 /// What a UI gives back: its overlays, drawn after the notices, and which pointers' presses it took (the window then
@@ -444,6 +462,9 @@ pub struct UiInput {
 pub struct UiOutput {
     pub overlays: Vec<Overlay>,
     pub took: [bool; 3],
+    /// A text field has the keyboard: from the next frame the window sends its keys as [`UiInput::typed`] instead of
+    /// its controls (no walking, flying or shortcuts while the player types; Tab still toggles the menu).
+    pub text: bool,
 }
 
 /// A caller's UI over the menus: pe-app's.

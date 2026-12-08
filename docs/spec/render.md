@@ -754,7 +754,11 @@ the buttons do and where the panels sit (app.md 4.1).
   scale, every pointer's ray with its held select and clicks since the last frame, a toggle, the left wrist's pose
   while tracked, and whether to draw rays) and returns its overlays and which pointers' presses it took. pe-app's VR
   sink fills the rays from `FrameRequest::pointers` (xr.md 5.7); the window from the mouse (pointer 2, its ray not
-  drawn), with Tab as the toggle. A press the UI takes isn't also a grab (section 9). Whether a press is the UI's is
+  drawn), with Tab as the toggle. A press the UI takes isn't also a grab (section 9). The window's keyboard goes to the
+  UI only while the UI asks for it (`UiOutput::text`, a text field that has it, from the next frame on): its presses
+  then come as `UiInput::typed` (the layout's characters, Backspace, Enter, Escape and Ctrl+V as paste) and the window's
+  controls let go and stay idle, Tab still toggling the menu. VR has no keyboard (`UiInput::keyboard` is
+  false): `typed` stays empty. Whether a press is the UI's is
   decided when it begins, on a panel or not, and kept until its release, so a held grab can sweep across a panel. Everything here runs per drawn
   frame from the frame's own poses, never from the simulation's step (the user's ruling).
 

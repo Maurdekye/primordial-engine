@@ -388,6 +388,8 @@ fn ui_input(
         draw_rays: true,
         view: Some(view.clone()),
         turns: 0,
+        typed: Vec::new(),
+        keyboard: false,
     }
 }
 

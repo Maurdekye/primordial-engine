@@ -278,6 +278,8 @@ mod tests {
             draw_rays,
             view: None,
             turns: 0,
+            typed: Vec::new(),
+            keyboard: !draw_rays,
         }
     }
 

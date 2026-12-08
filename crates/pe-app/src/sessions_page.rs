@@ -1,7 +1,8 @@
 //! The Gnomon's Sessions page (M2 F2, app.md 4.4): this domain and who may join it, the players you've been with
-//! (wherever each is now, [`crate::recent`]), Favourites and the LAN's domains with their live status, and Join by address from what is pasted (the user removed the keypad, 2026-11-29: "we
-//! will build an in game keyboard eventually"). Drawn by pe-render's `page_list` (a `PageView`), fed from
-//! [`crate::browse`]; joins go to the session manager as `Want::JoinAddress`.
+//! (wherever each is now, [`crate::recent`]), Favourites and the LAN's domains with their live status, and Join by
+//! address from what is typed on the window's keyboard or pasted (the user removed the keypad, 2026-11-29: "we will
+//! build an in game keyboard eventually"; VR has only Paste until then). Drawn by pe-render's `page_list` (a
+//! `PageView`), fed from [`crate::browse`]; joins go to the session manager as `Want::JoinAddress`.
 //!
 //! - **Ids** are [`BASE`] and up; the menu hands every press of
 //!   one to [`SessionsPage::press`]. A row's buttons carry a **slot** that names its domain (its list and address) for
@@ -12,13 +13,16 @@
 //!   and only a second press of the same button within 10 s joins.
 //! - **A favourite whose key changed** shows it, and its Join reads "Join anyway": the second press takes the new key
 //!   and joins.
+//! - **Typing** (the window only): a press on the address box gives it the keyboard ([`SessionsPage::type_keys`]):
+//!   the window then types into it instead of walking. Enter is the Join button (it asks first, so two Enters join),
+//!   Ctrl+V is Paste, and Escape, a press anywhere off the field and its buttons, or the page closing let go.
 //! - **The image** is redrawn only when the spec changes (pe-render's cache): the listing's `version`, the typed text, a
 //!   message, a hover.
 
 use std::sync::{Arc, Mutex};
 
 use pe_render::gnomon::{PageHit, PageView};
-use pe_render::menu::Button;
+use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 use pe_world::components::Visibility;
@@ -32,6 +36,8 @@ const ADD: u32 = BASE + 10;
 const JOIN_TYPED: u32 = BASE + 11;
 const CLEAR_TYPED: u32 = BASE + 12;
 const PASTE: u32 = BASE + 13;
+/// The address box itself: a press gives it the keyboard.
+const FIELD: u32 = BASE + 14;
 const FAV_JOIN: u32 = BASE + 0x100;
 const FAV_FORGET: u32 = BASE + 0x200;
 const LAN_JOIN: u32 = BASE + 0x300;
@@ -43,7 +49,7 @@ const LAST: u32 = BASE + 0x700;
 pub const MAX_ROWS: usize = 6;
 /// The slots a page hands out before it starts over (each list's ids span this many).
 const SLOTS: u32 = 0x100;
-/// The longest address pasted.
+/// The longest address typed or pasted.
 pub const MAX_TYPED: usize = 64;
 
 /// What the page reads each frame besides its own state.
@@ -59,6 +65,8 @@ pub struct Ctx<'a> {
     pub session_buttons: Vec<Button>,
     pub session_lines: Vec<String>,
     pub now_unix: u64,
+    /// The page is drawn in the window, which has a keyboard: the address box can take it.
+    pub keyboard: bool,
 }
 
 /// What a press asks the menu to do.
@@ -81,6 +89,8 @@ pub enum Action {
 pub struct SessionsPage {
     shared: Arc<Mutex<ListPage>>,
     typed: String,
+    /// The address box has the keyboard (the window's).
+    focused: bool,
     message: Option<String>,
     /// A Join pressed once, and until when its second press joins.
     confirm: Option<(u32, u64)>,
@@ -112,6 +122,7 @@ impl Default for SessionsPage {
         SessionsPage {
             shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
             typed: String::new(),
+            focused: false,
             message: None,
             confirm: None,
             favourites: Vec::new(),
@@ -327,6 +338,8 @@ impl SessionsPage {
                 Button { id: CLEAR_TYPED, label: "Clear".into(), enabled: !self.typed.is_empty() },
                 Button { id: PASTE, label: "Paste".into(), enabled: true },
             ],
+            id: ctx.keyboard.then_some(FIELD),
+            focused: self.focused && ctx.keyboard,
         };
         let mut lines = Vec::new();
         if let Some(f) = &ctx.failure {
@@ -340,6 +353,8 @@ impl SessionsPage {
 
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
     pub fn press(&mut self, id: u32, now_unix: u64) -> Option<Action> {
+        // The box and its own buttons keep the keyboard; any other press lets go.
+        self.focused = matches!(id, FIELD | JOIN_TYPED | ADD | CLEAR_TYPED | PASTE) && (self.focused || id == FIELD);
         let asked = self.confirm.take().is_some_and(|(c, until)| c == id && now_unix <= until);
         let ask_first = |s: &mut Self| {
             s.confirm = Some((id, now_unix + 10));
@@ -347,6 +362,7 @@ impl SessionsPage {
             None
         };
         match id {
+            FIELD => None,
             PASTE => Some(Action::Paste),
             CLEAR_TYPED => {
                 self.typed.clear();
@@ -435,6 +451,49 @@ impl SessionsPage {
         }
     }
 
+    /// Keys typed while the box has the keyboard, in order (the window's [`Typed`]): what the menu is to do, if
+    /// anything. Enter is a press of Join (refused while `busy`, as the button is then disabled), Ctrl+V of Paste;
+    /// Escape lets go. An edit takes back a Join that asked first, so the second Enter joins what is shown.
+    pub fn type_keys(&mut self, keys: &[Typed], busy: bool, now_unix: u64) -> Option<Action> {
+        if !self.focused {
+            return None;
+        }
+        for k in keys {
+            match k {
+                Typed::Char(c) if self.typed.chars().count() < MAX_TYPED => self.edited(|t| t.push(*c)),
+                Typed::Char(_) => {}
+                Typed::Backspace => self.edited(|t| {
+                    t.pop();
+                }),
+                Typed::Enter if busy => {}
+                Typed::Enter => return self.press(JOIN_TYPED, now_unix),
+                Typed::Escape => {
+                    self.focused = false;
+                    return None;
+                }
+                Typed::Paste => return self.press(PASTE, now_unix),
+            }
+        }
+        None
+    }
+
+    fn edited(&mut self, edit: impl FnOnce(&mut String)) {
+        edit(&mut self.typed);
+        if self.confirm.take().is_some() {
+            self.message = None;
+        }
+    }
+
+    /// Whether the address box has the keyboard.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// The box lets go of the keyboard (the page closed, or a press elsewhere on the dash).
+    pub fn unfocus(&mut self) {
+        self.focused = false;
+    }
+
     /// A line under the lists (an action's result).
     pub fn say(&mut self, m: impl Into<String>) {
         self.message = Some(m.into());
@@ -479,6 +538,7 @@ mod tests {
             session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
             session_lines: vec!["Who may join: Closed (nobody can join)".into()],
             now_unix: 1_000,
+            keyboard: true,
         }
     }
 
@@ -566,6 +626,54 @@ mod tests {
         assert_eq!(p.typed(), "sam-pc", "one word may be a bare name");
         p.paste("no address here");
         assert_eq!(p.typed(), "sam-pc", "nothing taken from a sentence without one");
+    }
+
+    fn chars(s: &str) -> Vec<Typed> {
+        s.chars().map(Typed::Char).collect()
+    }
+
+    /// Typing on the window's keyboard (@coordinator-opus, 2026-12-08: the player can "enter an ip address"): a press
+    /// on the box takes the keyboard, Backspace edits, Enter is Join (asking first), Ctrl+V is Paste, Escape lets go.
+    #[test]
+    fn the_address_box_takes_the_window_s_keyboard_and_enter_joins_after_asking() {
+        let mut p = SessionsPage::default();
+        let l = Listing::default();
+        assert_eq!(p.type_keys(&chars("10.0.0.7"), false, 1_000), None);
+        assert_eq!(p.typed(), "", "no keys before the box has the keyboard");
+        let f = p.spec(&ctx(&l)).field.unwrap();
+        assert!(!f.focused && f.id == Some(FIELD));
+        assert_eq!(p.press(FIELD, 1_000), None);
+        assert!(p.focused() && p.spec(&ctx(&l)).field.unwrap().focused, "drawn with the caret");
+        let keys = [chars("10.0.0.7"), chars("7"), vec![Typed::Backspace], chars(":5000")].concat();
+        assert_eq!(p.type_keys(&keys, false, 1_000), None);
+        assert_eq!(p.typed(), "10.0.0.7:5000");
+        assert_eq!(p.type_keys(&[Typed::Enter], true, 1_000), None, "no join during a swap (Join is off)");
+        assert_eq!(p.type_keys(&[Typed::Enter], false, 1_000), None, "Enter asks first, as Join does");
+        assert_eq!(p.spec(&ctx(&l)).field.unwrap().buttons[0].label, "Press again");
+        assert_eq!(p.type_keys(&[Typed::Enter], false, 1_002), Some(Action::Join(at("10.0.0.7:5000"), None)));
+        assert!(p.focused(), "Join keeps the keyboard");
+        // An edit takes back the question: the second Enter joins what is shown.
+        assert_eq!(p.type_keys(&[Typed::Enter], false, 1_003), None);
+        assert_eq!(p.type_keys(&[Typed::Backspace, Typed::Char('1')], false, 1_003), None);
+        assert_eq!(p.spec(&ctx(&l)).field.unwrap().buttons[0].label, "Join");
+        assert_eq!(p.type_keys(&[Typed::Enter], false, 1_004), None, "asks again");
+        assert_eq!(p.type_keys(&[Typed::Enter], false, 1_005), Some(Action::Join(at("10.0.0.7:5001"), None)));
+        assert_eq!(p.type_keys(&[Typed::Paste], false, 1_006), Some(Action::Paste));
+        p.type_keys(&chars(&"9".repeat(100)), false, 1_006);
+        assert_eq!(p.typed().chars().count(), MAX_TYPED, "no longer than an address");
+        assert_eq!(p.type_keys(&[Typed::Escape, Typed::Char('x')], false, 1_007), None);
+        assert!(!p.focused(), "Escape lets go");
+        assert!(!p.typed().ends_with('x'), "and the keys after it go nowhere");
+        // A press of anything but the box and its buttons lets go; Clear keeps it.
+        p.press(FIELD, 1_008);
+        p.press(CLEAR_TYPED, 1_008);
+        assert!(p.focused() && p.typed().is_empty());
+        p.press(VIS + Visibility::Closed.code(), 1_009);
+        assert!(!p.focused());
+        // Without a keyboard (VR) the box is no button and shows no caret.
+        p.press(FIELD, 1_010);
+        let f = p.spec(&Ctx { keyboard: false, ..ctx(&l) }).field.unwrap();
+        assert!(f.id.is_none() && !f.focused);
     }
 
     #[test]
@@ -662,7 +770,9 @@ mod tests {
         for (id, _) in ids(&s) {
             assert!(owns(id) != (id == crate::menu::id::NEW_SESSION), "{id:#x}");
         }
-        for b in s.field.unwrap().buttons {
+        let field = s.field.unwrap();
+        assert!(field.id.is_some_and(owns), "the address box");
+        for b in field.buttons {
             assert!(owns(b.id));
         }
         assert!(!owns(pe_render::page_list::KEY_BASE), "no keypad");
