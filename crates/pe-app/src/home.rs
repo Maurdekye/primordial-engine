@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pe_world::content::Content;
-use pe_world::preset::courtyard::{COURT_FLOOR_Y, court_y, courtyard, dawn_ambience, top_y};
+use pe_world::preset::courtyard::{COURT_FLOOR_Y, V0_2_0_TOP, court_y, courtyard, dawn_ambience};
 use pe_world::preset::home::has_ground;
 
 /// The settings key saying the home has been given the courtyard (v0.2.0), once.
@@ -251,12 +251,14 @@ impl Store {
         // The origin moved to the platform's top (m6 rebased; the court floor at COURT_FLOOR_Y, 3.9 m below, under
         // m8's three rings): a home whose courtyard still has its court floor at the origin, as the content itself
         // says (`court_y`; whatever the settings file says, so a restored or fallen-back older save is lowered too;
-        // @engine-architect's M1), is lowered as a whole by its own top ring's height (`top_y`: 2.6 m for the two
-        // rings it was made with), so its platform comes to the origin, every object keeps its place, the floor under
-        // the courtyard moves with it, and it keeps its rings (the coordinator's ruling A, 2026-12-08: no third ring
-        // is added to what people built). The same once-only step gives it the dawn ambience at its court's centre,
-        // as a new courtyard has it, so no settings key is needed for it (the coordinator, 2026-12-03). A home
-        // without the courtyard keeps its plain floor at the origin and stays as it is, without the ambience.
+        // @engine-architect's M1), is lowered as a whole by the two rings every such courtyard was made with
+        // (`V0_2_0_TOP`, 2.6 m: a constant, so removed ring pieces can't change it, and the court is then far from the
+        // origin, so the step can't repeat; @engine-architect's L1, @neon-reviewer's 1), so its platform comes to the
+        // origin, every object keeps its place, the floor under the courtyard moves with it, and it keeps its rings
+        // (the coordinator's ruling A, 2026-12-08: no third ring is added to what people built). The same once-only
+        // step gives it the dawn ambience at its court's centre, as a new courtyard has it, so no settings key is
+        // needed for it (the coordinator, 2026-12-03). A home without the courtyard keeps its plain floor at the
+        // origin and stays as it is, without the ambience.
         if settings.get(COURTYARD_KEY).is_none() && !has_ground(&content) {
             // Its objects stood anywhere on the old 32 m floor at the origin: those off the court go onto the kept
             // rows first, then all go down onto the new courtyard's court.
@@ -268,16 +270,15 @@ impl Store {
             if moved > 0 {
                 note.push_str(&format!(", {moved} of its objects moved onto the court"));
             }
-        } else if court_y(&content).is_some_and(|y| y.abs() < OLD_COURT_TOLERANCE)
-            && let Some(top) = top_y(&content)
+        } else if let Some(court) = court_y(&content)
+            && court.abs() < OLD_COURT_TOLERANCE
         {
-            content.raise(-top);
-            if let Some(court) = court_y(&content) {
-                content.append(&dawn_ambience(court));
-            }
+            content.raise(-V0_2_0_TOP);
+            content.append(&dawn_ambience(court - V0_2_0_TOP));
             self.save(&content)?;
             note.push_str(&format!(
-                "; moved {top:.1} m down onto the courtyard's new origin, the platform's top, and given its dawn ambience"
+                "; moved {V0_2_0_TOP:.1} m down onto the courtyard's new origin, the platform's top, \
+                 and given its dawn ambience"
             ));
         }
         if settings.get(COURTYARD_KEY).is_none() {
@@ -617,7 +618,31 @@ mod tests {
     }
 
     /// Where an older home's court lands once lowered: two rings below the origin.
-    const OLD_COURT: f64 = -2.0 * pe_world::preset::courtyard::RING_RISE;
+    const OLD_COURT: f64 = -V0_2_0_TOP;
+
+    /// An older home whose owner removed both terrace rings, its court and top both at the origin, is lowered once,
+    /// like any other older home, and never again: two loads give one ambience and the court 2.6 m down
+    /// (@neon-reviewer's 1: lowered by its own top, 0 m, it stayed at the origin and gained an ambience each load).
+    #[test]
+    fn an_older_home_without_its_rings_is_lowered_once() {
+        use pe_world::preset::courtyard::{AMBIENCE, top_y, v0_2_0_court_only};
+        let dir = temp("origin-court-only");
+        let store = given(dir.clone());
+        let old = v0_2_0_court_only();
+        assert_eq!((court_y(&old), top_y(&old)), (Some(0.0), Some(0.0)), "the court and its top at the origin");
+        store.save(&old).unwrap();
+        let first = store.load().unwrap();
+        assert!(first.note.ends_with(LOWERED), "{}", first.note);
+        let second = store.load().unwrap();
+        assert!(!second.note.contains("moved"), "{}", second.note);
+        for l in [&first, &second] {
+            assert!((court_y(&l.content).unwrap() - OLD_COURT).abs() < 1e-6, "{:?}", court_y(&l.content));
+            let ambiences = l.content.tops().filter(|&t| l.content.top_view(t).unwrap().name == AMBIENCE).count();
+            assert_eq!(ambiences, 1);
+        }
+        assert_eq!(second.content, first.content);
+        let _ = fs::remove_dir_all(dir);
+    }
     /// The load's note for an older home lowered.
     const LOWERED: &str =
         "moved 2.6 m down onto the courtyard's new origin, the platform's top, and given its dawn ambience";

@@ -62,6 +62,12 @@ pub const COURT_FLOOR_Y: f64 = -3.9;
 /// How far each terrace ring rises above the one inside it (the first above the court), in metres.
 pub const RING_RISE: f64 = 1.3;
 
+/// How far pe-app's home lowers a courtyard placed before the origin moved (v0.2.0, m6 before 2026-12-03), once:
+/// the height of its platform above its court, two rings, as every such courtyard was made. A constant, not read from
+/// the content, so an owner's removed ring pieces can't change it (@engine-architect's L1) and a home lowered by it
+/// never has its court at the origin again (@neon-reviewer's 1).
+pub const V0_2_0_TOP: f64 = 2.0 * RING_RISE;
+
 /// Where members arrive, relative to the home's origin: on the court's south path (on the court floor, below the
 /// origin by [`COURT_FLOOR_Y`]), between the pond's kerb and the south bench, facing the pond. The courtyard's
 /// [`super::ARRIVAL`] object stands here.
@@ -83,8 +89,8 @@ pub fn on_the_court(x: f64, z: f64) -> bool {
 
 /// Each part blob of a mesh the model uses at one level only, with that level's height in the model (its pieces'
 /// `at` y): where an object with that shape stands says where the court is. A part sits at its piece's origin, so the
-/// object's height is its piece's. Meshes used at two levels (the benches, the stair flights) and any blob one of them
-/// shares are left out.
+/// object's height is its piece's. Meshes used at more than one level (the benches, the stair flights) and any blob
+/// shared between meshes are left out.
 fn levels() -> std::collections::BTreeMap<[u8; 32], f64> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut levels = BTreeMap::new();
@@ -138,9 +144,9 @@ pub fn court_y(content: &Content) -> Option<f64> {
 }
 
 /// The top ring's height in `content`, in metres from its origin: the highest level of the courtyard pieces that
-/// agree on its court ([`court_y`]), the platform's height. A new courtyard has it at the origin; one placed before the
-/// origin moved has it [`RING_RISE`] above its court for each of its rings (two then, so 2.6 m up), which is how far
-/// pe-app's home lowers it, once, keeping its rings (the coordinator's ruling A, 2026-12-08). `None` without any piece.
+/// agree on its court ([`court_y`]), the platform's height while its rings stand. A new courtyard has it at the
+/// origin; one placed before the origin moved [`RING_RISE`] above its court for each of its rings (two then, so
+/// [`V0_2_0_TOP`]). It follows what the owner did: with a ring's pieces removed it reads lower. `None` without any.
 pub fn top_y(content: &Content) -> Option<f64> {
     survey(content).map(|(_, top)| top)
 }
@@ -202,8 +208,8 @@ pub const AMBIENCE: &str = "Dawn ambience";
 /// 3.9 m up), and fades to silence by 1.5 times it, 36 m, out on the platform.
 pub const AMBIENCE_RADIUS: f32 = 24.0;
 
-/// The home's ambience as a `Sound` row (world-model.md 3.2; the home ambience item): the built-in dawn generator at its
-/// reference mix and level, enabled, unpositioned (a bed heard near the object), seed 0, over [`AMBIENCE_RADIUS`].
+/// The home's ambience as a `Sound` row (world-model.md 3.2; the home ambience item): the built-in dawn generator at
+/// its reference mix and level, enabled, unpositioned (a bed heard near the object), seed 0, over [`AMBIENCE_RADIUS`].
 pub fn dawn_sound() -> Sound {
     Sound {
         kind: sound_kind::GENERATOR,
@@ -239,7 +245,8 @@ pub fn courtyard() -> Content {
     b.finish()
 }
 
-/// Adds the courtyard to `b`: its root, each piece under it followed by its parts, and the arrival marker.
+/// Adds the courtyard to `b`: its root, each piece under it followed by its parts, the arrival marker and the
+/// [`dawn_ambience`].
 pub fn add(b: &mut Builder) {
     add_pieces(b, |_| true, 0.0);
     add_ambience(b, COURT_FLOOR_Y);
@@ -254,12 +261,22 @@ pub fn third_ring(piece: &Piece) -> bool {
 /// The courtyard as a home given it by v0.2.0 holds it (m6 before the origin moved, 2026-12-03), for tests of pe-app's
 /// one-time lowering: the court floor at the origin and two terrace rings, so the platform 2.6 m up. Made from
 /// today's pieces, which are m6's lowered 1.3 m with a third ring added: the third ring's pieces are left out and the
-/// rest raised by the court's depth ([`COURT_FLOOR_Y`]), the arrival marker with them. The outer ground is left out too:
-/// v0.2.0's mesh for it (a narrower hole) isn't shipped any more, so it is no piece the court is read from. No
+/// rest raised by the court's depth ([`COURT_FLOOR_Y`]), the arrival marker with them. The outer ground is left out
+/// too: v0.2.0's mesh for it (a narrower hole) isn't shipped any more, so it is no piece the court is read from. No
 /// ambience: v0.2.0 had none.
 pub fn v0_2_0_courtyard() -> Content {
     let mut b = Builder::default();
     add_pieces(&mut b, |p| !third_ring(p) && p.name != "ground_outer", -COURT_FLOOR_Y);
+    b.finish()
+}
+
+/// [`v0_2_0_courtyard`] as an owner could leave it after removing both its rings: only the pieces on the court's level
+/// (the pond, the court floor), so its court and its top read the same height, the origin. For tests of pe-app's
+/// one-time lowering (@neon-reviewer's 1).
+pub fn v0_2_0_court_only() -> Content {
+    let mut b = Builder::default();
+    let court_level = |p: &Piece| (f64::from(p.at[1]) - COURT_FLOOR_Y).abs() < 1e-3;
+    add_pieces(&mut b, |p| !third_ring(p) && p.name != "ground_outer" && court_level(p), -COURT_FLOOR_Y);
     b.finish()
 }
 

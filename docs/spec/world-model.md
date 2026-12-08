@@ -460,11 +460,12 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   (0.27 m below the court, under the mover's 0.3 m step-up) carry their own bodies. Beside it an `Arrival` marker on
   the court floor, where members arrive, and the `Dawn ambience` (`courtyard::dawn_ambience`): one object at the
   court's centre on its floor with a `Sound` row, the dawn generator at its reference mix, enabled, unpositioned,
-  over a 24 m radius that covers every ring (3.2's **Sound**). It draws nothing and is found through the inspector. The home's origin is the outer ground's top, straight above the pond's centre
-  (m6 rebased 2026-12-03; the user's rulings that the origin be "at the level of the surrounding plane rather than the
-  pool" and that the source model share the basis), with three terrace rings each 1.3 m above the one inside it (m8,
-  2026-12-04, `RING_RISE`): the court floor is at y -3.9 (`COURT_FLOOR_Y`), the first terrace at -2.6, the second at
-  -1.3, the third and the outer ground, a 1 km octagon, at 0. `scripts/home_glb.py` converts the model offline (copying bytes
+  over a 24 m radius that covers every ring (3.2's **Sound**). It draws nothing and is found through the inspector.
+  The home's origin is the outer ground's top, straight above the pond's centre (m6 rebased 2026-12-03; the user's
+  rulings that the origin be "at the level of the surrounding plane rather than the pool" and that the source model
+  share the basis), with three terrace rings each 1.3 m above the one inside it (m8, 2026-12-04, `RING_RISE`): the
+  court floor is at y -3.9 (`COURT_FLOOR_Y`), the first terrace at -2.6, the second at -1.3, the third and the outer
+  ground, a 1 km octagon, at 0. `scripts/home_glb.py` converts the model offline (copying bytes
   only, so every machine has identical blobs; `--check` confirms they reproduce) into the blobs and a generated piece
   table [V `crates/pe-world/tests/courtyard.rs`; walked on the mover from the arrival through the pond onto the three
   terraces and the platform, `crates/pe-replica/tests/courtyard.rs`]. pe-app's home appends it once to a save from
@@ -476,8 +477,9 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   lower on a tie, so names, the order objects are found in, a stray copy or a few moved or removed pieces don't
   decide), not from the settings file, so a save and its settings can't disagree: a courtyard with its court floor at
   the origin was placed before the origin moved (v0.2.0: two rings, the platform 2.6 m up) and is lowered once as a
-  whole by its own top ring's height (`courtyard::top_y`: the highest level of the pieces that agree on its court), so
-  its platform comes to the origin as a new home's is and every object keeps its place on it. It keeps its two rings:
+  whole by those two rings' height (`courtyard::V0_2_0_TOP`, a constant: removed ring pieces don't change it, and the
+  court then lies far from the origin, so the step never repeats), so its platform comes to the origin as a new
+  home's is and every object keeps its place on it. It keeps its two rings:
   no third ring is added to what a player built (the coordinator's ruling A, 2026-12-08, for verisimilitude), so its
   court lies 2.6 m below the origin, not 3.9; everything that needs the court reads it from the content or world.
   The same once-only step appends the dawn ambience at its court's centre, as a new courtyard has it, so no settings

@@ -154,9 +154,10 @@ pub fn offline_items(content: &Content) -> Vec<MapItem> {
 /// the home's ground at height `ground` ([`ground_of`]).
 pub fn move_tx(id: ObjectId, at: [f64; 2], ground: f64) -> Transaction {
     let id = pe_seams::world_api::ObjectId::from(id).to_string();
+    let offset = [at[0], ground + DROP_HEIGHT, at[1]];
     serde_json::from_value(json!({"label": "Move in My Domain", "ops": [{
         "op": "set", "id": id, "if_version": "any",
-        "fields": {"Transform.position": {"relative_to": "world_origin", "offset": [at[0], ground + DROP_HEIGHT, at[1]]}}
+        "fields": {"Transform.position": {"relative_to": "world_origin", "offset": offset}}
     }]}))
     .expect("a move is a transaction")
 }
