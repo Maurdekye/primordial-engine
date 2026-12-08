@@ -1036,6 +1036,15 @@ impl WorldFacts for AdmitFacts<'_> {
         self.0.verified_cut()
     }
 
+    // The agreed world's, as the tick reads them (piece A): the trait's defaults would answer "no admins".
+    fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
+        self.0.access()
+    }
+
+    fn admins(&self) -> Option<Vec<MemberKey>> {
+        self.0.admins()
+    }
+
     fn stamp(&self) -> Option<Frame> {
         Some(self.2)
     }

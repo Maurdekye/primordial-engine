@@ -990,12 +990,15 @@ impl Endpoint {
         });
         let (replies, taken) = mpsc::channel();
         let (me, seed) = (self.me, self.seed);
+        // Its admin grant until its first agreed state: the genesis record's role (M2 F5 piece A).
+        let admin = genesis.members.iter().any(|(k, role)| *k == me && role.perms() & pe_world::perm::ADMIN != 0);
         let mut session = self.into_session(members, replica, cfg, frames, genesis.agree)?;
         // Join by address (M2): the card names the domain; @domain-eng's session label replaces this default.
         let label = domain_label(&genesis);
         let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
         session.hook.inviter = Some(
             Inviter::new(me, line, invite.clone(), taken, t_join)
+                .with_start_grant(admin)
                 .with_address(seed, label)
                 .with_invite_slot(invite_now.clone()),
         );
@@ -1300,8 +1303,11 @@ impl Endpoint {
         };
         let (replies, taken) = mpsc::channel();
         let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
+        // Its admin grant until its first agreed state: the start record's governance table (M2 F5 piece A).
+        let admin = node.gov().is_admin(&self.me);
         hook.inviter = Some(
             Inviter::new(self.me, record.line(), invite, taken, t_join)
+                .with_start_grant(admin)
                 .with_address(self.seed, domain_label(&record))
                 .with_invite_slot(invite_now.clone()),
         );
@@ -2121,6 +2127,8 @@ impl NetHook for MemberHook {
         self.tick_joiners(introduced, &*agree, world);
         self.tick_mesh(&agree.members());
         if let Some(i) = &mut self.inviter {
+            // A member without an admin grant lets nobody in (M2 F5 piece A).
+            i.set_admins(world.admins().as_deref(), &agree.members(), now);
             i.on_tick(&*agree, world.verified_cut(), now);
             self.offer_scripts(world);
             let members = agree.members();

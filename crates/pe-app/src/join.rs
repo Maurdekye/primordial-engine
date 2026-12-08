@@ -131,6 +131,12 @@ pub const BUSY: &str = "busy: other players are joining; try again later";
 /// Why a `JoinReady` from a key that isn't building here is refused: never a fresh claim on the slot.
 pub const NOT_JOINING: &str = "this session holds no join of yours";
 
+/// Why a join is refused by a member without an admin grant (M2 F5 piece A; design note 6.1, engine-architect's M3).
+/// Only an admin's `Admit` has an effect, so this member's own would do nothing and the joiner would wait for ever;
+/// and from M2 F4b a member that stamps an admin action without a grant is removed from the session (@coordinator-opus,
+/// 2026-12-08). So it lets nobody in.
+pub const NOT_ADMIN: &str = "only an admin can let you in, and this player isn't one: join through an admin";
+
 /// How many joiners by address may build at once; an invite's joiner sits outside the cap.
 pub const MAX_ADDRESS_BUILDERS: usize = 4;
 
@@ -506,6 +512,12 @@ pub struct Inviter {
     pub stats: JoinStats,
     /// Join by address (M2, `crate::address`): the card and its tickets, while the session's world is visible.
     pub(crate) address: Option<crate::address::Opener>,
+    /// (M2 F5 piece A) Whether this member holds an admin grant: from the certified state it started from
+    /// ([`Inviter::with_start_grant`]), then from the agreed world each tick ([`Inviter::set_admins`]); `None` while
+    /// neither has said. A known `false` refuses joins;
+    /// an `Admit` is handed out only on a known `true` (@coordinator-opus's ruling, 2026-12-08: an honest client never
+    /// stamps an admin action on a guess, since F4b removes a member that stamps one without a grant).
+    admin: Option<bool>,
 }
 
 impl Inviter {
@@ -538,7 +550,48 @@ impl Inviter {
             notices: Vec::new(),
             stats: JoinStats::default(),
             address: None,
+            admin: None,
         }
+    }
+
+    /// (M2 F5 piece A; @fable-reviewer's fix) This member's admin grant in the certified state it started from: the
+    /// genesis record's roles for the member that made the session, the start record's governance table for a joiner
+    /// (its import is checked against that start's root). It holds until the replica's first agreed state, which a
+    /// joiner reaches only after its own first agreed cut, so a member that has just joined can let others in. Never
+    /// the predicted present world: a predicted entry can still be voided.
+    pub fn with_start_grant(mut self, admin: bool) -> Inviter {
+        self.admin = Some(admin);
+        self
+    }
+
+    /// (M2 F5 piece A) The agreed world's admins, each tick: when this member has no admin grant it lets nobody in
+    /// ([`NOT_ADMIN`]). A join that hasn't reached its `Admit` fails, saying so, and its `Admit` is never handed out
+    /// ([`Inviter::take_entry`]), so an honest member never stamps an admin action without a grant. A join at its
+    /// `Admit` or past it goes on untouched: its `Admit` was stamped while this member held the grant.
+    pub fn set_admins(&mut self, admins: Option<&[MemberKey]>, members: &[MemberKey], now: HostTime) {
+        // No agreed world: the last known answer stands.
+        let Some(admins) = admins else { return };
+        let admin = admins.contains(&self.me);
+        let was = self.admin.replace(admin);
+        if was != Some(admin) {
+            self.publish(members);
+        }
+        if admin || was == Some(false) {
+            return;
+        }
+        let slot = self.join.as_ref().filter(|j| j.step < Step::Admitted).map(|j| j.key);
+        let keys: Vec<MemberKey> = self.builders.keys().copied().chain(slot).collect();
+        for key in keys {
+            self.fail_key(key, NOT_ADMIN, members, now);
+        }
+        for key in std::mem::take(&mut self.held).into_keys() {
+            self.acts.push(Act::Refuse(key, refusal(NOT_ADMIN)));
+        }
+    }
+
+    /// Whether this member is known to hold no admin grant ([`Inviter::set_admins`]).
+    fn not_admin(&self) -> bool {
+        self.admin == Some(false)
     }
 
     /// Publish the current invite in `slot`, now and at each fresh one (joins at n >= 3).
@@ -552,7 +605,9 @@ impl Inviter {
     /// Publish the current invite and why it can't be used now ([`Published`]), if either changed.
     fn publish(&self, members: &[MemberKey]) {
         let Some(slot) = &self.invite_now else { return };
-        let unavailable = if members.len() >= crate::address::MAX_PLAYERS {
+        let unavailable = if self.not_admin() {
+            Some(NOT_ADMIN)
+        } else if members.len() >= crate::address::MAX_PLAYERS {
             Some(crate::address::FULL)
         } else if self.invite_bound.is_some() {
             Some(INVITE_IN_USE)
@@ -697,6 +752,11 @@ impl Inviter {
     /// stepped yet (`unstepped`), until it has. From the joiner's first `JoinReady` this member's own script commits
     /// wait ([`Inviter::holds_script_commits`]), so this ends.
     pub fn take_entry(&mut self, scripts: &[JoinScript], unstepped: bool, now: HostTime) -> Option<Vec<u8>> {
+        // Only on a known admin grant (piece A): while it is unknown the join waits at Ready, and once it is known
+        // to be missing `set_admins` has failed the join.
+        if self.admin != Some(true) {
+            return None;
+        }
         let j = self.join.as_mut()?;
         self.entry.as_ref()?;
         if unstepped {
@@ -866,6 +926,8 @@ impl Inviter {
             Some(format!("{} is in this session already.", capitalized(player(key))))
         } else if members.len() >= crate::address::MAX_PLAYERS {
             Some(format!("That reply code can't be used: {}.", crate::address::FULL))
+        } else if self.not_admin() {
+            Some(format!("That reply code can't be used: {NOT_ADMIN}."))
         } else if let Some(k) = self.invite_bound.or_else(|| self.find(key).map(|j| j.key)) {
             Some(format!("{} is joining; paste the next reply code once that join ends.", capitalized(player(k))))
         } else {
@@ -920,6 +982,12 @@ impl Inviter {
         epoch: u64,
         now: HostTime,
     ) -> bool {
+        // A member without an admin grant lets nobody in (piece A): a member's own key goes on to its own answer.
+        if self.not_admin() && peer != DEV_MEMBER && peer != self.me && !members.contains(&peer) {
+            self.acts.push(Act::Refuse(peer, refusal(NOT_ADMIN)));
+            self.notices.push(couldnt_join(peer, NOT_ADMIN));
+            return true;
+        }
         if self.find(peer).is_none()
             && peer != DEV_MEMBER
             && peer != self.me
@@ -1509,6 +1577,7 @@ pub(crate) fn ready_inviter_for_tests(me: MemberKey, line: LineId, joiner: Membe
     };
     let (_, replies) = std::sync::mpsc::channel();
     let mut inv = Inviter::new(me, line, invite, replies, T_JOIN);
+    inv.set_admins(Some(&[me]), &[me], now);
     let mut j = Join::new(joiner, Role::Joiner.perms(), None, now);
     j.step = Step::Ready;
     inv.join = Some(j);
@@ -1584,7 +1653,10 @@ mod tests {
         };
         let reply = Reply { invite_id: invite.id, key: B.0, addrs: vec!["127.0.0.1:2".parse().unwrap()] };
         let (_, replies) = std::sync::mpsc::channel();
-        (Inviter::new(A, LINE, invite, replies, T_JOIN), reply)
+        let mut inv = Inviter::new(A, LINE, invite, replies, T_JOIN);
+        // A holds an admin grant, as every member does today (piece A: no `Admit` is handed out without one).
+        inv.set_admins(Some(&[A]), &[A], T0);
+        (inv, reply)
     }
 
     /// The published invite says when no friend can use it (the 'session full' follow-up). While B's join holds it, it
@@ -1874,6 +1946,85 @@ mod tests {
         inv
     }
 
+    /// M2 F5 piece A (design note 6.1; @coordinator-opus, 2026-12-08: it lands before F4b, which removes a member that
+    /// stamps an admin action without a grant). While the grant is unknown the `Admit` waits at Ready. Once the agreed
+    /// world says this member holds no admin grant, it lets nobody in: the join whose `Admit` was about to be handed
+    /// out fails, saying why, and the `Admit` never is, while a join already at its `Admit` goes on untouched. A hello
+    /// with the invite, a join by address and a pasted reply are refused so, and the published invite says why. With
+    /// no agreed world the last answer stands; with the grant back, joins go ahead.
+    #[test]
+    fn a_member_without_an_admin_grant_lets_nobody_in() {
+        let slot: InviteNow = Default::default();
+        // A member that has just joined, with no agreed world yet, takes its grant from the start it joined from.
+        let mut started = ready();
+        started.admin = None;
+        let mut started = started.with_start_grant(true);
+        started.set_admins(None, &[A], T0);
+        assert!(started.take_entry(&[], false, T0).is_some(), "the start's grant: the Admit goes");
+        let mut no_grant = ready();
+        no_grant.admin = None;
+        let mut no_grant = no_grant.with_start_grant(false);
+        no_grant.set_admins(None, &[A], T0);
+        assert_eq!(no_grant.take_entry(&[], false, T0), None, "the start gives no grant: held");
+        // While the grant is unknown (no start grant and no agreed world) the Admit waits at Ready.
+        let mut unknown = ready();
+        unknown.admin = None;
+        assert_eq!(unknown.take_entry(&[], false, T0), None, "no Admit on a guess");
+        assert_eq!(unknown.join(), Some((B, Step::Ready, false)), "the join waits");
+        unknown.set_admins(Some(&[A]), &[A], T0);
+        assert!(unknown.take_entry(&[], false, T0).is_some(), "the Admit, once the grant is known");
+        // A join at its Admit or past it goes on untouched when the grant goes: its Admit was stamped with it.
+        let mut admitted = ready();
+        slotted_step(&mut admitted, Step::Admitted);
+        let _ = (admitted.take_acts(), admitted.take_notices());
+        admitted.set_admins(Some(&[]), &[A], T0);
+        assert_eq!(admitted.join(), Some((B, Step::Admitted, false)), "not failed");
+        assert!(admitted.take_acts().is_empty() && admitted.take_notices().is_empty(), "nothing said");
+        assert_eq!(admitted.stats.failed, 0);
+
+        let mut inv = ready().with_invite_slot(slot.clone());
+        let c = MemberKey([0x0c; 32]);
+        inv.set_admins(Some(&[A]), &[A], T0);
+        assert!(inv.take_acts().is_empty() && inv.take_notices().is_empty(), "an admin: nothing changes");
+        inv.set_admins(Some(&[c]), &[A], T0);
+        assert_eq!(inv.take_entry(&[], false, T0), None, "no Admit without the grant");
+        assert_eq!(inv.join(), None);
+        assert_eq!(inv.take_acts(), vec![Act::ClockMembers(vec![]), Act::Refuse(B, refusal(NOT_ADMIN))]);
+        assert_eq!(inv.take_notices(), vec![couldnt_join(B, NOT_ADMIN)]);
+        assert_eq!(slot.lock().unwrap().clone().expect("published").unavailable, Some(NOT_ADMIN));
+        // A new hello with the (fresh) invite.
+        let id = inv.invite().id;
+        assert!(inv.on_join_request(c, &id, None, &[A], 0, T0));
+        assert_eq!(inv.join(), None);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_ADMIN))]);
+        assert_eq!(inv.take_notices(), vec![couldnt_join(c, NOT_ADMIN)]);
+        // A pasted reply.
+        let reply = Reply { invite_id: id, key: c.0, addrs: vec!["127.0.0.1:2".parse().unwrap()] };
+        inv.on_reply(reply.clone(), &[A], 0, T0);
+        assert!(inv.take_acts().is_empty(), "no dial");
+        assert_eq!(inv.take_notices(), vec![format!("That reply code can't be used: {NOT_ADMIN}.")]);
+        // No agreed world: still refused.
+        inv.set_admins(None, &[A], T0);
+        assert!(inv.on_join_request(c, &id, None, &[A], 0, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_ADMIN))]);
+        let _ = inv.take_notices();
+        // The grant back: the invite is usable, and the next hello is welcomed.
+        inv.set_admins(Some(&[A, c]), &[A], T0);
+        assert_eq!(slot.lock().unwrap().clone().expect("published").unavailable, None);
+        assert!(inv.on_join_request(c, &id, None, &[A], 0, T0));
+        assert_eq!(inv.join(), Some((c, Step::Welcomed, false)));
+
+        // By address: the same refusal, before the card's own checks.
+        fn slotted_step(inv: &mut Inviter, step: Step) {
+            inv.join.as_mut().expect("in the slot").step = step;
+        }
+        let (mut inv, ticket, me) = by_address();
+        inv.set_admins(Some(&[]), &[me], T0);
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], 0, T0));
+        assert_eq!((inv.join(), inv.stats.by_address), (None, 0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_ADMIN))]);
+    }
+
     /// The path to the `Admit`: written once, with the joiner's role, and from then A's `Leave` waits for the join.
     #[test]
     fn the_inviter_writes_the_admit_once_b_is_ready_and_holds_its_leave_meanwhile() {
@@ -2056,6 +2207,7 @@ mod tests {
         let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
         let (inv, _) = inviter();
         let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
+        inv.set_admins(Some(&[me]), &[me], T0);
         let card = inv.address_tick(T0, pe_world::components::Visibility::Lan, vec![me], vec![me], 0).flatten();
         let ticket = pe_net_crypto::status::StatusCard::verify(&card.expect("a LAN card")).unwrap().ticket;
         (inv, ticket.to_vec(), me)
