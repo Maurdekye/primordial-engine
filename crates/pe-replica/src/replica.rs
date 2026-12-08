@@ -8291,7 +8291,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some(r) = self.l4log.as_deref_mut() {
             r.advanced(tail, self.frame);
             r.reseeds(self.physics.coupling_reseeds(), self.physics.coupling_costs());
-            r.reruns(self.reruns);
         }
         self.trim_entry_log(tail);
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
@@ -8309,6 +8308,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.rerun_states.retain(|f, _| *f >= tail);
         }
         self.rerun_tick(present, &*source);
+        // The re-run counts as this advance left them, its job's start, report or end included (@neon-reviewer).
+        if let Some(r) = self.l4log.as_deref_mut() {
+            r.reruns(self.reruns);
+        }
         // A swap in this advance (P6): the live line went back to T, and the records from the late entry's frame up
         // were corrected; the driver drops what it cached from there.
         if let Some((low, t)) = self.swapped.take() {

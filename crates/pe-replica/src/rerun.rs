@@ -584,7 +584,7 @@ pub struct RerunCounts {
 
 /// Every reason a job with masked jobs on runs whole from its start (`MaskReport::refused`): the live side's
 /// `mask_start` refusals, then the copy's build's. [`MaskCounts::refused`] counts by place here.
-pub const MASK_REFUSALS: [&str; 21] = [
+pub const MASK_REFUSALS: [&str; 22] = [
     "model_reports_no_writes",
     "model_reports_no_nesting",
     "model_reports_no_reads",
@@ -600,6 +600,7 @@ pub const MASK_REFUSALS: [&str; 21] = [
     "no_seed",
     "model_has_no_leaves",
     "model_reports_no_rows",
+    "refused",
     "no_copy",
     "whole_key_at_k",
     "too_large",
@@ -1374,8 +1375,8 @@ mod tests {
     }
 
     /// L4's default-on piece 1: each report lands in exactly one count. A refusal by its reason's place, a violation
-    /// by its kind's (whether or not the copy reported an end), a rewind's whole by `whole_from`, and a chase through P0
-    /// as `handed`; the named list gives the nonzero ones.
+    /// by its kind's (whether or not the copy reported an end), a rewind's whole by `whole_from`, and a chase through
+    /// P0 as `handed`; the named list gives the nonzero ones.
     #[test]
     fn mask_counts_by_outcome() {
         let mut c = MaskCounts::default();
