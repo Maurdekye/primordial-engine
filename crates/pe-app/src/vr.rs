@@ -1208,6 +1208,7 @@ mod tests {
             invite: Default::default(),
             meshes: Default::default(),
             api: Default::default(),
+            leave_wait: None,
         };
         let first = session::start(&pit, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("session 1");
         let presenter =

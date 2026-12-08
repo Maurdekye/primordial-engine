@@ -133,6 +133,9 @@ pub struct Kept {
     /// The running session's pe-api state, for a test to read whose links are up ([`crate::api::ApiShared::here`]).
     #[cfg(test)]
     pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
+    /// A test's quit bound for each session's simulation ([`Sim::with_leave_wait`]); `None` follows the link.
+    #[cfg(test)]
+    pub leave_wait: Option<Duration>,
 }
 
 /// Hands the voice thread a session's voice end (`Some`), or takes it back (`None`). Voice is presentation, never
@@ -651,6 +654,8 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_link_notes(kept.link_notes.clone(), opener)
         .with_slow_frame(crate::slowframe::armed())
         .with_mesh_store(kept.meshes.clone());
+    #[cfg(test)]
+    let sim = sim.with_leave_wait(kept.leave_wait);
     // `PE_COALESCE_MS=<ms>`: the coalesced pose rollbacks' window (crate::coalesce), 0 for none; default 100 ms.
     // `PE_COALESCE_TICKS=1`, the friend kit's off switch from when the window was in ticks, still turns it off.
     let var = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -1384,6 +1389,7 @@ mod tests {
             invite: Default::default(),
             meshes: Default::default(),
             api: Default::default(),
+            leave_wait: None,
         }
     }
 
@@ -2272,11 +2278,17 @@ mod tests {
         assert!(matches!(after_redial_wait(Err(RecvTimeoutError::Disconnected), false, redial()), RedialStep::Closed));
     }
 
+    /// A quit's bound in the session tests that check it settles: [`crate::leave::MAX_WAIT`] plus 60 s, the margin the
+    /// session tests' `T_join` takes for a loaded machine ([`SESSION_T_JOIN`]).
+    const QUIT_WAIT: Duration = Duration::from_secs(crate::leave::MAX_WAIT.as_secs() + 60);
+
     /// A player's quit at n = 3 is a graceful leave (app.md 4): C's `Leave` goes out and the two others confirm it, so
     /// they go on at n = 2 instead of seeing C's link drop below their quorum. Over loopback: A opens, B and C join by
     /// invite, then C's manager quits. Red with the run's final leave cut short by the Quit's own `cancel` (main before
     /// it): the leave never went out (`NotSent`), and A and B said C "left before the session could confirm it" (seen
-    /// in the S1 harness's n = 3 runs on PC and laptop).
+    /// in the S1 harness's n = 3 runs on PC and laptop). C's quit waits [`QUIT_WAIT`], not the link's bound: on
+    /// loopback that is [`crate::leave::MIN_WAIT`], 5 s, and under pe-app's parallel run on a loaded machine A and B
+    /// confirmed C's leave later than that (C's leave `Unconfirmed`, five sightings to 2026-12-08).
     #[test]
     fn a_quit_at_three_players_settles_the_leave() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -2285,8 +2297,8 @@ mod tests {
         spec_a.preset = pe_world::preset::Preset::Plane;
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let a_key = a.me.expect("A's member");
-        let player = |seed: u8| {
-            let (spec, kept) = (spec(seed, free_port()), kept());
+        let player = |seed: u8, leave_wait: Option<Duration>| {
+            let (spec, kept) = (spec(seed, free_port()), Kept { leave_wait, ..kept() });
             let own = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
             Manager::spawn(spec, kept, own).expect("its manager")
         };
@@ -2304,20 +2316,20 @@ mod tests {
             assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "{who} joined A's session");
         };
         let first = Invite::decode(a.invite().expect("A's invite")).unwrap();
-        let mb = player(82);
+        let mb = player(82, None);
         assert!(mb.asker().ask(Want::Join(first.clone())));
         joined(&mb, "B");
         assert!(
             until(Duration::from_secs(30), || a.current_invite().is_some_and(|i| i.id != first.id)),
             "a fresh invite once B is in"
         );
-        let mc = player(83);
+        let mc = player(83, Some(QUIT_WAIT));
         assert!(mc.asker().ask(Want::Join(a.current_invite().unwrap())));
         joined(&mc, "C");
         let asked = Instant::now();
         let outcome = mc.quit();
         assert!(matches!(outcome, Some(sim::LeaveOutcome::Settled { .. })), "C's leave: {outcome:?}");
-        assert!(asked.elapsed() < crate::leave::MAX_WAIT, "the quit took {:?}", asked.elapsed());
+        assert!(asked.elapsed() < QUIT_WAIT, "the quit took {:?}", asked.elapsed());
         mb.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
