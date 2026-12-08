@@ -610,7 +610,9 @@ pub struct FrameView {
     /// a world without bodies, it is the identity at the origin. The rig is the simulated one, at the view's frame:
     /// pe-render resolves it to each drawn frame's time between views (render.md 7), as it does the objects.
     pub local_rig: RigTransform,
-    /// Sorted by id.
+    /// Sorted by id. Every object with something to draw, and (S5 v1.16) every other placed object but a player's
+    /// body root as a marker-only entry: no shape, light or hand, radius 0, for pe-render's debug markers and the
+    /// inspector (render.md 6). Whatever draws, collides or hovers reads `shape`, so those entries change none of it.
     pub objects: Vec<ViewObject>,
     pub effects: Vec<Effect>,
     /// Keys of effects a replay removed: a sustained effect stops, faded.

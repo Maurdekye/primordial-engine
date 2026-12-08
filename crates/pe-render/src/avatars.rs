@@ -730,6 +730,58 @@ mod tests {
         assert!(drawn(13), "no fox for a player with no body: the marker stays");
     }
 
+    /// Debug markers (render.md 6): each object that draws nothing (a collider, a light, a group or spawn point) gets
+    /// a cube coloured by its kind at its drawn pose; a drawn shape, a hand and a player's body get none.
+    #[test]
+    fn debug_markers_mark_each_object_that_draws_nothing_by_its_kind() {
+        use crate::markers::{MARKER_HALF, MarkerKind, add, kind_of};
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (mut view, mut frame) = world(own, other);
+        let collider =
+            ViewObject { appearance: None, ..object(9, at([2.0, 0.5, -2.0]), Some(Shape::Sphere { radius: 0.2 })) };
+        let lamp = ViewObject {
+            appearance: None,
+            light: Some(pe_seams::Light {
+                kind: pe_seams::LightKind::Point,
+                color: [1.0; 3],
+                intensity: 1.0,
+                range: 5.0,
+            }),
+            ..object(10, at([0.0, 2.5, -2.0]), None)
+        };
+        let group = ViewObject { appearance: None, radius: 0.0, ..object(11, at([3.0, 0.0, 0.0]), None) };
+        for o in [collider, lamp, group] {
+            let pose = WorldPose::of(&o);
+            frame.objects.push(DrawnObject { id: o.id, pose, target: pose, cue: None });
+            view.objects.push(o);
+        }
+        // The group is drawn a little off its simulated pose: the marker follows the drawn one.
+        let moved = at([3.0, 0.1, 0.0]);
+        frame.objects.last_mut().unwrap().pose.pos = moved;
+        let mut scene = Scene::displayed(&view, &frame);
+        let before = scene.items.len();
+        add(&mut scene, &view, Some(&frame));
+        let marks: Vec<_> = scene.items[before..].iter().map(|it| (it.id, it.appearance.emissive)).collect();
+        assert_eq!(
+            marks,
+            vec![
+                (ObjectId::from_u128(9), MarkerKind::Collider.color()),
+                (ObjectId::from_u128(10), MarkerKind::Light.color()),
+                (ObjectId::from_u128(11), MarkerKind::Other.color()),
+            ],
+            "only what draws nothing, by kind"
+        );
+        assert!(scene.items[before..].iter().all(|it| it.shape == Shape::Box { half_extents: [MARKER_HALF; 3] }));
+        assert_eq!(scene.items.last().unwrap().pose.pos, moved);
+        for id in [1, 2, 3, 4, 5] {
+            assert_eq!(
+                kind_of(view.object(ObjectId::from_u128(id)).unwrap()),
+                None,
+                "object {id} draws or is an avatar's"
+            );
+        }
+    }
+
     #[test]
     fn palettes_spread_over_members_and_stay_in_range() {
         let used: std::collections::BTreeSet<u32> = (0..64u8).map(|i| palette_of(&MemberKey([i; 32]), 7)).collect();

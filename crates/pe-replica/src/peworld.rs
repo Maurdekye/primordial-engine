@@ -802,6 +802,10 @@ impl WorldModel for PeWorld {
         let mut ids: BTreeSet<ObjectId> = s.iter::<Shape>().map(|(id, _)| id).collect();
         ids.extend(s.iter::<Light>().map(|(id, _)| id));
         ids.extend(s.iter::<Hand>().map(|(id, _)| id));
+        // Every other placed object (a group, a spawn point, a script's holder): a marker-only entry, with no shape,
+        // light or hand, so pe-render's debug markers and the inspector can reach it (render.md 6, "Debug markers").
+        // A player's body root stays out: its avatar stands for it (render.md 8.5). Read only: nothing is written.
+        ids.extend(s.iter::<Transform>().map(|(id, _)| id).filter(|&id| !s.has::<Player>(id)));
         let held: BTreeMap<ObjectId, Holder> =
             self.world.claims().map(|(object, c)| (object, Holder { member: c.member, hand: c.hand })).collect();
         ids.into_iter()

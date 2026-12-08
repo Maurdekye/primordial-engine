@@ -565,6 +565,9 @@ impl Presenter {
         {
             scene.tint_groups(&g);
         }
+        if crate::markers::shown().load(std::sync::atomic::Ordering::Relaxed) {
+            crate::markers::add(&mut scene, newest, Some(&display));
+        }
         if let Some(a) = &mut self.avatars {
             let own = match cameras {
                 [l, r] => crate::avatars::OwnFox::HeadHidden(crate::pose::WorldPose {

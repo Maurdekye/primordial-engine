@@ -567,7 +567,8 @@ pub trait WorldModel: Send {
 
     // what the frame view draws (S5)
 
-    /// What the frame view draws, once per publication (S5): every object with something to draw, in id order, at
+    /// What the frame view draws, once per publication (S5): every object with something to draw, and (S5 v1.16, for
+    /// pe-world) every other placed object but a player's body root as a marker-only entry, in id order, at
     /// its world pose and scale, with its shape, appearance, light, bounding radius, hand owner, holder and edit
     /// version. The model leaves the velocities zero and the flags empty: the replica fills the velocities from its
     /// physics and marks the local member's hands `OWN_HAND` ([`crate::ReplicaConfig::local`]). The default draws

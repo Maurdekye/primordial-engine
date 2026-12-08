@@ -613,7 +613,11 @@ impl DisplayLayer {
                 let f = (1.0 - now.secs_since(c.start) / self.settings.t_cue.as_secs_f64()).clamp(0.0, 1.0) as f32;
                 Cue { outline: f, ghost: c.ghost, ghost_alpha: self.settings.ghost_alpha * f }
             });
-            if !is_own(o) && input.volumes.iter().any(|v| v.touches_sphere(pose.pos, o.radius as f64)) {
+            // Only what has a shape is sampled: a light or a marker-only entry (S5 v1.16) is a point, not seen.
+            if !is_own(o)
+                && o.shape.is_some()
+                && input.volumes.iter().any(|v| v.touches_sphere(pose.pos, o.radius as f64))
+            {
                 let e = offset_vec(pose.pos - target.pos).length();
                 self.counters.visible_error_max = self.counters.visible_error_max.max(e);
                 self.counters.visible_error_sum += e;
@@ -975,11 +979,13 @@ fn own_hands(view: &FrameView) -> Vec<(ObjectId, Pos, f64)> {
         .collect()
 }
 
-/// Whether `o` (simulated) is within contact distance of one of `hands`.
+/// Whether `o` (simulated) is within contact distance of one of `hands`. Only something with a shape can be touched:
+/// a light or a marker-only entry (S5 v1.16) is not.
 fn touches(o: &ViewObject, hands: &[(ObjectId, Pos, f64)]) -> bool {
-    hands
-        .iter()
-        .any(|&(id, pos, r)| id != o.id && offset_vec(o.pos - pos).length() <= f64::from(o.radius) + r + CONTACT_MARGIN)
+    o.shape.is_some()
+        && hands.iter().any(|&(id, pos, r)| {
+            id != o.id && offset_vec(o.pos - pos).length() <= f64::from(o.radius) + r + CONTACT_MARGIN
+        })
 }
 
 fn is_own(o: &ViewObject) -> bool {

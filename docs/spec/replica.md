@@ -1492,8 +1492,9 @@ back in time, and the first view there marks what it corrected (below). The repl
 `Arc<FrameView>` that nothing changes afterwards [V `crates/pe-replica/src/replica.rs`, `advance`, `publish`]:
 - **Objects** come from the world model (`WorldModel::view_objects`): for pe-world, every object with a `Shape`, a
   `Light` or a `Hand`, at its world transform, with its shape in its own units (the view's scale scales it), its
-  appearance, light, hand owner and holder [V `peworld.rs`]. An object with no world transform is not drawn, and a hand
-  without a `Shape` is drawn as a `HAND_RADIUS` sphere. The replica adds what only it knows:
+  appearance, light, hand owner and holder [V `peworld.rs`]. An object with no world transform is not in the view, and
+  a hand without a `Shape` carries a `HAND_RADIUS` sphere (a collider: render.md 6 draws the avatar's hand marker).
+  The replica adds what only it knows:
   - **velocities,** from the physics, for objects with a body;
   - **`OWN_HAND`** on the local member's hands, and **`HELD_LOCAL`** on what one of them holds: the display draws
     those from tracking and never corrects them;
@@ -1563,6 +1564,10 @@ back in time, and the first view there marks what it corrected (below). The repl
 - **Fingers** (S5 v1.15): each hand object's `fingers` is its newest recorded finger set (world-model.md 8.1,
   "Fingers") as fifteen bends in rad, decoded from pe-world's values; `None` while the hand has none, and on
   everything else. For drawing other players' paws (render.md 8.5), display only; nothing in the step reads it.
+- **Marker-only entries** (S5 v1.16): every other object with a world transform (a group, a spawn point, a script's
+  holder) is in the view too, with no shape, light or hand and radius 0, so pe-render's debug markers and the
+  inspector can reach it (render.md 6, "Debug markers"). A player's body root stays out: its avatar stands for it.
+  Consumers that draw or collide read `shape`, so these entries change nothing they do. Read only: no world hash moves.
 - **Hand grip** (S5 v1.14): each hand object's `grip` is its row's newest grip (0 open to 1 closed); `None` on
   everything else. It is for drawing other players' paws (render.md 8.5), display only. It moves with the row as
   entries are stepped, so a late hand pose's grip shows when its pose does.

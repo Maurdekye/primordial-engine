@@ -190,6 +190,8 @@ pub mod id {
     pub const LAG: u32 = 11;
     /// Settings: the group-tint debug view on or off (pe_render::groups).
     pub const GROUPS: u32 = 12;
+    /// Settings: the debug markers on or off (pe_render::markers).
+    pub const MARKERS: u32 = 13;
     /// The spawn panel's (S4): one per template, in `spawn::Kind::ALL`'s order, then Clear.
     pub const SPAWN: u32 = 20;
     pub const CLEAR: u32 = 31;
@@ -265,6 +267,15 @@ fn groups_label() -> &'static str {
     }
 }
 
+/// The Settings page's switch for the debug markers (render.md 6), saying what it is now.
+fn markers_label() -> &'static str {
+    if pe_render::markers::shown().load(std::sync::atomic::Ordering::Relaxed) {
+        "Debug markers: on"
+    } else {
+        "Debug markers: off"
+    }
+}
+
 /// A button's name for the log.
 fn button_name(b: u32) -> String {
     match b {
@@ -278,6 +289,7 @@ fn button_name(b: u32) -> String {
         id::MIC => "Mic".into(),
         id::LAG => "Lag readout".into(),
         id::GROUPS => "Physics groups".into(),
+        id::MARKERS => "Debug markers".into(),
         b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
             format!("section {}", Section::ALL[(b - id::SECTION) as usize].name())
         }
@@ -459,7 +471,11 @@ impl Menu {
             Section::Settings => PanelSpec {
                 left: false,
                 title: None,
-                buttons: vec![Button::new(id::LAG, lag_label()), Button::new(id::GROUPS, groups_label())],
+                buttons: vec![
+                    Button::new(id::LAG, lag_label()),
+                    Button::new(id::GROUPS, groups_label()),
+                    Button::new(id::MARKERS, markers_label()),
+                ],
                 lines: vec!["Settings will be here: volume, voice,".into(), "comfort, controls, graphics".into()],
             },
         };
@@ -650,6 +666,7 @@ impl Menu {
             id::MIC => Some("Voice chat isn't built yet: this switch will mute you".into()),
             id::LAG => Some(crate::lag::set_shown(!crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed))),
             id::GROUPS => Some(pe_render::groups::toggle()),
+            id::MARKERS => Some(pe_render::markers::toggle()),
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
                 self.message = None;
@@ -1467,6 +1484,23 @@ mod tests {
         assert_eq!(m.message.as_deref(), Some(if was { "Physics groups tint off" } else { "Physics groups tint on" }));
         m.press(id::GROUPS);
         assert_eq!(shown(), was);
+    }
+
+    /// And the debug markers' (pe_render::markers, render.md 6): off by default, on and off from Settings.
+    #[test]
+    fn the_settings_page_switches_the_debug_markers() {
+        use std::sync::atomic::Ordering;
+        let (mut m, _) = opener(Ok(String::new()), true);
+        let shown = || pe_render::markers::shown().load(Ordering::Relaxed);
+        assert!(!shown(), "off by default");
+        let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[2].label.clone();
+        assert_eq!(label(&m), "Debug markers: off");
+        m.press(id::MARKERS);
+        assert!(shown());
+        assert_eq!(label(&m), "Debug markers: on");
+        assert_eq!(m.message.as_deref(), Some("Debug markers on"));
+        m.press(id::MARKERS);
+        assert!(!shown());
     }
 
     /// The menu's log lines.
