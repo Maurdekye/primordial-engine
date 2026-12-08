@@ -233,6 +233,52 @@ pub enum Violation {
     Scripted,
 }
 
+impl Violation {
+    /// Every kind, in declaration order: [`crate::rerun::MaskCounts`] counts them by their place here.
+    pub const ALL: [Violation; 9] = [
+        Violation::Created,
+        Violation::Straddle,
+        Violation::RowMissing,
+        Violation::FedBelow,
+        Violation::Refused,
+        Violation::RewindNoKey,
+        Violation::RowBase,
+        Violation::JoinUnreached,
+        Violation::Scripted,
+    ];
+
+    /// Its name in reports, as the start's refusals are named.
+    pub fn name(self) -> &'static str {
+        match self {
+            Violation::Created => "created",
+            Violation::Straddle => "straddle",
+            Violation::RowMissing => "row_missing",
+            Violation::FedBelow => "fed_below",
+            Violation::Refused => "refused",
+            Violation::RewindNoKey => "rewind_no_key",
+            Violation::RowBase => "row_base",
+            Violation::JoinUnreached => "join_unreached",
+            Violation::Scripted => "scripted",
+        }
+    }
+
+    /// Its place in [`Violation::ALL`] (a match, so a new kind doesn't build until it has one; `l4mask`'s
+    /// `violation_places` test checks the two agree).
+    pub fn index(self) -> usize {
+        match self {
+            Violation::Created => 0,
+            Violation::Straddle => 1,
+            Violation::RowMissing => 2,
+            Violation::FedBelow => 3,
+            Violation::Refused => 4,
+            Violation::RewindNoKey => 5,
+            Violation::RowBase => 6,
+            Violation::JoinUnreached => 7,
+            Violation::Scripted => 8,
+        }
+    }
+}
+
 /// What a masked job is handed for its chase, gathered on the live thread at its start.
 pub(crate) struct MaskData<S> {
     pub p0: Frame,
@@ -743,6 +789,16 @@ mod tests {
 
     fn leaves(of: &[(u128, u8)]) -> Vec<(ObjectId, Hash)> {
         of.iter().map(|&(n, h)| (id(n), Hash([h; 32]))).collect()
+    }
+
+    /// Each kind's place in [`Violation::ALL`] is the one `index` gives, and names are distinct.
+    #[test]
+    fn violation_places() {
+        for (i, v) in Violation::ALL.into_iter().enumerate() {
+            assert_eq!(v.index(), i, "{v:?}");
+        }
+        let names: BTreeSet<&str> = Violation::ALL.iter().map(|v| v.name()).collect();
+        assert_eq!(names.len(), Violation::ALL.len());
     }
 
     /// A base at K that differs from the live history there by one group's digest seeds that group's members, and

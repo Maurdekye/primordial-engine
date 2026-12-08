@@ -101,6 +101,8 @@ pub struct L4LogReport {
     pub coupling_reseeds: u64,
     /// pe-physics' coupling snapshot and put-back costs (and put-backs remapped by object), at the run's end.
     pub coupling_costs: pe_physics::CouplingCosts,
+    /// The replica's re-run counts (base kinds, and how masked jobs went by reason), as of its last advance.
+    pub reruns: crate::rerun::RerunCounts,
 }
 
 /// The recorder ([`crate::ReplicaImpl::with_l4_logs`]).
@@ -224,6 +226,11 @@ impl L4Recorder {
         r.peak_rows = r.peak_rows.max(rows);
         r.peak_row_bytes = r.peak_row_bytes.max(row_bytes);
         r.peak_row_bytes_members = r.peak_row_bytes_members.max(row_bytes_members);
+    }
+
+    /// The replica's re-run counts as of this advance.
+    pub(crate) fn reruns(&mut self, counts: crate::rerun::RerunCounts) {
+        self.sink().reruns = counts;
     }
 
     /// L4 (b), ruling E: a root's table rows recorded.

@@ -578,6 +578,100 @@ pub struct RerunCounts {
     /// Cuts that went final from the swap's line (below T or at or above it) holding held-over entries no job had
     /// started for ((A)): each one a second job no longer re-ran. Counted once per final cut.
     pub held_in_swap: u64,
+    /// With masked jobs on, how each job's masked chase went, by reason (L4's default-on piece 1).
+    pub mask: MaskCounts,
+}
+
+/// Every reason a job with masked jobs on runs whole from its start (`MaskReport::refused`): the live side's
+/// `mask_start` refusals, then the copy's build's. [`MaskCounts::refused`] counts by place here.
+pub const MASK_REFUSALS: [&str; 21] = [
+    "model_reports_no_writes",
+    "model_reports_no_nesting",
+    "model_reports_no_reads",
+    "model_reports_no_owners",
+    "scripted",
+    "old_line_keys",
+    "logs_short",
+    "phys_log_short",
+    "no_grouped_key_at_k",
+    "no_live_key_at_k",
+    "no_p0",
+    "statics_changed",
+    "no_seed",
+    "model_has_no_leaves",
+    "model_reports_no_rows",
+    "no_copy",
+    "whole_key_at_k",
+    "too_large",
+    "restore_refused",
+    "ghost_lifetime",
+    "ghost_refused",
+];
+
+/// How masked jobs went (L4's default-on piece 1, @engine-architect): every job whose report was taken lands in
+/// exactly one of `handed`, `refused` (by [`MASK_REFUSALS`] place, or `refused_other`), `violations` (by
+/// [`crate::l4mask::Violation::ALL`] place) and `whole_from`, so they sum to `reports`. A report is taken when its job
+/// ends, whether swapped, done, missed, lost or cancelled; a job dropped while still chasing masked gives none, so
+/// `started` minus `reports` counts those, jobs started with masked jobs off, and the job still running.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaskCounts {
+    pub reports: u64,
+    /// Chased masked to P0 and handed over masked (no violation, no whole rewind).
+    pub handed: u64,
+    /// Ran whole from the start, by reason.
+    pub refused: [u64; MASK_REFUSALS.len()],
+    /// A reason [`MASK_REFUSALS`] lacks: never expected (a debug assertion), counted so a hole shows.
+    pub refused_other: u64,
+    /// Went whole from K at a violation, by kind.
+    pub violations: [u64; crate::l4mask::Violation::ALL.len()],
+    /// Went whole from a join's rewind frame, whose reach the restore wouldn't take masked (`MaskReport::whole_from`).
+    pub whole_from: u64,
+}
+
+impl MaskCounts {
+    /// Counts one job's report.
+    pub fn count(&mut self, r: &MaskReport) {
+        self.reports += 1;
+        if let Some(why) = r.refused {
+            match MASK_REFUSALS.iter().position(|&w| w == why) {
+                Some(i) => self.refused[i] += 1,
+                None => {
+                    debug_assert!(false, "a masked job refused for a reason MASK_REFUSALS lacks: {why}");
+                    self.refused_other += 1;
+                }
+            }
+        } else if let Some((v, _)) = r.violation {
+            self.violations[v.index()] += 1;
+        } else if r.whole_from.is_some() {
+            self.whole_from += 1;
+        } else {
+            self.handed += 1;
+        }
+    }
+
+    /// The jobs refused for `why` (0 for a reason [`MASK_REFUSALS`] lacks).
+    pub fn refused_for(&self, why: &str) -> u64 {
+        MASK_REFUSALS.iter().position(|&w| w == why).map_or(0, |i| self.refused[i])
+    }
+
+    /// The jobs that went whole at `v`.
+    pub fn went_whole_at(&self, v: crate::l4mask::Violation) -> u64 {
+        self.violations[v.index()]
+    }
+
+    /// Every nonzero count by name: `handed`, `whole_from`, `refused_other`, each refusal reason, and each violation
+    /// as `whole_at_<kind>` (the harness rows print these).
+    pub fn named(&self) -> Vec<(String, u64)> {
+        let fixed = [("handed", self.handed), ("whole_from", self.whole_from), ("refused_other", self.refused_other)];
+        (fixed.into_iter().map(|(n, c)| (n.to_string(), c)))
+            .chain(MASK_REFUSALS.iter().zip(self.refused).map(|(n, c)| (n.to_string(), c)))
+            .chain(
+                (crate::l4mask::Violation::ALL.iter().zip(self.violations))
+                    .map(|(v, c)| (format!("whole_at_{}", v.name()), c)),
+            )
+            .filter(|&(_, c)| c > 0)
+            .collect()
+    }
 }
 
 /// A job's last state when its copy reached the present (P3; P4 swaps it in instead).
@@ -1241,5 +1335,82 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.passed.retain(|f, _| *f <= k);
         self.restarts += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l4mask::Violation;
+
+    fn report(
+        refused: Option<&'static str>,
+        violation: Option<Violation>,
+        whole_from: Option<Frame>,
+        end: bool,
+    ) -> MaskReport {
+        MaskReport {
+            base: Frame(56),
+            end: end.then(crate::replica::MaskedEnd::default),
+            violation: violation.map(|v| (v, Frame(100))),
+            compared: 0,
+            mismatches: 0,
+            first_mismatch: None,
+            p0_equal: None,
+            refused,
+            first_diff: None,
+            digest_seeds: 0,
+            leaf_seeds: 0,
+            row_seeds: 0,
+            first_phys_diff: None,
+            first_phys_detail: None,
+            joins: Vec::new(),
+            whole_from,
+            restepped: 0,
+            tail_keys: (0, 0),
+            twin_lost: 0,
+            k_state: (false, None),
+        }
+    }
+
+    /// L4's default-on piece 1: each report lands in exactly one count. A refusal by its reason's place, a violation
+    /// by its kind's (whether or not the copy reported an end), a rewind's whole by `whole_from`, and a chase through P0
+    /// as `handed`; the named list gives the nonzero ones.
+    #[test]
+    fn mask_counts_by_outcome() {
+        let mut c = MaskCounts::default();
+        c.count(&report(Some("statics_changed"), None, None, false));
+        c.count(&report(Some("old_line_keys"), None, None, false));
+        c.count(&report(Some("old_line_keys"), None, None, false));
+        c.count(&report(None, Some(Violation::Created), None, false));
+        c.count(&report(None, Some(Violation::Scripted), None, true));
+        c.count(&report(None, None, Some(Frame(96)), true));
+        c.count(&report(None, None, None, true));
+        assert_eq!(c.reports, 7);
+        assert_eq!(
+            (c.refused_for("statics_changed"), c.refused_for("old_line_keys"), c.refused_for("no_p0")),
+            (1, 2, 0)
+        );
+        assert_eq!(c.refused.iter().sum::<u64>(), 3);
+        assert_eq!((c.went_whole_at(Violation::Created), c.went_whole_at(Violation::Scripted)), (1, 1));
+        assert_eq!(c.violations.iter().sum::<u64>(), 2);
+        assert_eq!((c.whole_from, c.handed, c.refused_other), (1, 1, 0));
+        let named: Vec<(String, u64)> = c.named();
+        let want = [
+            ("handed", 1),
+            ("whole_from", 1),
+            ("old_line_keys", 2),
+            ("statics_changed", 1),
+            ("whole_at_created", 1),
+            ("whole_at_scripted", 1),
+        ];
+        assert_eq!(named, want.map(|(n, c)| (n.to_string(), c)).to_vec());
+    }
+
+    /// Every reason is named once.
+    #[test]
+    fn mask_refusals_are_distinct() {
+        let names: std::collections::BTreeSet<&str> = MASK_REFUSALS.iter().copied().collect();
+        assert_eq!(names.len(), MASK_REFUSALS.len());
     }
 }

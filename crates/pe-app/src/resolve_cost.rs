@@ -924,6 +924,21 @@ fn l1_shadow_runs() {
     assert!(dirty.is_empty(), "findings in {dirty:?}");
 }
 
+/// A member's re-run jobs for the l4-step0 rows: started and how they ended, each job's base kind, and how masked
+/// jobs went by reason (pe-replica's `MaskCounts`: handed over masked, whole from a rewind, refused at the start by
+/// reason, or whole at a violation as `whole_at_<kind>`; nonzero ones only).
+fn reruns_json(r: &pe_replica::rerun::RerunCounts) -> serde_json::Value {
+    let mask: serde_json::Map<String, serde_json::Value> =
+        r.mask.named().into_iter().map(|(name, n)| (name, n.into())).collect();
+    serde_json::json!({
+        "started": r.started, "done": r.done, "swaps": r.swaps, "missed": r.missed, "failed": r.failed,
+        "base": { "kept_grouped": r.base_kept_grouped, "kept_whole": r.base_kept_whole, "swapped": r.base_swapped,
+            "derived": r.base_derived, "first": r.base_first, "ring": r.base_ring, "unknown": r.base_unknown },
+        "masked_reports": r.mask.reports,
+        "masked": mask,
+    })
+}
+
 /// Re-solve step 4, L4 step 0 (@engine-architect's open points 2 and 3, `step4-l4-design-d1.md` section 6): what the
 /// live loop would keep for L4's re-run job and what it costs, over pit 500 with four swatters, a holder with two
 /// swatters, a swatter with two open hands, and four still hands (mostly asleep). Each scene runs with the logs off,
@@ -1040,6 +1055,7 @@ fn l4_step0_runs() {
                             "put_back_map_ms": l.coupling_costs.put_back_map_ns as f64 / 1e6,
                             "put_back_set_ms": l.coupling_costs.put_back_set_ns as f64 / 1e6,
                             "root_rows": root_rows,
+                            "reruns": reruns_json(&l.reruns),
                         })
                     })
                     .collect();

@@ -2209,7 +2209,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.l4_dry.push(d);
         }
         if let Some(m) = job.take_masked() {
-            self.l4_masked.push(m);
+            self.took_masked(m);
         }
         // The feed stays within RERUN_FEED_AHEAD of the job's frame, so a long backlog read from the log on disk
         // doesn't pile up in the job's queue.
@@ -2232,7 +2232,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             match job.feed(g, set, cap) {
                 Ok(crate::rerun::Fed::Missed(_)) => {
-                    self.rerun = None;
+                    self.drop_rerun();
                     self.swap_wait = None;
                     self.reruns.missed += 1;
                     self.rerun_pending = Some(g);
@@ -2243,7 +2243,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         if let Some(g) = job.take_missed() {
-            self.rerun = None;
+            self.drop_rerun();
             self.swap_wait = None;
             self.reruns.missed += 1;
             self.rerun_pending = Some(g);
@@ -2312,7 +2312,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             let mut job = self.rerun.take().expect("running");
             self.l4_dry.extend(job.take_dry());
-            self.l4_masked.extend(job.take_masked());
+            if let Some(m) = job.take_masked() {
+                self.took_masked(m);
+            }
             let (unmatched, restarts, frames) = job.counts();
             self.reruns.unmatched += unmatched;
             self.reruns.restarts += restarts;
@@ -2355,7 +2357,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             {
                 let mut job = self.rerun.take().expect("running");
                 self.l4_dry.extend(job.take_dry());
-                self.l4_masked.extend(job.take_masked());
+                if let Some(m) = job.take_masked() {
+                    self.took_masked(m);
+                }
                 let (unmatched, restarts, frames) = job.counts();
                 self.reruns.unmatched += unmatched;
                 self.reruns.restarts += restarts;
@@ -2560,7 +2564,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(l) = lost {
             self.lose_rerun(l);
         }
-        self.rerun = None;
+        self.drop_rerun();
         self.rerun_followup = None;
         self.faults += 1;
     }
@@ -2952,7 +2956,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// An import or a rung-1 replay replaces the history a job was re-running (fable's point 5).
     fn cancel_rerun(&mut self) {
-        self.rerun = None;
+        self.drop_rerun();
         self.swap_wait = None;
         self.followup_start = false;
         self.rerun_pending = None;
@@ -3665,6 +3669,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
             old: log.map(|l| Arc::new(l.slice(k, p0))),
             removed,
             declared,
+        }
+    }
+
+    /// A job's masked report, taken: counted by how its chase went (`RerunCounts::mask`), and kept for reads.
+    fn took_masked(&mut self, m: crate::rerun::MaskReport) {
+        self.reruns.mask.count(&m);
+        self.l4_masked.push(m);
+    }
+
+    /// The running job dropped without a swap (missed, lost or cancelled): a masked report it already holds (a
+    /// refusal at its start, a chase that ended) is still taken and counted; one still chasing gives none.
+    fn drop_rerun(&mut self) {
+        if let Some(m) = self.rerun.take().and_then(|mut job| job.take_masked()) {
+            self.took_masked(m);
         }
     }
 
@@ -8271,6 +8289,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some(r) = self.l4log.as_deref_mut() {
             r.advanced(tail, self.frame);
             r.reseeds(self.physics.coupling_reseeds(), self.physics.coupling_costs());
+            r.reruns(self.reruns);
         }
         self.trim_entry_log(tail);
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);

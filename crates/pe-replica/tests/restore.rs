@@ -333,6 +333,18 @@ fn cut_at(s: &Source, height: u64, frame: u64) -> Cut {
     Cut { at: CutRef { line: LINE, height, frame: Frame(frame) }, heads: heads.into_values().collect() }
 }
 
+/// The masked jobs' reports (L4 piece 4), once each row has checked that the replica counted every one of them by
+/// how it went (`RerunCounts::mask`, L4's default-on piece 1): the counts are the reports', one for one.
+fn masked_runs<W: WorldModel>(live: &ReplicaImpl<W>) -> Vec<pe_replica::rerun::MaskReport> {
+    let reports = live.l4_masked_runs().to_vec();
+    let mut counted = pe_replica::rerun::MaskCounts::default();
+    for r in &reports {
+        counted.count(r);
+    }
+    assert_eq!(live.reruns().mask, counted, "every masked report counted once, by how it went: {reports:?}");
+    reports
+}
+
 /// A small pushed pit whose cuts go final every 8 frames to `to`, keeping a cut every 16 frames within `window`.
 fn finalized_pit(to: u64, window: u64) -> (ReplicaImpl<PeWorld>, Source, BTreeMap<u64, Hash>) {
     let (live, s, roots, _) = finalized_pit_holding(to, window, None);
@@ -734,7 +746,7 @@ fn a_masked_job_chases_the_reach_and_ends_as_the_whole_job() {
             live.advance(Frame(present), &mut s);
         }
         let done = live.last_rerun().cloned().expect("the job reached the present");
-        (done, live.l4_masked_runs().to_vec(), live.faults())
+        (done, masked_runs(&live), live.faults())
     };
     let (whole, none, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -873,7 +885,7 @@ fn a_static_made_between_k_and_p0_runs_the_job_whole() {
             live.advance(Frame(present), &mut s);
         }
         let done = live.last_rerun().cloned().expect("the job reached the present");
-        (done, live.l4_masked_runs().to_vec(), live.faults())
+        (done, masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -882,6 +894,39 @@ fn a_static_made_between_k_and_p0_runs_the_job_whole() {
     assert_eq!(r.refused, Some("statics_changed"), "{r:?}");
     assert_eq!(masked, whole, "the job ends as the whole job");
     assert_eq!(faults_on, faults_off);
+}
+
+/// L4's default-on piece 1: a job's masked report is counted even when the job ends with no swap and no present
+/// reached. The late push's job (based below a static made at 100, so refused `statics_changed`, as in
+/// [`a_static_made_between_k_and_p0_runs_the_job_whole`]) is cancelled by an import right after the advance that started
+/// it, before a later advance could take its report: the refusal is still counted (`drop_rerun`).
+#[test]
+fn a_cancelled_job_s_refusal_is_still_counted() {
+    let (live, mut s, late) =
+        small_pit_masked(400, 16, 10_000, Some(0), Some(60), true, pe_physics::GROUPED_MIN_RESTING);
+    s.add(static_box(100));
+    let mut live = live.with_reruns();
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    while live.reruns().started == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().started, 1, "the late push's job started");
+    let taken = live.l4_masked_runs().len();
+    println!("cancelled job: reports taken before the import {taken}");
+    let (mut oracle, mut all, _) =
+        small_pit_masked(400, 16, 10_000, None, None, false, pe_physics::GROUPED_MIN_RESTING);
+    all.add(static_box(100));
+    oracle.advance(Frame(present), &mut all);
+    let c = cut_at(&s, 900, 64);
+    let import = full_import(&mut oracle, &mut all, &c);
+    assert!(live.import_at_cut(&GroupSel::Domain, import, &mut s).is_ok(), "the import");
+    assert!(live.rerun_status().job.is_none(), "the import ended the job");
+    let reports = masked_runs(&live);
+    let m = live.reruns().mask;
+    assert_eq!((m.reports, m.refused_for("statics_changed")), (1, 1), "the cancelled job's refusal: {reports:?}");
 }
 
 /// The pit with two balls 0.3 m in radius and no gravity: A floating at z = -0.8 on x = 0, B at z = 0 on x = 0.65, so
@@ -951,7 +996,7 @@ fn a_near_miss_with_a_parked_ball_joins_it_and_rewinds() {
             (p - Pos::ORIGIN).0
         };
         let root = live.live_root(Frame(416));
-        (root, live.l4_masked_runs().to_vec(), live.faults(), at(a), at(b))
+        (root, masked_runs(&live), live.faults(), at(a), at(b))
     };
     let (whole, _, faults_off, a_off, b_off) = run(false);
     let (masked, reports, faults_on, a_on, b_on) = run(true);
@@ -1002,7 +1047,7 @@ fn a_masked_job_derives_an_owed_cut_s_record_from_its_keyframe() {
             live.advance(Frame(present), &mut s);
         }
         let done = live.last_rerun().cloned().expect("the job reached the present");
-        (done, live.l4_masked_runs().to_vec(), live.faults())
+        (done, masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -4192,7 +4237,7 @@ fn run_lane(masked: bool, lane: &Lane) -> (Option<Hash>, Vec<pe_replica::rerun::
     }
     assert_eq!(live.reruns().swaps, 1, "the late push's job swapped in");
     live.advance(Frame(end), &mut s);
-    (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults())
+    (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults())
 }
 
 /// The lanes: A at (-0.6, -0.6) with B 0.15 m ahead of it along +z; drifters D1, D2 (pushed up out of the pit at 2,
@@ -4521,7 +4566,7 @@ fn a_follow_up_job_across_a_swap_runs_whole() {
         assert_eq!(live.reruns().swaps, 2, "the first job and its follow-up swapped in");
         let end = present + 40;
         live.advance(Frame(end), &mut s);
-        (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults())
+        (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -4626,7 +4671,7 @@ fn a_body_created_in_a_masked_chase_runs_the_job_whole() {
             }
             assert!(live.last_rerun().is_some(), "the job reached the present");
             live.advance(Frame(400), &mut s);
-            (live.live_root(Frame(384)), live.l4_masked_runs().to_vec(), live.faults())
+            (live.live_root(Frame(384)), masked_runs(&live), live.faults())
         };
         let (whole, _, faults_off) = run(false);
         let (masked, reports, faults_on) = run(true);
@@ -5187,7 +5232,7 @@ fn a_follow_up_queued_during_a_masked_chase_keeps_b1_s_pin_on_k() {
         let base = live.last_rerun().expect("the follow-up ran").base;
         live.advance(Frame(end), &mut s);
         let root = live.live_root(Frame(end / K * K - K));
-        (root, live.l4_masked_runs().to_vec(), live.faults(), copy_at, base)
+        (root, masked_runs(&live), live.faults(), copy_at, base)
     };
     let (whole, _, faults_off, ..) = run(false);
     let (masked, reports, faults_on, copy_at, base) = run(true);
@@ -5249,7 +5294,7 @@ fn a_follow_up_at_k_starts_from_the_masked_job_s_handed_state_there() {
         assert_eq!(counts.base_swapped, 1, "the follow-up's base is a handed state: {counts:?}");
         assert_eq!(live.last_rerun().expect("the follow-up ran").base, k, "at K");
         live.advance(Frame(end), &mut s);
-        (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults(), k, copy_at)
+        (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults(), k, copy_at)
     };
     let (whole, _, faults_off, k_off, _) = run(false);
     let (masked, reports, faults_on, k, copy_at) = run(true);
@@ -5572,7 +5617,7 @@ fn three_unaffected_players_moving_their_hands_join_nothing_by_their_reads() {
         }
         assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
         live.advance(Frame(420), &mut s);
-        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -5609,7 +5654,7 @@ fn a_hand_reached_through_physics_brings_its_player_body() {
         }
         assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
         live.advance(Frame(420), &mut s);
-        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -5644,7 +5689,7 @@ fn a_parked_player_s_ground_row_comes_from_the_root_log_at_every_cut() {
         assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
         live.advance(Frame(420), &mut s);
         let checked = if masked { rows_chain_checked(&live, false) } else { 0 };
-        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults(), checked)
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults(), checked)
     };
     let (whole, _, faults_off, _) = run(false);
     let (masked, reports, faults_on, checked) = run(true);
@@ -5819,7 +5864,7 @@ fn a_parked_player_s_grab_of_its_own_ground_stays_refused_in_the_masked_copy() {
             live.advance(Frame(420), &mut s);
             let refused = matches!(live.outcome(&id), Some((_, pe_seams::Outcome::Refused { .. })));
             let claimed = live.world().world().claims().any(|(o, _)| o == ObjectId::from_u128(0x6000));
-            (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults(), refused, claimed)
+            (live.live_root(Frame(416)), masked_runs(&live), live.faults(), refused, claimed)
         };
         let (whole, _, faults_off, refused_off, claimed_off) = run(false);
         assert!(refused_off && !claimed_off, "the whole run refuses the grab of its own ground (by hand {by_hand})");
@@ -5904,7 +5949,7 @@ fn unaffected_players_walking_with_their_hands_moving_stay_parked() {
         }
         assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
         live.advance(Frame(420), &mut s);
-        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -5964,7 +6009,7 @@ fn a_failing_entry_writing_a_parked_player_s_hand_joins_the_player() {
         }
         assert!(live.reruns().swaps >= 1, "the job swapped in");
         live.advance(Frame(420), &mut s);
-        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -6037,7 +6082,7 @@ fn an_exempt_create_and_delete_under_a_parked_body_follow_the_log() {
         }
         assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
         live.advance(Frame(420), &mut s);
-        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults())
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -6088,7 +6133,7 @@ fn an_unaffected_grab_and_release_inside_the_window() {
         }
         assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
         live.advance(Frame(420), &mut s);
-        (live.live_root(Frame(416)), live.l4_masked_runs().to_vec(), live.faults(), claimed)
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults(), claimed)
     };
     let (whole, _, faults_off, _) = run(false);
     let (masked, reports, faults_on, claimed) = run(true);
@@ -6163,7 +6208,7 @@ fn a_late_create_beside_a_parked_ball_under_a_group_joins_the_ball() {
         assert_eq!(live.reruns().swaps, 1, "the late create's job swapped in");
         live.advance(Frame(lane.late_at + 260), &mut s);
         let end = lane.late_at + 260;
-        (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults())
+        (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults())
     };
     let (whole, _, faults_off) = run(false);
     let (masked, reports, faults_on) = run(true);
@@ -6235,7 +6280,7 @@ fn lane_edits(masked: bool, on_time: Edits, late: LateEdit) -> EditsRun {
     // Not refused (an outcome this old may be trimmed: none).
     let applied = |id| !matches!(live.outcome(id), Some((_, pe_seams::Outcome::Refused { .. })));
     let outcomes = std::iter::once(&late_id).chain(&ids).map(applied).collect();
-    (live.live_root(Frame(end / K * K - K)), live.l4_masked_runs().to_vec(), live.faults(), outcomes)
+    (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults(), outcomes)
 }
 
 /// L4 (b), beside @neon-reviewer's High 1: member 1's late `SetFieldMode` at 100 decouples a `Light` field on resting
