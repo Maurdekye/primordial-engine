@@ -2209,7 +2209,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.l4_dry.push(d);
         }
         if let Some(m) = job.take_masked() {
-            self.took_masked(m);
+            // `took_masked`, field by field: `job` borrows `self.rerun`.
+            self.reruns.mask.count(&m);
+            self.l4_masked.push(m);
         }
         // The feed stays within RERUN_FEED_AHEAD of the job's frame, so a long backlog read from the log on disk
         // doesn't pile up in the job's queue.
