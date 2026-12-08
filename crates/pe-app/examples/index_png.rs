@@ -159,6 +159,8 @@ fn main() {
         draw_rays: true,
         view: Some(view.clone()),
         turns: 0,
+        typed: Vec::new(),
+        keyboard: false,
     };
     // The first frame aims the worker; a later one shows what it read.
     ui.frame(&input);

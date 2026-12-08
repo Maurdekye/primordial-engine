@@ -21,7 +21,7 @@ use pe_seams::{FrameView, HostTime, RigPose, ViewFlags};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::camera::{Camera, DepthRange, Fov};
@@ -196,6 +196,48 @@ struct Pointer {
     clicks: u32,
     /// The look's drag since the last frame, pixels: the walker's turn and pitch.
     look: [f64; 2],
+    /// Ctrl is down (Ctrl+V pastes into a text field).
+    ctrl: bool,
+    /// The UI's text field has the keyboard (its last frame's [`crate::menu::UiOutput::text`]): keys are typed, not
+    /// controls.
+    typing: bool,
+    /// The keys typed since the last frame, while `typing`.
+    typed: Vec<crate::menu::Typed>,
+}
+
+/// A movement key's place in [`Pointer::keys`].
+fn control_index(k: PhysicalKey) -> Option<usize> {
+    Some(match k {
+        PhysicalKey::Code(KeyCode::KeyW) => 0,
+        PhysicalKey::Code(KeyCode::KeyA) => 1,
+        PhysicalKey::Code(KeyCode::KeyS) => 2,
+        PhysicalKey::Code(KeyCode::KeyD) => 3,
+        PhysicalKey::Code(KeyCode::Space) => 4,
+        PhysicalKey::Code(KeyCode::KeyC) => 5,
+        PhysicalKey::Code(KeyCode::KeyQ) => 6,
+        PhysicalKey::Code(KeyCode::KeyE) => 7,
+        _ => return None,
+    })
+}
+
+/// What a key press types into a text field that has the keyboard, if anything: the layout's characters (no control
+/// characters), Backspace (repeating), Enter, Escape and Ctrl+V. With Ctrl down a letter types nothing (Ctrl+V is
+/// paste), but any other character still types: Windows reports AltGr as Ctrl+Alt, and AltGr gives `[` and `]` (an
+/// IPv6 address's brackets) on German and French layouts (@engine-architect L3). winit's `text` leaves Ctrl out.
+fn typed_keys(key: &Key, text: Option<&str>, repeat: bool, ctrl: bool, out: &mut Vec<crate::menu::Typed>) {
+    use crate::menu::Typed;
+    match key {
+        Key::Named(NamedKey::Backspace) => out.push(Typed::Backspace),
+        Key::Named(NamedKey::Enter) if !repeat => out.push(Typed::Enter),
+        Key::Named(NamedKey::Escape) if !repeat => out.push(Typed::Escape),
+        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
+            if !repeat {
+                out.push(Typed::Paste);
+            }
+        }
+        Key::Character(c) if ctrl && c.chars().any(char::is_alphabetic) => {}
+        _ => out.extend(text.unwrap_or("").chars().filter(|c| !c.is_control()).map(Typed::Char)),
+    }
 }
 
 /// The desktop controls (render.md 9), two lines at the bottom of the window: shown for [`HELP_S`] seconds of the
@@ -591,10 +633,19 @@ impl DesktopView {
                 draw_rays: false,
                 view: Some(view.clone()),
                 turns: std::mem::take(&mut self.pointer.turns),
+                typed: std::mem::take(&mut self.pointer.typed),
+                keyboard: true,
             })
         });
         self.pointer.clicks = 0;
         let ui_took = ui_out.as_ref().is_some_and(|o| o.took[2]);
+        // A text field took the keyboard: the controls held then let go, so the player stops where they are.
+        let typing = ui_out.as_ref().is_some_and(|o| o.text);
+        if typing && !self.pointer.typing {
+            let p = &mut self.pointer;
+            (p.keys, p.strike, p.help) = ([false; 8], false, false);
+        }
+        self.pointer.typing = typing;
         let input = PointerInput {
             at: now,
             origin: camera.pose.pos,
@@ -696,6 +747,8 @@ impl DesktopView {
         // The button's release may never arrive while unfocused: a held grab lets go (@design-reviewer, bf02b942).
         self.pointer.left = false;
         self.pointer.shift = false;
+        // Ctrl too: one stuck down would keep a text field from taking any character (@engine-architect L2).
+        self.pointer.ctrl = false;
         self.pointer.strike = false;
         let at = (self.cfg.clock)();
         let still = self.walker.standstill(at);
@@ -763,9 +816,23 @@ impl DesktopView {
                     MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
                 };
             }
-            WindowEvent::ModifiersChanged(ref m) => self.pointer.shift = m.state().shift_key(),
+            WindowEvent::ModifiersChanged(ref m) => {
+                self.pointer.shift = m.state().shift_key();
+                self.pointer.ctrl = m.state().control_key();
+            }
             WindowEvent::KeyboardInput { ref event, .. } => {
                 let down = event.state == ElementState::Pressed;
+                // While a text field has the keyboard, a press types; Tab still toggles the menu. A release still
+                // lets go of a control pressed before (none is held: they were let go when typing began).
+                if self.pointer.typing && event.physical_key != PhysicalKey::Code(KeyCode::Tab) {
+                    if down {
+                        let (p, text) = (&mut self.pointer, event.text.as_deref());
+                        typed_keys(&event.logical_key, text, event.repeat, p.ctrl, &mut p.typed);
+                    } else if let Some(i) = control_index(event.physical_key) {
+                        self.pointer.keys[i] = false;
+                    }
+                    return false;
+                }
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyH) {
                     self.pointer.help = down;
                     return false;
@@ -789,17 +856,7 @@ impl DesktopView {
                     self.pointer.tab |= down && !event.repeat;
                     return false;
                 }
-                let i = match event.physical_key {
-                    PhysicalKey::Code(KeyCode::KeyW) => 0,
-                    PhysicalKey::Code(KeyCode::KeyA) => 1,
-                    PhysicalKey::Code(KeyCode::KeyS) => 2,
-                    PhysicalKey::Code(KeyCode::KeyD) => 3,
-                    PhysicalKey::Code(KeyCode::Space) => 4,
-                    PhysicalKey::Code(KeyCode::KeyC) => 5,
-                    PhysicalKey::Code(KeyCode::KeyQ) => 6,
-                    PhysicalKey::Code(KeyCode::KeyE) => 7,
-                    _ => return false,
-                };
+                let Some(i) = control_index(event.physical_key) else { return false };
                 self.pointer.keys[i] = down;
             }
             WindowEvent::RedrawRequested => {
@@ -883,6 +940,38 @@ pub fn run_desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys typed into a text field: the layout's characters, Backspace that repeats, one Enter or Escape per press,
+    /// Ctrl+V as paste and nothing else with Ctrl.
+    #[test]
+    fn a_text_field_gets_the_typed_characters_and_its_editing_keys() {
+        use crate::menu::Typed;
+        let mut out = Vec::new();
+        let ch = |c: &str| Key::Character(c.into());
+        typed_keys(&ch("1"), Some("1"), false, false, &mut out);
+        typed_keys(&ch(":"), Some(":"), true, false, &mut out);
+        typed_keys(&Key::Named(NamedKey::Backspace), Some("\u{8}"), true, false, &mut out);
+        typed_keys(&Key::Named(NamedKey::Enter), Some("\r"), false, false, &mut out);
+        typed_keys(&Key::Named(NamedKey::Enter), Some("\r"), true, false, &mut out);
+        typed_keys(&Key::Named(NamedKey::Escape), Some("\u{1b}"), false, false, &mut out);
+        typed_keys(&ch("v"), Some("v"), false, true, &mut out);
+        typed_keys(&ch("V"), Some("V"), true, true, &mut out);
+        typed_keys(&ch("a"), Some("a"), false, true, &mut out);
+        typed_keys(&Key::Named(NamedKey::Tab), Some("\t"), false, false, &mut out);
+        typed_keys(&Key::Named(NamedKey::Shift), None, false, false, &mut out);
+        // AltGr+8 on a German layout: Windows says Ctrl (and Alt) is down.
+        typed_keys(&ch("["), Some("["), false, true, &mut out);
+        let want = [
+            Typed::Char('1'),
+            Typed::Char(':'),
+            Typed::Backspace,
+            Typed::Enter,
+            Typed::Escape,
+            Typed::Paste,
+            Typed::Char('['),
+        ];
+        assert_eq!(out, want);
+    }
 
     #[test]
     fn the_window_shows_the_status_then_the_controls_then_the_notices() {
