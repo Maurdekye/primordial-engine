@@ -2919,6 +2919,139 @@ fn a_job_whose_feed_meets_a_frame_the_source_dropped_after_it_started_counts_fee
     assert_eq!(live.faults(), faults + 1, "one fault for the change, as the no-base path counts");
 }
 
+/// (A)'s records gap (@fable-reviewer's reading, the coordinator's ruling of 2026-12-08): a chain's pushes from D
+/// arrive on time and the live line steps them; then a cut made without them goes final with no swap standing (an
+/// ordinary re-base, which gives [D, the cut) the lacking history's outcomes and holds the pushes over). Another
+/// chain's backlog from X, above D, then starts a job whose install notes records from X up only, and the cuts holding
+/// both go final after its swap, from T or from the next grid frame. Before (A) the held-over rule re-ran from D and
+/// noted [D, X) again; a decline must not leave the lacking history's outcomes there. Returns the replica, the
+/// verdicts, and the entries in [D, X) whose outcome differs from the reference's once every cut went final
+/// ([`GapRun`]).
+fn rebase_then_late_run(x: u64, from_t: bool) -> GapRun {
+    let (live, mut s, _) = small_pit(1200, 16, 10_000, Some(30), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 300, Some(1), None);
+    let floor = live.floor_frame();
+    assert!(floor >= Frame(288) && floor < Frame(300), "the cuts final to about 296: {floor:?}");
+    let lacking_at = floor.0 + 8 * K;
+    // The first push stamped above the floor (and above the newest cut voted, 300): its chain's pushes from there are
+    // the ones the lacking cut leaves out.
+    let first = s.entries.range(Frame(floor.0 + 8)..).flat_map(|(_, es)| es).next().expect("a push above the floor");
+    let (d, dark) = (first.entry.stamp.0, first.entry.chain);
+    let later = s.entries.range(Frame(x)..).flat_map(|(_, es)| es).find(|e| e.entry.chain != dark);
+    let later = later.expect("another chain's push");
+    let (x, b) = (later.entry.stamp.0, later.entry.chain);
+    assert!(d < x && x < lacking_at, "D {d} < X {x} < the lacking cut's frame {lacking_at}");
+    let mut held: Vec<SignedEntry> = Vec::new();
+    for es in s.entries.range_mut(Frame(x)..Frame(1000)).map(|(_, es)| es) {
+        held.extend(es.iter().filter(|e| e.entry.chain == b).cloned());
+        es.retain(|e| e.entry.chain != b);
+    }
+    let (mut without, mut ws, _) = small_pit(1200, 16, 10_000, None, None);
+    for es in ws.entries.range_mut(Frame(d)..).map(|(_, es)| es) {
+        es.retain(|e| e.entry.chain != dark || e.entry.stamp >= Frame(1000));
+        es.retain(|e| e.entry.chain != b || e.entry.stamp < Frame(x) || e.entry.stamp >= Frame(1000));
+    }
+    let (mut oracle, mut all, _) = small_pit(1200, 16, 10_000, None, None);
+    // Finality stalls; the present runs on, the live line stepping the dark chain's pushes on time.
+    let mut present = 300;
+    while present < 1000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().started, 0, "no job yet: {:?}", live.reruns());
+    without.advance(Frame(lacking_at + 2), &mut ws);
+    let lacking = cut_at(&ws, 2001, lacking_at);
+    let root = without.grid_root(Frame(lacking_at)).expect("the set without the pushes");
+    let rebased = live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s);
+    assert_eq!(rebased, Finalized::Agreed, "the lacking cut re-bases the live line");
+    assert!(live.rerun_floor().is_none(), "no swap stands at the ordinary re-base");
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    // The other chain's backlog from X: its job swaps in.
+    let newest = held.iter().map(|e| e.entry.stamp).max().expect("held");
+    for e in held {
+        s.add(e);
+    }
+    s.horizon = Some(newest);
+    while (live.reruns().swaps == 0 || live.rerun_status().job.is_some()) && present < 3000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("the backlog's job swapped in");
+    oracle.advance(Frame(t.0 + 4 * K + 2), &mut all);
+    let mut height = 2001;
+    let mut g = if from_t { t.0 } else { lacking_at + K };
+    let mut verdicts = Vec::new();
+    while g <= t.0 + 2 * K {
+        height += 1;
+        let cut = cut_at(&s, height, g);
+        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
+        let fc = FinalCut { cut, root: want, voters: vec![] };
+        let mut verdict = live.finalize(&fc, &mut s);
+        while verdict == Finalized::NotReady && present < 4000 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            verdict = live.finalize(&fc, &mut s);
+        }
+        verdicts.push((g, verdict));
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        g += if g < t.0 { (t.0 - g).min(8 * K) / K * K } else { K }.max(K);
+    }
+    // Any job the cuts started runs out.
+    while live.rerun_status().job.is_some() && present < 5000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let ids: Vec<_> = s.entries.range(Frame(d)..Frame(x)).flat_map(|(_, es)| es.iter().map(SignedEntry::id)).collect();
+    let differ: Vec<_> = ids.into_iter().filter(|e| live.outcome(e) != oracle.outcome(e)).collect();
+    eprintln!(
+        "rebase then late (X {x}, from_t {from_t}): floor {floor:?}, D {d}, lacking {lacking_at}, T {t:?}; \
+         verdicts {verdicts:?}; {:?}; faults {}; {} of [D, X) differ",
+        live.reruns(),
+        live.faults(),
+        differ.len()
+    );
+    GapRun { live, verdicts, differ, d, x }
+}
+
+/// [`rebase_then_late_run`]'s result: the replica, each cut holding the pushes with its verdict, the entries in
+/// [D, X) whose outcome differs from the reference's, and D and X.
+struct GapRun {
+    live: ReplicaImpl<PeWorld>,
+    verdicts: Vec<(u64, Finalized)>,
+    differ: Vec<pe_seams::EntryRef>,
+    d: u64,
+    x: u64,
+}
+
+/// (A)'s records gap, red first: after an ordinary re-base held a chain's pushes over, and a later job's install
+/// noted records from X up only, the cuts holding the pushes go final; the outcomes in [D, X) must be the reference's,
+/// whether the cuts go final from T (C1's side) or below it (C2's), and every cut agrees with the reference.
+#[test]
+fn a_held_over_decline_after_an_ordinary_re_base_leaves_no_lacking_outcomes_below_the_install() {
+    for from_t in [true, false] {
+        let GapRun { live, verdicts, differ, d, x } = rebase_then_late_run(312, from_t);
+        assert!(
+            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
+            "from_t {from_t}: every cut agreed with the reference: {verdicts:?}"
+        );
+        let r = live.reruns();
+        assert_eq!(
+            (r.started, r.failed, r.no_base, r.held_in_swap),
+            (2, 0, 0, 0),
+            "from_t {from_t}: the held-over pushes' job starts, as before (A): {r:?}"
+        );
+        assert_eq!(live.faults(), 0, "from_t {from_t}: no fault");
+        assert!(
+            differ.is_empty(),
+            "from_t {from_t}: outcomes in [D {d}, X {x}) differ from the reference's: {differ:?}; {:?}",
+            live.reruns()
+        );
+    }
+}
+
 /// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
 /// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
 #[test]

@@ -485,6 +485,12 @@ struct SwapKept {
     /// passes frames no span needs ([`ReplicaImpl::trim_swap_kept`]). Below it nothing was kept, so a restore gives
     /// nothing back there (an empty frame would retract what views carried).
     from: Option<Frame>,
+    /// The lowest frame the installs since the last ordinary re-base (no swap kept, [`ReplicaImpl::rebase_on_floor`])
+    /// noted records from; never raised by the floor. A held-over entry below it has the lacking history's records if
+    /// such a re-base gave its frame that history, and no restore covers it, so (A) declines no job for it
+    /// (@fable-reviewer's records gap: the ordinary re-base, then a later late entry's install noting from above the
+    /// held-over entry only).
+    noted_from: Option<Frame>,
 }
 
 /// The entries at `f` wherever the replica reads them (a re-run's fold and feed, a lacked import's frames, L4's dry
@@ -2734,25 +2740,30 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // (A): the copy's records and activation records below T, kept for a kept re-base's span to get back. An
         // earlier swap's below this one's late entry stay, this one's replace the rest, and a kept span ends at that
         // entry: from it up the span is this swap's now, its records just noted (the newest there), and its signature
-        // records above it this swap's (@neon-reviewer). A span from at or above the entry goes whole.
-        self.swap_kept.records.retain(|(r, _)| r.frame < low);
-        self.swap_kept.records.extend(swap.records.iter().filter(|(r, _)| r.frame >= low && r.frame < t).cloned());
-        let _ = self.swap_kept.acts.split_off(&low);
-        self.swap_kept.acts.extend(swap.acts.range(low..t).map(|(f, a)| (*f, a.clone())));
-        self.swap_kept.from = Some(self.swap_kept.from.map_or(low, |f| f.min(low)));
-        self.swap_kept.span = self.swap_kept.span.map(|(g, end)| (g, end.min(low))).filter(|(g, end)| g < end);
+        // records above it this swap's (@neon-reviewer). A span from at or above the entry goes whole. Only from the
+        // copy's base, though: a change below it that arrived while the job ran (its follow-up's) lowered `rerun_low`,
+        // but the copy has no records there, so nothing below its base is replaced, retracted or counted as noted
+        // (@neon-reviewer's Medium on the records-gap guard).
+        let noted = low.max(self.rerun_base);
+        self.swap_kept.records.retain(|(r, _)| r.frame < noted);
+        self.swap_kept.records.extend(swap.records.iter().filter(|(r, _)| r.frame >= noted && r.frame < t).cloned());
+        let _ = self.swap_kept.acts.split_off(&noted);
+        self.swap_kept.acts.extend(swap.acts.range(noted..t).map(|(f, a)| (*f, a.clone())));
+        self.swap_kept.from = Some(self.swap_kept.from.map_or(noted, |f| f.min(noted)));
+        self.swap_kept.noted_from = Some(self.swap_kept.noted_from.map_or(noted, |f| f.min(noted)));
+        self.swap_kept.span = self.swap_kept.span.map(|(g, end)| (g, end.min(noted))).filter(|(g, end)| g < end);
         if self.swap_kept.span.is_some() {
-            self.swap_kept.sigs.retain(|f, _| *f <= low);
+            self.swap_kept.sigs.retain(|f, _| *f <= noted);
         } else {
             self.swap_kept.sigs.clear();
         }
         // P4b: the copy's activation records there, as a replay's: each frame's supersede what views carried for it,
         // and its keys the copy didn't produce are retracted (S5 v1.8; pe-api's told activations take the newest).
         let mut acts = swap.acts;
-        for f in (low.0..t.0).map(Frame) {
+        for f in (noted.0..t.0).map(Frame) {
             self.note_acts(f, acts.remove(&f).unwrap_or_default());
         }
-        for (mut record, seen) in swap.records.into_iter().filter(|(r, _)| r.frame >= low && r.frame < t) {
+        for (mut record, seen) in swap.records.into_iter().filter(|(r, _)| r.frame >= noted && r.frame < t) {
             record.corrected = record.frame < told;
             self.outcomes.insert(record.entry, (record.frame, record.outcome.clone()));
             self.note(record, seen);
@@ -3010,6 +3021,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // - At or above T: with no job running or waiting, when T's held state holds every due entry, the cut roots
         //   from it (C1 below). If C1 then finds the cut's set at T isn't that state's vector, the job starts there.
         // Either way the cut's going final gives a kept re-base's span the swap's records ([`Self::restore_kept`]).
+        // Only where they are the swap's line's (`SwapKept::noted_from`): an install since the last ordinary re-base
+        // noted records from at or below the lowest due entry. An ordinary re-base before a later late entry's swap
+        // left the lacking history's outcomes below that entry (@fable-reviewer's records gap), so the job starts.
+        let lowest_due = (self.held_over.values())
+            .filter(|(_, seen, started)| !*started && cut.includes(&seen.chain, seen.seq))
+            .map(|(f, ..)| *f)
+            .min();
+        let noted = lowest_due.is_none_or(|f| self.swap_kept.noted_from.is_some_and(|n| n <= f));
         let swap_line = self.rerun_floor.is_some() && !self.rerun_live_rebased;
         let below_t = self.rerun_floor.is_some_and(|(t, _)| cut.at.frame < t);
         let running = self.rerun.is_some() || self.rerun_pending.is_some();
@@ -3023,6 +3042,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             })
         };
         let decline = swap_line
+            && noted
             && if below_t {
                 running || (self.rerun_late && passed())
             } else {
@@ -7693,8 +7713,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // while the state doesn't, so a second lacking cut below T would otherwise find none and keep the swap
             // line's outcomes, records and signature heads in [floor, its frame) (@neon-reviewer's 2 on (ii)).
             self.root_work_changed_at(at);
-        } else if let Some(k) = self.roll_back(at) {
-            self.note_rollback_depth(k);
+        } else {
+            // (A): this re-base gives `[g, at)` the cut's history, which no restore takes back, so no install before it
+            // noted the swap's records there.
+            self.swap_kept.noted_from = None;
+            if let Some(k) = self.roll_back(at) {
+                self.note_rollback_depth(k);
+            }
         }
         self.live.insert(at, root);
         self.record_floor_sig(at, root);
