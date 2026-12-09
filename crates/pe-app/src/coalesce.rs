@@ -19,8 +19,12 @@
 //!   the one before it moved, or the other way round. A held `Move` is previewed (pe-replica's `preview_move`), which
 //!   carries a steady walk, a turn or a stick ramp, but a stop previewed only brakes the body from its arrival on, so it
 //!   walks on past the stop until the release and snaps back
-//!   (@ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b, option (c)). The mark is the stick's
-//!   rest, not its size or direction, so no threshold decides it;
+//!   (@ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b, option (c));
+//! - a `Move` that, with the others held since the last release, would misplace the body past [`MOVE_MARK_M`] (3 cm):
+//!   its commanded velocity's change in world axes, heading and stick yaw included, times how many frames late it came,
+//!   each sample counted once (mark (b)). A preview carries the new velocity from its arrival, but the frames the body
+//!   already walked on the older one stay walked until the release: a sidestep or a quarter turn at full stick, 100 ms
+//!   late, left it 56 cm out held. A steady walk or a smooth curve stays held;
 //! - this member's own grasp edge, a close or an open, in the tick ([`Coalesce::flush`]), so its grab, release or throw
 //!   is stepped on the corrected world.
 //!
@@ -41,6 +45,18 @@ use std::time::Duration;
 /// The longest a change is held, in host time from the first held one: at most one coalesced pose rollback in that
 /// time, unless something urgent comes.
 pub const WINDOW: Duration = Duration::from_millis(100);
+
+/// The most a held `Move` may misplace the other player's body before the change goes at once, in metres (mark (b),
+/// @coordinator-opus's ruling after the 100 ms link measurement;
+/// @ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b). A preview can't take back the frames
+/// the body already walked on the older input, so a late `Move` misplaces it by the change of its commanded velocity
+/// times how late it came. Summed over the held `Move`s since the last release; past this, the change goes at once.
+/// Measured [V, release, link 100 ms]: a sidestep or a quarter turn at full stick misplaced the body by up to 56 cm
+/// held, 0 with the mark; a smooth curve by 2.9 cm at 65 rollbacks against 59 unmarked and 353 rolled back at once.
+pub const MOVE_MARK_M: f64 = 0.03;
+
+/// How long mark (b) remembers a `Move` it counted, in seconds of frames: a few hundred small entries per player.
+const MARK_KEEP_S: u64 = 2;
 
 /// How far before a changed span a pose's predecessor is looked for, in frames. Poses come every frame while a hand
 /// is tracked; none in reach counts as a grip edge, and rolls back at once.
@@ -63,6 +79,9 @@ pub struct CoalesceStats {
     pub unclamped: u64,
     /// Held changes let go early by this member's own grasp edge ([`Coalesce::flush`]).
     pub flushed: u64,
+    /// Changes that went at once because the held `Move`s would misplace a body past [`MOVE_MARK_M`] (mark (b));
+    /// also counted in `urgent`.
+    pub marked: u64,
 }
 
 /// The coalescer's state across ticks.
@@ -80,6 +99,16 @@ pub struct Coalesce {
     /// The replica's re-run of a late entry is under way ([`Coalesce::set_rerun`]): no held frame is raised.
     rerun: bool,
     pub stats: CoalesceStats,
+    /// Mark (b): the misplacement the held `Move`s leave, summed since the last release, in full-stick frames (a
+    /// full stick's change for one frame late is one), and the limit in the same units ([`MOVE_MARK_M`] at this
+    /// world's rate and walk speed, [`Coalesce::with_rate`]).
+    mark_err: f64,
+    mark_limit: f64,
+    /// This world's rate ([`Coalesce::with_rate`]), for pruning `mark_counted` by [`MARK_KEEP_S`].
+    hz: u32,
+    /// The `Move` entries already counted, with their frames, so each is counted once: kept [`MARK_KEEP_S`] of frames,
+    /// and never below the final cut.
+    mark_counted: std::collections::BTreeMap<EntryRef, Frame>,
 }
 
 impl Default for Coalesce {
@@ -91,7 +120,26 @@ impl Default for Coalesce {
 impl Coalesce {
     /// A coalescer holding changes for at most `window`; zero passes every change through.
     pub fn new(window: Duration) -> Coalesce {
-        Coalesce { window, now: None, gap: 0, held: None, flush: false, rerun: false, stats: CoalesceStats::default() }
+        Coalesce {
+            window,
+            now: None,
+            gap: 0,
+            held: None,
+            flush: false,
+            rerun: false,
+            stats: CoalesceStats::default(),
+            mark_err: 0.0,
+            mark_limit: mark_limit(60),
+            hz: 60,
+            mark_counted: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// This world's rate, which mark (b)'s limit depends on (a frame late is longer at a lower rate). 60 Hz until set.
+    pub fn with_rate(mut self, hz: u32) -> Coalesce {
+        self.mark_limit = mark_limit(hz);
+        self.hz = hz.max(1);
+        self
     }
 
     /// The window (zero: off). The budget's keep-up floor covers the needs of this much time's calls
@@ -140,7 +188,26 @@ impl Coalesce {
         // At or past the stepped frame, a change is no rollback: the replica will step those frames with it anyway.
         let mut urgent = None;
         if let Some(f) = changed.filter(|f| *f < stepped) {
-            if poses_only(source, f, stepped) {
+            // Pruned by frame, so the set doesn't depend on there being final cuts (@engine-architect): kept for
+            // MARK_KEEP_S, well past where a late link's spans still reach a sample (a 100 ms link's entry stays inside
+            // the next spans for about 16 frames; @fable-reviewer), and never below the final cut.
+            let mut keep = Frame(stepped.0.saturating_sub(u64::from(self.hz) * MARK_KEEP_S));
+            if let Some(c) = source.final_cut() {
+                keep = keep.max(c.cut.at.frame);
+            }
+            self.mark_counted.retain(|_, f| *f >= keep);
+            let poses = poses_only(source, f, stepped);
+            if !poses {
+                // The rollback this span starts corrects its Moves too: count them now, so a later report reaching
+                // back over them doesn't count them again (@fable-reviewer).
+                let _ = move_error(source, f, stepped, &mut self.mark_counted);
+            }
+            let over = poses && {
+                self.mark_err += move_error(source, f, stepped, &mut self.mark_counted);
+                self.mark_err > self.mark_limit
+            };
+            self.stats.marked += u64::from(over);
+            if poses && !over {
                 self.held = Some(self.held.map_or((f, now), |(h, t)| (h.min(f), t)));
                 self.stats.held += 1;
             } else {
@@ -156,6 +223,11 @@ impl Coalesce {
             held_for.saturating_add(self.gap) > window
         });
         let held = if urgent.is_some() || due || flush { self.held.take().map(|(f, _)| f) } else { None };
+        if urgent.is_some() || due || flush {
+            // The release corrects what was held: the misplacement starts again from nothing. What was counted stays
+            // counted, so a sample still inside a later span isn't counted again.
+            self.mark_err = 0.0;
+        }
         if held.is_some() && urgent.is_none() {
             if due {
                 self.stats.released += 1;
@@ -227,6 +299,80 @@ fn poses_only(source: &dyn EntrySource, from: Frame, to: Frame) -> bool {
         }
     }
     true
+}
+
+/// Mark (b)'s limit in full-stick frames at `hz`: [`MOVE_MARK_M`] over how far a full stick walks a body in one frame.
+/// The walk speed is the player step's constant ([`pe_physics::PLAYER`]); a world or player walking at another speed
+/// would need it here too, or the limit in metres drifts (@fable-reviewer).
+fn mark_limit(hz: u32) -> f64 {
+    MOVE_MARK_M * f64::from(hz.max(1)) / f64::from(pe_physics::PLAYER.max_walk)
+}
+
+/// Mark (b): for each `Move` sample stepped in `from..to` not counted yet, the change of its commanded velocity in
+/// world axes from the sample before it (stick / 127, turned by heading + stick yaw, as the step walks it) times the
+/// frames it is late (`to` less its frame). The first sample's predecessor is the body's newest sample within
+/// [`LOOK_BACK`] below `from`, or the one before it in the span.
+fn move_error(
+    source: &dyn EntrySource,
+    from: Frame,
+    to: Frame,
+    counted: &mut std::collections::BTreeMap<EntryRef, Frame>,
+) -> f64 {
+    // As pe-replica's player step walks it (players.rs `input`), at a full stick of 1.
+    fn vel(s: &pe_world::player::MoveSample) -> [f64; 2] {
+        let axis = |v: i8| f32::from(v) / 127.0;
+        let w = pe_physics::walk_axes([axis(s.stick[0]), axis(s.stick[1])], s.heading.wrapping_add(s.stick_yaw));
+        [f64::from(w[0]), f64::from(w[1])]
+    }
+    let newest_below = |author: MemberKey, body: ObjectId| -> Option<[f64; 2]> {
+        for f in (from.0.saturating_sub(LOOK_BACK)..from.0).rev().map(Frame) {
+            let entries = source.entries_at(f)?;
+            for e in entries.iter().rev().filter(|e| e.entry.author == author) {
+                if let Some(Input::Move { body: b, samples, .. }) = Input::decode(&e.entry.payload)
+                    && b == body
+                {
+                    // The sample stepped at from - 1: a pack's item for that frame, or its last if it has run out
+                    // (@engine-architect's nit).
+                    let i = (from.0 - 1 - f.0).min(samples.len().saturating_sub(1) as u64) as usize;
+                    return samples.get(i).map(vel);
+                }
+            }
+        }
+        None
+    };
+    let mut last: Vec<((MemberKey, ObjectId), [f64; 2])> = Vec::new();
+    let mut err = 0.0;
+    for f in (from.0..to.0).map(Frame) {
+        let Some(entries) = source.entries_at(f) else { continue };
+        for e in entries {
+            let Some(Input::Move { body, samples, .. }) = Input::decode(&e.entry.payload) else { continue };
+            let k = (e.entry.author, body);
+            let mut prev = match last.iter().find(|(x, _)| *x == k) {
+                Some((_, v)) => Some(*v),
+                None => newest_below(k.0, k.1),
+            };
+            let fresh = !counted.contains_key(&e.id());
+            for (i, s) in samples.iter().enumerate() {
+                let v = vel(s);
+                let at = f.0 + i as u64;
+                if fresh
+                    && at < to.0
+                    && let Some(p) = prev
+                {
+                    err += ((v[0] - p[0]).powi(2) + (v[1] - p[1]).powi(2)).sqrt() * (to.0 - at) as f64;
+                }
+                prev = Some(v);
+            }
+            if fresh {
+                counted.insert(e.id(), f);
+            }
+            match last.iter_mut().find(|(x, _)| *x == k) {
+                Some(slot) => slot.1 = prev.unwrap_or([0.0, 0.0]),
+                None => last.push((k, prev.unwrap_or([0.0, 0.0]))),
+            }
+        }
+    }
+    err
 }
 
 /// What a pose is keyed by: a hand, or a player body's moves.
@@ -409,6 +555,48 @@ mod tests {
         c.filter(changed.map(Frame), Frame(stepped), src)
     }
 
+    /// Member 1's body walking at full stick, one `Move` a frame in `frames`: forward, and full right from `side_from`.
+    fn walk(keys: &TestKeys, frames: std::ops::Range<u64>, side_from: u64) -> Src {
+        let mut b = EntryBuilder::new(keys, 1);
+        let mut src = Src::default();
+        for f in frames {
+            let sample = pe_world::player::MoveSample {
+                stick: if f >= side_from { [127, 0] } else { [0, 127] },
+                stick_yaw: 0,
+                heading: 0,
+                jumps: 0,
+                head_pos: [0.0, 1.6, 0.0],
+                head_rot: [0.0, 0.0, 0.0, 1.0],
+                tracked: true,
+            };
+            let input = Input::Move { body: ObjectId::from_u128(9), samples: vec![sample], hold: 0 };
+            src.frames.entry(f).or_default().push(b.next(Class::Input, Frame(f), Bytes::from(input.encode())));
+        }
+        src
+    }
+
+    /// Mark (b): a held walk stays held, but a sidestep whose lateness would misplace the body past
+    /// [`MOVE_MARK_M`] goes at once with what is held, and each sample counts once: once the release has corrected it,
+    /// a later report whose span still holds it doesn't count it again.
+    #[test]
+    fn a_late_sidestep_goes_at_once_and_each_move_counts_once() {
+        let keys = TestKeys::new(5, 2);
+        let src = walk(&keys, 0..40, 20);
+        let mut c = Coalesce::default();
+        // A steady walk, 3 frames late: held.
+        assert_eq!(at(&mut c, 0, Some(15), 18, &src), None);
+        // The sidestep at 20, 2 frames late: sqrt(2) x 2 full-stick frames, past 0.36 (3 cm at 5 m/s and 60 Hz).
+        assert_eq!(at(&mut c, 10, Some(20), 22, &src), Some(Frame(15)));
+        assert_eq!((c.stats.marked, c.stats.urgent, c.stats.held), (1, 1, 1));
+        // Walking right on, late: no change of velocity, held.
+        assert_eq!(at(&mut c, 20, Some(21), 23, &src), None);
+        // A report from 20 again (its span holds the sidestep): counted already, so still held.
+        assert_eq!(at(&mut c, 30, Some(20), 24, &src), None);
+        assert_eq!((c.stats.marked, c.stats.held), (1, 3));
+        // At 30 Hz the same lateness misplaces twice as far, and a world's limit follows its rate.
+        assert!(mark_limit(30) < mark_limit(60));
+    }
+
     #[test]
     fn poses_are_held_and_let_go_together_at_the_last_tick_inside_the_window() {
         let keys = TestKeys::new(5, 2);
@@ -430,7 +618,10 @@ mod tests {
             assert_eq!(at(&mut c, ms, Some(53 + (ms as u64 - 110) / 10), 70, &src), None, "{ms} ms");
         }
         assert_eq!(at(&mut c, 210, Some(60), 70, &src), Some(Frame(53)));
-        assert_eq!(c.stats, CoalesceStats { held: 13, released: 2, urgent: 0, clamped: 0, unclamped: 0, flushed: 0 });
+        assert_eq!(
+            c.stats,
+            CoalesceStats { held: 13, released: 2, urgent: 0, clamped: 0, unclamped: 0, flushed: 0, marked: 0 }
+        );
         // A change at or past the stepped frame is no rollback: dropped, and it lets nothing held go.
         assert_eq!(at(&mut c, 220, Some(68), 71, &src), None);
         assert_eq!(at(&mut c, 230, Some(71), 71, &src), None);

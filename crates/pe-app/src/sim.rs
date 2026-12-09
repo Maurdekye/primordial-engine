@@ -1278,14 +1278,15 @@ impl Sim {
         let lead =
             SimRate::new(clock.rate_hz()).map(|r| crate::stamp::StampLead::pinned(crate::stamp::LeadConfig::m1(r), 0));
         let motion = crate::stamp::Motion::new(crate::stamp::MotionConfig::m1(clock.rate_hz()));
-        let span = need_span(crate::coalesce::WINDOW, clock.rate_hz());
+        let hz = clock.rate_hz();
+        let span = need_span(crate::coalesce::WINDOW, hz);
         Sim {
             agree,
             replica,
             clock,
             slot,
             driver: Driver::new(),
-            coalesce: crate::coalesce::Coalesce::default(),
+            coalesce: crate::coalesce::Coalesce::default().with_rate(hz),
             cost_probe: crate::world::cost_probe(),
             budget: {
                 let mut budget = budget;
@@ -1681,7 +1682,7 @@ impl Sim {
     /// The coalesced pose rollbacks' window in host time ([`crate::coalesce`]; default [`crate::coalesce::WINDOW`]):
     /// zero rolls back for every change at once.
     pub fn with_coalesce_window(mut self, window: Duration) -> Sim {
-        self.coalesce = crate::coalesce::Coalesce::new(window);
+        self.coalesce = crate::coalesce::Coalesce::new(window).with_rate(self.clock.rate_hz());
         self.budget.set_need_span(need_span(window, self.clock.rate_hz()));
         self
     }
@@ -12189,6 +12190,10 @@ pub(crate) mod tests {
         Room,
         /// Stands, the stick at rest, the head swaying 3 cm at 0.5 Hz.
         Sway,
+        /// Walks forward at full stick, then at the plan's `stop` full right, in one sample (WASD's W to D).
+        Sidestep,
+        /// Walks forward at full stick, and at the plan's `stop` the heading steps a quarter turn in one sample.
+        Turn,
     }
 
     /// A walk run's plan: what B does, when it stops, and a jump press, if any.
@@ -12197,11 +12202,13 @@ pub(crate) mod tests {
         walk: Walk,
         stop: Frame,
         jump: Option<Frame>,
+        /// The link's one-way delay, ms (25 by default).
+        link_ms: i64,
     }
 
     impl WalkPlan {
         fn new(walk: Walk) -> WalkPlan {
-            WalkPlan { walk, stop: Frame(240), jump: None }
+            WalkPlan { walk, stop: Frame(240), jump: None, link_ms: 25 }
         }
     }
 
@@ -12215,6 +12222,16 @@ pub(crate) mod tests {
         frames: u64,
         plan: WalkPlan,
     ) -> (Vec<(u64, f32, f32)>, u64) {
+        let (out, rollbacks, _, _) = walk_run_full(window, cost, frames, plan);
+        (out, rollbacks)
+    }
+
+    /// A walk run's drawn speeds per view frame (body, hands), A's rollbacks, B's body root's place per view, and A's
+    /// coalescer's counts.
+    type WalkRun = (Vec<(u64, f32, f32)>, u64, Vec<(u64, Pos)>, crate::coalesce::CoalesceStats);
+
+    /// [`walk_run_with`], plus B's body root's place in each of A's views (its lowest id).
+    fn walk_run_full(window: Option<Duration>, cost: Option<Duration>, frames: u64, plan: WalkPlan) -> WalkRun {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
@@ -12229,15 +12246,18 @@ pub(crate) mod tests {
                 let head_x = match self.plan.walk {
                     Walk::Room => t.min(self.stop.0 as f64 * 1e-9),
                     Walk::Sway => 0.03 * (t * std::f64::consts::PI).sin(),
-                    Walk::Stop | Walk::Steer => 0.0,
+                    Walk::Stop | Walk::Steer | Walk::Sidestep | Walk::Turn => 0.0,
                 } as f32;
                 let stick = match self.plan.walk {
                     Walk::Stop if at < self.stop => [0.0, 1.0],
+                    Walk::Sidestep if at >= self.stop => [1.0, 0.0],
+                    Walk::Sidestep | Walk::Turn => [0.0, 1.0],
                     Walk::Steer => [(0.4 * (t * 1.3).sin()) as f32, (0.8 + 0.2 * (t * 0.7).sin()) as f32],
                     _ => [0.0, 0.0],
                 };
                 let heading = match self.plan.walk {
                     Walk::Steer => (t * 0.5 / std::f64::consts::TAU * 4_294_967_296.0) as u64 as u32,
+                    Walk::Turn if at >= self.stop => 1 << 30,
                     _ => 0,
                 };
                 Some(MoveInput {
@@ -12257,8 +12277,8 @@ pub(crate) mod tests {
         let line = pe_world::preset::m1_line();
         let hub = Hub::default();
         let (a, b) = (keys.key(0), keys.key(1));
-        hub.delay.lock().expect("the delays").insert((a, b), 25_000_000);
-        hub.delay.lock().expect("the delays").insert((b, a), 25_000_000);
+        hub.delay.lock().expect("the delays").insert((a, b), plan.link_ms * 1_000_000);
+        hub.delay.lock().expect("the delays").insert((b, a), plan.link_ms * 1_000_000);
         let mut world = pe_world::preset::plane_on(line, 7, pe_world::BlobStore::default(), Pos::ORIGIN);
         let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
         for &m in &members {
@@ -12293,6 +12313,7 @@ pub(crate) mod tests {
         // Drawn speeds: how far B's body (its root) and its hands moved between A's views, per second.
         type Places = (Frame, Vec<(ObjectId, Pos)>);
         let (mut out, mut last): (Vec<(u64, f32, f32)>, Option<Places>) = (Vec::new(), None);
+        let mut roots: Vec<(u64, Pos)> = Vec::new();
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
@@ -12308,6 +12329,9 @@ pub(crate) mod tests {
                 .filter(|o| o.hand_of.is_some_and(|(m, _)| m == b) || (o.body_of == Some(b) && o.hand_of.is_none()))
                 .map(|o| (o.id, o.pos, o.hand_of.is_some()))
                 .collect();
+            if let Some(r) = now_at.iter().filter(|x| !x.2).min_by_key(|x| x.0) {
+                roots.push((v.frame.0, r.1));
+            }
             if let Some((lf, before)) = &last {
                 let per_s = 60.0 / (v.frame.0 - lf.0) as f64;
                 let moved = |hand: bool| {
@@ -12322,7 +12346,8 @@ pub(crate) mod tests {
             }
             last = Some((v.frame, now_at.iter().map(|x| (x.0, x.1)).collect()));
         }
-        (out, sims[0].0.stats().phases.rollbacks)
+        let stats = sims[0].0.stats();
+        (out, stats.phases.rollbacks, roots, stats.coalesce)
     }
 
     /// The fastest drawn speed in `from..to` of a walk run's body (`k` 0) or hands (1).
@@ -12390,7 +12415,8 @@ pub(crate) mod tests {
         let cost = Some(Duration::from_millis(1));
         let frames = 6 * 60;
         for phase in 0..6u64 {
-            let plan = WalkPlan { walk: Walk::Stop, stop: Frame(240 + phase), jump: Some(Frame(150 + phase)) };
+            let plan =
+                WalkPlan { walk: Walk::Stop, stop: Frame(240 + phase), jump: Some(Frame(150 + phase)), link_ms: 25 };
             let (held, _) = walk_run_with(None, cost, frames, plan);
             let (each, _) = walk_run_with(Some(Duration::ZERO), cost, frames, plan);
             let rows = [
@@ -12400,6 +12426,46 @@ pub(crate) mod tests {
             println!("phase {phase}: {rows:.3?}");
             for (what, h, e) in rows {
                 assert!((h - e).abs() <= 1e-3, "phase {phase}, {what}: body {h:.3} m/s held, {e:.3} at once");
+            }
+        }
+    }
+
+    /// A held walk that changes direction at full stick, or curves, with the link 100 ms late (the 11-28 friend test's
+    /// 5-9 frames), against every late input rolled back at once
+    /// (@ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b, mark (b)). A sidestep in one sample
+    /// (W to D) and a quarter turn in one sample, at each phase of the window, and a smooth curve: B's body as A draws
+    /// it held is never more than [`crate::coalesce::MOVE_MARK_M`] from where it is drawn rolled back at once, in the
+    /// same view frame, at most a quarter of the rollbacks. The curve reads 2.9 cm against the 3.1 cm bound: the run is
+    /// deterministic, but a change to the plan's curve may trip it (@fable-reviewer). Without the mark [V, DIAG]: the sidestep and the
+    /// turn 56 cm at worst.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "26 runs of 6 s of two members on the plane: release (--include-ignored)")]
+    fn a_held_walk_that_changes_direction_or_curves_100_ms_late_stays_within_the_mark() {
+        let cost = Some(Duration::from_millis(1));
+        let frames = 6 * 60;
+        let gap = |h: &[(u64, Pos)], e: &[(u64, Pos)]| {
+            h.iter()
+                .filter_map(|x| e.iter().find(|y| y.0 == x.0).map(|y| (x.1 - y.1).0))
+                .map(|d| (d[0] * d[0] + d[2] * d[2]).sqrt())
+                .fold(0.0f64, f64::max)
+        };
+        for walk in [Walk::Steer, Walk::Sidestep, Walk::Turn] {
+            let phases = if walk == Walk::Steer { 0..1u64 } else { 0..6u64 };
+            for phase in phases {
+                let plan = WalkPlan { walk, stop: Frame(240 + phase), jump: None, link_ms: 100 };
+                let (_, held_rb, held, counts) = walk_run_full(None, cost, frames, plan);
+                let (_, each_rb, each, _) = walk_run_full(Some(Duration::ZERO), cost, frames, plan);
+                let out = gap(&held, &each);
+                let marked = counts.marked;
+                println!(
+                    "{walk:?} {phase}: held {out:.3} m off at once; rollbacks {held_rb}/{each_rb}; mark (b) fired {marked}"
+                );
+                if walk != Walk::Steer {
+                    // The one change of direction, counted once end to end (@fable-reviewer).
+                    assert_eq!(counts.marked, 1, "{walk:?} phase {phase}: mark (b) fired {} times", counts.marked);
+                }
+                assert!(out <= crate::coalesce::MOVE_MARK_M + 1e-3, "{walk:?} phase {phase}: {out:.3} m");
+                assert!(held_rb * 4 <= each_rb, "{walk:?} phase {phase}: rollbacks {held_rb} held, {each_rb} at once");
             }
         }
     }
