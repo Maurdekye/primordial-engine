@@ -10067,6 +10067,7 @@ pub(crate) mod tests {
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
         const FRAMES: u64 = 240;
+        const MAX_FRAMES: u64 = 1200;
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let still = clock.host_time_of(Frame(150));
         let keys = TestKeys::new(11, 2);
@@ -10108,10 +10109,26 @@ pub(crate) mod tests {
             }
             sims.push((sim, slot));
         }
-        let period = Duration::from_secs(1) / u32::try_from(RATE.hz()).expect("a rate");
+        let period = Duration::from_secs(1) / RATE.hz();
         let start = std::time::Instant::now();
         let (mut on_thread, mut on_sim) = (0u64, 0u64);
-        for f in 1..=FRAMES {
+        let state = |v: &FrameView| {
+            v.objects
+                .iter()
+                .map(|o| (o.id, o.pos, o.rotation, o.linear_velocity, o.angular_velocity))
+                .collect::<Vec<_>>()
+        };
+        // Past `FRAMES`, on until both members finalize past B's sweep and show the same world, for at most
+        // `MAX_FRAMES` (20 s): in the whole suite the other rows' threads run at normal priority, above a job's, and
+        // can hold A's jobs back for seconds (A final at frame 24 after 240 frames, 2026-12-09; alone, past 150).
+        let settled = |a: &FrameSlot, b: &FrameSlot| {
+            let (Some(va), Some(vb)) = (a.newest(), b.newest()) else { return false };
+            [&va, &vb].iter().all(|v| v.final_frame.is_some_and(|f| f.0 >= 150))
+                && (va.frame, state(&va)) == (vb.frame, state(&vb))
+        };
+        let mut f = 0;
+        while f < FRAMES || (f < MAX_FRAMES && !settled(&sims[0].1, &sims[1].1)) {
+            f += 1;
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
             sims[0].0.tick(now).expect("ticked");
@@ -10133,7 +10150,9 @@ pub(crate) mod tests {
         let (va, vb) = (sims[0].1.newest().expect("A's view"), sims[1].1.newest().expect("B's view"));
         let routing = sims[0].0.replica.resim_report().routing;
         let swaps = sims[0].0.stats().swaps;
-        println!("A: ticks with a job on its thread {on_thread}, on the simulation thread {on_sim}; {routing:?}");
+        println!(
+            "A: {f} frames, ticks with a job on its thread {on_thread}, on the simulation thread {on_sim}; {routing:?}"
+        );
         assert!(routing.deferred > 0 && swaps > 0, "routed and swapped in: {swaps} swaps, {routing:?}");
         // A job on the simulation thread lists as not on a thread; so does an inline rollback to a standing swap
         // (`below_swap_frames`, the routing's known limit), which `on_sim` counts too.
@@ -10141,12 +10160,6 @@ pub(crate) mod tests {
         for (name, v) in [("A", &va), ("B", &vb)] {
             assert!(v.final_frame.is_some_and(|f| f.0 >= 150), "{name}: final frame {:?}", v.final_frame);
         }
-        let state = |v: &FrameView| {
-            v.objects
-                .iter()
-                .map(|o| (o.id, o.pos, o.rotation, o.linear_velocity, o.angular_velocity))
-                .collect::<Vec<_>>()
-        };
         assert_eq!((va.frame, state(&va)), (vb.frame, state(&vb)), "both show the same world");
     }
 
