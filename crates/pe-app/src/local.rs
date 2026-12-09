@@ -966,4 +966,13 @@ mod tests {
         let second = c.entry(DomainId(0), Frame(5), Class::Input, vec![2]);
         assert_eq!((second.seq, second.prev, second.nonce), (2, Some(signed.id()), None));
     }
+
+    /// A key's new chain never reuses a chain id (M2 design note 2.2, F4 P5): after a `Leave` and a rejoin, or any
+    /// restart in one process, `chain_nonce` gives a nonce no earlier call in the process gave, however close together
+    /// the calls (Windows' clock ticks every 100 ns).
+    #[test]
+    fn every_chain_nonce_in_a_process_is_new() {
+        let n: std::collections::BTreeSet<[u8; 32]> = (0..10_000).map(|_| chain_nonce()).collect();
+        assert_eq!(n.len(), 10_000, "a chain nonce came twice");
+    }
 }

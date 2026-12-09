@@ -187,6 +187,17 @@ impl Entry {
     }
 }
 
+/// The tie rank of `author`'s entries within `frame` (agreement.md 3, D37): `H(line id, frame, author key)`. The
+/// agreed order within a frame is stamp, tie rank, author, chain, seq; the replica applies a frame's hand inputs first,
+/// then the rest in that order. A hash, so no key always sorts first. pe-agree, pe-harness and the membership fold
+/// ([`crate::membership`]) all read this one.
+pub fn tie_rank(line: LineId, frame: Frame, author: &MemberKey) -> u64 {
+    let mut h = Hasher::new("pe.log.tie");
+    h.write_hash(&line.0).write_u64(frame.0).write(&author.0);
+    let b = h.finish().0;
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
 /// An entry with its author's signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedEntry {

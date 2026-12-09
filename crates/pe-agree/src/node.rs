@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected, Verdict};
 use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, FinalCut, Outgoing, SubmitError};
+use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
     MemberKey, PeerId, SelfTest, SignedEntry, Signer, Verifier, VoteResult,
@@ -1459,13 +1460,6 @@ type ChainPlace = (MemberKey, pe_seams::ChainId, u64);
 
 fn place_of(e: &SignedEntry) -> ChainPlace {
     (e.entry.author, e.entry.chain, e.entry.seq)
-}
-
-fn tie_rank(line: LineId, frame: Frame, author: &MemberKey) -> u64 {
-    let mut h = Hasher::new("pe.log.tie");
-    h.write_hash(&line.0).write_u64(frame.0).write(&author.0);
-    let b = h.finish().0;
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 fn rejected_kind(r: &Rejected) -> FaultKind {

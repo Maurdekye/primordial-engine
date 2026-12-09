@@ -50,8 +50,7 @@ use std::time::{Duration, Instant};
 use pe_replica::{PeWorld, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    Class, Cut, CutRef, EntrySource, FinalCut, Frame, Hash, Hasher, LineId, MemberKey, ObjectId, Pos, Replica,
-    SignedEntry,
+    Class, Cut, CutRef, EntrySource, FinalCut, Frame, Hash, LineId, ObjectId, Pos, Replica, SignedEntry, tie_rank,
 };
 use pe_world::{World, preset};
 
@@ -237,15 +236,6 @@ impl GateReport {
             self.objects,
         )
     }
-}
-
-/// pe-agree's tie rank within a frame (agreement.md 3, D37: `H(line id, frame, author key)`; pe-agree's node.rs
-/// `tie_rank`), so the merged order is the agreed one: stamp, tie rank, author, chain, seq.
-fn tie_rank(line: LineId, frame: Frame, author: &MemberKey) -> u64 {
-    let mut h = Hasher::new("pe.log.tie");
-    h.write_hash(&line.0).write_u64(frame.0).write(&author.0);
-    let b = h.finish().0;
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 /// A final entry source: every entry at its stamp, in the agreed order, every frame kept. Its answer for a cut is

@@ -35,6 +35,7 @@ pub mod entry;
 pub mod frames;
 pub mod gov;
 pub mod ids;
+pub mod membership;
 pub mod package;
 pub mod replica;
 pub mod time;
@@ -52,12 +53,13 @@ pub use agree::{
     AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, Fault, FaultKind, FinalCut, LEAVE, LatenessReport,
     NotHeard, Outgoing, SelfTest, SubmitError, VoidReason, VoteResult, is_leave, quorum,
 };
-pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier};
+pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{CATCHING_UP_PERIODS, PairState, PairView, SigCounts, SigEvent, SigPoint, set_digest, sig_interval};
 pub use gov::{ADMIT, Admit, GovState, GovVerdict, REMOVE, ROLE_ADMIN, Remove, RemoveReason, VOTER, Voter};
 pub use ids::{
     ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,
 };
+pub use membership::{GovOp, GovPlace, Membership, gov_place};
 pub use replica::{
     Advance, CutImport, EntrySource, FieldPath, Finalized, GroupSel, ImportError, LeafKey, Mismatch, Nibbles, Node,
     Note, Outcome, PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Record, Replica, RerunJob, RerunStatus,

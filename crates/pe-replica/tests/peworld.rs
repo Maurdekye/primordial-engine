@@ -53,10 +53,11 @@ fn keys() -> TestKeys {
     TestKeys::new(5, 2)
 }
 
-/// Genesis: a static floor (1), and an editor (key 0).
+/// Genesis: a static floor (1), and an editor (key 0), an admin too: since M2 F4a only an admin's `Admit` or kick has
+/// an effect.
 fn genesis() -> World {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys().key(0), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDIT | perm::ADMIN);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
     w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
@@ -992,14 +993,20 @@ fn a_replay_that_drops_a_voided_admit_leaves_no_trace_of_it() {
     );
     let hands_of =
         |r: &ReplicaImpl<PeWorld>| r.view().objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == joiner)).count();
+    // Key 1 signs it, an admin (M2 F4a: only an admin's `Admit` has an effect), in both runs.
+    let world = || {
+        let mut w = genesis();
+        w.set_member(keys.key(1), perm::ADMIN);
+        w
+    };
     let mut s0 = Source::default();
     scene().into_iter().for_each(|e| s0.add(e));
-    let mut clean = replica();
+    let mut clean = replica_of(world());
     clean.advance(Frame(48), &mut s0);
     let mut s = Source::default();
     scene().into_iter().for_each(|e| s.add(e));
     s.add(admit.clone());
-    let mut a = replica();
+    let mut a = replica_of(world());
     a.advance(Frame(32), &mut s);
     assert_eq!(hands_of(&a), 2, "the Admit applied: the joiner's two hands");
     assert_ne!(a.live_root(Frame(16)), clean.live_root(Frame(16)), "and the world holds the joiner");
