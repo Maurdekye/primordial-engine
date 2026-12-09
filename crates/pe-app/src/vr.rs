@@ -448,6 +448,11 @@ impl FrameSink for VrSink {
         let Some((batch, view)) = self.views.take() else {
             return false;
         };
+        // A world's start carries its session's display delay (the genesis record's): Shown uses it once the switch
+        // goes on, as the presenter's `enter_world` does under Shown (@neon-reviewer).
+        if let (Some(start), Some((ahead, _))) = (batch.start, self.ahead.as_mut()) {
+            ahead.delay = start.display_delay;
+        }
         self.follow_ahead();
         let now = crate::clock::now();
         let local = local_presentation(frame, self.present.then_some(now));
@@ -1064,7 +1069,6 @@ mod tests {
         fn command(&mut self, _: &EffectCommand) {}
     }
 
-    /// Without a runtime VR does not start, and nothing is spawned: pe-app goes to the desktop. Tests never use
     /// The simulate-ahead switch's rules (the user's option of 2026-12-09): on, Shown at the session's delay, so the
     /// sink records leads and the simulation runs to the moment shown; off, Present at two simulation frames, so it
     /// records none and the shown present is the present.
@@ -1076,6 +1080,7 @@ mod tests {
         assert!(matches!(Ahead::rule(delay, 90, false), DrawnTime::Present { .. }));
     }
 
+    /// Without a runtime VR does not start, and nothing is spawned: pe-app goes to the desktop. Tests never use
     /// `SystemDiscovery`, since a runtime is registered on the machines we test on.
     #[test]
     fn without_a_runtime_vr_does_not_start() {

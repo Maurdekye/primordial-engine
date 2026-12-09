@@ -917,6 +917,52 @@ fn under_interpolation_a_correction_blends_and_cues() {
     assert!(dist(rows.last().unwrap().0, at(0.5, 0.0, -4.0)) < 1e-12);
 }
 
+/// A switch of the drawn-time rule away from an interpolating one and back (pe-app's simulate-ahead switch;
+/// @neon-reviewer's Medium on the switch): a correction still waiting for the drawn time when the rule leaves
+/// interpolation is dropped with its stand-in pose. Kept, nothing would drain it until the rule came back, and then it
+/// would extrapolate its old base over the whole time between: seconds of motion shown as one jump.
+#[test]
+fn a_rule_switch_drops_the_corrections_waiting_for_the_drawn_time() {
+    let late = DrawnTime::InterpolateLate { d_render: Duration::from_millis(200) };
+    let mut layer = DisplayLayer::new(DisplaySettings { drawn_time: late, ..all_cued(Default::default()) });
+    let vols = volumes();
+    // A ball moving at 1 m/s along x, corrected by 0.5 m at frame 30.
+    let at_frame = |f: u64| {
+        let x = f as f64 / 60.0 + if f >= 30 { 0.5 } else { 0.0 };
+        let mut o = ball(1, at(x, 0.0, -4.0), [1.0, 0.0, 0.0]);
+        if f == 30 {
+            o.flags = o.flags.with(ViewFlags::CORRECTED);
+        }
+        view(f, frame_time(f, 60), vec![o])
+    };
+    let mut cur: Option<Arc<FrameView>> = None;
+    let mut drawn = Vec::new();
+    for k in 0..720u64 {
+        // The rule: interpolating, then Present from the corrected view's arrival (its correction still waiting),
+        // for 3 s, then interpolating again.
+        if k == 60 {
+            layer.set_drawn_time(DrawnTime::present(60));
+        }
+        if k == 420 {
+            layer.set_drawn_time(late);
+        }
+        let now = HostTime(k as i64 * NS / 120);
+        let f = k / 2;
+        if cur.as_ref().is_none_or(|v| v.frame.0 != f) {
+            cur = Some(at_frame(f));
+        }
+        let v = cur.clone().unwrap();
+        let local = LocalPresentation { display_time: now, hands: [None, None] };
+        let out = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
+        drawn.push((k, out.objects[0].pose.pos));
+    }
+    // Back on the interpolating rule, the ball moves on smoothly: no old correction extrapolated over the 3 s.
+    for w in drawn.windows(2).filter(|w| w[0].0 >= 420) {
+        let step = dist(w[1].1, w[0].1);
+        assert!(step < 0.1, "a jump of {step} m at display frame {} after switching back", w[1].0);
+    }
+}
+
 // ---- test 2: effects --------------------------------------------------------------------------------------------
 
 fn effect(frame: u64, own: bool, resimulated: bool, trigger_arrived: Option<HostTime>) -> Effect {

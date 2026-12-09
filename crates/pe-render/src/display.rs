@@ -436,8 +436,17 @@ impl DisplayLayer {
     }
 
     /// Switches the drawn-time rule from the next display frame on (pe-app's simulate-ahead switch, render.md 7): every
-    /// frame reads the rule, so nothing else changes. The frame views already held are resolved by the new rule.
+    /// frame reads the rule, and the frame views already held are resolved by the new one. A switch between an
+    /// interpolating rule and one that isn't drops the corrections still waiting for the drawn time (`Pending`) and
+    /// their stand-in poses: only an interpolating rule drains them, so after a switch away and back they would
+    /// extrapolate over the whole time between (@neon-reviewer). Their objects show the corrected views as they are.
     pub fn set_drawn_time(&mut self, drawn_time: DrawnTime) {
+        if drawn_time.interpolates() != self.settings.drawn_time.interpolates() {
+            self.substitutes.clear();
+            for st in self.objects.values_mut() {
+                st.pending.clear();
+            }
+        }
         self.settings.drawn_time = drawn_time;
     }
 
