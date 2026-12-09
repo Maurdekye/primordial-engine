@@ -936,6 +936,7 @@ fn a_rule_switch_drops_the_corrections_waiting_for_the_drawn_time() {
         view(f, frame_time(f, 60), vec![o])
     };
     let mut cur: Option<Arc<FrameView>> = None;
+    let mut before_back = None;
     let mut drawn = Vec::new();
     for k in 0..720u64 {
         // The rule: interpolating, then Present from the display frame after the corrected view arrived (its
@@ -944,6 +945,7 @@ fn a_rule_switch_drops_the_corrections_waiting_for_the_drawn_time() {
             layer.set_drawn_time(DrawnTime::present(60));
         }
         if k == 420 {
+            before_back = Some(layer.counters().corrections);
             layer.set_drawn_time(late);
         }
         let now = HostTime(k as i64 * NS / 120);
@@ -954,12 +956,16 @@ fn a_rule_switch_drops_the_corrections_waiting_for_the_drawn_time() {
         let v = cur.clone().unwrap();
         let local = LocalPresentation { display_time: now, hands: [None, None] };
         let out = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
-        drawn.push((k, out.objects[0].pose.pos));
+        drawn.push((k, out.objects[0].pose.pos, out.objects[0].cue.is_some()));
     }
-    // Back on the interpolating rule, the ball moves on smoothly: no old correction extrapolated over the 3 s.
+    // Back on the interpolating rule, nothing old is applied: no correction or cue from frame 30's, which the drawn
+    // time passed long ago, and the ball moves on smoothly.
+    let corrections = layer.counters().corrections;
+    assert_eq!(Some(corrections), before_back, "a correction after switching back: {:?}", layer.counters());
     for w in drawn.windows(2).filter(|w| w[0].0 >= 420) {
         let step = dist(w[1].1, w[0].1);
         assert!(step < 0.1, "a jump of {step} m at display frame {} after switching back", w[1].0);
+        assert!(!w[1].2, "a cue at display frame {} after switching back", w[1].0);
     }
 }
 
