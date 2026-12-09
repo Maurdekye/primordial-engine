@@ -54,9 +54,12 @@ pub fn cost_probe() -> Option<CostProbe> {
 /// the job parks at the first cut-grid frame within this of the present [I: the tests' 15, a quarter second at 60 Hz].
 pub const SWAP_WITHIN: u64 = 15;
 
-/// A replica over this machine's world with late entries re-run on a thread of their own and swapped in (v0.1.3 part
-/// 1; pe-replica P3-P6), as every session's is: without it a change below the floor is a fault, and members diverge
-/// or stop finalizing after a dark spell (P2-1's red, `sim::tests`).
+/// A replica over this machine's world with late entries re-run on a copy of their own and swapped in (v0.1.3 part 1;
+/// pe-replica P3-P6), as every session's is: without it a change below the floor is a fault, and members diverge or
+/// stop finalizing after a dark spell (P2-1's red, `sim::tests`). Each job steps on the simulation thread itself, at
+/// most 8 frames a tick (pe-replica's `with_reruns`): a long re-run, a late entry's or the re-sim budget's routed
+/// rollback, is spread over ticks instead of freezing the world, and each tick pays for the frames it steps while the
+/// job runs. The job on a thread of its own (`with_threaded_reruns`) is for a later release.
 pub fn with_reruns(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
     replica.with_reruns().with_swaps(SWAP_WITHIN)
 }
