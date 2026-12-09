@@ -967,7 +967,10 @@ with @fable-reviewer's refinements, and):
      cut's frame trails the present at the end of each tick once a cut is final (not while a joiner imports), in
      frames: about how long an action taken then takes to become final.
    - When the wait ends, the console says "left the session.", or, if the bound passed first, "Left before
-     <player> confirmed it. <player> can keep playing, but their changes won't be shared from now on."
+     <player> confirmed it. <player> can keep playing, but their changes won't be shared from now on." At 3 players or
+     more the others confirm it without the leaver while they still make the quorum (sim-rules 1.9): then "Left before
+     <players> confirmed it. <Players> go on and confirm it without you.", with "once <player> is back" added while too
+     many of them are only dropped (the leaver's own view, as for the remaining members below).
 3. **The remaining member** keeps its link to the leaver after the epoch switch until the leaver disconnects or 30 s
    pass, since the leaver's `leave_settled` depends on its `Wire::EpochFinal`, sent each second while its old core is
    kept (@design-reviewer's (a)). Nothing in pe-app or pe-net drops a peer on an epoch change, and the confirmations
@@ -976,7 +979,9 @@ with @fable-reviewer's refinements, and):
    - the member had already left (E final here): "<player> left the session.";
    - this machine holds the member's signed `Leave`, but E isn't final here: "<player> left before the session could
      confirm it. You can keep playing, but changes from now on won't be shared, and this world ends when you quit."
-     Once every other member has left this way, its hands are no longer paced (section 3, step 2);
+     That is the 2-player case; at 3 or more, while the rest still make the quorum without it, they confirm the
+     `Leave` themselves, and the console says "<player> left the session." (the rule below). Once every other member
+     has left this way, its hands are no longer paced (section 3, step 2);
    - no `Leave` from it is in hand: "<player>'s connection dropped. If they're back within 2 min, play goes on."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
@@ -985,7 +990,18 @@ with @fable-reviewer's refinements, and):
      this session can't go on: press New session, and they can join you by address." (on a member that joined, "press
      Leave this domain"; since 11-30 no member is the session's host, and invites are gone). At n = 2 nobody can come
      back into the session then: the member is still in it, every cut needs its vote, so no `Admit` can be final, and a
-     restarted process can't rechain yet (agreement.md 8). A member that comes back anyway is refused, told "this
+     restarted process can't rechain yet (agreement.md 8).
+     **At 3 players or more** (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess, from
+     @engine-architect's sim-rules 1.9-1.10), the lost member holds every `Admit` while it is away, so nobody new can
+     join (it is back only if its redial still reaches this machine), but the rest go on confirming while they still
+     make the quorum
+     (`quorum(n)`: 2 of 3, 3 of 4, 4 of 5 or 6, 5 of 7). Each machine judges it from its own links: the members out
+     for good are those whose link was lost and those whose link dropped with their `Leave` in hand. Up to 1 may be
+     out at 3 to 5 players and up to 2 at 6 or 7: "<player>'s connection closed. The rest of you play on, but nobody
+     new can join while <player> is away." Where the members whose link merely dropped, or that this machine shows as
+     not responding, would also take the rest below the quorum, it says "play on once <player> is back" instead
+     (@engine-architect).
+     One more lost link and the 2-player message above applies. A member that comes back anyway is refused, told "this
      session can't take you back after a drop: one of you presses New session, and the other joins them by address"
      (@coordinator-opus;
      @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi;
@@ -995,9 +1011,11 @@ with @fable-reviewer's refinements, and):
    console says the same "<player>'s connection dropped. If they're back within 2 min, play goes on." (`T_idle` on
    the same connection, then `T_redial`), and "<player>'s connection is back." if it comes back, on the same
    connection or a redialled one (transport.md 6.5). The link's close in between adds nothing. The menu shows the
-   latest of these under its status (4.1), and once a link is lost, the opener's New session comes first. That note
-   stays, and the console says nothing more about that member's link, unless the other side's redial still reaches
-   this one: then it is back, and the note comes down.
+   latest of these under its status (4.1), and once a link is lost and the session can't go on, the opener's New
+   session comes first. A lost link's note stays (only another lost link's note replaces it, and at 3 players or more
+   it follows the others' links: play on, waiting for a dropped member, or can't go on), and the console says nothing
+   more about that member's link, unless the other side's redial still reaches this one: then it is back, and the note
+   comes down.
 
    **A member that isn't responding** (v0.1.3; after the 11-28 live test, where a member's game stopped sending for
    156 s while its link stayed up and nobody was told): a member whose link is up but that this machine hasn't heard

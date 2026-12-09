@@ -805,6 +805,12 @@ pub struct Sim {
     /// unless the other side's redial still reaches this one, so the console says nothing more about their link
     /// until then (@chunks-reviewer's Low).
     closed: std::collections::BTreeSet<MemberKey>,
+    /// The members whose link went down with their `Leave` in hand before it was final ([`crate::leave::stranded`]),
+    /// until a `LinkUp`: they can't vote any more, like the `closed` ones ([`Sim::rest`]).
+    stranded: std::collections::BTreeSet<MemberKey>,
+    /// The member the menu's lost-link note names, the latest whose link was lost: the note follows the others' links
+    /// as they drop and come back ([`Sim::refresh_lost_note`]).
+    lost_note: Option<MemberKey>,
     /// Every key this machine has seen among its session's members, and the epoch it last looked at: a link that goes
     /// down for a key never among them is a joiner that never got in (a member takes an introduced joiner's link, J),
     /// not a player who left. Refreshed once per epoch at a tick, so a key admitted and gone again within one tick
@@ -1356,6 +1362,8 @@ impl Sim {
             down: std::collections::BTreeSet::new(),
             quiet: std::collections::BTreeSet::new(),
             closed: std::collections::BTreeSet::new(),
+            stranded: std::collections::BTreeSet::new(),
+            lost_note: None,
             was_member: (std::collections::BTreeSet::new(), None),
             link_notes: None,
             dash_poses: None,
@@ -1591,23 +1599,33 @@ impl Sim {
             }
             crate::leave::left(peer)
         } else if self.holds_leave_of(peer, present) {
-            crate::leave::stranded(peer)
+            // At 3 players or more the rest confirm the `Leave` without it while they make the quorum (sim-rules 1.9).
+            self.stranded.insert(peer);
+            if self.rest() == crate::leave::Rest::Ends {
+                crate::leave::stranded(peer)
+            } else {
+                crate::leave::left(peer)
+            }
         } else {
             if !self.closed.contains(&peer) && self.quiet.insert(peer) {
                 self.notices.push(crate::leave::dropped(peer));
                 self.set_link_note(Some(crate::leave::LinkNote::dropped(peer)));
+                self.refresh_lost_note();
             }
             return;
         };
         self.quiet.remove(&peer);
         self.notices.push(notice);
         self.set_link_note(None);
+        self.refresh_lost_note();
     }
 
     /// The transport lost a member's link for good (pe-net's `Lost`: it closed with a close, or its redial ran out
-    /// of `T_redial`). With no `Leave` from it in hand, nobody can come back into this session at n = 2: the member
-    /// stays a member and every cut needs its vote, so no `Admit` can be final, and a restarted process can't rechain
-    /// yet (agreement.md 8). The opener makes a new session; a joiner asks for its new invite (app.md 4, step 3).
+    /// of `T_redial`). With no `Leave` from it in hand, it stays a member and holds every `Admit` while it is away
+    /// (the join guard); it is back only if its redial still reaches this one ([`Sim::link_up`]), since a restarted
+    /// process can't rechain yet (agreement.md 8). At n = 2
+    /// every cut needs its vote, so the session can't go on: either player starts a new one (app.md 4, step 3). At 3
+    /// or more the rest play on while they still make the quorum ([`Sim::rest`]; sim-rules 1.10).
     fn link_lost(&mut self, peer: MemberKey, present: Frame) {
         self.stats.links_lost += 1;
         if self.closed.contains(&peer)
@@ -1620,9 +1638,48 @@ impl Sim {
         }
         self.quiet.remove(&peer);
         self.closed.insert(peer);
-        let opener = self.link_notes.as_ref().is_some_and(|(_, o)| *o);
-        self.notices.push(crate::leave::gone(peer, opener));
-        self.set_link_note(Some(crate::leave::LinkNote::gone(peer, opener)));
+        let (opener, rest) = (self.link_notes.as_ref().is_some_and(|(_, o)| *o), self.rest());
+        self.notices.push(crate::leave::gone(peer, opener, &rest));
+        self.lost_note = Some(peer);
+        self.set_link_note(Some(crate::leave::LinkNote::gone(peer, opener, &rest)));
+    }
+
+    /// What the rest of the session can do, as this machine sees it (sim-rules 1.10, @engine-architect): members out
+    /// for good (links lost, or down with their `Leave` in hand) decide whether it ends; members whose link dropped or
+    /// went quiet, or that this machine shows as not responding with their link up (crate::responding), may still come
+    /// back, and decide whether the rest wait for them first (@engine-architect's Low). `leaving`: this member is
+    /// leaving itself, so it is out too.
+    fn rest_with(&self, leaving: bool) -> crate::leave::Rest {
+        let (members, me) = (self.agree.members(), self.local_member());
+        let (mut out, mut dropped) = (usize::from(leaving), Vec::new());
+        for m in members.iter().copied().filter(|m| Some(*m) != me) {
+            if self.closed.contains(&m) || self.stranded.contains(&m) {
+                out += 1;
+            } else if self.down.contains(&m)
+                || self.quiet.contains(&m)
+                || self.quiet_published.iter().any(|(k, _)| *k == m)
+            {
+                dropped.push(m);
+            }
+        }
+        crate::leave::rest(members.len(), out, &dropped)
+    }
+
+    /// [`Sim::rest_with`] for a member that stays.
+    fn rest(&self) -> crate::leave::Rest {
+        self.rest_with(false)
+    }
+
+    /// The menu's lost-link note again, after another member's link dropped or came back: whether the rest play on,
+    /// wait for a dropped member, or can't go on may have changed. Nothing if no link is lost.
+    fn refresh_lost_note(&mut self) {
+        let Some(peer) = self.lost_note.filter(|m| self.closed.contains(m)).or_else(|| self.closed.last().copied())
+        else {
+            return;
+        };
+        let (opener, rest) = (self.link_notes.as_ref().is_some_and(|(_, o)| *o), self.rest());
+        self.lost_note = Some(peer);
+        self.set_link_note(Some(crate::leave::LinkNote::gone(peer, opener, &rest)));
     }
 
     /// A member's link went quiet (S4's `LinkDegraded`): the console and the menu say it dropped, and for how long it
@@ -1639,6 +1696,7 @@ impl Sim {
         }
         self.notices.push(crate::leave::dropped(peer));
         self.set_link_note(Some(crate::leave::LinkNote::dropped(peer)));
+        self.refresh_lost_note();
     }
 
     /// A member's link came up (S4's `LinkUp`): after [`Sim::link_quiet`] or [`Sim::link_down`], on the same
@@ -1646,11 +1704,19 @@ impl Sim {
     /// reached this one: the note that it can't rejoin comes down.
     fn link_up(&mut self, peer: MemberKey) {
         self.down.remove(&peer);
+        self.stranded.remove(&peer);
         let was_lost = self.closed.remove(&peer);
         if self.quiet.remove(&peer) || was_lost {
             self.notices.push(crate::leave::back(peer));
-            if self.quiet.is_empty() && self.closed.is_empty() {
+            if self.closed.is_empty() {
+                // No link is lost any more: the note is a dropped one's, if any is still dropped.
+                self.lost_note = None;
                 self.clear_link_note();
+                if let Some(&m) = self.quiet.last() {
+                    self.set_link_note(Some(crate::leave::LinkNote::dropped(m)));
+                }
+            } else {
+                self.refresh_lost_note();
             }
         }
     }
@@ -1668,9 +1734,11 @@ impl Sim {
     fn set_link_note(&mut self, note: Option<crate::leave::LinkNote>) {
         if let Some((notes, _)) = &self.link_notes {
             let mut n = notes.lock().unwrap_or_else(|e| e.into_inner());
-            // A closed link's note stays: nobody comes back into this session. Set only on a change: each new line
-            // redraws the menu's panel (@xr-eng).
-            if !n.as_ref().is_some_and(|n| n.gone) && *n != note {
+            // A closed link's note stays: that player doesn't come back into this session. Only another closed link's
+            // note replaces it (at 3 players or more, whether the rest play on changes). Set only on a change: each
+            // new line redraws the menu's panel (@xr-eng).
+            let keep = n.as_ref().is_some_and(|n| n.gone) && !note.as_ref().is_some_and(|x| x.gone);
+            if !keep && *n != note {
                 *n = note;
             }
         }
@@ -2104,7 +2172,13 @@ impl Sim {
             if let Some(api) = &self.api {
                 api.ports.shared.not_responding(said.quiet.clone());
             }
+            let keys = |q: &[(MemberKey, u32)]| q.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+            let changed = keys(&said.quiet) != keys(&self.quiet_published);
             self.quiet_published = said.quiet;
+            // Whether the rest play on or wait may have changed (Sim::rest_with).
+            if changed {
+                self.refresh_lost_note();
+            }
         }
         if said.status != self.status_others {
             self.status_others = said.status;
@@ -3527,6 +3601,8 @@ struct Shared {
     bound_ms: std::sync::atomic::AtomicU64,
     /// The other members of this member's epoch, after the latest tick.
     others: std::sync::Mutex<Vec<MemberKey>>,
+    /// Whether they go on without this leaving member, as it sees them ([`Sim::rest_with`]), after the latest tick.
+    rest: std::sync::Mutex<Option<crate::leave::Rest>>,
 }
 
 /// How a graceful quit ended (app.md 4).
@@ -3624,7 +3700,11 @@ impl SimThread {
         };
         match &outcome {
             LeaveOutcome::Settled { .. } | LeaveOutcome::Alone => say("left the session."),
-            LeaveOutcome::Unconfirmed { others } => say(&crate::leave::left_unconfirmed(others)),
+            LeaveOutcome::Unconfirmed { others } => {
+                let seen = self.shared.rest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let rest = seen.unwrap_or_else(|| crate::leave::rest(others.len() + 1, 1, &[]));
+                say(&crate::leave::left_unconfirmed(others, &rest))
+            }
             LeaveOutcome::NotSent { others } => say(&crate::leave::leave_not_sent(others)),
         }
         outcome
@@ -3662,6 +3742,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         shared.bound_ms.store(u64::try_from(sim.leave_bound().as_millis()).unwrap_or(u64::MAX), Ordering::Release);
         if sim.leaving != Leaving::Staying {
             *shared.others.lock().unwrap_or_else(|e| e.into_inner()) = sim.other_members();
+            *shared.rest.lock().unwrap_or_else(|e| e.into_inner()) = Some(sim.rest_with(true));
             shared.asked.store(true, Ordering::Release);
         }
         for line in sim.take_notices() {
@@ -11849,16 +11930,27 @@ pub(crate) mod tests {
         hub: &Hub,
         f: impl Fn(&mut pe_agree::NodeConfig),
     ) -> Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)> {
+        agreeing(2, clock, hub, f)
+    }
+
+    /// [`agreeing_pair_with`] at `n` members (up to 4), each with its hands still at its own place.
+    #[allow(clippy::type_complexity)]
+    fn agreeing(
+        n: usize,
+        clock: &Arc<dyn FrameClock>,
+        hub: &Hub,
+        f: impl Fn(&mut pe_agree::NodeConfig),
+    ) -> Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)> {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::Pos;
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
-        let keys = TestKeys::new(11, 2);
+        let keys = TestKeys::new(11, u32::try_from(n).expect("a few members"));
         let members = keys.sorted_keys();
         let line = pe_world::preset::m1_line();
-        let at = [[-0.5, 1.0, -0.4], [0.5, 1.1, -0.3]];
+        let at = [[-0.5, 1.0, -0.4], [0.5, 1.1, -0.3], [0.0, 1.2, 0.5], [0.9, 1.0, 0.4]];
         let mut pair = Vec::new();
-        for (i, feed) in at.iter().enumerate() {
+        for (i, feed) in at.iter().take(n).enumerate() {
             let me = keys.key(i);
             let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
             let mut config = NodeConfig::new(line, members.clone(), genesis);
@@ -11990,8 +12082,110 @@ pub(crate) mod tests {
             lost.lock().expect("the lost links").push(b);
             f += 1;
             tick_at(&mut pair, &clock, &hub, &[0], f);
-            let want = if leaves { vec![] } else { vec![crate::leave::gone(b, false)] };
+            let want = if leaves { vec![] } else { vec![crate::leave::gone(b, false, &crate::leave::Rest::Ends)] };
             assert_eq!(pair[0].0.take_notices(), want, "lost, with a Leave in hand: {leaves}");
+        }
+    }
+
+    /// @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess (@engine-architect's sim-rules
+    /// 1.9-1.10): at 3 players a lost link leaves the rest playing on, since 2 of 3 still make the quorum, and the
+    /// console and menu say so; nobody new can join while it is away. Another member whose link merely dropped
+    /// makes the rest wait for it, and once it is back they play on again. A second lost link ends the session, and
+    /// only then New session comes first.
+    #[test]
+    fn at_three_players_a_lost_link_lets_the_rest_play_on_and_a_second_ends_it() {
+        use crate::leave::{LinkNote, Rest};
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let notes: crate::leave::LinkNotes = Default::default();
+        let (sim, slot, key, events) = trio.remove(0);
+        trio.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
+        let note = || notes.lock().unwrap().clone();
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let (b, c) = (trio[1].2, trio[2].2);
+        let _ = trio[0].0.take_notices();
+        let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
+        trio[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
+        type Trio = Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)>;
+        let push = |p: &mut Trio, e: Option<NetEvent>, f: &mut u64| {
+            if let Some(e) = e {
+                p[0].3.lock().expect("the events").push(e);
+            }
+            *f += 1;
+            tick_at(p, &clock, &hub, &[0], *f);
+            p[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")).collect::<Vec<_>>()
+        };
+        assert_eq!(push(&mut trio, Some(NetEvent::LinkDown { peer: c }), &mut f), vec![crate::leave::dropped(c)]);
+        lost.lock().expect("the lost links").push(c);
+        assert_eq!(push(&mut trio, None, &mut f), vec![crate::leave::gone(c, true, &Rest::On)], "C lost: play on");
+        let mut bc = vec![b, c];
+        bc.sort();
+        assert_eq!(trio[0].0.other_members(), bc, "C stays a member");
+        assert_eq!(note(), Some(LinkNote::gone(c, true, &Rest::On)));
+        assert!(!note().unwrap().ends, "New session doesn't come first");
+        // B drops too: the rest wait for B, and the note says so; the console says B dropped.
+        assert_eq!(push(&mut trio, Some(NetEvent::LinkDegraded { peer: b }), &mut f), vec![crate::leave::dropped(b)]);
+        let waiting = Rest::Waiting { need: 1, dropped: vec![b] };
+        assert_eq!(note(), Some(LinkNote::gone(c, true, &waiting)));
+        assert_eq!(push(&mut trio, Some(NetEvent::LinkUp { peer: b }), &mut f), vec![crate::leave::back(b)]);
+        assert_eq!(note(), Some(LinkNote::gone(c, true, &Rest::On)), "B back: play on");
+        // B lost as well: only 1 of 3 is left, short of the quorum, so this session can't go on.
+        lost.lock().expect("the lost links").push(b);
+        assert_eq!(push(&mut trio, None, &mut f), vec![crate::leave::gone(b, true, &Rest::Ends)]);
+        assert_eq!(note(), Some(LinkNote::gone(b, true, &Rest::Ends)));
+        assert!(note().unwrap().ends, "now New session comes first");
+        // C's redial still reaches A: B's note stays, now that 2 of 3 play on.
+        assert_eq!(push(&mut trio, Some(NetEvent::LinkUp { peer: c }), &mut f), vec![crate::leave::back(c)]);
+        assert_eq!(note(), Some(LinkNote::gone(b, true, &Rest::On)));
+        // C's link is up but C sends nothing: once A shows it as not responding, it doesn't vote either, so the rest
+        // wait for it (@engine-architect's Low; crate::responding).
+        for _ in 0..7 * u64::from(RATE.hz()) {
+            push(&mut trio, None, &mut f);
+        }
+        assert_eq!(note(), Some(LinkNote::gone(b, true, &Rest::Waiting { need: 1, dropped: vec![c] })));
+    }
+
+    /// The same at 3 players for a member whose `Leave` A holds when its link drops (sim-rules 1.9): the other two
+    /// confirm it without the leaver, so A says it left, not that changes won't be shared. If B's link is lost first,
+    /// A alone can't confirm it, and the 2-player message stands.
+    #[test]
+    fn at_three_players_a_leaver_whose_link_drops_left_unless_the_rest_lack_the_quorum() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        for b_lost in [false, true] {
+            let hub = Hub::default();
+            let mut trio = agreeing(3, &clock, &hub, |_| {});
+            let mut f = 0;
+            for _ in 0..120 {
+                f += 1;
+                tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            }
+            let (b, c) = (trio[1].2, trio[2].2);
+            let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
+            trio[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
+            if b_lost {
+                lost.lock().expect("the lost links").push(b);
+            }
+            trio[2].0.leave();
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 2], f);
+            for _ in 0..30 {
+                f += 1;
+                tick_at(&mut trio, &clock, &hub, &[0], f);
+            }
+            let _ = trio[0].0.take_notices();
+            let mut bc = vec![b, c];
+            bc.sort();
+            assert_eq!(trio[0].0.other_members(), bc, "C's Leave isn't final at A: B hasn't voted");
+            trio[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: c });
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0], f);
+            let want = if b_lost { crate::leave::stranded(c) } else { crate::leave::left(c) };
+            assert_eq!(trio[0].0.take_notices(), vec![want], "B lost first: {b_lost}");
         }
     }
 
@@ -12043,11 +12237,15 @@ pub(crate) mod tests {
         // A close with no quiet before it (a stateless reset) says it dropped too.
         assert_eq!(push(&mut pair, NetEvent::LinkDown { peer: b }, &mut f), vec![dropped]);
         lost.lock().expect("the lost links").push(b);
-        let gone = crate::leave::gone(b, true);
+        let gone = crate::leave::gone(b, true, &crate::leave::Rest::Ends);
         assert_eq!(push(&mut pair, NetEvent::LinkDegraded { peer: b }, &mut f), vec![gone], "lost: can't rejoin");
-        assert_eq!(note(), Some(crate::leave::LinkNote::gone(b, true)));
+        assert_eq!(note(), Some(crate::leave::LinkNote::gone(b, true, &crate::leave::Rest::Ends)));
         assert!(push(&mut pair, NetEvent::LinkDegraded { peer: b }, &mut f).is_empty(), "nor does it drop again");
-        assert_eq!(note(), Some(crate::leave::LinkNote::gone(b, true)), "the lost link's note stays");
+        assert_eq!(
+            note(),
+            Some(crate::leave::LinkNote::gone(b, true, &crate::leave::Rest::Ends)),
+            "the lost link's note stays"
+        );
         assert_eq!(push(&mut pair, NetEvent::LinkUp { peer: b }, &mut f), vec![crate::leave::back(b)], "B's redial");
         assert_eq!(note(), None, "the note comes down");
     }
@@ -12189,14 +12387,29 @@ pub(crate) mod tests {
         let hub = Hub::default();
         let mut pair = agreeing_pair(&frames, &hub);
         let (b, a) = (pair.pop().expect("B"), pair[0].2);
-        let t = spawn(b.0.with_leave_wait(Some(Duration::from_millis(300))), host, 16 << 20).expect("spawned");
+        let t = spawn(b.0.with_leave_wait(Some(Duration::from_millis(300))), host.clone(), 16 << 20).expect("spawned");
         thread::sleep(Duration::from_millis(100));
         let mut lines = Vec::new();
         let started = Instant::now();
         let (outcome, stats) = t.leave_and_stop(&mut |l| lines.push(l.to_string()));
         assert_eq!(outcome, LeaveOutcome::Unconfirmed { others: vec![a] });
         assert!(started.elapsed() >= Duration::from_millis(300), "{:?}", started.elapsed());
-        assert_eq!(lines, ["leaving the session…".to_string(), crate::leave::left_unconfirmed(&[a])]);
+        let unconfirmed = crate::leave::left_unconfirmed(&[a], &crate::leave::Rest::Ends);
+        assert_eq!(lines, ["leaving the session…".to_string(), unconfirmed]);
+        stats.expect("joined");
+
+        // At 3 players the other two confirm it without the leaver and go on (sim-rules 1.9, @engine-architect).
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &frames, &hub, |_| {});
+        let (c, mut others) = (trio.pop().expect("C"), vec![trio[0].2, trio[1].2]);
+        others.sort();
+        let t = spawn(c.0.with_leave_wait(Some(Duration::from_millis(300))), host, 16 << 20).expect("spawned");
+        thread::sleep(Duration::from_millis(100));
+        let mut lines = Vec::new();
+        let (outcome, stats) = t.leave_and_stop(&mut |l| lines.push(l.to_string()));
+        assert_eq!(outcome, LeaveOutcome::Unconfirmed { others: others.clone() });
+        let on = crate::leave::left_unconfirmed(&others, &crate::leave::Rest::On);
+        assert_eq!(lines, ["leaving the session…".to_string(), on]);
         stats.expect("joined");
     }
 
