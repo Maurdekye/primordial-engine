@@ -1539,12 +1539,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// are rooted from them by vector.
     rerun_passed: BTreeMap<Frame, (Vector, Hash)>,
     /// (ii), back-to-back swaps: each replaced swap's T whose replacing job started above it, with that T's held root
-    /// and the replacing job's base. The cut-grid frames between are in neither swap's passed frames; a cut there takes
-    /// the ordinary path, whose re-step starts from that held state (the live line there is that swap's line, which
-    /// the later job left as it was below its base). Released, the state was gone and the re-step went back below T,
-    /// over budget each tick, until the cuts stranded and went to rung 2. Kept by `release`; each goes once the floor
-    /// reaches its base, and all at `end_swap` and `cancel_rerun`.
+    /// and the replacing job's base. The cut-grid frames between are in neither swap's passed frames: a cut there
+    /// roots from that held state (C2', [`Self::root_in_gap`]), and the earlier T's own cut, rooted from the carried
+    /// record, puts it at the floor (`finalize_rerun`). Kept by `release`; each goes once the floor reaches its base,
+    /// and all at `end_swap` and `cancel_rerun`.
     rerun_bases: BTreeMap<Frame, (Hash, Frame)>,
+    /// (ii): per gap (keyed by its T), the newest state C2' stepped to there (its frame and held root): the next cut
+    /// in the gap starts there, so a run of cuts costs about the gap once (@engine-architect's condition).
+    gap_cursor: BTreeMap<Frame, (Frame, Hash)>,
     /// A floor below the swap whose cut holds the late entries, and the copy's vector there (finalize_rerun): every
     /// covered cut is then held.
     rerun_held_floor: Option<(Frame, Vector)>,
@@ -1964,6 +1966,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
             rerun_bases: BTreeMap::new(),
+            gap_cursor: BTreeMap::new(),
             rerun_held_floor: None,
             rerun_live_rebased: false,
             cv_lacks_late: None,
@@ -2973,14 +2976,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // T and swaps before that T's cut is final (the re-sim budget's routing makes it likelier; a job on a thread of
         // its own, likelier still). `PASSED_KEPT`'s cap drops the oldest first, so a long run of passed frames can drop
         // it again (@engine-architect's Low). The frames between the earlier T and the later job's base are in neither
-        // swap's record: a known limit (replica.md, back-to-back swaps).
+        // swap's record: (ii) below keeps that T's held state for them (replica.md, back-to-back swaps).
         if let Some((old, old_root)) = replaced
             && old < t
             && let Some(vector) = self.held_here(&old_root).map(|h| h.vector.clone())
         {
             self.rerun_passed.insert(old, (vector, old_root));
             // (ii): this job started above the replaced T, so the frames between are in neither swap's record: the
-            // replaced T's held state stays, the base their cuts' re-steps start from.
+            // replaced T's held state stays, the base their cuts root from (C2').
             if self.rerun_base > old {
                 self.rerun_bases.insert(old, (old_root, self.rerun_base));
             }
@@ -3145,6 +3148,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_passed.retain(|f, _| *f > at.frame);
             // (ii): a gap the floor has reached is final through its base: its held state and cursor go.
             self.rerun_bases.retain(|_, (_, until)| *until > at.frame);
+            let bases = &self.rerun_bases;
+            self.gap_cursor.retain(|t, _| bases.contains_key(t));
             // This cut rooted on the swap's line, so `rerun_root` already ended the run (its uncounted cuts); the
             // cuts counted as stranded alone at or below it are past.
             self.stranded_alone.retain(|c| c.frame > at.frame);
@@ -3159,6 +3164,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn end_swap(&mut self, at: CutRef) {
         self.rerun_floor = None;
         self.rerun_bases.clear();
+        self.gap_cursor.clear();
         self.copy_line = None;
         self.swap_exact = false;
         self.kept_line = None;
@@ -3221,6 +3227,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn cancel_rerun(&mut self) {
         self.drop_rerun();
         self.rerun_bases.clear();
+        self.gap_cursor.clear();
         self.swap_wait = None;
         self.followup_start = false;
         self.rerun_pending = None;
@@ -3513,8 +3520,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 // starts now, as it did before (A).
                 // Not while a run that can still pass the cut's frame waits (a pending start): (A) declined for it.
                 None if !self.a_run_can_reach(at) && self.held_over_due(cut, false, source) => Err(RootError::Pending),
-                // The copy is gone, so what it passed won't change: stranded unless something runs.
-                None => self.stranded_cut(cut.at, floor, true),
+                // (ii), C2': a cut in a gap a later swap left (above a replaced T, at or below the base of the job that
+                // replaced it) roots from that T's held state, when its set there is that state's vector.
+                None => match self.root_in_gap(cut, &set, source) {
+                    Some(root) => root,
+                    // The copy is gone, so what it passed won't change: stranded unless something runs.
+                    None => self.stranded_cut(cut.at, floor, true),
+                },
             });
         }
         // C1: at or above T, the held state at T is a base only if the cut's set has its vector there.
@@ -3539,6 +3551,57 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.voted.insert(cut.at, root);
             root
         }))
+    }
+
+    /// (ii), C2': the root of a cut below the standing T in a gap a later swap left: above a replaced swap's T and at or
+    /// below the base of the job that replaced it ([`Self::rerun_bases`]), whose frames are in neither swap's passed
+    /// frames. The base check is C1's: it re-steps from the gap's cursor (the newest state C2' stepped to there, at or
+    /// below the cut) or else that T's held state, with the cut's own entries, only where that state's vector, folded
+    /// on with the cut's entries to the cut's frame, is the cut's set (`set`). Otherwise `None`, and the cut strands as
+    /// before, never a root from a state that lacks or holds what the cut doesn't. The state it steps to is held and
+    /// becomes the gap's cursor (counted: `gap_roots`, `gap_frames`).
+    fn root_in_gap(&mut self, cut: &Cut, set: &Vector, source: &dyn EntrySource) -> Option<Result<Hash, RootError>> {
+        let at = cut.at.frame;
+        let (&ti, &(root_i, until)) = self.rerun_bases.range(..=at).next_back()?;
+        if at > until {
+            return None;
+        }
+        let cursor = self.gap_cursor.get(&ti).copied().filter(|(f, _)| *f <= at);
+        for (from, base) in cursor.into_iter().chain([(ti, root_i)]) {
+            let Some(mut v) = self.held_here(&base).map(|h| h.vector.clone()) else { continue };
+            let mut read = true;
+            for g in (from.0..at.0).map(Frame) {
+                let Some(es) = source.entries_for_cut(cut, g) else {
+                    read = false;
+                    break;
+                };
+                v.fold_entries(g, &es);
+            }
+            if !read || v != *set {
+                self.reruns.gap_declined += 1;
+                continue;
+            }
+            // As C1: my vote at this cut, once the base holds its set.
+            if let Some(&root) = self.voted.get(&cut.at) {
+                self.reruns.gap_roots += 1;
+                if self.held_here(&root).is_some() {
+                    self.gap_cursor.insert(ti, (at, root));
+                }
+                return Some(Ok(root));
+            }
+            let result = self.state_at_cut(cut, Start::Held(base), source).map(|(root, held)| {
+                self.held.entry(root).or_insert(held);
+                self.voted.insert(cut.at, root);
+                root
+            });
+            if let Ok(root) = result {
+                self.gap_cursor.insert(ti, (at, root));
+                self.reruns.gap_roots += 1;
+                self.reruns.gap_frames += at.0 - from.0;
+            }
+            return Some(result);
+        }
+        None
     }
 
     /// The held-over rule ([`Self::rerun_root_at`]): the held-over entries of mine `cut` includes whose re-run hasn't
@@ -8044,6 +8107,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         keep.extend(self.rerun_floor.map(|(_, root)| root));
         // (ii): the gaps' bases and their cursors, while their gaps can still go final.
         keep.extend(self.rerun_bases.values().map(|(root, _)| *root));
+        keep.extend(self.gap_cursor.values().map(|(_, root)| *root));
         // A served root stays for as long as a fetch may read it, which can be longer than `T_keep` (F3, design v2 S4).
         keep.extend(self.served.iter().copied());
         // My roots at cuts not final yet all stay, as votes; their snapshots only where something reads them before

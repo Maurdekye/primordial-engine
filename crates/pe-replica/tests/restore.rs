@@ -2154,8 +2154,8 @@ fn finalize_each(
 /// T's held state), and the later swap replaces that state as the base. A copy-rooted cut at the earlier T going final
 /// after that finalized `Damaged` until the later swap carried the earlier T over into its passed frames; the cuts
 /// between T1 and the later job's base, in neither swap's passed frames, stayed `NotReady` (a run of them went to rung 2)
-/// until T1's held state was kept for their re-steps to start from. Every cut from T1 to T2 goes final `Agreed`, with
-/// the others' root.
+/// until T1's held state was kept: T1's cut, rooted from the carried record, puts it at the floor. Every cut from T1 to
+/// T2 goes final `Agreed`, with the others' root.
 #[test]
 fn a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees() {
     let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
@@ -2190,6 +2190,55 @@ fn the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over() {
     eprintln!("MEASURED gap {t1:?}..{t2:?}: {cuts} cuts, {frames} frames re-stepped");
     assert!(frames <= (t2.0 - t1.0) + K * cuts, "about the gap once: {frames} frames for {cuts} cuts");
     assert!(pe_seams::Replica::tree(&live, &root_t1).is_none(), "T1's state let go once the floor passed its gap");
+}
+
+/// (ii): finality skips T1's cut (the first cut final above the low one is in the gap): every cut from T1 + K to T2
+/// still goes final `Agreed`, with the others' root.
+#[test]
+fn a_gap_cut_going_final_with_t1_s_cut_skipped_agrees() {
+    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
+    let (t1, t2) = (ts[0], ts[1]);
+    let low = cut_at(&s, 1064, 64);
+    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
+    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
+    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0 + K, t2.0);
+    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
+    let counts = live.reruns();
+    assert!(counts.gap_roots > 0, "C2' rooted the first gap cut: {counts:?}");
+}
+
+/// (ii), @engine-architect's base check: a cut in the gap whose set at T1 isn't T1's held state's vector (it leaves
+/// out one chain's entries from a frame below T1) never roots from that state: `NotReady`, the base declined, with T1's
+/// cut skipped so nothing else roots the gap. The same cut with its full set then goes final `Agreed`.
+#[test]
+fn a_gap_cut_whose_set_at_t1_differs_never_roots_from_t1_s_state() {
+    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
+    let (t1, t2) = (ts[0], ts[1]);
+    let low = cut_at(&s, 1064, 64);
+    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
+    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
+    let at = t1.0 + K;
+    // The newest entry stamped in (64, T1): the short cut names its chain only up to the entry before it.
+    let (&f, e) = (s.entries.range(Frame(65)..t1).flat_map(|(f, es)| es.iter().map(move |e| (f, e))))
+        .next_back()
+        .expect("an entry between the floor and T1");
+    let (chain, seq) = (e.entry.chain, e.entry.seq);
+    let mut short = cut_at(&s, 5000 + at, at);
+    short.heads.retain(|h| h.chain != chain);
+    let before = (s.entries.values().flatten())
+        .filter(|x| x.entry.chain == chain && x.entry.seq < seq)
+        .max_by_key(|x| x.entry.seq);
+    if let Some(x) = before {
+        short.heads.push(ChainHead { chain, author: x.entry.author, seq: x.entry.seq, entry: x.id() });
+        short.heads.sort_by(|a, b| a.chain.cmp(&b.chain));
+    }
+    let theirs = oracle.root_at_cut(&short, &mut all).expect("the others' root at the short cut");
+    let verdict = live.finalize(&FinalCut { cut: short, root: theirs, voters: vec![] }, &mut s);
+    let counts = live.reruns();
+    assert_eq!(verdict, Finalized::NotReady, "the entry at {f:?} left out, T1 {t1:?}: {counts:?}");
+    assert!(counts.gap_declined > 0 && counts.gap_roots == 0, "the base declined: {counts:?}");
+    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, at, t2.0);
+    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
 }
 
 /// (ii): a chain of three swaps, each later job starting above the T before it: two gaps, each rooted from its own T's

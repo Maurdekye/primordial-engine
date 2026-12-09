@@ -652,6 +652,11 @@ pub struct RerunCounts {
     /// (b): swaps that replaced the live history from the first frame their copy stepped differently, and swaps refused
     /// because the copy's ids had a gap there (each also counts in `install_failed`).
     pub copy_lines: u64,
+    /// (ii), C2': cuts rooted in a gap back-to-back swaps left, the frames re-stepped for them, and bases declined
+    /// because the cut's set there wasn't the state's vector.
+    pub gap_roots: u64,
+    pub gap_frames: u64,
+    pub gap_declined: u64,
     pub swap_stepped_gap: u64,
     /// Changes reported below my last import that the source couldn't show me (neither `entries_at`,
     /// `entries_spilled` nor `entries_held`, S2 v1.28): a refresh missed, counted as a protocol fault too. Nonzero is

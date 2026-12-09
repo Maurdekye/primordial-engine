@@ -754,11 +754,18 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     budget each tick, until the cuts stranded (`NotReady`) and a run of them went to rung 2 [V, the point release's row,
     retried 200 advances]. So `install` keeps the replaced T's held state while its gap can still go final
     (`rerun_bases`, kept by `release`), dropped once the floor reaches the later job's base, and all at `end_swap` and
-    `cancel_rerun`: each cut's re-step starts there or from the cut before it, so a run of cuts costs about the gap once
-    (@engine-architect's condition). Tests [V]: the same row (every cut from T1 to T2 `Agreed`),
+    `cancel_rerun`. It roots the gap two ways. T1's own cut, rooted from the carried record, puts that state at the
+    floor (`finalize_rerun`), and the cuts above take the ordinary path from the floor's key. A gap cut asked first (a
+    vote, or finality skipping T1's cut) roots from it by C2' (`root_in_gap`), with C1's base check: only when the
+    state's vector, folded on with the cut's own entries to its frame, is the cut's set; otherwise it strands as before,
+    never a root from a state holding what the cut leaves out. Each C2' re-step starts from the gap's cursor (the newest
+    state C2' stepped to there) or T1, so a run of cuts costs about the gap once (@engine-architect's condition). Tests
+    [V]: the same row (every cut from T1 to T2 `Agreed`),
     `the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over` (a 152-frame gap, 20 cuts, 32 frames
-    re-stepped; T1's state let go once the floor passes the gap) and
-    `a_chain_of_three_swaps_roots_every_cut_from_t1_to_t3`.
+    re-stepped; T1's state let go once the floor passes the gap), `a_chain_of_three_swaps_roots_every_cut_from_t1_to_t3`,
+    `a_gap_cut_going_final_with_t1_s_cut_skipped_agrees` (red, no C2': `NotReady` x6) and
+    `a_gap_cut_whose_set_at_t1_differs_never_roots_from_t1_s_state` (a cut leaving out one chain's entry at frame 150,
+    below T1 at 152: `NotReady`, the base declined; red, no base check: `Diverged`).
   - **Stranded cuts (the backstop):** a cut that holds the late entries and can't root from the swap's line (at or
     above T, its set at T isn't the held state's vector, or T's held state is gone (C1); below T, the copy didn't pass
     its frame with its set's vector (C2)) is stranded while nothing runs that could change that (no job, no pending
