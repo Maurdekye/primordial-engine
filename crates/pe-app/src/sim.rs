@@ -10059,8 +10059,13 @@ pub(crate) mod tests {
     /// (A), the re-run threading fix: the routing row's two members paced at 60 Hz of wall time, A with every rollback
     /// routed to a job and each job on a thread of its own, as a build runs it (`crate::world::ball_pit_threaded`), not
     /// on the simulation thread where pe-app's lockstep rows keep it. A's jobs run on their threads; their swaps go in;
-    /// both members finalize past B's sweep and show the same world.
+    /// both members finalize past B's sweep and show the same world. A wall-clock row, so release only (timing
+    /// assertions stay release, integration-queue.md): in a debug build under the suite's parallel load A's job thread
+    /// fell behind for the whole 20 s cap on both CI runners (A final at 90 and 24, run 48357218396). A build's
+    /// threaded wiring is guarded in both profiles by `tests/fault_world.rs`'s
+    /// `a_build_s_replica_runs_its_re_run_jobs_on_a_thread_of_their_own`.
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "a wall-clock row: release only (run with --release)")]
     fn paced_at_the_rate_threaded_jobs_swap_in_and_both_members_end_at_the_same_world() {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::Pos;
