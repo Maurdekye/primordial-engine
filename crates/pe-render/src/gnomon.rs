@@ -638,29 +638,21 @@ impl Gnomon {
         self.anchor.moved(self.anchor.rot * DVec3::Y * self.arrangement.height * self.scale).pos
     }
 
-    fn dial_rot(&self) -> DQuat {
-        self.anchor.rot * DQuat::from_rotation_x(-self.arrangement.tilt_deg.to_radians())
-    }
-
     fn dial_size(&self) -> [f64; 2] {
-        [DIAL_PX[0] as f64 * DIAL_M_PER_PX * self.scale, DIAL_PX[1] as f64 * DIAL_M_PER_PX * self.scale]
+        dial_size_at(self.scale)
     }
 
     /// The dial quad's centre and orientation.
     pub fn dial_pose(&self) -> WorldPose {
-        let rot = self.dial_rot();
-        let o = px_local(DIAL_O, DIAL_PX, self.dial_size());
-        WorldPose { pos: self.anchor.moved(rot * -o).pos, rot }
+        dial_pose_at(&self.anchor, self.scale, &self.arrangement)
     }
 
     fn gnomon_size(&self) -> [f64; 2] {
-        let h = self.arrangement.height * self.scale * GNOMON_PX[1] as f64 / (GNOMON_FOOT[1] - GNOMON_TIP[1]) as f64;
-        [h * GNOMON_PX[0] as f64 / GNOMON_PX[1] as f64, h]
+        gnomon_size_at(self.scale, &self.arrangement)
     }
 
     fn gnomon_pose(&self) -> WorldPose {
-        let foot = px_local(GNOMON_FOOT, GNOMON_PX, self.gnomon_size());
-        WorldPose { pos: self.anchor.moved(self.anchor.rot * -foot).pos, rot: self.anchor.rot }
+        gnomon_pose_at(&self.anchor, self.scale, &self.arrangement)
     }
 
     fn grip_pose(&self) -> WorldPose {
@@ -761,6 +753,53 @@ impl Gnomon {
         ]
     }
 }
+
+fn dial_size_at(scale: f64) -> [f64; 2] {
+    [DIAL_PX[0] as f64 * DIAL_M_PER_PX * scale, DIAL_PX[1] as f64 * DIAL_M_PER_PX * scale]
+}
+
+fn dial_pose_at(anchor: &WorldPose, scale: f64, a: &Arrangement) -> WorldPose {
+    let rot = anchor.rot * DQuat::from_rotation_x(-a.tilt_deg.to_radians());
+    let o = px_local(DIAL_O, DIAL_PX, dial_size_at(scale));
+    WorldPose { pos: anchor.moved(rot * -o).pos, rot }
+}
+
+fn gnomon_size_at(scale: f64, a: &Arrangement) -> [f64; 2] {
+    let h = a.height * scale * GNOMON_PX[1] as f64 / (GNOMON_FOOT[1] - GNOMON_TIP[1]) as f64;
+    [h * GNOMON_PX[0] as f64 / GNOMON_PX[1] as f64, h]
+}
+
+fn gnomon_pose_at(anchor: &WorldPose, scale: f64, a: &Arrangement) -> WorldPose {
+    let foot = px_local(GNOMON_FOOT, GNOMON_PX, gnomon_size_at(scale, a));
+    WorldPose { pos: anchor.moved(anchor.rot * -foot).pos, rot: anchor.rot }
+}
+
+/// The blank outline another player sees of someone's open dash (the user's pick D: "a blank outline for others"):
+/// the dial's rim and diameter and the gnomon's edges, faint, with no sections, labels, page or grip, so nothing
+/// of what its owner is doing shows. `anchor` is the gnomon's foot, as the owner's own dash places it; the pose
+/// comes from the owner's presentation-only stream (crate::dash_pose in pe-app), never the sim.
+pub fn outline_overlays(anchor: &WorldPose, scale: f64, a: &Arrangement) -> [Overlay; 2] {
+    static IMG: std::sync::OnceLock<[Arc<OverlayImage>; 2]> = std::sync::OnceLock::new();
+    let [dial, gnomon] = IMG.get_or_init(|| {
+        let mut c = Canvas::new(DIAL_PX);
+        let (o, r) = (DIAL_O, DIAL_R);
+        c.stroke(&arc(o, [r, r], 0.0, 180.0, 128), false, 2.2, GOLD, OUTLINE_A);
+        c.stroke(&[[o[0] - r - 22.0, o[1]], [o[0] + r + 22.0, o[1]]], false, 2.2, GOLD, OUTLINE_A);
+        let mut g = Canvas::new(GNOMON_PX);
+        let far = [GNOMON_PX[0] as f32 - 4.0, GNOMON_FOOT[1]];
+        g.stroke(&[GNOMON_FOOT, GNOMON_TIP, far], false, 2.2, GOLD, OUTLINE_A);
+        [Arc::new(c.image()), Arc::new(g.image())]
+    });
+    let f = |s: [f64; 2]| [s[0] as f32, s[1] as f32];
+    [
+        Overlay { image: dial.clone(), pose: dial_pose_at(anchor, scale, a), size: f(dial_size_at(scale)) },
+        Overlay { image: gnomon.clone(), pose: gnomon_pose_at(anchor, scale, a), size: f(gnomon_size_at(scale, a)) },
+    ]
+}
+
+/// How strongly the outline others see is drawn: present enough to say "this player is in their dash", faint
+/// enough not to cover them.
+const OUTLINE_A: f32 = 0.45;
 
 /// The upright turn whose -Z points along `dir`'s level part.
 fn level_yaw(dir: DVec3) -> Option<DQuat> {
@@ -984,6 +1023,27 @@ mod tests {
             let hit = g.hit(eye, offset_vec(at - eye).normalize()).map(|h| h.0);
             assert!(matches!(hit, Some(Part::Dial(_))), "{:?}: {hit:?}", n.place);
         }
+    }
+
+    #[test]
+    fn the_outline_others_see_sits_where_the_owners_dash_is_and_shows_no_sections() {
+        let mut g = gnomon();
+        let own = g.overlays((None, None), (None, false), Grip::Plain);
+        let out = outline_overlays(&g.anchor, g.scale, &g.arrangement);
+        for (o, m) in out.iter().zip(&own[..2]) {
+            assert!((o.pose.pos - m.pose.pos).length() < 1e-9 && o.size == m.size, "on the owner's dial and gnomon");
+        }
+        // The nodes sit on the rim, so check where each node's label and glyph inside the ring would be: blank.
+        let img = &out[0].image;
+        let at = |p: [f32; 2]| img.rgba[((p[1] as u32 * img.width + p[0] as u32) * 4 + 3) as usize];
+        for n in &g.dial.nodes {
+            let c = node_px(n.place);
+            assert_eq!(at([c[0], c[1] + NODE_R * 1.9]), 0, "no label at {:?}", n.place);
+        }
+        // And far less ink than the owner's dial: no node discs, glyphs, lattice or labels, only the rim lines.
+        let inked = |i: &OverlayImage| i.rgba.chunks(4).filter(|p| p[3] > 0).count();
+        assert!(inked(img) * 4 < inked(&own[0].image), "{} vs {}", inked(img), inked(&own[0].image));
+        assert!(img.rgba.chunks(4).any(|p| p[3] > 0), "the rim shows");
     }
 
     /// Writes the dash's images, over the mock-ups' dark background, to `$PE_GNOMON_PREVIEW/*.png` for a look by eye.
