@@ -2819,7 +2819,8 @@ impl ScriptRunner for LateMover {
     }
 }
 
-/// The mover, whose fork (P4b, a re-run's copy) holds its module once `have` is set; `None`: it can't fork.
+/// The mover, whose fork (P4b, a re-run's copy) holds its module once `have` is set, and reads the `BodyState` rows
+/// as the mover does; `None`: it can't fork.
 struct Forking {
     inner: Mover,
     fork: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -2850,7 +2851,8 @@ impl ScriptRunner for Forking {
 
     fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
         let have = self.fork.clone()?;
-        Some(Box::new(LateMover { have, inner: Mover { holds: MODULE, reads_state: false } }))
+        let inner = Mover { holds: self.inner.holds, reads_state: self.inner.reads_state };
+        Some(Box::new(LateMover { have, inner }))
     }
 }
 
@@ -2902,6 +2904,39 @@ fn a_re_run_in_a_world_with_scripts_runs_them_in_the_copy_and_is_swapped_in() {
     r.advance(Frame(present), &mut s);
     let mut oracle = scripted_oracle(&late, present);
     assert!((ball_x(&r) - ball_x(&oracle)).abs() < 1e-12, "{} vs {}", ball_x(&r), ball_x(&oracle));
+    let next = present / K * K;
+    assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
+}
+
+/// v0.1.3 P4b, with a script that reads `BodyState` (each move adds the ball's vertical speed from the rows the last
+/// root wrote): the copy's fork runs the script as the live runner does, reading the rows the copy's own roots wrote,
+/// and the swapped-in line is the oracle's to the bit. Red: a fork that ignores the rows moves the falling ball
+/// as if it were at rest, and the swapped-in line ends centimetres from the oracle's.
+#[test]
+fn a_re_run_whose_script_reads_body_state_is_swapped_in_with_the_oracle_s_roots() {
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reader = || Mover { holds: MODULE, reads_state: true };
+    let runner = Forking { inner: reader(), fork: Some(have) };
+    let mut r = replica_of(scripted()).with_runner(Box::new(runner)).with_reruns().with_swaps(15);
+    let late = scripted_to_48(&mut r, &mut s);
+    let faults = r.faults();
+    s.add(late.clone());
+    let mut present = 48;
+    while r.reruns().swaps == 0 && present < 200 {
+        present += 2;
+        r.advance(Frame(present), &mut s);
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    assert_eq!(r.faults(), faults);
+    present += 2;
+    r.advance(Frame(present), &mut s);
+    let mut all = Source::default();
+    all.add(late);
+    let mut oracle = replica_of(scripted()).with_runner(Box::new(reader()));
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(ball_x(&r).to_bits(), ball_x(&oracle).to_bits(), "{} vs {}", ball_x(&r), ball_x(&oracle));
     let next = present / K * K;
     assert_eq!(r.grid_root(Frame(next)), oracle.grid_root(Frame(next)));
 }
