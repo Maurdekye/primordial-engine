@@ -1329,22 +1329,35 @@ fn a_near_miss_with_a_parked_ball_joins_it_and_rewinds() {
     assert!((b_on[0] - 0.65).abs() < 1e-9 && b_on[2].abs() < 1e-9, "B never moved: {b_on:?}");
 }
 
-/// L4 piece 4, owed cuts (E3): the live history steps 160..212 again (a change at 170, with the floor at 160) and,
-/// unscripted, takes no root at the cuts it re-steps, leaving them to votes no one takes. The late push's masked job
-/// (base 56, P0 past them) finds no record at those cuts and derives each from the live ring's keyframe there. Every
-/// masked root, the owed ones included, is the whole copy's, and the job ends as with masked jobs off.
+/// M2 F6, step 4's fix 1 (@engine-architect's row): the live history steps 160..212 again (a change at 170, the floor
+/// at 160) and, unscripted, roots only the signature frame 192 of 168..200: E3 leaves the cuts between to votes no
+/// one takes, so they have no record. The late push's masked job (base 56, P0 past them) roots only the signature
+/// frames (96, 144 and 192) and the last cut at or below P0, finds 192's record, the one the re-step wrote, and hands
+/// over masked at P0. Every root it took is the whole copy's, P0's state is too, and the job ends as with masked jobs
+/// off. Before fix 1 the chase rooted every cut and went whole on `row_missing` at 168.
 #[test]
-fn a_masked_job_derives_an_owed_cut_s_record_from_its_keyframe() {
+fn a_masked_chase_roots_only_signature_frames_and_finds_a_re_step_s_record() {
+    const SIG: u64 = 48;
     let run = |masked: bool| {
         let (live, mut s, late) =
-            small_pit_masked(400, 16, 10_000, Some(0), Some(60), masked, pe_physics::GROUPED_MIN_RESTING);
+            small_pit_with(400, 16, 10_000, Some(0), Some(60), masked, pe_physics::GROUPED_MIN_RESTING, SIG);
         let mut live = live.with_reruns();
         drive(&mut live, &mut s, 160, Some(0), None);
         live.advance(Frame(200), &mut s);
         s.changed = Some(Frame(170));
         let adv = live.advance(Frame(212), &mut s);
         assert_eq!(adv.rolled_back_to, Some(Frame(160)), "the live history steps again from the floor's keyframe");
-        // On, stepping forward: the keyframes from here hold their cut's rows, so P0 is past the owed cuts.
+        // The rollback dropped the forward step's records above 160. The re-step to 200, the frame reached before,
+        // recorded 192 and left the cuts between with none (E3's owed ones: their keys are stale, never a P0 or a
+        // rewind point); from 200 on it stepped forward, rooting every cut.
+        let between: Vec<u64> = (168..=200).step_by(K as usize).filter(|c| c % SIG != 0).collect();
+        let stale = live.ring_without_rows();
+        if masked {
+            assert_eq!(live.root_log_has(Frame(192)), Some(true), "the re-step recorded the signature frame");
+            for &c in &between {
+                assert_eq!(live.root_log_has(Frame(c)), Some(false), "no record at cut {c}");
+            }
+        }
         live.advance(Frame(230), &mut s);
         s.add(late.expect("held back"));
         let mut present = 230;
@@ -1353,23 +1366,47 @@ fn a_masked_job_derives_an_owed_cut_s_record_from_its_keyframe() {
             live.advance(Frame(present), &mut s);
         }
         let done = live.last_rerun().cloned().expect("the job reached the present");
-        (done, masked_runs(&live), live.faults())
+        (done, masked_runs(&live), live.faults(), stale)
     };
-    let (whole, _, faults_off) = run(false);
-    let (masked, reports, faults_on) = run(true);
+    let (whole, _, faults_off, _) = run(false);
+    let (masked, reports, faults_on, stale) = run(true);
     let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
     if std::env::var_os("PE_MASK_TRACE").is_some() {
         eprintln!("{r:#?}");
     }
     assert_eq!((r.refused, r.violation), (None, None), "the chase ended at P0: {r:?}");
     let end = r.end.expect("handed over at P0");
-    assert!(end.at > Frame(200), "P0 past the owed cuts: {end:?}");
-    assert!(end.derived > 0, "owed cuts' records derived: {end:?}");
-    assert!(r.compared > 0, "roots compared with the whole copy's");
+    assert!(end.at > Frame(200), "P0 past the re-stepped cuts: {end:?}");
+    // Every cut in (K, P0] went unrooted but the signature frames and the last one.
+    let last = end.at.0 / K * K;
+    let cuts = (r.base.0 + 1..=end.at.0).filter(|c| c % K == 0);
+    let unrooted = cuts.filter(|c| c % SIG != 0 && *c != last).count() as u64;
+    assert!(unrooted > 0);
+    assert_eq!(end.unrooted, unrooted, "only signature frames and the last cut rooted: {end:?}");
+    assert!(r.compared >= 4, "roots compared with the whole copy's at 96, 144, 192 and the last cut: {r:?}");
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
     assert_eq!(r.p0_equal, Some(true), "P0's state is the whole copy's");
+    // No rewind went to a stale key (none was handed to the job).
+    assert!(r.joins.iter().all(|(_, g, _)| !stale.contains(g)), "{:?} {stale:?}", r.joins);
     assert_eq!(masked, whole, "the job ends as the whole job");
     assert_eq!(faults_on, faults_off);
+}
+
+/// M2 F6 piece B's no-op row (@engine-architect): with masked jobs off (pe-app's default; genesis never sets them),
+/// the signature interval changes no root, rollback or view at any cut, the non-signature ones included, while a late
+/// push stamped at 60 arrives at 64 (above the floor at 56) and rolls the history back.
+#[test]
+fn with_masked_jobs_off_the_signature_interval_changes_no_root() {
+    let run = |sig_every| {
+        let (live, mut s, late) =
+            small_pit_with(240, 16, 10_000, Some(0), Some(60), false, pe_physics::GROUPED_MIN_RESTING, sig_every);
+        let mut live = live.with_reruns();
+        let steps = drive(&mut live, &mut s, 240, Some(0), late.map(|e| (64, e)));
+        (steps, live.faults(), live.vector().clone())
+    };
+    let (a, b) = (run(48), run(120));
+    assert!(a.0.iter().any(|s| s.1.is_some()), "the late push rolls back");
+    assert_eq!(a, b);
 }
 
 /// L4 piece 3: with every keyframe whole (min_resting above 1), the job's base at K has no grouped image, and the dry
@@ -5236,7 +5273,13 @@ fn masked_equals_whole(lane: &Lane) -> pe_replica::rerun::MaskReport {
     }
     assert_eq!(r.refused, None, "it chased masked: {r:?}");
     assert_eq!(r.violation, None, "no violation: {r:?}");
-    assert!(r.compared > 0, "roots compared: {r:?}");
+    // The chase roots only signature frames (120 here) and the last cut at or below P0 (M2 F6, step 4's fix 1): only a
+    // job that goes whole from a g below the first signature frame above its base compares no masked root, and its end
+    // is checked below.
+    let every = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK)).sig_every;
+    let sig = pe_seams::sig_interval(every, K);
+    let first_sig = (r.base.0 / sig + 1) * sig;
+    assert!(r.compared > 0 || r.whole_from.is_some_and(|g| g.0 < first_sig), "roots compared: {r:?}");
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
     assert_eq!(r.first_phys_diff, None, "the copy's physics log is the whole copy's, frame by frame: {r:?}");
     assert_eq!(r.twin_lost, 0, "the check compared through every rewind: {r:?}");
@@ -6708,7 +6751,10 @@ fn a_hand_reached_through_physics_brings_its_player_body() {
 #[test]
 fn a_parked_player_s_ground_row_comes_from_the_root_log_at_every_cut() {
     let run = |masked: bool| {
+        // A signature frame at every cut, so the chase roots each (M2 F6, step 4's fix 1).
+        PLANE_SIG_EVERY.with(|e| e.set(Some(K)));
         let (live, mut s, late, _) = plane_pit(masked, &[], None, Some(3), &[], None);
+        PLANE_SIG_EVERY.with(|e| e.set(None));
         let mut live = live.with_reruns().with_swaps(15);
         drive(&mut live, &mut s, 160, Some(0), None);
         s.add(late);

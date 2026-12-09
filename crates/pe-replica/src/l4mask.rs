@@ -11,14 +11,17 @@
 //!   already holds them. One touching only the reach applies. One touching both (mixed), and a record that differs
 //!   (added, removed or changed: compared whole, outcome and touches, both ways) touching anything leaf-sourced, joins
 //!   the leaf-sourced bodies it touches (piece 5).
+//! - **Roots at signature frames only** (M2 F6, step 4's fix 1): the chase takes a root at a signature frame
+//!   ([`pe_seams::sig_interval`]) and leaves the cut-grid frames between unrooted. The replaced history rooted and
+//!   recorded every signature frame it passed, a re-step's included (E3's skip spares them), while a cut between has
+//!   a record only where a vote or finalize asked for its root. The last cut at or below P0 is rooted too: P0's
+//!   keyframe holds that cut's rows (it is never stale), which the handover gives the unreached objects.
 //! - **Roots at cuts:** `physics_global` composes the copy's shared digest and unparked groups with the replaced
 //!   history's unreached groups at the cut ([`crate::rootlog`]); a group of the log holding reached and unreached
 //!   bodies at once is a violation (a straddle). The world root takes the leaf-sourced objects' leaves from the
 //!   log: the newest record at or below the cut that lists the object, else its leaf in the live history at K.
-//! - A cut with no record (E3's owed cut: a live re-step left its root to a vote no one has taken yet) takes one
-//!   derived from the live history's ring keyframe there, handed to the job at its start: the keyframe's physics
-//!   gives the groups, and its world with the rows that physics writes gives every object's leaf (a full listing,
-//!   O(world) on the job's thread). With no keyframe there (or a preview's), it is a violation (row_missing).
+//! - A signature frame with no record is a violation (row_missing): the job runs whole, and no correctness rests on
+//!   the record being there.
 //!
 //! **Two kinds of group, and why the compose holds.** The id-free hash's groups (L1, `physics_global`) are islands,
 //! linked by touching contacts and joints, or lone non-static bodies; a non-touching contact between two islands is
@@ -52,7 +55,7 @@ use pe_seams::{Frame, Hash, ObjectId};
 use crate::physlog::{PhysFrame, PhysLog};
 use crate::reach_probe::Seen;
 use crate::replica::LiveEntryLog;
-use crate::rootlog::{CutRecord, RootLog};
+use crate::rootlog::RootLog;
 use crate::world::{BaseRowsRec, CutRowsRec, RowsBaseRec, TableRowRec};
 
 /// A cut's object-keyed table rows (L4 (b), ruling E): by table and key, each with the object its key names and its
@@ -301,9 +304,8 @@ pub(crate) struct MaskData<S> {
     pub k_leaves: Vec<(ObjectId, Hash)>,
     /// L4 (b), ruling E: the live history's cut base at K, the rows' seed (`None`: no take there yet).
     pub k_rows: Option<BaseRowsRec>,
-    /// The live ring's keyframes (world and physics) at the cuts in (K, P0] the root log has no record for (owed).
-    pub owed: BTreeMap<Frame, (S, Arc<Keyframe>)>,
-    /// L4's default-on piece 4's probe: the cuts in (K, P0] with no record, each with what the live replica held there.
+    /// L4's default-on piece 4's probe: the cuts in (K, P0] the chase should find a record at (the signature frames and
+    /// the last cut at or below P0, M2 F6 step 4's fix 1) but doesn't, each with what the live replica held there.
     pub no_record: BTreeMap<Frame, String>,
     /// The live ring's keyframes (world and physics) over [K, P0] a joiner's rewind restores from (piece 5): neither a
     /// preview's nor stale.
@@ -358,9 +360,6 @@ pub(crate) struct Masked<S> {
     /// the whole copy's).
     pub end_frame_last: Vec<ObjectId>,
     pub end_frame_from: Option<S>,
-    /// L4's default-on piece 4's diagnostic: at a `row_missing`, whether its cut was owed (a ring key was handed for
-    /// it, whose record wasn't derived) or not (no record and no key).
-    pub row_missing_owed: Option<bool>,
     /// The probe's classes of the cuts in (K, P0] with no record ([`MaskData::no_record`]), and the one a
     /// `row_missing` hit.
     pub no_record: BTreeMap<Frame, String>,
@@ -370,12 +369,11 @@ pub(crate) struct Masked<S> {
     dirty: BTreeSet<ObjectId>,
     dirty_push: BTreeSet<pe_seams::MemberKey>,
     dirty_tables: bool,
-    owed: BTreeMap<Frame, (S, Arc<Keyframe>)>,
     /// A join (piece 5): the leaf-sourced bodies the chase found it must reach, and the frame of the first step that
     /// reached them (the job rewinds to a frame at or below it).
     join: Option<(Frame, BTreeSet<ObjectId>)>,
-    /// Owed cuts whose record was derived from their keyframe.
-    pub derived: u64,
+    /// Cut-grid frames the chase passed unrooted: not signature frames (M2 F6, step 4's fix 1).
+    pub unrooted: u64,
     /// L4 (b), ruling E: the replaced history's table rows ([`RowStates`]), and the copy's own record that its last
     /// root made, which the copy's root log takes.
     rows: RowStates,
@@ -414,7 +412,6 @@ impl<S> Masked<S> {
             read_exempt: 0,
             end_frame_last: Vec::new(),
             end_frame_from: None,
-            row_missing_owed: None,
             no_record: data.no_record,
             row_missing_why: None,
             read_joined: 0,
@@ -422,17 +419,11 @@ impl<S> Masked<S> {
             dirty_push: BTreeSet::new(),
             dirty_tables: false,
             applied: 0,
-            owed: data.owed,
             join: None,
-            derived: 0,
+            unrooted: 0,
             rows: RowStates::new(data.k_rows),
             copy_rec: None,
         }
-    }
-
-    /// The live history's keyframe at owed cut `c`, if it was handed one, and the registry to restore it with.
-    pub fn owed_key(&self, c: Frame) -> Option<(&S, &Arc<Keyframe>, &Arc<RegistrySnapshot>)> {
-        self.owed.get(&c).map(|(w, k)| (w, k, &self.handed.registry))
     }
 
     /// The handed ring key at `g` when it is grouped (a rewind's g needs one: ruling F2 (b)): its world and physics.
@@ -514,34 +505,6 @@ impl<S> Masked<S> {
         frame.links.dedup();
         frame.moves.extend(old.moves.iter().filter(|m| ours(&m.object)).copied());
         frame.moves.sort_by_key(|m| (m.object, m.place));
-    }
-
-    /// Owed cut `c`'s record, derived from the live history's keyframe there: its `groups`, every object's `leaves`
-    /// (a full listing; a leaf-sourced object it lacks is gone there), and every object-keyed table row (`rows`, a
-    /// full listing, so its base is `Full`; `None`: the model gave none, and a read of the record runs whole). It is no
-    /// take, and the job's alone.
-    pub fn derive_at(
-        &mut self,
-        c: Frame,
-        groups: Vec<GroupDigest>,
-        leaves: Vec<(ObjectId, Hash)>,
-        rows: Option<Vec<TableRowRec>>,
-    ) {
-        let listed: BTreeSet<ObjectId> = leaves.iter().map(|(id, _)| *id).collect();
-        let mut all: Vec<(ObjectId, Option<Hash>)> = leaves.into_iter().map(|(id, h)| (id, Some(h))).collect();
-        all.extend(self.leafed.iter().filter(|id| !listed.contains(id)).map(|&id| (id, None)));
-        all.sort_by_key(|(id, _)| *id);
-        let base = if rows.is_some() { RowsBaseRec::Full } else { RowsBaseRec::Unknown };
-        let record = CutRecord {
-            groups: Arc::new(groups),
-            leaves: Arc::new(all),
-            rows: Arc::new(rows.unwrap_or_default()),
-            take: None,
-            base,
-        };
-        self.roots.record(c, record);
-        self.owed.remove(&c);
-        self.derived += 1;
     }
 
     /// `side`'s leaves (the leaf-side objects, in id order) as of the last cut read (a check's diagnostic).
@@ -731,7 +694,6 @@ impl<S> Masked<S> {
         // takes its root from the base.
         debug_assert!(c > self.k, "a masked copy's root at its base {c:?}");
         let Some(record) = self.roots.at(c) else {
-            self.row_missing_owed = Some(self.owed.contains_key(&c));
             self.row_missing_why = self.no_record.get(&c).cloned();
             self.violate(Violation::RowMissing, c);
             return None;
@@ -819,6 +781,7 @@ pub fn owner_walk<W: crate::world::WorldModel>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rootlog::CutRecord;
 
     fn id(n: u128) -> ObjectId {
         ObjectId::from_u128(n)

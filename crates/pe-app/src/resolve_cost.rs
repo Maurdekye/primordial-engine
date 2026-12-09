@@ -178,8 +178,6 @@ pub(crate) struct Scenario {
     pub annex: Option<Annex>,
     /// `ReplicaConfig.keyframe_min_resting` set to 0, so every key is grouped (L4's default-on piece 4's (c)).
     pub grouped_always: bool,
-    /// `ReplicaConfig.masked_sig_roots`: a masked chase roots only at signature frames (piece 4's post-F6 sizing).
-    pub sig_roots: bool,
     /// The member whose messages the burst mode holds (member 0 by default), and for how long each time (ms; spec 2's
     /// 150 by default). A hold longer than finality's lag lets the others finalize past its entries, so they arrive
     /// below the floor and start re-run jobs.
@@ -267,7 +265,6 @@ impl Default for Scenario {
             masked_refuse_all: false,
             annex: None,
             grouped_always: false,
-            sig_roots: false,
             burst_member: 0,
             burst_hold_ms: 150,
             reruns: false,
@@ -472,7 +469,6 @@ impl Report {
             "burst_member": s.burst_member,
             "burst_hold_ms": s.burst_hold_ms,
             "grouped_always": s.grouped_always,
-            "sig_roots": s.sig_roots,
             "reruns": s.reruns,
             "masked_jobs": s.masked_jobs,
             "masked_refuse_all": s.masked_refuse_all,
@@ -631,8 +627,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
         };
         let (workers, policy, reuse_live, skip_roots) =
             (s.workers, s.keyframes.policy(), s.reuse_live, s.skip_replay_roots);
-        let (masked, refuse_all, grouped_always, sig_roots) =
-            (s.masked_jobs, s.masked_refuse_all, s.grouped_always, s.sig_roots);
+        let (masked, refuse_all, grouped_always) = (s.masked_jobs, s.masked_refuse_all, s.grouped_always);
         // The job records l4_piece4_runs reads, kept only where the harness re-runs jobs.
         let keep_jobs = s.reruns;
         let replica = crate::world::ball_pit_replica_tuned(world, &members, me, RATE, clock.clone(), runner(), |c| {
@@ -646,7 +641,6 @@ pub(crate) fn run(s: &Scenario) -> Report {
             if grouped_always {
                 c.keyframe_min_resting = 0.0;
             }
-            c.masked_sig_roots = sig_roots;
         })
         .expect("a replica");
         let replica = if s.reruns { crate::world::with_reruns(replica) } else { replica };
@@ -1021,7 +1015,6 @@ fn job_json(j: &pe_replica::rerun::JobRecord) -> serde_json::Value {
         "restepped": m.map(|m| m.restepped),
         "handed": m.map(|m| m.end.is_some_and(|e| e.violation.is_none()) && m.violation.is_none()),
         "end_frame_leaf_writes": m.map(|m| m.end_frame_leaf_writes),
-        "row_missing_owed": m.and_then(|m| m.row_missing_owed),
         "row_missing_why": m.and_then(|m| m.row_missing_why.clone()),
         "tail_keys": m.map(|m| [m.tail_keys.0, m.tail_keys.1]),
     })
@@ -1062,10 +1055,9 @@ fn l4_piece4_runs() {
     let path = out.join("l4-p4.jsonl");
     let hold = env("PE_L4_HOLD_MS", 800);
     // (c): keys at every cut kept young, and every key grouped (test knobs: they size what fixes 1 and 2 would give).
-    // PE_L4_GROUPED=1 the grouped knob alone; PE_L4_SIG_ROOTS=1 the post-F6 rooting rule.
+    // PE_L4_GROUPED=1 the grouped knob alone.
     let aligned = env("PE_L4_ALIGNED", 0) == 1;
     let grouped = aligned || env("PE_L4_GROUPED", 0) == 1;
-    let sig_roots = env("PE_L4_SIG_ROOTS", 0) == 1;
     let cut_every = u64::from(RATE.hz()).div_ceil(10);
     let base = Scenario {
         frames,
@@ -1075,7 +1067,6 @@ fn l4_piece4_runs() {
         reruns: true,
         keyframes: if aligned { Keyframes::Young(cut_every) } else { Keyframes::Log4 },
         grouped_always: grouped,
-        sig_roots,
         ..Scenario::default()
     };
     let annex = Annex { member: 3, balls: 20, at: [9.0, 0.0, 0.0] };
@@ -1159,7 +1150,7 @@ fn l4_piece4_runs() {
                 .collect();
             let line = serde_json::json!({
                 "scene": name, "mode": mode, "rep": rep, "frames": run_frames, "wall_s": r.wall_s, "aligned": aligned,
-                "grouped": grouped, "sig_roots": sig_roots,
+                "grouped": grouped,
                 "members": members,
             });
             println!("{line}");
