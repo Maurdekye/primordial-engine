@@ -1055,7 +1055,7 @@ fn l4_piece4_runs() {
     let path = out.join("l4-p4.jsonl");
     let hold = env("PE_L4_HOLD_MS", 800);
     // (c): keys at every cut kept young, and every key grouped (test knobs: they size what fixes 1 and 2 would give).
-    // PE_L4_GROUPED=1 the grouped knob alone; PE_L4_SIG_ROOTS=1 the post-F6 rooting rule.
+    // PE_L4_GROUPED=1 the grouped knob alone.
     let aligned = env("PE_L4_ALIGNED", 0) == 1;
     let grouped = aligned || env("PE_L4_GROUPED", 0) == 1;
     let cut_every = u64::from(RATE.hz()).div_ceil(10);
