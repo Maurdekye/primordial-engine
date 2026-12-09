@@ -268,21 +268,21 @@ fn subjects(me: Option<MemberKey>, pairs: &[(Key, f64)]) -> Vec<(Who, f64)> {
     v
 }
 
-/// "player 1a2b", "player 1a2b and player 3c4d", "6 players"; "you" first when `me` is among them ("you and 5 other
-/// players").
+/// "player 1a2b", "player 1a2b and player 3c4d", "6 players"; "you" first when `me` is among them ("you, player 1a2b
+/// and player 3c4d", "you and 5 other players").
 fn partners(me: Option<MemberKey>, with: &[MemberKey]) -> String {
     let you = me.is_some_and(|m| with.contains(&m));
     let rest: Vec<MemberKey> = with.iter().copied().filter(|k| Some(*k) != me).collect();
-    let named = if rest.len() > NAMED_MAX {
-        format!("{} {}players", rest.len(), if you { "other " } else { "" })
-    } else {
-        names(&rest)
-    };
-    match (you, rest.is_empty()) {
-        (true, true) => "you".to_string(),
-        (true, false) => format!("you and {named}"),
-        _ => named,
+    let mut items: Vec<String> = Vec::new();
+    if you {
+        items.push("you".to_string());
     }
+    if rest.len() > NAMED_MAX {
+        items.push(format!("{} {}players", rest.len(), if you { "other " } else { "" }));
+    } else {
+        items.extend(rest.iter().map(|&k| player(k)));
+    }
+    list(&items)
 }
 
 /// The notice when `who` goes out of sync.
@@ -371,13 +371,12 @@ fn at(f: Frame) -> String {
     f.0.to_string()
 }
 
-/// "player 1a2b, player 3c4d and player 5e6f".
-fn names(keys: &[MemberKey]) -> String {
-    let n: Vec<String> = keys.iter().map(|&k| player(k)).collect();
-    match n.len() {
-        0 => String::new(),
-        1 => n[0].clone(),
-        _ => format!("{} and {}", n[..n.len() - 1].join(", "), n[n.len() - 1]),
+/// "a", "a and b", "a, b and c".
+fn list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
 }
 
@@ -533,7 +532,12 @@ mod tests {
         assert_eq!(
             status(Some(A), &out).as_deref(),
             Some(
-                "Out of sync with player 3c3c3c3c and player 5e5e5e5e (10 s) · Player 3c3c3c3c and player 7f7f7f7f are out of sync (5 s)"
+                [
+                    "Out of sync with player 3c3c3c3c and player 5e5e5e5e (10 s)",
+                    "Player 3c3c3c3c and player 7f7f7f7f are out of sync (5 s)",
+                ]
+                .join(" · ")
+                .as_str()
             )
         );
     }
@@ -563,9 +567,29 @@ mod tests {
         assert_eq!(
             status(Some(A), &out).as_deref(),
             Some(
-                "Player 01010101 and player 02020202 are out of sync (3 s) · Player 03030303 and player 04040404 are out of sync (4 s) · 2 more pairs out of sync (9 s)"
+                [
+                    "Player 01010101 and player 02020202 are out of sync (3 s)",
+                    "Player 03030303 and player 04040404 are out of sync (4 s)",
+                    "2 more pairs out of sync (9 s)",
+                ]
+                .join(" · ")
+                .as_str()
             )
         );
+    }
+
+    #[test]
+    fn a_hub_with_me_and_two_others_lists_them_in_one_series() {
+        // neon-reviewer's L2: "you, player 3c3c3c3c and player 5e5e5e5e", not "you and player … and player …".
+        let x = MemberKey([0x99; 32]);
+        let out = [((A, x), 3.0), ((B, x), 4.0), ((C, x), 5.0)];
+        assert_eq!(
+            status(Some(A), &out).as_deref(),
+            Some("Player 99999999 is out of sync with you, player 3c3c3c3c and player 5e5e5e5e (5 s)")
+        );
+        assert_eq!(partners(Some(A), &[A]), "you");
+        assert_eq!(partners(Some(A), &[A, B]), "you and player 3c3c3c3c");
+        assert_eq!(partners(None, &[B, C]), "player 3c3c3c3c and player 5e5e5e5e");
     }
 
     #[test]
