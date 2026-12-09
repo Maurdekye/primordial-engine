@@ -348,7 +348,8 @@ BASE=$fbase expect feature-policy-own-deleted fail "this landing deletes scripts
 #     on its own: it judges a run by its jobs (coordinator), so a cancelled run with a failed job, or
 #     with a job that started and was stopped, is red; a run with a platform GitHub never gave a runner has no
 #     verdict, whatever its own conclusion, and so has a run cancelled before any job started: the check looks past
-#     both, judging 5 runs at most before it calls the state unknown (3). It counts no pull request's run (a fork's
+#     both, judging 5 runs at most before it calls the state unknown (3), apart from up to 20 runs cancelled before
+#     any job started (a newer push replaced them while they waited). It counts no pull request's run (a fork's
 #     own branch may be called main), says an answer it can't read is unreadable (3), and never exits 1 (red) on a
 #     malformed one (4). For the triage watchdog it names each red
 #     run once, with the commits a platform back from runs without a runner left unverified, and reports a platform
@@ -435,6 +436,24 @@ done
 printf '{"workflow_runs":[%s%s]}\n' "$gap" "$(run_json 424242 failure)" > "$fx/long-gap.json"
 ci ci-judges-5-runs-at-most long-gap.json 3 \
   "^ci_status: no verdict in the 5 newest runs judged \(not run: macos-arm64 in run 424285; .*; macos-arm64 in run 424281\); older runs not read$"
+# A burst of landings cancels each run still waiting (gate.yml's concurrency). Those runs, cancelled before any job
+# started, aren't among the 5: six of them above a green run leave it found (2026-12-09: five hid the last green);
+# two among the six missed runs still leave 5 judged; 21 of them in a row leave the state unknown.
+sup=""; for i in 424305 424304 424303 424302 424301 424300; do jobs_json $i; sup="$sup$(run_json $i cancelled),"; done
+printf '{"workflow_runs":[%s%s]}\n' "$sup" "$(run_json 424244 success)" > "$fx/superseded.json"
+ci ci-steps-over-runs-cancelled-while-waiting superseded.json 0 \
+  "^ci_status: tier 2 green: run 424244 on 424244abcd \(past 6 run\(s\) with no verdict\)$"
+jobs_json 424306; jobs_json 424307
+mix=""; for i in 424306 424285 424307 424284 424283 424282 424281 424280; do
+  c=success; case $i in 424306|424307) c=cancelled ;; esac; mix="$mix$(run_json $i $c),"
+done
+printf '{"workflow_runs":[%s%s]}\n' "$mix" "$(run_json 424242 failure)" > "$fx/superseded-gap.json"
+ci ci-runs-cancelled-while-waiting-still-judge-5 superseded-gap.json 3 \
+  "^ci_status: no verdict in the 5 newest runs judged \(not run: macos-arm64 in run 424285; .*; macos-arm64 in run 424281\); older runs not read$"
+sup=""; for i in $(seq 424310 424330); do jobs_json $i; sup="$sup$(run_json $i cancelled),"; done
+printf '{"workflow_runs":[%s%s]}\n' "$sup" "$(run_json 424244 success)" > "$fx/superseded-long.json"
+ci ci-steps-over-20-runs-cancelled-while-waiting-at-most superseded-long.json 3 \
+  "^ci_status: no verdict in the 21 newest runs \(21 cancelled before any job started\); older runs not read$"
 # --cache (coordinator) keeps a finished run's verdict under its id and attempt, so a later check reads
 # only the listing. red-gone.json lists red.json's runs with jobs that can't be read: unreadable (3) without a cache,
 # and the same red run as before from a cache that holds them. A re-run (a new attempt) is judged afresh; a cache

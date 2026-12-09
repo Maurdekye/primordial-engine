@@ -12,7 +12,11 @@ usage: python -I scripts/ci_status.py [--repo OWNER/NAME] [--token-file FILE]
                      comes between. Exit 0 if that run
                      is green or explained, or there is none yet; 3 if tier 2's state is unknown: GitHub can't be
                      read, or none of the 5 newest runs it judges gives a verdict (it reads no further: chunks-
-                     reviewer's L1; a stretch of runs a platform missed would cost a call each).
+                     reviewer's L1; a stretch of runs a platform missed would cost a call each). A run cancelled
+                     before any job started (a newer push replaced it while it waited) isn't one of the 5: a burst
+                     of landings leaves a row of them above the last verdict (2026-12-09: five, so the check
+                     stopped short of the green run under them). Up to 20 of those are stepped over; --cache keeps
+                     each, so each costs one call once.
   --cache FILE       with --check: keep each finished run's verdict in FILE, under the run's id and attempt, so a
                      later check reads only the listing for a run it has judged. A finished attempt never changes,
                      and a re-run is a new attempt, judged afresh. The gate keeps FILE in the clone's git folder,
@@ -78,6 +82,7 @@ STALE_RUNS = 3
 STALE_S = 24 * 3600
 NEW_AT_MOST = 5  # new runs --new judges a call; older new ones are only remembered
 CHECK_AT_MOST = 5  # runs --check judges (a call each, unless --cache has it) before it calls tier 2's state unknown
+SUPERSEDED_AT_MOST = 20  # runs cancelled before any job started that --check steps over, apart from those 5
 API_HOST = "api.github.com"  # the one host --token-file's token is sent to, over https
 # A token's characters (github_pat_..., ghp_...). Nothing else is ever sent: a header value with a line break or
 # a space could reach an error message (http.client quotes a bad value), and the token must never be printed.
@@ -415,7 +420,7 @@ def check(repo, path, cache_path=None):
 
 
 def judge_newest(rs, path, cache):
-    gaps, judged = [], 0
+    gaps, judged, superseded = [], 0, 0
     for n, r in enumerate(rs):
         if r.get("conclusion") in JUDGED:
             if judged == CHECK_AT_MOST:
@@ -423,6 +428,14 @@ def judge_newest(rs, path, cache):
                            f"{' (not run: ' + '; '.join(gaps) + ')' if gaps else ''}; older runs not read")
             judged += 1
         v, names = cached_verdict(r, cache)
+        if r.get("conclusion") == "cancelled" and v is None and not names:
+            # Cancelled before any job started: no verdict, and not one of the CHECK_AT_MOST runs.
+            judged -= 1
+            superseded += 1
+            if superseded > SUPERSEDED_AT_MOST:
+                return 3, (f"no verdict in the {n + 1} newest runs ({superseded} cancelled before any job "
+                           f"started); older runs not read")
+            continue
         past = f" (past {n} run(s) with no verdict{'; not run: ' + '; '.join(gaps) if gaps else ''})" if n else ""
         if v == "green":
             return 0, f"tier 2 green: run {r['id']} on {r['head_sha'][:10]}{past}"
