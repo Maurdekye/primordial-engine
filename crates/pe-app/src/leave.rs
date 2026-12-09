@@ -15,6 +15,7 @@
 //!   M5), so a stranded member loses nothing a normal quit doesn't. The remaining member is told at once when the
 //!   link drops with the leaver's signed `Leave` in hand, and a silent drop says the other may come back.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use pe_seams::{Frame, HostTime, MemberKey};
@@ -51,11 +52,37 @@ pub enum LeaveStatus {
     Waiting,
     /// Every remaining member has told this one that E is final there (S3's `leave_settled`): quitting strands no one.
     Settled,
-    /// No other member is connected, so there is no one to wait for.
+    /// No other member is connected, and none confirmed the leave, so there is no one to wait for.
     Alone,
 }
 
 impl LeaveStatus {
+    /// Where the wait stands once the `Leave` went out (app.md 4): `settled` is S3's `leave_settled`, `others` the
+    /// other members of the epoch, `confirmed` those that closed their link with code 9 after this `Leave` (M2 F6 A),
+    /// and `down` those whose link is down.
+    ///
+    /// A member that confirmed closed its link to do so, so it is down too: it doesn't make the rest alone. While one
+    /// has confirmed, an unconfirmed member whose link is down is waited for, up to the bound: a close of its link read
+    /// as a drop is dialled again, and its refusal of the redial (code 9, once it took the `Leave`) confirms it. Tier 2
+    /// run 48383156674 (linux-x64 debug, loaded): at n = 3, B's code 9 came through, A's close came through as one to
+    /// dial again, and the quit ended Alone after 1.1 s.
+    pub(crate) fn once_left(
+        settled: bool,
+        others: &[MemberKey],
+        confirmed: &[MemberKey],
+        down: &BTreeSet<MemberKey>,
+    ) -> LeaveStatus {
+        if settled || (!others.is_empty() && others.iter().all(|m| confirmed.contains(m))) {
+            return LeaveStatus::Settled;
+        }
+        let none_confirmed = !others.iter().any(|m| confirmed.contains(m));
+        if none_confirmed && others.iter().all(|m| down.contains(m)) {
+            LeaveStatus::Alone
+        } else {
+            LeaveStatus::Waiting
+        }
+    }
+
     pub(crate) fn code(self) -> u8 {
         match self {
             LeaveStatus::Pending => 0,
@@ -337,6 +364,30 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// Tier 2 run 48383156674: at n = 3, B confirmed with code 9 and A's close came through as one to dial again, so
+    /// both were down, and the quit read Alone after 1.1 s. A member that confirmed doesn't make the rest alone: the
+    /// leaver waits for A, whose refusal of the redial confirms it.
+    #[test]
+    fn a_member_that_confirmed_by_closing_does_not_make_the_rest_alone() {
+        let (a, b) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let down = |ms: &[MemberKey]| ms.iter().copied().collect::<BTreeSet<_>>();
+        let once = |others: &[MemberKey], confirmed: &[MemberKey], d: &[MemberKey]| {
+            LeaveStatus::once_left(false, others, confirmed, &down(d))
+        };
+        assert_eq!(once(&[a, b], &[b], &[a, b]), LeaveStatus::Waiting, "B confirmed, A's link dialled again");
+        assert_eq!(once(&[a, b], &[a, b], &[a, b]), LeaveStatus::Settled, "both confirmed by closing");
+        assert_eq!(once(&[a, b], &[], &[a, b]), LeaveStatus::Alone, "both links down, neither confirmed");
+        assert_eq!(once(&[a, b], &[], &[a]), LeaveStatus::Waiting, "B's link is up");
+        assert_eq!(once(&[a, b], &[b], &[b]), LeaveStatus::Waiting, "B confirmed, A's link is up");
+        assert_eq!(once(&[a], &[], &[a]), LeaveStatus::Alone, "n = 2, the other's link down");
+        assert_eq!(once(&[], &[], &[]), LeaveStatus::Alone, "no other member");
+        assert_eq!(
+            LeaveStatus::once_left(true, &[a, b], &[], &down(&[a, b])),
+            LeaveStatus::Settled,
+            "S3's leave_settled"
+        );
     }
 
     #[test]

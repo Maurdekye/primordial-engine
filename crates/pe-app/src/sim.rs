@@ -1535,12 +1535,9 @@ impl Sim {
         let me = self.local_member();
         let others: Vec<MemberKey> = self.agree.members().into_iter().filter(|m| Some(*m) != me).collect();
         // A member that closed its link with code 9 after this `Leave` has taken it off its list (M2 F6 A): the leave
-        // took effect there, which is what its confirmation says. Every other member so: settled, not alone.
+        // took effect there, which is what its confirmation says.
         let confirmed = self.net_hook.as_ref().map(|h| h.left_confirmed()).unwrap_or_default();
-        if !others.is_empty() && others.iter().all(|m| confirmed.contains(m)) {
-            return LeaveStatus::Settled;
-        }
-        if others.iter().all(|m| self.down.contains(m)) { LeaveStatus::Alone } else { LeaveStatus::Waiting }
+        LeaveStatus::once_left(false, &others, &confirmed, &self.down)
     }
 
     /// The quit's bound: the local setting, or [`crate::leave::VIEWS`] smoothed view times between 5 and 15 s.

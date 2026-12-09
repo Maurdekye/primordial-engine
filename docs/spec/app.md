@@ -886,9 +886,14 @@ with @fable-reviewer's refinements, and):
    - The simulation and network threads keep ticking, so the leaver still votes E's suffix: at n = 2 the other member
      can't finish E without it (agreement.md 8; @design-reviewer's (b)).
    - The console says "leaving the session…". The wait ends when every remaining member has told this one that E is
-     final there (S3's `leave_settled`), or at once when no other member's link is up. Waiting only for a final cut
-     that includes the `Leave` isn't enough: whoever forms E's certificate has E final first, and a leaver that quit
-     then stranded the other in 3 of 9 pe-agree runs.
+     final there (S3's `leave_settled`) or has closed its link with code 9 after the `Leave` (M2 F6 A), or at once
+     when no other member's link is up and none has confirmed. A member that confirmed closed its link to do so, so
+     while one has, an unconfirmed member whose link is down is waited for: its close may have come through as a drop
+     to dial again, and its refusal of the redial (code 9) confirms it (tier 2 run 48383156674). The accepted cost
+     (@coordinator-opus): at 3+ players, if one member confirms and another has truly vanished, the quit waits up to
+     the bound instead of ending at once. Waiting only for a final cut that includes the `Leave` isn't enough:
+     whoever forms E's certificate has E final first, and a leaver that quit then stranded the other in 3 of 9
+     pe-agree runs.
    - **The bound adapts to the link:** eight smoothed view times, clamped to 5-15 s, overridable locally
      (`Sim::with_leave_wait`). pe-agree's own smoothed view time isn't in S3, so pe-app measures the same thing: the
      smoothed interval between S3's proposals (`AgreeEvent::Proposed`), weighted 1/8 as pe-agree weights its own. The
