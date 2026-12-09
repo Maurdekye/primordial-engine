@@ -4644,6 +4644,7 @@ pub(crate) mod tests {
             budget_frames: None,
             hold_final_below: None,
             stalled: Some((60..120, gap)),
+            bad_root: None,
             seen: None,
         });
         let status = Arc::new(pe_render::notices::StatusLine::default());
@@ -4684,6 +4685,7 @@ pub(crate) mod tests {
             budget_frames: Some(60),
             hold_final_below: Some(Frame(360)),
             stalled: None,
+            bad_root: None,
             seen: None,
         });
         let status = Arc::new(pe_render::notices::StatusLine::default());
@@ -6780,6 +6782,9 @@ pub(crate) mod tests {
         /// If set, the replica's protocol faults and re-run counts (`refresh_misses` among them), written after each
         /// advance and finalize: a test reads what pe-replica counts but the seam doesn't carry.
         seen: Option<Seen>,
+        /// The frame signature at this frame goes to `sign_frame` with one bit of its root flipped: a machine that signs
+        /// a wrong root there while its state is right (M2 F6's signing row).
+        bad_root: Option<Frame>,
     }
 
     impl Damaged {
@@ -7026,7 +7031,11 @@ pub(crate) mod tests {
             max: usize,
             source: &dyn pe_seams::EntrySource,
         ) -> Vec<pe_seams::SigPoint> {
-            self.inner.sig_points_due(horizon, max, source)
+            let mut points = self.inner.sig_points_due(horizon, max, source);
+            for p in points.iter_mut().filter(|p| Some(p.frame) == self.bad_root) {
+                p.root.0[0] ^= 1;
+            }
+            points
         }
         fn sig_counts(&self) -> pe_seams::SigCounts {
             self.inner.sig_counts()
@@ -7088,6 +7097,7 @@ pub(crate) mod tests {
                 budget_frames: None,
                 hold_final_below: None,
                 stalled: None,
+                bad_root: None,
                 seen: None,
             });
             let slot = Arc::new(FrameSlot::new());
@@ -7174,6 +7184,7 @@ pub(crate) mod tests {
             budget_frames: None,
             hold_final_below: None,
             stalled: None,
+            bad_root: None,
             seen: Some(Seen::default()),
         }
     }
@@ -7765,6 +7776,7 @@ pub(crate) mod tests {
                 budget_frames: None,
                 hold_final_below: None,
                 stalled: None,
+                bad_root: None,
                 seen: None,
             });
             let slot = Arc::new(FrameSlot::new());
@@ -8548,6 +8560,70 @@ pub(crate) mod tests {
             let (a, b) = (s.me.min(sides[1 - i].me), s.me.max(sides[1 - i].me));
             let pair = s.pairs.iter().find(|p| (p.a, p.b) == (a, b)).map(|p| p.state);
             assert!(matches!(pair, Some(pe_seams::PairState::InStep { .. })), "member {i}: {:?}", s.pairs);
+        }
+    }
+
+    /// M2 F6's signing row (@engine-architect; the vote's replacement, frame signatures, as main signs today: pe-replica's
+    /// Driver step 5). Two members on the Hub stand-in, still hands, no fault: each signs its state at every signature
+    /// frame once settled, and compares the other's signature there. Member 1 signs a root with one bit flipped at the
+    /// second signature frame, its state untouched (`Damaged::bad_root`). So both machines compare their pair as in step
+    /// at the first signature frame, both as desynced since the second, and as in step again at a later one, where
+    /// member 1 signs its right root. Red: the Driver signs nothing (the pair stays `Unknown`).
+    #[test]
+    fn two_sims_sign_in_step_and_a_bad_root_shows_desynced_on_both() {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::PairState;
+        use pe_seams::test_util::TestKeys;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(12, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let mut sims = Vec::new();
+        let mut interval = 0;
+        for (i, feed) in [[-0.5, 1.0, -0.4], [0.5, 1.1, -0.3]].iter().enumerate() {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = NodeConfig::new(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let replica = crate::world::ball_pit_replica_with(world, &members, me, RATE, clock.clone(), runner(), None)
+                .expect("a replica");
+            // The replica's own interval: pe-app's replica config takes `sig_every` and the cut spacing from these.
+            let settings = crate::genesis::settings();
+            interval = pe_seams::sig_interval(settings.sig_every, settings.cut_every(RATE.hz()));
+            let bad = (i == 1).then_some(Frame(2 * interval));
+            let replica = Box::new(Damaged { bad_root: bad, ..counted(replica) });
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(StillHands(*feed)))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None);
+            sims.push(sim);
+        }
+        let (first, bad) = (Frame(interval), Frame(2 * interval));
+        let key = (members[0].min(members[1]), members[0].max(members[1]));
+        // Every state each machine's pair passed through, in order (consecutive repeats dropped).
+        let mut seen: Vec<Vec<PairState>> = vec![Vec::new(); 2];
+        for f in 1..=(5 * interval + interval / 2) {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (s, states) in sims.iter_mut().zip(&mut seen) {
+                s.tick(now).expect("ticked");
+                let state = (s.agree.pair_states().into_iter())
+                    .find(|p| (p.a, p.b) == key)
+                    .map_or(PairState::Unknown, |p| p.state);
+                if states.last() != Some(&state) {
+                    states.push(state);
+                }
+            }
+        }
+        for (i, (s, states)) in sims.iter().zip(&seen).enumerate() {
+            println!("member {i}: signed {}, pair states {states:?}", s.stats().sig_signed);
+            assert!(states.contains(&PairState::InStep { at: first }), "member {i} in step at {first:?}: {states:?}");
+            let desynced = states.iter().position(|p| matches!(p, PairState::Desynced { since, .. } if *since == bad));
+            assert!(desynced.is_some(), "member {i} desynced since {bad:?}: {states:?}");
+            let again =
+                states.iter().skip(desynced.unwrap_or(0)).any(|p| matches!(p, PairState::InStep { at } if *at > bad));
+            assert!(again, "member {i} in step again past {bad:?}: {states:?}");
         }
     }
 
