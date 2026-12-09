@@ -5273,9 +5273,13 @@ fn masked_equals_whole(lane: &Lane) -> pe_replica::rerun::MaskReport {
     }
     assert_eq!(r.refused, None, "it chased masked: {r:?}");
     assert_eq!(r.violation, None, "no violation: {r:?}");
-    // The chase roots only signature frames (120 here) and the last cut at or below P0 (M2 F6, step 4's fix 1): a job
-    // that goes whole from a g below the first of them compares no masked root, and its end is checked below.
-    assert!(r.compared > 0 || r.whole_from.is_some(), "roots compared: {r:?}");
+    // The chase roots only signature frames (120 here) and the last cut at or below P0 (M2 F6, step 4's fix 1): only a
+    // job that goes whole from a g below the first signature frame above its base compares no masked root, and its end
+    // is checked below.
+    let every = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK)).sig_every;
+    let sig = pe_seams::sig_interval(every, K);
+    let first_sig = (r.base.0 / sig + 1) * sig;
+    assert!(r.compared > 0 || r.whole_from.is_some_and(|g| g.0 < first_sig), "roots compared: {r:?}");
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
     assert_eq!(r.first_phys_diff, None, "the copy's physics log is the whole copy's, frame by frame: {r:?}");
     assert_eq!(r.twin_lost, 0, "the check compared through every rewind: {r:?}");
