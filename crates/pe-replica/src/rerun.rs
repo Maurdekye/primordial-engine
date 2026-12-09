@@ -509,9 +509,6 @@ pub struct MaskReport {
     /// L4's default-on piece 4: the reached and the leaf-sourced bodies when the chase started at K ((0, 0) for a job
     /// refused at its start).
     pub reach_k: (usize, usize),
-    /// At a `row_missing` violation: whether its cut (the violation's frame) was owed (a ring key handed, its record
-    /// not derived) or had neither record nor key.
-    pub row_missing_owed: Option<bool>,
     /// The probe's class of that cut: what the live replica held there at the job's start.
     pub row_missing_why: Option<String>,
 }
@@ -1057,7 +1054,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             end_frame_stale: 0,
             end_frame_differs: Vec::new(),
             reach_k,
-            row_missing_owed: None,
             row_missing_why: None,
         });
         self.keep_masked_state();
@@ -1092,7 +1088,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             end_frame_stale: 0,
             end_frame_differs: Vec::new(),
             reach_k: (0, 0),
-            row_missing_owed: None,
             row_missing_why: None,
         });
         self
@@ -1138,7 +1133,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             r.violation = violation;
             r.end = self.copy.replica().masked_end();
             r.end_frame_leaf_writes = self.copy.replica().end_frame_writes();
-            r.row_missing_owed = self.copy.replica().masked_row_missing_owed();
             r.row_missing_why = self.copy.replica().masked_row_missing_why();
         }
         self.mask_report = report;
@@ -1595,7 +1589,6 @@ mod tests {
             end_frame_stale: 0,
             end_frame_differs: Vec::new(),
             reach_k: (0, 0),
-            row_missing_owed: None,
             row_missing_why: None,
         }
     }

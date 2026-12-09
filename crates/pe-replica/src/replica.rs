@@ -153,6 +153,9 @@ pub struct ReplicaConfig {
     /// Re-solve step 4's masked jobs (L4): a re-run job re-steps only the groups a change can reach. Off in the binary
     /// until growth and the laptop runs say otherwise (@engine-architect); on, the live loop keeps each applied entry's
     /// identity, outcome and touched bodies over the job horizon ([`ENTRY_LOG_BYTES`]) for the jobs' seeds.
+    /// A masked chase roots only signature frames ([`crate::l4mask`], M2 F6's step 4 fix 1). Under the vote, a masked
+    /// job therefore leaves the non-signature cuts in K..P0 to other members, and finality can trail: on only with
+    /// F6 or in timing harnesses.
     pub masked_jobs: bool,
     /// With masked jobs: a whole copy steps beside each masked one and every root and P0's state are compared
     /// ([`crate::rerun::MaskReport`]). Tests only (it doubles a job's work).
@@ -167,11 +170,6 @@ pub struct ReplicaConfig {
     /// masked ones on the job alone). Measurement only.
     #[doc(hidden)]
     pub masked_refuse_all: bool,
-    /// With masked jobs: a masked chase roots only at signature frames ([`pe_seams::sig_interval`]), as it would once
-    /// the root moves there (M2's F6), leaving the grid frames between unrooted. Under today's vote the job then
-    /// answers none of those cuts, so finality can stall: L4's default-on piece 4's sizing runs only.
-    #[doc(hidden)]
-    pub masked_sig_roots: bool,
     /// With masked jobs: the ring's tail keyframes a reported change drops above its frame (stale for the live line,
     /// but the replaced history's states) go to the job that change starts, as rewind points (L4 piece 5,
     /// @engine-architect). On by default; tests turn it off for the control.
@@ -244,7 +242,6 @@ impl ReplicaConfig {
             masked_check: false,
             job_costs: false,
             masked_refuse_all: false,
-            masked_sig_roots: false,
             masked_tail_keys: true,
             active_passes: true,
             check_active_passes: cfg!(debug_assertions),
@@ -842,10 +839,8 @@ struct MaskStart<W: WorldModel> {
     physics: pe_physics::PhysicsConfig,
     old: Arc<LiveEntryLog>,
     roots: crate::rootlog::RootLog,
-    /// The live ring's keyframes at the cuts in (K, P0] with no record (owed, [`crate::l4mask`]).
-    owed: BTreeMap<Frame, (W::Saved, Arc<Keyframe>)>,
-    /// L4's default-on piece 4's probe: every cut in (K, P0] with no record, with what the live replica held there
-    /// ([`crate::l4mask::Masked::no_record`]).
+    /// L4's default-on piece 4's probe: every cut in (K, P0] the chase roots but has no record for, with what the live
+    /// replica held there ([`crate::l4mask::Masked::no_record`]).
     no_record: BTreeMap<Frame, String>,
     /// The live ring's keyframes over [K, P0] a joiner's rewind can restore from (L4 piece 5, [`crate::l4mask`]),
     /// with the tail keys the change dropped ([`ReplicaConfig::masked_tail_keys`]).
@@ -927,7 +922,6 @@ impl<W: WorldModel> MaskStart<W> {
             roots: self.roots,
             k_leaves,
             k_rows,
-            owed: self.owed,
             no_record: self.no_record,
             keys: self.keys,
             phys: self.phys,
@@ -986,8 +980,8 @@ pub struct MaskedEnd {
     pub leafed: usize,
     pub skipped: u64,
     pub applied: u64,
-    /// Owed cuts whose record it derived from their keyframe ([`crate::l4mask`]).
-    pub derived: u64,
+    /// Cut-grid frames it passed unrooted: not signature frames ([`crate::l4mask`]; M2 F6, step 4's fix 1).
+    pub unrooted: u64,
     /// L4 (b): entries that read a leaf-sourced object's stale-capable record, and the distinct objects so read; of
     /// those entries, the ones the exemption test let stand, and the ones whose reads joined.
     pub stale_reads: (u64, usize),
@@ -4054,10 +4048,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let old = Arc::new(old.slice(k, p0));
         let phys = Arc::new(phys.slice(k, p0));
         let roots = roots.slice(Frame(k.0 + 1), Frame(p0.0 + 1));
-        // The owed cuts' keyframes (E3): a cut a re-step left to a vote no one has taken yet has no record, and the
-        // job derives one from the live ring's keyframe there. Not a preview's (`set`): that one is no cut's state.
-        // A `stale` key is taken here, unlike P0's filter above, and that is deliberate: the derivation writes every
-        // body row and the global from the keyframe's own physics, so rows lagging behind it don't matter.
         let every = self.config.cut_every.max(1);
         // Piece 4's probe: what the live replica holds at each cut with no record (a ring key, a preview's, none;
         // whether a re-step owed it, whether I voted there, whether a live root is held).
@@ -4065,6 +4055,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let no_record: BTreeMap<Frame, String> = ((k.0 / every + 1)..=(p0.0 / every))
             .filter(|_| probe)
             .map(|n| Frame(n * every))
+            // Only the cuts the chase roots (M2 F6, step 4's fix 1): the others have no record by design.
+            .filter(|&c| c.0.is_multiple_of(self.sig_interval()) || c.0 == p0.0 / every * every)
             .filter(|&c| roots.at(c).is_none())
             .map(|c| {
                 let key = match self.ring.get(c) {
@@ -4079,13 +4071,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     self.live.contains_key(&c)
                 );
                 (c, why)
-            })
-            .collect();
-        let owed = ((k.0 / every + 1)..=(p0.0 / every))
-            .map(|n| Frame(n * every))
-            .filter(|&c| roots.at(c).is_none())
-            .filter_map(|c| {
-                self.ring.get(c).filter(|key| !key.set).map(|key| (c, (key.world.clone(), key.image.clone())))
             })
             .collect();
         // The keys a joiner's rewind can take (piece 5): every ring key over [K, P0] that is a cut's state with its
@@ -4125,7 +4110,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             physics: *self.physics.config(),
             old,
             roots,
-            owed,
             no_record,
             keys,
             phys,
@@ -5782,9 +5766,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
         }
-        // Piece 4's post-F6 sizing knob: a masked chase roots only at signature frames.
-        let unrooted =
-            self.masked.is_some() && self.config.masked_sig_roots && !next.0.is_multiple_of(self.sig_interval());
+        // M2 F6, step 4's fix 1 (@engine-architect): a masked chase roots only signature frames, where the replaced
+        // history always took a root and wrote its record (above: a re-step's E3 skip spares them). A cut between has
+        // a record only if a vote or finalize asked for its root, so rooting it would mostly end the job whole on
+        // `row_missing`. The cut is left unrooted, and nothing owes it: the copy's keyframes here are parked states,
+        // no cut's root. Its rows go unwritten as E3's do, so the key saved here is marked stale (never a P0 or a
+        // rewind point). Under the vote, a wanted cut here goes unanswered by the job (`ReplicaConfig::masked_jobs`).
+        // The last cut at or below P0 is rooted too: the handover takes the unreached objects' records from P0's
+        // keyframe, whose rows that cut's root wrote (P0's key is never stale), so the reached ones' rows must be that
+        // cut's as well, and its record is there for the same reason.
+        let every = self.config.cut_every.max(1);
+        let unrooted = self.masked.as_deref().is_some_and(|m| next.0 < m.p0.0 / every * every)
+            && self.is_cut_frame(next)
+            && !next.0.is_multiple_of(self.sig_interval());
+        if unrooted {
+            self.stale_rows = Some(next);
+            self.masked.as_deref_mut().expect("masked").unrooted += 1;
+        }
         let root = (self.is_cut_frame(next) && !owed && !unrooted).then(|| {
             let t = probe.then(std::time::Instant::now);
             let root = self.take_root();
@@ -6171,9 +6169,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let probe = self.costs.is_some();
         let at = || probe.then(std::time::Instant::now);
         let (t_rows, mut t_write) = (at(), None);
-        if self.masked.as_deref().is_some_and(|m| m.record_at(frame).is_none()) {
-            self.derive_owed(frame);
-        }
         let rows = if self.masked.is_some() { self.masked_rows(frame) } else { self.physics_rows() };
         let taken = match rows {
             Ok((rows, transfer, global)) => {
@@ -6223,7 +6218,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
             }
             Some((None, m)) => {
-                m.row_missing_owed = Some(m.owed_key(frame).is_some());
                 m.row_missing_why = m.no_record.get(&frame).cloned();
                 m.note(crate::l4mask::Violation::RowMissing, frame);
                 self.world.root()
@@ -6308,33 +6302,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Hash(self.physics.physics_hash()?)
         };
         Ok((rows, transfer, global))
-    }
-
-    /// A masked copy at owed cut `c` (no record, [`crate::l4mask`]): the record derived from the live history's
-    /// keyframe there, as a root there would have written it: the keyframe's physics restored aside gives the groups
-    /// and the rows, written into the keyframe's world (put back after) for every object's leaf. Nothing on a refusal
-    /// or with no keyframe: the cut stays a violation (row_missing).
-    fn derive_owed(&mut self, c: Frame) {
-        let Some(m) = self.masked.as_deref() else { return };
-        let Some((world, image, registry)) = m.owed_key(c) else { return };
-        let (world, image, registry) = (world.clone(), image.clone(), registry.clone());
-        let Ok(physics) = PhysicsWorld::from_keyframe_with(*self.physics.config(), &image, &registry) else { return };
-        let Ok((global, _, groups)) = physics.physics_hash_and_groups() else { return };
-        let mine = self.world.save();
-        self.world.restore(&world);
-        let rows = body_rows(&physics, &self.world.hands());
-        if let Ok(rows) = &rows {
-            self.world.write_physics(rows, Hash(global));
-        }
-        let leaves = W::leaves_of(&self.world.save());
-        // Every object-keyed row there (L4 (b), ruling E): a full listing, so the derived record names no base.
-        let table_rows = W::object_rows_of(&world);
-        // The write's refreshed leaves are the keyframe's, not this copy's next root's.
-        let _ = self.world.take_cut_leaves();
-        self.world.restore(&mine);
-        if let (Ok(_), Some(leaves)) = (rows, leaves) {
-            self.masked.as_deref_mut().expect("masked").derive_at(c, groups, leaves, table_rows);
-        }
     }
 
     /// L4 (b), ruling E: the record's object-keyed table rows at cut `at`. A masked copy's are the ones its root there
@@ -6452,12 +6419,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         hands::is_hand(&self.world.hands(), id)
     }
 
-    /// At a masked chase's `row_missing`, whether its cut was owed ([`crate::l4mask::Masked::row_missing_owed`]), and
-    /// what the live replica held there at the job's start.
-    pub(crate) fn masked_row_missing_owed(&self) -> Option<bool> {
-        self.masked.as_deref().and_then(|m| m.row_missing_owed)
-    }
-
     pub(crate) fn masked_row_missing_why(&self) -> Option<String> {
         self.masked.as_deref().and_then(|m| m.row_missing_why.clone())
     }
@@ -6534,7 +6495,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             read_exempt: m.read_exempt,
             read_joined: m.read_joined,
             end_frame_leaf_writes: self.end_frame_writes,
-            derived: m.derived,
+            unrooted: m.unrooted,
             row_state_bytes: m.row_state_bytes(),
         });
     }
