@@ -1152,3 +1152,18 @@ fn an_adopted_image_restores_against_the_adopting_world_s_registry() {
         .unwrap();
     assert!(stranger.adopt_image(&mut other).is_err(), "other blobs: refused");
 }
+
+/// @neon-reviewer's Low on the grouped-rate fix: an image saved before any step under its statics (their broad-phase
+/// moved marks still set) goes back into a world that hasn't stepped either, but a world that has stepped since has
+/// cleared the marks, and which statics the image had marked is unknown: refused, with nothing changed.
+#[test]
+fn an_image_saved_before_the_statics_settled_is_refused_by_a_world_stepped_since() {
+    let mut pw = scene();
+    let (early, _) = pw.save_grouped(None).unwrap();
+    assert!(!early.statics_settled, "saved at step 0: the statics' marks are set");
+    pw.reassemble(&early).expect("a world that hasn't stepped either takes it");
+    pw.step(DT).unwrap();
+    let before = pw.physics_hash().unwrap();
+    assert!(pw.reassemble(&early).is_err(), "a world stepped since refuses it");
+    assert_eq!(pw.physics_hash().unwrap(), before, "nothing changed");
+}

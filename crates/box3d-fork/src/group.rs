@@ -334,7 +334,9 @@ pub fn insert_group_into_fresh(world: &mut World, image: &GroupImage, statics: &
 /// Makes `image`'s group in `world`, which must not hold it, with `statics` the world's ids of the static bodies its
 /// records refer to. Returns the new Box3D ids of its bodies and joints, in `image`'s order. The world's `step_index`
 /// is left as it is: a write-back inserts at the step the group was saved for, and a fresh scratch world takes the
-/// image's with [`insert_group_into_fresh`].
+/// image's with [`insert_group_into_fresh`]. It doesn't count compound shapes into `compound_shape_count`: an image
+/// never holds one, as a compound shape is only ever on a static body, and a group's members are never static
+/// (pinned by the `a_group_can_never_hold_a_compound_shape` test).
 pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (Vec<i32>, Vec<i32>) {
     use crate::constraint_graph::{place_contact_in_color, place_joint_in_color};
     use crate::island::{link_contact, link_joint, merge_islands};

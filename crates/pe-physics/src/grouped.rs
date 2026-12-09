@@ -540,6 +540,19 @@ then {}",
         if image.statics_gen != self.statics_gen {
             return Err(PhysicsError::InvalidValue("the static bodies changed since the grouped image"));
         }
+        // An image saved before any step under these statics still has their moved marks set, and a world that has
+        // stepped since has them cleared: neither knows which statics were marked, so it couldn't be put back exactly
+        // (a hash there would differ on the Shape class). Refused, with nothing changed (@neon-reviewer's Low on the
+        // grouped-rate fix). Only `save_grouped` and `save_grouped_of` can make such an image: `save_keyframe` saves
+        // whole until the statics settle. Under one statics generation, two unsettled states hold the same marks.
+        // The other way round is exact and allowed (@engine-architect's L1): a settled image into a world whose marks
+        // are still set (one restored from a base saved before any step, which `restore_keyframe` does) has them
+        // cleared below, and with the generation equal no static is new, so no static's pairs are lost.
+        if !image.statics_settled && self.statics_settled() {
+            return Err(PhysicsError::InvalidValue(
+                "a grouped image saved before the statics settled can't go back into a world stepped since",
+            ));
+        }
         let moving = self.moving_bodies();
         self.remove_group(&moving)?;
         // The stamps below lean on this: no sleeping set holding bodies survives the remove (@engine-architect's L2).

@@ -90,3 +90,49 @@ fn a_group_inserted_into_a_fresh_world_keeps_its_names_its_shape_order_and_the_s
         assert_eq!(sims(&fresh, &ids), sims(&saved, &[member]), "frame {frame}: the futures diverge");
     }
 }
+
+/// A group can never hold a compound shape, so [`insert_group`](crate::group::insert_group), which writes shapes
+/// without counting compounds, can't drift `compound_shape_count` (hashed by the id-free World record, read by the
+/// broad phase). A compound shape is refused on a non-static body, a body holding one can't be made non-static, and a
+/// static body is never a group member. If the fork ever lifts the first two, this fails, and the group code must
+/// count compounds or refuse them (@engine-architect's ruling on the guard).
+#[test]
+fn a_group_can_never_hold_a_compound_shape() {
+    use crate::body::{body_get_type, body_set_type};
+    use crate::compound::{create_compound, destroy_compound, CompoundDef, CompoundHullDef};
+    use crate::geometry::default_surface_material;
+    use crate::group::GroupError;
+    use crate::math_functions::{Transform, QUAT_IDENTITY, VEC3_ZERO};
+    use crate::shape::create_baked_compound_shape;
+    let mut world = ground_world();
+    let hull = make_box_hull(0.5, 0.5, 0.5);
+    let hulls = [CompoundHullDef {
+        hull: &hull.base,
+        transform: Transform { p: VEC3_ZERO, q: QUAT_IDENTITY },
+        material: default_surface_material(),
+    }];
+    let compound = create_compound(&CompoundDef { hulls: &hulls, ..CompoundDef::default() }).expect("compound");
+    // On a dynamic body: refused.
+    let mut body_def = default_body_def();
+    body_def.type_ = BodyType::Dynamic;
+    body_def.position = pos(0.0, 3.0, 0.0);
+    let dynamic = create_body(&mut world, &body_def);
+    let refused = create_baked_compound_shape(&mut world, dynamic, &default_shape_def(), &compound);
+    assert_eq!(refused.index1, 0, "a compound shape on a dynamic body is refused");
+    assert_eq!(world.compound_shape_count, 0);
+    // On a static body: made, and the body can't become dynamic or kinematic.
+    body_def.type_ = BodyType::Static;
+    let fixed = create_body(&mut world, &body_def);
+    let made = create_baked_compound_shape(&mut world, fixed, &default_shape_def(), &compound);
+    assert_ne!(made.index1, 0, "a compound shape on a static body is made");
+    assert_eq!(world.compound_shape_count, 1);
+    for to in [BodyType::Dynamic, BodyType::Kinematic] {
+        body_set_type(&mut world, fixed, to);
+        assert_eq!(body_get_type(&world, fixed), BodyType::Static, "made {to:?}: refused");
+    }
+    // A static body is never a member.
+    let b = fixed.index1 - 1;
+    assert!(matches!(save_group(&world, &[b], &[]), Err(GroupError::BadMember { body }) if body == b));
+    assert_eq!(world.compound_shape_count, 1, "nothing changed");
+    destroy_compound(compound);
+}
