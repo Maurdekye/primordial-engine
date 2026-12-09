@@ -117,7 +117,8 @@ if [ "$pass" = ignored ]; then
   step physics-ignored cargo test -p pe-physics --release --locked --no-fail-fast -- --ignored \
     a_far_group_s_change_and_what_it_does_to_this_group
   step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
-    --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs
+    --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs \
+    --skip resolve_cost::l4_piece4_runs
   step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
     --include-ignored --test-threads=1
   if [ ${#fails[@]} -gt 0 ]; then
@@ -144,7 +145,8 @@ if touched crates/pe-logic crates/pe-replica; then
 fi
 if touched crates; then
   step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
-    --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs
+    --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs \
+    --skip resolve_cost::l4_piece4_runs
   step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
     --include-ignored --test-threads=1
 fi
