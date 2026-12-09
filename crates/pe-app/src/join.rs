@@ -726,14 +726,24 @@ impl Inviter {
     }
 
     /// The clock's members (transport.md 5.3): every member but this machine, and each joiner whose clock was ready
-    /// here (its first `JoinReady`), in the slot or building again.
+    /// here (its first `JoinReady`), in the slot or building again. A joiner that has been a member is one no more:
+    /// off the members it has left (or was removed), and its join ends at the next tick, so it isn't put back here
+    /// (M2 F6 A: kept, pe-net would never close its link, and a leaver at n = 3 waited out its quit).
     fn clock(&self, members: &[MemberKey]) -> Vec<MemberKey> {
         let mut clock: Vec<MemberKey> = members.iter().copied().filter(|m| *m != self.me).collect();
-        let joiners = self.join.iter().chain(self.builders.values()).filter(|j| j.clocked && !j.failed);
+        let joiners =
+            self.join.iter().chain(self.builders.values()).filter(|j| j.clocked && !j.failed && !j.was_member);
         clock.extend(joiners.map(|j| j.key).filter(|k| !members.contains(k)));
         clock.sort();
         clock.dedup();
         clock
+    }
+
+    /// The list pe-net's clock and links take ([`Inviter::clock`]): the members but this machine, and each joiner
+    /// whose clock is ready here. A list that drops such a joiner reads to pe-net as its removal, closing its link
+    /// mid-join (M2 F6 A), so every list this machine gives pe-net while it invites is this one.
+    pub fn clock_members(&self, members: &[MemberKey]) -> Vec<MemberKey> {
+        self.clock(members)
     }
 
     /// The network's part of what the inviter decided since the last call.
@@ -1402,10 +1412,12 @@ impl Inviter {
         let (key, clocked) = (j.key, j.clocked);
         self.entry = None;
         self.join = None;
+        // The refusal first, so the joiner hears why: a list without it, first, would close its link as a removal
+        // (code 9, M2 F6 A) and the reason would never arrive.
+        self.acts.push(Act::Refuse(key, refusal(why)));
         if clocked {
             self.acts.push(Act::ClockMembers(self.clock(members)));
         }
-        self.acts.push(Act::Refuse(key, refusal(why)));
         self.notices.push(couldnt_join(key, why));
         self.invite_after_failure(key, why, members);
     }
@@ -1444,10 +1456,11 @@ impl Inviter {
         }
         let Some(j) = self.builders.remove(&key) else { return };
         self.stats.failed += 1;
+        // The refusal first, as in `fail`.
+        self.acts.push(Act::Refuse(key, refusal(why)));
         if j.clocked {
             self.acts.push(Act::ClockMembers(self.clock(members)));
         }
-        self.acts.push(Act::Refuse(key, refusal(why)));
         self.notices.push(couldnt_join(key, why));
         // The invite was bound to this key, whose join won't reach its `Admit`: it is spent, so a leaked copy stays
         // dead, and a fresh one lets the next player in (the coordinator's ruling on @engine-architect's M1), unless
@@ -1946,6 +1959,34 @@ mod tests {
         inv
     }
 
+    /// M2 F6 A: while B's join waits at Ready with its clock counted, the list for pe-net keeps B whatever the members
+    /// are, so an epoch switch for another join (two joins at once) doesn't drop it, which pe-net would read as B's
+    /// removal and close its link mid-join.
+    #[test]
+    fn a_ready_joiner_stays_on_the_clock_list_through_another_member_s_admission() {
+        let inv = ready();
+        let d = MemberKey([0x0d; 32]);
+        assert_eq!(inv.clock_members(&[A]), vec![B]);
+        let mut both = vec![B, d];
+        both.sort();
+        assert_eq!(inv.clock_members(&[A, d]), both, "D's admission switched the epoch: B is still on it");
+    }
+
+    /// M2 F6 A: a joiner that got in and then left before its join ended here (the final cut after its import not
+    /// yet seen) is off pe-net's list at the leave's epoch switch. Kept, as GitHub's n = 3 quit showed, its inviter
+    /// never closed its link with code 9 and its quit waited out its bound. `was_member` is set at the first tick
+    /// that sees the joiner among the members; a joiner admitted and gone before any such tick would still be put
+    /// back, but it has to import and act before its `Leave`, over many ticks, so that isn't reached
+    /// (@engine-architect's read of the fix).
+    #[test]
+    fn a_joiner_that_got_in_and_left_is_off_the_clock_list() {
+        let mut inv = ready();
+        assert_eq!(inv.clock_members(&[A]), vec![B], "ready, not a member yet");
+        inv.join.as_mut().expect("B's join").was_member = true;
+        assert_eq!(inv.clock_members(&[A, B]), vec![B], "a member");
+        assert_eq!(inv.clock_members(&[A]), Vec::<MemberKey>::new(), "B left: off the list");
+    }
+
     /// M2 F5 piece A (design note 6.1; @coordinator-opus, 2026-12-08: it lands before F4b, which removes a member that
     /// stamps an admin action without a grant). While the grant is unknown the `Admit` waits at Ready. Once the agreed
     /// world says this member holds no admin grant, it lets nobody in: the join whose `Admit` was about to be handed
@@ -1989,7 +2030,8 @@ mod tests {
         inv.set_admins(Some(&[c]), &[A], T0);
         assert_eq!(inv.take_entry(&[], false, T0), None, "no Admit without the grant");
         assert_eq!(inv.join(), None);
-        assert_eq!(inv.take_acts(), vec![Act::ClockMembers(vec![]), Act::Refuse(B, refusal(NOT_ADMIN))]);
+        // The refusal before the shorter list, so B hears why rather than a removal (M2 F6 A).
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_ADMIN)), Act::ClockMembers(vec![])]);
         assert_eq!(inv.take_notices(), vec![couldnt_join(B, NOT_ADMIN)]);
         assert_eq!(slot.lock().unwrap().clone().expect("published").unavailable, Some(NOT_ADMIN));
         // A new hello with the (fresh) invite.

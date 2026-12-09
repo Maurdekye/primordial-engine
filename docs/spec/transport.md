@@ -953,6 +953,20 @@ These are the application error codes on a QUIC close. The joiner's app shows th
 | 6 | protocol fault (bad bytes; the event names the peer) |
 | 7 | clock fault (5.6) |
 | 8 | overloaded |
+| 9 | removed from this session (M2 F6; below) |
+
+**Code 9, removed** (M2 F6). The app's member list is the present set, the keys whose membership is open in this
+member's fold. A key that leaves it is removed: every connection to it, live or connecting, closes with code 9 and
+the detail "removed from this session", which its machine shows; nothing redials or dials it, and a rendezvous
+naming it starts no dial. While it is removed, its session handshakes (a hello with no invite token: a redial, a
+mesh dial) are refused with code 9 before the app hears of them. **Removal is not a ban:** a hello that carries an
+invite's token asks to join and goes to the join rule as a newcomer's does; bans are the world's access list, which
+the join rule applies. A removed key back on the list (a kick that loses its effect, or its new `Admit`) is no
+longer refused, and is dialled at once from its last known addresses, with no backoff left over, unless a
+connection or dial already covers it. A rejoiner's mesh dial can reach a member whose list doesn't hold its new
+`Admit` yet and be refused with code 9; as with a mesh refusal before a member knows of a join (6.7), that member
+dials it once the `Admit` reaches its list, and the rejoiner's app reads such a refusal from anyone but its inviter
+as "not yet". (pe-net `presence.rs`, `Core::set_clock_members`.)
 
 ### 6.7 Connecting to the other members
 

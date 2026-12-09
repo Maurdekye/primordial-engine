@@ -1097,6 +1097,14 @@ pub trait NetHook: Send {
     fn holds_leave(&self) -> bool {
         false
     }
+    /// This member's `Leave` went out (app.md 4): from here on the other members take it off their lists, and pe-net
+    /// closes its links with code 9 (transport.md 6.6), which is its own leave, not a removal to show.
+    fn left(&mut self) {}
+    /// The members that closed their link with code 9 since this member's `Leave` went out: each has taken it off its
+    /// list, so the leave took effect there, as its confirmation would say (M2 F6 A). The quit's wait counts them.
+    fn left_confirmed(&self) -> Vec<MemberKey> {
+        Vec::new()
+    }
     /// Whether a join this member admits holds script commits back ([`crate::join::Inviter::holds_script_commits`]): pe-api
     /// refuses them `unavailable` meanwhile (app.md 4).
     fn holds_script_commits(&self) -> bool {
@@ -1514,6 +1522,12 @@ impl Sim {
         }
         let me = self.local_member();
         let others: Vec<MemberKey> = self.agree.members().into_iter().filter(|m| Some(*m) != me).collect();
+        // A member that closed its link with code 9 after this `Leave` has taken it off its list (M2 F6 A): the leave
+        // took effect there, which is what its confirmation says. Every other member so: settled, not alone.
+        let confirmed = self.net_hook.as_ref().map(|h| h.left_confirmed()).unwrap_or_default();
+        if !others.is_empty() && others.iter().all(|m| confirmed.contains(m)) {
+            return LeaveStatus::Settled;
+        }
         if others.iter().all(|m| self.down.contains(m)) { LeaveStatus::Alone } else { LeaveStatus::Waiting }
     }
 
@@ -2740,6 +2754,9 @@ impl Sim {
                 Ok(signed) => {
                     l.chain.took(&signed);
                     self.leaving = Leaving::Left { stamp };
+                    if let Some(h) = &mut self.net_hook {
+                        h.left();
+                    }
                 }
                 Err(_) => self.stats.leave_refused += 1,
             }

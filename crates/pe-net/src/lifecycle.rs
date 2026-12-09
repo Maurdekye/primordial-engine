@@ -52,6 +52,9 @@ pub enum CloseCode {
     Fault = 6,
     Clock = 7,
     Overloaded = 8,
+    /// Removed from the session's member list, the present set (M2 F6): its session links are refused until it is
+    /// back on the list. A join with an invite's token still goes to the join rule: removal is not a ban.
+    Removed = 9,
 }
 
 impl CloseCode {
@@ -66,6 +69,7 @@ impl CloseCode {
             6 => Self::Fault,
             7 => Self::Clock,
             8 => Self::Overloaded,
+            9 => Self::Removed,
             _ => return None,
         })
     }
@@ -76,6 +80,22 @@ impl CloseCode {
 pub struct Refusal {
     pub code: CloseCode,
     pub detail: String,
+}
+
+/// The detail of [`Refusal::removed`], for the removed machine to show.
+pub const REMOVED: &str = "removed from this session";
+
+impl Refusal {
+    /// M2 F6: the refusal of a key removed from the session's member list, the present set (its links closed, its
+    /// session handshakes refused): code 9, [`CloseCode::Removed`], with the detail [`REMOVED`] to show.
+    pub fn removed() -> Refusal {
+        Refusal { code: CloseCode::Removed, detail: REMOVED.into() }
+    }
+
+    /// Whether this is a removal ([`CloseCode::Removed`]), whatever its detail says.
+    pub fn is_removed(&self) -> bool {
+        self.code == CloseCode::Removed
+    }
 }
 
 /// A hello this side can't send (6.3): a field over the bound every peer's [`Hello::decode`] enforces. Sent, it

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use bytes::Bytes;
 use pe_net::core::{Config, Core, CoreError, Lifecycle, RedialParams, VoiceReceived};
-use pe_net::lifecycle::{CloseCode, Hello, HelloError, MAX_BUILD, Refusal, Welcome, encode_rendezvous};
+use pe_net::lifecycle::{CloseCode, Hello, HelloError, MAX_BUILD, REMOVED, Refusal, Welcome, encode_rendezvous};
 use pe_net::voice_tier::{TIER_START, VoiceTier};
 use pe_net_crypto::identity::{Identity, Invite, Reply};
 use pe_seams::{FrameClock, HostTime, Lane, LinkState, NetEvent, PeerId, Received, SimRate, Transport};
@@ -1797,7 +1797,9 @@ fn a_closed_link_is_lost_at_once_and_never_redialled() {
 
 #[test]
 fn a_peer_that_refuses_a_redial_ends_it() {
-    // B's attempt reaches an A whose app no longer takes B (say B was removed meanwhile): A refuses, and B stops.
+    // B's attempt reaches an A that no longer takes B: A refuses, and B stops. Since M2 F6 a key removed from A's list
+    // is refused by pe-net itself, at the hello (code 9), so A's app hears no request; the app's own refusal of a
+    // key still on the list ends a redial the same way (the second half).
     let (mut net, a, b) = members_with(redialling(60_000));
     let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
     net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
@@ -1822,12 +1824,39 @@ fn a_peer_that_refuses_a_redial_ends_it() {
         }
     }
     assert!(lost(&net.nodes[b], ka), "{:?}", net.nodes[b].life);
+    assert!(refused_as_removed(&net.nodes[b], ka, false), "{:?}", net.nodes[b].life);
     assert_eq!(redialling_events(&net.nodes[a]), 1, "A started one too, ended when B stopped being a member");
     assert!(!lost(&net.nodes[a], kb), "a key that is no longer a member isn't reported");
-    assert_eq!(requests, 1, "B stopped at the first refusal");
+    assert_eq!(requests, 0, "B stopped at pe-net's refusal, before A's app");
     net.run(5_000);
     assert!(net.nodes[b].core.peers().is_empty());
     assert!(!net.nodes[a].events.iter().any(|e| matches!(e, NetEvent::JoinRequest { .. })));
+
+    // The app's own refusal: A still lists B, but its app refuses B's redial.
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let ka = net.nodes[a].key;
+    net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+    net.run(4_000);
+    net.dead.clear();
+    let mut requests = 0;
+    for _ in 0..300 {
+        net.run(10);
+        let now = net.now;
+        let reqs: Vec<PeerId> = net.nodes[a]
+            .events
+            .drain(..)
+            .filter_map(|e| match e {
+                NetEvent::JoinRequest { peer, .. } => Some(peer),
+                _ => None,
+            })
+            .collect();
+        for p in reqs {
+            requests += 1;
+            net.nodes[a].core.refuse(now, p, Refusal { code: CloseCode::NotAdmitted, detail: "not a member".into() });
+        }
+    }
+    assert!(lost(&net.nodes[b], ka), "{:?}", net.nodes[b].life);
+    assert!(requests >= 1, "A's app heard B's redial");
 }
 
 #[test]
@@ -1953,4 +1982,173 @@ fn a_refusal_after_the_welcome_reaches_the_joiner_named() {
         net.nodes[b].life
     );
     assert!(net.nodes[b].events.contains(&NetEvent::LinkDown { peer: ka }), "and the link is down");
+}
+
+/// Whether `n` recorded the refusal of a removed key (M2 F6), as `by_me`: code 9 with the detail "removed from this
+/// session".
+fn refused_as_removed(n: &Node, peer: PeerId, by_me: bool) -> bool {
+    n.life.iter().any(|l| {
+        matches!(l, Lifecycle::Refused { peer: p, refusal, by_me: b }
+        if *p == peer && refusal.code == CloseCode::Removed && refusal.detail == REMOVED && *b == by_me)
+    })
+}
+
+fn join_requests(n: &Node, peer: PeerId) -> usize {
+    n.events.iter().filter(|e| matches!(e, NetEvent::JoinRequest { peer: p, .. } if *p == peer)).count()
+}
+
+fn clear(net: &mut Net) {
+    for n in &mut net.nodes {
+        n.events.clear();
+        n.life.clear();
+    }
+}
+
+/// M2 F6, the present set: A's list drops B (a kick with an effect). A closes the live link with code 9, which B can
+/// show as "removed from this session", and refuses B's session handshakes (no invite token) while B is off the list,
+/// with the same reason and before A's app hears of them. A never dials B meanwhile.
+#[test]
+fn a_key_that_leaves_the_member_list_is_closed_and_refused_with_a_reason_it_can_show() {
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    run_admitting(&mut net, a, b, 300);
+    assert!(net.up(a, kb) && net.up(b, ka));
+    net.nodes[a].core.set_clock_members(vec![]);
+    run_admitting(&mut net, a, b, 300);
+    assert!(net.nodes[a].core.removed().any(|k| *k == kb));
+    assert!(refused_as_removed(&net.nodes[a], kb, true), "{:?}", net.nodes[a].life);
+    assert!(net.nodes[b].events.contains(&NetEvent::LinkDown { peer: ka }), "{:?}", net.nodes[b].events);
+    assert!(refused_as_removed(&net.nodes[b], ka, false), "B can show why: {:?}", net.nodes[b].life);
+    assert_eq!(redialling_events(&net.nodes[b]), 0, "a close is meant: B doesn't redial");
+    // B dials A again, as a mesh dial or a redial does (no token): refused at the hello, with the same reason, and
+    // A's app never hears a join request.
+    clear(&mut net);
+    let (now, addr) = (net.now, net.nodes[a].addr);
+    net.nodes[b].core.dial_member(now, ka, &[addr]);
+    net.run(1_000);
+    assert!(refused_as_removed(&net.nodes[b], ka, false), "{:?}", net.nodes[b].life);
+    assert!(refused_as_removed(&net.nodes[a], kb, true), "{:?}", net.nodes[a].life);
+    assert_eq!(join_requests(&net.nodes[a], kb), 0, "{:?}", net.nodes[a].events);
+    assert!(!net.up(a, kb) && !net.up(b, ka));
+    // And A never dials B while it is removed: a member's mesh dial is skipped.
+    let (now, baddr) = (net.now, net.nodes[b].addr);
+    net.nodes[a].core.dial_member(now, kb, &[baddr]);
+    net.run(500);
+    assert_eq!(join_requests(&net.nodes[b], ka), 0, "A dialled nothing");
+}
+
+/// M2 F6: a kick that loses its effect. A's list drops B and then takes it back, and A dials B at once from B's last
+/// addresses: the A-B link returns within a few round trips, with one connection, and lanes work both ways.
+#[test]
+fn a_kick_that_loses_its_effect_brings_the_link_back_at_once() {
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    run_admitting(&mut net, a, b, 300);
+    net.nodes[a].core.set_clock_members(vec![]);
+    run_admitting(&mut net, a, b, 300);
+    assert!(net.nodes[b].events.contains(&NetEvent::LinkDown { peer: ka }));
+    clear(&mut net);
+    run_admitting(&mut net, a, b, 1_000);
+    assert!(!net.up(a, kb) && !net.up(b, ka), "nobody dials while B is removed");
+    net.nodes[a].core.set_clock_members(vec![kb]);
+    assert!(net.nodes[a].core.removed().next().is_none(), "back on the list, no longer removed");
+    let back = net.now;
+    let mut up_at = None;
+    for _ in 0..200 {
+        run_admitting(&mut net, a, b, 10);
+        if up_at.is_none() && net.up(a, kb) && net.up(b, ka) {
+            up_at = Some((net.now.0 - back.0) / 1_000_000);
+        }
+    }
+    eprintln!("re-entry: both up {up_at:?} ms after A took B back");
+    assert!(up_at.is_some_and(|t| t <= 500), "up {up_at:?} ms after the re-entry: {:?}", net.nodes[a].life);
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"again"));
+    net.nodes[b].core.send(ka, Lane::Action, Bytes::from_static(b"again too"));
+    net.run(200);
+    assert!(net.nodes[b].got.iter().any(|r| r.from == ka && r.bytes == Bytes::from_static(b"again")));
+    assert!(net.nodes[a].got.iter().any(|r| r.from == kb && r.bytes == Bytes::from_static(b"again too")));
+    for i in [a, b] {
+        assert_eq!(net.nodes[i].core.peers().len(), 1, "one connection per pair");
+    }
+}
+
+/// M2 F6: no backoff is left over. A's redial of B had grown its gap during an outage when A's list dropped B; after
+/// the path returns, A takes B back and dials at once, not at the old redial's next gap.
+#[test]
+fn a_key_back_on_the_list_after_a_redial_carries_no_backoff_over() {
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    run_admitting(&mut net, a, b, 300);
+    net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+    net.run(6_000);
+    assert_eq!(redialling_events(&net.nodes[a]), 1, "A's redial of B is running: {:?}", net.nodes[a].life);
+    net.nodes[a].core.set_clock_members(vec![]);
+    net.dead.clear();
+    run_admitting(&mut net, a, b, 2_500);
+    clear(&mut net);
+    net.nodes[a].core.set_clock_members(vec![kb]);
+    let back = net.now;
+    let mut up_at = None;
+    for _ in 0..300 {
+        run_admitting(&mut net, a, b, 10);
+        if up_at.is_none() && net.up(a, kb) && net.up(b, ka) {
+            up_at = Some((net.now.0 - back.0) / 1_000_000);
+        }
+    }
+    eprintln!("re-entry after a redial: both up {up_at:?} ms after A took B back");
+    assert!(up_at.is_some_and(|t| t <= 500), "up {up_at:?} ms: {:?} / {:?}", net.nodes[a].life, net.nodes[b].life);
+}
+
+/// After its removal, B asks to join again with an invite's token. Removal is not a ban: A's app hears the join
+/// request, as for a newcomer, and admits it; when B's new `Admit` puts it back on A's list, its join's link already
+/// covers it, so nothing more is dialled and there is one connection.
+fn rejoin_after_removal(net: &mut Net, a: usize, b: usize, how: &str) {
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    assert!(net.nodes[a].core.removed().any(|k| *k == kb), "{how}: B is removed");
+    clear(net);
+    let (now, inv) = (net.now, net.invite(a));
+    net.nodes[b].core.dial(now, &inv);
+    net.run(300);
+    assert_eq!(join_requests(&net.nodes[a], kb), 1, "{how}: the join reaches A's app: {:?}", net.nodes[a].life);
+    assert!(!refused_as_removed(&net.nodes[a], kb, true), "{how}: a join isn't refused as removed");
+    run_admitting(net, a, b, 300);
+    assert!(net.up(a, kb) && net.up(b, ka), "{how}: {:?} / {:?}", net.nodes[a].events, net.nodes[b].events);
+    net.nodes[a].core.set_clock_members(vec![kb]);
+    assert!(net.nodes[a].core.removed().next().is_none(), "{how}: back on the list");
+    run_admitting(net, a, b, 500);
+    for i in [a, b] {
+        assert_eq!(net.nodes[i].core.peers().len(), 1, "{how}: one connection per pair");
+    }
+    net.nodes[b].core.send(ka, Lane::Action, Bytes::from_static(b"back"));
+    net.run(200);
+    assert!(net.nodes[a].got.iter().any(|r| r.from == kb && r.bytes == Bytes::from_static(b"back")), "{how}");
+}
+
+/// M2 F6: rejoining after a kick. A's list drops B while linked (B sees "removed"), then B joins again by invite.
+#[test]
+fn a_kicked_key_can_rejoin_by_invite() {
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let ka = net.nodes[a].key;
+    run_admitting(&mut net, a, b, 300);
+    net.nodes[a].core.set_clock_members(vec![]);
+    run_admitting(&mut net, a, b, 300);
+    assert!(refused_as_removed(&net.nodes[b], ka, false), "{:?}", net.nodes[b].life);
+    rejoin_after_removal(&mut net, a, b, "after a kick");
+}
+
+/// M2 F6: rejoining after a `Leave`. B leaves (its links close with `Left`), and its `Leave` then takes it off A's
+/// list; later B joins again by invite.
+#[test]
+fn a_key_that_left_can_rejoin_by_invite() {
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let kb = net.nodes[b].key;
+    run_admitting(&mut net, a, b, 300);
+    let now = net.now;
+    net.nodes[b].core.close_all(now);
+    net.run(200);
+    assert!(lost(&net.nodes[a], kb), "{:?}", net.nodes[a].life);
+    net.nodes[a].core.set_clock_members(vec![]);
+    net.run(200);
+    assert!(!refused_as_removed(&net.nodes[a], kb, true), "no link was left to close");
+    rejoin_after_removal(&mut net, a, b, "after a Leave");
 }

@@ -22,3 +22,5 @@ testing = []
 [dev-dependencies]
 # The tests send crafted records through the hooks.
 pe-net = { path = ".", features = ["testing"] }
+# presence.rs's tests drive F4b's membership fold over signed test entries (M2 F6).
+pe-seams = { path = "../pe-seams", features = ["test-util"] }

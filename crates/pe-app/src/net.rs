@@ -1646,6 +1646,12 @@ fn others(members: &[MemberKey], me: MemberKey) -> Vec<MemberKey> {
     members.iter().copied().filter(|m| *m != me).collect()
 }
 
+/// pe-net's list at an epoch switch: an inviter's ([`Inviter::clock_members`], its ready joiners included), else the
+/// other members.
+fn clock_list(inviter: Option<&Inviter>, members: &[MemberKey], me: MemberKey) -> Vec<MemberKey> {
+    inviter.map_or_else(|| others(members, me), |i| i.clock_members(members))
+}
+
 fn not_admitted(peer: MemberKey) -> Refusal {
     let why = if peer == DEV_MEMBER {
         "the development key"
@@ -1688,8 +1694,33 @@ fn welcome_refusal(refusal: &Refusal, by_me: bool) -> Option<NetError> {
 }
 
 fn log_lifecycle(l: &Lifecycle) {
+    log_lifecycle_after(l, false);
+}
+
+/// A code 9 (removed, transport.md 6.6) from another member, said in player words: after this member's own `Leave`
+/// (`left`) it is that leave taking effect there; otherwise a removal, or, while rejoining, "not yet" (that member
+/// doesn't hold the new Admit yet, and dials back once it does). Only the inviter's refusal ends a join (the
+/// `peer == opener` arms above), so the line is all it gets.
+fn removed_line(peer: &MemberKey, refusal: &Refusal, left: bool) -> String {
+    if left {
+        format!("net: link to {} closed: this machine left the session", short(peer))
+    } else {
+        format!(
+            "net: refused by {}: {:?} {} (if rejoining: not yet, it dials back with the Admit)",
+            short(peer),
+            refusal.code,
+            refusal.detail
+        )
+    }
+}
+
+/// [`log_lifecycle`], once this member's `Leave` may have gone out (`left`): see [`removed_line`].
+fn log_lifecycle_after(l: &Lifecycle, left: bool) {
     match l {
         Lifecycle::Fault { peer, what } => crate::err!("net: fault from {}: {what}", short(peer)),
+        Lifecycle::Refused { peer, refusal, by_me: false } if refusal.code == CloseCode::Removed => {
+            crate::err!("{}", removed_line(peer, refusal, left))
+        }
         Lifecycle::Refused { peer, refusal, by_me } => {
             crate::err!(
                 "net: {} {}: {:?} {}",
@@ -1764,6 +1795,11 @@ pub struct MemberHook {
     /// The epoch whose members pe-net's clock list last got from here: every member gives pe-net the new epoch's
     /// members at a switch, not only the inviter (transport.md 5.4, 6.7: whose rendezvous it takes).
     clock_epoch: Option<u64>,
+    /// This member's `Leave` went out ([`NetHook::left`]): a code 9 from another member is then this leave taking
+    /// effect there, not a removal (M2 F6 A).
+    left: bool,
+    /// The members that closed with code 9 since then ([`NetHook::left_confirmed`]).
+    left_confirmed: Vec<MemberKey>,
 }
 
 /// How long a member holds a non-member's dial for its introduction: a joiner dials the welcome's members as the
@@ -1840,6 +1876,8 @@ impl MemberHook {
             me,
             expected: Vec::new(),
             clock_epoch: None,
+            left: false,
+            left_confirmed: Vec::new(),
         }
     }
 
@@ -1863,7 +1901,10 @@ impl MemberHook {
         // The first tick's is what the session started with, given already.
         let epoch = agree.epoch();
         if self.clock_epoch.replace(epoch).is_some_and(|e| e != epoch) {
-            self.command(Command::SetClockMembers(others(&members, self.me)));
+            // While this machine invites, its list keeps the joiners whose clocks are ready here: one dropped reads to
+            // pe-net as removed, its link closed mid-join (M2 F6 A; two joins at once, one switching the epoch).
+            let list = clock_list(self.inviter.as_ref(), &members, self.me);
+            self.command(Command::SetClockMembers(list));
         }
         // This tick's introductions, and those kept from earlier ticks.
         let fresh = !introduced.is_empty();
@@ -2119,10 +2160,15 @@ impl NetHook for MemberHook {
             match l {
                 Lifecycle::Fault { .. } => self.faults += 1,
                 Lifecycle::Lost { peer } => self.lost.push(peer),
+                Lifecycle::Refused { peer, ref refusal, by_me: false }
+                    if self.left && refusal.code == CloseCode::Removed && !self.left_confirmed.contains(&peer) =>
+                {
+                    self.left_confirmed.push(peer);
+                }
                 Lifecycle::Introduced { by, peer } => introduced.push((by, peer)),
                 _ => {}
             }
-            log_lifecycle(&l);
+            log_lifecycle_after(&l, self.left);
         }
         self.tick_joiners(introduced, &*agree, world);
         self.tick_mesh(&agree.members());
@@ -2177,6 +2223,14 @@ impl NetHook for MemberHook {
         let entry = inviter.take_entry(&world.join_scripts(), world.unstepped_script(), now);
         self.act(&members);
         entry
+    }
+
+    fn left(&mut self) {
+        self.left = true;
+    }
+
+    fn left_confirmed(&self) -> Vec<MemberKey> {
+        self.left_confirmed.clone()
     }
 
     fn holds_leave(&self) -> bool {
@@ -2383,6 +2437,19 @@ mod tests {
         assert!(welcome_refusal(&r(CloseCode::Overloaded), false).is_none(), "A dials again once it takes the reply");
         let theirs = welcome_refusal(&r(CloseCode::SelfTest), false).map(|e| e.to_string());
         assert_eq!(theirs.as_deref(), Some("refused: SelfTest: ours 1, theirs 2"), "the other side's, as before");
+    }
+
+    /// M2 F6 A: after this member's own `Leave`, the others take it off their lists and pe-net closes its links with
+    /// code 9. That is its leave taking effect, said as such: never "removed" (@engine-architect's condition 1).
+    #[test]
+    fn a_code_9_after_this_member_s_leave_is_said_as_the_leave_not_a_removal() {
+        let peer = MemberKey([7; 32]);
+        let r = Refusal::removed();
+        let after = removed_line(&peer, &r, true);
+        assert!(after.contains("this machine left the session"), "{after}");
+        assert!(!after.contains("removed") && !after.contains("Removed"), "{after}");
+        let before = removed_line(&peer, &r, false);
+        assert!(before.contains("removed from this session") && before.contains("not yet"), "{before}");
     }
 
     /// K3: an opener whose hello carries another physics self-test digest is refused at once, whichever side's guard

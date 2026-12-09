@@ -22,6 +22,7 @@ pub mod core;
 pub mod lanes;
 pub mod lifecycle;
 pub mod outage;
+pub mod presence;
 pub mod status;
 pub mod thread;
 pub mod voice_tier;

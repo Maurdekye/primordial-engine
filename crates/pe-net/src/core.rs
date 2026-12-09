@@ -54,6 +54,7 @@ use crate::lanes::{Control, LaneParams, Link, Reader, put_varint};
 use crate::lifecycle::{
     CloseCode, Hello, MAX_HELLO, MAX_RENDEZVOUS, MAX_WELCOME, Refusal, Welcome, decode_rendezvous, encode_rendezvous,
 };
+use crate::presence::{Handshake, LinkAction, LinkView, Presence};
 use crate::voice_tier::TierChoice;
 pub use crate::voice_tier::VoiceTier;
 
@@ -306,6 +307,9 @@ pub struct Core {
     peers: BTreeMap<PeerId, ConnectionHandle>,
     /// The session's members, as the app last gave them (`set_clock_members`): whose rendezvous I take (6.7).
     members: BTreeSet<PeerId>,
+    /// The member list's removals and re-entries (M2 F6, presence.rs): a key that left it has its links closed and
+    /// its session handshakes refused, and is dialled at once when it comes back.
+    presence: Presence,
     /// Rendezvous records a member dropped because their sender isn't on its member list yet (6.7).
     rdv_dropped: u64,
     /// Lane messages sent to a peer with no connection (L1 of the v0.1.3 transport audit).
@@ -431,6 +435,7 @@ impl Core {
             conns: HashMap::new(),
             peers: BTreeMap::new(),
             members: BTreeSet::new(),
+            presence: Presence::default(),
             rdv_dropped: 0,
             no_link_drops: 0,
             orphans: BTreeMap::new(),
@@ -514,16 +519,80 @@ impl Core {
         self.clock.begin_first_member(now, epoch_ns, rate);
     }
 
-    /// The members whose clocks count (5.3, 5.4): the start cut's list, then the current members.
+    /// The members whose clocks count (5.3, 5.4): the start cut's list, then the current members. With M2 F6 this is
+    /// the present set, which can shrink and grow back out of order (a kick that later loses its effect). Its changes
+    /// go through [`Presence::update`] (presence.rs):
+    /// - a key that leaves the list is removed: its links, live or connecting, are closed with [`Refusal::removed`]
+    ///   (code 9), which its machine can show; its redial ends, nothing dials it, and its session handshakes are
+    ///   refused until it is back. A join with an invite's token still goes to the join rule: removal is not a ban;
+    /// - a removed key back on the list is dialled at once from its last known addresses, with no redial state or
+    ///   backoff left over, unless something links it already. If it removed me too, it dials as well; the
+    ///   lower-client-key rule keeps one connection;
+    /// - a key new to the list (a joiner) is the join rule's, as before.
     pub fn set_clock_members(&mut self, members: Vec<PeerId>) {
-        self.members = members.iter().copied().collect();
+        let now = self.now;
+        let me = self.me();
+        let next: BTreeSet<PeerId> = members.iter().copied().collect();
+        let views: BTreeMap<PeerId, LinkView> =
+            self.presence.members().union(&next).map(|k| (*k, self.link_view(k))).collect();
+        let actions = self.presence.update(me, &next, |k| views.get(k).cloned().unwrap_or_default());
+        self.members = next;
+        let mut moved = false;
+        for a in actions {
+            match a {
+                LinkAction::Close { peer, refusal } => {
+                    self.end_redial(now, peer);
+                    self.drop_link(now, peer, &refusal);
+                }
+                LinkAction::Dial { peer, addrs } => {
+                    self.end_redial(now, peer);
+                    self.dials.extend(addrs.into_iter().map(|a| (now, a, peer, Vec::new())));
+                }
+            }
+            moved = true;
+        }
         // A key that is no longer a member isn't redialled (6.5).
         let gone: Vec<PeerId> = self.redials.keys().filter(|k| !self.members.contains(k)).copied().collect();
-        let now = self.now;
         for k in gone {
             self.end_redial(now, k);
         }
         self.clock.set_members(members);
+        if moved {
+            self.drive(now);
+        }
+    }
+
+    /// Keys removed from the member list and not back on it (M2 F6), in key order.
+    pub fn removed(&self) -> impl Iterator<Item = &PeerId> + '_ {
+        self.presence.removed()
+    }
+
+    /// My links to `k` as [`Presence::update`] reads them: linked if a connection to it is open or opening, or a dial
+    /// or redial to it is under way; its addresses from its live link, else its redial's.
+    fn link_view(&self, k: &PeerId) -> LinkView {
+        let live = self.peers.get(k).and_then(|h| self.conns.get(h)).filter(|c| !c.closed);
+        let redial = self.redials.get(k);
+        let linked = live.is_some() || redial.is_some() || self.dialling(k);
+        let addrs = live.map(addresses).or_else(|| redial.map(|r| r.addrs.clone())).unwrap_or_default();
+        LinkView { linked, addrs }
+    }
+
+    /// Close every connection to `k`, live or still connecting, with `r`, drop the dials to it, and say so (M2 F6's
+    /// removal).
+    fn drop_link(&mut self, now: HostTime, k: PeerId, r: &Refusal) {
+        let t = self.inst(now);
+        let mut closed = false;
+        for c in self.conns.values_mut() {
+            let to_k = c.peer == Some(k) || matches!(&c.role, Role::Dialler { pin } if *pin == k);
+            if to_k && !c.closed {
+                close(c, t, r);
+                closed = true;
+            }
+        }
+        self.dials.retain(|d| d.2 != k);
+        if closed {
+            self.lifecycle.push_back(Lifecycle::Refused { peer: k, refusal: r.clone(), by_me: true });
+        }
     }
 
     /// Rendezvous records dropped on this member because their sender wasn't on its member list yet (6.7).
@@ -582,7 +651,7 @@ impl Core {
     /// it is live or a dial to it is pending.
     pub fn dial_member(&mut self, now: HostTime, peer: PeerId, addrs: &[SocketAddr]) {
         let live = self.peers.get(&peer).and_then(|h| self.conns.get(h)).is_some_and(|c| !c.closed);
-        if peer == self.me() || live || self.dialling(&peer) {
+        if peer == self.me() || live || self.dialling(&peer) || self.presence.is_removed(&peer) {
             return;
         }
         for a in addrs {
@@ -1209,7 +1278,11 @@ impl Core {
                     Ok(x) => x,
                     Err(e) => return fault(c, t, Some(peer), &mut self.lifecycle, format!("bad hello: {e:?}")),
                 };
-                if let Some(refusal) = c.hello.guard(&theirs) {
+                // A removed key's session handshake (no invite token) is refused before the app hears of it (M2 F6);
+                // its join goes on to the join rule like a newcomer's.
+                if let Some(refusal) =
+                    c.hello.guard(&theirs).or_else(|| self.presence.refusal(&peer, Handshake::of(&theirs)))
+                {
                     close(c, t, &refusal);
                     self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: true });
                     return;
@@ -1315,7 +1388,7 @@ impl Core {
                 }
                 // One set of dials per key: a key I'm connected to or already dialling is skipped (two members may
                 // both introduce the same pair, so it isn't a fault). At most `MAX_RDV_DIALS` dials wait at once.
-                if key == me || self.peers.contains_key(&key) || self.dialling(&key) {
+                if key == me || self.peers.contains_key(&key) || self.dialling(&key) || self.presence.is_removed(&key) {
                     return;
                 }
                 let room = MAX_RDV_DIALS.saturating_sub(self.pending_dials());
@@ -1500,10 +1573,11 @@ impl Core {
         if was_up
             && primary
             && let ConnectionError::ApplicationClosed(a) = &reason
-            && a.error_code.into_inner() == CloseCode::NotAdmitted as u64
+            && let Some(code @ (CloseCode::NotAdmitted | CloseCode::Removed)) =
+                CloseCode::from_u64(a.error_code.into_inner())
         {
-            let refusal =
-                Refusal { code: CloseCode::NotAdmitted, detail: String::from_utf8_lossy(&a.reason).into_owned() };
+            // A removal (M2 F6) is said the same way: the removed machine shows it.
+            let refusal = Refusal { code, detail: String::from_utf8_lossy(&a.reason).into_owned() };
             self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: false });
         }
         if !was_up && !(duplicate && other_live) {
