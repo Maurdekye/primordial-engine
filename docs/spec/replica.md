@@ -742,6 +742,17 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Votes after the swap:** a cut at or above T that holds the late entries re-steps from T's held state when its
     set's vector at T is the held state's (C1); one below T is the copy's root at its frame when the copy's vector there
     is the cut's (C2); one at or above T without them is `Pending`, as no such line runs any more.
+  - **Back-to-back swaps (the v0.1.4 point release):** a swap leaves its own T out of the frames it passed (a cut at T
+    roots from T's held state, C1). A later swap replaces that state as the base, and `release` drops it, so the later
+    swap carries the earlier T's vector and root into the passed frames (`install`; the later copy's own record of that
+    frame wins), and a cut at the earlier T still roots from the swap's line (C2), not `Damaged`. Test [V]:
+    `restore.rs`'s `a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees` (red: `Damaged`). The passed
+    frames' cap (`PASSED_KEPT`) drops the oldest first, so a long run of passed frames can drop the carried T again.
+    Known limit [V, the same row]: when the later job starts above the earlier T, the cut-grid frames between that T and
+    the later job's base are in neither swap's passed frames and their states are gone, so a cut there going final
+    strands (`NotReady`), and a run of them can go to rung 2; a newer final cut at or above the later T usually
+    supersedes them. v0.1.4 has the same gap. The fix is planned with the re-run threading item, which makes
+    back-to-back swaps likelier.
   - **Stranded cuts (the backstop):** a cut that holds the late entries and can't root from the swap's line (at or
     above T, its set at T isn't the held state's vector, or T's held state is gone (C1); below T, the copy didn't pass
     its frame with its set's vector (C2)) is stranded while nothing runs that could change that (no job, no pending

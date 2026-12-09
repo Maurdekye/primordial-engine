@@ -2072,6 +2072,77 @@ fn t_is_pinned_from_the_swap_and_unpinned_with_the_re_run() {
     assert!(!pins.contains(&t2) && !pins.contains(&t1), "T unpinned with the re-run: {pins:?}");
 }
 
+/// The v0.1.4 point release [V: found as pe-app's dark-member row with each job on its own thread, reproduced here on
+/// the live thread]: back-to-back swaps whose later job starts above the earlier T. A swap leaves its own T out of the
+/// frames it passed (a cut there roots from T's held state), and the later swap replaces that state as the base, so
+/// `release` lets it go once a cut below goes final. A copy-rooted cut at the earlier T going final after that
+/// finalized `Damaged` (rung 2, a whole-state import) until the later swap carried the earlier T over into its passed
+/// frames. It goes final `Agreed` now, with the others' root.
+#[test]
+fn a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees() {
+    let (live, mut s, held) = small_pit(400, 16, 10_000, Some(0), Some(204));
+    let mut live = live.with_reruns().with_swaps(15);
+    let first = {
+        let at = s.entries.get_mut(&Frame(36)).expect("a push");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(36));
+        }
+        e
+    };
+    drive(&mut live, &mut s, 56, Some(0), None);
+    s.add(first);
+    let vote = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: u64| {
+        for f in (64..=present).step_by(K as usize) {
+            let _ = live.root_at_cut(&cut_at(s, 1000 + f, f), s);
+        }
+    };
+    let mut present = 136;
+    live.advance(Frame(present), &mut s);
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        vote(&mut live, &mut s, present);
+    }
+    let t1 = live.rerun_floor().expect("the first swap");
+    assert!(t1 < Frame(204), "the second push lands above T1: {t1:?}");
+    while present < 220 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    // The second push, above T1 and the floor, goes to a job of its own (the re-sim budget's routing, R2).
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(1)));
+    s.add(held.expect("held back"));
+    while live.reruns().swaps < 2 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t2 = live.rerun_floor().expect("the second swap");
+    assert!(t2 > Frame(204) && t2 > t1, "a later T: {t1:?} then {t2:?}");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    // A cut below T1 goes final: the floor moves, and `release` lets T1's held state go.
+    let low = cut_at(&s, 1064, 64);
+    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
+    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
+    // The cut at T1, which the first job's copy rooted, goes final after the second swap.
+    let at_t1 = cut_at(&s, 1000 + t1.0, t1.0);
+    let theirs = oracle.root_at_cut(&at_t1, &mut all).expect("the others' root");
+    let verdict = live.finalize(&FinalCut { cut: at_t1, root: theirs, voters: vec![] }, &mut s);
+    assert_eq!(verdict, Finalized::Agreed, "T1 {t1:?}, T2 {t2:?}");
+    // The known limit (@neon-reviewer's High, replica.md's back-to-back swaps): the cuts between T1 and the second
+    // job's base are in neither swap's passed frames, and their states are gone: `NotReady` (as on v0.1.4). The cut at
+    // T2 roots from T2's held state.
+    for f in (t1.0 + K..=t2.0).step_by(K as usize) {
+        let cut = cut_at(&s, 1000 + f, f);
+        let theirs = oracle.root_at_cut(&cut, &mut all).expect("the others' root");
+        let verdict = live.finalize(&FinalCut { cut, root: theirs, voters: vec![] }, &mut s);
+        let want = if f < t2.0 { Finalized::NotReady } else { Finalized::Agreed };
+        assert_eq!(verdict, want, "the cut at {f}: T1 {t1:?}, T2 {t2:?}");
+    }
+}
+
 /// [`rebased_below_t`]: a cut final at T, the next cuts while the live line keeps the swap's ((ii)).
 #[test]
 fn a_cut_below_t_lacking_the_late_pushes_going_final_after_the_swap_keeps_the_swap_s_line() {
