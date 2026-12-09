@@ -3,9 +3,11 @@
 //! The user's pick D gives other players "a blank outline" of an open dash: they see that a player is in their dash
 //! and where it stands, and nothing of what they do in it.
 //!
-//! - **What goes out:** only where the dash stands against its player's head ([`DashPose`]: the gnomon's foot in the
-//!   head's level frame, the player's scale, and the VR or window arrangement), or that it closed. No section, page,
-//!   hover or press, so nothing of what its owner does shows.
+//! - **What goes out:** only where the dash stands in the world ([`DashPose`]: the gnomon's foot, its heading, and the
+//!   VR or window arrangement), or that it closed. No section, page, hover or press, so nothing of what its owner
+//!   does shows. The world place, not one relative to the head: an open dash stays put while its owner looks around,
+//!   so a place that turned with the head would swing between messages (@fable-reviewer). It tells others nothing
+//!   they can't already work out from the player's head.
 //! - **How:** on the transport's Pose lane (transport.md 3.4: one superseding slot per peer), display-only, never the
 //!   simulation: nothing agreed depends on it, so no machine decides anything for another (no authority). A kit that
 //!   predates it counts a Pose-lane message as unrouted and drops it (sim.rs's message loop), so it doesn't break the
@@ -13,24 +15,26 @@
 //! - **When:** each [`SEND_EVERY`] while the dash is open, at once when it opens or closes, and a closed one for
 //!   [`CLOSED_FOR`] after it closes, since the lane may lose a message. A receiver forgets a dash it hasn't heard of
 //!   for [`FORGET_AFTER`], so a lost close or a dropped player leaves no outline behind.
-//! - **Where it's drawn:** each receiver composes the pose with the head it shows of that player (the menu's frame),
-//!   so the outline stays on the player as this machine sees them, whatever the delay.
+//! - **What a receiver draws** (crate::menu's `outlines`): the outline at the place sent, at the scale this machine
+//!   shows for that player, never a size the message claims (every player is at scale 1 today, pe-replica's
+//!   players.rs), only for a player it shows, and only within [`MAX_FROM_PLAYER`] of their head or a hand as it shows
+//!   them. So a modified client can't stand a huge outline, or one far from itself, in anyone's view, nor can a peer
+//!   that is linked but was never admitted.
 //!
 //! Times are this machine's host clock ([`HostTime`]); nothing compares them across machines.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use pe_seams::{HostTime, MemberKey};
+use pe_seams::{HostTime, MemberKey, Pos};
 
 /// Where an open dash stands, as its owner places it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DashPose {
-    /// The gnomon's foot from the head, in the head's level frame, per unit of scale (pe-render's
-    /// `Gnomon::rel_of`/`anchor_at`).
-    pub rel: [f32; 3],
-    /// The owner's scale.
-    pub scale: f32,
+    /// The gnomon's foot (pe-render's `Gnomon::anchor`).
+    pub at: Pos,
+    /// Its heading: radians about +Y from facing -Z (the anchor's level turn).
+    pub yaw: f32,
     /// The window's flat arrangement rather than the headset's.
     pub window: bool,
 }
@@ -41,11 +45,12 @@ const TAG: u8 = 0xD5;
 const VERSION: u8 = 1;
 const OPEN: u8 = 1;
 const WINDOW: u8 = 2;
-/// The farthest a dash stands from its head, per unit of scale, that a receiver draws (a dragged dash stays within
-/// arm's reach; this only refuses nonsense).
-const MAX_REL: f32 = 4.0;
-/// The scales a receiver draws (pe-app's own range is far inside it).
-const SCALES: std::ops::RangeInclusive<f32> = 0.001..=1000.0;
+
+/// The farthest from its owner's head or a hand, as a receiver shows them, that it draws a dash, in metres at scale 1
+/// (crate::menu's `OTHERS_SCALE`; it follows the player's shown scale once rigs get one): an honest dash stands under
+/// a metre ahead and is placed again once the head has moved a metre (crate::menu's `REPLACE_M`), and the player
+/// shown and the Pose lane arrive with different delays.
+pub const MAX_FROM_PLAYER: f64 = 3.0;
 
 /// How often an open dash's pose goes out.
 pub const SEND_EVERY: i64 = 100_000_000;
@@ -55,13 +60,13 @@ pub const CLOSED_FOR: i64 = 1_000_000_000;
 pub const FORGET_AFTER: i64 = 1_000_000_000;
 
 impl DashPose {
-    /// The Pose-lane message for `pose`, `None` saying the dash closed.
+    /// The Pose-lane message for `pose`, `None` saying the dash closed: the tag, the version, the flags, then for an
+    /// open dash the place's canonical encoding (pe-core's `Pos::encode`) and the heading as a little-endian f32.
     pub fn encode(pose: Option<&DashPose>) -> Vec<u8> {
         let Some(p) = pose else { return vec![TAG, VERSION, 0] };
         let mut b = vec![TAG, VERSION, OPEN | if p.window { WINDOW } else { 0 }];
-        for v in p.rel.iter().chain([&p.scale]) {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
+        p.at.encode(&mut b);
+        b.extend_from_slice(&p.yaw.to_le_bytes());
         b
     }
 
@@ -71,11 +76,11 @@ impl DashPose {
         if flags & OPEN == 0 {
             return rest.is_empty().then_some(None);
         }
-        let f: [u8; 16] = rest.try_into().ok()?;
-        let at = |i: usize| f32::from_le_bytes([f[i * 4], f[i * 4 + 1], f[i * 4 + 2], f[i * 4 + 3]]);
-        let p = DashPose { rel: [at(0), at(1), at(2)], scale: at(3), window: flags & WINDOW != 0 };
-        let ok = p.rel.iter().all(|v| v.is_finite() && v.abs() <= MAX_REL) && SCALES.contains(&p.scale);
-        ok.then_some(Some(p))
+        let (at, n) = Pos::decode(rest).ok()?;
+        let yaw: [u8; 4] = rest.get(n..)?.try_into().ok()?;
+        let yaw = f32::from_le_bytes(yaw);
+        let ok = yaw.is_finite() && yaw.abs() <= 2.0 * std::f32::consts::PI;
+        ok.then_some(Some(DashPose { at, yaw, window: flags & WINDOW != 0 }))
     }
 }
 
@@ -160,23 +165,30 @@ mod tests {
     const MS: i64 = 1_000_000;
 
     fn pose() -> DashPose {
-        DashPose { rel: [0.0, -0.5, -0.6], scale: 1.0, window: false }
+        DashPose { at: Pos::ORIGIN.checked_add(pe_seams::Offset([1.0, 1.1, -0.6])).unwrap(), yaw: 0.3, window: false }
     }
 
     #[test]
     fn a_dash_pose_reads_back_and_nonsense_is_dropped() {
-        for p in [pose(), DashPose { rel: [0.1, -0.02, -0.85], scale: 2.5, window: true }] {
+        let far = Pos::ORIGIN.checked_add(pe_seams::Offset([-5.0e6, 2.0, 7.5e5])).unwrap();
+        for p in [pose(), DashPose { at: far, yaw: -3.0, window: true }] {
             assert_eq!(DashPose::decode(&DashPose::encode(Some(&p))), Some(Some(p)));
         }
         assert_eq!(DashPose::decode(&DashPose::encode(None)), Some(None));
-        let mut far = DashPose::encode(Some(&pose()));
-        far[3..7].copy_from_slice(&50.0f32.to_le_bytes());
-        let mut nan = DashPose::encode(Some(&pose()));
-        nan[15..19].copy_from_slice(&f32::NAN.to_le_bytes());
-        let mut newer = DashPose::encode(Some(&pose()));
+        let open = DashPose::encode(Some(&pose()));
+        let n = open.len();
+        let mut nan = open.clone();
+        nan[n - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut spun = open.clone();
+        spun[n - 4..].copy_from_slice(&100.0f32.to_le_bytes());
+        let mut newer = open.clone();
         newer[1] = VERSION + 1;
-        let short = &DashPose::encode(Some(&pose()))[..10];
-        for bad in [&far[..], &nan, &newer, short, &[TAG, VERSION, 0, 0], &[0x00, 1, 2], &[]] {
+        let mut longer = open.clone();
+        longer.push(0);
+        let mut bad_place = open.clone();
+        bad_place[3] = 0x80; // a non-minimal varint
+        let short = &open[..n - 1];
+        for bad in [&nan[..], &spun, &newer, &longer, &bad_place, short, &[TAG, VERSION, 0, 0], &[0x00, 1, 2], &[]] {
             assert_eq!(DashPose::decode(bad), None, "{bad:?}");
         }
     }

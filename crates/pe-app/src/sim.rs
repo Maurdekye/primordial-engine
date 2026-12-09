@@ -5660,7 +5660,11 @@ pub(crate) mod tests {
             now
         };
         let now = run(&mut sims, 30);
-        let open = DashPose { rel: [0.0, -0.5, -0.6], scale: 1.0, window: false };
+        let open = DashPose {
+            at: Pos::ORIGIN.checked_add(pe_seams::Offset([0.0, 1.1, -0.6])).unwrap(),
+            yaw: 0.0,
+            window: false,
+        };
         sims[0].1.set_mine(Some(open), now);
         let now = run(&mut sims, 5);
         let a = sims[0].2;
