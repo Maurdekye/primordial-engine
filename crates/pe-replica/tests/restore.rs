@@ -4826,6 +4826,125 @@ fn a_follow_up_job_across_a_swap_runs_whole() {
     assert_eq!(faults_on, faults_off);
 }
 
+/// L4's default-on piece 2's question (@engine-architect): after a swap, is a job based at or above T
+/// still refused as `statics_changed` or `no_grouped_key_at_k`? The graze with the drifters: its late push for 98 chases
+/// masked and swaps in at T. Then a second late push (member 3 shoving filler 5, at rest alone at the centre), stamped
+/// `above` frames past T, arrives once the floor has passed it, so its job is based at or above T. Returns that job's
+/// report, with every root compared against masked jobs off.
+fn job_after_a_swap(above: u64) -> (pe_replica::rerun::MaskReport, Frame) {
+    let run = |masked: bool| {
+        // The lane's pushes are one author's chain, in list order; `graze` appends its push at 104 after the drifters'
+        // (to 498), so a cut past 104 would name that one as the chain's head, with every drift push below it in seq:
+        // a set no frame holds. Sorted by frame, each cut's heads are the entries below it, as finality needs here.
+        let mut lane = graze(true, true);
+        lane.pushes.sort_by_key(|&(_, f, _)| f);
+        let (live, mut s, late, balls) = lane_pit(masked, &lane);
+        // The oracle: the same pit with the late push on time, for the roots of the cuts finalized past T (as
+        // `rebased_below_t` finalizes after a swap).
+        let (mut oracle, mut all, on_time, _) = lane_pit(false, &lane);
+        all.add(on_time);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, lane.late_at, Some(lane.lag), None);
+        s.add(late);
+        let mut present = lane.late_at;
+        while live.reruns().swaps == 0 && present < lane.late_at + 200 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().swaps, 1, "the first job swapped in");
+        let t = live.rerun_floor().expect("T");
+        let at = t.0 + above;
+        // Finality goes on past T, two cuts behind the present as `drive`'s lag, each cut at the oracle's root (a cut
+        // not ready yet is tried again after the next advance), so the second push lands below the floor and starts a
+        // job rather than a rollback.
+        let (mut height, mut g, mut last) = (1000, live.floor_frame().0 + K, None);
+        while present < at + 64 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            oracle.advance(Frame(present), &mut all);
+            while g + 2 * K <= present {
+                height += 1;
+                let cut = cut_at(&s, height, g);
+                let root = oracle.grid_root(Frame(g)).expect("the oracle's root");
+                let verdict = live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s);
+                last = Some(verdict);
+                if verdict == Finalized::NotReady {
+                    break;
+                }
+                assert_eq!(verdict, Finalized::Agreed, "the cut at {g}");
+                g += K;
+            }
+        }
+        assert!(
+            live.floor_frame() > Frame(at),
+            "the floor passed the second push's frame (next cut {g}; T {t:?}, floor {:?}, present {present}, live {:?},              job {:?}, last verdict {last:?}): {:?}",
+            live.floor_frame(),
+            live.frame(),
+            live.rerun_status(),
+            live.reruns()
+        );
+        let keys = keys();
+        let mut b3 = EntryBuilder::on_line(&keys, 3, LINE);
+        let shove = 0.16f32.powi(3) * 10.0 * 0.5;
+        let push = Input::Push { object: balls[5], impulse: [shove, 0.0, 0.0], at: None };
+        s.add(b3.next(Class::Input, Frame(at), Bytes::from(push.encode())));
+        let started = live.reruns().started;
+        while live.reruns().swaps < 2 && present < at + 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert_eq!(live.reruns().started, started + 1, "the second push's job: {:?}", live.reruns());
+        assert_eq!(live.reruns().swaps, 2, "its job swapped in");
+        let end = present + 40;
+        live.advance(Frame(end), &mut s);
+        (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults(), t)
+    };
+    let (whole, _, faults_off, _) = run(false);
+    let (masked, reports, faults_on, t) = run(true);
+    let [first, r] = reports.as_slice() else { panic!("two jobs: {reports:?}") };
+    println!(
+        "after a swap (above {above}): T {t:?}; first {:?}/{:?} end {:?}; second base {:?} refused {:?} violation {:?}          whole_from {:?} end {:?} joins {:?}",
+        first.refused,
+        first.violation,
+        first.end.map(|e| e.at),
+        r.base,
+        r.refused,
+        r.violation,
+        r.whole_from,
+        r.end.map(|e| e.at),
+        r.joins
+    );
+    assert_eq!(first.refused, None, "the first job chased masked: {first:?}");
+    assert!(r.base >= t, "the second job based at or above T: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+    (r.clone(), t)
+}
+
+/// [`job_after_a_swap`], the second push 2 frames past T: its job is based at T, whose key is whole, so it runs whole as
+/// `no_grouped_key_at_k` (not `statics_changed`), with the masked-off run's roots. T's key is whole because the install
+/// restores the copy's physics, which gives it a fresh statics generation, and the keyframe it then takes at T can't be
+/// grouped on the key below (pe-physics' `save_keyframe_gated` drops a base of another generation). Keys above T group
+/// on T's as usual. Kept so (@engine-architect, piece 2's ruling (i)): the window is T to the next key, and a
+/// content-derived statics generation would close it if piece 4's counts show it matters; this row is then its red.
+#[test]
+fn a_job_based_at_t_after_a_swap_runs_whole_for_t_s_whole_key() {
+    let (r, t) = job_after_a_swap(2);
+    assert_eq!((r.base, r.refused), (t, Some("no_grouped_key_at_k")), "{r:?}");
+}
+
+/// [`job_after_a_swap`], the second push 40 frames past T: its job is based on a key the live line took after the
+/// install, chases masked through P0 with no violation, and every root is the masked-off run's. A swap leaves no
+/// statics generation behind for bases above T (piece 2's question: `statics_changed` doesn't fire).
+#[test]
+fn a_job_based_above_t_after_a_swap_chases_masked() {
+    let (r, t) = job_after_a_swap(40);
+    assert!(r.base > t, "{r:?}");
+    assert_eq!((r.refused, r.violation, r.whole_from), (None, None, None), "{r:?}");
+    assert!(r.end.is_some(), "handed over at P0: {r:?}");
+}
+
 /// L4 piece 5, a moving ghost (@engine-architect's L7): C leaves A's lane at 106 on time (0.016 N s along +x, about 4
 /// m/s), as the late push sends A at its place, so C's ghost is moving while A meets it. The would-link comes at 106,
 /// the frame C's push applies (the check's whole copy has that frame open when the masked copy finds the join: the
