@@ -938,9 +938,9 @@ fn a_rule_switch_drops_the_corrections_waiting_for_the_drawn_time() {
     let mut cur: Option<Arc<FrameView>> = None;
     let mut drawn = Vec::new();
     for k in 0..720u64 {
-        // The rule: interpolating, then Present from the corrected view's arrival (its correction still waiting),
-        // for 3 s, then interpolating again.
-        if k == 60 {
+        // The rule: interpolating, then Present from the display frame after the corrected view arrived (its
+        // correction still waiting for the drawn time, 200 ms back), for 3 s, then interpolating again.
+        if k == 61 {
             layer.set_drawn_time(DrawnTime::present(60));
         }
         if k == 420 {
