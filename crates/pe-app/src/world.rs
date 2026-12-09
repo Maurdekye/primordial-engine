@@ -81,7 +81,8 @@ pub(crate) fn on_sim_thread(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<Fau
 }
 
 /// Run on a re-run job's thread as it starts: below normal priority, so the simulation, render and network threads
-/// come first. Best effort: a refusal leaves the thread at normal priority.
+/// come first. Best effort: a refusal leaves the thread at normal priority. Windows and Linux only; elsewhere (macOS)
+/// it does nothing, and the job runs at normal priority (@engine-architect's Low).
 pub fn lower_priority() {
     #[cfg(windows)]
     {

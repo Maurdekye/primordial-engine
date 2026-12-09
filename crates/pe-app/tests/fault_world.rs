@@ -387,3 +387,39 @@ fn through_pe_app_s_world_a_late_push_re_runs_masked_as_over_pe_world() {
     assert_eq!(fault.3, pe.3, "the same root log rows");
     assert_eq!(fault.4, pe.4, "the same faults");
 }
+
+/// The re-run threading fix (@neon-reviewer's Medium): a build's replica runs each re-run job on a thread of its own.
+/// Here pe-app is built as a build has it (no `cfg(test)`), so `pe_app::world::with_reruns` takes its threaded branch.
+/// The pushed pit's late push arrives below the floor after every cut to 160 went final; its job ends, is reported on
+/// a thread of its own, and swaps in with no fault. Red: `with_reruns` stepping each job on the simulation thread
+/// (v0.1.3 and v0.1.4): the job's report says it ran on the driver's thread.
+#[test]
+fn a_build_s_replica_runs_its_re_run_jobs_on_a_thread_of_their_own() {
+    let (world, mut s, late) = pushed_pit();
+    let replica =
+        ReplicaImpl::new(FaultWorld::new(PeWorld::new(world, DomainId(0)), None), config()).expect("a replica");
+    let mut live = pe_app::world::with_reruns(replica);
+    for (height, f) in (K..=160).step_by(K as usize).enumerate() {
+        live.advance(Frame(f), &mut s);
+        let cut = cut_at(&s, height as u64 + 1, f);
+        let root = live.root_at_cut(&cut, &mut s).expect("a root");
+        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+    }
+    s.add(late);
+    let mut ended = Vec::new();
+    let (mut present, start) = (160, std::time::Instant::now());
+    // The job steps on its own thread in wall time: the present moves on two frames each 5 ms to 400, then waits there.
+    while live.last_rerun().is_none() && start.elapsed() < Duration::from_secs(60) {
+        present = (present + 2).min(400);
+        live.advance(Frame(present), &mut s);
+        ended.extend(live.resim_report().ended.into_iter().filter(|r| r.frames > 0 && r.from <= Frame(60)));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let done = live.last_rerun().cloned().expect("the job reached the present");
+    ended.extend(live.resim_report().ended.into_iter().filter(|r| r.frames > 0 && r.from <= Frame(60)));
+    assert!(done.base <= Frame(60), "the job re-ran from the push at 60: {done:?}");
+    let jobs: Vec<_> = ended.iter().map(|r| (r.from, r.on_thread, r.finished)).collect();
+    assert!(!jobs.is_empty(), "the job was reported");
+    assert!(jobs.iter().all(|&(_, on_thread, finished)| on_thread && finished), "on a thread of its own: {jobs:?}");
+    assert_eq!(live.faults(), 0);
+}

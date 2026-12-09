@@ -66,6 +66,7 @@ bytes.workspace = true
 rmcp = { version = "=3.8.0", default-features = false, features = ["client", "transport-async-rw"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "io-util", "time", "net"] }
 
-# The host clock reads CLOCK_MONOTONIC there (src/clock.rs); on Windows it reads QPC, which needs no crate.
+# The host clock reads CLOCK_MONOTONIC there (src/clock.rs); on Windows it reads QPC, which needs no crate. On Linux a
+# re-run job's thread lowers its own priority with setpriority (src/world.rs, `lower_priority`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
