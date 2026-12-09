@@ -3146,7 +3146,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.end_swap(at);
         } else {
             self.rerun_passed.retain(|f, _| *f > at.frame);
-            // (ii): a gap the floor has reached is final through its base: its held state and cursor go.
             // This cut rooted on the swap's line, so `rerun_root` already ended the run (its uncounted cuts); the
             // cuts counted as stranded alone at or below it are past.
             self.stranded_alone.retain(|c| c.frame > at.frame);

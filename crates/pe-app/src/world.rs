@@ -54,14 +54,53 @@ pub fn cost_probe() -> Option<CostProbe> {
 /// the job parks at the first cut-grid frame within this of the present [I: the tests' 15, a quarter second at 60 Hz].
 pub const SWAP_WITHIN: u64 = 15;
 
-/// A replica over this machine's world with late entries re-run on a copy of their own and swapped in (v0.1.3 part 1;
-/// pe-replica P3-P6), as every session's is: without it a change below the floor is a fault, and members diverge or
-/// stop finalizing after a dark spell (P2-1's red, `sim::tests`). Each job steps on the simulation thread itself, at
-/// most 8 frames a tick (pe-replica's `with_reruns`): a long re-run, a late entry's or the re-sim budget's routed
-/// rollback, is spread over ticks instead of freezing the world, and each tick pays for the frames it steps while the
-/// job runs. The job on a thread of its own (`with_threaded_reruns`) is for a later release.
+/// A replica over this machine's world with late entries re-run on a thread of their own and swapped in (v0.1.3 part
+/// 1; pe-replica P3-P6), as every session's is: without it a change below the floor is a fault, and members diverge
+/// or stop finalizing after a dark spell (P2-1's red, `sim::tests`). Each job runs on its own thread at a priority
+/// below normal ([`lower_priority`]), so a long re-run (a late entry's, or the re-sim budget's routed rollback) costs
+/// the simulation thread only its feed and the swap, not the frames it re-steps. v0.1.3 and v0.1.4 stepped the job on
+/// the simulation thread, 8 frames a tick (`with_reruns`, a wiring miss; the re-run threading fix).
+///
+/// pe-app's own unit rows keep each job on the simulation thread ([`on_sim_thread`]): they tick their members in
+/// lockstep as fast as the machine goes, with no wall clock between ticks, so a job on a thread of its own would fall
+/// behind by however the scheduler ran it, and their frame and job counts would move with it. Builds and the
+/// integration rows run it threaded; `sim::tests` has a paced row for the threaded path.
 pub fn with_reruns(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
+    if cfg!(test) { on_sim_thread(replica) } else { threaded(replica) }
+}
+
+/// [`with_reruns`] as a build runs it: each job on a thread of its own, below normal priority.
+pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
+    replica.with_threaded_reruns(Some(lower_priority)).with_swaps(SWAP_WITHIN)
+}
+
+/// [`with_reruns`] as v0.1.3 and v0.1.4 ran it, and as pe-app's lockstep unit rows do: each job steps on the simulation
+/// thread, at most 8 frames a tick.
+pub(crate) fn on_sim_thread(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
     replica.with_reruns().with_swaps(SWAP_WITHIN)
+}
+
+/// Run on a re-run job's thread as it starts: below normal priority, so the simulation, render and network threads
+/// come first. Best effort: a refusal leaves the thread at normal priority.
+pub fn lower_priority() {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+        }
+        /// `THREAD_PRIORITY_BELOW_NORMAL`.
+        const BELOW_NORMAL: i32 = -1;
+        // SAFETY: the pseudo-handle of the calling thread, which needs no closing; the call only sets its priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), BELOW_NORMAL) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux a nice value is the calling thread's alone when set with `who` 0 [V: setpriority(2), "Bugs": the
+        // threads of a process don't share one]. 5 below normal; raising it again would need privileges.
+        // SAFETY: no pointers; it only sets the calling thread's nice value.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) };
+    }
 }
 
 /// `replica`, measuring into this process's replay-cost probe if one is armed.
@@ -168,6 +207,34 @@ pub(crate) fn ball_pit_replica_tuned(
 /// [`ball_pit_replica_with`] over the model `wrap` makes of the world: a test slows one replica
 /// ([`FaultWorld::with_slow`]).
 pub(crate) fn ball_pit_replica_over(
+    world: World,
+    members: &[MemberKey],
+    me: MemberKey,
+    rate: SimRate,
+    clock: Arc<dyn FrameClock>,
+    runner: Box<dyn ScriptRunner>,
+    wrap: impl FnOnce(PeWorld) -> FaultWorld,
+) -> Result<ReplicaImpl<FaultWorld>, String> {
+    Ok(probed(with_reruns(ball_pit_bare(world, members, me, rate, clock, runner, wrap)?)))
+}
+
+/// [`ball_pit_replica`] with each re-run job on a thread of its own, as a build runs it ([`threaded`]), where pe-app's
+/// unit rows otherwise keep it on the simulation thread ([`with_reruns`]): the paced threaded row in `sim::tests`.
+#[cfg(test)]
+pub(crate) fn ball_pit_threaded(
+    world: World,
+    members: &[MemberKey],
+    me: MemberKey,
+    rate: SimRate,
+    clock: Arc<dyn FrameClock>,
+    runner: Box<dyn ScriptRunner>,
+) -> Result<ReplicaImpl<FaultWorld>, String> {
+    let bare = ball_pit_bare(world, members, me, rate, clock, runner, |w| FaultWorld::new(w, None))?;
+    Ok(probed(threaded(bare)))
+}
+
+/// [`ball_pit_replica_over`] before its re-runs are wired.
+fn ball_pit_bare(
     mut world: World,
     members: &[MemberKey],
     me: MemberKey,
@@ -193,5 +260,5 @@ pub(crate) fn ball_pit_replica_over(
     let mut config = crate::genesis::replica_config(&crate::genesis::settings(), rate, clock);
     config.local = Some(me);
     let replica = ReplicaImpl::new(wrap(PeWorld::new(world, DomainId(0))), config).map_err(|e| format!("{e:?}"))?;
-    Ok(probed(with_reruns(replica.with_runner(runner))))
+    Ok(replica.with_runner(runner))
 }

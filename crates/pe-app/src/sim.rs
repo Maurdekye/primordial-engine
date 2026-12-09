@@ -10056,6 +10056,200 @@ pub(crate) mod tests {
         assert_eq!((ra.frame, state(&ra)), (ia.frame, state(&ia)), "routed and inline end at the same world");
     }
 
+    /// (A), the re-run threading fix: the routing row's two members paced at 60 Hz of wall time, A with every rollback
+    /// routed to a job and each job on a thread of its own, as a build runs it (`crate::world::ball_pit_threaded`), not
+    /// on the simulation thread where pe-app's lockstep rows keep it. A's jobs run on their threads; their swaps go in;
+    /// both members finalize past B's sweep and show the same world.
+    #[test]
+    fn paced_at_the_rate_threaded_jobs_swap_in_and_both_members_end_at_the_same_world() {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::Pos;
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        const FRAMES: u64 = 240;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let still = clock.host_time_of(Frame(150));
+        let keys = TestKeys::new(11, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let (a, b) = (keys.key(0), keys.key(1));
+        {
+            let mut d = hub.delay.lock().expect("the delays");
+            d.insert((b, a), 300_000_000);
+            d.insert((a, b), 25_000_000);
+        }
+        let mut sims = Vec::new();
+        for i in 0..2 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = NodeConfig::new(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            let replica: Box<dyn Replica> = if i == 0 {
+                Box::new(
+                    crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner())
+                        .expect("a replica"),
+                )
+            } else {
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica")
+            };
+            let slot = Arc::new(FrameSlot::new());
+            let hands: Arc<dyn pe_seams::HandFeed> =
+                if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { Arc::new(SweepHands::until(still)) };
+            let budget = Budget::with_share(RATE, 0.0).with_fixed_cost(Duration::from_millis(1));
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
+                .with_coalesce_window(Duration::ZERO)
+                .with_local(me, keys.nonce(i, 0), hands)
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_stamp_lead(None);
+            if i == 0 {
+                sim = sim.with_inline_budget_of(Duration::ZERO);
+            }
+            sims.push((sim, slot));
+        }
+        let period = Duration::from_secs(1) / u32::try_from(RATE.hz()).expect("a rate");
+        let start = std::time::Instant::now();
+        let (mut on_thread, mut on_sim) = (0u64, 0u64);
+        for f in 1..=FRAMES {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            sims[0].0.tick(now).expect("ticked");
+            sims[1].0.tick(now);
+            // `Sim` drained the report in its tick; what runs now is still listed.
+            for r in sims[0].0.replica.resim_report().running {
+                if r.on_thread {
+                    on_thread += 1;
+                } else {
+                    on_sim += 1;
+                }
+            }
+            if let Some(wait) =
+                (start + period * u32::try_from(f).expect("frames")).checked_duration_since(std::time::Instant::now())
+            {
+                std::thread::sleep(wait);
+            }
+        }
+        let (va, vb) = (sims[0].1.newest().expect("A's view"), sims[1].1.newest().expect("B's view"));
+        let routing = sims[0].0.replica.resim_report().routing;
+        let swaps = sims[0].0.stats().swaps;
+        println!("A: ticks with a job on its thread {on_thread}, on the simulation thread {on_sim}; {routing:?}");
+        assert!(routing.deferred > 0 && swaps > 0, "routed and swapped in: {swaps} swaps, {routing:?}");
+        // A job on the simulation thread lists as not on a thread; so does an inline rollback to a standing swap
+        // (`below_swap_frames`, the routing's known limit), which `on_sim` counts too.
+        assert!(on_thread > 0, "A's jobs on their own threads: {on_thread} ticks, {on_sim} not");
+        for (name, v) in [("A", &va), ("B", &vb)] {
+            assert!(v.final_frame.is_some_and(|f| f.0 >= 150), "{name}: final frame {:?}", v.final_frame);
+        }
+        let state = |v: &FrameView| {
+            v.objects
+                .iter()
+                .map(|o| (o.id, o.pos, o.rotation, o.linear_velocity, o.angular_velocity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!((va.frame, state(&va)), (vb.frame, state(&vb)), "both show the same world");
+    }
+
+    /// The re-run threading fix (@coordinator-opus): A's simulation thread's tick time while re-run jobs run.
+    /// The routing row's two members, A with every rollback routed to the job (a zero inline budget), B sweeping its
+    /// hands 300 ms late, at `PE_MEASURE_BALLS` balls (default 200), paced at 60 Hz of wall time so a job's own thread
+    /// gets the time a session gives it. Prints A's tick times (mean, 95th percentile, max) over the ticks a job ran
+    /// and over the others, the swaps and the frames routed. Run it on the tree before the fix (jobs stepped on the
+    /// simulation thread) and after (each on its own thread).
+    #[test]
+    #[ignore = "a timing measurement: run alone, release, normal priority"]
+    fn measure_tick_time_while_re_runs_run() {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::Pos;
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let balls: usize = std::env::var("PE_MEASURE_BALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+        let frames: u64 = std::env::var("PE_MEASURE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let still = clock.host_time_of(Frame(frames.saturating_sub(90)));
+        let keys = TestKeys::new(11, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let (a, b) = (keys.key(0), keys.key(1));
+        {
+            let mut d = hub.delay.lock().expect("the delays");
+            d.insert((b, a), 300_000_000);
+            d.insert((a, b), 25_000_000);
+        }
+        let mut sims = Vec::new();
+        for i in 0..2 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = NodeConfig::new(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, balls);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let hands: Arc<dyn pe_seams::HandFeed> =
+                if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { Arc::new(SweepHands::until(still)) };
+            let budget = Budget::with_share(RATE, 0.0).with_fixed_cost(Duration::from_millis(1));
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
+                .with_coalesce_window(Duration::ZERO)
+                .with_local(me, keys.nonce(i, 0), hands)
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_stamp_lead(None);
+            if i == 0 {
+                sim = sim.with_inline_budget_of(Duration::ZERO);
+            }
+            sims.push((sim, slot));
+        }
+        let period = Duration::from_secs(1) / RATE.hz();
+        let start = std::time::Instant::now();
+        let (mut busy, mut quiet) = (Vec::new(), Vec::new());
+        for f in 1..=frames {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            let running = sims[0].0.replica.rerun_status().under_way;
+            let t = std::time::Instant::now();
+            sims[0].0.tick(now).expect("ticked");
+            let took = t.elapsed();
+            if running || sims[0].0.replica.rerun_status().under_way {
+                busy.push(took);
+            } else {
+                quiet.push(took);
+            }
+            sims[1].0.tick(now);
+            // Paced at the rate: the job's own thread gets the wall time a session would give it.
+            if let Some(wait) =
+                (start + period * u32::try_from(f).expect("frames")).checked_duration_since(std::time::Instant::now())
+            {
+                std::thread::sleep(wait);
+            }
+        }
+        let routing = sims[0].0.replica.resim_report().routing;
+        let line_of = |name: &str, v: &mut Vec<Duration>| {
+            v.sort();
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            let n = v.len();
+            if n == 0 {
+                return format!("{name}: no ticks");
+            }
+            let mean = v.iter().sum::<Duration>() / u32::try_from(n).expect("ticks");
+            format!(
+                "{name}: {n} ticks, mean {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+                ms(mean),
+                ms(v[(n * 95 / 100).min(n - 1)]),
+                ms(v[n - 1])
+            )
+        };
+        println!(
+            "MEASURED {balls} balls, {frames} frames, re-runs {}: {}; {}; deferred {}, swaps {}, swap max {:.2} ms",
+            std::env::var("PE_MEASURE_LABEL").unwrap_or_else(|_| "as built".into()),
+            line_of("while a job ran", &mut busy),
+            line_of("otherwise", &mut quiet),
+            routing.deferred,
+            routing.swaps,
+            routing.swap_ns_max as f64 / 1e6
+        );
+    }
+
     /// Stamp-ahead's acceptance (@item:primordial-engine/pe-app-stamps-a-slow-member-s-entries-ahead-by-i; app.md
     /// 3.2): B's messages reach A `lo_ms..=hi_ms` late (uniform, delivered in arrival order), A's reach B in 25 ms;
     /// B's closed hands sweep the balls and B makes an edit every 10 frames, with M1's stamp-ahead settings. Returns
