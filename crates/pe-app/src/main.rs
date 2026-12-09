@@ -91,6 +91,8 @@ struct MenuSeed {
     files: std::path::PathBuf,
     asker: session::Asker,
     link_notes: pe_app::leave::LinkNotes,
+    /// The dashes' poses for others: the menu sets this player's and draws the others' outlines.
+    dash_poses: pe_app::dash_pose::DashPoses,
     /// The server browser (M2 F1): favourites.toml in the data folder; this machine's key, whose own domain isn't
     /// listed on the LAN.
     data_dir: std::path::PathBuf,
@@ -103,7 +105,8 @@ impl MenuSeed {
     fn ui(self, console: &Arc<Quit>) -> Box<dyn pe_render::menu::Ui> {
         let host = pe_app::menu::AppHost::new(self.files, console.clone())
             .with_sessions(self.asker)
-            .with_link_notes(self.link_notes);
+            .with_link_notes(self.link_notes)
+            .with_dash_poses(self.dash_poses);
         let host = match self.settings {
             Some(s) => host.with_settings(s),
             None => host,
@@ -822,6 +825,8 @@ fn main() {
     let replies: session::Replies = Arc::new(Mutex::new(None));
     // The menu's note about a member's link (app.md 4.1): it dropped, or it closed and New session makes a new invite.
     let link_notes = pe_app::leave::LinkNotes::default();
+    // The dash's pose for others (pe_app::dash_pose): the blank outline other players see of an open dash.
+    let dash_poses = pe_app::dash_pose::DashPoses::default();
     let kept = session::Kept {
         host: host.clone(),
         slot: slot.clone(),
@@ -833,6 +838,7 @@ fn main() {
         quit: console.clone(),
         replies: replies.clone(),
         link_notes: link_notes.clone(),
+        dash_poses: dash_poses.clone(),
         voice: voice_attach,
         invite: Default::default(),
         meshes: meshes().clone(),
@@ -879,6 +885,7 @@ fn main() {
         files: pe_app::menu::files_dir(&identity),
         asker: asker.clone(),
         link_notes: link_notes.clone(),
+        dash_poses: dash_poses.clone(),
         data_dir: identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
         settings: voice_settings.clone(),

@@ -1265,6 +1265,25 @@ so.
 - **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value.
 - A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
 
+### 4.1c The outline others see of an open dash (M2, the Gnomon's slice 2)
+
+The user's pick D gives other players "a blank outline" of an open dash (`pe_render::gnomon::outline_overlays`): the
+dial's rim and diameter and the gnomon's edges, faint, with no sections, labels, page or grip. They see that a player
+is in their dash and where it stands, and nothing of what the player does in it.
+
+- **What goes out** (`crate::dash_pose`): only where the dash stands against its player's head (the gnomon's foot in
+  the head's level frame, the player's scale, and the VR or window arrangement), or that it closed. Never the
+  section, page, hover or presses.
+- **How:** a 3- or 19-byte message (tag 0xD5, version 1) on the transport's Pose lane, to every other member with a
+  link up. It is display-only: the simulation never reads it and nothing agreed depends on it, so no machine decides
+  anything for another. A kit that predates it counts a Pose-lane message as unrouted and drops it, so it doesn't
+  break the wire.
+- **When:** every 100 ms while the dash is open, at once when it opens or closes, and "closed" every 100 ms for a
+  second after it closes, since the lane may lose a message. A receiver forgets a dash it hasn't heard of for a
+  second, so a lost close or a dropped player leaves no outline behind. A new session starts with no one's.
+- **Where it's drawn:** each machine stands the outline on the head it shows of that player, so it stays on them
+  whatever the delay. A player with no head in the shown frame shows none [P: a world without bodies, the ball pit].
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second

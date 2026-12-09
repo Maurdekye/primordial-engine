@@ -1206,6 +1206,7 @@ mod tests {
             quit: crate::console::Quit::new(),
             replies: Arc::new(Mutex::new(None)),
             link_notes: Default::default(),
+            dash_poses: Default::default(),
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),

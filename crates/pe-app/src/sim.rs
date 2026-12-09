@@ -803,6 +803,8 @@ pub struct Sim {
     was_member: (std::collections::BTreeSet<MemberKey>, Option<u64>),
     /// The menu's note about a member's link ([`Sim::with_link_notes`]), and whether this machine opened the session.
     link_notes: Option<(crate::leave::LinkNotes, bool)>,
+    /// The dashes' poses for others ([`Sim::with_dash_poses`]): sent and received on the Pose lane.
+    dash_poses: Option<crate::dash_pose::DashPoses>,
     /// What the console should say (app.md 4), drained by [`Sim::take_notices`].
     notices: Vec<String>,
     /// `--inject-fault-at`'s fault ([`crate::fault`]): this process's armed one, which its replica injects. The loop
@@ -1320,6 +1322,7 @@ impl Sim {
             closed: std::collections::BTreeSet::new(),
             was_member: (std::collections::BTreeSet::new(), None),
             link_notes: None,
+            dash_poses: None,
             notices: Vec::new(),
             fault: crate::fault::armed(),
             replay: None,
@@ -1632,6 +1635,13 @@ impl Sim {
     /// this machine opened the session, so a closed link's note says to make a new one.
     pub fn with_link_notes(mut self, notes: crate::leave::LinkNotes, opener: bool) -> Sim {
         self.link_notes = Some((notes, opener));
+        self
+    }
+
+    /// The dash's pose for others (crate::dash_pose): this player's goes to every other member with a link up, on the
+    /// Pose lane, and theirs come back into `poses` for the menu to draw. Display-only: the simulation never reads it.
+    pub fn with_dash_poses(mut self, poses: crate::dash_pose::DashPoses) -> Sim {
+        self.dash_poses = Some(poses);
         self
     }
 
@@ -2539,6 +2549,8 @@ impl Sim {
                         true => self.stats.bulk_in += 1,
                         false => self.stats.bulk_refused += 1,
                     },
+                    // A dash's pose (crate::dash_pose), for the menu to draw; anything else on Pose is unrouted.
+                    Lane::Pose if self.dash_poses.as_ref().is_some_and(|d| d.receive(r.from, &r.bytes, now)) => {}
                     _ => self.stats.unrouted += 1,
                 }
             }
@@ -3105,12 +3117,19 @@ impl Sim {
             let me = self.local.as_ref().map(|l| l.chain.me());
             // A member with no link up yet (admitted, not yet dialed) would drop an ask unsent (@engine-architect L2).
             let up = |m: &pe_seams::PeerId| net.link(*m).state == pe_seams::LinkState::Up;
-            let peers = self
+            let peers: std::collections::BTreeSet<_> = self
                 .agree
                 .members()
                 .into_iter()
                 .filter(|m| Some(*m) != me && !self.down.contains(m) && up(m))
                 .collect();
+            // This player's dash pose, to the same members (crate::dash_pose).
+            if let Some(bytes) = self.dash_poses.as_ref().and_then(|d| d.due(now)) {
+                let bytes = bytes::Bytes::from(bytes);
+                for to in &peers {
+                    net.send(*to, Lane::Pose, bytes.clone());
+                }
+            }
             self.blobs.peers(peers);
             for (to, bytes) in self.blobs.poll(now, &*self.replica) {
                 net.send(to, Lane::Bulk, bytes);
@@ -5596,6 +5615,61 @@ pub(crate) mod tests {
                 assert_eq!(h.grabs_refused.get("Held"), Some(&1), "the loser's, refused Held: {h:?}");
             }
         }
+    }
+
+    /// The dash's pose for others (crate::dash_pose): one member's open dash reaches the other on the Pose lane,
+    /// routed rather than counted unrouted, and its close takes it away there.
+    #[test]
+    fn an_open_dash_s_pose_reaches_the_other_member_and_its_close_takes_it_away() {
+        use crate::dash_pose::{DashPose, DashPoses};
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(11, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let mut sims = Vec::new();
+        for i in 0..2 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = NodeConfig::new(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let poses = DashPoses::default();
+            let sim = Sim::new(Box::new(node), replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(Puppet::default()))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_dash_poses(poses.clone());
+            sims.push((sim, poses, me));
+        }
+        let mut f = 0;
+        let mut run = |sims: &mut Vec<(Sim, DashPoses, MemberKey)>, n: u64| {
+            let mut now = HostTime(0);
+            for _ in 0..n {
+                f += 1;
+                now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                for (s, ..) in sims.iter_mut() {
+                    s.tick(now).expect("ticked");
+                }
+            }
+            now
+        };
+        let now = run(&mut sims, 30);
+        let open = DashPose { rel: [0.0, -0.5, -0.6], scale: 1.0, window: false };
+        sims[0].1.set_mine(Some(open), now);
+        let now = run(&mut sims, 5);
+        let a = sims[0].2;
+        assert_eq!(sims[1].1.theirs(now), vec![(a, open)], "the other member has it");
+        assert_eq!(sims[0].1.theirs(now), vec![], "and no one else's");
+        assert_eq!(sims[1].0.stats().unrouted, 0, "routed, not dropped");
+        sims[0].1.set_mine(None, now);
+        let now = run(&mut sims, 5);
+        assert_eq!(sims[1].1.theirs(now), vec![], "closed");
     }
 
     /// B with mixed leads (@item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he; the user accepts
