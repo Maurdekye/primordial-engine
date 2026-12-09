@@ -2072,24 +2072,24 @@ fn t_is_pinned_from_the_swap_and_unpinned_with_the_re_run() {
     assert!(!pins.contains(&t2) && !pins.contains(&t1), "T unpinned with the re-run: {pins:?}");
 }
 
-/// The v0.1.4 point release [V: found as pe-app's dark-member row with each job on its own thread, reproduced here on
-/// the live thread]: back-to-back swaps whose later job starts above the earlier T. A swap leaves its own T out of the
-/// frames it passed (a cut there roots from T's held state), and the later swap replaces that state as the base, so
-/// `release` lets it go once a cut below goes final. A copy-rooted cut at the earlier T going final after that
-/// finalized `Damaged` (rung 2, a whole-state import) until the later swap carried the earlier T over into its passed
-/// frames. It goes final `Agreed` now, with the others' root.
-#[test]
-fn a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees() {
-    let (live, mut s, held) = small_pit(400, 16, 10_000, Some(0), Some(204));
+/// Back-to-back swaps: the pushed pit with the push at 36 and each push in `later` taken out at the start. The one at
+/// 36 arrives after the floor (56), a late push below it: a job, swapped in at T1, with every cut voted while it runs
+/// (so its copy roots them). Each push in `later` arrives 16 frames after its stamp, above the standing T, and goes to
+/// a job of its own (the re-sim budget's routing, R2) that starts above that T and swaps at a later T. Returns the
+/// replica, its source, the never-late oracle stepped to the present, its source, and each swap's T in order.
+fn back_to_back(later: &[u64]) -> (ReplicaImpl<PeWorld>, Source, ReplicaImpl<PeWorld>, Source, Vec<Frame>) {
+    let (live, mut s, _) = small_pit(500, 16, 10_000, Some(0), None);
     let mut live = live.with_reruns().with_swaps(15);
-    let first = {
-        let at = s.entries.get_mut(&Frame(36)).expect("a push");
+    let mut take = |f: u64| {
+        let at = s.entries.get_mut(&Frame(f)).expect("a push");
         let e = at.remove(0);
         if at.is_empty() {
-            s.entries.remove(&Frame(36));
+            s.entries.remove(&Frame(f));
         }
         e
     };
+    let first = take(36);
+    let mut held: Vec<SignedEntry> = later.iter().map(|&f| take(f)).collect();
     drive(&mut live, &mut s, 56, Some(0), None);
     s.add(first);
     let vote = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: u64| {
@@ -2099,48 +2099,109 @@ fn a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees() {
     };
     let mut present = 136;
     live.advance(Frame(present), &mut s);
-    while live.reruns().swaps == 0 && present < 400 {
+    while live.reruns().swaps == 0 && present < 500 {
         present += 2;
         live.advance(Frame(present), &mut s);
         vote(&mut live, &mut s, present);
     }
-    let t1 = live.rerun_floor().expect("the first swap");
-    assert!(t1 < Frame(204), "the second push lands above T1: {t1:?}");
-    while present < 220 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    // The second push, above T1 and the floor, goes to a job of its own (the re-sim budget's routing, R2).
+    let mut ts = vec![live.rerun_floor().expect("the first swap")];
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    live.set_inline_budget(Some(Duration::from_millis(1)));
-    s.add(held.expect("held back"));
-    while live.reruns().swaps < 2 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
+    for (i, &g) in later.iter().enumerate() {
+        assert!(Frame(g) > *ts.last().expect("a T"), "the push at {g} lands above the standing T: {ts:?}");
+        while present < g + 16 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        live.set_inline_budget(Some(Duration::from_millis(1)));
+        s.add(held.remove(0));
+        while live.reruns().swaps < i as u64 + 2 && present < 500 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let t = live.rerun_floor().expect("a later swap");
+        assert!(t > Frame(g), "a later T above the push at {g}: {t:?} after {ts:?}");
+        ts.push(t);
     }
-    let t2 = live.rerun_floor().expect("the second swap");
-    assert!(t2 > Frame(204) && t2 > t1, "a later T: {t1:?} then {t2:?}");
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    let (mut oracle, mut all, _) = small_pit(500, 16, 10_000, None, None);
     oracle.advance(Frame(present), &mut all);
-    // A cut below T1 goes final: the floor moves, and `release` lets T1's held state go.
+    (live, s, oracle, all, ts)
+}
+
+/// Each cut from `from` to `to` going final in order with the others' root: the verdicts.
+fn finalize_each(
+    live: &mut ReplicaImpl<PeWorld>,
+    s: &mut Source,
+    oracle: &mut ReplicaImpl<PeWorld>,
+    all: &mut Source,
+    from: u64,
+    to: u64,
+) -> Vec<(u64, Finalized)> {
+    let mut seen = Vec::new();
+    for f in (from..=to).step_by(K as usize) {
+        // The live line steps on between, as it does while finality catches up (the fold marks its states).
+        let present = live.frame();
+        live.advance(Frame(present.0 + 2), s);
+        let cut = cut_at(s, 1000 + f, f);
+        let theirs = oracle.root_at_cut(&cut, all).expect("the others' root");
+        seen.push((f, live.finalize(&FinalCut { cut, root: theirs, voters: vec![] }, s)));
+    }
+    seen
+}
+
+/// The v0.1.4 point release [V: found as pe-app's dark-member row with each job on its own thread, reproduced here on
+/// the live thread], and (ii) (the re-run threading item, @engine-architect's design review): back-to-back swaps whose
+/// later job starts above the earlier T. A swap leaves its own T out of the frames it passed (a cut there roots from
+/// T's held state), and the later swap replaces that state as the base. A copy-rooted cut at the earlier T going final
+/// after that finalized `Damaged` until the later swap carried the earlier T over into its passed frames; the cuts
+/// between T1 and the later job's base, in neither swap's passed frames, stayed `NotReady` (a run of them went to rung 2)
+/// until T1's held state was kept for their re-steps to start from. Every cut from T1 to T2 goes final `Agreed`, with
+/// the others' root.
+#[test]
+fn a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees() {
+    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
+    let (t1, t2) = (ts[0], ts[1]);
+    // A cut below T1 goes final: the floor moves, and T1 is no longer the standing swap's base.
     let low = cut_at(&s, 1064, 64);
     let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
     assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
-    // The cut at T1, which the first job's copy rooted, goes final after the second swap.
+    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0, t2.0);
+    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
+}
+
+/// (ii), @engine-architect's condition: a long gap (the later push at 300, T1 about 150) whose every cut goes final in
+/// order re-steps about the gap once, not from T1 for each cut: at most the gap plus one cut interval per cut, by the
+/// replica's own scratch count (each cut's re-step resumes from the one before it, or T1's held state). Once the floor
+/// passes the later job's base, T1's held state is let go.
+#[test]
+fn the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over() {
+    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[300]);
+    let (t1, t2) = (ts[0], ts[1]);
+    assert!(t2.0 - t1.0 >= 120, "a gap of at least 120 frames: {ts:?}");
+    let low = cut_at(&s, 1064, 64);
+    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
+    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
     let at_t1 = cut_at(&s, 1000 + t1.0, t1.0);
-    let theirs = oracle.root_at_cut(&at_t1, &mut all).expect("the others' root");
-    let verdict = live.finalize(&FinalCut { cut: at_t1, root: theirs, voters: vec![] }, &mut s);
-    assert_eq!(verdict, Finalized::Agreed, "T1 {t1:?}, T2 {t2:?}");
-    // The known limit (@neon-reviewer's High, replica.md's back-to-back swaps): the cuts between T1 and the second
-    // job's base are in neither swap's passed frames, and their states are gone: `NotReady` (as on v0.1.4). The cut at
-    // T2 roots from T2's held state.
-    for f in (t1.0 + K..=t2.0).step_by(K as usize) {
-        let cut = cut_at(&s, 1000 + f, f);
-        let theirs = oracle.root_at_cut(&cut, &mut all).expect("the others' root");
-        let verdict = live.finalize(&FinalCut { cut, root: theirs, voters: vec![] }, &mut s);
-        let want = if f < t2.0 { Finalized::NotReady } else { Finalized::Agreed };
-        assert_eq!(verdict, want, "the cut at {f}: T1 {t1:?}, T2 {t2:?}");
-    }
+    let root_t1 = oracle.root_at_cut(&at_t1, &mut all).expect("the others' root");
+    assert!(pe_seams::Replica::tree(&live, &root_t1).is_some(), "T1's state held while its gap can go final");
+    let before = live.scratch().frames;
+    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0, t2.0);
+    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
+    let (cuts, frames) = (seen.len() as u64, live.scratch().frames - before);
+    eprintln!("MEASURED gap {t1:?}..{t2:?}: {cuts} cuts, {frames} frames re-stepped");
+    assert!(frames <= (t2.0 - t1.0) + K * cuts, "about the gap once: {frames} frames for {cuts} cuts");
+    assert!(pe_seams::Replica::tree(&live, &root_t1).is_none(), "T1's state let go once the floor passed its gap");
+}
+
+/// (ii): a chain of three swaps, each later job starting above the T before it: two gaps, each rooted from its own T's
+/// held state, and every cut from T1 to T3 goes final `Agreed`.
+#[test]
+fn a_chain_of_three_swaps_roots_every_cut_from_t1_to_t3() {
+    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204, 300]);
+    let low = cut_at(&s, 1064, 64);
+    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
+    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
+    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, ts[0].0, ts[2].0);
+    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "Ts {ts:?}: {seen:?}");
 }
 
 /// [`rebased_below_t`]: a cut final at T, the next cuts while the live line keeps the swap's ((ii)).

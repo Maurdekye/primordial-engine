@@ -1538,6 +1538,13 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The copy's vector and root at each cut-grid frame it passed below the swap (C2): the covered cuts below the swap
     /// are rooted from them by vector.
     rerun_passed: BTreeMap<Frame, (Vector, Hash)>,
+    /// (ii), back-to-back swaps: each replaced swap's T whose replacing job started above it, with that T's held root
+    /// and the replacing job's base. The cut-grid frames between are in neither swap's passed frames; a cut there takes
+    /// the ordinary path, whose re-step starts from that held state (the live line there is that swap's line, which
+    /// the later job left as it was below its base). Released, the state was gone and the re-step went back below T,
+    /// over budget each tick, until the cuts stranded and went to rung 2. Kept by `release`; each goes once the floor
+    /// reaches its base, and all at `end_swap` and `cancel_rerun`.
+    rerun_bases: BTreeMap<Frame, (Hash, Frame)>,
     /// A floor below the swap whose cut holds the late entries, and the copy's vector there (finalize_rerun): every
     /// covered cut is then held.
     rerun_held_floor: Option<(Frame, Vector)>,
@@ -1956,6 +1963,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             swap_within: None,
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
+            rerun_bases: BTreeMap::new(),
             rerun_held_floor: None,
             rerun_live_rebased: false,
             cv_lacks_late: None,
@@ -2971,6 +2979,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && let Some(vector) = self.held_here(&old_root).map(|h| h.vector.clone())
         {
             self.rerun_passed.insert(old, (vector, old_root));
+            // (ii): this job started above the replaced T, so the frames between are in neither swap's record: the
+            // replaced T's held state stays, the base their cuts' re-steps start from.
+            if self.rerun_base > old {
+                self.rerun_bases.insert(old, (old_root, self.rerun_base));
+            }
         }
         self.rerun_passed.extend(swap.passed.into_iter().filter(|(f, ..)| *f < t).map(|(f, v, h)| (f, (v, h))));
         while self.rerun_passed.len() > crate::rerun::PASSED_KEPT {
@@ -3130,6 +3143,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.end_swap(at);
         } else {
             self.rerun_passed.retain(|f, _| *f > at.frame);
+            // (ii): a gap the floor has reached is final through its base: its held state and cursor go.
+            self.rerun_bases.retain(|_, (_, until)| *until > at.frame);
             // This cut rooted on the swap's line, so `rerun_root` already ended the run (its uncounted cuts); the
             // cuts counted as stranded alone at or below it are past.
             self.stranded_alone.retain(|c| c.frame > at.frame);
@@ -3143,6 +3158,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// ordinary path for an exact swap's cut, @neon-reviewer's 1).
     fn end_swap(&mut self, at: CutRef) {
         self.rerun_floor = None;
+        self.rerun_bases.clear();
         self.copy_line = None;
         self.swap_exact = false;
         self.kept_line = None;
@@ -3204,6 +3220,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// An import or a rung-1 replay replaces the history a job was re-running (fable's point 5).
     fn cancel_rerun(&mut self) {
         self.drop_rerun();
+        self.rerun_bases.clear();
         self.swap_wait = None;
         self.followup_start = false;
         self.rerun_pending = None;
@@ -8025,6 +8042,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         keep.extend(self.imported.map(|i| i.1));
         // The swap's state at T, the base of the votes at or above it until the floor reaches it (P4).
         keep.extend(self.rerun_floor.map(|(_, root)| root));
+        // (ii): the gaps' bases and their cursors, while their gaps can still go final.
+        keep.extend(self.rerun_bases.values().map(|(root, _)| *root));
         // A served root stays for as long as a fetch may read it, which can be longer than `T_keep` (F3, design v2 S4).
         keep.extend(self.served.iter().copied());
         // My roots at cuts not final yet all stay, as votes; their snapshots only where something reads them before

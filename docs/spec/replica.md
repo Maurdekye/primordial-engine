@@ -748,11 +748,17 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     frame wins), and a cut at the earlier T still roots from the swap's line (C2), not `Damaged`. Test [V]:
     `restore.rs`'s `a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees` (red: `Damaged`). The passed
     frames' cap (`PASSED_KEPT`) drops the oldest first, so a long run of passed frames can drop the carried T again.
-    Known limit [V, the same row]: when the later job starts above the earlier T, the cut-grid frames between that T and
-    the later job's base are in neither swap's passed frames and their states are gone, so a cut there going final
-    strands (`NotReady`), and a run of them can go to rung 2; a newer final cut at or above the later T usually
-    supersedes them. v0.1.4 has the same gap. The fix is planned with the re-run threading item, which makes
-    back-to-back swaps likelier.
+    The gap (the re-run threading item, (ii)): when the later job starts above the earlier T, the cut-grid frames
+    between that T and the later job's base are in neither swap's passed frames. A cut there takes the ordinary path,
+    whose re-step needs a state to start from; with the earlier T's held state released, it went back below T, over
+    budget each tick, until the cuts stranded (`NotReady`) and a run of them went to rung 2 [V, the point release's row,
+    retried 200 advances]. So `install` keeps the replaced T's held state while its gap can still go final
+    (`rerun_bases`, kept by `release`), dropped once the floor reaches the later job's base, and all at `end_swap` and
+    `cancel_rerun`: each cut's re-step starts there or from the cut before it, so a run of cuts costs about the gap once
+    (@engine-architect's condition). Tests [V]: the same row (every cut from T1 to T2 `Agreed`),
+    `the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over` (a 152-frame gap, 20 cuts, 32 frames
+    re-stepped; T1's state let go once the floor passes the gap) and
+    `a_chain_of_three_swaps_roots_every_cut_from_t1_to_t3`.
   - **Stranded cuts (the backstop):** a cut that holds the late entries and can't root from the swap's line (at or
     above T, its set at T isn't the held state's vector, or T's held state is gone (C1); below T, the copy didn't pass
     its frame with its set's vector (C2)) is stranded while nothing runs that could change that (no job, no pending
