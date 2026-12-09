@@ -12,12 +12,51 @@
 //! the display layer extrapolates there and counts it (render.md 7).
 //!
 //! Without an XR session nothing is recorded and the shown present is the present.
+//!
+//! **Optional, off by default** (the user, 2026-12-09: "lets make it optional and turn it off for now, i want to see if
+//! the delay is a problem for gameplay"; @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio).
+//! [`simulate_ahead`] is the switch: the dash's Settings page, the console's `ahead on|off` and `--simulate-ahead`
+//! set it. Off, VR draws by render.md 7's Present rule: the sink records no lead, so the shown present is the present,
+//! as on the desktop, and the world is drawn at the engine's present while the head and hands keep the runtime's
+//! predicted display time. On, it is B as above. The VR sink reads the switch each drawn frame, so it takes effect at
+//! once; a local setting, never in the session's consensus.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pe_seams::HostTime;
+
+/// The switch for B: whether VR simulates ahead to the moment the headset shows. Off by default (the user, 2026-12-09).
+pub fn simulate_ahead() -> &'static AtomicBool {
+    static ON: AtomicBool = AtomicBool::new(false);
+    &ON
+}
+
+/// Sets [`simulate_ahead`] and says what it is now, as the dash and the console show it.
+pub fn set_simulate_ahead(on: bool) -> String {
+    simulate_ahead().store(on, Ordering::Relaxed);
+    if on {
+        "Simulate ahead on: in VR the world runs to the moment the headset shows".into()
+    } else {
+        "Simulate ahead off: in VR the world is drawn at the present".into()
+    }
+}
+
+/// The console's `ahead on|off`: `None` if the line isn't it; otherwise what to say, or why it is refused.
+pub fn on_command(line: &str) -> Option<Result<String, String>> {
+    let rest = line.trim().strip_prefix("ahead")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(match rest.trim() {
+        "on" => Ok(set_simulate_ahead(true)),
+        "off" => Ok(set_simulate_ahead(false)),
+        "" => Ok(format!("Simulate ahead is {}", if simulate_ahead().load(Ordering::Relaxed) { "on" } else { "off" })),
+        other => Err(format!("ahead takes on or off, not {other:?}")),
+    })
+}
 
 /// How long the display lead's window reaches back.
 pub const WINDOW: Duration = Duration::from_secs(2);
@@ -36,6 +75,14 @@ pub fn shown_target(newest: HostTime, delay: Duration) -> HostTime {
 }
 
 impl DisplayLead {
+    /// Forgets every lead, so the shown present falls back to the present at once rather than after [`WINDOW`]: the
+    /// VR sink calls it when [`simulate_ahead`] goes off.
+    pub fn clear(&self) {
+        if let Ok(mut s) = self.samples.lock() {
+            s.clear();
+        }
+    }
+
     /// One drawn frame's lead at `now`, in nanoseconds. Samples older than [`WINDOW`] go.
     pub fn record(&self, now: HostTime, lead_ns: i64) {
         let Ok(mut s) = self.samples.lock() else { return };
@@ -155,5 +202,27 @@ mod tests {
         let resumed = DisplayLead::default();
         resumed.record(HostTime(0), 200 * MS);
         assert_eq!(resumed.newest(HostTime(0)), Some(HostTime(MAX_LEAD_NS)), "the absolute bound holds");
+    }
+
+    /// Switching simulate-ahead off forgets the leads at once, so the shown present is the present on the next tick
+    /// rather than after the window.
+    #[test]
+    fn clearing_forgets_every_lead() {
+        let lead = DisplayLead::default();
+        lead.record(HostTime(0), 40 * MS);
+        assert!(lead.newest(HostTime(0)).is_some());
+        lead.clear();
+        assert_eq!(lead.newest(HostTime(0)), None, "the shown present falls back to the present");
+        assert_eq!(lead.p95(HostTime(0)), None);
+    }
+
+    /// The console's `ahead`: only its own word, and only on or off (these lines never change the switch, which the
+    /// menu's test owns).
+    #[test]
+    fn the_console_command_reads_only_its_own_word() {
+        assert_eq!(on_command("aheadx on"), None);
+        assert_eq!(on_command("lag on"), None);
+        assert!(matches!(on_command("ahead sideways"), Some(Err(_))));
+        assert!(matches!(on_command("ahead"), Some(Ok(s)) if s.starts_with("Simulate ahead is ")));
     }
 }

@@ -320,7 +320,12 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   `HostTime`). The display runs at its own rate. **D8:** the same code serves any display rate against any simulation
   rate, and interpolation is never counted as a correction.
 - **The drawn time `t_draw`** for a display frame is a setting [X8, with @xr-eng]:
-  - **Shown (VR's default since 2026-11-19)** [R user "B";
+  - **VR's rule follows the simulate-ahead switch** (the user, 2026-12-09: "lets make it optional and turn it off
+    for now, i want to see if the delay is a problem for gameplay";
+    @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio; app.md 3.3): Shown while it is on,
+    Present at two simulation frames while it is off, **off by default**. The VR sink reads the switch each drawn
+    frame and sets the display layer's rule (`DisplayLayer::set_drawn_time`); `--drawn-time` fixes the rule instead.
+  - **Shown (VR's default from 2026-11-19 to 2026-12-09; now with simulate-ahead on)** [R user "B";
     @item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he; app.md 3.3]: `t_draw` is the runtime's
     predicted display time less the session's delay (0 by default), the moment the head and hands are drawn at. pe-app
     runs the local simulation that far ahead, plus a period and the publication's margin, so `t_draw` lies between two

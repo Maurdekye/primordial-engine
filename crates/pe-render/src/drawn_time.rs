@@ -2,17 +2,19 @@
 //!
 //! Frame views arrive at the simulation rate, a world setting never tied to the display. Each display frame picks
 //! a drawn time by the configured rule and resolves every object to it:
-//! - **Present** (VR's default; render.md 7, R1 ruled): `t_draw` is the host's now when the display frame is built.
-//!   pe-render resolves it as (a); the contract is the caller's, which passes now as the display time, never a
-//!   display prediction, so each object is moved by its view's age only, capped at `l_max` (2 simulation frames);
+//! - **Present** (VR's rule while pe-app's simulate-ahead switch is off, its default since 2026-12-09; render.md 7,
+//!   R1): `t_draw` is the host's now when the display frame is built. pe-render resolves it as (a); the contract is
+//!   the caller's, which passes now as the display time, never a display prediction, so each object is moved by its
+//!   view's age only, capped at `l_max` (2 simulation frames);
 //! - **(a) extrapolate** (the desktop's default): `t_draw = display_time`; each object is moved from the newest frame
 //!   view by its velocity, over a span capped at `l_max`;
 //! - **(b) interpolate late:** `t_draw = display_time − d_render`, between the two frame views around it. Past the
 //!   newest view, the newest pose is held: nothing is drawn from a guess.
-//! - **Shown** (VR's default since 2026-11-19; render.md 7, app.md 3): `t_draw = display_time − delay`, the caller
-//!   passing the runtime's predicted display time. The local simulation runs ahead of that moment, so the drawn time
-//!   lies between two frame views and each object is interpolated, as under (b). Past the newest view (a frame whose
-//!   lead exceeds the simulation's), each object is moved from it by its velocity for at most `l_max`.
+//! - **Shown** (VR's rule while pe-app's simulate-ahead switch is on; VR's default 2026-11-19 to 2026-12-09;
+//!   render.md 7, app.md 3): `t_draw = display_time − delay`, the caller passing the runtime's predicted display time. The local
+//!   simulation runs ahead of that moment, so the drawn time lies between two frame views and each object is
+//!   interpolated, as under (b). Past the newest view (a frame whose lead exceeds the simulation's), each object is
+//!   moved from it by its velocity for at most `l_max`.
 //!
 //! Interpolation is never counted as a correction (D8); only a change of prediction is (the display layer, D2).
 
@@ -34,8 +36,8 @@ pub enum DrawnTime {
     /// Present (render.md 7; the user 2026-11-17 13:50Z, coordinator): resolved as (a),
     /// but the caller passes the host's now when the display frame is built as `LocalPresentation::display_time`, never
     /// the runtime's predicted display time. So the world is drawn at the engine's present, moved by each view's age
-    /// only, with `l_max` (2 simulation frames, [`DrawnTime::present`]) for a late view. VR's default: head and hands
-    /// keep OpenXR's predicted time, late-latched.
+    /// only, with `l_max` (2 simulation frames, [`DrawnTime::present`]) for a late view. VR's rule while simulate-ahead
+    /// is off (pe-app, the default): head and hands keep OpenXR's predicted time, late-latched.
     Present { l_max: Duration },
     /// Shown (render.md 7; the user 2026-11-19, @item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he):
     /// draw `delay` before the display time, which the caller passes as the runtime's predicted display time. pe-app
