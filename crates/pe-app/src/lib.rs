@@ -55,6 +55,7 @@ pub mod people_page;
 pub mod phases;
 pub mod recent;
 pub mod replay;
+pub mod resimview;
 #[cfg(test)]
 mod resolve_cost;
 pub mod responding;

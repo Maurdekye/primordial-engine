@@ -267,6 +267,173 @@ fn measure_one_copy_by_world_size() {
     }
 }
 
+/// The re-sim frame budget item's costs (@ticket:primordial-engine/re-simulation-frame-budget-a-long-re-simulation-o;
+/// run alone, release: `cargo test -p pe-replica --release --locked --test restore -- --ignored --nocapture
+/// measure_resim_costs`). For each pit size (`PE_RESIM_BALLS`, default 200,500), the pushed pit: (1) 600 live frames
+/// stepped one at a time, voting at every cut and finalizing 20 cuts back: the ordinary frame's and the cut root's
+/// cost; (2) inline rollbacks D frames deep (a change reported D frames back, re-stepped on this thread): their cost;
+/// (3) a copy of the present built and stepped 300 frames off the live replica: its build and its replay speed.
+#[test]
+#[ignore = "a measurement: run alone, in release"]
+fn measure_resim_costs_on_the_ball_pit() {
+    fn stats(v: &mut [f64]) -> String {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        format!("mean {mean:.3} p50 {:.3} p95 {:.3} max {:.3} ms (n {})", at(0.5), at(0.95), at(1.0), v.len())
+    }
+    let sizes = std::env::var("PE_RESIM_BALLS").unwrap_or_else(|_| "200,500".into());
+    for n in sizes.split(',').map(|x| x.trim().parse::<usize>().expect("a ball count")) {
+        let keys = keys();
+        let session = Session {
+            seed: 11,
+            origin: Pos::ORIGIN,
+            preset: Preset::BallPit { balls: n },
+            line: LINE,
+            rate: pe_seams::SimRate::DEFAULT,
+            gravity: pe_world::GRAVITY,
+            agree: b"pe-agree's settings".to_vec(),
+            members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        };
+        let world = m1_session(&session, BlobStore::default()).expect("the pit");
+        let mut s = pushes(&world, 2400);
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        live.set_budget(Duration::from_secs(600));
+        live.advance(Frame(300), &mut s);
+        // (1) Ordinary frames and cut roots.
+        // A cut frame's step takes the cut's root (the live root, later reused by `root_at_cut`), so cut frames and
+        // ordinary frames are kept apart: the threshold's two terms.
+        let (mut steps, mut cut_steps, mut roots) = (Vec::new(), Vec::new(), Vec::new());
+        let mut voted = std::collections::VecDeque::new();
+        for f in 301..=900u64 {
+            let t = Instant::now();
+            live.advance(Frame(f), &mut s);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            if f.is_multiple_of(K) {
+                cut_steps.push(ms)
+            } else {
+                steps.push(ms)
+            }
+            if f.is_multiple_of(K) {
+                let cut = cut_at(&s, f / K, f);
+                let t = Instant::now();
+                let root = live.root_at_cut(&cut, &mut s).expect("a root");
+                roots.push(t.elapsed().as_secs_f64() * 1e3);
+                voted.push_back(FinalCut { cut, root, voters: vec![] });
+                if voted.len() > 20 {
+                    let fc = voted.pop_front().expect("one");
+                    assert_eq!(live.finalize(&fc, &mut s), Finalized::Agreed);
+                }
+            }
+        }
+        let hz = pe_seams::SimRate::DEFAULT.hz();
+        println!("MEASURED {n} balls at {hz} Hz: an ordinary live frame {}", stats(&mut steps));
+        println!("MEASURED {n} balls: a live cut frame (it takes the root) {}", stats(&mut cut_steps));
+        println!("MEASURED {n} balls: a cut's root asked after its frame (a lookup) {}", stats(&mut roots));
+        // (2) Inline rollbacks, D frames deep, three of each.
+        for d in [2u64, 5, 10, 30, 60, 120] {
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                s.changed = Some(Frame(900 - d));
+                let t = Instant::now();
+                let out = live.advance(Frame(900), &mut s);
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                assert!(out.rolled_back_to.is_some_and(|k| k.0 <= 900 - d), "{d}: {out:?}");
+            }
+            println!("MEASURED {n} balls: an inline rollback {d:>3} frames deep {}", stats(&mut times));
+        }
+        // (3) A copy of the present, built and stepped 300 frames off the live replica.
+        let t = Instant::now();
+        let mut copy = OffLoop::of_present(&live, None).expect("a copy");
+        let built = t.elapsed().as_secs_f64() * 1e3;
+        let start = copy.frame().0;
+        let t = Instant::now();
+        while copy.frame().0 < start + 300 {
+            let entries = s.entries_at(copy.frame()).unwrap_or_default();
+            for e in apply_order(entries.iter(), <PeWorld as WorldModel>::phase) {
+                copy.apply(e).expect("applied");
+            }
+            copy.end_frame().expect("stepped");
+        }
+        let replay = t.elapsed().as_secs_f64() * 1e3;
+        let per = replay / 300.0;
+        println!(
+            "MEASURED {n} balls: a copy built in {built:.1} ms; 300 frames replayed in {replay:.0} ms ({per:.3} ms a frame,              {:.1}x real time)",
+            (1000.0 / f64::from(hz)) / per
+        );
+        assert_eq!(live.faults(), 0);
+    }
+}
+
+/// The re-sim records (replica.md 4.4, R4; @ticket:primordial-engine/re-simulation-frame-budget-a-long-re-simulation-o):
+/// a late change 40 frames back, re-stepped on the driver's thread under a call budget of 8 frames, is one inline
+/// re-simulation from its keyframe. It yields each call it isn't back where it was, ends finished once it is, and the
+/// late change it came from is reported with how far behind the present it landed. A replay or import ending one early
+/// is `resim.rs`'s rows.
+#[test]
+fn an_inline_rollback_is_one_record_that_yields_each_call_until_it_is_back() {
+    let world = pit();
+    let mut s = pushes(&world, 600);
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    live.set_budget(Duration::from_secs(60));
+    live.advance(Frame(300), &mut s);
+    // What the run up to here left (the source's own first change report, if any) is drained first.
+    let before = live.resim_report();
+    assert!(before.running.is_empty(), "nothing under way at the present: {before:?}");
+    // 8 frames a call (60 Hz).
+    live.set_budget(Duration::from_millis(134));
+    s.changed = Some(Frame(260));
+    let (mut calls, mut late) = (0, Vec::new());
+    loop {
+        calls += 1;
+        let out = live.advance(Frame(300), &mut s);
+        if out.caught_up || calls > 20 {
+            break;
+        }
+        let r = live.resim_report();
+        late.extend(r.late.iter().map(|l| (l.frame, l.behind)));
+        assert!(r.ended.is_empty(), "under way, not ended: {r:?}");
+        assert_eq!(r.running.len(), 1, "{r:?}");
+        assert!(!r.running[0].on_thread);
+    }
+    assert!(calls > 1, "the rollback took more than one call");
+    let r = live.resim_report();
+    late.extend(r.late.iter().map(|l| (l.frame, l.behind)));
+    assert_eq!(late, vec![(Frame(260), 40)], "the late change, reported once: {r:?}");
+    assert_eq!(r.ended.len(), 1, "one re-simulation: {r:?}");
+    let e = &r.ended[0];
+    assert!(e.finished && !e.on_thread, "{e:?}");
+    assert!(e.from <= Frame(260) && e.frames == 300 - e.from.0, "from its keyframe back to 300: {e:?}");
+    assert_eq!(e.yields.len(), calls - 1, "a yield each call it wasn't back: {e:?}");
+    assert!(e.yields.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1), "{e:?}");
+    assert!(r.restore_ns.is_some() && r.step_ns.is_some(), "the predictor's means: {r:?}");
+    assert!(live.resim_report().ended.is_empty(), "a report drains");
+    assert_eq!(live.faults(), 0);
+}
+
+/// A change at or past the live frame is stepped anyway and rolls nothing back, so the re-sim records name no late
+/// change for it (@neon-reviewer: without the coalescer, every on-time input would show as late).
+#[test]
+fn a_change_at_the_live_frame_is_no_late_change() {
+    let world = pit();
+    let mut s = pushes(&world, 600);
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    live.set_budget(Duration::from_secs(60));
+    live.advance(Frame(300), &mut s);
+    live.resim_report();
+    s.changed = Some(Frame(300));
+    let out = live.advance(Frame(301), &mut s);
+    assert_eq!(out.rolled_back_to, None);
+    let r = live.resim_report();
+    assert!(r.late.is_empty() && r.ended.is_empty(), "{r:?}");
+}
+
 /// Piece 2's spacing measurement (run alone, release: `cargo test -p pe-replica --release --locked --test restore --
 /// --ignored --nocapture`). Kept cuts every 10 s over 60 s of the pushed pit: each one's transfer bytes and unshared
 /// world bytes, then a copy built at each kept cut and replayed one spacing, timed.

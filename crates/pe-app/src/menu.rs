@@ -203,6 +203,9 @@ pub mod id {
     /// Settings: the voice volume (`voice.volume`) down and up a step.
     pub const VOICE_DOWN: u32 = 14;
     pub const VOICE_UP: u32 = 15;
+    /// Settings: the re-sim debug display's parts, in `resimview::Part::ALL`'s order (crate::resimview), past the
+    /// sections and the mic.
+    pub const RESIM: u32 = 50;
     /// The spawn panel's (S4): one per template, in `spawn::Kind::ALL`'s order, then Clear.
     pub const SPAWN: u32 = 20;
     pub const CLEAR: u32 = 31;
@@ -327,6 +330,9 @@ fn button_name(b: u32) -> String {
         id::MARKERS => "Debug markers".into(),
         id::VOICE_DOWN => "Voices quieter".into(),
         id::VOICE_UP => "Voices louder".into(),
+        b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
+            crate::resimview::Part::ALL[(b - id::RESIM) as usize].name().into()
+        }
         b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
             format!("section {}", Section::ALL[(b - id::SECTION) as usize].name())
         }
@@ -547,6 +553,10 @@ impl Menu {
                     Button::new(id::GROUPS, groups_label()),
                     Button::new(id::MARKERS, markers_label()),
                 ]);
+                buttons.extend(crate::resimview::Part::ALL.iter().enumerate().map(|(i, p)| {
+                    let state = if crate::resimview::shown(*p) { "on" } else { "off" };
+                    Button::new(id::RESIM + i as u32, format!("{}: {state}", p.name()))
+                }));
                 lines.push("Settings will be here: comfort, controls, graphics".into());
                 PanelSpec { left: false, title: None, buttons, lines }
             }
@@ -778,6 +788,10 @@ impl Menu {
             id::LAG => Some(crate::lag::set_shown(!crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed))),
             id::GROUPS => Some(pe_render::groups::toggle()),
             id::MARKERS => Some(pe_render::markers::toggle()),
+            b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
+                let part = crate::resimview::Part::ALL[(b - id::RESIM) as usize];
+                Some(crate::resimview::set_shown(part, !crate::resimview::shown(part)))
+            }
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
                 self.message = None;

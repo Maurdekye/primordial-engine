@@ -855,6 +855,8 @@ pub struct Sim {
     lag: Option<crate::lag::LagSink>,
     /// The group-tint debug view's groups ([`Sim::with_groups`], pe_render::groups), read at each new view while on.
     groups: Option<(Arc<pe_render::groups::GroupSlot>, &'static AtomicBool)>,
+    /// The re-sim debug display's feed (crate::resimview), from the replica's `resim_report` each tick.
+    resim: Option<crate::resimview::ResimSink>,
     /// A line shown for a while when no own status is up: a player joined (the user's ruling).
     status_flash: Option<(String, Instant)>,
     /// How long it shows: [`STATUS_FLASH`], shorter in tests.
@@ -1341,6 +1343,7 @@ impl Sim {
             status: None,
             lag: None,
             groups: None,
+            resim: None,
             status_own: None,
             cant_catch_up: false,
             responding: Default::default(),
@@ -1796,6 +1799,25 @@ impl Sim {
     pub fn with_lag(mut self, readout: Arc<crate::lag::LagReadout>) -> Sim {
         self.lag = Some(crate::lag::LagSink::new(readout));
         self
+    }
+
+    /// Feed the re-sim debug display's board (crate::resimview) each tick.
+    pub fn with_resim(mut self, board: Arc<crate::resimview::ResimBoard>) -> Sim {
+        self.resim = Some(crate::resimview::ResimSink::new(board));
+        self
+    }
+
+    /// Each member's newest stamp received, within two seconds of `p` either way: the player drift graph's
+    /// (crate::resimview), read only while it is shown.
+    fn newest_stamps(&self, p: Frame) -> Vec<(MemberKey, u64)> {
+        let span = 2 * u64::from(self.clock.rate_hz());
+        let mut newest = std::collections::BTreeMap::new();
+        for f in p.0.saturating_sub(span)..=p.0 + span {
+            for e in self.agree.entries_at(Frame(f)).unwrap_or_default() {
+                newest.insert(e.entry.author, f);
+            }
+        }
+        newest.into_iter().collect()
     }
 
     /// The deliberate slowdown its replica waits by (`--slow-frame`, [`crate::slowframe::armed`]): the status line
@@ -3148,6 +3170,23 @@ impl Sim {
                 lead: self.stats.lead,
                 final_frame: self.agree.final_cut().map(|fc| fc.cut.at.frame.0),
             });
+        }
+        if self.resim.is_some() {
+            let report = self.replica.resim_report();
+            let drift = crate::resimview::shown(crate::resimview::Part::Drift);
+            let newest = if drift { self.newest_stamps(p) } else { Vec::new() };
+            let rt = crate::resimview::ResimTick {
+                now,
+                rate_hz: self.clock.rate_hz(),
+                tick_ns: tick,
+                shown: self.replica.view().frame.0,
+                report,
+                newest,
+                me: self.local_member(),
+            };
+            if let Some(sink) = &mut self.resim {
+                sink.tick(rt);
+            }
         }
         let pending = if traced.is_some() { self.agree.stats().pending_entries } else { 0 };
         if let (Some(t), Some(before)) = (self.trace.as_mut(), traced) {
@@ -6885,6 +6924,14 @@ pub(crate) mod tests {
         fn module_sources(&self) -> Vec<(pe_seams::Hash, u64)> {
             self.inner.module_sources()
         }
+        fn set_inline_budget(&mut self, budget: Option<std::time::Duration>) {
+            self.inner.set_inline_budget(budget)
+        }
+
+        fn resim_report(&mut self) -> pe_seams::ResimReport {
+            self.inner.resim_report()
+        }
+
         fn rerun_status(&self) -> pe_seams::RerunStatus {
             let Some((during, gap)) = &self.stalled else { return self.inner.rerun_status() };
             let f = self.inner.frame().0;
