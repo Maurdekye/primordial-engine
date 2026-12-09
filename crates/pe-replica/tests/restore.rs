@@ -2230,7 +2230,7 @@ fn a_gap_cut_whose_set_at_t1_differs_never_roots_from_t1_s_state() {
         .max_by_key(|x| x.entry.seq);
     if let Some(x) = before {
         short.heads.push(ChainHead { chain, author: x.entry.author, seq: x.entry.seq, entry: x.id() });
-        short.heads.sort_by(|a, b| a.chain.cmp(&b.chain));
+        short.heads.sort_by_key(|a| a.chain);
     }
     let theirs = oracle.root_at_cut(&short, &mut all).expect("the others' root at the short cut");
     let verdict = live.finalize(&FinalCut { cut: short, root: theirs, voters: vec![] }, &mut s);
