@@ -763,8 +763,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     T1, so a run of cuts costs about the gap once (@engine-architect's condition). A C2' vote whose snapshot `release`
     thinned is re-stepped once when its cut goes final, as C1's are (`finalize`), not sent to rung 2. Tests [V]: the
     same row (every cut from T1 to T2 `Agreed`),
-    `the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over` (a 152-frame gap, 19 cuts, 32 frames re-stepped; T1's state let go once the floor passes the later base, before
-    T2's cut; red, no prune in `release`: still held), `a_chain_of_three_swaps_roots_every_cut_from_t1_to_t3`,
+    `the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over` (a 152-frame gap, 19 cuts, 32 frames
+    re-stepped; T1's state let go once the floor passes the later base, before T2's cut; red, no prune in `release`:
+    still held), `a_chain_of_three_swaps_roots_every_cut_from_t1_to_t3`,
     `a_gap_cut_going_final_with_t1_s_cut_skipped_agrees` (red, no C2': `NotReady` x6),
     `a_gap_cut_whose_set_at_t1_differs_never_roots_from_t1_s_state` (a cut leaving out one chain's entry at frame 150,
     below T1 at 152: `NotReady`, the base declined; red, no base check: `Diverged`) and
