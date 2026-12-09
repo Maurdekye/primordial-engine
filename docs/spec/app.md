@@ -205,17 +205,30 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
 VR-to-VR run] The other player's hand poses reached each machine about a frame behind its present, while B had each
 replica four frames ahead of it. So 56 times a second a pose rolled the replica back 5-9 frames, and re-simulation ran at
 5.6 times real time on both machines. Agreement's change report is now held while every entry in the span to re-step
-is a pose that changes no grip (engaged flag) and no jump. Held changes are let go together, from the earliest frame
+is a pose that changes no grip (engaged flag), no jump and no walk's start or stop. Held changes are let go together, from the earliest frame
 held, at the last tick within 100 ms of host time from the first held one (the next tick is expected a tick's gap
 later; v0.1.1, @ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-hand-poses-o: the earlier window of three
 ticks, ~22 ms, left the 11-28 live test's host re-simulating 82 % of its stepping at ~36 rollbacks a second). So the
 other player's hand pushes land at most 100 ms later on this machine. Anything else rolls back at once, with whatever
-is held: an edit (this member's own included), a grab, release, throw, push or hand mode, a grip or jump edge, a pose
-with none before it within 8 frames, and this member's own close or open in the tick. Only re-simulation waits:
+is held: an edit (this member's own included), a grab, release, throw, push or hand mode, a grip or jump edge, a
+`Move` whose stick comes to rest or leaves it (a walk's start or stop), a pose with none before it within 8 frames, and this member's own close or open in the tick. Only re-simulation waits:
 frames stepped for the first time have every entry, and a vote or finalize re-steps the cut's exact entries from a
 keyframe wherever the live history differs, so batching changes no root and machines may batch differently. A held
 frame below the final cut's is let go at the cut's frame, where finalize rebased the live history, never below the
 replica's floor.
+While held, the late poses are previewed on the live state (pe-replica's `preview_late_poses` and
+`preview_late_moves`): a late `Hand` or `BodyHand` pose is written where stepping it at its stamp would have left its
+hand, and a late `Move`, before the advance's steps, as the body's row a step at its stamp would have left, which the
+ordinary mover then carries. So the other player's hands and body move on their newest inputs instead of coasting on
+the last stepped ones and snapping back at the release (@ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi,
+@ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b). From the preview's first frame no live
+root, keyframe or transfer is a cut's, as under the author's own predicted code (C4): a vote or finalize there
+re-steps. A preview can't take back the frames the body already walked between a move's stamp and its arrival, so a
+stop previewed would brake late and snap back at the release; hence a walk's start or stop rolls back at once. The
+mark is the stick's rest, not its size or direction, so no threshold decides it: a ramp releases once, at its first
+sample off rest, and steering never does [V, release, 1 ms frames: B's drawn body speed held against rolled back at
+once, walking and stopping 5.0 and 5.0 against 5.0 and 5.0 (13.0 after the stop before the preview); a curve 5.185
+against 5.044; room-scale 1.0 and sway 0.094, equal; at a sixth of the rollbacks].
 `PE_COALESCE_MS=<ms>` sets the window (0 turns it off; `PE_COALESCE_TICKS=1`, the friend kit's older switch, still
 turns it off); `SimStats::coalesce` counts what it did. The budget's keep-up floor covers the window: it takes the
 largest need of the calls whose present lies within the window's frames (rounded up, plus one) of the newest, each

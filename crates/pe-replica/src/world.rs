@@ -523,6 +523,12 @@ pub trait WorldModel: Send {
     fn preview_pose(&mut self, _stamp: Frame, _next: Frame, _entry: &SignedEntry) -> Option<ObjectId> {
         None
     }
+    /// A late `Move`'s preview (pe-world's `World::preview_move`): the body's row as a step of `entry` at its stamp
+    /// would have left it at the start of `next`, with the live line's last applied head kept. The body written, if
+    /// any. The default previews nothing.
+    fn preview_move(&mut self, _stamp: Frame, _next: Frame, _entry: &SignedEntry) -> Option<ObjectId> {
+        None
+    }
     /// Whether the live frame about to end is canonical: a rung-1 replay's below its cut, whose root there is the
     /// cut's entries' alone. No prediction activates in such a frame, though its entries are watched as in any live
     /// frame, so a prediction still starts and ends there (C4). Set before each live frame's end. The default never

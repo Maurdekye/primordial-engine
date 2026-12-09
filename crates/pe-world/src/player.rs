@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use pe_core::{Frame, MemberKey, ObjectId, Offset};
-use pe_seams::Reason;
+use pe_seams::{Outcome, Reason, SignedEntry};
 
 use crate::apply::Footprint;
 use crate::components::{Hand, Player};
@@ -257,6 +257,63 @@ impl World {
         }
         fp.hands.push(hand);
         Ok(())
+    }
+
+    /// A late `Move`'s preview (as [`World::preview_pose`] is a hand's; @ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b):
+    /// the body's row as a step that applied it at its stamp would have left it at the start of `next`, with the live
+    /// line's `prev_head` and `prev_heading` kept, so the next frame's room-scale step and turn are taken from what the
+    /// live line last applied, once (@fable-reviewer). A body's first `Move` takes them from its first sample, as its
+    /// step does, so its start is no room-scale step (@world-model's M1). The ordinary mover then carries the body.
+    /// `None` for a body whose row already has this stamp or a newer one, or a `Move` the step would refuse.
+    ///
+    /// What it can't reproduce: it writes the row, not the body's place. The mover carries the body on from its live
+    /// position, so the frames it walked between the stamp and `next` on the older input stay walked until a rollback
+    /// re-steps them (which is why pe-app's coalescer lets a walk's start or stop go at once). `moved` and
+    /// `prev_feet` stay the live line's, as they describe the live body, which the preview doesn't move; the next
+    /// frame's end takes them from its transform. Grounds are untouched: applying a `Move` writes none (they come from
+    /// the step's contacts, `write_grounds`).
+    pub fn preview_move(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> Option<ObjectId> {
+        if stamp >= next || entry.entry.class != pe_seams::Class::Input {
+            return None;
+        }
+        let Some(crate::Input::Move { body, .. }) = crate::Input::decode(&entry.entry.payload) else { return None };
+        let before = *self.store.get::<Player>(body)?;
+        if before.span > 0 && before.stamp >= stamp.0 {
+            return None;
+        }
+        let seq = self.input_seq;
+        let (outcome, _) = self.apply_input(stamp, entry);
+        self.input_seq = seq;
+        if !matches!(outcome, Outcome::Applied { .. }) {
+            return None;
+        }
+        // `move_input` keeps the live row's prev_* (`..old`), except for a body's first Move, whose first sample sets
+        // them.
+        let mut row = *self.store.get::<Player>(body)?;
+        // `end_frame_players` of each frame from the stamp to `next - 1` clears the one-shot jump, writes the pack's
+        // item for f + 1 while it lasts (a pack that has run out leaves the row at its last item), and leaves the stick
+        // at rest once the span has passed. `prev_*` stay the live line's.
+        let k = next.0 - stamp.0;
+        let items = self.inputs.moves.get(&body).map(|p| p.items.clone()).unwrap_or_default();
+        let last = k.min(items.len().saturating_sub(1) as u64) as usize;
+        for item in items.iter().take(last + 1).skip(1) {
+            row = Player {
+                prev_head: row.prev_head,
+                prev_heading: row.prev_heading,
+                ..with_sample(Player { jump: 0, ..row }, item)
+            };
+        }
+        if k > last as u64 {
+            row.jump = 0;
+        }
+        if k >= u64::from(row.span) {
+            row.stick = [0, 0];
+            if self.inputs.moves.contains_key(&body) {
+                Arc::make_mut(&mut self.inputs).moves.remove(&body);
+            }
+        }
+        let _ = self.store.insert(body, row);
+        Some(body)
     }
 
     /// A body pack's pose written as `end_frame_players` writes it: the transform, then the row's grip and engaged.

@@ -713,3 +713,87 @@ fn a_previewed_late_body_hand_pose_leaves_the_hand_as_stepping_it_would() {
         assert_eq!(row(&previewed), row(&stepped));
     }
 }
+
+/// A late `Move`'s preview (`World::preview_move`, pe-app's coalescer;
+/// @ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b) leaves the body's row as stepping it at
+/// its stamp would have at the start of `next`, at every `next` inside the pack's span and past it (the stick at rest),
+/// but for what the step used last frame: the live line's, so the next step's room-scale move and turn are the whole
+/// way from what it last applied, taken once. A row already at the stamp or newer isn't previewed again.
+#[test]
+fn a_previewed_late_move_leaves_the_body_s_row_as_stepping_it_at_its_stamp_would() {
+    let keys = keys();
+    let walk = |b: ObjectId| Input::Move { body: b, samples: vec![sample([0, 127], 0, [0.0, 1.6, 0.0])], hold: 9 };
+    let late = |b: ObjectId| Input::Move {
+        body: b,
+        samples: vec![
+            MoveSample { heading: 300, ..sample([0, 0], 0, [0.2, 1.6, 0.0]) },
+            MoveSample { heading: 400, ..sample([40, 0], 0, [0.3, 1.6, 0.0]) },
+        ],
+        hold: 2,
+    };
+    for next in 4..=9u64 {
+        let (mut stepped, mut previewed) = (plane(), plane());
+        let body = stepped.body_of(keys.key(1)).unwrap();
+        let mut b = EntryBuilder::new(&keys, 1);
+        let first: SignedEntry = b.next(Class::Input, Frame(1), Bytes::from(walk(body).encode()));
+        let e: SignedEntry = b.next(Class::Input, Frame(3), Bytes::from(late(body).encode()));
+        for w in [&mut stepped, &mut previewed] {
+            assert!(applied(&w.apply_input(Frame(1), &first).0));
+            w.end_frame(Frame(1));
+            w.end_frame(Frame(2));
+        }
+        assert!(applied(&stepped.apply_input(Frame(3), &e).0));
+        for f in 3..next {
+            stepped.end_frame(Frame(f));
+            previewed.end_frame(Frame(f));
+        }
+        let live = player(&previewed, body);
+        assert_eq!(previewed.preview_move(Frame(3), Frame(next), &e), Some(body), "next {next}");
+        let (want, got) = (player(&stepped, body), player(&previewed, body));
+        assert_eq!(
+            Player { prev_head: live.prev_head, prev_heading: live.prev_heading, ..want },
+            got,
+            "next {next}: the row as stepping put it, but the live line's last applied head and heading"
+        );
+        assert_eq!(got.stick, if next - 3 >= u64::from(got.span) { [0, 0] } else { want.stick }, "next {next}");
+        assert_eq!(previewed.preview_move(Frame(3), Frame(next), &e), None, "next {next}: already at its stamp");
+    }
+}
+
+/// A body's first `Move`, previewed late (@world-model's M1): its first sample sets what the step used last frame, as
+/// stepping it at its stamp does, so the preview takes no room-scale step from the rig origin. The head's move from
+/// there is the stepped line's own, items[last] - samples[0].
+#[test]
+fn a_previewed_late_first_move_takes_no_room_scale_step_from_the_rig_origin() {
+    let keys = keys();
+    let first = |b: ObjectId| Input::Move {
+        body: b,
+        samples: vec![
+            MoveSample { heading: 300, ..sample([0, 0], 0, [0.3, 1.6, -0.2]) },
+            MoveSample { heading: 400, ..sample([0, 0], 0, [0.35, 1.6, -0.2]) },
+        ],
+        hold: 2,
+    };
+    for next in 4..=7u64 {
+        let (mut stepped, mut previewed) = (plane(), plane());
+        let body = stepped.body_of(keys.key(1)).unwrap();
+        let mut b = EntryBuilder::new(&keys, 1);
+        let e: SignedEntry = b.next(Class::Input, Frame(3), Bytes::from(first(body).encode()));
+        for w in [&mut stepped, &mut previewed] {
+            for f in 1..3 {
+                w.end_frame(Frame(f));
+            }
+        }
+        assert!(applied(&stepped.apply_input(Frame(3), &e).0));
+        for f in 3..next {
+            stepped.end_frame(Frame(f));
+            previewed.end_frame(Frame(f));
+        }
+        assert_eq!(previewed.preview_move(Frame(3), Frame(next), &e), Some(body), "next {next}");
+        let (want, got) = (player(&stepped, body), player(&previewed, body));
+        assert_eq!((got.prev_head, got.prev_heading), ([0.3, 1.6, -0.2], 300), "next {next}: the first sample's");
+        assert_eq!(Player { prev_head: got.prev_head, prev_heading: got.prev_heading, ..want }, got, "next {next}");
+        let delta = |p: &Player| [p.head_pos[0] - p.prev_head[0], p.head_pos[2] - p.prev_head[2]];
+        assert_eq!(delta(&got), [0.35f32 - 0.3, 0.0], "next {next}: the head's move since the first sample, once");
+    }
+}

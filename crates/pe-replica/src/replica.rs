@@ -7132,6 +7132,31 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && self.rerun_floor.is_none()
     }
 
+    /// The late `Move`s pe-app's coalescer holds back from `held`, previewed on the live state before an advance's steps
+    /// ([`WorldModel::preview_move`]): each one the live history didn't step is written as its step at its stamp would
+    /// have left its body's row, in apply order, and the ordinary mover carries the body from there. The same mark as
+    /// [`Self::preview_late_poses`] (@ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b).
+    fn preview_late_moves(&mut self, held: Frame, source: &dyn EntrySource) {
+        let next = self.frame;
+        let from = held.max(self.floor_frame());
+        let mut wrote = false;
+        for f in from.0..next.0 {
+            let f = Frame(f);
+            let Some(all) = source.entries_at(f) else { continue };
+            let stepped = self.stepped.get(&f);
+            for e in apply_order(all, W::phase) {
+                if stepped.is_some_and(|ids| ids.contains(&e.id())) {
+                    continue;
+                }
+                wrote |= self.world.preview_move(f, next, e).is_some();
+            }
+        }
+        if wrote {
+            self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
+            self.previewed += 1;
+        }
+    }
+
     /// The late poses pe-app's coalescer holds back from `held` (coalesce.rs, [`EntrySource::held_from`]), previewed on
     /// the live state: each `Hand` or `BodyHand` entry at a frame from `held` below the next one that the live history
     /// did not step is written as stepping it at its stamp would have left its hand ([`WorldModel::preview_pose`]), in
@@ -8253,6 +8278,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         let over = self.excused_lapsed.len().saturating_sub(8);
         self.excused_lapsed.drain(..over);
         self.replay_late_modules(&mut out);
+        // A late `Move` the coalescer holds back is previewed before the live line steps on, so the body takes it in
+        // this advance's steps, as a release would (@fable-reviewer's order finding); hands are previewed after.
+        if let Some(held) = source.held_from()
+            && self.replay.is_none()
+            && self.rerun_quiet()
+        {
+            self.preview_late_moves(held, &*source);
+        }
         self.run(present, &*source, &mut budget, &mut out);
         // The local member's prediction of its own code commit ended (logic.md 6.2a's option (i)): step again from its
         // commit frame under the rule, in this advance (`WorldModel::take_replay_from`). The preview's keyframes, live
