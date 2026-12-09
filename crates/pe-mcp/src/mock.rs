@@ -152,6 +152,7 @@ impl WorldApi for MockWorld {
                 role: "Admin".into(),
                 here: true,
                 not_responding_s: None,
+                sync: None,
             }],
             frame: self.frame(),
             final_frame: self.frame() - 8,
@@ -172,6 +173,7 @@ impl WorldApi for MockWorld {
             },
             held: vec![],
             scripts_not_running: vec![],
+            pairs: vec![],
         }
     }
 

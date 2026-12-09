@@ -844,6 +844,13 @@ pub struct Sim {
     status_others: Option<String>,
     /// The not-responding list pe-api last got (S6 v1.16).
     quiet_published: Vec<(MemberKey, u32)>,
+    /// Pairs out of sync by frame signatures ([`crate::desync`], M2 F2), the status line's part about them, after
+    /// the others-not-responding part, and when the pairs are next read (once a second).
+    desync: crate::desync::Desync,
+    status_desync: Option<String>,
+    desync_due: Option<Instant>,
+    /// The pairs pe-api last got (S6 v1.18).
+    pairs_published: Vec<pe_seams::PairView>,
     /// The lag readout's figures ([`Sim::with_lag`], [`crate::lag`]), sampled at each tick's end.
     lag: Option<crate::lag::LagSink>,
     /// The group-tint debug view's groups ([`Sim::with_groups`], pe_render::groups), read at each new view while on.
@@ -1330,6 +1337,10 @@ impl Sim {
             responding: Default::default(),
             status_others: None,
             quiet_published: Vec::new(),
+            desync: Default::default(),
+            status_desync: None,
+            desync_due: None,
+            pairs_published: Vec::new(),
             status_flash: None,
             status_flash_for: STATUS_FLASH,
             hand_feel: None,
@@ -1891,6 +1902,8 @@ impl Sim {
             .or_else(|| self.hand_feel.as_ref().and_then(|f| f.status()));
         // Others not responding (crate::responding), after this machine's own state.
         let line = crate::responding::compose(line, self.status_others.as_deref());
+        // Pairs out of sync (crate::desync), after them.
+        let line = crate::responding::compose(line, self.status_desync.as_deref());
         // A late action this machine can't re-run stays on the line for as long as it lasts (check_lost).
         let line = match (self.lost_shown, line) {
             (true, Some(line)) => Some(format!("{LOST_STATUS} · {line}")),
@@ -2021,6 +2034,52 @@ impl Sim {
         }
         if said.status != self.status_others {
             self.status_others = said.status;
+            self.show_status();
+        }
+    }
+
+    /// Pairs out of sync by frame signatures (crate::desync; M2 F2): every tick the signature events are drained (so
+    /// pe-agree's bound is never reached between readings), and once a second the pair states are read into the
+    /// status line, the console, the notices, the lag readout's rows and pe-api's session (S6 v1.18). Admin is this
+    /// machine's member's role in the agreed world (C2), as `access` reads it.
+    fn watch_desync(&mut self, p: Frame) {
+        let events = self.agree.sig_events();
+        self.desync.note_events(&events);
+        let now = Instant::now();
+        if self.desync_due.is_some_and(|due| now < due) {
+            return;
+        }
+        self.desync_due = Some(now + Duration::from_secs(1));
+        let me = self.local_member();
+        let admin = me.is_some_and(|m| {
+            crate::api::agreed_of(&*self.replica)
+                .is_some_and(|s| s.members().any(|(k, perms)| k == m && perms & pe_world::perm::ADMIN != 0))
+        });
+        let pairs = self.agree.pair_states();
+        let reading = crate::desync::Reading {
+            pairs: &pairs,
+            events_dropped: self.agree.sig_events_dropped(),
+            me,
+            admin,
+            present: p,
+            rate_hz: self.clock.rate_hz(),
+        };
+        let said = self.desync.observe(&reading);
+        for line in &said.console {
+            crate::out!("{line}");
+        }
+        self.notices.extend(said.notices);
+        if let Some(lag) = &self.lag {
+            lag.set_rows(said.rows);
+        }
+        if pairs != self.pairs_published {
+            if let Some(api) = &self.api {
+                api.ports.shared.pairs(pairs.clone());
+            }
+            self.pairs_published = pairs;
+        }
+        if said.status != self.status_desync {
+            self.status_desync = said.status;
             self.show_status();
         }
     }
@@ -2868,6 +2927,7 @@ impl Sim {
         if !self.importing() {
             self.watch_lag(p, now);
             self.watch_responding();
+            self.watch_desync(p);
         }
         // `PE_CUT_LOG` (crate::cutlog): each finalize result with the root its cut is final with: the final cut the
         // driver passed (`final_cut()`, or an older one whose root the replica still worked on, C). The poll flushes
@@ -7677,6 +7737,10 @@ pub(crate) mod tests {
         radius_last: Option<f32>,
         /// Every notice it printed.
         notices: Vec<String>,
+        /// Its frame-signature pairs at the end (pe-agree's `pair_states`), and the status line's part about pairs
+        /// out of sync ([`crate::desync`], M2 F2).
+        pairs: Vec<pe_seams::PairView>,
+        status_desync: Option<String>,
         /// Each bundle it wrote: its rung and its `build` line.
         bundles: Vec<(u8, String)>,
         /// The first root split's cut, and this member's own votes there (S3's `Voted`, in order: its live vote, then
@@ -7849,6 +7913,7 @@ pub(crate) mod tests {
             .map(|(i, (s, slot, notices, radius_max, events, cut_log))| {
                 let view = slot.newest().expect("published");
                 let (stats, health) = (s.stats().clone(), s.health());
+                let (pairs, status_desync) = (s.agree.pair_states(), s.status_desync.clone());
                 let cured = s.diverge_counters().map_or([0; 5], |c| c.cured_by_rung);
                 let episodes = s.diverge_counters().map_or(0, |c| c.root_splits);
                 let diverge = s.diverge_counters().cloned().unwrap_or_default();
@@ -7912,6 +7977,8 @@ pub(crate) mod tests {
                     radius_max,
                     radius_last: fault.ball().and_then(|b| ball_radius(&view, b)),
                     notices,
+                    pairs,
+                    status_desync,
                     bundles,
                     split,
                     split_votes,
@@ -8326,6 +8393,116 @@ pub(crate) mod tests {
             matches!(verdict, crate::replay::Verdict::Equal { cuts: n, last, .. } if n == cuts && last.0 >= settled + 60),
             "{verdict:?}"
         );
+    }
+
+    /// M2 F2 (crate::desync), no false alarm: the fault doubles a ball on member 1 at frame 121, and pe-diverge
+    /// repairs it (cut 126) long before the first signature frame (240), whose frames are signed only once settled.
+    /// So the members' signatures match throughout: neither machine is told it is out of sync, both compare their
+    /// pair as in step at the end, and no status line names it. (While the vote and its repair stand, a desync that
+    /// signatures see is one the repair left; the display's own rules are desync.rs's tests.)
+    #[test]
+    fn a_repaired_fault_is_never_shown_as_out_of_sync() {
+        let fault = crate::fault::Fault::new(Frame(121));
+        let (sides, _) = fault_run_with(&fault, None, FaultCase::default());
+        for (i, s) in sides.iter().enumerate() {
+            assert_eq!(s.episodes, 1, "member {i}: the fault split once and was repaired");
+            assert!(s.stats.sig_signed >= 4, "member {i} signed {}", s.stats.sig_signed);
+            let sync: Vec<&String> = s.notices.iter().filter(|n| n.contains("sync")).collect();
+            assert!(sync.is_empty(), "member {i}: {sync:?}");
+            assert_eq!(s.status_desync, None, "member {i}");
+            let (a, b) = (s.me.min(sides[1 - i].me), s.me.max(sides[1 - i].me));
+            let pair = s.pairs.iter().find(|p| (p.a, p.b) == (a, b)).map(|p| p.state);
+            assert!(matches!(pair, Some(pe_seams::PairState::InStep { .. })), "member {i}: {:?}", s.pairs);
+        }
+    }
+
+    /// M2 F2 end to end (@fable-reviewer's r1, the end-to-end row): three members, and member 2 runs the fault with no
+    /// pe-diverge, so its split stays open and its state stays different. Members 0 and 1 keep cuts final by quorum.
+    /// From the first signature frame after the fault, every machine compares member 2's signatures with the others'
+    /// and finds the roots differ: members 0 and 1 are told member 2 is out of sync, member 2 that it is out of sync
+    /// with both, and the pair 0-1 stays in step. The watch reads once a wall-clock second, so the run ends with one
+    /// more reading on each machine.
+    #[test]
+    fn a_member_left_diverged_is_shown_out_of_sync_on_every_machine() {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::test_util::TestKeys;
+        const FRAMES: u64 = 600;
+        let fault = crate::fault::Fault::new(Frame(121));
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(11, 3);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let at = [[-0.5, 1.0, -0.4], [0.5, 1.1, -0.3], [0.0, 1.0, 0.4]];
+        let mut sims = Vec::new();
+        for (i, feed) in at.iter().enumerate() {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = NodeConfig::new(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let mine = (i == 2).then(|| fault.clone());
+            let replica =
+                crate::world::ball_pit_replica_with(world, &members, me, RATE, clock.clone(), runner(), mine.clone())
+                    .expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let mut sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot, Budget::new(RATE))
+                .with_local(me, keys.nonce(i, 0), Arc::new(StillHands(*feed)))
+                .with_transport(Box::new(Port::new(me, hub.clone())), None);
+            if let Some(f) = mine {
+                sim = sim.with_fault(f);
+            }
+            sims.push((sim, Vec::<String>::new()));
+        }
+        for f in 1..=FRAMES {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (s, notices) in &mut sims {
+                s.tick(now).expect("ticked");
+                notices.extend(s.take_notices());
+            }
+        }
+        for (s, notices) in &mut sims {
+            s.desync_due = None;
+            s.watch_desync(Frame(FRAMES));
+            notices.extend(s.take_notices());
+        }
+        let bad = keys.key(2);
+        let key = |x: MemberKey, y: MemberKey| (x.min(y), x.max(y));
+        let state = |s: &Sim, k: (MemberKey, MemberKey)| s.agree.pair_states().into_iter().find(|p| (p.a, p.b) == k);
+        for (i, (s, notices)) in sims.iter().enumerate() {
+            let sync: Vec<String> = notices.iter().filter(|n| n.contains("sync")).cloned().collect();
+            println!(
+                "member {i}: notices {sync:?}; status {:?}; pairs {:?}; signed {}",
+                s.status_desync,
+                s.agree.pair_states(),
+                s.stats().sig_signed
+            );
+        }
+        for (i, (s, notices)) in sims.iter().enumerate() {
+            let me = keys.key(i);
+            let told: Vec<String> =
+                (notices.iter()).filter(|n| n.to_lowercase().contains("out of sync")).cloned().collect();
+            if i == 2 {
+                assert!(told.iter().any(|n| n.starts_with("Out of sync with ")), "member 2: {told:?}");
+                let pairs = [key(bad, keys.key(0)), key(bad, keys.key(1))];
+                for k in pairs {
+                    let st = state(s, k).map(|p| p.state);
+                    assert!(matches!(st, Some(pe_seams::PairState::Desynced { .. })), "member 2, pair {k:?}: {st:?}");
+                }
+            } else {
+                let name = crate::leave::player(bad);
+                assert!(told.iter().any(|n| n.to_lowercase().contains(&name)), "member {i}: {told:?}");
+                let st = state(s, key(me, bad)).map(|p| p.state);
+                assert!(matches!(st, Some(pe_seams::PairState::Desynced { .. })), "member {i}: {st:?}");
+                let healthy = state(s, key(keys.key(0), keys.key(1))).map(|p| p.state);
+                assert!(
+                    matches!(healthy, Some(pe_seams::PairState::InStep { .. })),
+                    "member {i}, pair 0-1: {healthy:?}"
+                );
+            }
+            assert!(s.status_desync.as_deref().is_some_and(|l| l.to_lowercase().contains("out of sync")), "member {i}");
+        }
     }
 
     /// @item:primordial-engine/at-n-2-a-root-split-s-first-rung-2-repair-fails-t's acceptance (@coordinator-opus): over a link 50 ms late each way, member 1's rung 2 outlasts several cut intervals, so agreement

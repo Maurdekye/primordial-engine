@@ -195,7 +195,10 @@ impl FpsUi {
                 if self.lag_shown.load(Ordering::Relaxed)
                     && let Some(f) = self.lag.get()
                 {
-                    for (text, tone) in f.lines_at(input.now) {
+                    let stale = input.now.secs_since(f.at) > crate::lag::STALE_AFTER_S;
+                    // The pairs' rows (crate::desync) follow fresh figures only: a stalled simulation's are old too.
+                    let rows = if stale { Vec::new() } else { self.lag.rows() };
+                    for (text, tone) in f.lines_at(input.now).into_iter().chain(rows) {
                         lines.push(text);
                         tones.push(tone);
                     }

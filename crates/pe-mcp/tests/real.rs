@@ -70,6 +70,7 @@ impl WorldSource for Src {
             scripts_not_running: vec![],
             joining: false,
             not_responding: Vec::new(),
+            pairs: Vec::new(),
         }
     }
 }

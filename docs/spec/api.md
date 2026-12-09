@@ -324,6 +324,15 @@ with `not_ready`.
 - `session`'s `members` give each linked member this machine hasn't heard acting past the bound
   `not_responding_s`: the seconds since (S6 v1.16; app.md 4, "A member that isn't responding"; agreement.md 8). It is
   this machine's judgement alone, and left out while the member is heard.
+- **Frame signatures** (S6 v1.18; M2 F2; app.md 4, "Pairs out of sync"): `session`'s `members` give `sync`, how the
+  caller's member and that member stand by the frame signatures this machine compared: `state` (`in_step`,
+  `catching_up` or `desynced`), `since_frame` (desynced: where the roots first differed) and `last_in_step_frame`
+  (left out when they never matched). It is left out for the caller itself and while nothing is compared. An admin's
+  `session` also lists `pairs`, every pair this machine compares (`a`, `b`, the lower key first, and `sync`); left
+  out when empty, and for anyone else. "Admin" is the caller's role as `me.role` says it (the latest state), while
+  the app's status line uses the agreed world (app.md 4), so a predicted grant can show `pairs` a moment before the
+  status line. Like `not_responding_s`, it is this machine's judgement alone: another machine
+  may see a pair differently for a while.
 - `session` lists `scripts_not_running`: each script this machine can't run, with `script` (`"a:…"`), `object`
   (for a bind that fails on one object; left out when the script can't run at all), `since_frame` (the frame it
   stopped running from, or never ran from, here) and `why` (its module isn't held on this machine, or it won't
@@ -1361,6 +1370,10 @@ advice):
   - **S6 v1.17** (the commit's order preview, @logic-eng; reviewer @api-eng): `DiagnosticKind::Order`,
     `Outcome.diagnostics` (left out when empty), `CodeCheck.target: Option<String>` (7). `target` has no doc
     description, since the tool list is at its budget.
+  - **S6 v1.18** (M2 F2, frame signatures shown, @harness-eng; reviewers @api-eng, @fable-reviewer):
+    `MemberInfo.sync: Option<SyncInfo>`, `SessionInfo.pairs: Vec<PairInfo>` (admins only), both left out when
+    empty; `SyncInfo { state: SyncState, since_frame, last_in_step_frame }`; `SessionFacts.pairs` from pe-agree's
+    `pair_states` (5.1).
 
 ## 12. Open points, and whose they are
 

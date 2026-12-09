@@ -344,6 +344,61 @@ pub struct MemberInfo {
     /// while it is heard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_responding_s: Option<u32>,
+    /// (S6 v1.18; api.md 5.1.) How the caller's member and this one stand by their frame signatures, as this machine
+    /// compared them. Left out for the caller's own member and while nothing is compared yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncInfo>,
+}
+
+/// (S6 v1.18; api.md 5.1; M2 F2.) Two members' frame signatures, as this machine compared them: `in_step` (a digest
+/// matched with equal roots), `catching_up` (none matched for a few signature periods: one lacks actions, not a
+/// fault) or `desynced` (a digest matched and the roots differed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    InStep,
+    CatchingUp,
+    Desynced,
+}
+
+/// (S6 v1.18.) A pair's state, with its frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SyncInfo {
+    pub state: SyncState,
+    /// `desynced`: the frame where the roots first differed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_frame: Option<Frame>,
+    /// The newest frame they matched at with equal roots; left out when they never have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_in_step_frame: Option<Frame>,
+}
+
+impl SyncInfo {
+    /// pe-agree's pair state (S3 v1.26) as S6 says it; `None` while nothing is compared.
+    pub fn of(state: crate::PairState) -> Option<SyncInfo> {
+        use crate::PairState as P;
+        let f = |x: Option<crate::Frame>| x.map(|x| x.0);
+        Some(match state {
+            P::Unknown => return None,
+            P::InStep { at } => {
+                SyncInfo { state: SyncState::InStep, since_frame: None, last_in_step_frame: Some(at.0) }
+            }
+            P::CatchingUp { last_in_step } => {
+                SyncInfo { state: SyncState::CatchingUp, since_frame: None, last_in_step_frame: f(last_in_step) }
+            }
+            P::Desynced { since, last_in_step, .. } => {
+                SyncInfo { state: SyncState::Desynced, since_frame: Some(since.0), last_in_step_frame: f(last_in_step) }
+            }
+        })
+    }
+}
+
+/// (S6 v1.18.) Two members, the lower key first, and how they stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PairInfo {
+    pub a: MemberId,
+    pub b: MemberId,
+    pub sync: SyncInfo,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -369,6 +424,9 @@ pub struct SessionInfo {
     /// empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts_not_running: Vec<ScriptNotRunning>,
+    /// (S6 v1.18; api.md 5.1.) Admins only: every pair this machine compares by frame signatures. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<PairInfo>,
 }
 
 /// A script this machine doesn't run (api.md 5.1; S6 v1.9, coordinator): its module isn't held here,

@@ -149,6 +149,9 @@ struct Inner {
     /// Members linked here that this machine hasn't heard acting past the bound, with the seconds since (the
     /// simulation's `crate::responding`; S6 v1.16).
     not_responding: Vec<(MemberKey, u32)>,
+    /// Every pair this machine compares by frame signatures, the lower key first (the simulation's
+    /// `crate::desync`; S6 v1.18, M2 F2).
+    pairs: Vec<pe_seams::PairView>,
     /// The scripts this machine's runner doesn't run, or that faulted, as the simulation thread last found them
     /// (`crate::scripts::ScriptWatch::not_running`).
     runner_not_running: Vec<(AssetId, Frame, String)>,
@@ -176,6 +179,7 @@ impl ApiShared {
             joining: false,
             scripts_not_running: Vec::new(),
             not_responding: Vec::new(),
+            pairs: Vec::new(),
             runner_not_running: Vec::new(),
             order: Arc::default(),
         };
@@ -250,6 +254,11 @@ impl ApiShared {
     /// Who isn't responding here, from the simulation thread (crate::responding).
     pub fn not_responding(&self, list: Vec<(MemberKey, u32)>) {
         self.lock().not_responding = list;
+    }
+
+    /// The pairs this machine compares by frame signatures, from the simulation thread (crate::desync; M2 F2).
+    pub fn pairs(&self, list: Vec<pe_seams::PairView>) {
+        self.lock().pairs = list;
     }
 
     pub fn scripts_not_running(&self, list: Vec<(AssetId, Frame, String)>) {
@@ -408,6 +417,7 @@ impl WorldSource for ApiWorld {
             agents_move_user: false,
             joining: g.joining,
             not_responding: g.not_responding.iter().map(|(k, s)| (MemberId::from(*k), *s)).collect(),
+            pairs: g.pairs.clone(),
             // The attester's (not built here) first, then the runner's for any other script.
             scripts_not_running: (g.scripts_not_running.iter())
                 .chain(

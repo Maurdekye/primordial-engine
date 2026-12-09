@@ -112,6 +112,9 @@ pub struct SessionFacts {
     /// (S6 v1.16.) Members linked here that this machine hasn't heard acting past the bound, with the seconds since
     /// (pe-app's `responding`; app.md 4, "A member that isn't responding"). `MemberInfo::not_responding_s`.
     pub not_responding: Vec<(MemberId, u32)>,
+    /// (S6 v1.18; M2 F2.) Every pair this machine compares by frame signatures (pe-agree's `pair_states`), the lower
+    /// key first: `MemberInfo::sync` for the caller's pairs, and `SessionInfo::pairs` for an admin.
+    pub pairs: Vec<pe_seams::PairView>,
 }
 
 /// A script this machine can't run, as pe-app knows it (S6 v1.9's `ScriptNotRunning`).
@@ -1222,12 +1225,21 @@ impl<S: WorldSource + 'static> Api<S> {
     /// whose admission hasn't stepped yet, as a watcher (@chunks-reviewer's Low on 930cd094); `kept` is whether an
     /// admin is here.
     pub fn session(&self, c: &Caller) -> pe_seams::world_api::SessionInfo {
-        use pe_seams::world_api::{Limits, Me, MemberInfo, SessionInfo, WorldBrief};
+        use pe_seams::world_api::{Limits, Me, MemberInfo, PairInfo, SessionInfo, SyncInfo, WorldBrief};
         let facts = self.src.session();
         let snap = self.src.latest();
         let role = |m: MemberId| role_of(snap.perms(m.into()).unwrap_or(0));
         let name = |m: MemberId| self.src.member_name(m).unwrap_or_default();
         let quiet = |m: MemberId| facts.not_responding.iter().find(|(k, _)| *k == m).map(|(_, s)| *s);
+        // The caller's pair with `m` (S6 v1.18): none for the caller itself, or while nothing is compared.
+        let sync = |m: MemberId| {
+            (facts.pairs.iter())
+                .find(|p| {
+                    let (a, b) = (MemberId::from(p.a), MemberId::from(p.b));
+                    m != c.member && ((a, b) == (c.member, m) || (a, b) == (m, c.member))
+                })
+                .and_then(|p| SyncInfo::of(p.state))
+        };
         let mut members: Vec<MemberInfo> = snap
             .members()
             .map(|(k, p)| {
@@ -1238,6 +1250,7 @@ impl<S: WorldSource + 'static> Api<S> {
                     role: role_of(p).0.into(),
                     here: facts.here.contains(&m),
                     not_responding_s: quiet(m),
+                    sync: sync(m),
                 }
             })
             .collect();
@@ -1250,6 +1263,7 @@ impl<S: WorldSource + 'static> Api<S> {
                     role: role_of(0).0.into(),
                     here: true,
                     not_responding_s,
+                    sync: sync(*m),
                 });
             }
         }
@@ -1302,6 +1316,14 @@ impl<S: WorldSource + 'static> Api<S> {
                     why: n.why.clone(),
                 })
                 .collect(),
+            // Admins see every pair (M2 F2, the coordinator's C1); others only their own, on `members`.
+            pairs: if r == "admin" {
+                (facts.pairs.iter())
+                    .filter_map(|p| SyncInfo::of(p.state).map(|s| PairInfo { a: p.a.into(), b: p.b.into(), sync: s }))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -1669,6 +1691,7 @@ mod tests {
                 scripts_not_running: NOT_RUNNING.with(|c| c.borrow().clone()),
                 joining: JOINING.with(|c| c.get()),
                 not_responding: Vec::new(),
+                pairs: PAIRS.with(|c| c.borrow().clone()),
             }
         }
     }
@@ -1688,6 +1711,8 @@ mod tests {
         static MOVE_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether a join the test's machine admitted is in flight.
         static JOINING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The pairs the test's machine compares by frame signatures (S6 v1.18).
+        static PAIRS: std::cell::RefCell<Vec<pe_seams::PairView>> = Default::default();
         /// The scripts the test's machine can't run.
         static NOT_RUNNING: std::cell::RefCell<Vec<NotRunning>> = Default::default();
     }
@@ -1765,6 +1790,55 @@ mod tests {
         // The user switched it on.
         MOVE_OK.with(|m| m.set(true));
         assert_eq!(code(&c, move_table, &dry).0, Status::Accepted);
+    }
+
+    #[test]
+    fn session_gives_the_caller_s_pairs_on_members_and_every_pair_to_an_admin() {
+        // S6 v1.18 (M2 F2; the coordinator's C1, C2): this machine's frame-signature comparisons.
+        use pe_seams::world_api::{SyncInfo, SyncState, WorldApi};
+        use pe_seams::{PairState, PairView};
+        let a = api();
+        let alice = caller(&[Scope::Read]);
+        let w: &dyn WorldApi = &a;
+        // Nothing compared: the fields are left out.
+        let s = w.session(&alice);
+        assert!(s.members.iter().all(|m| m.sync.is_none()) && s.pairs.is_empty());
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("pairs").is_none() && v["members"][1].get("sync").is_none(), "{v}");
+        let desynced = PairState::Desynced {
+            since: pe_core::Frame(240),
+            roots: [Hash([8; 32]), Hash([9; 32])],
+            last_in_step: Some(pe_core::Frame(120)),
+        };
+        PAIRS.with(|p| {
+            *p.borrow_mut() = vec![
+                PairView { a: ALICE, b: BOB, state: desynced },
+                PairView { a: BOB, b: CAROL, state: PairState::InStep { at: pe_core::Frame(240) } },
+                PairView { a: ALICE, b: CAROL, state: PairState::Unknown },
+            ]
+        });
+        let s = w.session(&alice);
+        let sync = |s: &pe_seams::world_api::SessionInfo, m: MemberKey| {
+            s.members.iter().find(|i| i.member == m.into()).and_then(|i| i.sync)
+        };
+        let out = SyncInfo { state: SyncState::Desynced, since_frame: Some(240), last_in_step_frame: Some(120) };
+        assert_eq!(sync(&s, BOB), Some(out), "Alice's pair with Bob");
+        assert_eq!((sync(&s, ALICE), sync(&s, CAROL)), (None, None), "none for herself, none while unknown");
+        // Alice is an admin: every compared pair, the unknown one left out.
+        let pairs: Vec<(MemberId, MemberId, SyncState)> = s.pairs.iter().map(|p| (p.a, p.b, p.sync.state)).collect();
+        assert_eq!(
+            pairs,
+            vec![(ALICE.into(), BOB.into(), SyncState::Desynced), (BOB.into(), CAROL.into(), SyncState::InStep)]
+        );
+        assert_eq!(serde_json::to_value(&s).unwrap()["members"][1]["sync"]["state"], "desynced");
+        // Bob is a guest: his own pairs on members, no list.
+        let mut bob = alice.clone();
+        bob.member = BOB.into();
+        let s = w.session(&bob);
+        assert_eq!(sync(&s, ALICE), Some(out));
+        assert_eq!(sync(&s, CAROL).map(|i| i.state), Some(SyncState::InStep));
+        assert!(s.pairs.is_empty(), "{:?}", s.pairs);
+        PAIRS.with(|p| p.borrow_mut().clear());
     }
 
     #[test]

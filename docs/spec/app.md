@@ -1003,6 +1003,34 @@ with @fable-reviewer's refinements, and):
      simulation resumes after 2 s or more, the console and the notices say "This game was stuck for 14 s; catching
      up." A frozen frame loop or process shows nothing until it resumes; the stall watch logs it.
 
+   **Pairs out of sync** (M2 F2, crate::desync; @fable-reviewer's design note "frame signatures replace the vote",
+   4.1; the coordinator's rulings C1-C4): every member signs its state at each signature frame, and each machine
+   compares the signatures it holds, pair by pair (agreement.md, frame signatures). A pair is in step when a digest
+   matched with equal roots, catching up when none matched for a few signature periods (one of them lacks actions,
+   not a fault), and desynced when a digest matched and the roots differed, until a later frame matches with equal
+   roots. Every tick the simulation thread drains the signature events, and once a second it reads the pairs. Each
+   machine shows only what it compared itself, and two machines may see a pair differently for a while. Nothing is
+   refused or repaired here (that is F7, note 4.3).
+   - **Who sees a pair:** its two members, and every admin (C1), meaning a machine whose own member is an admin in
+     the agreed world (C2).
+   - The status line says "Out of sync with player 1a2b (40 s)" ("Out of sync with player 1a2b and player 3c4d",
+     giving the longest), and on an admin's machine "Player 3c4d and player 5e6f are out of sync (12 s)" for a pair
+     it isn't in, after the not-responding part and " · ". It follows the pairs live. Player text says "out of sync"
+     and never shows roots or frames (C4). Catching up stays off the line.
+   - **Grouped:** two or more pairs that share one member are one part and one notice: "Player 1a2b is out of sync
+     with you and 6 other players (12 s)", or "Out of sync with 7 players" on that member's own machine. Otherwise
+     this machine's own pairs are one part, and others' pairs are named up to two, then "2 more pairs out of sync".
+   - The console and the in-world notices say "Out of sync with player 1a2b: your worlds differ." when it starts and
+     "Back in sync with player 1a2b, after 40 s." once a later frame has matched and the pair has stayed in step for
+     two signature periods (240 frames). A pair that goes out again inside that hold is not told again, so a member
+     alternating a wrong and a corrected root can't flap the notices. A pair that goes away (a member left) comes
+     down without a line. The console adds a "desync:" line with the frames and the first bytes of both roots.
+   - A member that signed two roots for one frame and digest (note 2.3) gets a console line per reading, with a
+     count, and on admins' machines the notice "Player 1a2b signed two different worlds for one moment.", once per
+     member.
+   - The lag readout lists the pairs that aren't in step (4.1), and pe-api's session gives `sync` on each member
+     and, to an admin, every pair (api.md 5.1).
+
    M1 keeps no world past any quit (saves are M5), so a stranded member loses nothing a normal quit doesn't; "delayed,
    never lost" is about edits within a live session. In M1 these lines go to the console only, in
    both modes. A window or headset overlay, and a "stranded" health state in S5 for pe-render to show, come later.
@@ -1152,6 +1180,11 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   Figures older than 2 s mean the simulation thread stopped ticking: the readout shows "sim stalled N s !" in red
   instead. A session's figures come down when its simulation ends, so a session change shows no stall. The status
   line's "Behind by" is unchanged.
+
+  Under the figures, the pairs this machine compares by frame signatures that aren't in step (M2 F2, the
+  coordinator's C3; 4's "Pairs out of sync", with the same rule for who sees a pair): "1a1a/3c3c catching up, last in
+  step 2400" in yellow, "1a1a/3c3c desynced at 2520 (9f3a/07c1) !" in red, at most 6 one by one and then a count,
+  and then "N pairs in step" in green. Fresh figures only: a stalled simulation shows no rows.
 
 ### 4.1a My Domain, the home domain (M2; design domain-eng d1)
 

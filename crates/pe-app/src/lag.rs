@@ -190,9 +190,12 @@ impl LagSampler {
 }
 
 /// The figures, written by the simulation thread and read by the UI each frame, with the generation of the
-/// simulation that wrote them ([`LagSink`]).
+/// simulation that wrote them ([`LagSink`]), and the frame signatures' rows under them ([`crate::desync::rows`]).
 #[derive(Debug, Default)]
-pub struct LagReadout(Mutex<(u64, Option<LagFigures>)>);
+pub struct LagReadout(Mutex<(u64, Option<LagFigures>, Rows)>);
+
+/// The readout's rows under the figures: each line and its tone.
+pub type Rows = Vec<(String, Tone)>;
 
 impl LagReadout {
     pub fn set(&self, f: Option<LagFigures>) {
@@ -201,6 +204,11 @@ impl LagReadout {
 
     pub fn get(&self) -> Option<LagFigures> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    /// The pairs' rows (M2 F2, C3): shown under the figures while they are.
+    pub fn rows(&self) -> Rows {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).2.clone()
     }
 }
 
@@ -217,10 +225,18 @@ impl LagSink {
     pub fn new(readout: Arc<LagReadout>) -> LagSink {
         let generation = {
             let mut g = readout.0.lock().unwrap_or_else(|e| e.into_inner());
-            *g = (g.0 + 1, None);
+            *g = (g.0 + 1, None, Vec::new());
             g.0
         };
         LagSink { readout, generation, sampler: LagSampler::default() }
+    }
+
+    /// The pairs' rows ([`crate::desync`]), once a second.
+    pub fn set_rows(&self, rows: Rows) {
+        let mut g = self.readout.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 == self.generation {
+            g.2 = rows;
+        }
     }
 
     /// A tick ended ([`LagSampler::tick`]): its figures go up once a second.
@@ -239,6 +255,7 @@ impl Drop for LagSink {
         let mut g = self.readout.0.lock().unwrap_or_else(|e| e.into_inner());
         if g.0 == self.generation {
             g.1 = None;
+            g.2.clear();
         }
     }
 }
