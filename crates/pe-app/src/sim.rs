@@ -10154,8 +10154,9 @@ pub(crate) mod tests {
     /// The routing row's two members, A with every rollback routed to the job (a zero inline budget), B sweeping its
     /// hands 300 ms late, at `PE_MEASURE_BALLS` balls (default 200), paced at 60 Hz of wall time so a job's own thread
     /// gets the time a session gives it. Prints A's tick times (mean, 95th percentile, max) over the ticks a job ran
-    /// and over the others, the swaps and the frames routed. Run it on the tree before the fix (jobs stepped on the
-    /// simulation thread) and after (each on its own thread).
+    /// and over the others, the swaps and the frames routed. `PE_MEASURE_WIRING` picks A's re-run wiring: `threaded`
+    /// (the default, each job on a thread of its own as a build runs it) or `sim` (each job stepped on the simulation
+    /// thread, as v0.1.3 and v0.1.4 ran it), so one binary measures both sides, interleaved.
     #[test]
     #[ignore = "a timing measurement: run alone, release, normal priority"]
     fn measure_tick_time_while_re_runs_run() {
@@ -10165,6 +10166,7 @@ pub(crate) mod tests {
         use pe_seams::test_util::TestKeys;
         let balls: usize = std::env::var("PE_MEASURE_BALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
         let frames: u64 = std::env::var("PE_MEASURE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+        let threaded = std::env::var("PE_MEASURE_WIRING").as_deref() != Ok("sim");
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let still = clock.host_time_of(Frame(frames.saturating_sub(90)));
         let keys = TestKeys::new(11, 2);
@@ -10184,8 +10186,14 @@ pub(crate) mod tests {
             let config = NodeConfig::new(line, members.clone(), genesis);
             let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, balls);
-            let replica =
-                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let replica: Box<dyn Replica> = if i == 0 && threaded {
+                Box::new(
+                    crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner())
+                        .expect("a replica"),
+                )
+            } else {
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica")
+            };
             let slot = Arc::new(FrameSlot::new());
             let hands: Arc<dyn pe_seams::HandFeed> =
                 if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { Arc::new(SweepHands::until(still)) };
@@ -10241,7 +10249,7 @@ pub(crate) mod tests {
         };
         println!(
             "MEASURED {balls} balls, {frames} frames, re-runs {}: {}; {}; deferred {}, swaps {}, swap max {:.2} ms",
-            std::env::var("PE_MEASURE_LABEL").unwrap_or_else(|_| "as built".into()),
+            if threaded { "each on its own thread" } else { "on the simulation thread" },
             line_of("while a job ran", &mut busy),
             line_of("otherwise", &mut quiet),
             routing.deferred,
