@@ -57,6 +57,9 @@ pub struct VrSink {
     /// B (app.md 3, [`crate::shown`]): under Shown, each frame's lead also goes to the simulation thread, which runs
     /// its shown present that far ahead. Under any other rule the simulation stays at the present.
     shown: Option<Arc<crate::shown::DisplayLead>>,
+    /// The simulate-ahead switch's rules ([`crate::shown::simulate_ahead`]) and whether it was on at the last frame:
+    /// `None` when `--drawn-time` fixed the rule.
+    ahead: Option<(Ahead, bool)>,
     /// Where the run's counters go when the sink drops (`VrReport`).
     report: ReportSlot,
     /// The menu (S3, `crate::menu`): it gets the pointers, the head and the left wrist each drawn frame, and its
@@ -204,6 +207,7 @@ impl VrSink {
             present,
             lead_ms: Histogram::default(),
             shown: None,
+            ahead: None,
             report,
             ui: None,
             moves: None,
@@ -228,10 +232,35 @@ impl VrSink {
     /// This sink sending each frame's display lead to `lead` (B, app.md 3.3), under Shown only: under any other rule
     /// the simulation stays at the present.
     pub fn with_shown(mut self, lead: Arc<crate::shown::DisplayLead>) -> VrSink {
-        if matches!(self.presenter.display().settings().drawn_time, DrawnTime::Shown { .. }) {
-            self.shown = Some(lead);
-        }
+        self.shown = Some(lead);
         self
+    }
+
+    /// This sink following the simulate-ahead switch ([`crate::shown::simulate_ahead`]) each drawn frame: Shown
+    /// while it is on, Present while it is off (the user, 2026-12-09).
+    pub fn with_ahead(mut self, ahead: Ahead) -> VrSink {
+        let on = matches!(self.presenter.display().settings().drawn_time, DrawnTime::Shown { .. });
+        self.ahead = Some((ahead, on));
+        self
+    }
+
+    /// The switch's rule now, if it changed since the last frame: the presenter draws by it from this frame, the
+    /// eye cameras' display time follows, and switching off forgets the leads, so the simulation is back at the
+    /// present at once.
+    fn follow_ahead(&mut self) {
+        let Some((ahead, was)) = self.ahead.as_mut() else { return };
+        let on = crate::shown::simulate_ahead().load(std::sync::atomic::Ordering::Relaxed);
+        if on == *was {
+            return;
+        }
+        *was = on;
+        let rule = Ahead::rule(ahead.delay, ahead.hz, on);
+        self.presenter.display_mut().set_drawn_time(rule);
+        self.present = !on;
+        if !on && let Some(lead) = &self.shown {
+            lead.clear();
+        }
+        crate::out!("vr: simulate ahead {}, drawn time {rule:?}", if on { "on" } else { "off" });
     }
 
     /// This sink serving `view_capture`'s orders once a drawn frame has ended ([`FrameSink::after_frame`]).
@@ -419,6 +448,7 @@ impl FrameSink for VrSink {
         let Some((batch, view)) = self.views.take() else {
             return false;
         };
+        self.follow_ahead();
         let now = crate::clock::now();
         let local = local_presentation(frame, self.present.then_some(now));
         // The rig at this frame's drawn time, turned by the local heading's lead (render.md 7; locomotion L4c): the eye
@@ -430,7 +460,10 @@ impl FrameSink for VrSink {
             crate::out!("{line}");
         }
         self.lead_ms.record(frame.timing.predicted_display_time.secs_since(now) * 1e3);
-        if let Some(lead) = &self.shown {
+        // Only under Shown: under any other rule the simulation stays at the present.
+        if let Some(lead) = &self.shown
+            && matches!(self.presenter.display().settings().drawn_time, DrawnTime::Shown { .. })
+        {
             lead.record(now, frame.timing.predicted_display_time.0.saturating_sub(now.0));
         }
         let Some(mut presented) = self.presenter.frame_batch(&batch, &local, &cameras) else {
@@ -703,6 +736,23 @@ impl fmt::Display for NotStarted {
 /// simulation thread.
 /// What the headset's sink draws with: the presenter, the renderer's settings, where effects go, and
 /// `view_capture`'s queue when an agent may capture (api.md 8).
+/// VR's simulate-ahead (B, [`crate::shown::simulate_ahead`]; the user's option of 2026-12-09, off by default): the
+/// session's display delay and the world's rate, from which each setting of the switch gets its drawn-time rule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ahead {
+    pub delay: std::time::Duration,
+    pub hz: u32,
+}
+
+impl Ahead {
+    /// The drawn time for the switch at `on` (render.md 7): Shown, `delay` before the moment shown, while the
+    /// simulation runs there; Present at two simulation frames otherwise, the world drawn at the engine's present, as
+    /// before B.
+    pub fn rule(delay: std::time::Duration, hz: u32, on: bool) -> DrawnTime {
+        if on { DrawnTime::shown(delay, hz) } else { DrawnTime::present(hz) }
+    }
+}
+
 pub struct Drawing {
     pub presenter: Presenter,
     pub render: RenderSettings,
@@ -712,6 +762,8 @@ pub struct Drawing {
     pub report: ReportSlot,
     /// B (app.md 3, [`crate::shown`]): where the sink sends each frame's display lead under Shown.
     pub shown: Option<Arc<crate::shown::DisplayLead>>,
+    /// The simulate-ahead switch's rules, when `--drawn-time` didn't fix the rule ([`VrSink::with_ahead`]).
+    pub ahead: Option<Ahead>,
     /// The menu (S3), when there is one.
     pub ui: Option<Box<dyn pe_render::menu::Ui>>,
     /// The local player's move feed (locomotion L4c), when there is one.
@@ -727,7 +779,7 @@ pub fn start(
     slot: Arc<FrameSlot>,
     drawing: Drawing,
 ) -> Result<XrThread, NotStarted> {
-    let Drawing { presenter, render, effects, captures, report, shown, ui, moves: drawn_moves } = drawing;
+    let Drawing { presenter, render, effects, captures, report, shown, ahead, ui, moves: drawn_moves } = drawing;
     let parts =
         open::open_vulkan(discovery, guard, GraspConfig::default(), ring).map_err(NotStarted::NotOpened)?.into_parts();
     // Moved out one by one, so on any unwind from here they drop in reverse, in OpenXR's order: the session, then the
@@ -745,6 +797,9 @@ pub fn start(
     let mut sink = VrSink::new(slot, presenter, renderer, targets, effects, None, report);
     if let Some(lead) = shown {
         sink = sink.with_shown(lead);
+    }
+    if let Some(a) = ahead {
+        sink = sink.with_ahead(a);
     }
     if let Some(q) = captures {
         sink = sink.with_captures(q);
@@ -1010,6 +1065,17 @@ mod tests {
     }
 
     /// Without a runtime VR does not start, and nothing is spawned: pe-app goes to the desktop. Tests never use
+    /// The simulate-ahead switch's rules (the user's option of 2026-12-09): on, Shown at the session's delay, so the
+    /// sink records leads and the simulation runs to the moment shown; off, Present at two simulation frames, so it
+    /// records none and the shown present is the present.
+    #[test]
+    fn simulate_ahead_on_draws_shown_and_off_draws_present() {
+        let delay = std::time::Duration::from_millis(20);
+        assert_eq!(Ahead::rule(delay, 60, true), DrawnTime::shown(delay, 60));
+        assert_eq!(Ahead::rule(delay, 60, false), DrawnTime::present(60));
+        assert!(matches!(Ahead::rule(delay, 90, false), DrawnTime::Present { .. }));
+    }
+
     /// `SystemDiscovery`, since a runtime is registered on the machines we test on.
     #[test]
     fn without_a_runtime_vr_does_not_start() {
@@ -1027,6 +1093,7 @@ mod tests {
             captures: None,
             report: ReportSlot::default(),
             shown: None,
+            ahead: None,
             ui: None,
             moves: None,
         };

@@ -28,6 +28,11 @@
 //! `L_max` (render.md 7; @shader-reviewer's nit on 197fc122). Every run ends by printing the
 //! presenter's counters (`display:`), and a VR run the measured display lead too.
 //!
+//! `--simulate-ahead on|off` sets VR's simulate-ahead at start (pe_app::shown, B; off by default, the user 2026-12-09):
+//! on, VR draws Shown and the simulation runs to the moment the headset shows; off, VR draws Present at two simulation
+//! frames. The dash's Settings page and the console's `ahead on|off` switch it while running. `--drawn-time` overrides
+//! both, and then the switch changes nothing.
+//!
 //! `--mcp-pipe` and `--mcp-http` start pe-mcp's transports over pe-api, so an agent can read and edit the world for
 //! this machine's member (app.md 3.1); `--agent <command> <args>...`, the rest of the line, launches it with the
 //! transport's address and a token in its environment. `--agent-name <name>`, before it, is what the world's history
@@ -297,6 +302,14 @@ fn options() -> Options {
             // The rest of the command line is the agent's.
             "--agent" => o.agent = args.by_ref().collect(),
             "--drawn-time" => o.drawn_time = Some(args.next().and_then(|a| drawn_time(&a)).unwrap_or_else(|| usage())),
+            "--simulate-ahead" => {
+                let on = match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => usage(),
+                };
+                pe_app::shown::set_simulate_ahead(on);
+            }
             "--display-delay" => {
                 let ms = args.next().and_then(|n| n.parse::<f64>().ok()).filter(|ms| *ms >= 0.0);
                 o.display_delay =
@@ -563,6 +576,14 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
             }
             // `markers on|off`: the debug markers on objects that draw nothing (pe_render::markers).
             if let Some(said) = pe_render::markers::on_command(line) {
+                match said {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
+            // `ahead on|off`: VR's simulate-ahead (pe_app::shown, the user's 2026-12-09 option, off by default).
+            if let Some(said) = pe_app::shown::on_command(line) {
                 match said {
                     Ok(said) => pe_app::out!("{said}"),
                     Err(e) => pe_app::err!("pe-app: {e}"),
@@ -945,8 +966,17 @@ fn main() {
         moves.use_vr(true);
         let guard = Guard::from_env(true);
         let report = vr::ReportSlot::default();
-        // B (render.md 7, app.md 3): the world at the moment shown, less the user's delay setting (0 by default).
-        let drawn_time = options.drawn_time.unwrap_or_else(|| DrawnTime::shown(display_delay, rate.hz()));
+        // B (render.md 7, app.md 3), when simulate-ahead is on: the world at the moment shown, less the user's delay
+        // setting (0 by default). Off (the default, the user 2026-12-09), Present at two simulation frames. The sink
+        // follows the switch each drawn frame (`ahead`), unless `--drawn-time` fixed the rule.
+        let ahead = options.drawn_time.is_none().then_some(vr::Ahead { delay: display_delay, hz: rate.hz() });
+        let drawn_time = options.drawn_time.unwrap_or_else(|| {
+            vr::Ahead::rule(
+                display_delay,
+                rate.hz(),
+                pe_app::shown::simulate_ahead().load(std::sync::atomic::Ordering::Relaxed),
+            )
+        });
         // A joiner started for VR tries again while VR doesn't start or ends (`VR_RETRY_*`): its person may still have
         // the headset off from sending the reply code (@coordinator-opus).
         let retries = if matches!(options.shared, Some(Shared::Join(_))) { VR_RETRIES } else { 0 };
@@ -969,6 +999,7 @@ fn main() {
                 captures: captures.clone(),
                 report: report.clone(),
                 shown: Some(display_lead.clone()),
+                ahead,
                 // The menu, with the frame-rate counter under the wrist button (pe_app::fps), menu or not.
                 ui: with_fps(menu_seed.clone().map(|s| s.ui(&console))),
                 // The move feed the drawn rig turns with (locomotion L4c): pe-xr's MoveRing once L4a/L4b wire it, the
@@ -1185,7 +1216,7 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

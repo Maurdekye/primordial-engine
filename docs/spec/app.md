@@ -457,6 +457,23 @@ then arrive above the cuts' frames, are never void as late, and cost the receive
 
 ### 3.3 The shown present (B): the simulation at the moment the headset shows
 
+**Optional, off by default** (the user, 2026-12-09 12:52Z: "lets make it optional and turn it off for now, i want to
+see if the delay is a problem for gameplay"; @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio).
+- **The switch** (`crate::shown::simulate_ahead`) is local: the dash's Settings page ("Simulate ahead (VR)"), the
+  console's `ahead on|off` and `--simulate-ahead on|off` set it. It is not in the genesis record or the consensus hash,
+  so members may differ (mixed leads already agree, `mixed_display_leads_agree_on_the_race_and_the_world`).
+- **Off:** the VR sink draws by Present at two simulation frames (render.md 7) and records no lead, so the shown
+  present is the present, as on the desktop: stamps, hand samples and the replica's target are at the present, and the
+  world, held objects included, is drawn at the engine's present while the head and hands keep the runtime's predicted
+  display time. That is the delay the user wants to judge: a held object trails the drawn hand by about the display
+  lead [I: 20-50 ms on a PC headset, up to about 100 ms streamed]. The session's display delay applies only under
+  Shown, so it changes nothing while off.
+- **On:** B, as below.
+- **Switching** takes effect at the next drawn frame. Going off forgets the recorded leads
+  (`DisplayLead::clear`), so the shown present is back at the present at once; it never steps back, so own stamps
+  stay where they were until the present passes them. `--drawn-time` fixes the rule, and then the switch changes
+  nothing.
+
 The user's rulings (2026-11-19: "B" "no, just do B. thats how every other game manages
 it, that asymmetry is fine" for the delay, one per session;
 @item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he). They supersede render.md 7's 2026-11-17

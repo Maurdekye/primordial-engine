@@ -435,6 +435,12 @@ impl DisplayLayer {
         &self.settings
     }
 
+    /// Switches the drawn-time rule from the next display frame on (pe-app's simulate-ahead switch, render.md 7): every
+    /// frame reads the rule, so nothing else changes. The frame views already held are resolved by the new rule.
+    pub fn set_drawn_time(&mut self, drawn_time: DrawnTime) {
+        self.settings.drawn_time = drawn_time;
+    }
+
     /// Where the own hands are drawn from the next frame on ([`OwnHandsSwitch`]). Every frame reads the setting, so a
     /// switch needs nothing else: a held object follows its hand to wherever the hand is now drawn.
     pub fn set_own_hands(&mut self, own: OwnHands) {

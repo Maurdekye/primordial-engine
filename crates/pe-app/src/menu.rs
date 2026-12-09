@@ -208,6 +208,8 @@ pub mod id {
     /// Settings: the voice volume (`voice.volume`) down and up a step.
     pub const VOICE_DOWN: u32 = 14;
     pub const VOICE_UP: u32 = 15;
+    /// Settings: VR's simulate-ahead on or off (crate::shown, the user's option of 2026-12-09, off by default).
+    pub const AHEAD: u32 = 16;
     /// Settings: the re-sim debug display's parts, in `resimview::Part::ALL`'s order (crate::resimview), past the
     /// sections and the mic.
     pub const RESIM: u32 = 50;
@@ -362,6 +364,15 @@ fn groups_label() -> &'static str {
     }
 }
 
+/// The Settings page's switch for VR's simulate-ahead (crate::shown), saying what it is now.
+fn ahead_label() -> &'static str {
+    if crate::shown::simulate_ahead().load(std::sync::atomic::Ordering::Relaxed) {
+        "Simulate ahead (VR): on"
+    } else {
+        "Simulate ahead (VR): off"
+    }
+}
+
 /// The Settings page's switch for the debug markers (render.md 6), saying what it is now.
 fn markers_label() -> &'static str {
     if pe_render::markers::shown().load(std::sync::atomic::Ordering::Relaxed) {
@@ -385,6 +396,7 @@ fn button_name(b: u32) -> String {
         id::LAG => "Lag readout".into(),
         id::GROUPS => "Physics groups".into(),
         id::MARKERS => "Debug markers".into(),
+        id::AHEAD => "Simulate ahead".into(),
         id::VOICE_DOWN => "Voices quieter".into(),
         id::VOICE_UP => "Voices louder".into(),
         b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
@@ -610,6 +622,7 @@ impl Menu {
                     Button::new(id::LAG, lag_label()),
                     Button::new(id::GROUPS, groups_label()),
                     Button::new(id::MARKERS, markers_label()),
+                    Button::new(id::AHEAD, ahead_label()),
                 ]);
                 buttons.extend(crate::resimview::Part::ALL.iter().enumerate().map(|(i, p)| {
                     let state = if crate::resimview::shown(*p) { "on" } else { "off" };
@@ -847,6 +860,9 @@ impl Menu {
             id::LAG => Some(crate::lag::set_shown(!crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed))),
             id::GROUPS => Some(pe_render::groups::toggle()),
             id::MARKERS => Some(pe_render::markers::toggle()),
+            id::AHEAD => Some(crate::shown::set_simulate_ahead(
+                !crate::shown::simulate_ahead().load(std::sync::atomic::Ordering::Relaxed),
+            )),
             b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
                 let part = crate::resimview::Part::ALL[(b - id::RESIM) as usize];
                 Some(crate::resimview::set_shown(part, !crate::resimview::shown(part)))
@@ -1749,6 +1765,25 @@ mod tests {
         assert_eq!(m.message.as_deref(), Some("Debug markers on"));
         m.press(id::MARKERS);
         assert!(!shown());
+    }
+
+    /// And VR's simulate-ahead (crate::shown, the user's option of 2026-12-09): off by default, on and off from
+    /// Settings. (The only test that touches the process's switch; it leaves it off.)
+    #[test]
+    fn the_settings_page_switches_simulate_ahead_off_by_default() {
+        use std::sync::atomic::Ordering;
+        let (mut m, _) = opener(Ok(String::new()), true);
+        let on = || crate::shown::simulate_ahead().load(Ordering::Relaxed);
+        assert!(!on(), "off by default");
+        let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[3].label.clone();
+        assert_eq!(label(&m), "Simulate ahead (VR): off");
+        m.press(id::AHEAD);
+        assert!(on());
+        assert_eq!(label(&m), "Simulate ahead (VR): on");
+        assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead on")), "{:?}", m.message);
+        m.press(id::AHEAD);
+        assert!(!on());
+        assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead off")), "{:?}", m.message);
     }
 
     /// The menu's log lines.
