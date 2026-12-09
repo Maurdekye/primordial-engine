@@ -1043,6 +1043,34 @@ control behind 5.2 and 6.2 is a standing test at the physics level: pe-physics's
 transfer, which stays exact for 600 frames, and per-body state into a world built in id order, which must differ
 within them [V].
 
+### 4.4 The re-sim frame budget (S2 v1.32; the user's direction of 2026-11-30)
+
+A long rollback re-stepped on the driver's thread holds the present: the shown world freezes, then jumps. The ruled
+design (the user's go, 2026-11-30): a rollback predicted to fit within a budget, about half a frame period, stays
+inline; a longer one goes to a re-run job's copy on a thread of its own (P3's job, P4's swap), and the live line keeps
+stepping the present. An inline rollback that overruns finishes inline. The swap's root check (P4's C3) leaves the
+live thread too.
+
+- **The predictor** (R1) [V `crates/pe-replica/src/resim.rs`]: restore + frames x step, two running means (the
+  newest sample weighs 1/16) taken with this machine's clock at every restore and every re-step, always on. A cut
+  frame crossed adds little, as a re-step doesn't take its root again [V, 2026-12-01, `restore.rs`'s
+  `measure_resim_costs_on_the_ball_pit`: at 500 balls, a restore of about 5 ms and about 1.1 ms a frame on the PC,
+  the same on the laptop; an inline rollback of 2, 10 and 120 frames 7, 16 and 132 ms]. `set_inline_budget` sets the
+  budget; `None`, the default, keeps every rollback inline, and so does a replica whose costs are still unknown.
+- **The records** (R4) [V `resim.rs`'s tests]: `resim_report` drains, for a debug display, one `Resim` per inline
+  rollback (from the restore until the live line is back where it was, with a yield each time the driver's call ended
+  first) and one per re-run job (from its start to its end, a yield each advance it ran), what is under way and how
+  far behind the present, each late change reported and how far behind the present it was, and the two means.
+  Objects are the awake bodies: the most while an inline one re-stepped, the live world's at a job's start. Every
+  rollback of the live line is one: a late change's, a forced one after a preview, a finalize's re-base on the floor
+  and a late module's. A rung-1 replay, an import or a swap that replaces the live line ends an open one unfinished.
+- **The display** (A1) [V pe-app `resimview.rs`]: pe-app draws the records as a debug overlay under the frame-time
+  readout: a summary, the rollbacks, MSPT, the state and the drift. Each part is off by default and switched in
+  Settings or with the console's `resim <part> on|off`. It changes nothing the simulation does.
+- **Not yet** (the budget's second part, v0.1.4): the routing of a change at or above the floor to the job (R2), with
+  the marker that the live line lacks the late entries from f (votes `Pending`, finalize `NotReady`, never
+  `Diverged`); C3 on the job's thread (R3).
+
 ## 5. Roots
 
 ### 5.1 The root hash

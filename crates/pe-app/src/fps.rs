@@ -114,6 +114,8 @@ pub struct FpsUi {
     lag_shown: &'static AtomicBool,
     /// How long this machine's simulation loop has been stuck, if it is (the stall watch's [`crate::stall::SIM`]).
     sim_stuck: fn() -> Option<std::time::Duration>,
+    /// The re-sim debug display under them (crate::resimview), while a part of it is on.
+    resim: crate::resimview::Display,
 }
 
 impl Drop for FpsUi {
@@ -135,6 +137,7 @@ impl FpsUi {
         lag_shown: &'static AtomicBool,
     ) -> FpsUi {
         let sim_stuck = || crate::stall::SIM.stuck();
+        let resim = crate::resimview::Display::new(crate::resimview::board());
         FpsUi {
             inner,
             counter: FpsCounter::default(),
@@ -143,6 +146,7 @@ impl FpsUi {
             lag,
             lag_shown,
             sim_stuck,
+            resim,
         }
     }
 
@@ -213,6 +217,8 @@ impl FpsUi {
                 let p = self.label.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
                 (p.spec, p.tones, p.pose, p.scale) = (spec, tones, pose, scale);
                 out.overlays.push(p.overlay(None, None));
+                let height = p.size()[1];
+                out.overlays.extend(self.resim.overlays(input.now, &pose, scale, height));
             }
             _ => self.label = None,
         }

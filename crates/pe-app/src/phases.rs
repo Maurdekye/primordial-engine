@@ -180,6 +180,14 @@ impl Replica for Timed<'_> {
         self.inner.vote_holds()
     }
 
+    fn set_inline_budget(&mut self, budget: Option<std::time::Duration>) {
+        self.inner.set_inline_budget(budget)
+    }
+
+    fn resim_report(&mut self) -> pe_seams::ResimReport {
+        self.inner.resim_report()
+    }
+
     fn rerun_status(&self) -> pe_seams::RerunStatus {
         self.inner.rerun_status()
     }

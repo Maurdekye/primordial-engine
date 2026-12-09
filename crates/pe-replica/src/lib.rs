@@ -36,6 +36,7 @@ pub mod reach;
 pub mod reach_probe;
 pub mod replica;
 pub mod rerun;
+pub mod resim;
 pub mod ring;
 mod rootlog;
 pub mod vector;

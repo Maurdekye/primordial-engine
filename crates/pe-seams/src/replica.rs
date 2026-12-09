@@ -919,6 +919,21 @@ pub trait Replica: Send {
         None
     }
 
+    /// (S2 v1.32; the re-sim frame budget, replica.md 4.4) The most time a rollback may take on the driver's thread:
+    /// a late change whose re-simulation is predicted to take longer goes to a re-run job's copy instead, once that
+    /// routing is on. `None`, the default, keeps every rollback inline. The prediction is this machine's own measured
+    /// costs ([`ResimReport::restore_ns`], [`ResimReport::step_ns`]).
+    fn set_inline_budget(&mut self, budget: Option<std::time::Duration>) {
+        let _ = budget;
+    }
+
+    /// (S2 v1.32; the re-sim frame budget, replica.md 4.4) What this machine's re-simulations did since the last call,
+    /// for a debug display: those that ended, those under way, and the late changes reported. This machine's own
+    /// figures, taken with its clock, never world state. Empty by default.
+    fn resim_report(&mut self) -> ResimReport {
+        ResimReport::default()
+    }
+
     /// (S2 v1.18; divergence.md 4.2, script modules) The modules this replica's world names, each with its source's
     /// length: every row of the modules table (active, or scheduled at a later `activate_at`; a faulted row too, since a
     /// replay up to its fault needs the module) and every pending commit not voided. Each by its `author_module`, the
@@ -1090,6 +1105,60 @@ pub enum CycleHow {
     PinShadowed,
     /// The pin names a field its component doesn't have.
     PinNoSuchField,
+}
+
+/// This machine's re-simulations since the last [`Replica::resim_report`] (S2 v1.32): a debug display's figures.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResimReport {
+    /// Re-simulations that ended since the last call, oldest first (at most 1024; older ones are dropped).
+    pub ended: Vec<Resim>,
+    /// Those under way now.
+    pub running: Vec<ResimRunning>,
+    /// Each late change reported since the last call (at most 1024).
+    pub late: Vec<LateChange>,
+    /// The predictor's means, in nanoseconds: restoring a keyframe, and re-stepping one frame. `None` before the first.
+    pub restore_ns: Option<u64>,
+    pub step_ns: Option<u64>,
+}
+
+/// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy
+/// on a thread of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resim {
+    /// The frame it re-stepped from: the keyframe restored, or the job's base.
+    pub from: Frame,
+    /// The frames it re-stepped.
+    pub frames: u64,
+    /// On a thread of its own (a re-run job's copy), not the driver's.
+    pub on_thread: bool,
+    /// Inline, the restore and the re-steps on the driver's thread; on a thread, the time from its start to its end.
+    pub took: std::time::Duration,
+    /// The awake bodies: the most while it re-stepped (inline), or the live world's at its start (on a thread). A
+    /// rough measure of its cost.
+    pub objects: u32,
+    /// Each time the present moved on before it was done (the driver's call ended, its budget spent): the frames
+    /// re-stepped and the time taken by then.
+    pub yields: Vec<(u64, std::time::Duration)>,
+    /// It reached where it was going; false when a later rollback, a replay or an import cut it short.
+    pub finished: bool,
+}
+
+/// A re-simulation under way ([`ResimReport::running`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResimRunning {
+    pub on_thread: bool,
+    /// How many frames behind the present it is now.
+    pub behind: u64,
+    /// As [`Resim::objects`].
+    pub objects: u32,
+}
+
+/// A late change ([`ResimReport::late`]): the lowest frame whose entries changed in one report, and how far behind
+/// the present it was when reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LateChange {
+    pub frame: Frame,
+    pub behind: u64,
 }
 
 /// This machine's late-entry re-runs ([`Replica::rerun_status`], S2 v1.16).

@@ -577,6 +577,14 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 }
                 continue;
             }
+            // `resim <part|all> on|off`: the re-sim debug display (pe_app::resimview).
+            if let Some(said) = pe_app::resimview::on_command(line) {
+                match said {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
             // `hand-mode closed|reach` and `draw latched|simulated` (the headset test's hand feel, pe_app::handfeel).
             if let Some(said) = pe_app::handfeel::console().command(line) {
                 match said {

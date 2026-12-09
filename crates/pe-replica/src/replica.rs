@@ -1535,6 +1535,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     runner: Option<Box<dyn ScriptRunner>>,
     /// The replay costs it measures for its driver, if given a probe (crate::costs); without one no step is timed.
     costs: Option<Box<costs::Probe>>,
+    /// The re-sim frame budget's predictor and records (crate::resim; replica.md 4.4): always on, two clock reads per
+    /// restore and per re-step.
+    resims: crate::resim::Resims,
     /// Track R's observer (crate::reach_probe): the reach each replay would need, beside the full replay it runs.
     reach: Option<Box<reach_probe::Observer>>,
     /// L4 step 0's recorder (crate::l4log), when on.
@@ -1825,6 +1828,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             repairing_since: None,
             runner: None,
             costs: None,
+            resims: crate::resim::Resims::default(),
             reach: None,
             l4log: None,
             shadow: None,
@@ -2622,6 +2626,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             put_back(self, backup);
             return Installed::Refused;
         }
+        // The swap replaced the live line from T: an open inline rollback ends unfinished (crate::resim).
+        self.resims.cut_short();
         // The swap ends a late pose's preview, and what the previewed stretch left below T goes with it: its live
         // roots and transfers, which `reuse_live_root` would otherwise hand a cut there once unmarked, and its flagged
         // keys (@fable-reviewer's G3). A cut there re-steps from a key below the mark. Cleared only once the swap
@@ -4821,6 +4827,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         f.0.is_multiple_of(self.config.cut_every) || self.replay.as_ref().is_some_and(|r| r.cut.at.frame == f)
     }
 
+    /// The live world's awake bodies: a rough measure of what a re-step costs (crate::resim).
+    fn awake_count(&self) -> u32 {
+        u32::try_from(self.physics.awake_body_count()).unwrap_or(0)
+    }
+
     /// The lowest frame a rollback may reach: the floor, or a replay's cut frame while the replay runs.
     fn rollback_floor(&self) -> Frame {
         let floor = self.base_frame().max(self.rerun_floor.map_or(Frame(0), |(t, _)| t));
@@ -6260,9 +6271,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let reached = self.frame;
         let t = self.costs.is_some().then(std::time::Instant::now);
+        let restore = std::time::Instant::now();
         // A refused rollback keeps the records, so the holds stay until a replay or an import (@diverge-eng's nit). It
         // is tried again at each advance, and each refused restore counts a fault, as any refused restore does.
         if let Some(k) = self.roll_back(from) {
+            let awake = self.awake_count();
+            self.resims.rolled_back(k, self.reached, restore.elapsed(), awake);
             if let Some(runner) = self.runner.as_deref() {
                 self.missing_from.retain(|m, _| !runner.holds(m));
             }
@@ -6427,7 +6441,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             };
             let resimulated = self.frame < self.reached;
             let before = self.frame;
+            let t = resimulated.then(std::time::Instant::now);
             let root = self.step(&entries.iter().collect::<Vec<_>>(), true);
+            if let Some(t) = t.filter(|_| self.frame > before) {
+                let awake = self.awake_count();
+                self.resims.restepped(t.elapsed(), awake);
+            }
             // Refused: a world with scripts and no runner (crate::logic). The live history stops here.
             if self.frame == before {
                 break;
@@ -7762,8 +7781,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // (A): this re-base gives `[g, at)` the cut's history, which no restore takes back, so no install before it
             // noted the swap's records there.
             self.swap_kept.noted_from = None;
+            let (restore, target) = (std::time::Instant::now(), self.reached);
             if let Some(k) = self.roll_back(at) {
                 self.note_rollback_depth(k);
+                let awake = self.awake_count();
+                self.resims.rolled_back(k, target, restore.elapsed(), awake);
             }
         }
         self.live.insert(at, root);
@@ -8158,6 +8180,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.budget = u64::try_from(frames).unwrap_or(u64::MAX).max(2);
     }
 
+    fn set_inline_budget(&mut self, budget: Option<Duration>) {
+        self.resims.set_budget(budget);
+    }
+
+    fn resim_report(&mut self) -> pe_seams::ResimReport {
+        self.resims.report(self.frame, self.rerun_thread.is_some())
+    }
+
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance {
         let mut out = Advance::default();
         let mut budget = self.budget;
@@ -8230,6 +8260,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             self.reported_tail = None;
         }
         if let Some(f) = changed {
+            // Only a change below the live frame rolls back: one at or past it is stepped anyway, and isn't late
+            // (@neon-reviewer).
+            if f < self.frame {
+                self.resims.late(f, present);
+            }
             // Every state kept above `f` now lacks an entry held below its frame: no base for the present set.
             for (_, k) in self.kept.range_mut(Frame(f.0 + 1)..) {
                 k.valid = false;
@@ -8262,7 +8297,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
             .max(self.rollback_floor());
             let t = self.costs.is_some().then(std::time::Instant::now);
+            let restore = std::time::Instant::now();
             if let Some(k) = (to < self.frame).then(|| self.roll_back(to)).flatten() {
+                let awake = self.awake_count();
+                self.resims.rolled_back(k, self.reached, restore.elapsed(), awake);
                 if let Some(p) = self.costs.as_deref_mut() {
                     p.rewind(to, k, t.map_or(0, costs::since));
                 }
@@ -8300,7 +8338,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             let to = c.max(self.rollback_floor());
             let forced = preview.is_some_and(|p| self.unpreview_base(p));
             let t = self.costs.is_some().then(std::time::Instant::now);
+            let restore = std::time::Instant::now();
             if let Some(k) = (to < self.frame || forced).then(|| self.roll_back(to)).flatten() {
+                let awake = self.awake_count();
+                self.resims.rolled_back(k, self.reached, restore.elapsed(), awake);
                 if let Some(p) = self.costs.as_deref_mut() {
                     p.rewind(to, k, t.map_or(0, costs::since));
                 }
@@ -8374,6 +8415,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
         self.counters.frames_resimulated += out.resimulated;
         self.counters.corrections += u32::from(out.resimulated > 0);
+        let job = self.rerun.as_ref().map(|j| (self.rerun_base, j.frame()));
+        let awake = self.awake_count();
+        self.resims.advanced(present, self.frame, job, self.rerun_thread.is_some(), awake);
         out.caught_up = self.frame >= present && self.replay.is_none();
         // A view at the newest frame the live history completed, whether or not it is the present (S2 v1.10; F3's
         // S5, "the fastest machine sets the pace"), so a replica that trails wall time still shows its world. Never
@@ -8675,6 +8719,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.replayed = None;
         self.lost = None;
         let root = (cut.at.frame == cv_frame).then_some(cv_root);
+        // A rung-1 replay replaces the live line: an open inline rollback ends unfinished (crate::resim).
+        self.resims.cut_short();
         self.replay = Some(Replay { cut: cut.clone(), root });
         let (mut budget, mut out) = (self.budget, Advance::default());
         let present = self.reached;
@@ -8906,6 +8952,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.refresh_cut = None;
         // The imported state is the cut's, stepped by its sources with every module: nothing of mine below it is left.
         self.missing_from.clear();
+        // The import replaced the live line: an open inline rollback ends unfinished (crate::resim).
+        self.resims.cut_short();
         if self.frame >= self.reached {
             self.replayed = Some((cut.at, root));
             return Ok(root);
