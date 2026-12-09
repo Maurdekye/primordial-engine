@@ -5,7 +5,7 @@
 //! so almost every tick rolled back 5-9 frames: 56 rollbacks a second, and re-simulation at 5.6 times real time.
 //!
 //! A change agreement reports ([`EntrySource::take_changed_from`]) is held when every entry in the re-stepped span is
-//! a pose that changes no grip and no jump. A change at or past the replica's frame is no rollback and is dropped.
+//! a pose that changes no grip, no jump and no walk's start or stop. A change at or past the replica's frame is no rollback and is dropped.
 //! This member's own entries count like anyone's, so its own edits (a spawn) still roll back at once. Held changes are let go together, from the earliest
 //! frame any of them changed, at the last tick within [`WINDOW`] of host time from the FIRST held one
 //! (@ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-hand-poses-o: three ticks, ~22 ms, still left the
@@ -15,7 +15,12 @@
 //! - an entry of another class (an edit, governance, protocol);
 //! - an `Input` that is no pose (grab, release, throw, push, hand mode);
 //! - a hand pose whose engaged flag differs from that hand's pose before it, or one with no pose before it in reach;
-//! - a `Move` whose jump count differs from the one before it;
+//! - a `Move` whose jump count differs from the one before it, or that starts or stops a walk: its stick at rest where
+//!   the one before it moved, or the other way round. A held `Move` is previewed (pe-replica's `preview_move`), which
+//!   carries a steady walk, a turn or a stick ramp, but a stop previewed only brakes the body from its arrival on, so it
+//!   walks on past the stop until the release and snaps back
+//!   (@ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b, option (c)). The mark is the stick's
+//!   rest, not its size or direction, so no threshold decides it;
 //! - this member's own grasp edge, a close or an open, in the tick ([`Coalesce::flush`]), so its grab, release or throw
 //!   is stepped on the corrected world.
 //!
@@ -197,10 +202,10 @@ fn not_included(source: &dyn EntrySource, cut: &Cut, from: Frame) -> Option<Fram
     })
 }
 
-/// Whether every entry stepped in `from..to` is a pose that changes no grip and no jump.
+/// Whether every entry stepped in `from..to` is a pose that changes no grip, no jump and no walk's start or stop.
 fn poses_only(source: &dyn EntrySource, from: Frame, to: Frame) -> bool {
     // (author, hand or body) -> the engaged flag or jump count of its newest pose so far, in frame order.
-    let mut last: Vec<((MemberKey, Key), u32)> = Vec::new();
+    let mut last: Vec<((MemberKey, Key), u64)> = Vec::new();
     for f in (from.0..to.0).map(Frame) {
         let Some(entries) = source.entries_at(f) else { return false };
         for e in entries {
@@ -231,26 +236,32 @@ enum Key {
     Body(ObjectId),
 }
 
-/// A pose entry's marks in order, one per pose: the engaged flag (0 or 1) for a hand, the jump count for a move.
-/// `None` for anything that isn't a pose.
-fn marks_of(e: &SignedEntry) -> Option<Vec<(Key, u32)>> {
+/// A pose entry's marks in order, one per pose: the engaged flag (0 or 1) for a hand; for a move, the jump count and
+/// whether the stick is off rest. `None` for anything that isn't a pose.
+fn marks_of(e: &SignedEntry) -> Option<Vec<(Key, u64)>> {
     if e.entry.class != Class::Input {
         return None;
     }
     match Input::decode(&e.entry.payload)? {
         Input::Hand { hand, poses, .. } => {
-            Some(poses.iter().map(|p| (Key::Hand(hand), u32::from(p.engaged))).collect())
+            Some(poses.iter().map(|p| (Key::Hand(hand), u64::from(p.engaged))).collect())
         }
         Input::BodyHand { hand, poses, .. } => {
-            Some(poses.iter().map(|p| (Key::Hand(hand), u32::from(p.engaged))).collect())
+            Some(poses.iter().map(|p| (Key::Hand(hand), u64::from(p.engaged))).collect())
         }
-        Input::Move { body, samples, .. } => Some(samples.iter().map(|s| (Key::Body(body), s.jumps)).collect()),
+        Input::Move { body, samples, .. } => Some(samples.iter().map(|s| (Key::Body(body), move_mark(s))).collect()),
         _ => None,
     }
 }
 
+/// A move sample's mark: its jump count, and whether its stick is off rest (after the dead zone, so exactly zero at
+/// rest).
+fn move_mark(s: &pe_world::player::MoveSample) -> u64 {
+    (u64::from(s.jumps) << 1) | u64::from(s.stick != [0, 0])
+}
+
 /// The mark of `k`'s newest pose below `from`, within [`LOOK_BACK`] frames.
-fn before_span(source: &dyn EntrySource, from: Frame, k: (MemberKey, Key)) -> Option<u32> {
+fn before_span(source: &dyn EntrySource, from: Frame, k: (MemberKey, Key)) -> Option<u64> {
     let low = from.0.saturating_sub(LOOK_BACK);
     for f in (low..from.0).rev().map(Frame) {
         let entries = source.entries_at(f)?;

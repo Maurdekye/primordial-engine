@@ -591,6 +591,10 @@ impl WorldModel for PeWorld {
         self.world.preview_pose(stamp, next, entry)
     }
 
+    fn preview_move(&mut self, stamp: Frame, next: Frame, entry: &SignedEntry) -> Option<ObjectId> {
+        self.world.preview_move(stamp, next, entry)
+    }
+
     fn predicted_from(&self) -> Option<Frame> {
         let now = self.predict.now.map(|p| p.from);
         match (now, self.predict.ended_from) {

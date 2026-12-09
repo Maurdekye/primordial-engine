@@ -12090,23 +12090,76 @@ pub(crate) mod tests {
         }
     }
 
+    /// What B does in a walk run ([`walk_run_with`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Walk {
+        /// Walks forward at full stick, and stops at the plan's `stop`.
+        Stop,
+        /// Walks a curve, never stopping: the stick sways left and right and its strength varies, while the heading
+        /// turns steadily.
+        Steer,
+        /// Room-scale: the stick at rest, the head walks 1 m/s along rig x until `stop`.
+        Room,
+        /// Stands, the stick at rest, the head swaying 3 cm at 0.5 Hz.
+        Sway,
+    }
+
+    /// A walk run's plan: what B does, when it stops, and a jump press, if any.
+    #[derive(Clone, Copy, Debug)]
+    struct WalkPlan {
+        walk: Walk,
+        stop: Frame,
+        jump: Option<Frame>,
+    }
+
+    impl WalkPlan {
+        fn new(walk: Walk) -> WalkPlan {
+            WalkPlan { walk, stop: Frame(240), jump: None }
+        }
+    }
+
     /// B walks on the plane (a player body, `Move` and `BodyHand` inputs every frame) for 4 s, then stops, on a fast
     /// link with no stamp-ahead, so its inputs reach A late and the coalescer holds them. Each view frame: how fast
-    /// A draws B's body parts and hands moving, from their places in consecutive views.
-    fn walk_run(window: Option<Duration>, cost: Option<Duration>, frames: u64) -> Vec<(u64, f32, f32)> {
+    /// A draws B's body parts and hands moving, from their places in consecutive views. B follows `plan`; also A's
+    /// rollbacks over the run.
+    fn walk_run_with(
+        window: Option<Duration>,
+        cost: Option<Duration>,
+        frames: u64,
+        plan: WalkPlan,
+    ) -> (Vec<(u64, f32, f32)>, u64) {
         use pe_agree::{Node, NodeConfig};
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
-        struct Walk(HostTime);
-        impl pe_seams::MoveFeed for Walk {
+        struct Feed {
+            plan: WalkPlan,
+            stop: HostTime,
+            jump: Option<HostTime>,
+        }
+        impl pe_seams::MoveFeed for Feed {
             fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+                let t = at.0 as f64 * 1e-9;
+                let head_x = match self.plan.walk {
+                    Walk::Room => t.min(self.stop.0 as f64 * 1e-9),
+                    Walk::Sway => 0.03 * (t * std::f64::consts::PI).sin(),
+                    Walk::Stop | Walk::Steer => 0.0,
+                } as f32;
+                let stick = match self.plan.walk {
+                    Walk::Stop if at < self.stop => [0.0, 1.0],
+                    Walk::Steer => [(0.4 * (t * 1.3).sin()) as f32, (0.8 + 0.2 * (t * 0.7).sin()) as f32],
+                    _ => [0.0, 0.0],
+                };
+                let heading = match self.plan.walk {
+                    Walk::Steer => (t * 0.5 / std::f64::consts::TAU * 4_294_967_296.0) as u64 as u32,
+                    _ => 0,
+                };
                 Some(MoveInput {
                     sampled_at: at,
-                    stick: if at < self.0 { [0.0, 1.0] } else { [0.0, 0.0] },
+                    stick,
                     stick_yaw: 0.0,
-                    heading: 0,
-                    jumps: 0,
-                    head: pe_seams::RigPose { position: [0.0, 1.6, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] },
+                    heading,
+                    jumps: u32::from(self.jump.is_some_and(|j| at >= j)),
+                    head: pe_seams::RigPose { position: [head_x, 1.6, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] },
                     tracked: true,
                 })
             }
@@ -12144,7 +12197,9 @@ pub(crate) mod tests {
                 .with_local(me, keys.nonce(i, 0), Arc::new(StillHands([0.2, 1.2, -0.4])))
                 .with_transport(Box::new(Port::new(me, hub.clone())), None);
             if i == 1 {
-                sim = sim.with_moves(Arc::new(Walk(clock.host_time_of(Frame(240)))));
+                let feed =
+                    Feed { plan, stop: clock.host_time_of(plan.stop), jump: plan.jump.map(|j| clock.host_time_of(j)) };
+                sim = sim.with_moves(Arc::new(feed));
             }
             sims.push((sim, slot));
         }
@@ -12180,44 +12235,85 @@ pub(crate) mod tests {
             }
             last = Some((v.frame, now_at.iter().map(|x| (x.0, x.1)).collect()));
         }
-        out
+        (out, sims[0].0.stats().phases.rollbacks)
+    }
+
+    /// The fastest drawn speed in `from..to` of a walk run's body (`k` 0) or hands (1).
+    fn fastest(r: &[(u64, f32, f32)], from: u64, to: u64, k: usize) -> f32 {
+        r.iter().filter(|x| (from..to).contains(&x.0)).map(|x| if k == 0 { x.1 } else { x.2 }).fold(0.0f32, f32::max)
     }
 
     /// The other player's body and its hands at a loaded machine while its late `Move` and `BodyHand` inputs are held,
-    /// against every late input rolled back at once (@coordinator-opus's check for the coalescer's hand set).
+    /// against every late input rolled back at once (@coordinator-opus's check for the coalescer's hand set;
+    /// @ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b).
     ///
-    /// Red [V, release, 1 ms frames]: a held `Move` keeps its last stick sample, so A walks B's body on past its stop for
-    /// up to the window and the release snaps it back: drawn at 13.0 m/s after the stop (5.0 rolled back at once),
-    /// 5.667 while walking (5.0); B's hands ride on the body. Ignored until the coordinator rules whether a held `Move`
-    /// is previewed too.
+    /// Was red [V, release, 1 ms frames]: a held `Move` kept its last stick sample, so A walked B's body on past its stop
+    /// for up to the window and the release snapped it back: drawn at 13.0 m/s after the stop (5.0 rolled back at
+    /// once), and 5.667 while walking (5.0), where a held move's own hold ran out before its release. Now a held `Move`
+    /// is previewed before the advance's steps (pe-replica's `preview_late_moves`), and a walk's start or stop rolls
+    /// back at once (coalesce.rs's mark), so both read as rolled back at once, at a sixth of the rollbacks.
     #[test]
-    #[ignore = "known red (a held Move); runs only with PE_KNOWN_RED=1; two 8 s runs, release"]
+    #[cfg_attr(debug_assertions, ignore = "two 8 s runs of two members on the plane: release (--include-ignored)")]
     fn a_walking_body_and_its_hands_move_while_held_as_rolled_back_at_once() {
-        // Known red, so even `--include-ignored` (the hosted suite) skips it unless asked for.
-        const MOVE_TICKET: &str = "@ticket:primordial-engine/coalescer-a-late-move-holds-the-other-player-s-b";
-        if std::env::var_os("PE_KNOWN_RED").is_none() {
-            eprintln!("skipped: known red until {}; set PE_KNOWN_RED=1 to run it", MOVE_TICKET);
-            return;
-        }
         let cost = Some(Duration::from_millis(1));
         let frames = 8 * 60;
-        let held = walk_run(None, cost, frames);
-        let each = walk_run(Some(Duration::ZERO), cost, frames);
-        let fastest = |r: &[(u64, f32, f32)], from: u64, to: u64, k: usize| {
-            r.iter()
-                .filter(|x| (from..to).contains(&x.0))
-                .map(|x| if k == 0 { x.1 } else { x.2 })
-                .fold(0.0f32, f32::max)
-        };
+        let (held, rb_held) = walk_run_with(None, cost, frames, WalkPlan::new(Walk::Stop));
+        let (each, rb_each) = walk_run_with(Some(Duration::ZERO), cost, frames, WalkPlan::new(Walk::Stop));
         let rows = [
             ("body while walking", fastest(&held, 60, 240, 0), fastest(&each, 60, 240, 0)),
             ("hands while walking", fastest(&held, 60, 240, 1), fastest(&each, 60, 240, 1)),
             ("body after the stop", fastest(&held, 240, frames, 0), fastest(&each, 240, frames, 0)),
             ("hands after the stop", fastest(&held, 240, frames, 1), fastest(&each, 240, frames, 1)),
         ];
-        println!("held against rolled back at once, 1 ms frames: {rows:.3?}");
+        println!("held against rolled back at once, 1 ms frames: {rows:.3?}; A's rollbacks {rb_held} / {rb_each}");
         for (what, h, e) in rows {
             assert!((h - e).abs() <= 1e-3, "{what}: {h:.3} m/s held, {e:.3} rolled back at once");
+        }
+        assert!(rb_held * 4 <= rb_each, "the coalescer's saving: {rb_held} rollbacks held, {rb_each} at once");
+    }
+
+    /// The same check for a walk that never starts or stops, so nothing in it rolls back at once: a curve (the stick
+    /// sways and the heading turns), a room-scale walk (the stick at rest, the head walking 1 m/s), and a standing
+    /// sway (the head 3 cm). Each previewed move is written at its stamp and the release corrects what the preview
+    /// couldn't know, so the fastest drawn speed of B's body stays within a tenth of rolled back at once [V, release,
+    /// 1 ms frames: steering 5.185 against 5.044 before the stop frame; room-scale 1.0 and sway 0.094, equal], at a
+    /// quarter of the rollbacks or fewer. With the preview after the advance's steps they read room-scale 2.0 and sway
+    /// 0.186 (each release added a frame's step).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "six 8 s runs of two members on the plane: release (--include-ignored)")]
+    fn a_held_walk_that_steers_walks_in_the_room_or_sways_draws_the_body_as_rolled_back_at_once() {
+        let cost = Some(Duration::from_millis(1));
+        let frames = 8 * 60;
+        for walk in [Walk::Steer, Walk::Room, Walk::Sway] {
+            let (held, rb_held) = walk_run_with(None, cost, frames, WalkPlan::new(walk));
+            let (each, rb_each) = walk_run_with(Some(Duration::ZERO), cost, frames, WalkPlan::new(walk));
+            let (h, e) = (fastest(&held, 60, frames, 0), fastest(&each, 60, frames, 0));
+            println!("{walk:?}: body {h:.3} m/s held, {e:.3} at once; A's rollbacks {rb_held} / {rb_each}");
+            assert!((h - e).abs() <= 0.1 * e, "{walk:?}: body {h:.3} m/s held, {e:.3} rolled back at once");
+            assert!(rb_held * 4 <= rb_each, "{walk:?}: {rb_held} rollbacks held, {rb_each} at once");
+        }
+    }
+
+    /// A stop and a jump at every phase of the coalescer's window (six frames of 100 ms at 60 Hz): each starts its own
+    /// rollback at once, with whatever is held, so B's body is drawn as rolled back at once around both. The jump is a
+    /// press while walking, 90 frames before the stop.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "twelve 6 s runs of two members on the plane: release (--include-ignored)")]
+    fn a_held_walk_stops_or_jumps_at_every_phase_of_the_window_as_rolled_back_at_once() {
+        let cost = Some(Duration::from_millis(1));
+        let frames = 6 * 60;
+        for phase in 0..6u64 {
+            let plan = WalkPlan { walk: Walk::Stop, stop: Frame(240 + phase), jump: Some(Frame(150 + phase)) };
+            let (held, _) = walk_run_with(None, cost, frames, plan);
+            let (each, _) = walk_run_with(Some(Duration::ZERO), cost, frames, plan);
+            let rows = [
+                ("around the jump", fastest(&held, 140, 230, 0), fastest(&each, 140, 230, 0)),
+                ("after the stop", fastest(&held, 230, frames, 0), fastest(&each, 230, frames, 0)),
+            ];
+            println!("phase {phase}: {rows:.3?}");
+            for (what, h, e) in rows {
+                assert!((h - e).abs() <= 1e-3, "phase {phase}, {what}: body {h:.3} m/s held, {e:.3} at once");
+            }
         }
     }
 

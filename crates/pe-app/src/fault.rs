@@ -342,6 +342,9 @@ impl WorldModel for FaultWorld {
     fn preview_pose(&mut self, stamp: Frame, next: Frame, entry: &pe_seams::SignedEntry) -> Option<pe_seams::ObjectId> {
         self.inner.preview_pose(stamp, next, entry)
     }
+    fn preview_move(&mut self, stamp: Frame, next: Frame, entry: &pe_seams::SignedEntry) -> Option<pe_seams::ObjectId> {
+        self.inner.preview_move(stamp, next, entry)
+    }
     fn set_canonical(&mut self, canonical: bool) {
         self.inner.set_canonical(canonical)
     }
