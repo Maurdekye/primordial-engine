@@ -716,11 +716,11 @@ impl Menu {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
             }
         }
-        // A member's link (@coordinator-opus): the note under the status. Once a link closed nobody can
-        // come back into this session at n = 2, so the button that starts another comes first, and the status lines go
-        // (@xr-eng's Low), on every member alike.
+        // A member's link (@coordinator-opus): the note under the status. Once a link closed and the session can't go
+        // on (always at n = 2; at 3 or more once the rest no longer make the quorum), the button that starts another
+        // comes first, and the status lines go (@xr-eng's Low), on every member alike.
         if let Some(note) = self.host.link_note() {
-            if note.gone {
+            if note.ends {
                 lines.clear();
                 if let Some(i) = b.iter().position(|x| x.id == id::NEW_SESSION) {
                     let new = b.remove(i);
@@ -2181,11 +2181,13 @@ mod tests {
     }
 
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi (@coordinator-opus): a
-    /// member's link note shows under the status; once the link closed, the opener's status lines go and the note
-    /// stays. A joiner's buttons stay as they are.
+    /// member's link note shows under the status; once the link closed and the session can't go on, the opener's
+    /// status lines go and the note stays. A joiner's buttons stay as they are. At 3 players or more a closed link
+    /// whose rest play on changes nothing but the note
+    /// (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess).
     #[test]
     fn a_link_note_shows_and_a_closed_link_puts_new_session_first() {
-        let note = |gone| crate::leave::LinkNote { lines: vec![format!("note {gone}")], gone };
+        let note = |ends| crate::leave::LinkNote { lines: vec![format!("note {ends}")], gone: ends, ends };
         let host = |n| FakeHost {
             log: Log::default(),
             paste: Err("x".into()),
@@ -2205,6 +2207,10 @@ mod tests {
         let joiner = Menu::new(Role::Joiner, Box::new(host(note(true)))).spec(1_000);
         assert_eq!(ids(&joiner), [id::LEAVE]);
         assert_eq!(joiner.lines.last().map(String::as_str), Some("note true"));
+        let on = crate::leave::LinkNote { lines: vec!["the rest play on".into()], gone: true, ends: false };
+        let plays_on = Menu::new(role, Box::new(host(on))).spec(1_000);
+        assert_eq!(ids(&plays_on), [id::NEW_SESSION]);
+        assert_eq!(plays_on.lines, [who_may_join_line(None), "the rest play on".into()], "the status lines stay");
     }
 
     /// In the built-ins sandbox the Sessions page names it, so a guest knows nothing there is kept (@gnosarium-ux;
