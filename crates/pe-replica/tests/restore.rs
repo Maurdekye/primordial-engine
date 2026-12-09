@@ -2153,9 +2153,9 @@ fn finalize_each(
 /// later job starts above the earlier T. A swap leaves its own T out of the frames it passed (a cut there roots from
 /// T's held state), and the later swap replaces that state as the base. A copy-rooted cut at the earlier T going final
 /// after that finalized `Damaged` until the later swap carried the earlier T over into its passed frames; the cuts
-/// between T1 and the later job's base, in neither swap's passed frames, stayed `NotReady` (a run of them went to rung 2)
-/// until T1's held state was kept: T1's cut, rooted from the carried record, puts it at the floor. Every cut from T1 to
-/// T2 goes final `Agreed`, with the others' root.
+/// between T1 and the later job's base, in neither swap's passed frames, stayed `NotReady` (a run of them went to
+/// rung 2) until T1's held state was kept: T1's cut, rooted from the carried record, puts it at the floor. Every cut
+/// from T1 to T2 goes final `Agreed`, with the others' root.
 #[test]
 fn a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees() {
     let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
@@ -2184,12 +2184,44 @@ fn the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over() {
     let root_t1 = oracle.root_at_cut(&at_t1, &mut all).expect("the others' root");
     assert!(pe_seams::Replica::tree(&live, &root_t1).is_some(), "T1's state held while its gap can go final");
     let before = live.scratch().frames;
-    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0, t2.0);
+    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0, t2.0 - K);
     assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
     let (cuts, frames) = (seen.len() as u64, live.scratch().frames - before);
     eprintln!("MEASURED gap {t1:?}..{t2:?}: {cuts} cuts, {frames} frames re-stepped");
     assert!(frames <= (t2.0 - t1.0) + K * cuts, "about the gap once: {frames} frames for {cuts} cuts");
+    // The floor is below T2 and past the later job's base (a keyframe below the push at 300): the ordinary path moved
+    // it there, and T1's state goes with it, not only at T2's `end_swap` (@neon-reviewer's Medium).
     assert!(pe_seams::Replica::tree(&live, &root_t1).is_none(), "T1's state let go once the floor passed its gap");
+    let last = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t2.0, t2.0);
+    assert_eq!(last, vec![(t2.0, Finalized::Agreed)]);
+}
+
+/// (ii), @neon-reviewer's High: every cut in a long gap voted in order before any goes final roots by C2' from the
+/// gap's cursor, about the gap once, each the others' root. The low cut going final then thins the votes' snapshots
+/// (`release`), and each gap cut from T1 + K going final with T1's skipped re-steps a thinned vote's root rather than
+/// going to rung 2: all `Agreed`.
+#[test]
+fn votes_across_a_long_gap_then_its_cuts_going_final_with_t1_s_skipped_agree() {
+    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[300]);
+    let (t1, t2) = (ts[0], ts[1]);
+    let before = live.reruns();
+    let mut votes = 0u64;
+    for f in (t1.0 + K..t2.0).step_by(K as usize) {
+        let cut = cut_at(&s, 1000 + f, f);
+        let theirs = oracle.root_at_cut(&cut, &mut all).expect("the others' root");
+        assert_eq!(live.root_at_cut(&cut, &mut s), Ok(theirs), "the vote at {f}, T1 {t1:?}, T2 {t2:?}");
+        votes += 1;
+    }
+    let counts = live.reruns();
+    let (roots, frames) = (counts.gap_roots - before.gap_roots, counts.gap_frames - before.gap_frames);
+    eprintln!("MEASURED {votes} votes in the gap {t1:?}..{t2:?}: {roots} by C2', {frames} frames re-stepped");
+    assert!(roots > 0, "{counts:?}");
+    assert!(frames <= (t2.0 - t1.0) + K * votes, "about the gap once: {frames} frames for {votes} votes");
+    let low = cut_at(&s, 1064, 64);
+    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
+    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
+    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0 + K, t2.0);
+    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
 }
 
 /// (ii): finality skips T1's cut (the first cut final above the low one is in the gap): every cut from T1 + K to T2

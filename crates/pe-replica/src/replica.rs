@@ -3147,9 +3147,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         } else {
             self.rerun_passed.retain(|f, _| *f > at.frame);
             // (ii): a gap the floor has reached is final through its base: its held state and cursor go.
-            self.rerun_bases.retain(|_, (_, until)| *until > at.frame);
-            let bases = &self.rerun_bases;
-            self.gap_cursor.retain(|t, _| bases.contains_key(t));
             // This cut rooted on the swap's line, so `rerun_root` already ended the run (its uncounted cuts); the
             // cuts counted as stranded alone at or below it are past.
             self.stranded_alone.retain(|c| c.frame > at.frame);
@@ -3553,13 +3550,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }))
     }
 
-    /// (ii), C2': the root of a cut below the standing T in a gap a later swap left: above a replaced swap's T and at or
-    /// below the base of the job that replaced it ([`Self::rerun_bases`]), whose frames are in neither swap's passed
-    /// frames. The base check is C1's: it re-steps from the gap's cursor (the newest state C2' stepped to there, at or
-    /// below the cut) or else that T's held state, with the cut's own entries, only where that state's vector, folded
-    /// on with the cut's entries to the cut's frame, is the cut's set (`set`). Otherwise `None`, and the cut strands as
-    /// before, never a root from a state that lacks or holds what the cut doesn't. The state it steps to is held and
-    /// becomes the gap's cursor (counted: `gap_roots`, `gap_frames`).
+    /// (ii), C2': the root of a cut below the standing T in a gap a later swap left: above a replaced swap's T and at
+    /// or below the base of the job that replaced it ([`Self::rerun_bases`]), whose frames are in neither swap's
+    /// passed frames. The base check is C1's: it re-steps from the gap's cursor (the newest state C2' stepped to
+    /// there, at or below the cut) or else that T's held state, with the cut's own entries, only where that state's
+    /// vector, folded on with the cut's entries to the cut's frame, is the cut's set (`set`). Otherwise `None`, and
+    /// the cut strands as before, never a root from a state that lacks or holds what the cut doesn't. The state it
+    /// steps to is held and becomes the gap's cursor (counted: `gap_roots`, `gap_frames`).
     fn root_in_gap(&mut self, cut: &Cut, set: &Vector, source: &dyn EntrySource) -> Option<Result<Hash, RootError>> {
         let at = cut.at.frame;
         let (&ti, &(root_i, until)) = self.rerun_bases.range(..=at).next_back()?;
@@ -3585,7 +3582,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if let Some(&root) = self.voted.get(&cut.at) {
                 self.reruns.gap_roots += 1;
                 if self.held_here(&root).is_some() {
-                    self.gap_cursor.insert(ti, (at, root));
+                    self.advance_gap_cursor(ti, at, root);
                 }
                 return Some(Ok(root));
             }
@@ -3595,13 +3592,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 root
             });
             if let Ok(root) = result {
-                self.gap_cursor.insert(ti, (at, root));
+                self.advance_gap_cursor(ti, at, root);
                 self.reruns.gap_roots += 1;
                 self.reruns.gap_frames += at.0 - from.0;
             }
             return Some(result);
         }
         None
+    }
+
+    /// (ii): the gap at `ti`'s cursor moves up to `at` and `root`, never down (a cut below it rooted later leaves the
+    /// newer state as the next start; @neon-reviewer's Low).
+    fn advance_gap_cursor(&mut self, ti: Frame, at: Frame, root: Hash) {
+        if self.gap_cursor.get(&ti).is_none_or(|(f, _)| at >= *f) {
+            self.gap_cursor.insert(ti, (at, root));
+        }
     }
 
     /// The held-over rule ([`Self::rerun_root_at`]): the held-over entries of mine `cut` includes whose re-run hasn't
@@ -8090,6 +8095,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// diverged root, my last import's, the roots being served (S2 v1.9), and, of my roots at cuts not final yet,
     /// those something may read (4.1).
     fn release(&mut self) {
+        // (ii): a gap the floor has reached is final through its base: its held state and cursor go, whichever path
+        // moved the floor (`finalize_rerun`, or the ordinary one above a floor T_i's state was put at; @neon-reviewer).
+        let floor = self.floor_frame();
+        self.rerun_bases.retain(|_, (_, until)| *until > floor);
+        let bases = &self.rerun_bases;
+        self.gap_cursor.retain(|t, _| bases.contains_key(t));
         let keep_frames = self.rate.frames(self.config.keep_finals);
         while self.finals.len() > 2 {
             let (newest, oldest) = (self.finals[self.finals.len() - 1].0.frame, self.finals[0].0.frame);
@@ -9166,7 +9177,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 // past the copy's frame, so the cut then goes final below T from the copy's root and vector there
                 // (`rerun_passed`), the floor without a state that only below a standing T exists. With nothing left to
                 // run that swap never comes: rung 2. A root from T's held state whose snapshot `release` let go is
-                // re-stepped from T once.
+                // re-stepped from T once; below T, one from a gap's base (C2', a vote `release` thinned), from there
+                // (@neon-reviewer's High on (ii)).
                 (Ok(mine), Some((t, _)))
                     if self.final_waits_on
                         && self.held_here(&mine).is_none()
@@ -9179,7 +9191,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                         self.reruns.final_waits += 1;
                         return Finalized::NotReady;
                     }
-                    if !from_copy && at.frame >= t {
+                    if !from_copy {
                         self.voted.remove(&at);
                         if let Some(Ok(again)) = self.rerun_root(&cut.cut, &*source)
                             && self.held_here(&again).is_some()
