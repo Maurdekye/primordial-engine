@@ -2350,6 +2350,11 @@ fn an_inline_rollback_below_a_deferred_change_drops_its_job() {
     assert_eq!(counts.deferred_dropped, 1, "{counts:?}");
     assert!(live.rerun_frame().is_none(), "no job left");
     live.advance(Frame(126), &mut s);
+    // The dropped job's record ends unfinished (@engine-architect's L1 on Part 1); the inline rollback's finished.
+    let rep = pe_seams::Replica::resim_report(&mut live);
+    let unfinished: Vec<_> = rep.ended.iter().filter(|e| !e.finished).collect();
+    assert_eq!(unfinished.len(), 1, "{:?}", rep.ended);
+    assert!(unfinished[0].from <= Frame(60), "the job's, from its base: {:?}", unfinished[0]);
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(Frame(126), &mut all);
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
@@ -3042,6 +3047,11 @@ fn a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_
     let counts = live.reruns();
     assert_eq!((counts.started, counts.swaps, counts.install_failed, counts.failed), (1, 0, 1, 0), "{counts:?}");
     assert_eq!(live.faults(), faults + 1, "the refusal is a fault");
+    // The job's record ends unfinished: its swap wasn't installed (@neon-reviewer's Low on the Part 1 Lows).
+    let rep = pe_seams::Replica::resim_report(&mut live);
+    let unfinished: Vec<_> = rep.ended.iter().filter(|e| !e.finished).collect();
+    assert_eq!(unfinished.len(), 1, "{:?}", rep.ended);
+    assert!(unfinished[0].from <= Frame(60), "the job's, from its base: {:?}", unfinished[0]);
     assert_eq!(live.rerun_floor(), None);
     let (mut without, mut s2, _) = small_pit(400, 16, 10_000, None, Some(60));
     without.advance(Frame(present), &mut s2);

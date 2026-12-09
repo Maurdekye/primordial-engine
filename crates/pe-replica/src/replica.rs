@@ -2407,7 +2407,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     self.start_followup();
                 }
                 Installed::Stale => {
-                    // The live line stays as it was; a new job re-runs the late entries from a base below them.
+                    // The live line stays as it was; a new job re-runs the late entries from a base below them. The
+                    // job's record ends unfinished: its swap wasn't installed (@neon-reviewer's Low).
+                    self.resims.job_dropped(self.rerun_thread.is_some());
                     self.reruns.install_failed += 1;
                     self.rerun_pending = Some(self.rerun_low);
                     self.start_followup();
@@ -2418,6 +2420,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     // differs from the others', and those cuts finalize as `Diverged` for the ladder to repair. Rung 1
                     // can't, as `Cv`'s state lacks the late entries (stamped below it): it refuses until an import.
                     let low = self.rerun_low;
+                    self.resims.job_dropped(self.rerun_thread.is_some());
                     self.reruns.install_failed += 1;
                     self.faults += 1;
                     // R2: a deferred change's live line goes back and steps it itself; the cuts holding it are the
@@ -3967,6 +3970,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn drop_rerun(&mut self) {
         if let Some(mut job) = self.rerun.take() {
             self.took_job(job.as_mut(), "dropped");
+            self.resims.job_dropped(self.rerun_thread.is_some());
         }
     }
 

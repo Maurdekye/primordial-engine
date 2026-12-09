@@ -13,6 +13,7 @@
 //! on); and one per re-run job, from its start until it ends, with a yield each advance it ran. A later rollback, a
 //! replay or an import ends an open one unfinished.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use pe_seams::{Frame, LateChange, Resim, ResimReport, ResimRunning};
@@ -64,19 +65,20 @@ pub struct Resims {
     budget: Option<Duration>,
     open: Option<Open>,
     job: Option<OpenJob>,
-    ended: Vec<Resim>,
-    late: Vec<LateChange>,
+    ended: VecDeque<Resim>,
+    late: VecDeque<LateChange>,
     present: Frame,
-    swaps: Vec<Duration>,
+    swaps: VecDeque<Duration>,
     swaps_total: u64,
     swap_ns_max: u64,
 }
 
-fn push<T>(v: &mut Vec<T>, x: T) {
+/// Keeps the newest [`KEPT`]: the oldest goes first (@engine-architect's nit: a ring, not a shift).
+fn push<T>(v: &mut VecDeque<T>, x: T) {
     if v.len() >= KEPT {
-        v.remove(0);
+        v.pop_front();
     }
-    v.push(x);
+    v.push_back(x);
 }
 
 impl Resims {
@@ -193,7 +195,7 @@ impl Resims {
                 j.yields.push((j.frame.0.saturating_sub(j.from.0), j.started.elapsed()));
             }
             (_, job) => {
-                self.end_job(threaded);
+                self.end_job(threaded, true);
                 if let Some((base, at)) = job {
                     let started = Instant::now();
                     self.job =
@@ -203,7 +205,13 @@ impl Resims {
         }
     }
 
-    fn end_job(&mut self, threaded: bool) {
+    /// The running job dropped without a swap (missed, lost, cancelled, or an inline rollback covered it): its record
+    /// ends unfinished (@engine-architect's L1 on Part 1), not at the next advance as a finished one.
+    pub fn job_dropped(&mut self, threaded: bool) {
+        self.end_job(threaded, false);
+    }
+
+    fn end_job(&mut self, threaded: bool, finished: bool) {
         if let Some(j) = self.job.take() {
             let resim = Resim {
                 from: j.from,
@@ -213,7 +221,7 @@ impl Resims {
                 objects: j.objects,
                 // The last advance's yield is its end, not a yield.
                 yields: j.yields[..j.yields.len().saturating_sub(1)].to_vec(),
-                finished: true,
+                finished,
             };
             push(&mut self.ended, resim);
         }
@@ -234,13 +242,13 @@ impl Resims {
             running.push(ResimRunning { on_thread: threaded, behind, objects: j.objects });
         }
         ResimReport {
-            ended: std::mem::take(&mut self.ended),
+            ended: std::mem::take(&mut self.ended).into(),
             running,
-            late: std::mem::take(&mut self.late),
+            late: std::mem::take(&mut self.late).into(),
             restore_ns: self.restore.ns(),
             step_ns: self.step.ns(),
             routing: pe_seams::ResimRouting::default(),
-            swaps: std::mem::take(&mut self.swaps),
+            swaps: std::mem::take(&mut self.swaps).into(),
         }
     }
 }
@@ -301,6 +309,31 @@ mod tests {
         assert_eq!(rep.ended.len(), 1);
         assert!(!rep.ended[0].finished);
         assert_eq!(rep.ended[0].frames, 1);
+    }
+
+    /// @engine-architect's L1 on Part 1: a job dropped without a swap ends its record unfinished, at once.
+    #[test]
+    fn a_dropped_job_ends_its_record_unfinished() {
+        let mut r = Resims::default();
+        r.advanced(Frame(100), Frame(100), Some((Frame(40), Frame(60))), true, 9);
+        r.job_dropped(true);
+        r.advanced(Frame(101), Frame(101), None, true, 9);
+        let rep = r.report(Frame(101), true);
+        assert_eq!(rep.ended.len(), 1, "{:?}", rep.ended);
+        assert!(!rep.ended[0].finished);
+        assert!(rep.running.is_empty());
+    }
+
+    /// The records' cap keeps the newest.
+    #[test]
+    fn the_records_keep_the_newest_at_the_cap() {
+        let mut r = Resims::default();
+        for f in 0..KEPT as u64 + 3 {
+            r.late(Frame(f), Frame(f + 1));
+        }
+        let rep = r.report(Frame(0), false);
+        assert_eq!(rep.late.len(), KEPT);
+        assert_eq!(rep.late[0].frame, Frame(3));
     }
 
     #[test]
