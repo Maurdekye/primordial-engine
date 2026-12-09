@@ -4951,6 +4951,57 @@ fn a_publish_s_feed_row_is_a_write_of_its_object() {
     assert!(reads.wrote.as_ref().is_some_and(|w| w.contains(&lamp)), "and in what it wrote: {:?}", reads.wrote);
 }
 
+/// L4's default-on piece 3 (@engine-architect's ruling (c)), `written_since` itself: after a hash refresh, X is
+/// written (so its hash is stale) and the world saved; then:
+/// - X written again with other bytes: reported when `check` names it, though it was stale already, which a diff of
+///   the stale sets alone (option (a)) misses; not reported when `check` leaves it out.
+/// - X rewritten with the same bytes: not reported (it can't change a root).
+/// - Y, untouched since the refresh, written: reported whatever `check` says.
+///
+/// Red: the already-stale objects not compared (the first case fails).
+#[test]
+fn written_since_reports_a_second_write_to_a_stale_record() {
+    let keys = keys();
+    let (x, y) = (oid(30), oid(31));
+    let mut w = World::new(1, BlobStore::default());
+    let a = keys.key(0);
+    w.admit(pe_world::preset::m1_line(), a, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.create(x, None, a, GENESIS).unwrap();
+    w.create(y, None, a, GENESIS).unwrap();
+    let mut pw = PeWorld::new(w, DomainId(0));
+    // Each gets a `Transform` (a setup edit, before the refresh), so the pose writes below can write it.
+    let mut builder = EntryBuilder::new(&keys, 0);
+    for (n, id) in [x, y].into_iter().enumerate() {
+        let to = Transform::at(Pos::ORIGIN);
+        let row = Row {
+            component: <Transform as pe_sim::Component>::ID,
+            instance: 0,
+            bytes: bytemuck::bytes_of(&to).to_vec(),
+        };
+        let ops = vec![Op::SetRow { id: Target::Existing(id), row }];
+        let e = builder.next(Class::Edit, Frame(1 + n as u64), Bytes::from(tx(ops).encode()));
+        let (outcome, _) = pw.apply(Frame(1 + n as u64), &e);
+        assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+    }
+    pw.world_mut().refresh_tree_cache();
+    // The writes are the trusted pose writes a step's writers make (`write_poses`), not edits, which stamp their target.
+    let put = |pw: &mut PeWorld, id: ObjectId, at: f64| {
+        let pos = Pos::ORIGIN.checked_add(Offset([at, 0.0, 0.0])).expect("in range");
+        assert_eq!(pw.write_poses(&[(id, pos, [0.0, 0.0, 0.0, 1.0])]), Vec::<ObjectId>::new(), "written");
+    };
+    put(&mut pw, x, 1.0);
+    let before = pw.save();
+    put(&mut pw, x, 2.0);
+    assert_eq!(pw.written_since(&before, &|id| id == x), Some(vec![x]), "a second write to a stale record");
+    assert_eq!(pw.written_since(&before, &|_| false), Some(vec![]), "not compared when `check` leaves it out");
+    let before = pw.save();
+    put(&mut pw, x, 2.0);
+    assert_eq!(pw.written_since(&before, &|id| id == x), Some(vec![]), "the same bytes again");
+    let before = pw.save();
+    put(&mut pw, y, 3.0);
+    assert_eq!(pw.written_since(&before, &|_| false), Some(vec![y]), "a first write since the refresh");
+}
+
 /// L4 (b), @neon-reviewer's High 2 (ruling C (3)), on the walk itself: a masked chase tests an entry's objects as
 /// their owners before the apply and after it. Body P (a dynamic ball) holds bodiless nodes X and Y. One edit moves
 /// X to the root and deletes Y. X's owners are P (before) and X (after), and it crossed; Y's is P (before), gone

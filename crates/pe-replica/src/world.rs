@@ -696,6 +696,30 @@ pub trait WorldModel: Send {
     fn object_rows_of(_saved: &Self::Saved) -> Option<Vec<TableRowRec>> {
         None
     }
+    /// Whether [`Self::written_since`] answers (L4's default-on piece 3): a masked chase needs it, so without it, the
+    /// default, a job runs whole (`model_reports_no_non_entry_writes`).
+    fn reports_non_entry_writes(&self) -> bool {
+        false
+    }
+    /// The objects written since `before`, a save of this world taken earlier in the same frame, with no hash refresh
+    /// between (L4's default-on piece 3, @engine-architect's ruling (c)): every object touched since that wasn't
+    /// touched since the last refresh at `before`; of those touched at `before` already, the ones `check` names whose
+    /// record differs now by its bytes (existence, `Node`, every row; not row versions); and the object of every
+    /// object-keyed table row that differs. In id order. With every hash stale at `before` or now (a restore), there is
+    /// no touch set to diff, and every object `check` names is compared. `None`, the default, when the model can't
+    /// tell.
+    fn written_since(&self, _before: &Self::Saved, _check: &dyn Fn(ObjectId) -> bool) -> Option<Vec<ObjectId>> {
+        None
+    }
+    /// What this world wrote to `id`'s record since `before` that differs from `other`'s (L4's default-on piece 3,
+    /// [`crate::ReplicaConfig::masked_check`]'s guard): each part that differs from `other` and changed since
+    /// `before`, as `exists`, `Node`, `<Component>.<field>` (`<Component>.row` without a description), and `table
+    /// <index> tag <byte>` for an object-keyed table row keyed by it (`tag -` for a key that is the id alone); and
+    /// `world pose` when a `Transform` is among them and `id`'s world transform differs from `other`'s. Empty when
+    /// nothing such differs, and, the default, when the model can't tell.
+    fn record_diff(&self, _before: &Self::Saved, _other: &Self::Saved, _id: ObjectId) -> Vec<String> {
+        Vec::new()
+    }
     /// Every object, in id order (L4 (b): a masked copy lists its leaf-side objects at each cut). Empty, the default.
     fn object_ids(&self) -> Vec<ObjectId> {
         Vec::new()

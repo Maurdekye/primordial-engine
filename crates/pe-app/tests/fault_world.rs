@@ -28,7 +28,7 @@ const K: u64 = 8;
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
 
 /// Every `WorldModel` method, as pe-replica's `world.rs` declares them.
-const METHODS: [&str; 56] = [
+const METHODS: [&str; 59] = [
     "ancestry",
     "ancestry_in",
     "apply",
@@ -60,6 +60,8 @@ const METHODS: [&str; 56] = [
     "predicted_from",
     "preview_move",
     "preview_pose",
+    "record_diff",
+    "reports_non_entry_writes",
     "reports_owners",
     "reports_reads",
     "reports_writes",
@@ -85,6 +87,7 @@ const METHODS: [&str; 56] = [
     "write_grounds",
     "write_physics",
     "write_poses",
+    "written_since",
 ];
 
 /// The names of the `fn`s declared at one indent in the block of `src` that opens with the line `open`.
@@ -342,6 +345,26 @@ where
     let done = live.last_rerun().cloned().expect("the job reached the present");
     let rows = sink.lock().unwrap_or_else(|e| e.into_inner()).root_rows.clone();
     (done, live.l4_masked_runs().to_vec(), roots, rows, live.faults())
+}
+
+/// L4's default-on piece 3 (@engine-architect's ruling (c)): a write outside the frame's entries to a record a masked
+/// chase serves from the replaced history sends the job whole by name. The pushed pit's floor (a static, so leafed: L8)
+/// is moved at frame 100's `maintain_transforms` by an amount read from the world root (`FaultWorld::with_stray_write`),
+/// so the replay writes another pose there than the replaced history did. The masked chase goes whole at 100 as
+/// `non_entry_write`, and every root the check compared is the whole copy's. Red: the check removed, the copy serves
+/// the floor's replaced record at the cuts, and its roots differ from the whole copy's.
+#[test]
+fn a_write_outside_entries_to_a_leafed_record_sends_the_job_whole() {
+    let (world, _, _) = pushed_pit();
+    let floor = (world.store().iter::<Body>())
+        .find(|(_, b)| b.kind == body_kind::STATIC)
+        .map(|(id, _)| id)
+        .expect("the pit's static");
+    let run = masked_job(|w| FaultWorld::new(w, None).with_stray_write(Frame(100), floor));
+    let [r] = run.1.as_slice() else { panic!("one masked job: {:?}", run.1) };
+    let violation = r.violation.map(|(v, _)| v);
+    assert_eq!(violation, Some(pe_replica::l4mask::Violation::NonEntryWrite), "{r:?}");
+    assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every compared root is the whole copy's: {r:?}");
 }
 
 /// Re-solve step 4's L4 through pe-app's world model: the pushed pit's late push re-runs masked over `FaultWorld` as

@@ -959,6 +959,85 @@ impl WorldModel for PeWorld {
         row_recs(saved.object_rows())
     }
 
+    fn reports_non_entry_writes(&self) -> bool {
+        true
+    }
+
+    fn written_since(&self, before: &World, check: &dyn Fn(ObjectId) -> bool) -> Option<Vec<ObjectId>> {
+        let (was, now) = (before.store(), self.world.store());
+        let mut out = BTreeSet::new();
+        match (was.stale_hashes(), now.stale_hashes()) {
+            (Some(then), Some(since)) => {
+                out.extend(since.difference(then).copied());
+                out.extend(then.iter().copied().filter(|&id| check(id) && record_differs(was, now, id)));
+            }
+            _ => {
+                let all = was.objects().iter().chain(now.objects()).copied();
+                out.extend(all.filter(|&id| check(id) && record_differs(was, now, id)));
+            }
+        }
+        out.extend(table_writes(before, &self.world));
+        Some(out.into_iter().collect())
+    }
+
+    fn record_diff(&self, before: &World, other: &World, id: ObjectId) -> Vec<String> {
+        let (now, was, b) = (self.world.store(), before.store(), other.store());
+        match (now.exists(id), b.exists(id)) {
+            (false, false) => return Vec::new(),
+            (true, true) => {}
+            (x, y) if x != was.exists(id) => return vec![format!("exists {x} / {y}")],
+            _ => return Vec::new(),
+        }
+        let mut out = Vec::new();
+        if now.node(id) != b.node(id) && now.node(id) != was.node(id) {
+            out.push("Node".to_string());
+        }
+        let comps: BTreeSet<ComponentId> =
+            now.object_rows(id).into_iter().chain(b.object_rows(id)).map(|r| r.0).collect();
+        let mut moved = false;
+        for c in comps {
+            let (x, y, w) = (now.get_raw(c, id), b.get_raw(c, id), was.get_raw(c, id));
+            if x == y || x == w {
+                continue;
+            }
+            let name = now.registry().get(c).map_or_else(|| format!("{c:?}"), |d| d.name().to_string());
+            moved |= c == Transform::ID;
+            match (x, y, w, now.registry().get(c)) {
+                (Some(x), Some(y), Some(w), Some(desc)) => {
+                    for f in desc.fields() {
+                        let at = f.offset as usize;
+                        let len = (f.kind.size() as usize).saturating_mul(f.count as usize);
+                        let part = |r: &[u8]| r.get(at..at + len).map(<[u8]>::to_vec);
+                        if part(x) != part(y) && part(x) != part(w) {
+                            out.push(format!("{name}.{}", f.name));
+                        }
+                    }
+                }
+                _ => out.push(format!("{name}.row")),
+            }
+        }
+        if moved && now.world_transform(id) != b.world_transform(id) {
+            out.push("world pose".to_string());
+        }
+        let keyed = |w: &World| -> BTreeMap<(u8, Vec<u8>), Option<Vec<u8>>> {
+            (w.object_rows().into_iter())
+                .filter(|r| pe_world::tree::row_object(r.table, &r.key) == Some(id))
+                .map(|r| ((r.table, r.key), r.value))
+                .collect()
+        };
+        let (x, y, w) = (keyed(&self.world), keyed(other), keyed(before));
+        let keys: BTreeSet<&(u8, Vec<u8>)> = x.keys().chain(y.keys()).collect();
+        for k in keys {
+            let (vx, vy, vw) = (x.get(k), y.get(k), w.get(k));
+            if vx != vy && vx != vw {
+                let tag = k.1.get(16).map_or_else(|| "-".to_string(), u8::to_string);
+                out.push(format!("table {} tag {tag}", k.0));
+            }
+        }
+        out.dedup();
+        out
+    }
+
     fn object_ids(&self) -> Vec<ObjectId> {
         self.world.store().objects().to_vec()
     }
@@ -1271,6 +1350,22 @@ fn table_writes(before: &World, after: &World) -> Vec<ObjectId> {
     w.sort_unstable();
     w.dedup();
     w
+}
+
+/// Whether `id`'s record differs between two stores by its bytes (L4's default-on piece 3): existence, its `Node` row
+/// (links included), and every row's bytes. Row versions aren't compared: a rewrite with the same bytes can't change a
+/// root, and any other rewrite changes the bytes (@engine-architect).
+fn record_differs(a: &SimStore, b: &SimStore, id: ObjectId) -> bool {
+    match (a.exists(id), b.exists(id)) {
+        (false, false) => false,
+        (true, true) => {
+            let rows = |s: &SimStore| -> Vec<(ComponentId, Vec<u8>)> {
+                s.object_rows(id).into_iter().map(|(c, r, _)| (c, r.to_vec())).collect()
+            };
+            a.node(id) != b.node(id) || rows(a) != rows(b)
+        }
+        _ => true,
+    }
 }
 
 /// The objects an applied entry wrote itself (L4 (b)'s exemption test): created, removed, the rows its ops wrote,

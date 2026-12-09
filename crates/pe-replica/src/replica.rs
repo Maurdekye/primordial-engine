@@ -962,6 +962,8 @@ pub struct MaskedEnd {
     pub stale_reads: (u64, usize),
     pub read_exempt: u64,
     pub read_joined: u64,
+    /// L4's default-on piece 3, window 2: leaf-sourced records `end_frame` wrote with clean inputs (lost at P0).
+    pub end_frame_leaf_writes: u64,
     /// L4 (b), ruling E: the bytes of the replaced history's table rows it held over the cuts it read
     /// (@fable-reviewer's Low: a feed-heavy scene's measure).
     pub row_state_bytes: usize,
@@ -1259,6 +1261,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// A masked job's copy, while it chases K..P0 (crate::l4mask); and what its chase did, once it ended at P0.
     masked: Option<Box<crate::l4mask::Masked<W::Saved>>>,
     masked_end: Option<MaskedEnd>,
+    /// L4's default-on piece 3, window 2: the leaf-sourced records the masked chase's `end_frame` wrote with clean
+    /// inputs, from `set_masked` on. Here rather than on the chase's state, which a rewind restores: a frame stepped
+    /// again counts again, and the count outlives a whole rewind.
+    end_frame_writes: u64,
     /// The last root's `physics_global` (a masked job's check compares it).
     last_global: Option<Hash>,
     /// L4 piece 3: what the job about to start is handed for its dry run ([`crate::l4dry`]), and the reports of the
@@ -1762,6 +1768,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             cut_groups: None,
             masked: None,
             masked_end: None,
+            end_frame_writes: 0,
             last_global: None,
             pending_dry: None,
             l4_masked: Vec::new(),
@@ -3717,6 +3724,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if !self.world.reports_owners() || self.world.object_ids().is_empty() {
             return Err("model_reports_no_owners");
         }
+        if !self.world.reports_non_entry_writes() {
+            return Err("model_reports_no_non_entry_writes");
+        }
         if self.world.scripted() {
             return Err("scripted");
         }
@@ -5138,6 +5148,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // The shadow's record of what the move reads (step 3a of the L4 build).
         let shadow_before = shadowing.then(|| (self.world.players(), self.world.hands(), self.world.respawn_point()));
+        // L4's default-on piece 3: the world as the entries and the pre-physics logic left it (a copy-on-write save),
+        // so the frame's other writers can be checked against what a masked chase serves from the replaced history.
+        let non_entry_from = self.masked.is_some().then(|| self.world.save());
         self.faults += self.move_players();
         stage.movers = t_movers.map_or(0, costs::since).saturating_sub(digest_ns - d_movers);
         let (t_hands, d_hands, s_hands) = (at(), digest_ns, scan_ns);
@@ -5283,12 +5296,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         stage.logic += t_post.map_or(0, costs::since);
         let t_end = at();
         self.faults += u64::from(self.world.maintain_transforms());
+        // Window 1 (zero tolerance): the player moves to `maintain_transforms`.
+        if let Some(before) = non_entry_from {
+            self.check_non_entry_writes(f, &before);
+        }
         self.note_checks(f, mine, live);
         // A rung-1 replay below its cut steps exactly the cut's entries, for my root there: no preview (C4).
         if live {
             self.world.set_canonical(self.replay.as_ref().is_some_and(|r| f < r.cut.at.frame));
         }
+        // Window 2: `end_frame`, which writes outside the entries too (expiries, pending hand packs' poses, every player
+        // row; @engine-architect's Medium on piece 3, and their ruling (A)).
+        let end_from = self.masked.is_some().then(|| self.world.save());
         let acts = self.world.end_frame(f);
+        if let Some(before) = end_from {
+            self.check_end_frame_writes(f, &before);
+        }
         stage.end = t_end.map_or(0, costs::since);
         // The step's couplings and moves, drained once for every log that reads them (the physics log, step 0's
         // recorder and the reach observer).
@@ -5964,6 +5987,101 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// L4 (b), ruling C: the copy's leaf-side objects (an object whose owning body, the first of its ancestors the
     /// physics has a body for, is parked), in id order.
+    /// L4's default-on piece 3 (@engine-architect's ruling (c)): the writes this masked frame made outside its entries,
+    /// from the player moves to `maintain_transforms` (`before` is the world as the entries left it). One to an object
+    /// a leafed body owns (walked in either world, as ruling C's owner walk does), or to an object-keyed table row of
+    /// one, sends the job whole as [`crate::l4mask::Violation::NonEntryWrite`]; so does a model that can't tell.
+    fn check_non_entry_writes(&mut self, f: Frame, before: &W::Saved) {
+        let Some(m) = self.masked.as_deref() else { return };
+        let leafed = m.leafed();
+        let owner = |anc: Vec<ObjectId>| anc.into_iter().find(|&a| self.physics.has_body(a));
+        let owned = |id: ObjectId| {
+            owner(self.world.ancestry(id)).is_some_and(|b| leafed.contains(&b))
+                || owner(W::ancestry_in(before, id)).is_some_and(|b| leafed.contains(&b))
+        };
+        let hit = match self.world.written_since(before, &owned) {
+            Some(written) => written.into_iter().any(owned),
+            None => true,
+        };
+        if hit {
+            self.masked.as_deref_mut().expect("masked").note(crate::l4mask::Violation::NonEntryWrite, f);
+        }
+    }
+
+    /// L4's default-on piece 3, window 2 (@engine-architect's ruling (A), then (i)): the writes `end_frame` made
+    /// (`before` is the world just before it). What it writes to a leaf-sourced record is stale-derived, in a record
+    /// that is stale already (a parked body's `Transform` stays K's): the player row's `moved` and `prev_feet` come
+    /// from it, a hand's local `Transform` is placed against it (its world pose is the pack's), and a standing body's
+    /// ground row lapses, since the copy's physics never renews it. The soundness is the stale-read argument, not
+    /// equality with the replaced history (the rule of record is section 7 of @engine-architect's L4 design note: a
+    /// new reader of these fields goes there first). Before P0 the only readers are entries, whose reads of these
+    /// records are stale reads and go through L4 (b)'s test (exempt or join), and `end_frame` itself. Roots take the
+    /// leaf-sourced leaves and rows from the root log, `move_players` skips parked bodies, the physics keeps them
+    /// parked, a logic stage sends the job whole, and P0 replaces every such record and row.
+    ///
+    /// That holds while everything `end_frame` read for the record is the replaced history's or stale the same way:
+    /// the record and its owner's rows, the hand's existence (an edit deleting a hand reaches it), the ancestry
+    /// `place`, `place_in_body` and `world_transform` walk, the inputs-table rows keyed by it (packs, body packs,
+    /// moves, grounds, claims, cooldowns, fingers: only entries write those, and one that differs touching a
+    /// leaf-sourced object joins it), the frame and the settings. So such a write is counted (`end_frame_writes`)
+    /// unless one of those is
+    /// dirty: a reached or dirty object in its ancestry (itself and its owner included), or a failing edit that may
+    /// have written any table ([`crate::l4mask::Masked::end_frame_clean`]). A dirty one, or a model that
+    /// can't tell, sends the job whole ([`crate::l4mask::Violation::NonEntryWrite`]).
+    fn check_end_frame_writes(&mut self, f: Frame, before: &W::Saved) {
+        let Some(m) = self.masked.as_deref() else { return };
+        let leafed = m.leafed();
+        let owner = |anc: Vec<ObjectId>| anc.into_iter().find(|&a| self.physics.has_body(a));
+        let owned = |id: ObjectId| {
+            owner(self.world.ancestry(id)).is_some_and(|b| leafed.contains(&b))
+                || owner(W::ancestry_in(before, id)).is_some_and(|b| leafed.contains(&b))
+        };
+        let (clean, hit) = match self.world.written_since(before, &owned) {
+            Some(written) => {
+                let (mut clean, mut hit) = (Vec::new(), false);
+                for id in written.into_iter().filter(|&id| owned(id)) {
+                    let anc = self.world.ancestry(id).into_iter().chain(W::ancestry_in(before, id)).chain([id]);
+                    if m.end_frame_clean(anc) {
+                        clean.push(id);
+                    } else {
+                        hit = true;
+                    }
+                }
+                (clean, hit)
+            }
+            None => (Vec::new(), true),
+        };
+        self.end_frame_writes += clean.len() as u64;
+        let check = self.config.masked_check;
+        let m = self.masked.as_deref_mut().expect("masked");
+        m.end_frame_last = clean;
+        m.end_frame_from = check.then(|| before.clone());
+        if hit {
+            m.note(crate::l4mask::Violation::NonEntryWrite, f);
+        }
+    }
+
+    /// The leaf-sourced objects the last masked frame's `end_frame` wrote cleanly (window 2), for
+    /// [`crate::ReplicaConfig::masked_check`]'s comparison with the whole copy.
+    pub(crate) fn end_frame_last(&self) -> &[ObjectId] {
+        self.masked.as_deref().map_or(&[], |m| m.end_frame_last.as_slice())
+    }
+
+    /// The world just before the last masked frame's `end_frame`, with the check on.
+    pub(crate) fn end_frame_from(&self) -> Option<&W::Saved> {
+        self.masked.as_deref().and_then(|m| m.end_frame_from.as_ref())
+    }
+
+    /// Whether `id` is a hand of this world model's.
+    pub(crate) fn is_hand(&self, id: ObjectId) -> bool {
+        hands::is_hand(&self.world.hands(), id)
+    }
+
+    /// Window 2's clean writes so far, rewinds' frames counted again.
+    pub(crate) fn end_frame_writes(&self) -> u64 {
+        self.end_frame_writes
+    }
+
     fn leaf_side(&self, leafed: &BTreeSet<ObjectId>) -> Vec<ObjectId> {
         let owner = |anc: Vec<ObjectId>| anc.into_iter().find(|&a| self.physics.has_body(a));
         (self.world.object_ids().into_iter())
@@ -6020,6 +6138,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stale_reads: (m.stale_read_entries, m.stale_read_objects.len()),
             read_exempt: m.read_exempt,
             read_joined: m.read_joined,
+            end_frame_leaf_writes: self.end_frame_writes,
             derived: m.derived,
             row_state_bytes: m.row_state_bytes(),
         });
@@ -6028,6 +6147,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// A masked chase starts on this copy at its frame (K): its reach is unparked, the rest parked.
     pub(crate) fn set_masked(&mut self, m: crate::l4mask::Masked<W::Saved>) {
         self.masked = Some(Box::new(m));
+        self.end_frame_writes = 0;
     }
 
     /// Whether a masked chase was handed a grouped ring key at `f` (a rewind can start there; piece 5).

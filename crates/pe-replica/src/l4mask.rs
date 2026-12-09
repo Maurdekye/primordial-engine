@@ -231,11 +231,17 @@ pub enum Violation {
     /// starts masked; this covers scripts only the copy has (a module the live history removed after K, or one the
     /// job's own change commits that activates before P0). The job runs whole from K.
     Scripted,
+    /// L4's default-on piece 3 (@engine-architect's ruling (c)): a write outside the frame's entries (the player
+    /// moves, the write-back, the post-physics logic, `maintain_transforms`, `end_frame`) to an object a leafed body
+    /// owns, or to an object-keyed table row of one. The chase serves those records from the replaced history, so a
+    /// write the copy made there would be lost. This is the fail-closed check that keeps it from happening unseen.
+    /// The job runs whole from K.
+    NonEntryWrite,
 }
 
 impl Violation {
     /// Every kind, in declaration order: [`crate::rerun::MaskCounts`] counts them by their place here.
-    pub const ALL: [Violation; 9] = [
+    pub const ALL: [Violation; 10] = [
         Violation::Created,
         Violation::Straddle,
         Violation::RowMissing,
@@ -245,6 +251,7 @@ impl Violation {
         Violation::RowBase,
         Violation::JoinUnreached,
         Violation::Scripted,
+        Violation::NonEntryWrite,
     ];
 
     /// Its name in reports, as the start's refusals are named.
@@ -259,6 +266,7 @@ impl Violation {
             Violation::RowBase => "row_base",
             Violation::JoinUnreached => "join_unreached",
             Violation::Scripted => "scripted",
+            Violation::NonEntryWrite => "non_entry_write",
         }
     }
 
@@ -275,6 +283,7 @@ impl Violation {
             Violation::RowBase => 6,
             Violation::JoinUnreached => 7,
             Violation::Scripted => 8,
+            Violation::NonEntryWrite => 9,
         }
     }
 }
@@ -342,6 +351,11 @@ pub(crate) struct Masked<S> {
     /// Of those, the entries whose stale reads the exemption test let stand, and those whose reads joined.
     pub read_exempt: u64,
     pub read_joined: u64,
+    /// L4's default-on piece 3, window 2 (@engine-architect's ruling (A)): the leaf-sourced records the last frame's
+    /// `end_frame` wrote with clean inputs, and the world just before it (the masked check compares what it wrote with
+    /// the whole copy's).
+    pub end_frame_last: Vec<ObjectId>,
+    pub end_frame_from: Option<S>,
     /// The job's dirty set (@fable-reviewer's (c)): what the entries that failed the exemption test wrote, by object
     /// and by table (a member's push window; `dirty_tables` for every other table: any failing edit may write one).
     dirty: BTreeSet<ObjectId>,
@@ -389,6 +403,8 @@ impl<S> Masked<S> {
             stale_read_entries: 0,
             stale_read_objects: BTreeSet::new(),
             read_exempt: 0,
+            end_frame_last: Vec::new(),
+            end_frame_from: None,
             read_joined: 0,
             dirty: BTreeSet::new(),
             dirty_push: BTreeSet::new(),
@@ -595,6 +611,18 @@ impl<S> Masked<S> {
         }
         self.applied += 1;
         true
+    }
+
+    /// Window 2's dirty test (L4's default-on piece 3, @engine-architect's ruling (A)): whether an `end_frame` write to
+    /// a leaf-sourced record read only what the job left as the replaced history had it. `anc`: the record, its
+    /// ancestry in either world, its owner among them. Not clean: any of them reached or dirty, or `dirty_tables` (a
+    /// failing edit may have written any inputs-table row: packs, body packs, moves, grounds, claims, cooldowns,
+    /// fingers). `dirty_push` is left out on purpose, and must stay out: the push windows are keyed by member only
+    /// (`NoObject`), so their expiry writes no leaf-sourced record, and no `end_frame` write to one reads them; the
+    /// copy's own push table is the new line's, kept at P0. With it in, every job whose change is a push would go
+    /// whole at the push's frame (@engine-architect agreed).
+    pub fn end_frame_clean(&self, mut anc: impl Iterator<Item = ObjectId>) -> bool {
+        !self.dirty_tables && anc.all(|a| !self.reach.contains(&a) && !self.dirty.contains(&a))
     }
 
     /// L4 (b), an applied entry's reads (@fable-reviewer's exemption test): in the copy, a leaf-sourced object's

@@ -423,6 +423,13 @@ where
     }
 }
 
+/// The parts of a leaf-sourced record a masked copy's `end_frame` may write differently from the replaced history
+/// ([`crate::ReplicaConfig::masked_check`]'s guard, L4's default-on piece 3, @engine-architect's ruling (i)): the player
+/// row's `moved` and `prev_feet` (from the parked body's K-era `Transform`) and a standing body's ground row in the
+/// hand-packs table (tag 3), which lapses in the copy. A hand's local `Transform` may differ too, with its world pose
+/// the whole copy's. Section 7 of @engine-architect's L4 design note is the rule of record.
+pub const END_FRAME_STALE: [&str; 3] = ["Player.moved", "Player.prev_feet", "table 7 tag 3"];
+
 /// What a masked job's chase did (L4 piece 4): handed over at P0, or went whole at a violation, and, with
 /// [`crate::ReplicaConfig::masked_check`], how its roots and P0 state compared with a whole copy beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -469,6 +476,15 @@ pub struct MaskReport {
     /// Piece 7: whether the job kept the base's whole state at K (handed over with the swap), and, with the check on,
     /// whether it equals the whole copy's state at K (its physics image and vector).
     pub k_state: (bool, Option<bool>),
+    /// L4's default-on piece 3, window 2 (@engine-architect's ruling (A)): the leaf-sourced records `end_frame` wrote
+    /// with clean inputs ([`crate::replica::MaskedEnd::end_frame_leaf_writes`]).
+    pub end_frame_leaf_writes: u64,
+    /// With the check on, each of those compared with the whole copy's record right after the same `end_frame`; those
+    /// that differed only as [`END_FRAME_STALE`] allows; and the first few that differed otherwise (frame, object,
+    /// what differs), which is a finding.
+    pub end_frame_compared: u64,
+    pub end_frame_stale: u64,
+    pub end_frame_differs: Vec<String>,
 }
 
 /// What the replica's re-runs did, for test 8's report (P3).
@@ -584,11 +600,12 @@ pub struct RerunCounts {
 
 /// Every reason a job with masked jobs on runs whole from its start (`MaskReport::refused`): the live side's
 /// `mask_start` refusals, then the copy's build's. [`MaskCounts::refused`] counts by place here.
-pub const MASK_REFUSALS: [&str; 22] = [
+pub const MASK_REFUSALS: [&str; 23] = [
     "model_reports_no_writes",
     "model_reports_no_nesting",
     "model_reports_no_reads",
     "model_reports_no_owners",
+    "model_reports_no_non_entry_writes",
     "scripted",
     "old_line_keys",
     "logs_short",
@@ -627,12 +644,16 @@ pub struct MaskCounts {
     pub violations: [u64; crate::l4mask::Violation::ALL.len()],
     /// Went whole from a join's rewind frame, whose reach the restore wouldn't take masked (`MaskReport::whole_from`).
     pub whole_from: u64,
+    /// Not a job count: the leaf-sourced records masked chases' `end_frame` wrote with clean inputs, summed
+    /// ([`MaskReport::end_frame_leaf_writes`]; window 2 of L4's default-on piece 3).
+    pub end_frame_leaf_writes: u64,
 }
 
 impl MaskCounts {
     /// Counts one job's report.
     pub fn count(&mut self, r: &MaskReport) {
         self.reports += 1;
+        self.end_frame_leaf_writes += r.end_frame_leaf_writes;
         if let Some(why) = r.refused {
             match MASK_REFUSALS.iter().position(|&w| w == why) {
                 Some(i) => self.refused[i] += 1,
@@ -660,8 +681,8 @@ impl MaskCounts {
         self.violations[v.index()]
     }
 
-    /// Every nonzero count by name: `handed`, `whole_from`, `refused_other`, each refusal reason, and each violation
-    /// as `whole_at_<kind>` (the harness rows print these).
+    /// Every nonzero count by name: `handed`, `whole_from`, `refused_other`, each refusal reason, each violation as
+    /// `whole_at_<kind>`, and last `end_frame_leaf_writes`, a write count (the harness rows print these).
     pub fn named(&self) -> Vec<(String, u64)> {
         let fixed = [("handed", self.handed), ("whole_from", self.whole_from), ("refused_other", self.refused_other)];
         (fixed.into_iter().map(|(n, c)| (n.to_string(), c)))
@@ -670,6 +691,7 @@ impl MaskCounts {
                 (crate::l4mask::Violation::ALL.iter().zip(self.violations))
                     .map(|(v, c)| (format!("whole_at_{}", v.name()), c)),
             )
+            .chain([("end_frame_leaf_writes".to_string(), self.end_frame_leaf_writes)])
             .filter(|&(_, c)| c > 0)
             .collect()
     }
@@ -895,6 +917,10 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             tail_keys,
             twin_lost: 0,
             k_state: (k_kept, k_equal),
+            end_frame_leaf_writes: 0,
+            end_frame_compared: 0,
+            end_frame_stale: 0,
+            end_frame_differs: Vec::new(),
         });
         self.keep_masked_state();
         self
@@ -923,8 +949,43 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             tail_keys: (0, 0),
             twin_lost: 0,
             k_state: (false, None),
+            end_frame_leaf_writes: 0,
+            end_frame_compared: 0,
+            end_frame_stale: 0,
+            end_frame_differs: Vec::new(),
         });
         self
+    }
+
+    /// With the check on: what the copy's `end_frame` wrote at `f` to each leaf-sourced record it wrote cleanly (window
+    /// 2 of L4's default-on piece 3), against the whole copy's record after the same `end_frame`. The whole copy's is
+    /// the new line's, which for a record nothing reached is the replaced history's. @engine-architect's ruling (i):
+    /// those writes are stale-derived, and may differ only in [`END_FRAME_STALE`], or in a hand's local `Transform`
+    /// whose world pose is the whole copy's (the pack's: `in_reach` reads the world pose). Anything else differing is
+    /// a finding.
+    fn compare_end_frame(
+        copy: &crate::ReplicaImpl<W>,
+        whole: &crate::ReplicaImpl<W>,
+        f: Frame,
+        report: Option<&mut MaskReport>,
+    ) {
+        let Some(r) = report else { return };
+        let Some(before) = copy.end_frame_from() else { return };
+        let theirs = whole.world().save();
+        for &id in copy.end_frame_last() {
+            r.end_frame_compared += 1;
+            let diff = copy.world().record_diff(before, &theirs, id);
+            let hand = copy.is_hand(id);
+            let pose = diff.iter().any(|d| d == "world pose");
+            let bad: Vec<&String> = (diff.iter())
+                .filter(|d| !END_FRAME_STALE.contains(&d.as_str()) && !(hand && d.starts_with("Transform.") && !pose))
+                .collect();
+            r.end_frame_stale += u64::from(!diff.is_empty() && bad.is_empty());
+            if !bad.is_empty() && r.end_frame_differs.len() < 12 {
+                let hand = if hand { " (hand)" } else { "" };
+                r.end_frame_differs.push(format!("{f:?} {id:?}{hand}: {}", diff.join("; ")));
+            }
+        }
     }
 
     /// The masked chase ends: `violation` sends the job whole from its base, the roots it passed below the
@@ -935,6 +996,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         if let Some(r) = report.as_mut() {
             r.violation = violation;
             r.end = self.copy.replica().masked_end();
+            r.end_frame_leaf_writes = self.copy.replica().end_frame_writes();
         }
         self.mask_report = report;
         // The kept masked states are done with (@neon-reviewer's L5).
@@ -1086,6 +1148,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
                 if let Some(t) = self.twin.as_mut() {
                     let whole = t.end_frame()?;
                     Self::compare_phys(self.copy.replica(), t.replica(), f, self.mask.as_mut());
+                    Self::compare_end_frame(self.copy.replica(), t.replica(), f, self.mask.as_mut());
                     if let (Some(r), Some(m)) = (root, self.mask.as_mut()) {
                         m.compared += 1;
                         if whole != Some(r) {
@@ -1371,6 +1434,10 @@ mod tests {
             tail_keys: (0, 0),
             twin_lost: 0,
             k_state: (false, None),
+            end_frame_leaf_writes: 0,
+            end_frame_compared: 0,
+            end_frame_stale: 0,
+            end_frame_differs: Vec::new(),
         }
     }
 

@@ -509,6 +509,23 @@ fn masked_runs<W: WorldModel>(live: &ReplicaImpl<W>) -> Vec<pe_replica::rerun::M
         counted.count(r);
     }
     assert_eq!(live.reruns().mask, counted, "every masked report counted once, by how it went: {reports:?}");
+    // L4's default-on piece 3, @engine-architect's ruling (i): with the check on, what `end_frame` wrote with clean
+    // inputs to a leaf-sourced record differs from the whole copy's only in the stale-derived parts
+    // (`pe_replica::rerun::END_FRAME_STALE`, and a hand's local `Transform` with its world pose the whole copy's).
+    for r in &reports {
+        println!(
+            "ENDFRAME {}: leaf writes {} compared {} stale {}",
+            std::thread::current().name().unwrap_or("?"),
+            r.end_frame_leaf_writes,
+            r.end_frame_compared,
+            r.end_frame_stale
+        );
+        assert!(
+            r.end_frame_differs.is_empty(),
+            "end_frame's writes differ only where stale: {:#?}",
+            r.end_frame_differs
+        );
+    }
     reports
 }
 
@@ -4577,6 +4594,9 @@ fn masked_equals_whole(lane: &Lane) -> pe_replica::rerun::MaskReport {
     assert_eq!(r.first_phys_diff, None, "the copy's physics log is the whole copy's, frame by frame: {r:?}");
     assert_eq!(r.twin_lost, 0, "the check compared through every rewind: {r:?}");
     assert_eq!(r.k_state, (true, Some(true)), "K's whole state kept, the whole copy's there: {r:?}");
+    // L4's default-on piece 3, @engine-architect's condition on ruling (A): every leaf-sourced record `end_frame`
+    // wrote with clean inputs equals the whole copy's (the replaced history's) right after it.
+    assert!(r.end_frame_differs.is_empty(), "clean end_frame writes are the history's: {:#?}", r.end_frame_differs);
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root at 416 as with masked jobs off");
     assert_eq!(faults_on, faults_off);
@@ -6322,7 +6342,73 @@ fn unaffected_players_walking_with_their_hands_moving_stay_parked() {
     assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
     let end = r.end.as_ref().expect("checked");
     assert!(end.stale_reads.0 > 0 && end.read_joined == 0, "their stale reads let stand: {r:?}");
+    // Window 2 of L4's default-on piece 3: the parked players' rows and their hands' poses `end_frame` writes each
+    // frame are counted, and compared with the whole copy's (`masked_runs`); the walkers' differ where stale.
+    assert!(r.end_frame_compared > 0 && r.end_frame_leaf_writes >= r.end_frame_compared, "{r:?}");
+    assert!(r.end_frame_stale > 0, "the walkers' moved and their hands' local poses are stale-derived: {r:?}");
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// L4's default-on piece 3, window 2's dirty test (@engine-architect's ruling (A)): members 0 and 3 walk with their
+/// hands moving (parked: member 1's late push hits box 0 at 100), and member 1's late repaint of box 0 at 110, an edit
+/// the replaced history lacks, touches only the reach. A failing edit may write any table, the inputs tables
+/// `end_frame` reads for the parked players among them, so their `end_frame` writes from 110 on are dirty: the job goes
+/// whole from K at 110 (`NonEntryWrite`). Every root still equals the whole run's. Red: the dirty test dropped (the
+/// job stays masked through P0).
+#[test]
+fn a_failing_edit_sends_a_parked_player_s_end_frame_writes_whole() {
+    use pe_world::components::Appearance;
+    use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+    let run = |masked: bool| {
+        let (live, mut s, late, boxes) = plane_pit(masked, &[0, 3], None, None, &[0, 3], None);
+        let paint = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Appearance::default() };
+        let row = Row {
+            component: <Appearance as pe_sim::Component>::ID,
+            instance: 0,
+            bytes: bytemuck::bytes_of(&paint).to_vec(),
+        };
+        let ops = vec![Op::SetRow { id: Target::Existing(boxes[0]), row }];
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        let b = EntryBuilder::on_line(&keys(), 1, LINE);
+        let mut e = b.clone().next_unsigned(Class::Edit, Frame(110), Bytes::from(tx.encode()));
+        let nonce = keys().nonce(1, 4);
+        e.chain = pe_seams::ChainId::new(LINE, keys().key(1), nonce);
+        e.nonce = Some(nonce);
+        let repaint = b.sign(e);
+        let mut live = live.with_reruns().with_swaps(15);
+        drive(&mut live, &mut s, 160, Some(0), None);
+        s.add(late);
+        s.add(repaint);
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(live.reruns().swaps >= 1, "the job swapped in");
+        live.advance(Frame(420), &mut s);
+        (live.live_root(Frame(416)), masked_runs(&live), live.faults())
+    };
+    let (whole, _, faults_off) = run(false);
+    let (masked, reports, faults_on) = run(true);
+    let r = reports.first().expect("a masked chase");
+    println!("dirty end_frame: {} reports; violation {:?} joins {:?}", reports.len(), r.violation, r.joins);
+    assert_eq!(r.refused, None, "{r:?}");
+    assert_eq!(
+        r.violation,
+        Some((pe_replica::l4mask::Violation::NonEntryWrite, Frame(110))),
+        "the parked players' end_frame writes after the failing edit are dirty: {r:?}"
+    );
+    assert!(r.end_frame_leaf_writes > 0, "their clean writes before 110 counted: {r:?}");
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
     assert_eq!(faults_on, faults_off);

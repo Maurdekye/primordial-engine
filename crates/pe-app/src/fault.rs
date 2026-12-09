@@ -34,8 +34,8 @@ use pe_replica::world::{
 };
 use pe_replica::{PeWorld, Phase, ScriptRunner, WorldModel};
 use pe_seams::{
-    Activation, CutImport, DomainId, Frame, Hash, ImportError, MemberKey, ObjectId, Outcome, Pos, SignedEntry, Stage,
-    Tree, ViewObject,
+    Activation, CutImport, DomainId, Frame, Hash, ImportError, MemberKey, ObjectId, Offset, Outcome, Pos, SignedEntry,
+    Stage, Tree, ViewObject,
 };
 use pe_world::World;
 use pe_world::components::{Shape, shape_kind};
@@ -276,12 +276,14 @@ pub struct FaultWorld {
     fault: Option<Arc<Fault>>,
     /// This process's deliberate slowdown (`--slow-frame`, [`crate::slowframe`]): each simulated frame waits it out.
     slow: Option<Arc<crate::slowframe::SlowFrame>>,
+    /// A test seam, never set in the app ([`FaultWorld::with_stray_write`]).
+    stray: Option<(Frame, ObjectId)>,
 }
 
 impl FaultWorld {
     /// `inner` with `fault`, and this process's armed slowdown, if any ([`crate::slowframe::armed`]).
     pub fn new(inner: PeWorld, fault: Option<Arc<Fault>>) -> FaultWorld {
-        FaultWorld { inner, fault, slow: crate::slowframe::armed() }
+        FaultWorld { inner, fault, slow: crate::slowframe::armed(), stray: None }
     }
 
     /// The same with `slow` in place of the process's slowdown: a test slows one replica.
@@ -298,6 +300,16 @@ impl FaultWorld {
     /// The world itself.
     pub fn world(&self) -> &World {
         self.inner.world()
+    }
+
+    /// Test seam for L4's default-on piece 3's red, never used in the app: at the end of frame `at`'s step (its
+    /// `maintain_transforms`), `body`'s pose moves along x by the world root's first byte in tenths of a millimetre.
+    /// A write outside the frame's entries that reads the whole world, so a history that differs anywhere writes a
+    /// different pose.
+    #[doc(hidden)]
+    pub fn with_stray_write(mut self, at: Frame, body: ObjectId) -> FaultWorld {
+        self.stray = Some((at, body));
+        self
     }
 }
 
@@ -394,6 +406,14 @@ impl WorldModel for FaultWorld {
         self.inner.write_grounds(grounds)
     }
     fn maintain_transforms(&mut self) -> u32 {
+        if let Some((_, body)) = self.stray.filter(|&(at, _)| self.inner.world().frame() == at) {
+            let shift = f64::from(self.inner.root().0[0]) * 1e-4;
+            if let Ok(Some(row)) = self.inner.body(body)
+                && let Ok(pos) = row.pos.checked_add(Offset([shift, 0.0, 0.0]))
+            {
+                self.inner.write_poses(&[(body, pos, row.rotation)]);
+            }
+        }
         self.inner.maintain_transforms()
     }
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
@@ -475,6 +495,15 @@ impl WorldModel for FaultWorld {
     }
     fn ancestry_in(saved: &World, id: ObjectId) -> Vec<ObjectId> {
         PeWorld::ancestry_in(saved, id)
+    }
+    fn reports_non_entry_writes(&self) -> bool {
+        self.inner.reports_non_entry_writes()
+    }
+    fn written_since(&self, before: &World, check: &dyn Fn(ObjectId) -> bool) -> Option<Vec<ObjectId>> {
+        self.inner.written_since(before, check)
+    }
+    fn record_diff(&self, before: &World, other: &World, id: ObjectId) -> Vec<String> {
+        self.inner.record_diff(before, other, id)
     }
 }
 
