@@ -69,7 +69,7 @@ use pe_world::components::{
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
-use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase};
+use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase, perm};
 
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
@@ -190,7 +190,9 @@ impl PeWorld {
     /// its void is known) is dropped like any voided entry, and the re-simulation brings the hands back.
     ///
     /// A `Remove` (S3 v1.13) is the same for the key it removes, at the `Remove`'s stamp: [`Self::leave_of`]. Who may
-    /// remove is S3's fold; a `Remove` S3 voids is dropped like any voided entry. (S3 v1.14) A silence vote
+    /// remove is decided here too, at the entry's place in the replay (M2 F4a, pe-seams membership.rs): only an admin
+    /// of the table there, never of itself, else refused (`NoPermission`), so a late kick re-runs from its stamp like
+    /// any late entry. While S3 still voids, a `Remove` it voids is dropped like any voided entry. (S3 v1.14) A silence vote
     /// (`Remove{k, Silent}`) is nothing in the world; S3's removal by the tally reaches the world by the remaining
     /// members' `Remove{k, Departed}`, k's leave at the first of them, and nothing at the others.
     fn leave(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
@@ -248,15 +250,26 @@ impl PeWorld {
             }
             Class::Protocol if pe_seams::is_leave(entry) => self.leave(entry),
             Class::Protocol if pe_seams::Remove::of(entry).is_some() => match pe_seams::Remove::of(entry).flatten() {
-                Some(pe_seams::Remove { key, reason: RemoveReason::Admin }) => self.leave_of(key, entry),
+                // M2 F4a (membership by stamp, pe-seams membership.rs): only an admin kicks, and never itself; a kick
+                // by anyone else is refused and does nothing.
+                Some(pe_seams::Remove { key, reason: RemoveReason::Admin }) => {
+                    let author = entry.entry.author;
+                    if key == author || !self.world.permits(author, perm::ADMIN) {
+                        return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
+                    }
+                    self.leave_of(key, entry)
+                }
                 // A silence vote is S3's alone (agreement.md 8, "Silent members"): nothing in the world.
                 Some(pe_seams::Remove { reason: RemoveReason::Silent, .. }) => (applied(), Effects::default()),
                 // The world follows S3's removal of a silent member (S3 v1.14): k's leave, as for an admin's `Remove`.
                 // Every remaining member signs one, so after the first a key with no row is a true no-op: no refusal,
                 // nothing written, whatever the number of duplicates (@world-model). Only here: any
                 // other path to `World::leave` with no row keeps its refusal.
+                // M2 F4a: a departure needs a member as its author, as every action does.
                 Some(pe_seams::Remove { key, reason: RemoveReason::Departed }) => {
-                    if self.world.permits(key, 0) {
+                    if !self.world.permits(entry.entry.author, 0) {
+                        (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default())
+                    } else if self.world.permits(key, 0) {
                         self.leave_of(key, entry)
                     } else {
                         (applied(), Effects::default())
@@ -276,8 +289,13 @@ impl PeWorld {
     /// place in the final log. pe-world records the key with the role the entry names and creates its two hands, owned
     /// by it, at the entry's frame (`World::admit`), so every replica holds the joiner from the same frame, and the
     /// world at the reconfiguring cut E, which E's certificate covers, holds it for the joiner's import. Who may admit
-    /// is S3's governance fold: an `Admit` S3 voids (`NotAuthorized`, `NoChange`) and this replica stepped before its
-    /// void was known is dropped like any voided entry. Refused here, as S3 voids it: a malformed payload. A key that
+    /// is judged here at the entry's place (M2 F4a, pe-seams membership.rs): an author without the ADMIN bit in the
+    /// table there is refused (`NoPermission`), forged admin claims included (the user's ruling of 2026-12-08: every
+    /// machine checks the admin grant itself). While S3 still voids, an `Admit` it voids (`NotAuthorized`, `NoChange`)
+    /// and this replica stepped before its void was known is dropped like any voided entry. The two can disagree the
+    /// other way until F6 removes S3's voids: an admin kicked at s whose `Admit` is stamped between s and the epoch
+    /// switch is effective for S3 and refused here, so S3 holds a member this world has no row for. Nothing in pe-app,
+    /// pe-api or pe-mcp writes a kick today, so no app run reaches it. Refused here as well: a malformed payload. A key that
     /// is a member of the world already is a returning member (F3's n = 2 branch: B on the new line, which S3's epoch
     /// doesn't hold yet): `World::admit` keeps its hands and permissions and spawns nothing. In a session's own line S3
     /// voids such an `Admit` (`NoChange`), so stepping it before the void is known changes nothing.
@@ -285,6 +303,10 @@ impl PeWorld {
     fn admit(&mut self, frame: Frame, entry: &SignedEntry, admit: Option<pe_seams::Admit>) -> (Outcome, Effects) {
         let refused = |reason| (Outcome::Refused { op: None, reason }, Effects::default());
         let Some(admit) = admit else { return refused(Reason::Malformed) };
+        // M2 F4a (membership by stamp): only an admin's `Admit` has an effect, judged at its place in the replay.
+        if !self.world.permits(entry.entry.author, perm::ADMIN) {
+            return refused(Reason::NoPermission);
+        }
         // Where it stands: the lowest slot of the genesis row no hand takes, read from the world as it stands when this
         // `Admit` applies (pe-world's `World::join_spawn`, world-model.md 2.4).
         let spawn = self.world.join_spawn();

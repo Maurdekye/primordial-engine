@@ -5,7 +5,7 @@
 //! determinism needs nothing from it (xr.md 5.2).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pe_seams::{
@@ -200,12 +200,16 @@ impl Chain {
 }
 
 /// A nonce for a new chain. It only has to differ between this member's chains, since `ChainId::new` hashes it with
-/// the line and the key: the start time to the nanosecond and the process id.
+/// the line and the key: the start time to the nanosecond, the process id, and a count of the calls in this process,
+/// so no two calls in one process give one nonce whatever the clock's tick (100 ns on Windows), and a key's new chain
+/// after a `Leave` never reuses a chain id (M2 design note 2.2).
 pub fn chain_nonce() -> [u8; 32] {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     let mut n = [0u8; 32];
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     n[..16].copy_from_slice(&t.to_le_bytes());
     n[16..20].copy_from_slice(&std::process::id().to_le_bytes());
+    n[20..28].copy_from_slice(&CALLS.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     n
 }
 
