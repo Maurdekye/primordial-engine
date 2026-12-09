@@ -1892,6 +1892,7 @@ mod tests {
             shape: None,
             appearance: None,
             light: None,
+            sound: None,
             radius: 0.05,
             hand_of: Some((of, Hand::Left)),
             body_of: None,

@@ -15,6 +15,28 @@
 - [V] Linux output uses CPAL's ALSA backend. Build with the system ALSA development package available (`libasound2-dev` on Ubuntu or `alsa-lib-devel` on Fedora) and run with a 48 kHz system output route. `alsa-sys` links system libasound with checked-in Rust bindings. The enabled-graph audit uses the trial-only ALSA allowance. Both friend-kit builders run the audit and stop on failure when the feature is selected.
 - [V] The loader opens exactly the bytes its SHA-256 check read (C11; `steam_audio/pinned.rs`). On Windows the file is opened with read sharing only and hashed through that handle, which stays open until the library is loaded, so nobody can write, rename or delete it in between. On Linux the bytes are read once, hashed, copied to a sealed memfd and loaded from `/proc/self/fd`. Redirecting the path through a parent folder would need write access to the folder holding the executable, which already lets an attacker replace pe-app.
 
+## World sound
+
+[V] The world's `Sound` sources (world-model.md 3.2), such as the home's dawn ambience, play through the same output
+stream (`steam_audio/worldsound.rs`). Presentation only: nothing simulated reads them and nothing is sent.
+
+- [V] The presenter tap hands over each frame's sounding objects (pe-replica lists only valid, enabled rows), nearest
+  first, at most 16, and the veil that frame is drawn with (render.md 6).
+- [V] The `pe-world-sound` thread (normal priority: lowered, a loaded machine would run the ring dry and click) keeps
+  one generator per source and renders about 85 ms ahead into an SPSC ring, in 256-frame chunks. Each source starts at
+  a random point on each machine (no shared now), plays its row's seed as a variation (0 is the reference; a new seed
+  crossfades over a chunk), and ramps its gain per chunk: full within its radius, fading to nothing by 1.5 times it; a
+  source leaving the view fades out. A source out of earshot is skipped, not rendered, so only audible sources cost
+  CPU (about 7 % of a core each, release build, measured under load). The log says when the ring ran dry (first, then
+  at each tenfold). A spatial source is heard with distance only, centred [I: not yet placed
+  through Steam Audio].
+- [V] The callback adds one block of the ring after the master gain (the generator's calibrated level is what plays),
+  times the reveal (silent while the veil is white, full once it lifts, so sound and picture enter a world together)
+  and the `sound.volume` setting (percent, 0 to 200, default 100; the player's own level, never the world's mute). Each
+  sample it adds is clamped to full scale, and a non-number adds nothing.
+- [V] `cargo run --release -p pe-app --example ambience_wav -- wav <out.wav>` renders the dawn ambience offline (48 kHz
+  as played, or 44.1 kHz with `rate` 44100 to compare with the reference renderer); `-- bench` times it per source.
+
 ## Impact material and voice limits
 
 | Presented shape | Trial timbre |

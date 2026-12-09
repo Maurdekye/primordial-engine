@@ -80,6 +80,9 @@ const KEYS: &[(&str, Kind)] = &[
     // held state to the voice thread; until then the key is unknown, so it can't silence the mic for good.
     // The voice bus, in percent.
     ("voice.volume", Kind::Int { default: 100, min: 0, max: 200 }),
+    // The world's sounds (world-model.md 3.2 `Sound`: the home's dawn ambience among them), in percent: this player's
+    // own level, never the world's mute.
+    ("sound.volume", Kind::Int { default: 100, min: 0, max: 200 }),
     // Microphone gain before the encoder, in dB.
     ("voice.mic_gain_db", Kind::Int { default: 0, min: -20, max: 20 }),
     ("voice.noise_suppression", Kind::Bool(true)),

@@ -37,6 +37,7 @@ fn ball(id: u128, p: Pos) -> ViewObject {
         shape: Some(Shape::Sphere { radius: 0.05 }),
         appearance: Some(pe_render::scene::DEFAULT_APPEARANCE),
         light: None,
+        sound: None,
         radius: 0.05,
         hand_of: None,
         body_of: None,

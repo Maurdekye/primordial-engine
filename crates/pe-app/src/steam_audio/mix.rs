@@ -21,7 +21,7 @@ const MAX_DISTANCE: f32 = 80.0;
 const TONE_PERIOD: usize = 2048;
 // An incumbent retains its direct slot until a challenger is more than 10% closer.
 const DIRECT_DISTANCE_BIAS_SQ: f32 = 0.9 * 0.9;
-const MASTER_GAIN: f32 = 0.5;
+pub(super) const MASTER_GAIN: f32 = 0.5;
 const LIMIT_KNEE: f32 = 0.30;
 const OUTPUT_CEILING: f32 = 0.42;
 
@@ -66,6 +66,8 @@ pub(super) struct Mixer {
     sdk: Spatializer,
     /// Voice chat's sources (AV1), on binaural effects DIRECT.. DIRECT + VOICE_SLOTS.
     voice: Option<VoiceBus>,
+    /// The world's sound sources (worldsound.rs), set once the bus is made.
+    world: Option<super::worldsound::WorldBus>,
     voice_cap: usize,
     voices: Vec<Voice>,
     sources: Vec<Source>,
@@ -94,6 +96,7 @@ impl Mixer {
         Ok(Self {
             sdk: Spatializer::open(path, RATE, BLOCK, DIRECT + VOICE_SLOTS, voice_cap - DIRECT, 1)?,
             voice,
+            world: None,
             voice_cap,
             voices: Vec::with_capacity(voice_cap),
             sources: Vec::with_capacity(voice_cap),
@@ -115,6 +118,11 @@ impl Mixer {
             rejected: 0,
             peak_voices: 0,
         })
+    }
+
+    /// Adds the world-sound bus to the mix.
+    pub fn set_world(&mut self, world: super::worldsound::WorldBus) {
+        self.world = Some(world);
     }
 
     pub fn place_synthetic(&mut self, origin: Pos, count: usize) {
@@ -226,6 +234,9 @@ impl Mixer {
         add(&mut self.stereo, &self.wet);
         if let Some(voice) = &mut self.voice {
             voice.render(&self.sdk, listener, &mut self.stereo);
+        }
+        if let Some(world) = &mut self.world {
+            world.render(&mut self.stereo);
         }
         self.samples = (self.samples + BLOCK) & (TONE_PERIOD - 1);
     }

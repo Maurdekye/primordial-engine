@@ -656,6 +656,7 @@ mod tests {
                 material: None,
             }),
             light: None,
+            sound: None,
             radius,
             hand_of: None,
             body_of: None,

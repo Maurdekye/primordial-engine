@@ -187,6 +187,28 @@ pub struct Light {
     pub range: f32,
 }
 
+/// world-model.md 3.2, `Sound`: a sounding source as the display layer hears it. pe-replica lists only valid, enabled
+/// rows, so a muted or broken source has none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sound {
+    pub generator: SoundGenerator,
+    /// A point source at the object; otherwise an ambient bed heard near it.
+    pub spatial: bool,
+    /// The generator's variation (never its phase).
+    pub seed: u32,
+    /// Linear; 1 is the generator's calibrated level.
+    pub gain: f32,
+    /// Metres: an ambient bed's full-level zone (silent by 1.5 times it), a spatial source's reference distance.
+    pub radius: f32,
+}
+
+/// What a [`Sound`] plays: one of the engine's built-in generators.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SoundGenerator {
+    /// The procedural dawn ambience, with its breeze, bird and cricket layers' linear gains.
+    DawnV8 { layers: [f32; 3] },
+}
+
 /// Per-object flags for the display layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ViewFlags(pub u8);
@@ -262,6 +284,8 @@ pub struct ViewObject {
     pub shape: Option<Shape>,
     pub appearance: Option<Appearance>,
     pub light: Option<Light>,
+    /// A sounding source on it, heard locally and never drawn (invisible by default).
+    pub sound: Option<Sound>,
     /// The bounding radius in metres, world scale applied, for culling (render.md 12).
     pub radius: f32,
     /// For a hand: its member, and which hand.

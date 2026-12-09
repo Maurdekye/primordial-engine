@@ -64,6 +64,7 @@ fn object(id: ObjectId, pos: Pos) -> ViewObject {
         shape: None,
         appearance: None,
         light: None,
+        sound: None,
         radius: 0.0,
         hand_of: None,
         body_of: None,

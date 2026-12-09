@@ -72,6 +72,6 @@ pub use transport::{FrameClock, Lane, LinkState, LinkStats, NetEvent, PeerId, Re
 pub use view::{
     Activation, ActivationKey, ActivationOutcome, Appearance, BREAK_AWAY, BREAK_BACK, BlobRef, BuildFailure, Effect,
     EffectCause, EffectKey, EffectKind, FrameView, Hand, HandFeed, HandInput, HandSource, HeadView, Health, Hit,
-    Holder, Light, LightKind, MoveFeed, MoveInput, ObjectClass, RigPose, RigTransform, Shape, StepRecord, ViewCounters,
-    ViewFlags, ViewObject, VoidedWhy,
+    Holder, Light, LightKind, MoveFeed, MoveInput, ObjectClass, RigPose, RigTransform, Shape, Sound, SoundGenerator,
+    StepRecord, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
 };

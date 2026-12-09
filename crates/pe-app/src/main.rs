@@ -631,8 +631,8 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The player's local settings (pe_app::settings). Voice and the dash's voice controls are their only users so far,
-/// so they load only where voice runs; a store that doesn't load leaves this run on the defaults.
+/// The player's local settings (pe_app::settings). Voice, the dash's voice controls and world sound are their only
+/// users so far, so they load only where Steam Audio runs; a store that doesn't load leaves this run on the defaults.
 #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn load_settings() -> pe_app::settings::Settings {
     match pe_app::settings::default_settings_path().and_then(|p| pe_app::settings::Settings::load(&p)) {
@@ -759,16 +759,20 @@ fn main() {
     // run, a world alone included, since the console's `new` and `join` can start a shared session later: each
     // networked session hands it that session's voice end (session.rs), and the mic is open only while one does.
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let settings = load_settings();
+    let audio_settings = load_settings();
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let voice = audio_trial.as_mut().and_then(|trial| steam_audio::voice::start(trial, settings.clone()));
+    let voice = audio_trial.as_mut().and_then(|trial| steam_audio::voice::start(trial, audio_settings.clone()));
     // The dash's voice controls write the store voice reads, only while voice runs.
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let voice_settings = voice.as_ref().map(|_| settings);
+    let voice_settings = voice.as_ref().map(|_| audio_settings.clone());
     #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     let voice_settings: Option<pe_app::settings::Settings> = None;
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let voice_attach = voice.as_ref().map(steam_audio::voice::Voice::attacher);
+    // The world's sound sources (world-model.md 3.2 `Sound`), heard through Steam Audio's mix as voice is, for the
+    // whole run.
+    #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let _world_sound = audio_trial.as_mut().and_then(|trial| steam_audio::worldsound::start(trial, audio_settings));
     #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     let voice_attach = None;
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.

@@ -605,6 +605,7 @@ pub trait WorldModel: Send {
                     shape: None,
                     appearance: None,
                     light: None,
+                    sound: None,
                     radius: crate::replica::bounding_radius(&row.shapes),
                     hand_of: None,
                     body_of: None,

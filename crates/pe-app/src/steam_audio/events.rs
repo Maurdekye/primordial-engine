@@ -107,6 +107,8 @@ pub(super) struct Publisher {
     pub report: Arc<super::StreamCounters>,
     /// The other players' mouths, for voice (voicemix.rs).
     pub mouths: super::voicemix::Mouths,
+    /// The world's sound sources and the veil, for the world-sound bus (worldsound.rs).
+    pub world: super::worldsound::Tap,
 }
 
 impl Publisher {
@@ -121,8 +123,10 @@ impl Publisher {
         let mut hits = Vec::with_capacity(MAX_HITS_PER_DISPLAY);
         let mut last_fixture = None;
         let mut last_material = Material::Wood;
-        Box::new(move |display, view, new, gap, cameras| {
+        Box::new(move |display, view, new, gap, cameras, veil| {
             let Some(listener) = center(cameras) else { return };
+            let sounding = view.objects.iter().filter_map(|o| o.sound.as_ref().map(|s| (o.id, o.pos, s)));
+            self.world.publish(sounding, listener.pos, veil);
             // Voice comes from each other player's mouth: about 8 cm ahead of and 7 cm below the head's centre.
             if let Ok(mut mouths) = self.mouths.try_lock() {
                 mouths.clear();

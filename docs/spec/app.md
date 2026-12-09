@@ -32,6 +32,7 @@ crates/pe-seams (S1-S6, RULINGS.md).
 | MCP | pe-mcp's transports on a tokio runtime of 2 workers; handlers call WorldApi through `spawn_blocking` (WS-api O9) | the token store (pe-app's, O9) | pe-app |
 | Worker | the physics self-test, when pe-diverge asks for one (M1); from M2 also background re-simulation and merges on a second replica copy | its own scratch physics world | the simulation thread's stack, because from M2 it runs guests |
 | I/O | writing fault bundles (M1) and saves (M5) | the data directory | pe-app |
+| World sound | `pe-world-sound`: one generator per sounding object in the newest view (world-model.md 3.2 `Sound`), rendered about 85 ms ahead into a ring the audio callback mixes (docs/steam-audio-trial.md, "World sound"). Only where Steam Audio runs: no Steam Audio, no world sound | the generators | pe-app, for the whole run |
 
 - **One code path for the event loop.** winit's loop must run on the main thread on some platforms (render.md 3);
   pe-app runs it there on every platform, so there is one order of events to test.

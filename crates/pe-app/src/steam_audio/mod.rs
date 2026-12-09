@@ -8,6 +8,7 @@ mod phonon;
 mod pinned;
 pub(crate) mod voice;
 pub(crate) mod voicemix;
+pub(crate) mod worldsound;
 
 use std::error::Error;
 use std::fs::File;
@@ -41,6 +42,7 @@ pub(crate) struct PublishAudio {
     fixture: bool,
     report: Arc<StreamCounters>,
     mouths: voicemix::Mouths,
+    world: worldsound::Tap,
 }
 
 impl PublishAudio {
@@ -51,6 +53,7 @@ impl PublishAudio {
             fixture: self.fixture,
             report: self.report.clone(),
             mouths: self.mouths.clone(),
+            world: self.world.clone(),
         }
         .attach(presenter);
     }
@@ -63,6 +66,8 @@ pub(crate) struct AudioTrial {
     log: Option<File>,
     /// The voice thread's end of the voice bus, until it is taken.
     voice: Option<VoiceSink>,
+    /// The world-sound thread's end of its bus, until it is taken.
+    world: Option<worldsound::WorldSink>,
 }
 
 /// What the voice thread needs to play voices: slot assignments in, released slots back, the bus gain.
@@ -96,6 +101,11 @@ impl AudioTrial {
                 None
             }
         }
+    }
+
+    /// The world-sound bus's sink, once (the world-sound thread takes it).
+    pub(crate) fn world_sink(&mut self) -> Option<worldsound::WorldSink> {
+        self.world.take()
     }
 
     /// The voice bus's sink, once (the voice thread takes it).
@@ -144,16 +154,21 @@ impl AudioTrial {
         let bus_gain = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
         let bus = voicemix::VoiceBus::new(slot_rx, return_tx, mouths.clone(), bus_gain.clone());
         let voice = VoiceSink { slots: slot_tx, returns: return_rx, bus_gain };
-        let mix = Mixer::new(pinned.load_path(), voice_cap, synthetic_count, Some(bus))?;
+        let mut mix = Mixer::new(pinned.load_path(), voice_cap, synthetic_count, Some(bus))?;
+        let listener = Listener::default();
+        let tap = worldsound::Tap::default();
+        let (world_bus, world) = worldsound::bus(tap.clone(), listener.clone());
+        mix.set_world(world_bus);
         drop(pinned);
         let (send_impact, recv_impact) = mpsc::sync_channel(MAX_VOICES);
         let (send_metrics, metrics) = mpsc::sync_channel(1);
         let publish = PublishAudio {
-            listener: Listener::default(),
+            listener,
             impacts: send_impact,
             fixture: fixture.is_some(),
             report: Arc::default(),
             mouths,
+            world: tap,
         };
         let counters = publish.report.clone();
         let callback = Callback {
@@ -190,7 +205,7 @@ impl AudioTrial {
             // Say why a run is quiet, so a tester doesn't take it for a broken output (v0.1.0's "no sound" report).
             emit(log, &format!("steam audio: silent for this run: {why}"));
         }
-        Ok(Self { stream: Some(stream), publish, metrics, log: None, voice: Some(voice) })
+        Ok(Self { stream: Some(stream), publish, metrics, log: None, voice: Some(voice), world: Some(world) })
     }
 }
 

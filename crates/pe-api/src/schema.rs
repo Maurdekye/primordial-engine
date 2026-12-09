@@ -61,6 +61,7 @@ fn summary(name: &str) -> Option<&'static str> {
         "BodyState" => "The simulated state of a body at cut frames, written by the engine.",
         "Appearance" => "How an object is drawn.",
         "Light" => "A light source.",
+        "Sound" => "A sound the object plays, heard by each machine on its own; nothing simulated reads it.",
         "Hand" => "A member's hand, moved only by its owner's inputs.",
         "SimSize" => "The size the simulation range uses for this object, in metres.",
         "Protection" => "Protects the object and its subtree: only the owner may take, copy or re-protect them.",

@@ -65,7 +65,8 @@ use pe_seams::{
 use pe_sim::transform::rotate;
 use pe_sim::{Component, ComponentId, SimStore, Transform, WorldTransform};
 use pe_world::components::{
-    Appearance, Body, BodyState, Hand, Light, Player, Shape, body_kind, light_kind, shape_kind,
+    Appearance, Body, BodyState, Hand, Light, Player, Shape, Sound, body_kind, light_kind, shape_kind, sound_flags,
+    sound_gen,
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
@@ -874,6 +875,7 @@ impl WorldModel for PeWorld {
                     shape,
                     appearance: s.get::<Appearance>(id).map(view_appearance),
                     light: s.get::<Light>(id).and_then(view_light),
+                    sound: s.get::<Sound>(id).and_then(view_sound),
                     hand_of: hand
                         .map(|h| (h.owner, if h.side == 0 { pe_seams::Hand::Left } else { pe_seams::Hand::Right })),
                     body_of,
@@ -1151,6 +1153,25 @@ fn view_light(l: &Light) -> Option<pe_seams::Light> {
         _ => return None,
     };
     Some(pe_seams::Light { kind, color: l.color, intensity: l.intensity, range: l.range })
+}
+
+/// A sound as the display layer hears it: `None` for a muted row, or one that breaks 3.2's rules (an edit can't write
+/// one, but a row is read as it is).
+fn view_sound(s: &Sound) -> Option<pe_seams::Sound> {
+    if s.invalid_field().is_some() || s.flags & sound_flags::ENABLED == 0 {
+        return None;
+    }
+    let generator = match s.generator {
+        sound_gen::DAWN_V8 => pe_seams::SoundGenerator::DawnV8 { layers: [s.params[0], s.params[1], s.params[2]] },
+        _ => return None,
+    };
+    Some(pe_seams::Sound {
+        generator,
+        spatial: s.flags & sound_flags::SPATIAL != 0,
+        seed: s.seed,
+        gain: s.gain,
+        radius: s.radius,
+    })
 }
 
 // ---- bodies ---------------------------------------------------------------------------------------------------------
@@ -1561,5 +1582,29 @@ mod tests {
         assert_eq!(spot.kind, LightKind::Spot { inner_angle: 0.3, outer_angle: 0.6 });
         assert_eq!((spot.color, spot.intensity, spot.range), ([1.0, 0.9, 0.8], 2.0, 5.0));
         assert_eq!(kind(light(7, 0.0, 0.0)), None);
+    }
+
+    /// The view carries a valid, enabled dawn row field for field; a muted row, an invalid one or an unknown generator
+    /// sounds nothing.
+    #[test]
+    fn the_view_takes_an_enabled_valid_sound_and_nothing_else() {
+        let row = Sound {
+            generator: sound_gen::DAWN_V8,
+            flags: sound_flags::ENABLED | sound_flags::SPATIAL,
+            seed: 7,
+            gain: 0.5,
+            radius: 24.0,
+            params: [1.0, 2.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Sound::default()
+        };
+        let v = view_sound(&row).expect("a valid enabled row sounds");
+        assert_eq!(v.generator, pe_seams::SoundGenerator::DawnV8 { layers: [1.0, 2.0, 0.25] });
+        assert_eq!((v.spatial, v.seed, v.gain, v.radius), (true, 7, 0.5, 24.0));
+        let ambient = view_sound(&Sound { flags: sound_flags::ENABLED, ..row }).expect("an ambient bed");
+        assert!(!ambient.spatial);
+        assert!(view_sound(&Sound { flags: sound_flags::SPATIAL, ..row }).is_none(), "muted: the world's mute");
+        assert!(view_sound(&Sound { radius: 0.0, ..row }).is_none(), "an invalid row");
+        assert!(view_sound(&Sound { gain: f32::NAN, ..row }).is_none(), "an invalid gain");
+        assert!(view_sound(&Sound { generator: 9, ..row }).is_none(), "an unknown generator");
     }
 }

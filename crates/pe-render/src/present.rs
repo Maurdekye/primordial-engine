@@ -174,9 +174,10 @@ pub struct PresentedFrame {
 }
 
 /// Local trial observer of the finished display poses, newest publication,
-/// publications just taken for this display frame, whether earlier ones were lost, and the active camera(s).
+/// publications just taken for this display frame, whether earlier ones were lost, the active camera(s), and the
+/// veil this frame is drawn with (render.md 6: 1 white, 0 the world shown), so world sound can follow the reveal.
 #[cfg(feature = "audio-trial")]
-pub type AudioObserver = Box<dyn FnMut(&DisplayFrame, &FrameView, &[Arc<FrameView>], bool, &[Camera]) + Send>;
+pub type AudioObserver = Box<dyn FnMut(&DisplayFrame, &FrameView, &[Arc<FrameView>], bool, &[Camera], f32) + Send>;
 
 /// The display layer and the effect gate, on the render thread. Survives a lost GPU context.
 pub struct Presenter {
@@ -535,9 +536,14 @@ impl Presenter {
         let rig = self.drawn.take();
         self.display.set_drawn_rig(rig);
         let display = self.display.frame(FrameInput { view: newest, display_time: now, volumes: &volumes, local });
+        // The white void's veil this frame (render.md 6), from this world's first frame drawn.
+        let veil = match self.reveal {
+            Some(secs) => veil_at(now.secs_since(*self.reveal_from.get_or_insert(now)), secs),
+            None => self.environment.veil,
+        };
         #[cfg(feature = "audio-trial")]
         if let Some(observe) = &mut self.audio_observer {
-            observe(&display, newest, new, observer_gap, cameras);
+            observe(&display, newest, new, observer_gap, cameras, veil);
         }
         let taken = self.display.take_counters();
         if held {
@@ -591,10 +597,7 @@ impl Presenter {
             crate::hands::draw_tracked_joints(&mut scene, newest, local, &rig.unwrap_or(newest.local_rig));
         }
         scene.environment = self.environment;
-        if let Some(secs) = self.reveal {
-            let from = *self.reveal_from.get_or_insert(now);
-            scene.environment.veil = veil_at(now.secs_since(from), secs);
-        }
+        scene.environment.veil = veil;
         let status = self.status.as_ref().and_then(|s| s.get());
         PresentedFrame { scene, display, effects, notices, status }
     }
@@ -652,6 +655,26 @@ mod tests {
         assert_eq!(veil(&mut p, 11_000), 0.0);
         assert_eq!(veil(&mut p, 60_000), 0.0, "and stays lifted");
         assert_eq!(veil_at(0.0, 0.0), 0.0, "a zero-length reveal shows the world at once");
+    }
+
+    /// World sound follows the reveal (steam-audio-trial.md, "World sound"): the audio observer is given exactly the
+    /// veil the frame draws, frame by frame, through the hold and the ease.
+    #[cfg(feature = "audio-trial")]
+    #[test]
+    fn the_audio_observer_hears_the_veil_the_frame_draws() {
+        let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+        let heard = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let h = heard.clone();
+        p.set_audio_observer(Box::new(move |_, _, _, _, _, veil| {
+            h.store(veil.to_bits(), std::sync::atomic::Ordering::Relaxed)
+        }));
+        p.set_reveal(Some(4.0));
+        let v = view(3);
+        for ms in [7_000, 8_000, 8_500, 9_000, 10_000, 11_000, 12_000] {
+            let local = LocalPresentation { display_time: HostTime::from_millis(ms), hands: [None, None] };
+            let drawn = p.frame(&v, &local, &[]).scene.environment.veil;
+            assert_eq!(f32::from_bits(heard.load(std::sync::atomic::Ordering::Relaxed)), drawn, "at {ms} ms");
+        }
     }
 
     /// The reveal's curve (the user's choice, after VRChat's): white held for the first quarter, then an exponential
@@ -734,6 +757,7 @@ mod tests {
                 shape: Some(Shape::Sphere { radius: 0.2 }),
                 appearance: Some(crate::scene::DEFAULT_APPEARANCE),
                 light: None,
+                sound: None,
                 radius: 0.2,
                 hand_of: None,
                 body_of: None,

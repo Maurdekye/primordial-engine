@@ -21,6 +21,7 @@
 pub mod address;
 #[cfg(test)]
 mod agent_demo;
+pub mod ambience;
 pub mod api;
 pub mod artifact;
 pub mod blobs;

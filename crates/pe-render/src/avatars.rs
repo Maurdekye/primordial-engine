@@ -291,6 +291,7 @@ mod tests {
             // As every shipped preset's drawn shapes have one (a shape without one draws nothing).
             appearance: Some(crate::scene::DEFAULT_APPEARANCE),
             light: None,
+            sound: None,
             radius: 0.3,
             hand_of: None,
             body_of: None,

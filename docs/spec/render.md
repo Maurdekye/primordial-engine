@@ -278,9 +278,9 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   switch, off by default, from the console's `markers on|off` and the Settings page's "Debug markers" button. While on,
   each object of the view that draws nothing gets an 8 cm glowing cube at its drawn pose, coloured by kind: a collider
   (a shape without an appearance) magenta, a light yellow, anything else placed (a group, a spawn point, a script's
-  holder: replica.md's marker-only entries) cyan. Hands and players' bodies get none: their avatar stands for them.
-  While on, pe-app's Index picks such an object by its marker too, so the inspector reaches lights, groups and spawn
-  points. Display only: no machine sets it for another.
+  holder, a sound: replica.md's marker-only entries) cyan. Hands and players' bodies get none: their avatar stands for
+  them. While on, pe-app's Index picks such an object by its marker too, so the inspector reaches lights, groups and
+  spawn points. Display only: no machine sets it for another.
 
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.

@@ -43,6 +43,7 @@ fn object(id: u128, p: [f64; 3], v: [f32; 3], shape: Shape, color: [f32; 4], rad
             material: None,
         }),
         light: None,
+        sound: None,
         radius,
         hand_of: None,
         body_of: None,
