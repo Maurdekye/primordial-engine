@@ -1278,6 +1278,34 @@ so.
 - **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value.
 - A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
 
+### 4.1c The outline others see of an open dash (M2, the Gnomon's slice 2)
+
+The user's pick D gives other players "a blank outline" of an open dash (`pe_render::gnomon::outline_overlays`): the
+dial's rim and diameter and the gnomon's edges, faint, with no sections, labels, page or grip. They see that a player
+is in their dash and where it stands, and nothing of what the player does in it.
+
+- **What goes out** (`crate::dash_pose`): only where the dash stands in the world (the gnomon's foot, its heading,
+  and the VR or window arrangement), or that it closed. Never the section, page, hover or presses. It's the world
+  place, not one relative to the head: an open dash stays put while its player looks around, and a place that turned
+  with the head would swing for everyone else between messages (@fable-reviewer). It tells others nothing they
+  couldn't work out from the player's head.
+- **How:** a message of the tag 0xD5, version 1 and flags, then for an open dash the place's canonical encoding
+  (world-model.md 4.5) and the heading, on the transport's Pose lane, to every other member with a link up. It is
+  display-only: the simulation never reads it and nothing agreed depends on it, so no machine decides anything for
+  another. A kit that predates it counts a Pose-lane message as unrouted and drops it, so it doesn't break the wire.
+- **When:** every 100 ms while the dash is open, at once when it opens or closes, and "closed" every 100 ms for a
+  second after it closes, since the lane may lose a message. A receiver forgets a dash it hasn't heard of for a
+  second, so a lost close or a dropped player leaves no outline behind. A new session starts with no one's.
+- **What a receiver draws:** the outline at the place sent, at the scale this machine shows for that player, never
+  a size the message claims (every player's rig is at scale 1 today). It draws one only for a player it shows (their
+  head, or their hands in a world without bodies), and only within 3 m of that head or a hand, so a modified client
+  can't stand an outline far from itself in anyone's view, nor can a peer that is linked but was never admitted. An
+  honest dash stands under a metre ahead and is placed again after the head moves a metre. The 3 m is at scale 1 and
+  follows the player's shown scale once rigs get one (@fable-reviewer).
+- **Another Pose source:** the lane keeps one unsent message per peer, so a second source sending on its own would
+  replace the dash's. If one appears (a head or body stream), the dash pose rides inside its message as a tagged
+  section (transport.md 3.4), which the tag and version allow (@xr-eng).
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second

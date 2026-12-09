@@ -121,6 +121,9 @@ pub struct Kept {
     /// The menu's note about a member's link (app.md 4.1), which each session's simulation writes; a new session
     /// starts with none.
     pub link_notes: crate::leave::LinkNotes,
+    /// The dashes' poses for others (crate::dash_pose), which each session's simulation sends and receives; a new
+    /// session starts with no one's.
+    pub dash_poses: crate::dash_pose::DashPoses,
     /// In-game voice (AV1), where it runs: the process's voice thread, which each networked session hands its voice
     /// end at its start and takes back first thing at its stop.
     pub voice: Option<VoiceAttach>,
@@ -644,6 +647,7 @@ fn diverge(sim: Sim, identity: &std::path::Path) -> Result<Sim, Failed> {
 fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) -> Result<Sim, Failed> {
     // The last session's note about a link isn't this one's.
     *kept.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    kept.dash_poses.clear();
     let sim = sim
         .with_shown(kept.display_lead.clone())
         .with_status(kept.status.clone())
@@ -652,6 +656,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_hand_feel(crate::handfeel::console())
         .with_moves(kept.moves.clone())
         .with_link_notes(kept.link_notes.clone(), opener)
+        .with_dash_poses(kept.dash_poses.clone())
         .with_slow_frame(crate::slowframe::armed())
         .with_mesh_store(kept.meshes.clone());
     #[cfg(test)]
@@ -1385,6 +1390,7 @@ mod tests {
             quit: Quit::new(),
             replies: Arc::new(Mutex::new(None)),
             link_notes: Default::default(),
+            dash_poses: Default::default(),
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),

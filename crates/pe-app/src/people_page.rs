@@ -172,6 +172,11 @@ impl PeoplePage {
         Some(said)
     }
 
+    /// Shows a result from outside the page (the dial's mic switch) under the list.
+    pub fn note(&mut self, said: String) {
+        self.message = Some(said);
+    }
+
     /// Takes the last result down (the section changed).
     pub fn clear(&mut self) {
         self.message = None;

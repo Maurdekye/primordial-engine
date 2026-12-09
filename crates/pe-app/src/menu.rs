@@ -181,6 +181,11 @@ pub trait MenuHost: Send {
     fn settings(&self) -> Option<crate::settings::Settings> {
         None
     }
+    /// The dashes' poses for others (crate::dash_pose): the menu sets this player's open dash and draws the blank
+    /// outline of each other player's. `None`: a session no one else sees.
+    fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
+        None
+    }
 }
 
 /// Button ids.
@@ -252,8 +257,23 @@ pub struct Menu {
     keyboard: bool,
     /// The People page (crate::people_page).
     people_page: crate::people_page::PeoplePage,
-    /// The other players whose bodies the shown frame holds, for People.
+    /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
+    /// The other players' heads and hands in the latest frame with a view ([`seen_in`]), which their dashes'
+    /// outlines must stand near (crate::dash_pose); kept when a frame has no view, so an outline doesn't flicker.
+    seen: Vec<(pe_seams::MemberKey, pe_seams::Pos)>,
+}
+
+/// Where `view` shows the other players: each one's head (`heads`, not `own`) and hands (not `OWN_HAND`). Every
+/// admitted member has hands in every world, so a world without bodies shows its players too.
+fn seen_in(view: &pe_seams::view::FrameView) -> Vec<(pe_seams::MemberKey, pe_seams::Pos)> {
+    let heads = view.heads.iter().filter(|h| !h.own).map(|h| (h.member, h.pos));
+    let hands = view
+        .objects
+        .iter()
+        .filter(|o| !o.flags.contains(pe_seams::ViewFlags::OWN_HAND))
+        .filter_map(|o| o.hand_of.map(|(m, _)| (m, o.pos)));
+    heads.chain(hands).collect()
 }
 
 /// The other players in `view`, in key order: those with a body (`heads`, not `own`) and the owners of the hands that
@@ -270,6 +290,43 @@ fn others_in(view: &pe_seams::view::FrameView) -> Vec<pe_seams::MemberKey> {
     others.sort();
     others.dedup();
     others
+}
+
+impl Menu {
+    /// Where this player's dash stands for others (crate::dash_pose): `None` while it's closed.
+    fn dash_pose(&self) -> Option<crate::dash_pose::DashPose> {
+        let d = self.dash.as_ref().filter(|_| self.open)?;
+        let f = d.anchor.rot * DVec3::NEG_Z;
+        Some(crate::dash_pose::DashPose {
+            at: d.anchor.pos,
+            yaw: (-f.x).atan2(-f.z) as f32,
+            window: d.arrangement == Arrangement::WINDOW,
+        })
+    }
+}
+
+/// The scale this machine shows every other player at: pe-replica gives each player's rig scale 1 (players.rs), so
+/// an outline is never drawn at a size its message claims (crate::dash_pose).
+const OTHERS_SCALE: f64 = 1.0;
+
+/// The blank outline of each other player's open dash (the user's pick D), where its owner put it in the world, for
+/// a player this machine shows, and only within `MAX_FROM_PLAYER` of their head or a hand as shown here
+/// (@fable-reviewer). A key it doesn't show (a peer linked but never admitted) draws nothing.
+fn outlines(
+    theirs: &[(pe_seams::MemberKey, crate::dash_pose::DashPose)],
+    seen: &[(pe_seams::MemberKey, pe_seams::Pos)],
+) -> Vec<pe_render::scene::Overlay> {
+    let mut out = Vec::new();
+    let reach = crate::dash_pose::MAX_FROM_PLAYER * OTHERS_SCALE;
+    for (member, p) in theirs {
+        if !seen.iter().any(|(m, at)| m == member && (p.at - *at).length() <= reach) {
+            continue;
+        }
+        let a = if p.window { Arrangement::WINDOW } else { Arrangement::VR };
+        let anchor = pe_render::pose::WorldPose { pos: p.at, rot: glam::DQuat::from_rotation_y(f64::from(p.yaw)) };
+        out.extend(pe_render::gnomon::outline_overlays(&anchor, OTHERS_SCALE, &a));
+    }
+    out
 }
 
 /// The wrist button's size against a main panel's (about 12 cm wide).
@@ -361,6 +418,7 @@ impl Menu {
             keyboard: false,
             people_page: Default::default(),
             others: Vec::new(),
+            seen: Vec::new(),
         }
     }
 
@@ -389,8 +447,8 @@ impl Menu {
         self.page_of(self.section, now_unix)
     }
 
-    /// The open section's own page (`PageView`), if it draws one: Sessions with the server browser (M2 F2), or My
-    /// Domain's map while the host has one (crate::mydomain).
+    /// The open section's own page (`PageView`), if it draws one: Sessions with the server browser (M2 F2), People
+    /// (crate::people_page), or My Domain's map while the host has one (crate::mydomain).
     fn sync_custom(&mut self, now_unix: u64) -> Option<Box<dyn pe_render::gnomon::PageView>> {
         let browser = self.host.browser();
         if let Some(b) = &browser {
@@ -761,7 +819,8 @@ impl Menu {
                         Err(e) => format!("Couldn't switch the mic: {e}"),
                     }
                 }
-                None => "Voice chat isn't in this build".into(),
+                // Not in this build, or it didn't start: either way, nothing to switch (@neon-reviewer).
+                None => "Voice isn't running".into(),
             }),
             id::VOICE_DOWN | id::VOICE_UP => self.host.settings().map(|s| {
                 let now = s.get_int("voice.volume").unwrap_or(100);
@@ -795,6 +854,14 @@ impl Menu {
             Some(m) if m.is_empty() => self.message = None,
             Some(m) => self.message = Some(m),
             None => {}
+        }
+        // People draws its own page, so a dial press's result (the mic switch) goes under its list too
+        // (@neon-reviewer).
+        if b == id::MIC
+            && self.section == Section::People
+            && let Some(m) = &self.message
+        {
+            self.people_page.note(m.clone());
         }
     }
 
@@ -866,6 +933,12 @@ impl Ui for Menu {
             && let Some(view) = &input.view
         {
             self.others = others_in(view);
+        }
+        let poses = self.host.dash_poses();
+        if poses.is_some()
+            && let Some(view) = &input.view
+        {
+            self.seen = seen_in(view);
         }
         // The dash while open: placed where the player last put it, relative to their head, or by default in front.
         // The window draws no rays: it gets the flat arrangement.
@@ -1083,6 +1156,10 @@ impl Ui for Menu {
         if let Some(w) = self.wrist.as_mut() {
             out.overlays.push(w.overlay(wrist_hover, wrist_hover.filter(|_| wrist_held)));
         }
+        if let Some(poses) = poses {
+            poses.set_mine(self.dash_pose(), input.now);
+            out.overlays.extend(outlines(&poses.theirs(input.now), &self.seen));
+        }
         if input.draw_rays {
             let eye = head.pos;
             for (r, end) in hits {
@@ -1112,17 +1189,26 @@ pub struct AppHost {
     browser: Option<std::sync::Arc<crate::browse::Browser>>,
     /// The local settings store while voice runs (crate::settings).
     settings: Option<crate::settings::Settings>,
+    /// The dashes' poses for others (crate::dash_pose).
+    dash_poses: Option<crate::dash_pose::DashPoses>,
 }
 
 impl AppHost {
     pub fn new(dir: std::path::PathBuf, quit: std::sync::Arc<crate::console::Quit>) -> AppHost {
-        AppHost { dir, quit, sessions: None, notes: None, browser: None, settings: None }
+        AppHost { dir, quit, sessions: None, notes: None, browser: None, settings: None, dash_poses: None }
     }
 
     /// Show the simulation's note about members' links: the same `notes` as [`crate::sim::Sim::with_link_notes`].
     /// The Sessions page lists favourites and the LAN's domains through `browser` (M2 F1).
     pub fn with_browser(mut self, browser: std::sync::Arc<crate::browse::Browser>) -> AppHost {
         self.browser = Some(browser);
+        self
+    }
+
+    /// Other players see the blank outline of this player's open dash, and this player theirs, through `poses`
+    /// (crate::dash_pose), which the session's simulation sends and receives.
+    pub fn with_dash_poses(mut self, poses: crate::dash_pose::DashPoses) -> AppHost {
+        self.dash_poses = Some(poses);
         self
     }
 
@@ -1200,6 +1286,10 @@ impl MenuHost for AppHost {
 
     fn settings(&self) -> Option<crate::settings::Settings> {
         self.settings.clone()
+    }
+
+    fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
+        self.dash_poses.clone()
     }
 
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
@@ -1720,12 +1810,32 @@ mod tests {
     /// and hands are left out. With no heads at all (a world without bodies, the ball pit), the hands still name them.
     #[test]
     fn people_lists_bodies_and_hand_owners_but_not_this_player() {
-        use pe_seams::{Hand, MemberKey, ObjectId, ViewFlags, ViewObject};
+        use pe_seams::{MemberKey, ObjectId};
         let (me, a, b) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
-        let hand = |n: u128, of: MemberKey, own: bool| ViewObject {
+        let hand = |n: u128, of: MemberKey, own: bool| hand_object(n, of, own, Pos::ORIGIN);
+        let head = |member, own| pe_seams::view::HeadView {
+            member,
+            body: ObjectId::from_u128(99),
+            pos: Pos::ORIGIN,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            own,
+        };
+        let mut v = pe_seams::view::FrameView {
+            objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)],
+            ..bare_view()
+        };
+        assert_eq!(others_in(&v), vec![b], "no bodies: the other player's hands name them, once");
+        v.heads = vec![head(me, true), head(a, false), head(b, false)];
+        assert_eq!(others_in(&v), vec![a, b]);
+    }
+
+    /// A hand of `of`'s at `pos`, this player's own if `own`.
+    fn hand_object(n: u128, of: pe_seams::MemberKey, own: bool, pos: Pos) -> pe_seams::ViewObject {
+        use pe_seams::{Hand, ObjectId, ViewFlags, ViewObject};
+        ViewObject {
             id: ObjectId::from_u128(n),
             class: pe_seams::ObjectClass::World,
-            pos: Pos::ORIGIN,
+            pos,
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
             linear_velocity: [0.0; 3],
@@ -1741,22 +1851,19 @@ mod tests {
             fingers: None,
             flags: if own { ViewFlags::OWN_HAND } else { ViewFlags::default() },
             version: None,
-        };
-        let head = |member, own| pe_seams::view::HeadView {
-            member,
-            body: ObjectId::from_u128(99),
-            pos: Pos::ORIGIN,
-            rotation: [0.0, 0.0, 0.0, 1.0],
-            own,
-        };
-        let mut v = pe_seams::view::FrameView {
+        }
+    }
+
+    /// A frame view holding nothing.
+    fn bare_view() -> pe_seams::view::FrameView {
+        pe_seams::view::FrameView {
             frame: pe_seams::Frame(1),
             domain: pe_seams::DomainId(0),
             sim_time: HostTime(0),
             final_frame: None,
             health: pe_seams::Health::Agreed,
             local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)],
+            objects: vec![],
             effects: vec![],
             retracted: vec![],
             counters: pe_seams::ViewCounters::default(),
@@ -1766,10 +1873,155 @@ mod tests {
             hits: vec![],
             hits_from: None,
             heads: vec![],
+        }
+    }
+
+    struct Posed {
+        inner: FakeHost,
+        poses: crate::dash_pose::DashPoses,
+    }
+
+    impl MenuHost for Posed {
+        fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
+            self.inner.paste_in(prefix)
+        }
+        fn relaunch(&mut self, r: Relaunch) {
+            self.inner.relaunch(r)
+        }
+        fn quit(&mut self) {
+            self.inner.quit()
+        }
+        fn log(&mut self, line: &str) {
+            self.inner.log(line)
+        }
+        fn unix_now(&self) -> u64 {
+            self.inner.unix_now()
+        }
+        fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
+            Some(self.poses.clone())
+        }
+    }
+
+    fn posed() -> (Menu, crate::dash_pose::DashPoses) {
+        let poses = crate::dash_pose::DashPoses::default();
+        let inner = FakeHost {
+            log: Log::default(),
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
         };
-        assert_eq!(others_in(&v), vec![b], "no bodies: the other player's hands name them, once");
-        v.heads = vec![head(me, true), head(a, false), head(b, false)];
-        assert_eq!(others_in(&v), vec![a, b]);
+        (Menu::new(Role::Opener, Box::new(Posed { inner, poses: poses.clone() })), poses)
+    }
+
+    fn head_view(member: pe_seams::MemberKey, head: &pe_render::pose::WorldPose) -> pe_seams::view::HeadView {
+        let q = head.rot.as_quat();
+        pe_seams::view::HeadView {
+            member,
+            body: pe_seams::ObjectId::from_u128(9),
+            pos: head.pos,
+            rotation: [q.x, q.y, q.z, q.w],
+            own: false,
+        }
+    }
+
+    /// The dash's pose for others (app.md 4.1c): an open dash goes out as where it stands in the world, a closed one
+    /// as closed; another player's open dash shows as the blank outline there, at scale 1, if this machine shows that
+    /// player (a head, or hands without one) within `MAX_FROM_PLAYER` of it; a key it doesn't show draws nothing.
+    #[test]
+    fn an_open_dash_goes_out_as_its_pose_and_others_show_as_blank_outlines() {
+        use crate::dash_pose::DashPose;
+        let (mut m, poses) = posed();
+        // The menu starts open.
+        let mine = input(None, 0, false, false);
+        let plain = m.frame(&mine).overlays.len();
+        let sent = DashPose::decode(&poses.due(HostTime(0)).expect("it opened")).expect("a dash pose").expect("open");
+        let d = m.dash.as_ref().expect("open");
+        assert_eq!(sent.at, d.anchor.pos);
+        let turn = glam::DQuat::from_rotation_y(f64::from(sent.yaw));
+        assert!((turn * DVec3::NEG_Z - d.anchor.rot * DVec3::NEG_Z).length() < 1e-6, "its heading");
+        assert!(!sent.window, "a headset's dash");
+
+        // Another player 3 m away, their dash 0.7 m in front of them; a player with hands and no head (a world
+        // without bodies), their dash beside their hands; one whose dash claims to stand 10 m from their head; a
+        // headless one whose dash claims 10 m from their hands; and a key this machine doesn't show at all (a peer
+        // linked but never admitted).
+        let key = |b: u8| pe_seams::MemberKey([b; 32]);
+        let (them, ghost, liar, drifter, stranger) = (key(5), key(6), key(7), key(8), key(9));
+        let place = |x: f64, z: f64| Pos::ORIGIN.checked_add(Offset([x, 1.1, z])).unwrap();
+        let theirs = DashPose { at: place(0.0, -2.3), yaw: std::f32::consts::PI, window: false };
+        let ghosts = DashPose { at: place(4.0, 0.0), yaw: 0.0, window: true };
+        let lies = DashPose { at: place(0.0, -13.0), yaw: 0.0, window: false };
+        let drifts = DashPose { at: place(-4.0, -10.0), yaw: 0.0, window: false };
+        let strange = DashPose { at: place(1.0, -1.0), yaw: 0.0, window: false };
+        for (k, p) in [(them, theirs), (ghost, ghosts), (liar, lies), (drifter, drifts), (stranger, strange)] {
+            assert!(poses.receive(k, &DashPose::encode(Some(&p)), HostTime(0)));
+        }
+        let head = |x: f64| pe_render::pose::WorldPose {
+            pos: Pos::ORIGIN.checked_add(Offset([x, 1.6, -3.0])).unwrap(),
+            rot: glam::DQuat::from_rotation_y(std::f64::consts::PI),
+        };
+        let view = pe_seams::view::FrameView {
+            heads: vec![head_view(them, &head(0.0)), head_view(liar, &head(0.3))],
+            objects: vec![
+                hand_object(1, ghost, false, place(4.0, 0.6)),
+                hand_object(2, drifter, false, place(-4.0, 0.0)),
+            ],
+            ..bare_view()
+        };
+        let with = UiInput { view: Some(Arc::new(view)), ..input(None, 0, false, false) };
+        let out = m.frame(&with).overlays;
+        assert_eq!(
+            out.len(),
+            plain + 4,
+            "two outlines of a dial and a gnomon each: not the liar's, drifter's or stranger's"
+        );
+        let at = |p: &DashPose, a: &Arrangement| {
+            let anchor = pe_render::pose::WorldPose { pos: p.at, rot: glam::DQuat::from_rotation_y(f64::from(p.yaw)) };
+            pe_render::gnomon::outline_overlays(&anchor, 1.0, a)
+        };
+        for w in at(&theirs, &Arrangement::VR).iter().chain(&at(&ghosts, &Arrangement::WINDOW)) {
+            assert!(out.iter().any(|o| (o.pose.pos - w.pose.pos).length() < 1e-6 && o.size == w.size), "{:?}", w.pose);
+        }
+        // A frame without a view keeps the players it checked against.
+        assert_eq!(m.frame(&input(None, 0, false, false)).overlays.len(), plain + 4);
+
+        // Closed: this player's dash goes out as closed.
+        m.frame(&input(None, 0, true, false));
+        assert_eq!(poses.due(HostTime(1)).map(|b| DashPose::decode(&b)), Some(Some(None)));
+    }
+
+    /// An open dash stays put while its owner looks around, and so does its outline for others: the owner's head
+    /// yaws 90 degrees over half a second, its pose going out every 100 ms as it does, and the other player's outline
+    /// stays on the owner's dash every frame, between messages too (@fable-reviewer's swing).
+    #[test]
+    fn the_outline_stays_on_the_owners_dash_while_the_owner_turns() {
+        use crate::dash_pose::DashPoses;
+        let (mut owner, owner_poses) = posed();
+        let (mut other, other_poses): (Menu, DashPoses) = posed();
+        let a = pe_seams::MemberKey([5; 32]);
+        let base = input(None, 0, false, false);
+        let start = base.head.pos.checked_add(Offset([2.0, 0.0, 0.0])).unwrap();
+        for step in 0..=45i64 {
+            let now = HostTime(step * 11_111_111);
+            let yaw = std::f64::consts::FRAC_PI_2 * step as f64 / 45.0;
+            let head = pe_render::pose::WorldPose { pos: start, rot: glam::DQuat::from_rotation_y(yaw) };
+            owner.frame(&UiInput { now, head, ..input(None, 0, false, false) });
+            if let Some(b) = owner_poses.due(now) {
+                assert!(other_poses.receive(a, &b, now));
+            }
+            let view = pe_seams::view::FrameView { heads: vec![head_view(a, &head)], ..bare_view() };
+            let out =
+                other.frame(&UiInput { now, view: Some(Arc::new(view)), ..input(None, 0, false, false) }).overlays;
+            let d = owner.dash.as_ref().expect("open");
+            let want = pe_render::gnomon::outline_overlays(&d.anchor, 1.0, &Arrangement::VR);
+            for w in &want {
+                let near = out.iter().filter(|o| o.size == w.size).map(|o| (o.pose.pos - w.pose.pos).length());
+                let off = near.fold(f64::INFINITY, f64::min);
+                assert!(off < 0.01, "step {step}: the outline is {off} m off the owner's dash");
+            }
+        }
     }
 
     /// With voice, the mic switch turns `voice.mic` off and on and the dial says which; Settings' voice buttons step
@@ -2158,9 +2410,10 @@ mod tests {
         // Another section takes the question back.
         m.frame(&input(node(&m, Section::People.node()), 1, false, false));
         assert!(m.confirm.is_none());
-        // Without voice, the mic switch says so, on the open page.
+        // Without voice, the mic switch says so, on the open page: People's own list page.
         m.frame(&input(node(&m, id::MIC), 1, false, false));
-        assert!(m.page(1_000).lines.last().unwrap().contains("Voice chat isn't in this build"));
+        let people = m.people_page.spec(&[], None);
+        assert_eq!(people.lines.last().map(String::as_str), Some("Voice isn't running"), "{:?}", people.lines);
         // Close, at the diameter's right end.
         m.frame(&input(node(&m, id::CLOSE), 1, false, false));
         assert!(!m.is_open());

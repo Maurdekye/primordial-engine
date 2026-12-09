@@ -32,6 +32,7 @@ pub mod coalesce;
 pub mod console;
 pub mod cutlog;
 pub mod cycles;
+pub mod dash_pose;
 pub mod desync;
 pub mod diverge;
 pub mod fault;
