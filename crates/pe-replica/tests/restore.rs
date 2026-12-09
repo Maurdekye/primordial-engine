@@ -5273,7 +5273,9 @@ fn masked_equals_whole(lane: &Lane) -> pe_replica::rerun::MaskReport {
     }
     assert_eq!(r.refused, None, "it chased masked: {r:?}");
     assert_eq!(r.violation, None, "no violation: {r:?}");
-    assert!(r.compared > 0, "roots compared: {r:?}");
+    // The chase roots only signature frames (120 here) and the last cut at or below P0 (M2 F6, step 4's fix 1): a job
+    // that goes whole from a g below the first of them compares no masked root, and its end is checked below.
+    assert!(r.compared > 0 || r.whole_from.is_some(), "roots compared: {r:?}");
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
     assert_eq!(r.first_phys_diff, None, "the copy's physics log is the whole copy's, frame by frame: {r:?}");
     assert_eq!(r.twin_lost, 0, "the check compared through every rewind: {r:?}");
@@ -6745,7 +6747,10 @@ fn a_hand_reached_through_physics_brings_its_player_body() {
 #[test]
 fn a_parked_player_s_ground_row_comes_from_the_root_log_at_every_cut() {
     let run = |masked: bool| {
+        // A signature frame at every cut, so the chase roots each (M2 F6, step 4's fix 1).
+        PLANE_SIG_EVERY.with(|e| e.set(Some(K)));
         let (live, mut s, late, _) = plane_pit(masked, &[], None, Some(3), &[], None);
+        PLANE_SIG_EVERY.with(|e| e.set(None));
         let mut live = live.with_reruns().with_swaps(15);
         drive(&mut live, &mut s, 160, Some(0), None);
         s.add(late);

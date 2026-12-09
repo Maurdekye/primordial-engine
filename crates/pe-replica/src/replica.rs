@@ -5774,7 +5774,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // rewind point). Under the vote, a wanted cut here goes unanswered by the job (`ReplicaConfig::masked_jobs`).
         // The last cut at or below P0 is rooted too: the handover takes the unreached objects' records from P0's
         // keyframe, whose rows that cut's root wrote (P0's key is never stale), so the reached ones' rows must be that
-        // cut's as well, and its record is there for the same reason.
+        // cut's as well, and its record is there for the same reason. That rests on P0 being unstale: a P0 taken stale,
+        // with the handover writing P0's rows from its physics, would replace this root (@engine-architect). And the
+        // copy keeps no state of its own while parked (pe-physics refuses its image), so a skipped cut's state is never
+        // a rewind point: a masked rewind restores only keys handed from the live ring, never a stale one.
         let every = self.config.cut_every.max(1);
         let unrooted = self.masked.as_deref().is_some_and(|m| next.0 < m.p0.0 / every * every)
             && self.is_cut_frame(next)
