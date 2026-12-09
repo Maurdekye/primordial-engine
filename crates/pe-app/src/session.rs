@@ -37,6 +37,11 @@ use crate::standin::SoloAgreement;
 
 /// The simulation thread's least stack (app.md 1), raised to what the session's script runner needs.
 pub const SIM_STACK: usize = 4 << 20;
+/// The stack of a thread that starts sessions ([`start_with`]): the first one ([`start_first`]) and the manager's,
+/// which starts every later one. A debug build's start reaches about 1.1 MB deep (`start_with`'s own frame is about
+/// 630 KB), past Windows' 1 MB main thread, where it overflowed (@provenance-eng's bisect, 2026-12-09). 8 MB states the
+/// margin for both builds; the platform commits only the pages a thread touches.
+pub const SESSION_STACK: usize = 8 << 20;
 /// A new world's seed, until configuration names the world (app.md 4, step 1).
 pub const WORLD_SEED: u64 = 0;
 /// The world's name as pe-api reports it, until the invite or the configuration names it (api.md 5.1).
@@ -271,6 +276,27 @@ fn bind(spec: &Spec, opener: bool, host: &HostClock, wake: &WakeLater) -> Result
 /// join's waits. A failure leaves nothing running.
 pub fn start(spec: &Spec, kept: &Kept, start: &Start, cancel: &AtomicBool, ordinal: u32) -> Result<Running, Failed> {
     start_with(spec, kept, start, cancel, ordinal, None, &mut || true)
+}
+
+/// The first session, which main.rs starts: [`start_with`] as session 1, on a thread of its own with [`SESSION_STACK`],
+/// since the main thread's stack is the platform's (1 MB on Windows). The main thread waits for it, so nothing else
+/// changes: the thread ends before this returns, and the threads the session starts outlive it.
+pub fn start_first(
+    spec: &Spec,
+    kept: &Kept,
+    start: &Start,
+    on_join_failed: Option<Box<dyn FnOnce(String) + Send>>,
+) -> Result<Running, Failed> {
+    std::thread::scope(|scope| {
+        let starting = std::thread::Builder::new()
+            .name("pe-session-start".into())
+            .stack_size(SESSION_STACK)
+            .spawn_scoped(scope, || {
+                start_with(spec, kept, start, &AtomicBool::new(false), 1, on_join_failed, &mut || true)
+            })
+            .map_err(|e| Failed(format!("the first session's thread did not start: {e}")))?;
+        starting.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// [`start`], with what a join that fails after it starts (at its import) calls with why: the manager's fallback, or
@@ -1022,6 +1048,7 @@ impl Manager {
         let invite = kept.invite.clone();
         let thread = std::thread::Builder::new()
             .name("pe-session".into())
+            .stack_size(SESSION_STACK)
             .spawn(move || manage(&spec, &kept, first, &rx, &t, &v, &c, &q, &k))?;
         Ok(Manager { tx, view, cancel, quitting, cut, invite, thread: Some(thread) })
     }

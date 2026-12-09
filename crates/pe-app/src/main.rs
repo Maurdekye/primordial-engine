@@ -43,7 +43,6 @@
 //! it, a run needs no pipe or redirection, so Ctrl+C reaches pe-app and the file keeps the end lines. The console
 //! takes `quit`, which is the same request as Ctrl+C, beside `fault` and `replay`.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -893,9 +892,9 @@ fn main() {
             quit.request_from_app("the join failed")
         }) as Box<dyn FnOnce(String) + Send>
     });
+    // On a thread with a stated stack: a debug build's start is deeper than Windows' 1 MB main thread.
     let first =
-        session::start_with(&spec, &kept, &first_start, &AtomicBool::new(false), 1, on_join_failed, &mut || true)
-            .unwrap_or_else(|e| fail(&e.to_string()));
+        session::start_first(&spec, &kept, &first_start, on_join_failed).unwrap_or_else(|e| fail(&e.to_string()));
     let display_delay = first.display_delay;
     let first_role = first.role.clone();
     let manager = session::Manager::spawn(spec, kept, first)
