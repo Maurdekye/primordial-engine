@@ -1247,6 +1247,24 @@ the user's rulings, 11-27; @coordinator-opus).
   same reason (@shader-reviewer's L4).
 - **The session's label** is the home's, else the world's name, for pe-api's `session` and the status card.
 
+### 4.1b The dash's voice controls (M2, the Gnomon's slice 2)
+
+The dash writes the player's local settings store (`crate::settings`, @voice-eng's), the same store the voice thread
+reads when its generation changes. Settings are local: never sent and never shown to anyone else. The controls exist
+only while voice runs (a build with Steam Audio, voice started); otherwise `MenuHost::settings` is `None` and they say
+so.
+
+- **The mic switch** (the dial's left end) turns `voice.mic` off and on. The dial reads "Mic on" or "Mic off" with the
+  matching glyph, and the page says which ("Mic off: no one hears you"). The world mic is open by default (Q14).
+- **People** (`crate::people_page`, a pe-render list page) lists the other players in the shown frame: those with a
+  body (`FrameView::heads`, not `own`) and the owners of the hands that aren't this player's, so a world without
+  bodies lists them too. Each shows as "Player" and the first 4 bytes of their key until contacts give names. Each row
+  has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
+  the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
+  names the player who was shown. The list is read only while People shows.
+- **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value.
+- A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second

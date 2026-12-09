@@ -51,6 +51,7 @@ pub mod movelog;
 pub mod mydomain;
 pub mod net;
 pub mod order_notes;
+pub mod people_page;
 pub mod phases;
 pub mod recent;
 pub mod replay;

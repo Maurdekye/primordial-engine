@@ -1,0 +1,257 @@
+//! The dash's People page (Gnomon slice 2, @gnosarium-ux; the coordinator's ruling that per-player voice mute and
+//! volume live here, agreed with @voice-eng): one row per other player in this domain, with Quieter, Louder and
+//! Mute. The values are the local settings store's `voice.player.<member key>.volume` and `.muted`
+//! (crate::settings): local, never sent, never shown to the other player. The voice thread reads them when the
+//! store's generation changes, so the page needs no voice API.
+//!
+//! - **Who:** the other players in the shown frame: those with a body (`FrameView::heads`, not `own`) and the owners
+//!   of the hands that aren't this player's, so a world without bodies lists its players too (menu.rs `others_in`).
+//! - **Names:** the engine has none yet, so a player shows as "Player" and the first 4 bytes of their key, as the
+//!   console does, until contacts give names.
+//! - **Without voice** (a build without Steam Audio, or voice didn't start): the rows show, with no buttons, and say
+//!   so.
+//! - **Ids:** [`BASE`] + a player's slot × [`PER`] + the action. A player keeps their slot for the page's life, so a
+//!   press names who the player saw even if the list has changed since.
+//!
+//! It draws through pe-render's list page (page_list.rs), like the Sessions page.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use pe_render::gnomon::{PageHit, PageView};
+use pe_render::menu::Button;
+use pe_render::page_list::{ListPage, ListSpec, Row, Section};
+use pe_seams::MemberKey;
+
+use crate::settings::{SettingValue, Settings, player_key};
+
+/// The page's first button id (the Sessions page's end below, My Domain's 0x100000 above).
+pub const BASE: u32 = 0x3_0000;
+/// Ids per player.
+const PER: u32 = 4;
+const QUIETER: u32 = 0;
+const LOUDER: u32 = 1;
+const MUTE: u32 = 2;
+/// The most slots before the page starts over.
+const SLOTS: u32 = 0x1000;
+const LAST: u32 = BASE + SLOTS * PER;
+/// A press of Quieter or Louder, in percent (10 % steps, agreed with @voice-eng).
+pub const STEP: i64 = 10;
+/// The store's range for a player's volume.
+const MAX: i64 = 200;
+
+/// Whether a press is the page's.
+pub fn owns(id: u32) -> bool {
+    (BASE..LAST).contains(&id)
+}
+
+/// A player as the page names them.
+pub fn name(k: &MemberKey) -> String {
+    let hex: String = k.0[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("Player {hex}")
+}
+
+/// A player's volume and mute in `s`, at their defaults (100 %, not muted) if unset.
+pub fn player(s: &Settings, k: &MemberKey) -> (i64, bool) {
+    let volume = s.get_int(&player_key(&k.0, "volume")).unwrap_or(100);
+    let muted = s.get_bool(&player_key(&k.0, "muted")).unwrap_or(false);
+    (volume, muted)
+}
+
+/// The page (module doc).
+pub struct PeoplePage {
+    shared: Arc<Mutex<ListPage>>,
+    /// Each player's slot, for the page's life.
+    slots: BTreeMap<MemberKey, u32>,
+    /// The last press's result, under the list.
+    message: Option<String>,
+}
+
+impl Default for PeoplePage {
+    fn default() -> Self {
+        PeoplePage {
+            shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
+            slots: BTreeMap::new(),
+            message: None,
+        }
+    }
+}
+
+/// The pe-render page, shared between the menu (which sets its spec) and the Gnomon (which draws it).
+struct Shared(Arc<Mutex<ListPage>>);
+
+impl PageView for Shared {
+    fn size_m(&self) -> [f64; 2] {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).size_m()
+    }
+    fn image(&mut self, hover: Option<PageHit>, pressed: bool) -> Arc<pe_render::scene::OverlayImage> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).image(hover, pressed)
+    }
+    fn hit(&self, uv: [f64; 2]) -> Option<PageHit> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).hit(uv)
+    }
+}
+
+impl PeoplePage {
+    /// The page for the Gnomon: `others` are the other players here, `settings` the store (`None` without voice).
+    pub fn view(&mut self, others: &[MemberKey], settings: Option<&Settings>) -> Box<dyn PageView> {
+        let spec = self.spec(others, settings);
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).set(spec);
+        Box::new(Shared(self.shared.clone()))
+    }
+
+    fn slot(&mut self, k: &MemberKey) -> u32 {
+        if self.slots.len() as u32 >= SLOTS && !self.slots.contains_key(k) {
+            // A page open for very long (4,096 players in one run): start over. A press of an old slot then names
+            // whoever took that slot since.
+            self.slots.clear();
+        }
+        let next = self.slots.len() as u32;
+        *self.slots.entry(*k).or_insert(next)
+    }
+
+    /// What the page shows now.
+    pub fn spec(&mut self, others: &[MemberKey], settings: Option<&Settings>) -> ListSpec {
+        let rows = others
+            .iter()
+            .map(|k| {
+                let id = BASE + self.slot(k) * PER;
+                let Some(s) = settings else {
+                    return Row { text: name(k), detail: "Voice isn't running".into(), dim: true, buttons: Vec::new() };
+                };
+                let (volume, muted) = player(s, k);
+                let detail = if muted { format!("Muted (voice {volume}%)") } else { format!("Voice {volume}%") };
+                Row {
+                    text: name(k),
+                    detail,
+                    dim: muted,
+                    buttons: vec![
+                        Button { id: id + QUIETER, label: "Quieter".into(), enabled: volume > 0 },
+                        Button { id: id + LOUDER, label: "Louder".into(), enabled: volume < MAX },
+                        Button::new(id + MUTE, if muted { "Unmute" } else { "Mute" }),
+                    ],
+                }
+            })
+            .collect();
+        let mut lines = vec!["Only you hear these changes; no one is told.".to_string()];
+        lines.push("Contacts come later: friends, requests, confidants, blocked".into());
+        lines.extend(self.message.iter().cloned());
+        ListSpec {
+            title: "People".into(),
+            sections: vec![Section { heading: "In this domain".into(), rows, empty: "No one else is here".into() }],
+            field: None,
+            keypad: false,
+            lines,
+        }
+    }
+
+    /// A press of `id` ([`owns`]): changes the store and says what changed, or `None` if the press names no one.
+    pub fn press(&mut self, id: u32, settings: Option<&Settings>) -> Option<String> {
+        let (slot, action) = ((id - BASE) / PER, (id - BASE) % PER);
+        let k = *self.slots.iter().find(|(_, s)| **s == slot)?.0;
+        let s = settings?;
+        let (volume, muted) = player(s, &k);
+        let (key, value, said) = match action {
+            QUIETER | LOUDER => {
+                let v = if action == QUIETER { volume - STEP } else { volume + STEP }.clamp(0, MAX);
+                (player_key(&k.0, "volume"), SettingValue::Int(v), format!("{}: voice {v}%", name(&k)))
+            }
+            MUTE => {
+                let said = if muted { "unmuted" } else { "muted, for you only" };
+                (player_key(&k.0, "muted"), SettingValue::Bool(!muted), format!("{} {said}", name(&k)))
+            }
+            _ => return None,
+        };
+        let said = match s.set(&key, value) {
+            Ok(()) => said,
+            // Set in memory, so it took effect; only the file failed.
+            Err(crate::settings::SetError::Save(e)) => format!("{said} (for this run: not saved, {e})"),
+            Err(e) => format!("Couldn't change it: {e}"),
+        };
+        self.message = Some(said.clone());
+        Some(said)
+    }
+
+    /// Takes the last result down (the section changed).
+    pub fn clear(&mut self) {
+        self.message = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: MemberKey = MemberKey([0xa1; 32]);
+    const B: MemberKey = MemberKey([0xb2; 32]);
+
+    fn ids(spec: &ListSpec, row: usize) -> Vec<(u32, String, bool)> {
+        spec.sections[0].rows[row].buttons.iter().map(|b| (b.id, b.label.clone(), b.enabled)).collect()
+    }
+
+    /// Each other player gets a row with Quieter, Louder and Mute; the presses change the local store's per-player
+    /// keys, which the voice thread reads, and the row shows the new value.
+    #[test]
+    fn a_player_s_row_changes_their_voice_in_the_local_store() {
+        let s = Settings::in_memory();
+        let mut p = PeoplePage::default();
+        let spec = p.spec(&[A, B], Some(&s));
+        assert_eq!(spec.sections[0].rows.len(), 2);
+        assert_eq!(spec.sections[0].rows[0].text, "Player a1a1a1a1");
+        assert_eq!(spec.sections[0].rows[0].detail, "Voice 100%");
+        let b = ids(&spec, 1);
+        assert_eq!(b.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["Quieter", "Louder", "Mute"]);
+        assert!(b.iter().all(|x| owns(x.0)));
+
+        // B quieter twice, then muted: A is untouched.
+        assert_eq!(p.press(b[0].0, Some(&s)).unwrap(), "Player b2b2b2b2: voice 90%");
+        p.press(b[0].0, Some(&s));
+        assert_eq!(p.press(b[2].0, Some(&s)).unwrap(), "Player b2b2b2b2 muted, for you only");
+        assert_eq!(player(&s, &B), (80, true));
+        assert_eq!(player(&s, &A), (100, false));
+        let spec = p.spec(&[A, B], Some(&s));
+        assert_eq!(spec.sections[0].rows[1].detail, "Muted (voice 80%)");
+        assert!(spec.sections[0].rows[1].dim);
+        assert_eq!(ids(&spec, 1)[2].1, "Unmute");
+        assert_eq!(spec.lines.last().unwrap(), "Player b2b2b2b2 muted, for you only");
+    }
+
+    /// Louder stops at the store's 200 %, Quieter at 0 %, and the button greys out at each end.
+    #[test]
+    fn the_volume_stops_at_its_range_and_the_button_greys() {
+        let s = Settings::in_memory();
+        let mut p = PeoplePage::default();
+        let louder = ids(&p.spec(&[A], Some(&s)), 0)[1].0;
+        for _ in 0..15 {
+            p.press(louder, Some(&s));
+        }
+        assert_eq!(player(&s, &A).0, 200);
+        assert!(!ids(&p.spec(&[A], Some(&s)), 0)[1].2, "Louder greyed at 200 %");
+        let quieter = louder - 1;
+        for _ in 0..25 {
+            p.press(quieter, Some(&s));
+        }
+        assert_eq!(player(&s, &A).0, 0);
+        assert!(!ids(&p.spec(&[A], Some(&s)), 0)[0].2, "Quieter greyed at 0 %");
+    }
+
+    /// A player keeps their slot when the list changes, so a press names who the player saw; without voice the rows
+    /// show with no buttons; with no one else here the section says so.
+    #[test]
+    fn slots_hold_across_list_changes_and_the_page_says_when_voice_or_people_are_missing() {
+        let s = Settings::in_memory();
+        let mut p = PeoplePage::default();
+        let b_mute = ids(&p.spec(&[A, B], Some(&s)), 1)[2].0;
+        p.spec(&[B], Some(&s)); // A left: B's row is now the first, its ids the same
+        assert_eq!(ids(&p.spec(&[B], Some(&s)), 0)[2].0, b_mute);
+        p.press(b_mute, Some(&s));
+        assert_eq!(player(&s, &B), (100, true));
+
+        let spec = p.spec(&[A], None);
+        assert!(spec.sections[0].rows[0].buttons.is_empty());
+        assert_eq!(spec.sections[0].rows[0].detail, "Voice isn't running");
+        assert_eq!(p.press(b_mute, None), None);
+        assert!(p.spec(&[], Some(&s)).sections[0].rows.is_empty());
+        assert_eq!(p.spec(&[], Some(&s)).sections[0].empty, "No one else is here");
+    }
+}
