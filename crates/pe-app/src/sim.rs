@@ -868,6 +868,9 @@ pub struct Sim {
     groups: Option<(Arc<pe_render::groups::GroupSlot>, &'static AtomicBool)>,
     /// The re-sim debug display's feed (crate::resimview), from the replica's `resim_report` each tick.
     resim: Option<crate::resimview::ResimSink>,
+    /// The Drift graph's newest stamps per member and the frame they were read at: read again at most four times a
+    /// second (@engine-architect's L2 on Part 1: the read walks about 4 s of entries).
+    drift_read: Option<(Frame, Vec<(MemberKey, u64)>)>,
     /// The re-sim frame budget's routing (replica.md 4.4, R2): each tick the replica is told the most a rollback may
     /// take on this thread, half a frame period ([`Budget::DEFAULT_SHARE`]); a longer one goes to a re-run job. Off
     /// (every rollback inline) unless [`Sim::with_inline_budget`] turns it on: the prediction is this machine's own
@@ -1364,6 +1367,7 @@ impl Sim {
             lag: None,
             groups: None,
             resim: None,
+            drift_read: None,
             inline_budget: false,
             inline_fixed: None,
             status_own: None,
@@ -1834,6 +1838,20 @@ impl Sim {
     pub fn with_resim(mut self, board: Arc<crate::resimview::ResimBoard>) -> Sim {
         self.resim = Some(crate::resimview::ResimSink::new(board));
         self
+    }
+
+    /// [`Self::newest_stamps`], read again only once a quarter second has passed since the last read (or the live frame
+    /// went back): the graph moves a little later, and the walk of about 4 s of entries no longer runs every tick.
+    fn newest_stamps_throttled(&mut self, p: Frame) -> Vec<(MemberKey, u64)> {
+        let every = u64::from(self.clock.rate_hz()).div_ceil(4).max(1);
+        match &self.drift_read {
+            Some((at, newest)) if p >= *at && p.0 < at.0 + every => newest.clone(),
+            _ => {
+                let newest = self.newest_stamps(p);
+                self.drift_read = Some((p, newest.clone()));
+                newest
+            }
+        }
     }
 
     /// Each member's newest stamp received, within two seconds of `p` either way: the player drift graph's
@@ -3244,7 +3262,7 @@ impl Sim {
         }
         if self.resim.is_some() {
             let drift = crate::resimview::shown(crate::resimview::Part::Drift);
-            let newest = if drift { self.newest_stamps(p) } else { Vec::new() };
+            let newest = if drift { self.newest_stamps_throttled(p) } else { Vec::new() };
             let rt = crate::resimview::ResimTick {
                 now,
                 rate_hz: self.clock.rate_hz(),
