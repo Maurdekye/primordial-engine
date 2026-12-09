@@ -42,6 +42,9 @@ fn need_span(window: Duration, rate_hz: u32) -> u64 {
     u64::try_from(ns.div_ceil(1_000_000_000)).unwrap_or(u64::MAX).saturating_add(1)
 }
 
+/// A swap's time on the simulation thread that counts as long ([`SimStats::swaps_long`]): two thirds of a 60 Hz frame.
+pub const SWAP_LONG: Duration = Duration::from_micros(11_100);
+
 /// The replica's per-call budget (app.md 3; S2 v1.1), in simulated time. It is a local setting: it changes how fast the
 /// replica catches up, never what it computes. It is the largest of:
 /// - two frames at the world's rate (S2's floor): real time adds a frame per tick, and a budget of one frame never
@@ -358,6 +361,12 @@ pub struct SimStats {
     pub rerun_fold_fallbacks: u64,
     /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
+    /// The re-sim frame budget's swaps (replica.md 4.4): re-run jobs' swaps installed, the longest one's time on the
+    /// simulation thread in microseconds, and those over [`SWAP_LONG`] (the trigger for moving the swap's check off
+    /// this thread, @ticket:primordial-engine/re-sim-swap-check-rows-write-and-root-off-the-li).
+    pub swaps: u64,
+    pub swap_us_max: u64,
+    pub swaps_long: u64,
     /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
     /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
     /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
@@ -859,6 +868,13 @@ pub struct Sim {
     groups: Option<(Arc<pe_render::groups::GroupSlot>, &'static AtomicBool)>,
     /// The re-sim debug display's feed (crate::resimview), from the replica's `resim_report` each tick.
     resim: Option<crate::resimview::ResimSink>,
+    /// The re-sim frame budget's routing (replica.md 4.4, R2): each tick the replica is told the most a rollback may
+    /// take on this thread, half a frame period ([`Budget::DEFAULT_SHARE`]); a longer one goes to a re-run job. Off
+    /// (every rollback inline) unless [`Sim::with_inline_budget`] turns it on: the prediction is this machine's own
+    /// measured costs, so a test that wants the same rollbacks on every machine leaves it off.
+    inline_budget: bool,
+    /// A fixed inline budget in place of half a frame period ([`Sim::with_inline_budget_of`]).
+    inline_fixed: Option<Duration>,
     /// A line shown for a while when no own status is up: a player joined (the user's ruling).
     status_flash: Option<(String, Instant)>,
     /// How long it shows: [`STATUS_FLASH`], shorter in tests.
@@ -1348,6 +1364,8 @@ impl Sim {
             lag: None,
             groups: None,
             resim: None,
+            inline_budget: false,
+            inline_fixed: None,
             status_own: None,
             cant_catch_up: false,
             responding: Default::default(),
@@ -2478,6 +2496,29 @@ impl Sim {
         self.agree.final_cut().map(|f| f.cut.clone())
     }
 
+    /// The re-sim frame budget's routing on or off ([`Sim::inline_budget`]); off by default.
+    pub fn with_inline_budget(mut self, on: bool) -> Sim {
+        self.inline_budget = on;
+        if !on {
+            self.replica.set_inline_budget(None);
+        }
+        self
+    }
+
+    /// The routing on with a fixed budget (a test's: zero sends every rollback whose cost is known to a job).
+    pub fn with_inline_budget_of(mut self, budget: Duration) -> Sim {
+        self.inline_budget = true;
+        self.inline_fixed = Some(budget);
+        self
+    }
+
+    /// The most a rollback may take on this thread at the rate in force: half a frame period.
+    fn inline_budget(&self) -> Option<Duration> {
+        let hz = f64::from(self.clock.rate_hz().max(1));
+        let half = || self.inline_fixed.unwrap_or_else(|| Duration::from_secs_f64(Budget::DEFAULT_SHARE / hz));
+        self.inline_budget.then(half)
+    }
+
     /// The local player `me`: a new chain on agreement's line from `nonce` (`local::chain_nonce`), and the hands
     /// whose inputs step 2 submits each tick. A restart makes a new chain under the same key, which pe-agree v0 does
     /// not take yet (agreement.md 8): the first restart test against pe-agree meets it (@design-reviewer's nit).
@@ -3191,8 +3232,17 @@ impl Sim {
                 final_frame: self.agree.final_cut().map(|fc| fc.cut.at.frame.0),
             });
         }
+        // Drained every tick, display or not: the swaps' times go to the stats too (R3's trigger).
+        let resims = self.replica.resim_report();
+        let mut swap_max_us = 0;
+        for took in &resims.swaps {
+            let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+            swap_max_us = swap_max_us.max(us);
+            self.stats.swaps += 1;
+            self.stats.swap_us_max = self.stats.swap_us_max.max(us);
+            self.stats.swaps_long += u64::from(*took > SWAP_LONG);
+        }
         if self.resim.is_some() {
-            let report = self.replica.resim_report();
             let drift = crate::resimview::shown(crate::resimview::Part::Drift);
             let newest = if drift { self.newest_stamps(p) } else { Vec::new() };
             let rt = crate::resimview::ResimTick {
@@ -3200,7 +3250,7 @@ impl Sim {
                 rate_hz: self.clock.rate_hz(),
                 tick_ns: tick,
                 shown: self.replica.view().frame.0,
-                report,
+                report: resims,
                 newest,
                 me: self.local_member(),
             };
@@ -3232,6 +3282,8 @@ impl Sim {
                 pending,
                 others_late_max_ns,
                 lead: self.lead.as_ref().map_or(0, |l| l.lead()),
+                swaps: self.stats.swaps,
+                swap_max_us,
             };
             t.record(&before, &self.stats.phases, self.stats.received, at_end);
         }
@@ -3261,6 +3313,10 @@ impl Sim {
     fn drive(&mut self, p: Frame) -> DriveReport {
         if let Some(b) = self.budget.at_present(p) {
             self.replica.set_budget(b);
+        }
+        if self.inline_budget {
+            let b = self.inline_budget();
+            self.replica.set_inline_budget(b);
         }
         // pe-diverge replays to a split's whole cut, and a `RootSplit` names only its `CutRef`: the cuts the driver is
         // about to answer are kept for it. Nothing touches agreement between here and `drive`, so this is its list.
@@ -9790,6 +9846,98 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(state(&va), state(&vb));
+    }
+
+    /// The re-sim frame budget's routing (replica.md 4.4, R2) in a two-member session: B's messages reach A 300 ms
+    /// late and B's closed hands sweep the balls, so every frame brings A an entry 18 frames behind its present (the
+    /// setting of `late_entries_on_every_frame_no_longer_hold_a_two_member_view`), with no coalescing, so no late pose
+    /// is held and previewed. Run twice: every rollback inline, and with A's inline budget at zero, so each rollback
+    /// whose cost A has measured goes to a re-run job instead. Routed, A re-steps fewer frames on its own thread (what
+    /// is left is mostly the roll-backs to a standing swap's T for changes below it, P3's path), both members still
+    /// finalize the sweep (so they computed the same roots there), and once B's hands are still both show the same
+    /// objects at the same frame. A third run, coalesced as in a session, routes nothing: each change comes under a
+    /// late pose's preview, and is counted as kept inline under it, over budget (the ruling's condition).
+    #[test]
+    fn rollbacks_routed_to_the_job_re_step_less_inline_and_end_where_inline_ones_do() {
+        use pe_agree::{Node, NodeConfig};
+        use pe_seams::Pos;
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        const FRAMES: u64 = 240;
+        let run = |routed: bool, window: Duration| {
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let still = clock.host_time_of(Frame(150));
+            let keys = TestKeys::new(11, 2);
+            let members = keys.sorted_keys();
+            let line = pe_world::preset::m1_line();
+            let hub = Hub::default();
+            let (a, b) = (keys.key(0), keys.key(1));
+            {
+                let mut d = hub.delay.lock().expect("the delays");
+                d.insert((b, a), 300_000_000);
+                d.insert((a, b), 25_000_000);
+            }
+            let mut sims = Vec::new();
+            for i in 0..2 {
+                let me = keys.key(i);
+                let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+                let config = NodeConfig::new(line, members.clone(), genesis);
+                let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+                let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+                let replica =
+                    crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+                let slot = Arc::new(FrameSlot::new());
+                let hands: Arc<dyn pe_seams::HandFeed> =
+                    if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { Arc::new(SweepHands::until(still)) };
+                let budget = Budget::with_share(RATE, 0.0).with_fixed_cost(Duration::from_millis(1));
+                let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
+                    .with_coalesce_window(window)
+                    .with_local(me, keys.nonce(i, 0), hands)
+                    .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                    .with_stamp_lead(None);
+                if routed && i == 0 {
+                    sim = sim.with_inline_budget_of(Duration::ZERO);
+                }
+                sims.push((sim, slot));
+            }
+            let mut resimulated = 0u64;
+            for f in 1..=FRAMES {
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                let (_, report) = sims[0].0.tick(now).expect("ticked");
+                sims[1].0.tick(now);
+                resimulated += report.advance.resimulated;
+            }
+            let (va, vb) = (sims[0].1.newest().expect("A's view"), sims[1].1.newest().expect("B's view"));
+            let routing = sims[0].0.replica.resim_report().routing;
+            // The swaps' times reach the stats (R3's trigger), one per swap the replica counted.
+            assert_eq!(sims[0].0.stats().swaps, routing.swaps, "{routing:?}");
+            (resimulated, va, vb, routing)
+        };
+        let state = |v: &FrameView| {
+            v.objects
+                .iter()
+                .map(|o| (o.id, o.pos, o.rotation, o.linear_velocity, o.angular_velocity))
+                .collect::<Vec<_>>()
+        };
+        let (inline, ia, ib, _) = run(false, Duration::ZERO);
+        let (routed, ra, rb, g) = run(true, Duration::ZERO);
+        let (_, _, _, coalesced) = run(true, crate::coalesce::WINDOW);
+        println!("A re-stepped {inline} frames inline with every rollback inline, {routed} routed ({g:?})");
+        println!("coalesced: {coalesced:?}");
+        assert!(g.deferred > 0 && g.swaps > 0 && g.swap_ns_max > 0, "{g:?}");
+        println!(
+            "routed: {} of the {routed} frames re-stepped inline were rollbacks to a standing swap",
+            g.below_swap_frames
+        );
+        assert!(inline > 0 && routed * 4 < inline * 3, "inline {inline}, routed {routed}");
+        assert_eq!(coalesced.deferred, 0, "{coalesced:?}");
+        assert!(coalesced.kept_pose_over > 0, "{coalesced:?}");
+        for (name, v) in [("inline A", &ia), ("inline B", &ib), ("routed A", &ra), ("routed B", &rb)] {
+            assert!(v.final_frame.is_some_and(|f| f.0 >= 150), "{name}: final frame {:?}", v.final_frame);
+        }
+        assert_eq!((ra.frame, state(&ra)), (rb.frame, state(&rb)), "routed: both show the same world");
+        assert_eq!((ra.frame, state(&ra)), (ia.frame, state(&ia)), "routed and inline end at the same world");
     }
 
     /// Stamp-ahead's acceptance (@item:primordial-engine/pe-app-stamps-a-slow-member-s-entries-ahead-by-i; app.md

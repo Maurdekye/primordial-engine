@@ -330,6 +330,7 @@ pub fn start_with(
                 kept.slot.clone(),
                 Budget::new(rate),
             )
+            .with_inline_budget(true)
             .with_local(crate::world::DEV_MEMBER, chain_nonce(), kept.hands.clone())
             .with_display_delay(spec.display_delay)
             .with_input_delay(spec.input_delay);
@@ -362,6 +363,7 @@ pub fn start_with(
             *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened.replies.clone());
             *kept.invite.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened.invite_now.clone());
             let sim = Sim::new(Box::new(s.node), s.replica, s.frames, kept.slot.clone(), Budget::new(rate))
+                .with_inline_budget(true)
                 .with_local(s.me, chain_nonce(), kept.hands.clone())
                 .with_transport(net::transport(s.handle), Some(Box::new(s.hook)))
                 .with_linked(s.linked)
@@ -421,6 +423,7 @@ pub fn start_with(
                 .map_err(|e| Failed(format!("the replica did not start: {e}")))?;
             let linked = cj.members.iter().copied().filter(|m| *m != cj.me).collect();
             let sim = Sim::new(Box::new(cj.node), replica, cj.frames, kept.slot.clone(), Budget::new(rate))
+                .with_inline_budget(true)
                 .with_local(cj.me, chain_nonce(), kept.hands.clone())
                 .with_transport(net::transport_with(cj.handle, cj.pending), Some(Box::new(cj.hook)))
                 .with_linked(linked)

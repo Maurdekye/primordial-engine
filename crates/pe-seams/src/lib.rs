@@ -63,8 +63,8 @@ pub use membership::{GovOp, GovPlace, Membership, gov_place};
 pub use replica::{
     Advance, CutImport, EntrySource, FieldPath, Finalized, GroupSel, ImportError, LateChange, LeafKey, Mismatch,
     Nibbles, Node, Note, Outcome, PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Record, Replica, RerunJob,
-    RerunStatus, Resim, ResimReport, ResimRunning, RootDrops, RootError, RunnerIdentity, Stage, Tree, TreePath,
-    Version, module_wait,
+    RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError, RunnerIdentity, Stage, Tree,
+    TreePath, Version, module_wait,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};

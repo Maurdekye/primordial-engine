@@ -1119,6 +1119,31 @@ pub struct ResimReport {
     /// The predictor's means, in nanoseconds: restoring a keyframe, and re-stepping one frame. `None` before the first.
     pub restore_ns: Option<u64>,
     pub step_ns: Option<u64>,
+    /// The routing's totals so far (the budget's second part, replica.md 4.4).
+    pub routing: ResimRouting,
+    /// Each re-run job's swap installed since the last call, oldest first: its time on the driver's thread (the world
+    /// and transfer restored, and C3's root taken there). At most 1024.
+    pub swaps: Vec<std::time::Duration>,
+}
+
+/// The re-sim frame budget's routing totals since the replica started ([`ResimReport::routing`]): the late changes sent
+/// to a re-run job instead of an inline rollback, and those kept inline only because a late pose's preview stood, by
+/// what the live line lacked (hand poses only, or any other entry) and whether the rollback was predicted over the
+/// inline budget or within it. A display tells "not needed" (within) from "refused" (over) by them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResimRouting {
+    pub deferred: u64,
+    /// Swaps installed so far, and the longest one's time on the driver's thread in nanoseconds
+    /// ([`ResimReport::swaps`]).
+    pub swaps: u64,
+    pub swap_ns_max: u64,
+    pub kept_pose_over: u64,
+    pub kept_pose_within: u64,
+    pub kept_other_over: u64,
+    pub kept_other_within: u64,
+    /// Frames re-stepped inline by rollbacks for changes below a standing swap's frame, which roll the live line back
+    /// to it (not routed; the routing's known limit).
+    pub below_swap_frames: u64,
 }
 
 /// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy

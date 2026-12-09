@@ -322,6 +322,9 @@ impl WorldModel for FaultWorld {
     fn phase(entry: &SignedEntry) -> Phase {
         <PeWorld as WorldModel>::phase(entry)
     }
+    fn is_pose(entry: &SignedEntry) -> bool {
+        <PeWorld as WorldModel>::is_pose(entry)
+    }
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         self.inner.apply(frame, entry)
     }

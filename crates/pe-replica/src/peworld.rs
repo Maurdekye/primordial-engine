@@ -454,6 +454,14 @@ impl WorldModel for PeWorld {
         if input_phase(entry) == 0 { Phase::First } else { Phase::Second }
     }
 
+    fn is_pose(entry: &SignedEntry) -> bool {
+        entry.entry.class == pe_seams::Class::Input
+            && matches!(
+                pe_world::Input::decode(&entry.entry.payload),
+                Some(pe_world::Input::Hand { .. } | pe_world::Input::BodyHand { .. })
+            )
+    }
+
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         let done = self.apply_entry(frame, entry);
         self.pause_recording();

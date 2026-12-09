@@ -30,6 +30,8 @@
 //!   arrival after (@design-reviewer on d7c8e33f). `lead_max` is the largest stamp-ahead lead this member stamped its
 //!   own entries with that second, in frames ([`crate::stamp`]): its own actions lag by it, so a rise shows here
 //!   (the friend test's host lag, @item:primordial-engine/friend-test-11-27-the-host-s-0-5-s-input-lag-at-j).
+//!   `swaps` and `swap_max_ms` are the re-run swaps installed that second and the longest one's time on the
+//!   simulation thread (the re-sim budget's swap trigger, replica.md 4.4).
 //! - `long`: one per tick longer than `PE_TICK_TRACE_MS` (default 50), with its every phase. `cpu_ms` against
 //!   `tick_ms` says whether the thread ran or waited: descheduled, or blocked on the console, a lock or the disk.
 //!   Windows counts thread time in clock ticks (about 15.6 ms), so `cpu_ms` is coarse below that.
@@ -100,6 +102,10 @@ pub struct Tick {
     pub others_late_max_ns: Option<i64>,
     /// The stamp-ahead lead in force at the tick's end, in frames (0 without a controller).
     pub lead: u64,
+    /// The re-run swaps installed so far (`SimStats::swaps`), and this tick's longest on the simulation thread, in
+    /// microseconds (0 with none): the trace writes each second's count and longest (R3's trigger, replica.md 4.4).
+    pub swaps: u64,
+    pub swap_max_us: u64,
 }
 
 #[derive(Default)]
@@ -121,6 +127,8 @@ struct Second {
     others: [u64; 4],
     others_late_max_ns: Option<i64>,
     lead_max: u64,
+    swaps: u64,
+    swap_max_us: u64,
     phases: PhaseTimes,
 }
 
@@ -204,7 +212,10 @@ impl TickTrace {
             .last
             .as_ref()
             .map_or((0, 0, 0, 0, 0), |l| (l.inputs, l.refused, l.thinned, l.published, l.out_of_reach));
+        let swaps = self.last.as_ref().map_or(0, |l| l.swaps);
         let s = &mut self.sums;
+        s.swaps += t.swaps.saturating_sub(swaps);
+        s.swap_max_us = s.swap_max_us.max(t.swap_max_us);
         s.inputs += t.inputs.saturating_sub(inputs);
         s.out_of_reach += t.out_of_reach.saturating_sub(out_of_reach);
         for (sum, n) in s.others.iter_mut().zip(t.others) {
@@ -286,7 +297,8 @@ impl TickTrace {
         // Last on the line, so the fields before them keep their places for the readers that match them in order.
         writeln!(
             self.out,
-            " out_of_reach={} others_input={} others_edit={} others_other={} pending={} others_late_max_ms={} lead_max={}",
+            " out_of_reach={} others_input={} others_edit={} others_other={} pending={} others_late_max_ms={} lead_max={} swaps={} \
+             swap_max_ms={:.1}",
             s.out_of_reach,
             s.others[0],
             s.others[1],
@@ -294,6 +306,8 @@ impl TickTrace {
             t.pending,
             s.others_late_max_ns.map_or("-".to_string(), |ns| format!("{:.1}", ns as f64 / 1e6)),
             s.lead_max,
+            s.swaps,
+            s.swap_max_us as f64 / 1e3,
         )?;
         self.out.flush()
     }
@@ -455,6 +469,8 @@ mod tests {
             pending: 0,
             others_late_max_ns: None,
             lead: 0,
+            swaps: 0,
+            swap_max_us: 0,
         }
     }
 
@@ -522,14 +538,14 @@ mod tests {
         // One refused entry, at frame 150: the running total goes from 0 to 1 there.
         assert!(secs[2].contains("inputs=0 refused=1 thinned=0 unpublished=0"), "{}", secs[2]);
         assert!(secs[0].contains(" out_of_reach=0 ") && secs[2].contains(" out_of_reach=60 "), "{}", secs[2]);
-        assert!(
-            secs[0]
-                .ends_with(" others_input=0 others_edit=0 others_other=0 pending=59 others_late_max_ms=- lead_max=0")
-        );
+        // The swaps come last (none here).
+        let none = " swaps=0 swap_max_ms=0.0";
+        let s0 = " others_input=0 others_edit=0 others_other=0 pending=59 others_late_max_ms=- lead_max=0";
+        assert!(secs[0].ends_with(&format!("{s0}{none}")), "{}", secs[0]);
         let s1 = " others_input=60 others_edit=0 others_other=0 pending=119 others_late_max_ms=5.0 lead_max=49";
-        assert!(secs[1].ends_with(s1), "{}", secs[1]);
+        assert!(secs[1].ends_with(&format!("{s1}{none}")), "{}", secs[1]);
         let s2 = " others_input=0 others_edit=1 others_other=0 pending=179 others_late_max_ms=30.0 lead_max=0";
-        assert!(secs[2].ends_with(s2), "{}", secs[2]);
+        assert!(secs[2].ends_with(&format!("{s2}{none}")), "{}", secs[2]);
     }
 
     /// A `sec` line per frame-clock second, and a `long` line for each tick over the threshold with its phases and

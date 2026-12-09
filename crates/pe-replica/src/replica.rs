@@ -1559,6 +1559,25 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The lowest frame a late entry was reported at since the job started: the swap's records from it up are
     /// installed.
     rerun_low: Frame,
+    /// R2 (the re-sim frame budget, replica.md 4.4): the lowest change at or above the floor sent to the job instead of
+    /// an inline rollback, while the live line lacks it. A cut whose entries differ from the live line's at or above it
+    /// holds the late entries and is the job's ([`Self::rerun_root`]). It ends at the job's swap, which replaces the
+    /// live history from the first frame the copy stepped differently ((b), `install`), as an inline roll-back would;
+    /// also when a roll-back restores a state at or below it (the live line steps it again) or the re-run's state is
+    /// cancelled. Moot once the floor passes it (P3's case then). Set and put back against the rollback floor (T while
+    /// a swap stands), read in `rerun_root_at` against the floor.
+    deferred: Option<Frame>,
+    /// R2: where the live line went back to step a deferred change itself (its job failed, found no base or its swap
+    /// was refused), for the advance's report.
+    put_back: Option<Frame>,
+    /// (b): the span (d, T) whose live history the last swap replaced with its copy's (`install`): a cut there that the
+    /// live line now steps exactly takes the copy's root at its frame (`rerun_passed`), never a re-step from d. Ends
+    /// with any roll-back below T, the re-run's state and the floor's reaching T.
+    copy_line: Option<(Frame, Frame)>,
+    /// (b): the standing swap, and every swap it stands on, brought late entries stamped at or above the floor only.
+    /// With `stepped` and the keys then consistent end to end, a cut at or above T whose set the floor's vectors don't
+    /// sort takes the ordinary path, as after an inline roll-back, rather than C1 (whose miss strands it).
+    swap_exact: bool,
     /// P5: the running job's gap to the present at each sample (the live present, the gap), the oldest first; whether
     /// the latest reading is a stall (@engine-architect's L1: a passing hitch doesn't mark the whole job), whether this
     /// job's stall was counted, and the job's restart count at the last sample (a restart clears the samples, L2); the
@@ -1879,6 +1898,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             runner: None,
             costs: None,
             resims: crate::resim::Resims::default(),
+            deferred: None,
+            put_back: None,
+            copy_line: None,
+            swap_exact: false,
             reach: None,
             l4log: None,
             shadow: None,
@@ -2229,7 +2252,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && self.rerun_fold(f, source).unwrap_or_else(|| {
                 // A frame below the change isn't kept: no base can be found (the source broke `keep_from`).
                 self.rerun_pending = None;
-                self.lose_rerun(f);
+                let (low, followup) = (self.rerun_low, self.rerun_followup);
+                if self.put_back_deferred(low, followup) {
+                    self.settle_put_back();
+                } else {
+                    self.lose_rerun(f);
+                }
                 self.reruns.no_base += 1;
                 self.followup_start = false;
                 self.faults += 1;
@@ -2377,8 +2405,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.reruns.done += 1;
             self.last_rerun =
                 Some(RerunDone { base: self.rerun_base, frame: job.frame(), vector: job.vector(), root: job.root() });
+            let installing = std::time::Instant::now();
             match self.rerun_install.map_or(Installed::Stale, |install| install(self, swap)) {
                 Installed::Done => {
+                    self.resims.swapped(installing.elapsed());
                     self.reruns.swaps += 1;
                     self.start_followup();
                 }
@@ -2396,8 +2426,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     let low = self.rerun_low;
                     self.reruns.install_failed += 1;
                     self.faults += 1;
+                    // R2: a deferred change's live line goes back and steps it itself; the cuts holding it are the
+                    // live line's again, rooted as any other.
+                    let (deferred, followup) = (self.deferred, self.rerun_followup);
                     self.cancel_rerun();
-                    self.cv_lacks_late = Some((Frame(u64::MAX), low));
+                    self.deferred = deferred;
+                    // Not covered by the put-back (no deferral, or one the floor passed, or no key to go back to, or a
+                    // late entry or follow-up below where it went back, as they stood before the cancel): the live line
+                    // lacks the late entries, as before R2 (@engine-architect's Low, @neon-reviewer's 2c).
+                    let covered = self.put_back_deferred(low, followup);
+                    if !covered || low < self.floor_frame() {
+                        self.cv_lacks_late = Some((Frame(u64::MAX), low));
+                    }
                 }
             }
             return;
@@ -2527,7 +2567,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         });
         let (Some(k), Some(start)) = (base, self.rerun_start) else {
             self.dropped_tail.clear();
-            self.lose_rerun(f);
+            // R2: a deferred change with no base goes back on the live line, as from `rerun_tick`'s (@neon-reviewer's
+            // 2a).
+            let (low, followup) = (self.rerun_low, self.rerun_followup);
+            if self.put_back_deferred(low, followup) {
+                self.settle_put_back();
+            } else {
+                self.lose_rerun(f);
+            }
             self.reruns.no_base += 1;
             self.reruns.base_gone += u64::from(gone);
             self.followup_start = false;
@@ -2615,17 +2662,103 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.swap_wait = None;
         self.followup_start = false;
         let lost = [Some(self.rerun_base), self.rerun_followup].into_iter().flatten().min();
-        if let Some(l) = lost {
-            self.lose_rerun(l);
-        }
+        let (low, followup) = (self.rerun_low, self.rerun_followup);
         self.drop_rerun();
         self.rerun_followup = None;
         self.faults += 1;
+        // R2: a deferred change the live line steps itself is lost to no one; the re-run's state clears only when
+        // nothing else stands (a swap, a lost change, a start) (@neon-reviewer's 2b).
+        if self.put_back_deferred(low, followup) {
+            self.settle_put_back();
+            return;
+        }
+        if let Some(l) = lost {
+            self.lose_rerun(l);
+        }
     }
 
     /// A change at `f` no job will re-run for now: the lowest such is kept (`rerun_lost`).
     fn lose_rerun(&mut self, f: Frame) {
         self.rerun_lost = Some(self.rerun_lost.map_or(f, |l| l.min(f)));
+    }
+
+    /// R2: the job that was to bring a deferred change in won't (it failed, found no base, or its swap was refused), so
+    /// the live line goes back to the change and steps it inline, however long that takes (the next advance's re-step).
+    /// True when the live line then holds every late entry a re-run was for, so none is lost.
+    fn put_back_deferred(&mut self, low: Frame, followup: Option<Frame>) -> bool {
+        let floor = self.rollback_floor();
+        let Some(d) = self.deferred.take().filter(|d| *d >= floor && *d < self.frame) else {
+            return false;
+        };
+        let restore = std::time::Instant::now();
+        let Some(k) = self.roll_back(d) else {
+            return false;
+        };
+        let awake = self.awake_count();
+        self.resims.rolled_back(k, self.reached, restore.elapsed(), awake);
+        self.note_rollback_depth(k);
+        self.put_back = Some(self.put_back.map_or(k, |p| p.min(k)));
+        self.reruns.deferred_put_back += 1;
+        k <= low && followup.is_none_or(|g| k <= g)
+    }
+
+    /// R2: a put-back covered every late entry a re-run was for (`low` and the follow-up as they stood before the job
+    /// ended): with no job, start, follow-up, swap or lost change left, the live line lacks nothing, as after an inline
+    /// roll-back (@neon-reviewer's 2d).
+    fn settle_put_back(&mut self) {
+        if self.rerun.is_none()
+            && self.rerun_pending.is_none()
+            && self.rerun_followup.is_none()
+            && self.rerun_floor.is_none()
+            && self.rerun_lost.is_none()
+        {
+            self.rerun_late = false;
+            self.rerun_low = Frame(u64::MAX);
+        }
+    }
+
+    /// R2's preview counts ([`RerunCounts::kept_pose_over`]): a change at `f` kept inline only because a late pose's
+    /// preview stood, by whether every entry the live line lacks from `f` up is a hand pose, and whether it was predicted
+    /// over the inline budget.
+    fn count_kept_under_preview(&mut self, f: Frame, over: bool, source: &dyn EntrySource) {
+        let poses = (f.0..self.frame.0).map(Frame).all(|g| {
+            let stepped = self.stepped.get(&g);
+            source.entries_at(g).is_none_or(|all| {
+                all.iter().filter(|e| stepped.is_none_or(|ids| !ids.contains(&e.id()))).all(|e| W::is_pose(e))
+            })
+        });
+        let c = &mut self.reruns;
+        *match (poses, over) {
+            (true, true) => &mut c.kept_pose_over,
+            (true, false) => &mut c.kept_pose_within,
+            (false, true) => &mut c.kept_other_over,
+            (false, false) => &mut c.kept_other_within,
+        } += 1;
+    }
+
+    /// R2: an inline roll-back to `k` brought back every late entry a job was running for (all were deferred changes at
+    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes.
+    fn drop_deferred_job(&mut self, k: Frame) {
+        let covered = k <= self.rerun_low
+            && self.rerun_followup.is_none_or(|g| k <= g)
+            && self.rerun_pending.is_none_or(|g| k <= g)
+            && self.rerun_floor.is_none()
+            && self.rerun_lost.is_none()
+            && (self.rerun.is_some() || self.rerun_pending.is_some());
+        if !covered {
+            return;
+        }
+        self.drop_rerun();
+        self.swap_wait = None;
+        self.followup_start = false;
+        self.rerun_pending = None;
+        self.rerun_followup = None;
+        self.rerun_late = false;
+        self.rerun_roots.clear();
+        self.cut_vectors.clear();
+        self.rerun_wanted.clear();
+        self.rerun_low = Frame(u64::MAX);
+        self.reruns.deferred_dropped += 1;
     }
 
     /// P4's swap (the note's 3.2; engine-architect's local re-base): the job's copy's state at T, installed as the
@@ -2674,6 +2807,42 @@ impl<W: WorldModel> ReplicaImpl<W> {
             put_back(self, backup);
             return Installed::Refused;
         }
+        // (b) (@engine-architect, @fable-reviewer): from the floor up, the first frame where the copy applied other ids
+        // than the live line did (a deferred change, R2, or one reported below a standing T, which the live line only
+        // rolled back to T for). From there the swap is that roll-back done elsewhere: the copy's ids replace the live
+        // ones up to T, and every state the live line kept in (d, T) goes, being the old line's (its keys, live roots,
+        // live transfers, signature heads, and root work begun there), as an inline roll-back to d would have left it.
+        // The key at d is the state before d's entries apply, the same on both lines, so it stays. A copy whose ids
+        // have a gap there can't say, so the swap is refused (counted). None differ: a P3 swap, as before (b).
+        let from = self.rerun_base.max(self.floor_frame());
+        if (from.0..t.0).any(|g| !swap.stepped.contains_key(&Frame(g))) {
+            put_back(self, backup);
+            self.reruns.swap_stepped_gap += 1;
+            return Installed::Refused;
+        }
+        let d = (from.0..t.0).map(Frame).find(|g| swap.stepped.get(g) != self.stepped.get(g));
+        if let Some(d) = d {
+            for (g, ids) in swap.stepped.range(d..t) {
+                self.stepped.insert(*g, ids.clone());
+            }
+            let inside = |f: &Frame| *f > d && *f < t;
+            let pins = self.ring.pinned();
+            self.ring.pin(pins.into_iter().filter(|p| !inside(p)));
+            self.ring.drop_range(Frame(d.0 + 1), t);
+            self.live.retain(|f, _| !inside(f));
+            self.live_transfers.retain(|f, _| !inside(f));
+            self.sig_heads.retain(|f, _| !inside(f));
+            self.drop_root_work(RootDrop::ChangedBelow);
+            self.copy_line = Some((d, t));
+            self.reruns.copy_lines += 1;
+        } else {
+            // No replaced span from this swap: an earlier one's copy roots don't name this line (@neon-reviewer's L6).
+            self.copy_line = None;
+        }
+        // R2: the swap brought every change it was fed in. One it passed over waits for the follow-up, and the live line
+        // (now the copy's) lacks it from its frame: the marker stays on it, at or above the floor (@neon-reviewer's 3).
+        let floor = self.floor_frame();
+        self.deferred = self.rerun_followup.filter(|g| *g >= floor && *g < t);
         // The swap replaced the live line from T: an open inline rollback ends unfinished (crate::resim).
         self.resims.cut_short();
         // The swap ends a late pose's preview, and what the previewed stretch left below T goes with it: its live
@@ -2780,6 +2949,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // P6 step 5, back-to-back swaps: T replaces an earlier swap's T1 (whose held state `release` then drops), and
         // the covered cuts' vectors at T1 go with it: `rerun_root` folds each cut's set again, to T.
+        self.swap_exact = (self.rerun_floor.is_none() || self.swap_exact) && self.rerun_low >= self.floor_frame();
         self.rerun_floor = Some((t, root));
         self.rerun_live_rebased = false;
         // (ii): T's key is pinned from the install on, replacing an earlier T's pin.
@@ -2944,18 +3114,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.judge_checks(at.frame);
         }
         if at.frame >= t {
-            self.rerun_floor = None;
-            self.kept_line = None;
-            self.swap_kept = SwapKept::default();
-            self.rerun_live_rebased = false;
-            self.rerun_held_floor = None;
-            self.rerun_late = self.rerun.is_some() || self.rerun_pending.is_some();
-            self.rerun_passed.clear();
-            self.cut_vectors.clear();
-            self.cut_vectors_t.clear();
-            self.stranded_cuts.clear();
-            self.stranded_alone.clear();
-            self.rerun_roots.retain(|c, _| c.height > at.height);
+            self.end_swap(at);
         } else {
             self.rerun_passed.retain(|f, _| *f > at.frame);
             // This cut rooted on the swap's line, so `rerun_root` already ended the run (its uncounted cuts); the
@@ -2965,6 +3124,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.trim_swap_kept();
         self.release();
         verdict
+    }
+
+    /// A cut at or above the standing swap's T went final: the swap's state is done (`finalize_rerun`, or the
+    /// ordinary path for an exact swap's cut, @neon-reviewer's 1).
+    fn end_swap(&mut self, at: CutRef) {
+        self.rerun_floor = None;
+        self.copy_line = None;
+        self.swap_exact = false;
+        self.kept_line = None;
+        self.swap_kept = SwapKept::default();
+        self.rerun_live_rebased = false;
+        self.rerun_held_floor = None;
+        self.rerun_late = self.rerun.is_some() || self.rerun_pending.is_some() || self.deferred.is_some();
+        self.rerun_passed.clear();
+        self.cut_vectors.clear();
+        self.cut_vectors_t.clear();
+        self.stranded_cuts.clear();
+        self.stranded_alone.clear();
+        self.rerun_roots.retain(|c, _| c.height > at.height);
     }
 
     /// (A) on the held-over item: a cut on the swap's line (below T or at or above it) went final over the span
@@ -3040,6 +3218,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.ring.pin(pins.into_iter().filter(|p| *p <= floor));
         }
         self.rerun_low = Frame(u64::MAX);
+        self.deferred = None;
+        self.copy_line = None;
+        self.swap_exact = false;
     }
 
     /// My root at a cut while a late entry below the floor waits for the swap (P3; engine-architect and fable: the
@@ -3191,7 +3372,39 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // entries runs, and the cut is rooted from T's held state (C1) below. Before this, every such cut was
         // `Pending` for good, and no cut went final again (P2-1's red in pe-app, 2026-12-01).
         let above_swap = swapped.is_some_and(|(t, _)| at >= t);
-        if all_live && !(all_held && above_swap) {
+        // R2: above the floor the vectors there can't tell. A cut whose entries differ from the live line's at or above
+        // the deferred change holds it (the live line lacks it from there): the job's, never an inline re-step. One
+        // the live line stepped exactly, or that differs below it, is the live line's (its re-step from the difference
+        // steps the cut's own entries).
+        let holds_deferred = self
+            .deferred
+            .filter(|d| *d >= floor && at > *d)
+            .is_some_and(|d| self.first_difference(cut, source).is_some_and(|g| g >= d));
+        if holds_deferred {
+            self.reruns.deferred_cuts += 1;
+        }
+        // Only the marker put the cut on the job's line (no late entry below the floor differs). If the copy's line
+        // can't root it (a cut that holds part of what the copy stepped, @fable-reviewer's case), the ordinary path
+        // re-steps it from its first difference, as before R2: never stranded for it.
+        let deferred_only = holds_deferred && all_live;
+        // (b) (@fable-reviewer's condition 2): a cut in (d, T) of the last swap's replaced span, with no late entry
+        // below the floor in play, that the live line now steps exactly: the copy's root at its frame, where the old
+        // line's live roots and keys are gone, rather than a re-step from d on the live thread.
+        if all_live
+            && all_held
+            && let Some((d, t)) = self.copy_line
+            && at > d
+            && at < t
+            && self.first_difference(cut, source).is_none()
+            && let Some((v, root)) = self.rerun_passed.get(&at)
+            && names_heads(v, cut)
+        {
+            return Some(Ok(*root));
+        }
+        if all_live && all_held && above_swap && self.swap_exact && !holds_deferred {
+            return None;
+        }
+        if all_live && !(all_held && above_swap) && !holds_deferred {
             return swapped.filter(|(t, _)| at >= *t).map(|_| Err(RootError::Pending));
         }
         if !all_held {
@@ -3263,6 +3476,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let passed = self.rerun_passed.get(&at).filter(|(v, _)| *v == set).map(|(_, root)| *root);
             return Some(match passed {
                 Some(root) => Ok(root),
+                // R2: a deferred change no run can still reach is the live line's to step; while one can, the cut is
+                // the job's (@neon-reviewer).
+                None if deferred_only && !self.a_run_can_reach(at) => return None,
                 // (A) declined a held-over entry's job for this cut, and the copy's vector isn't its set: the job
                 // starts now, as it did before (A).
                 // Not while a run that can still pass the cut's frame waits (a pending start): (A) declined for it.
@@ -3278,6 +3494,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // starts now, as it did before (A).
             if self.held_over_due(cut, false, source) {
                 return Some(Err(RootError::Pending));
+            }
+            if deferred_only && !self.a_run_can_reach(at) {
+                return None;
             }
             return Some(self.stranded_cut(cut.at, floor, true));
         }
@@ -4322,6 +4541,62 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The frame of the last swap, while the floor is below it (P4).
     pub fn rerun_floor(&self) -> Option<Frame> {
         self.rerun_floor.map(|(f, _)| f)
+    }
+
+    /// A measurement's hook (R3's split, @engine-architect): the parts of a root at the live frame, timed one by one, as
+    /// [`Self::take_root_at`] runs them unmasked (the physics rows, writing them into the world model, the tree hash),
+    /// then what a check off the live thread would cost this thread instead (a physics image with its registry
+    /// snapshot, and a world save). It writes the rows the live step wrote at this frame already.
+    #[doc(hidden)]
+    pub fn measure_root_parts(&mut self) -> Option<[Duration; 5]> {
+        let t = std::time::Instant::now();
+        let (rows, _, global) = self.physics_rows().ok()?;
+        let rows_t = t.elapsed();
+        let t = std::time::Instant::now();
+        self.world.write_physics(&rows, global);
+        let write_t = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = self.world.root();
+        let hash_t = t.elapsed();
+        let t = std::time::Instant::now();
+        let image = self.physics.save_image().ok()?;
+        let _registry = self.physics.registry_snapshot();
+        let image_t = t.elapsed();
+        drop(image);
+        let t = std::time::Instant::now();
+        let _ = self.world.save();
+        let save_t = t.elapsed();
+        Some([rows_t, write_t, hash_t, image_t, save_t])
+    }
+
+    /// Whether the standing swap, and those under it, brought entries at or above the floor only (a test's read).
+    #[doc(hidden)]
+    pub fn swap_exact(&self) -> bool {
+        self.swap_exact
+    }
+
+    /// The last swap's replaced span (d, T), while it stands (a test's read).
+    #[doc(hidden)]
+    pub fn copy_line(&self) -> Option<(Frame, Frame)> {
+        self.copy_line
+    }
+
+    /// The first frame where `cut`'s entries differ from the live line's (a test's read of `first_difference`).
+    #[doc(hidden)]
+    pub fn first_difference_at(&self, cut: &Cut, source: &dyn EntrySource) -> Option<Frame> {
+        self.first_difference(cut, source)
+    }
+
+    /// The ids the live line applied at `f`, in apply order (a test's read of `stepped`).
+    #[doc(hidden)]
+    pub fn stepped_at(&self, f: Frame) -> Option<Vec<EntryRef>> {
+        self.stepped.get(&f).cloned()
+    }
+
+    /// Start values for the re-sim predictor's means (crate::resim), kept until this machine measures its own: a
+    /// test's, or figures measured elsewhere.
+    pub fn seed_resim_costs(&mut self, restore: Duration, step: Duration) {
+        self.resims.seed(restore, step);
     }
 
     /// What the re-runs did so far.
@@ -6552,6 +6827,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.set_from = key.set.then(|| self.set_from.map_or(k, |s| s.min(k)));
         self.body_targets.clear();
         self.frame = k;
+        // R2: restored at or below a deferred change, the live line steps it again.
+        if self.deferred.is_some_and(|d| k <= d) {
+            self.deferred = None;
+        }
+        // (b): the live history below T may change from here, so the copy's roots there no longer name it.
+        if self.copy_line.is_some_and(|(_, t)| k < t) {
+            self.copy_line = None;
+        }
         // Back below a standing T, the live line runs from a key without the late entries (a re-base below T, or a
         // roll-back whose key at T the trim dropped): marked for the floor's move to T (@neon-reviewer's M1).
         if self.rerun_floor.is_some_and(|(t, _)| k < t) {
@@ -8429,7 +8712,20 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     }
 
     fn resim_report(&mut self) -> pe_seams::ResimReport {
-        self.resims.report(self.frame, self.rerun_thread.is_some())
+        let mut report = self.resims.report(self.frame, self.rerun_thread.is_some());
+        let c = &self.reruns;
+        let (swaps, swap_ns_max) = self.resims.swap_totals();
+        report.routing = pe_seams::ResimRouting {
+            deferred: c.deferred,
+            swaps,
+            swap_ns_max,
+            kept_pose_over: c.kept_pose_over,
+            kept_pose_within: c.kept_pose_within,
+            kept_other_over: c.kept_other_over,
+            kept_other_within: c.kept_other_within,
+            below_swap_frames: c.below_swap_frames,
+        };
+        report
     }
 
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance {
@@ -8522,7 +8818,32 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             let below = f < self.base_frame() || self.rerun_floor.is_some_and(|(t, _)| f < t);
             // Below my last import no history of mine is left to re-run from: row B's refresh instead.
             let below_import = self.import_at.is_some_and(|j| f < j);
-            if below && !expected && rerun && !below_import {
+            // R2 (the re-sim frame budget, replica.md 4.4): a change at or above the floor whose re-simulation is predicted
+            // over the inline budget goes to a job's copy, as one below the floor does, with swaps on: the live line
+            // doesn't roll back, and lacks it until the swap. Not under a preview (a late pose's or my own code's),
+            // whose state only a roll-back takes off the live line, nor in a replay.
+            let deep = self.reached.0.saturating_sub(f.0);
+            let routable = !below
+                && !expected
+                && rerun
+                && !below_import
+                && self.rerun_install.is_some()
+                && self.resims.budget().is_some()
+                && self.replay.is_none()
+                && self.world.predicted_from().is_none()
+                && f < self.frame;
+            let over = !self.resims.fits_inline(deep);
+            let defer = routable && self.set_from.is_none() && over;
+            if routable && self.set_from.is_some() {
+                self.count_kept_under_preview(f, over, &*source);
+            }
+            if defer {
+                let floor = self.rollback_floor();
+                self.deferred = Some(self.deferred.filter(|d| *d >= floor).map_or(f, |d| d.min(f)));
+                self.rerun_late = true;
+                self.reruns.deferred += 1;
+                self.rerun_change(f, &*source);
+            } else if below && !expected && rerun && !below_import {
                 // P3: a late entry below the floor, within the kept history: re-run in the background.
                 self.rerun_change(f, &*source);
             } else if f < self.base_frame() && !expected && !self.note_lacked(f, &*source) {
@@ -8542,7 +8863,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             .max(self.rollback_floor());
             let t = self.costs.is_some().then(std::time::Instant::now);
             let restore = std::time::Instant::now();
-            if let Some(k) = (to < self.frame).then(|| self.roll_back(to)).flatten() {
+            let deferring = self.deferred.is_some();
+            if let Some(k) = (to < self.frame && !defer).then(|| self.roll_back(to)).flatten() {
                 let awake = self.awake_count();
                 self.resims.rolled_back(k, self.reached, restore.elapsed(), awake);
                 if let Some(p) = self.costs.as_deref_mut() {
@@ -8551,6 +8873,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 out.rolled_back_to = Some(k);
                 out.changed_from = Some(f);
                 self.note_rollback_depth(k);
+                if f < to && self.rerun_floor.is_some_and(|(t, _)| to == t) {
+                    self.reruns.below_swap_frames += self.reached.0.saturating_sub(k.0);
+                }
+                // R2: back at or below a deferred change (`roll_back` ended the marker), the live line steps it, and
+                // a job running for deferred changes alone has nothing left to bring.
+                if deferring && self.deferred.is_none() {
+                    self.drop_deferred_job(k);
+                }
             }
         }
         // An excuse this advance's report didn't use lapses here; the newest few are kept, until the floor's next move,
@@ -8639,6 +8969,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some((low, t)) = self.swapped.take() {
             out.rolled_back_to = Some(out.rolled_back_to.map_or(t, |r| r.min(t)));
             out.corrected_from = Some(low);
+        }
+        // R2: a deferred change's live line put back (`put_back_deferred`).
+        if let Some(k) = self.put_back.take() {
+            out.rolled_back_to = Some(out.rolled_back_to.map_or(k, |r| r.min(k)));
         }
         // (A): a kept span's records restored, with the live line unchanged.
         if let Some(g) = self.kept_corrected.take() {
@@ -8850,6 +9184,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             Finalized::Diverged { mine }
         };
         self.move_floor(&cut.cut, mine, differs.is_none());
+        // (b): an exact swap's cut at or above T goes final here, not through `finalize_rerun`, so its state ends here
+        // (@neon-reviewer's 1).
+        if self.rerun_floor.is_some_and(|(t, _)| at.frame >= t) {
+            self.end_swap(at);
+        }
         // Agreement moved past the stranded cuts at or below this one, which this replica rooted on its live line (one
         // the swap doesn't cover, say): they leave the run, so a later run can't fire on two fresh cuts and a stale
         // oldest (@engine-architect's L1; @neon-reviewer: a cut rooted on the swap's line ends the run in `rerun_root`).

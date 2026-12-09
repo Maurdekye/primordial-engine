@@ -630,6 +630,32 @@ pub struct RerunCounts {
     /// can't be told from a real late entry. pe-app's dark rows on main show at most one per returner, with no more jobs
     /// than before (ii).
     pub excuse_lapsed: u64,
+    /// The re-sim frame budget's R2 (replica.md 4.4): changes at or above the floor whose re-simulation was predicted
+    /// over the inline budget, sent to a job instead of an inline rollback.
+    pub deferred: u64,
+    /// R2: asks (votes and finalizes, each call, so a cut asked again counts again) for cuts that hold a deferred
+    /// change, sent to the job's line rather than an inline re-step.
+    pub deferred_cuts: u64,
+    /// R2: deferred changes the live line went back to and stepped itself, as the job that was to bring them failed,
+    /// found no base, or had its swap refused.
+    pub deferred_put_back: u64,
+    /// R2: jobs dropped because an inline roll-back brought back every deferred change they were for.
+    pub deferred_dropped: u64,
+    /// R2's preview counts (@fable-reviewer's condition, @coordinator-opus's ruling (A)): changes that stayed inline
+    /// only because a late pose's preview stood (routing refuses under one), by what the live line lacked (hand poses
+    /// only, or any other entry among them) and whether the rollback was predicted over the inline budget (it would
+    /// have gone to a job) or within it (inline anyway).
+    pub kept_pose_over: u64,
+    pub kept_pose_within: u64,
+    pub kept_other_over: u64,
+    pub kept_other_within: u64,
+    /// R2's known limit: frames re-stepped inline by rollbacks for changes below a standing swap's T, which roll the
+    /// live line back to T (P3's path, not routed).
+    pub below_swap_frames: u64,
+    /// (b): swaps that replaced the live history from the first frame their copy stepped differently, and swaps refused
+    /// because the copy's ids had a gap there (each also counts in `install_failed`).
+    pub copy_lines: u64,
+    pub swap_stepped_gap: u64,
     /// Changes reported below my last import that the source couldn't show me (neither `entries_at`,
     /// `entries_spilled` nor `entries_held`, S2 v1.28): a refresh missed, counted as a protocol fault too. Nonzero is
     /// a bug to report (the joiner refresh item).
@@ -793,6 +819,10 @@ pub struct Swap<S> {
     pub(crate) root_log: Option<crate::rootlog::RootLog>,
     /// The copy's physics log below T, which replaces the live one there (L4 piece 5, as the entry log).
     pub(crate) phys_log: Option<crate::physlog::PhysLog>,
+    /// The ids the copy applied at each frame from its base to T, in apply order: where they differ from the live
+    /// line's from the floor up, the install replaces the live history from there (the re-sim budget's (b),
+    /// @engine-architect, @fable-reviewer).
+    pub(crate) stepped: BTreeMap<Frame, Vec<pe_seams::EntryRef>>,
 }
 
 impl<S> Swap<S> {
@@ -835,6 +865,8 @@ struct CopyState<S> {
 /// The re-run of one or more late entries ([module docs](self)).
 pub struct RerunJob<W: WorldModel + Clone> {
     copy: OffLoop<W>,
+    /// The ids it applied at each frame, as the live step records `stepped` ((b): the swap hands them over).
+    stepped: BTreeMap<Frame, Vec<pe_seams::EntryRef>>,
     /// The fed frames' sets, from the oldest kept state's frame up (a restart steps them again).
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     /// The present the live thread last gave: the copy parks once it has stepped every frame below it.
@@ -896,6 +928,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let present = copy.frame();
         let mut job = RerunJob {
             copy,
+            stepped: BTreeMap::new(),
             entries: BTreeMap::new(),
             present,
             hold: None,
@@ -1234,6 +1267,8 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             }
             let Some(set) = self.entries.get(&f) else { break };
             mark = Some((std::time::Instant::now(), self.masked));
+            // The ids it applies at f, as the live step records them (`stepped`); a re-step of f replaces them.
+            self.stepped.insert(f, apply_order(set.iter(), W::phase).iter().map(|e| e.id()).collect());
             for e in apply_order(set.iter(), W::phase) {
                 self.copy.apply(e)?;
                 if let Some(t) = self.twin.as_mut() {
@@ -1333,6 +1368,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         // F3 (i): a copy that chased masked may have logged other couplings than a whole re-step (its restores put
         // back no coupling state), so it hands none; the live logs' coverage then rises to T.
         let phys_log = self.copy.replica().phys_log().filter(|_| !self.chased_masked).map(|l| l.slice(Frame(0), at));
+        let stepped = self.stepped.range(..at).map(|(f, ids)| (*f, ids.clone())).collect();
         Some(Swap {
             frame: at,
             world,
@@ -1347,6 +1383,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             entry_log,
             root_log,
             phys_log,
+            stepped,
         })
     }
 

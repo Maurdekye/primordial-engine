@@ -178,6 +178,9 @@ pub struct Board {
     me: Option<MemberKey>,
     restore_ns: Option<u64>,
     step_ns: Option<u64>,
+    routing: pe_seams::ResimRouting,
+    /// The last minute's swaps: when, and each one's time on the simulation thread.
+    swaps: VecDeque<(HostTime, std::time::Duration)>,
 }
 
 fn push<T>(v: &mut VecDeque<T>, x: T) {
@@ -194,6 +197,11 @@ impl Board {
         (self.now, self.rate_hz, self.me) = (t.now, t.rate_hz, t.me);
         let r = t.report;
         (self.restore_ns, self.step_ns) = (r.restore_ns.or(self.restore_ns), r.step_ns.or(self.step_ns));
+        self.routing = r.routing;
+        self.swaps.extend(r.swaps.iter().map(|d| (t.now, *d)));
+        while self.swaps.front().is_some_and(|(at, _)| t.now.secs_since(*at) > 60.0) {
+            self.swaps.pop_front();
+        }
         for e in r.ended {
             self.recent.push_back((t.now, e.clone()));
             push(&mut self.rollbacks, e);
@@ -243,6 +251,20 @@ impl Board {
         }
         if let (Some(r), Some(s)) = (self.restore_ns, self.step_ns) {
             lines.push(format!("Predicted: {:.1} ms restore + {:.2} ms a frame", r as f64 / 1e6, s as f64 / 1e6));
+        }
+        if !self.swaps.is_empty() {
+            let ms: Vec<f64> = self.swaps.iter().map(|(_, d)| d.as_secs_f64() * 1e3).collect();
+            let (a, _, hi) = spread(&ms);
+            lines.push(format!("Swaps last minute: {} (simulation thread avg {a:.1} ms, max {hi:.1} ms)", ms.len()));
+        }
+        let g = self.routing;
+        let kept = g.kept_pose_over + g.kept_pose_within + g.kept_other_over + g.kept_other_within;
+        if g.deferred + kept > 0 {
+            lines.push(format!("Sent to the second thread: {}", g.deferred));
+            lines.push(format!(
+                "Kept inline under a hand preview: poses {} over budget, {} within; other {} over, {} within",
+                g.kept_pose_over, g.kept_pose_within, g.kept_other_over, g.kept_other_within
+            ));
         }
         lines
     }
@@ -635,6 +657,35 @@ mod tests {
         assert!(on_command_in(&flags, "resim mspt").unwrap().is_err());
         assert!(on_command_in(&flags, "resim nothing on").unwrap().is_err());
         assert!(!any_shown(), "the process's switches untouched");
+    }
+
+    /// The routing's totals (the budget's second part) show once any is nonzero: sent to the second thread, and kept
+    /// inline under a hand preview by kind and budget (@fable-reviewer's condition on R2); and the last minute's swaps
+    /// with their time on the simulation thread (R3's trigger).
+    #[test]
+    fn the_summary_shows_the_routing_s_totals_once_there_are_any() {
+        let mut b = Board::default();
+        b.tick(ResimTick { now: at(0), rate_hz: 60, ..ResimTick::default() }, 1);
+        assert_eq!(b.summary(), ["Rollbacks last second: none"]);
+        let routing = pe_seams::ResimRouting {
+            deferred: 3,
+            kept_pose_over: 5,
+            kept_pose_within: 7,
+            kept_other_over: 1,
+            kept_other_within: 2,
+            ..pe_seams::ResimRouting::default()
+        };
+        let swaps = vec![std::time::Duration::from_millis(6), std::time::Duration::from_millis(9)];
+        let report = ResimReport { routing, swaps, ..ResimReport::default() };
+        b.tick(ResimTick { now: at(0), rate_hz: 60, report, ..ResimTick::default() }, 1);
+        assert_eq!(
+            b.summary()[1..],
+            [
+                "Swaps last minute: 2 (simulation thread avg 7.5 ms, max 9.0 ms)".to_string(),
+                "Sent to the second thread: 3".to_string(),
+                "Kept inline under a hand preview: poses 5 over budget, 7 within; other 1 over, 2 within".to_string()
+            ]
+        );
     }
 
     #[test]

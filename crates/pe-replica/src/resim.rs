@@ -67,6 +67,9 @@ pub struct Resims {
     ended: Vec<Resim>,
     late: Vec<LateChange>,
     present: Frame,
+    swaps: Vec<Duration>,
+    swaps_total: u64,
+    swap_ns_max: u64,
 }
 
 fn push<T>(v: &mut Vec<T>, x: T) {
@@ -83,6 +86,25 @@ impl Resims {
 
     pub fn budget(&self) -> Option<Duration> {
         self.budget
+    }
+
+    /// Start values for the means, kept until this machine has measured its own (a test's, or figures measured
+    /// elsewhere).
+    pub fn seed(&mut self, restore: Duration, step: Duration) {
+        self.restore.0.get_or_insert(restore.as_nanos() as f64);
+        self.step.0.get_or_insert(step.as_nanos() as f64);
+    }
+
+    /// A re-run job's swap installed, taking `took` on the driver's thread.
+    pub fn swapped(&mut self, took: Duration) {
+        push(&mut self.swaps, took);
+        self.swaps_total += 1;
+        self.swap_ns_max = self.swap_ns_max.max(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
+    }
+
+    /// The swaps so far, and the longest's time on the driver's thread in nanoseconds.
+    pub fn swap_totals(&self) -> (u64, u64) {
+        (self.swaps_total, self.swap_ns_max)
     }
 
     /// What a rollback re-stepping `frames` frames is predicted to cost here, once both means are known.
@@ -217,6 +239,8 @@ impl Resims {
             late: std::mem::take(&mut self.late),
             restore_ns: self.restore.ns(),
             step_ns: self.step.ns(),
+            routing: pe_seams::ResimRouting::default(),
+            swaps: std::mem::take(&mut self.swaps),
         }
     }
 }

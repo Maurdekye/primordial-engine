@@ -1067,9 +1067,41 @@ live thread too.
 - **The display** (A1) [V pe-app `resimview.rs`]: pe-app draws the records as a debug overlay under the frame-time
   readout: a summary, the rollbacks, MSPT, the state and the drift. Each part is off by default and switched in
   Settings or with the console's `resim <part> on|off`. It changes nothing the simulation does.
-- **Not yet** (the budget's second part, v0.1.4): the routing of a change at or above the floor to the job (R2), with
-  the marker that the live line lacks the late entries from f (votes `Pending`, finalize `NotReady`, never
-  `Diverged`); C3 on the job's thread (R3).
+- **The routing** (R2) [V `restore.rs`'s rows, pe-app's `rollbacks_routed_to_the_job_...`]: with re-runs and swaps on
+  and a budget set, a change at `f` at or above the floor whose rollback is predicted over the budget goes to a re-run
+  job, as one below the floor does: the live line doesn't roll back, and lacks the late entries from `f` until the
+  swap. Until then the marker (`deferred`, the lowest such `f`) sends a cut whose entries differ from the live line's
+  at or above it to the job: `Pending` with no inline re-step, finalize `NotReady`, then final from the swap, never
+  `Diverged`. A cut the live line stepped exactly, or that differs only below it, is the live line's. A roll-back that
+  restores a state at or below `f` ends the marker, and a job left with nothing else to bring is dropped. A job that
+  fails, finds no base or has its swap refused puts the live line back to `f`, which steps it itself
+  (`deferred_put_back`); nothing is lost to rung 2. Not routed: a change below the floor (P3's already), in a replay,
+  under my own predicted code, or while a late pose's preview stands (its state only a roll-back takes off the live
+  line; ruling (A), 2026-12-09). Those kept inline under a preview are counted by what the live line lacked (hand poses
+  only, or other entries) and by budget (over, within), and shown on the display beside the routed count, so a session
+  tells "not needed" from "refused". pe-app sets the budget, half a frame period, in sessions only; its tests keep every
+  rollback inline, as the prediction is the machine's own measured costs.
+- **The swap of such a job is that roll-back done elsewhere** ((b), @engine-architect, @fable-reviewer) [V
+  `restore.rs`'s rows against a never-deferring replica]. The job records the ids it applies at each frame, and the
+  swap carries them. At the install, after C3, `d` is the first frame from the floor (or the job's base, if higher) up
+  to T where the copy's ids differ from the live line's: a deferred change's frame, or that of a change reported below
+  a standing T, which the live line only rolled back to T. A copy whose ids have a gap there can't say, and its swap is
+  refused (`swap_stepped_gap`; nothing is replaced). From `d` the copy's ids replace the live ones up to T, and what
+  the live line kept strictly inside (d, T) goes, being the old line's: its keys (unpinned first), live roots, live
+  transfers, signature heads and root work. What it kept at `d` stays: the key, live root and transfer there are the
+  state before `d`'s entries apply, the same on both lines. The live history is then what an inline roll-back to `d`
+  would have left, and the marker ends. A cut in (d, T) that the live line now steps exactly, with no late entry below
+  the floor in play, takes the copy's root at its frame (`rerun_passed`, its vector checked), not a re-step from `d`.
+  While the standing swap and every swap under it brought entries at or above the floor only (`swap_exact`), a cut at
+  or above T that the floor's vectors don't sort takes the ordinary path, which the replaced history makes sound,
+  rather than C1. The cost: a cut in (d, T) that leaves the late entry out re-steps from `d` or below, as after an
+  inline roll-back.
+- **Not built: C3 off the live thread (R3).** At 500 balls a root is ~3.8 ms of physics rows, ~3.4 ms writing them and
+  ~0.35 ms of hashing [V, `measure_resim_costs` part (4), 2026-12-09], so moving the hash alone saves nothing, and the
+  swap's check stays on the live thread (ruling, 2026-12-09). Each swap's time there is recorded (`ResimReport::swaps`;
+  pe-app's display shows the last minute's, its stats and per-second trace the count and the longest), as the trigger
+  for moving rows, write and root off it: a swap over 11.1 ms more than once a minute in a real session
+  (@ticket:primordial-engine/re-sim-swap-check-rows-write-and-root-off-the-li).
 
 ## 5. Roots
 

@@ -421,6 +421,15 @@ pub trait WorldModel: Send {
     {
         Phase::First
     }
+    /// Whether `entry` is a hand pose (pe-world's `Hand` or `BodyHand` input): what pe-app's coalescer holds back and
+    /// the replica previews ([`WorldModel::preview_pose`]). Read for the re-sim frame budget's counts only (replica.md
+    /// 4.4). The default says no.
+    fn is_pose(_entry: &SignedEntry) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     /// Stage 1, once per entry in apply order ([`apply_order`]): the outcome, and for an applied entry its physics
     /// effects.
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects);
