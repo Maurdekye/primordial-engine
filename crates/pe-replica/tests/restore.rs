@@ -912,6 +912,37 @@ fn dry_job(
     (done, live.l4_dry_runs().to_vec(), live.entry_log_bytes(), live.faults())
 }
 
+/// L4's default-on piece 4: every ended job leaves one record (`l4_job_costs`), with its base, how it ended, its masked
+/// report, and its costs timed on the job's own steps. The pushed pit's late push re-runs masked and swaps in: one
+/// record, ended `done`, the same report `l4_masked_runs` holds, a setup time, and the masked chase's and the rest's
+/// frames, which sum to what the job stepped. Red: a job's end keeps no record.
+#[test]
+fn an_ended_job_leaves_its_record_with_its_costs() {
+    let (live, mut s, late) =
+        small_pit_masked(400, 16, 10_000, Some(0), Some(60), true, pe_physics::GROUPED_MIN_RESTING);
+    let mut live = live.with_reruns();
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    while live.last_rerun().is_none() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let reports = masked_runs(&live);
+    let [r] = reports.as_slice() else { panic!("one masked chase: {reports:?}") };
+    let [j] = live.l4_job_costs() else { panic!("one job record: {:?}", live.l4_job_costs()) };
+    println!("job record: {j:?}");
+    assert_eq!((j.base, j.end), (r.base, "done"), "{j:?}");
+    assert_eq!(j.mask.as_ref(), Some(r), "the record carries the job's masked report");
+    assert_eq!(r.violation, None, "it chased masked to P0: {r:?}");
+    assert!(r.reach_k.0 > 0 && r.reach_k.1 > 0, "reach and leaf-sourced bodies at K: {r:?}");
+    let c = j.cost;
+    assert!(c.setup_ns > 0 && c.wall_ns >= c.setup_ns, "{c:?}");
+    assert!(c.masked_frames > 0 && c.whole_frames > 0, "masked to P0, whole after: {c:?}");
+    assert!(c.masked_ns > 0 && c.whole_ns > 0 && c.windows_ns[0] > 0 && c.windows_ns[1] > 0, "{c:?}");
+    assert_eq!(c.masked_frames + c.whole_frames, live.reruns().frames, "every stepped frame timed once: {c:?}");
+}
+
 /// L4 piece 4 (the masked chase): with masked jobs on, the pushed pit's late push re-runs masked. Its copy is built
 /// at P0 with the push's reach restored to K and the rest parked, chases K..P0 stepping the reach alone, takes the
 /// unreached objects' records from P0 and unparks. A whole copy beside it (the check) has every root and P0's state
@@ -4594,9 +4625,10 @@ fn masked_equals_whole(lane: &Lane) -> pe_replica::rerun::MaskReport {
     assert_eq!(r.first_phys_diff, None, "the copy's physics log is the whole copy's, frame by frame: {r:?}");
     assert_eq!(r.twin_lost, 0, "the check compared through every rewind: {r:?}");
     assert_eq!(r.k_state, (true, Some(true)), "K's whole state kept, the whole copy's there: {r:?}");
-    // L4's default-on piece 3, @engine-architect's condition on ruling (A): every leaf-sourced record `end_frame`
-    // wrote with clean inputs equals the whole copy's (the replaced history's) right after it.
-    assert!(r.end_frame_differs.is_empty(), "clean end_frame writes are the history's: {:#?}", r.end_frame_differs);
+    // L4's default-on piece 3, @engine-architect's ruling (i): what `end_frame` wrote with clean inputs to a
+    // leaf-sourced record differs from the whole copy's only in the stale-derived parts (`END_FRAME_STALE`, and a hand's
+    // local `Transform` with its world pose the whole copy's).
+    assert!(r.end_frame_differs.is_empty(), "end_frame's writes differ only where stale: {:#?}", r.end_frame_differs);
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root at 416 as with masked jobs off");
     assert_eq!(faults_on, faults_off);

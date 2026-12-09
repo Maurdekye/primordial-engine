@@ -303,6 +303,8 @@ pub(crate) struct MaskData<S> {
     pub k_rows: Option<BaseRowsRec>,
     /// The live ring's keyframes (world and physics) at the cuts in (K, P0] the root log has no record for (owed).
     pub owed: BTreeMap<Frame, (S, Arc<Keyframe>)>,
+    /// L4's default-on piece 4's probe: the cuts in (K, P0] with no record, each with what the live replica held there.
+    pub no_record: BTreeMap<Frame, String>,
     /// The live ring's keyframes (world and physics) over [K, P0] a joiner's rewind restores from (piece 5): neither a
     /// preview's nor stale.
     pub keys: BTreeMap<Frame, (S, Arc<Keyframe>)>,
@@ -356,6 +358,13 @@ pub(crate) struct Masked<S> {
     /// the whole copy's).
     pub end_frame_last: Vec<ObjectId>,
     pub end_frame_from: Option<S>,
+    /// L4's default-on piece 4's diagnostic: at a `row_missing`, whether its cut was owed (a ring key was handed for
+    /// it, whose record wasn't derived) or not (no record and no key).
+    pub row_missing_owed: Option<bool>,
+    /// The probe's classes of the cuts in (K, P0] with no record ([`MaskData::no_record`]), and the one a
+    /// `row_missing` hit.
+    pub no_record: BTreeMap<Frame, String>,
+    pub row_missing_why: Option<String>,
     /// The job's dirty set (@fable-reviewer's (c)): what the entries that failed the exemption test wrote, by object
     /// and by table (a member's push window; `dirty_tables` for every other table: any failing edit may write one).
     dirty: BTreeSet<ObjectId>,
@@ -405,6 +414,9 @@ impl<S> Masked<S> {
             read_exempt: 0,
             end_frame_last: Vec::new(),
             end_frame_from: None,
+            row_missing_owed: None,
+            no_record: data.no_record,
+            row_missing_why: None,
             read_joined: 0,
             dirty: BTreeSet::new(),
             dirty_push: BTreeSet::new(),
@@ -719,6 +731,8 @@ impl<S> Masked<S> {
         // takes its root from the base.
         debug_assert!(c > self.k, "a masked copy's root at its base {c:?}");
         let Some(record) = self.roots.at(c) else {
+            self.row_missing_owed = Some(self.owed.contains_key(&c));
+            self.row_missing_why = self.no_record.get(&c).cloned();
             self.violate(Violation::RowMissing, c);
             return None;
         };

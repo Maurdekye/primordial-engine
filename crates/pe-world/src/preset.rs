@@ -91,6 +91,34 @@ pub fn ball_pit_with(seed: u64, blobs: BlobStore, origin: Pos, balls: usize) -> 
     ball_pit_on(m1_line(), seed, blobs, origin, balls)
 }
 
+/// [`ball_pit_with`] and an annex beside it, for measurements (L4's default-on piece 4's "own area" scene): a second,
+/// smaller pit of `annex` balls whose centre is `at` from `origin`, its object ids from a chain of its own, without a
+/// second settings root. Its floor and walls are the pit's (2.4 m inside), so at 9 m along x its wall stands 6.4 m off
+/// the pit's.
+///
+/// # Panics
+/// As [`ball_pit_with`], and if the annex's transaction is refused.
+pub fn ball_pit_with_annex(
+    seed: u64,
+    blobs: BlobStore,
+    origin: Pos,
+    balls: usize,
+    at: [f64; 3],
+    annex: usize,
+) -> World {
+    let w = ball_pit_with(seed, blobs.clone(), origin, balls);
+    let mut tx = transaction(seed, &blobs, origin.checked_add(Offset(at)).unwrap_or(origin), annex);
+    // The pit's settings root is the transaction's last op: the annex has none.
+    tx.ops.pop();
+    tx.label = Some("M1 ball pit annex (measurement)".into());
+    let mut w = w;
+    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.m1.ball-pit.annex", m1_line(), seed), &tx);
+    assert!(matches!(outcome, Outcome::Applied { .. }), "the annex's transaction was refused: {outcome:?}");
+    w.set_member(MemberKey::LOGIC, 0);
+    w
+}
+
 /// [`ball_pit_with`] on line `line`: the world's line, and the line the pit's object ids derive from (2.1). An M1
 /// interim session passes [`genesis_line`] of its genesis record, before admitting anyone, so the hands' ids derive
 /// from it too. The world still carries the M1 marker, `Some(m1_line())`, whatever its line.

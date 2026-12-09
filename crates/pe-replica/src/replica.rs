@@ -157,6 +157,21 @@ pub struct ReplicaConfig {
     /// With masked jobs: a whole copy steps beside each masked one and every root and P0's state are compared
     /// ([`crate::rerun::MaskReport`]). Tests only (it doubles a job's work).
     pub masked_check: bool,
+    /// Keep every ended job's record ([`ReplicaImpl::l4_job_costs`]) and the masked start's probe of the cuts with no
+    /// record (`MaskReport::row_missing_why`): a measurement harness's (L4's default-on piece 4). Off, as are both
+    /// unless `masked_check` is on, so a shipping session collects nothing it never reads.
+    #[doc(hidden)]
+    pub job_costs: bool,
+    /// With masked jobs: every job is refused at its start as `refuse_all`, before any of `mask_start`'s work, so it
+    /// runs whole with the live loop's masked-job logs still on (L4's default-on piece 4's whole runs, compared with
+    /// masked ones on the job alone). Measurement only.
+    #[doc(hidden)]
+    pub masked_refuse_all: bool,
+    /// With masked jobs: a masked chase roots only at signature frames ([`pe_seams::sig_interval`]), as it would once
+    /// the root moves there (M2's F6), leaving the grid frames between unrooted. Under today's vote the job then
+    /// answers none of those cuts, so finality can stall: L4's default-on piece 4's sizing runs only.
+    #[doc(hidden)]
+    pub masked_sig_roots: bool,
     /// With masked jobs: the ring's tail keyframes a reported change drops above its frame (stale for the live line,
     /// but the replaced history's states) go to the job that change starts, as rewind points (L4 piece 5,
     /// @engine-architect). On by default; tests turn it off for the control.
@@ -227,6 +242,9 @@ impl ReplicaConfig {
             skip_replay_roots: true,
             masked_jobs: false,
             masked_check: false,
+            job_costs: false,
+            masked_refuse_all: false,
+            masked_sig_roots: false,
             masked_tail_keys: true,
             active_passes: true,
             check_active_passes: cfg!(debug_assertions),
@@ -610,8 +628,11 @@ where
     let from = r.rerun_seed(k)?;
     let every = u64::from(r.rate.hz()).max(1);
     let dry = r.pending_dry.clone();
+    let t = std::time::Instant::now();
     let mask = dry.as_ref().map(|d| r.mask_start(k, d));
+    let mask_start_ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
     Some(Box::new(move |cancel| {
+        let started = std::time::Instant::now();
         let logged = dry.is_some();
         let offloop = move |r: ReplicaImpl<W>| {
             let mut copy = crate::offloop::OffLoop::of_replica(r);
@@ -632,12 +653,14 @@ where
             // The dry run reads the base's physics at K (the masked copy's is parked at P0).
             let job = crate::rerun::RerunJob::new(offloop(masked), every, RERUN_STATES)
                 .with_mask(whole, twin.map(offloop), k_seeds, tail, k_state)
-                .with_dry_on(dry, &base);
+                .with_dry_on(dry, &base)
+                .with_setup(started, mask_start_ns);
             return Some(Box::new(job) as Box<dyn Job>);
         }
         let job = crate::rerun::RerunJob::new(offloop(from.build(cancel)?), every, RERUN_STATES)
             .with_dry(dry)
-            .with_mask_refused(k, refused);
+            .with_mask_refused(k, refused)
+            .with_setup(started, mask_start_ns);
         Some(Box::new(job) as Box<dyn Job>)
     }))
 }
@@ -821,6 +844,9 @@ struct MaskStart<W: WorldModel> {
     roots: crate::rootlog::RootLog,
     /// The live ring's keyframes at the cuts in (K, P0] with no record (owed, [`crate::l4mask`]).
     owed: BTreeMap<Frame, (W::Saved, Arc<Keyframe>)>,
+    /// L4's default-on piece 4's probe: every cut in (K, P0] with no record, with what the live replica held there
+    /// ([`crate::l4mask::Masked::no_record`]).
+    no_record: BTreeMap<Frame, String>,
     /// The live ring's keyframes over [K, P0] a joiner's rewind can restore from (L4 piece 5, [`crate::l4mask`]),
     /// with the tail keys the change dropped ([`ReplicaConfig::masked_tail_keys`]).
     keys: BTreeMap<Frame, (W::Saved, Arc<Keyframe>)>,
@@ -902,6 +928,7 @@ impl<W: WorldModel> MaskStart<W> {
             k_leaves,
             k_rows,
             owed: self.owed,
+            no_record: self.no_record,
             keys: self.keys,
             phys: self.phys,
             p0_key: self.p0_key,
@@ -943,6 +970,10 @@ const OWED_BYTES: usize = 128 << 20;
 /// The live entry log's bytes at most ([`ReplicaConfig::masked_jobs`]): past it the oldest frames go, and a job whose
 /// base is below what the log still covers runs whole (counted).
 const ENTRY_LOG_BYTES: usize = 16 << 20;
+
+/// The ended jobs' records a replica keeps ([`ReplicaImpl::l4_job_costs`]): the first this many, so a long run's
+/// memory stays bounded.
+const JOB_RECORDS: usize = 4096;
 
 /// What a masked copy's chase did ([`ReplicaImpl::masked_end`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1261,6 +1292,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// A masked job's copy, while it chases K..P0 (crate::l4mask); and what its chase did, once it ended at P0.
     masked: Option<Box<crate::l4mask::Masked<W::Saved>>>,
     masked_end: Option<MaskedEnd>,
+    /// L4's default-on piece 4: piece 3's two windows' time over the masked frames (window 1's check, window 2's save
+    /// and check), from `set_masked` on.
+    nonentry_ns: [u64; 2],
     /// L4's default-on piece 3, window 2: the leaf-sourced records the masked chase's `end_frame` wrote with clean
     /// inputs, from `set_masked` on. Here rather than on the chase's state, which a rewind restores: a frame stepped
     /// again counts again, and the count outlives a whole rewind.
@@ -1272,6 +1306,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     pending_dry: Option<crate::l4dry::DryIn>,
     /// The masked jobs' reports (L4 piece 4), oldest first.
     l4_masked: Vec<crate::rerun::MaskReport>,
+    /// Every ended job's record (L4's default-on piece 4, [`Self::l4_job_costs`]), and how many the L4 log was given.
+    /// `rerun_mask`: the running job's masked report, once a tick took it.
+    l4_jobs: Vec<crate::rerun::JobRecord>,
+    rerun_mask: Option<crate::rerun::MaskReport>,
+    l4_jobs_logged: usize,
     l4_dry: Vec<crate::l4dry::DryReport>,
     /// My roots at cuts not final yet, by cut.
     voted: BTreeMap<CutRef, Hash>,
@@ -1769,9 +1808,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             masked: None,
             masked_end: None,
             end_frame_writes: 0,
+            nonentry_ns: [0; 2],
             last_global: None,
             pending_dry: None,
             l4_masked: Vec::new(),
+            l4_jobs: Vec::new(),
+            rerun_mask: None,
+            l4_jobs_logged: 0,
             l4_dry: Vec::new(),
             voted: BTreeMap::new(),
             finals: VecDeque::new(),
@@ -2220,8 +2263,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.l4_dry.push(d);
         }
         if let Some(m) = job.take_masked() {
-            // `took_masked`, field by field: `job` borrows `self.rerun`.
+            // `took_masked`, field by field: `job` borrows `self.rerun`. The job's record keeps a copy.
             self.reruns.mask.count(&m);
+            self.rerun_mask = Some(m.clone());
             self.l4_masked.push(m);
         }
         // The feed stays within RERUN_FEED_AHEAD of the job's frame, so a long backlog read from the log on disk
@@ -2325,9 +2369,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             let mut job = self.rerun.take().expect("running");
             self.l4_dry.extend(job.take_dry());
-            if let Some(m) = job.take_masked() {
-                self.took_masked(m);
-            }
+            self.took_job(job.as_mut(), "swap");
             let (unmatched, restarts, frames) = job.counts();
             self.reruns.unmatched += unmatched;
             self.reruns.restarts += restarts;
@@ -2370,9 +2412,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             {
                 let mut job = self.rerun.take().expect("running");
                 self.l4_dry.extend(job.take_dry());
-                if let Some(m) = job.take_masked() {
-                    self.took_masked(m);
-                }
+                self.took_job(job.as_mut(), "done");
                 let (unmatched, restarts, frames) = job.counts();
                 self.reruns.unmatched += unmatched;
                 self.reruns.restarts += restarts;
@@ -2520,6 +2560,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     self.rerun_lost = None;
                 }
                 self.rerun = Some(job);
+                self.rerun_mask = None;
                 self.catchup.clear();
                 self.catchup_stalled = false;
                 self.catchup_counted = false;
@@ -3693,12 +3734,33 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.l4_masked.push(m);
     }
 
+    /// A job ended (`swap`, `done` or `dropped`): its masked report, if it gave one, is counted, and its record kept
+    /// (L4's default-on piece 4).
+    fn took_job(&mut self, job: &mut dyn Job, end: &'static str) {
+        let cost = job.cost();
+        let taken = job.take_masked();
+        if let Some(m) = taken.clone() {
+            self.took_masked(m);
+        }
+        // A report the tick took while the job ran (`rerun_tick`) is the job's too.
+        let mask = taken.or(self.rerun_mask.take());
+        if (self.config.job_costs || self.config.masked_check) && self.l4_jobs.len() < JOB_RECORDS {
+            self.l4_jobs.push(crate::rerun::JobRecord { base: self.rerun_base, end, cost, mask });
+        }
+    }
+
     /// The running job dropped without a swap (missed, lost or cancelled): a masked report it already holds (a
     /// refusal at its start, a chase that ended) is still taken and counted; one still chasing gives none.
     fn drop_rerun(&mut self) {
-        if let Some(m) = self.rerun.take().and_then(|mut job| job.take_masked()) {
-            self.took_masked(m);
+        if let Some(mut job) = self.rerun.take() {
+            self.took_job(job.as_mut(), "dropped");
         }
+    }
+
+    /// Every ended job's record, oldest first, the first [`JOB_RECORDS`] (L4's default-on piece 4), with
+    /// [`ReplicaConfig::job_costs`] or `masked_check` on; none otherwise.
+    pub fn l4_job_costs(&self) -> &[crate::rerun::JobRecord] {
+        &self.l4_jobs
     }
 
     /// The masked jobs' reports (L4 piece 4), oldest first.
@@ -3712,6 +3774,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     where
         W: Clone,
     {
+        if self.config.masked_refuse_all {
+            return Err("refuse_all");
+        }
         if !self.world.reports_writes() {
             return Err("model_reports_no_writes");
         }
@@ -3775,6 +3840,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // A `stale` key is taken here, unlike P0's filter above, and that is deliberate: the derivation writes every
         // body row and the global from the keyframe's own physics, so rows lagging behind it don't matter.
         let every = self.config.cut_every.max(1);
+        // Piece 4's probe: what the live replica holds at each cut with no record (a ring key, a preview's, none;
+        // whether a re-step owed it, whether I voted there, whether a live root is held).
+        let probe = self.config.job_costs || self.config.masked_check;
+        let no_record: BTreeMap<Frame, String> = ((k.0 / every + 1)..=(p0.0 / every))
+            .filter(|_| probe)
+            .map(|n| Frame(n * every))
+            .filter(|&c| roots.at(c).is_none())
+            .map(|c| {
+                let key = match self.ring.get(c) {
+                    Some(key) if key.set => "preview",
+                    Some(_) => "ok",
+                    None => "none",
+                };
+                let why = format!(
+                    "key {key}, owed {}, voted {}, live root {}",
+                    self.ring.is_owed(c),
+                    self.voted.keys().any(|r| r.frame == c),
+                    self.live.contains_key(&c)
+                );
+                (c, why)
+            })
+            .collect();
         let owed = ((k.0 / every + 1)..=(p0.0 / every))
             .map(|n| Frame(n * every))
             .filter(|&c| roots.at(c).is_none())
@@ -3820,6 +3907,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             old,
             roots,
             owed,
+            no_record,
             keys,
             phys,
             p0_key: p0_key.image.clone(),
@@ -5298,7 +5386,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.faults += u64::from(self.world.maintain_transforms());
         // Window 1 (zero tolerance): the player moves to `maintain_transforms`.
         if let Some(before) = non_entry_from {
+            let t = std::time::Instant::now();
             self.check_non_entry_writes(f, &before);
+            self.nonentry_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
         }
         self.note_checks(f, mine, live);
         // A rung-1 replay below its cut steps exactly the cut's entries, for my root there: no preview (C4).
@@ -5307,11 +5397,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // Window 2: `end_frame`, which writes outside the entries too (expiries, pending hand packs' poses, every player
         // row; @engine-architect's Medium on piece 3, and their ruling (A)).
+        let t_w2 = self.masked.is_some().then(std::time::Instant::now);
         let end_from = self.masked.is_some().then(|| self.world.save());
+        let mut w2 = t_w2.map_or(0, |t| t.elapsed().as_nanos());
         let acts = self.world.end_frame(f);
         if let Some(before) = end_from {
+            let t = std::time::Instant::now();
             self.check_end_frame_writes(f, &before);
+            w2 += t.elapsed().as_nanos();
         }
+        self.nonentry_ns[1] += u64::try_from(w2).unwrap_or(u64::MAX);
         stage.end = t_end.map_or(0, costs::since);
         // The step's couplings and moves, drained once for every log that reads them (the physics log, step 0's
         // recorder and the reach observer).
@@ -5412,7 +5507,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
         }
-        let root = (self.is_cut_frame(next) && !owed).then(|| {
+        // Piece 4's post-F6 sizing knob: a masked chase roots only at signature frames.
+        let unrooted =
+            self.masked.is_some() && self.config.masked_sig_roots && !next.0.is_multiple_of(self.sig_interval());
+        let root = (self.is_cut_frame(next) && !owed && !unrooted).then(|| {
             let t = probe.then(std::time::Instant::now);
             let root = self.take_root();
             root_ns = t.map_or(0, costs::since);
@@ -5850,6 +5948,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
             }
             Some((None, m)) => {
+                m.row_missing_owed = Some(m.owed_key(frame).is_some());
+                m.row_missing_why = m.no_record.get(&frame).cloned();
                 m.note(crate::l4mask::Violation::RowMissing, frame);
                 self.world.root()
             }
@@ -6077,6 +6177,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
         hands::is_hand(&self.world.hands(), id)
     }
 
+    /// At a masked chase's `row_missing`, whether its cut was owed ([`crate::l4mask::Masked::row_missing_owed`]), and
+    /// what the live replica held there at the job's start.
+    pub(crate) fn masked_row_missing_owed(&self) -> Option<bool> {
+        self.masked.as_deref().and_then(|m| m.row_missing_owed)
+    }
+
+    pub(crate) fn masked_row_missing_why(&self) -> Option<String> {
+        self.masked.as_deref().and_then(|m| m.row_missing_why.clone())
+    }
+
+    /// A masked chase's reached and leaf-sourced bodies now, while it chases.
+    pub(crate) fn masked_sizes(&self) -> Option<(usize, usize)> {
+        self.masked.as_deref().map(|m| (m.reach().len(), m.leafed().len()))
+    }
+
+    /// Piece 3's two windows' time so far ([`crate::rerun::JobCost::windows_ns`]).
+    pub(crate) fn nonentry_ns(&self) -> [u64; 2] {
+        self.nonentry_ns
+    }
+
     /// Window 2's clean writes so far, rewinds' frames counted again.
     pub(crate) fn end_frame_writes(&self) -> u64 {
         self.end_frame_writes
@@ -6148,6 +6268,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub(crate) fn set_masked(&mut self, m: crate::l4mask::Masked<W::Saved>) {
         self.masked = Some(Box::new(m));
         self.end_frame_writes = 0;
+        self.nonentry_ns = [0; 2];
     }
 
     /// Whether a masked chase was handed a grouped ring key at `f` (a rewind can start there; piece 5).
@@ -6351,10 +6472,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 .and_then(|b| self.ring.at_or_before(Frame(b)))
                 .filter(|(_, k)| set || !k.set)
                 .map(|(_, k)| Arc::clone(&k.image));
+        let t = std::time::Instant::now();
         match self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting) {
             Ok((image, _)) => {
                 if let Some(r) = self.l4log.as_deref_mut() {
-                    r.keyframe(matches!(image, Keyframe::Grouped(_)));
+                    let grouped = matches!(image, Keyframe::Grouped(_));
+                    r.keyframe(grouped);
+                    r.key_cost(grouped, u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX), image.bytes());
                 }
                 let stale = self.stale_rows;
                 let key =
@@ -8505,6 +8629,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // The re-run counts as this advance left them, its job's start, report or end included (@neon-reviewer).
         if let Some(r) = self.l4log.as_deref_mut() {
             r.reruns(self.reruns);
+            if self.l4_jobs.len() > self.l4_jobs_logged {
+                r.jobs(&self.l4_jobs[self.l4_jobs_logged..]);
+                self.l4_jobs_logged = self.l4_jobs.len();
+            }
         }
         // A swap in this advance (P6): the live line went back to T, and the records from the late entry's frame up
         // were corrected; the driver drops what it cached from there.

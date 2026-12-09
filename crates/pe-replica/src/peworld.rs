@@ -1004,13 +1004,26 @@ impl WorldModel for PeWorld {
             moved |= c == Transform::ID;
             match (x, y, w, now.registry().get(c)) {
                 (Some(x), Some(y), Some(w), Some(desc)) => {
+                    let mut covered = vec![false; x.len().max(y.len()).max(w.len())];
                     for f in desc.fields() {
                         let at = f.offset as usize;
                         let len = (f.kind.size() as usize).saturating_mul(f.count as usize);
+                        if let Some(c) = covered.get_mut(at..at + len) {
+                            c.fill(true);
+                        }
                         let part = |r: &[u8]| r.get(at..at + len).map(<[u8]>::to_vec);
                         if part(x) != part(y) && part(x) != part(w) {
                             out.push(format!("{name}.{}", f.name));
                         }
+                    }
+                    // A byte no described field covers (padding, a field the description lacks) that changed and
+                    // differs still shows, as the whole row: the guard fails closed (@neon-reviewer's Low 1 on piece
+                    // 3). So does a row whose length differs.
+                    let byte = |r: &[u8], i: usize| r.get(i).copied();
+                    let loose =
+                        (0..covered.len()).any(|i| !covered[i] && byte(x, i) != byte(y, i) && byte(x, i) != byte(w, i));
+                    if loose || x.len() != y.len() {
+                        out.push(format!("{name}.row"));
                     }
                 }
                 _ => out.push(format!("{name}.row")),

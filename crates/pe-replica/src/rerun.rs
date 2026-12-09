@@ -82,6 +82,10 @@ pub trait Job: Send {
     fn take_masked(&mut self) -> Option<MaskReport> {
         None
     }
+    /// Its costs so far (L4's default-on piece 4); zero, the default, for a job that doesn't time itself.
+    fn cost(&self) -> JobCost {
+        JobCost::default()
+    }
     /// Park at the first cut-grid frame within `within` frames of the present and hand over a [`Swap`] (P4); `None`,
     /// never (P3's job, which runs to the present).
     fn set_swap_within(&mut self, within: Option<u64>);
@@ -148,6 +152,7 @@ struct Outbox {
     swap: Option<Box<dyn std::any::Any + Send>>,
     dry: Option<crate::l4dry::DryReport>,
     masked: Option<MaskReport>,
+    cost: JobCost,
 }
 
 #[derive(Default)]
@@ -166,6 +171,13 @@ struct Shared {
 pub struct ThreadedJob {
     shared: Arc<Shared>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// When it was spawned (its [`JobCost::wall_ns`]).
+    spawned: std::time::Instant,
+}
+
+/// A duration in whole nanoseconds, saturating.
+fn nanos(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl ThreadedJob {
@@ -176,6 +188,7 @@ impl ThreadedJob {
         on_start: Option<fn()>,
         stack: Option<usize>,
     ) -> std::io::Result<ThreadedJob> {
+        let spawned = std::time::Instant::now();
         let shared = Arc::new(Shared::default());
         shared.outbox.lock().unwrap_or_else(|e| e.into_inner()).frame = base;
         let worker = shared.clone();
@@ -192,7 +205,7 @@ impl ThreadedJob {
                 None => worker.outbox.lock().unwrap_or_else(|e| e.into_inner()).failed = true,
             }
         })?;
-        Ok(ThreadedJob { shared, handle: Some(handle) })
+        Ok(ThreadedJob { shared, handle: Some(handle), spawned })
     }
 
     fn inbox(&self) -> std::sync::MutexGuard<'_, Inbox> {
@@ -258,6 +271,7 @@ fn run(mut job: Box<dyn Job>, shared: &Shared) {
             if let Some(m) = job.take_masked() {
                 out.masked = Some(m);
             }
+            out.cost = job.cost();
             if let Some(g) = missed {
                 out.missed = Some(out.missed.map_or(g, |m| m.min(g)));
             }
@@ -326,6 +340,10 @@ impl Job for ThreadedJob {
     }
     fn take_masked(&mut self) -> Option<MaskReport> {
         self.outbox().masked.take()
+    }
+    /// The thread's last published costs, its wall time to now.
+    fn cost(&self) -> JobCost {
+        JobCost { wall_ns: nanos(self.spawned.elapsed()), ..self.outbox().cost }
     }
     fn set_swap_within(&mut self, within: Option<u64>) {
         self.inbox().swap_within = Some(within);
@@ -408,6 +426,9 @@ where
     fn take_dry(&mut self) -> Option<crate::l4dry::DryReport> {
         self.dry.as_mut().and_then(crate::l4dry::Dry::take)
     }
+    fn cost(&self) -> JobCost {
+        RerunJob::cost(self)
+    }
     fn take_masked(&mut self) -> Option<MaskReport> {
         // Past a clean handover the check's whole copy still steps beside the copy, comparing physics logs (F3 (ii)):
         // the report waits for the swap or the present.
@@ -485,6 +506,44 @@ pub struct MaskReport {
     pub end_frame_compared: u64,
     pub end_frame_stale: u64,
     pub end_frame_differs: Vec<String>,
+    /// L4's default-on piece 4: the reached and the leaf-sourced bodies when the chase started at K ((0, 0) for a job
+    /// refused at its start).
+    pub reach_k: (usize, usize),
+    /// At a `row_missing` violation: whether its cut (the violation's frame) was owed (a ring key handed, its record
+    /// not derived) or had neither record nor key.
+    pub row_missing_owed: Option<bool>,
+    /// The probe's class of that cut: what the live replica held there at the job's start.
+    pub row_missing_why: Option<String>,
+}
+
+/// One re-run job's costs (L4's default-on piece 4, @engine-architect's plan ruling): wall-clock times taken on the
+/// job's own thread, which nothing reads back into the simulation. `setup_ns` is the seed's build where the job runs
+/// (the masked copy's, with its mask build, or the whole copy's); `mask_start_ns` the live thread's part of a masked
+/// start (`mask_start`, before the seed). Step time is split by what the copy was doing: the masked chase K..P0 (a
+/// rewind's re-steps included) and the rest (a whole job, or after the handover); `rebuild_ns` is the whole copy's
+/// build at a violation. `windows_ns` are piece 3's two checks over the masked frames (window 1, then window 2's save
+/// and check). `wall_ns` runs from the seed's start to the moment the job's cost is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobCost {
+    pub mask_start_ns: u64,
+    pub setup_ns: u64,
+    pub masked_ns: u64,
+    pub masked_frames: u64,
+    pub whole_ns: u64,
+    pub whole_frames: u64,
+    pub rebuild_ns: u64,
+    pub windows_ns: [u64; 2],
+    pub wall_ns: u64,
+}
+
+/// A finished job's record ([`crate::ReplicaImpl::l4_job_costs`]): its base, how it ended (`swap`, `done` or `dropped`),
+/// its costs, and its masked report (`None` for a job with masked jobs off).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobRecord {
+    pub base: Frame,
+    pub end: &'static str,
+    pub cost: JobCost,
+    pub mask: Option<MaskReport>,
 }
 
 /// What the replica's re-runs did, for test 8's report (P3).
@@ -600,7 +659,7 @@ pub struct RerunCounts {
 
 /// Every reason a job with masked jobs on runs whole from its start (`MaskReport::refused`): the live side's
 /// `mask_start` refusals, then the copy's build's. [`MaskCounts::refused`] counts by place here.
-pub const MASK_REFUSALS: [&str; 23] = [
+pub const MASK_REFUSALS: [&str; 24] = [
     "model_reports_no_writes",
     "model_reports_no_nesting",
     "model_reports_no_reads",
@@ -624,6 +683,7 @@ pub const MASK_REFUSALS: [&str; 23] = [
     "restore_refused",
     "ghost_lifetime",
     "ghost_refused",
+    "refuse_all",
 ];
 
 /// How masked jobs went (L4's default-on piece 1, @engine-architect): every job whose report was taken lands in
@@ -822,6 +882,11 @@ pub struct RerunJob<W: WorldModel + Clone> {
     mstates: BTreeMap<Frame, KeptMasked<W::Saved>>,
     mask: Option<MaskReport>,
     mask_report: Option<MaskReport>,
+    /// L4's default-on piece 4: its costs so far, when its seed started, and the windows' time of a masked copy a
+    /// violation replaced.
+    cost: JobCost,
+    started: Option<std::time::Instant>,
+    windows_before: [u64; 2],
 }
 
 impl<W: WorldModel + Clone> RerunJob<W> {
@@ -856,9 +921,45 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             mstates: BTreeMap::new(),
             mask: None,
             mask_report: None,
+            cost: JobCost::default(),
+            started: None,
+            windows_before: [0; 2],
         };
         job.keep_state();
         job
+    }
+
+    /// Its seed started at `started`, the live thread's mask start took `mask_start_ns`, and the build is done now
+    /// (L4's default-on piece 4).
+    pub(crate) fn with_setup(mut self, started: std::time::Instant, mask_start_ns: u64) -> Self {
+        self.cost.setup_ns = nanos(started.elapsed());
+        self.cost.mask_start_ns = mask_start_ns;
+        self.started = Some(started);
+        self
+    }
+
+    /// Its costs so far ([`JobCost`]).
+    pub fn cost(&self) -> JobCost {
+        let w = self.copy.replica().nonentry_ns();
+        JobCost {
+            windows_ns: [self.windows_before[0] + w[0], self.windows_before[1] + w[1]],
+            wall_ns: self.started.map_or(0, |s| nanos(s.elapsed())),
+            ..self.cost
+        }
+    }
+
+    /// The frame timed since `mark`, into the masked or the whole step time by what the copy was doing then.
+    fn close_mark(&mut self, mark: &mut Option<(std::time::Instant, bool)>) {
+        if let Some((t, masked)) = mark.take() {
+            let ns = nanos(t.elapsed());
+            if masked {
+                self.cost.masked_ns += ns;
+                self.cost.masked_frames += 1;
+            } else {
+                self.cost.whole_ns += ns;
+                self.cost.whole_frames += 1;
+            }
+        }
     }
 
     /// The dry run handed at its start (L4 piece 3), begun on the copy at its base.
@@ -896,6 +997,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.twin = twin;
         self.masked = true;
         self.chased_masked = true;
+        let reach_k = self.copy.replica().masked_sizes().unwrap_or_default();
         self.mask = Some(MaskReport {
             base,
             end: None,
@@ -921,6 +1023,9 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             end_frame_compared: 0,
             end_frame_stale: 0,
             end_frame_differs: Vec::new(),
+            reach_k,
+            row_missing_owed: None,
+            row_missing_why: None,
         });
         self.keep_masked_state();
         self
@@ -953,6 +1058,9 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             end_frame_compared: 0,
             end_frame_stale: 0,
             end_frame_differs: Vec::new(),
+            reach_k: (0, 0),
+            row_missing_owed: None,
+            row_missing_why: None,
         });
         self
     }
@@ -997,6 +1105,8 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             r.violation = violation;
             r.end = self.copy.replica().masked_end();
             r.end_frame_leaf_writes = self.copy.replica().end_frame_writes();
+            r.row_missing_owed = self.copy.replica().masked_row_missing_owed();
+            r.row_missing_why = self.copy.replica().masked_row_missing_why();
         }
         self.mask_report = report;
         // The kept masked states are done with (@neon-reviewer's L5).
@@ -1009,7 +1119,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             return Ok(());
         };
         self.twin = None;
+        let t = std::time::Instant::now();
         let whole = self.whole.take().and_then(|build| build()).ok_or(OffLoopError::NotStepped(at))?;
+        self.cost.rebuild_ns += nanos(t.elapsed());
+        let w = self.copy.replica().nonentry_ns();
+        self.windows_before = [self.windows_before[0] + w[0], self.windows_before[1] + w[1]];
         self.copy = whole;
         self.copy.keep_records();
         self.passed.retain(|f, _| *f <= at);
@@ -1110,12 +1224,16 @@ impl<W: WorldModel + Clone> RerunJob<W> {
     /// Step at most `budget` frames: every fed frame below the present, never at or past the hold.
     pub fn step(&mut self, budget: u64) -> Result<Report, OffLoopError> {
         let mut stepped = 0;
+        // L4's default-on piece 4: each frame's time, from its start to the next frame's (or the call's end), by mode.
+        let mut mark = None;
         while stepped < budget && self.swap.is_none() && !self.swap_taken {
+            self.close_mark(&mut mark);
             let f = self.copy.frame();
             if f >= self.present || self.hold.is_some_and(|h| f >= h) {
                 break;
             }
             let Some(set) = self.entries.get(&f) else { break };
+            mark = Some((std::time::Instant::now(), self.masked));
             for e in apply_order(set.iter(), W::phase) {
                 self.copy.apply(e)?;
                 if let Some(t) = self.twin.as_mut() {
@@ -1191,6 +1309,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
                 self.keep_state();
             }
         }
+        self.close_mark(&mut mark);
         let frame = self.copy.frame();
         if let Some(d) = self.dry.as_mut() {
             d.reached(frame, self.copy.replica().entry_log());
@@ -1438,6 +1557,9 @@ mod tests {
             end_frame_compared: 0,
             end_frame_stale: 0,
             end_frame_differs: Vec::new(),
+            reach_k: (0, 0),
+            row_missing_owed: None,
+            row_missing_why: None,
         }
     }
 

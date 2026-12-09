@@ -97,12 +97,19 @@ pub struct L4LogReport {
     /// The live history's keyframes taken, grouped and whole (E10's rule decides).
     pub keyframes_grouped: u64,
     pub keyframes_whole: u64,
+    /// L4's default-on piece 4: each live key's save time (ns) and image bytes, grouped and whole apart.
+    pub key_grouped_ns: Vec<u32>,
+    pub key_grouped_bytes: Vec<u32>,
+    pub key_whole_ns: Vec<u32>,
+    pub key_whole_bytes: Vec<u32>,
     /// Restores that seeded the coupling log afresh (pe-physics `coupling_reseeds`), at the run's end.
     pub coupling_reseeds: u64,
     /// pe-physics' coupling snapshot and put-back costs (and put-backs remapped by object), at the run's end.
     pub coupling_costs: pe_physics::CouplingCosts,
     /// The replica's re-run counts (base kinds, and how masked jobs went by reason), as of its last advance.
     pub reruns: crate::rerun::RerunCounts,
+    /// L4's default-on piece 4: every ended job's record, oldest first ([`crate::ReplicaImpl::l4_job_costs`]).
+    pub jobs: Vec<crate::rerun::JobRecord>,
 }
 
 /// The recorder ([`crate::ReplicaImpl::with_l4_logs`]).
@@ -151,6 +158,19 @@ impl L4Recorder {
             r.keyframes_grouped += 1;
         } else {
             r.keyframes_whole += 1;
+        }
+    }
+
+    /// A live key's save (L4's default-on piece 4): its time and image bytes.
+    pub(crate) fn key_cost(&mut self, grouped: bool, ns: u64, bytes: usize) {
+        let mut r = self.sink();
+        let (ns, bytes) = (u32::try_from(ns).unwrap_or(u32::MAX), u32::try_from(bytes).unwrap_or(u32::MAX));
+        if grouped {
+            r.key_grouped_ns.push(ns);
+            r.key_grouped_bytes.push(bytes);
+        } else {
+            r.key_whole_ns.push(ns);
+            r.key_whole_bytes.push(bytes);
         }
     }
 
@@ -231,6 +251,11 @@ impl L4Recorder {
     /// The replica's re-run counts as of this advance.
     pub(crate) fn reruns(&mut self, counts: crate::rerun::RerunCounts) {
         self.sink().reruns = counts;
+    }
+
+    /// The jobs ended since the last call ([`L4LogReport::jobs`]).
+    pub(crate) fn jobs(&mut self, ended: &[crate::rerun::JobRecord]) {
+        self.sink().jobs.extend_from_slice(ended);
     }
 
     /// L4 (b), ruling E: a root's table rows recorded.

@@ -171,6 +171,23 @@ pub(crate) struct Scenario {
     pub skip_replay_roots: bool,
     /// `ReplicaConfig.masked_jobs` (L4): the live entry log, and a re-run job's dry run.
     pub masked_jobs: bool,
+    /// `ReplicaConfig.masked_refuse_all` (L4's default-on piece 4): with masked jobs on, every job runs whole.
+    pub masked_refuse_all: bool,
+    /// L4's default-on piece 4's "own area" scene: a second pit of `balls` balls whose centre is `at` from the pit's
+    /// ([`pe_world::preset::ball_pit_with_annex`]), and member `member`'s hands moved there by `at`.
+    pub annex: Option<Annex>,
+    /// `ReplicaConfig.keyframe_min_resting` set to 0, so every key is grouped (L4's default-on piece 4's (c)).
+    pub grouped_always: bool,
+    /// `ReplicaConfig.masked_sig_roots`: a masked chase roots only at signature frames (piece 4's post-F6 sizing).
+    pub sig_roots: bool,
+    /// The member whose messages the burst mode holds (member 0 by default), and for how long each time (ms; spec 2's
+    /// 150 by default). A hold longer than finality's lag lets the others finalize past its entries, so they arrive
+    /// below the floor and start re-run jobs.
+    pub burst_member: usize,
+    pub burst_hold_ms: u64,
+    /// Late entries re-run as every session's replica does (`crate::world::with_reruns`: jobs, swapped in near the
+    /// present). Off by default, as the earlier grids ran.
+    pub reruns: bool,
 }
 
 /// [`Scenario::replica_hook`]'s function.
@@ -201,6 +218,9 @@ const FLOOD_FROM: u64 = 180;
 pub(crate) enum Keyframes {
     Log4,
     Every(u64),
+    /// A keyframe every `n` frames, kept young for 64 spacings (L4's default-on piece 4's (c): keys at every cut over
+    /// a job's window).
+    Young(u64),
 }
 
 impl Keyframes {
@@ -208,6 +228,7 @@ impl Keyframes {
         match self {
             Keyframes::Log4 => "log4".into(),
             Keyframes::Every(n) => format!("every{n}"),
+            Keyframes::Young(n) => format!("young{n}"),
         }
     }
 
@@ -216,6 +237,7 @@ impl Keyframes {
             Keyframes::Log4 => pe_replica::ring::Policy::log4(RATE.hz()),
             // `dense` spacings stay young: 64 frames' worth covers the deepest replay seen (10) many times over.
             Keyframes::Every(n) => pe_replica::ring::Policy { spacing: n.max(1), dense: 64 / n.max(1) },
+            Keyframes::Young(n) => pe_replica::ring::Policy { spacing: n.max(1), dense: 64 },
         }
     }
 }
@@ -242,11 +264,37 @@ impl Default for Scenario {
             flood: None,
             skip_replay_roots: true,
             masked_jobs: false,
+            masked_refuse_all: false,
+            annex: None,
+            grouped_always: false,
+            sig_roots: false,
+            burst_member: 0,
+            burst_hold_ms: 150,
+            reruns: false,
         }
     }
 }
 
+/// [`Scenario::annex`]'s pit: who plays there, how many balls, and where (m, from the pit's centre).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Annex {
+    pub member: usize,
+    pub balls: usize,
+    pub at: [f64; 3],
+}
+
 impl Scenario {
+    /// Member `k`'s hand at frame `f`: its track's pose, moved to the annex for the annex's member.
+    fn pose(&self, k: usize, f: u64) -> ([f32; 3], bool) {
+        let (mut p, closed) = self.tracks[k].pose(k, f, self.seed);
+        if let Some(a) = self.annex.filter(|a| a.member == k) {
+            for (x, d) in p.iter_mut().zip(a.at) {
+                *x += d as f32;
+            }
+        }
+        (p, closed)
+    }
+
     /// `swat+open*3` style: each track's name, a count after `*`.
     pub(crate) fn mix(&self) -> String {
         let mut parts: Vec<(Track, usize)> = Vec::new();
@@ -421,6 +469,14 @@ impl Report {
             "lead_frames": 4,
             "jitter_ms": s.jitter_ms,
             "burst": s.burst,
+            "burst_member": s.burst_member,
+            "burst_hold_ms": s.burst_hold_ms,
+            "grouped_always": s.grouped_always,
+            "sig_roots": s.sig_roots,
+            "reruns": s.reruns,
+            "masked_jobs": s.masked_jobs,
+            "masked_refuse_all": s.masked_refuse_all,
+            "annex": s.annex.map(|a| serde_json::json!({ "member": a.member, "balls": a.balls, "at": a.at })),
             "workers": s.workers,
             "keyframes": s.keyframes.name(),
             "reuse_live": s.reuse_live,
@@ -559,21 +615,41 @@ pub(crate) fn run(s: &Scenario) -> Report {
         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
         let config = NodeConfig::new(line, members.clone(), genesis);
         let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
-        let world = match s.flood {
-            Some(_) => pe_world::preset::plane_on(line, s.seed, pe_world::BlobStore::default(), Pos::ORIGIN),
-            None => pe_world::preset::ball_pit_with(s.seed, pe_world::BlobStore::default(), Pos::ORIGIN, s.balls),
+        let world = match (s.flood, s.annex) {
+            (Some(_), _) => pe_world::preset::plane_on(line, s.seed, pe_world::BlobStore::default(), Pos::ORIGIN),
+            (None, Some(a)) => pe_world::preset::ball_pit_with_annex(
+                s.seed,
+                pe_world::BlobStore::default(),
+                Pos::ORIGIN,
+                s.balls,
+                a.at,
+                a.balls,
+            ),
+            (None, None) => {
+                pe_world::preset::ball_pit_with(s.seed, pe_world::BlobStore::default(), Pos::ORIGIN, s.balls)
+            }
         };
         let (workers, policy, reuse_live, skip_roots) =
             (s.workers, s.keyframes.policy(), s.reuse_live, s.skip_replay_roots);
-        let masked = s.masked_jobs;
+        let (masked, refuse_all, grouped_always, sig_roots) =
+            (s.masked_jobs, s.masked_refuse_all, s.grouped_always, s.sig_roots);
+        // The job records l4_piece4_runs reads, kept only where the harness re-runs jobs.
+        let keep_jobs = s.reruns;
         let replica = crate::world::ball_pit_replica_tuned(world, &members, me, RATE, clock.clone(), runner(), |c| {
             c.physics = c.physics.with_workers(workers);
             c.policy = policy;
             c.reuse_live = reuse_live;
             c.skip_replay_roots = skip_roots;
             c.masked_jobs = masked;
+            c.masked_refuse_all = refuse_all;
+            c.job_costs = keep_jobs;
+            if grouped_always {
+                c.keyframe_min_resting = 0.0;
+            }
+            c.masked_sig_roots = sig_roots;
         })
         .expect("a replica");
+        let replica = if s.reruns { crate::world::with_reruns(replica) } else { replica };
         let probe = s.probe.then(pe_replica::costs::probe);
         let replica = match &s.replica_hook {
             Some(h) => (h.0)(i, replica),
@@ -585,7 +661,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
         };
         let slot = Arc::new(FrameSlot::new());
         let puppet = Puppet::default();
-        let (p, closed) = s.tracks[i].pose(i, 0, s.seed);
+        let (p, closed) = s.pose(i, 0);
         puppet.set(p, closed);
         let feed: Arc<dyn pe_seams::HandFeed> = Arc::new(puppet.clone());
         let lead = Arc::new(crate::shown::DisplayLead::default());
@@ -633,14 +709,15 @@ pub(crate) fn run(s: &Scenario) -> Report {
         hub.now.store(now.0, Ordering::SeqCst);
         if s.burst && n > 1 && f % (2 * u64::from(RATE.hz())) == 0 {
             let mut hold = hub.hold.lock().expect("the holds");
-            for b in 1..n {
-                hold.insert((keys.key(0), keys.key(b)), (now.0, now.0 + 150_000_000));
+            let from = s.burst_member.min(n - 1);
+            for b in (0..n).filter(|b| *b != from) {
+                hold.insert((keys.key(from), keys.key(b)), (now.0, now.0 + s.burst_hold_ms as i64 * 1_000_000));
             }
         }
         for (k, m) in sims.iter_mut().enumerate() {
             // 46 ms of display lead at 90 Hz: 4 frames (B ruling).
             m.lead.record(now, 46_000_000);
-            let (mut p, closed) = s.tracks[k].pose(k, f, s.seed);
+            let (mut p, closed) = s.pose(k, f);
             if k == 0 && s.perturb_at == Some(f) {
                 p[0] += 0.001;
             }
@@ -922,6 +999,176 @@ fn l1_shadow_runs() {
     }
     println!("wrote {}", path.display());
     assert!(dirty.is_empty(), "findings in {dirty:?}");
+}
+
+/// One ended job's record for the l4-p4 rows (L4's default-on piece 4): times in ms.
+fn job_json(j: &pe_replica::rerun::JobRecord) -> serde_json::Value {
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let c = &j.cost;
+    let m = j.mask.as_ref();
+    serde_json::json!({
+        "base": j.base.0, "end": j.end,
+        "mask_start_ms": ms(c.mask_start_ns), "setup_ms": ms(c.setup_ns),
+        "masked_ms": ms(c.masked_ns), "masked_frames": c.masked_frames,
+        "whole_ms": ms(c.whole_ns), "whole_frames": c.whole_frames,
+        "rebuild_ms": ms(c.rebuild_ns), "window1_ms": ms(c.windows_ns[0]), "window2_ms": ms(c.windows_ns[1]),
+        "wall_ms": ms(c.wall_ns),
+        "refused": m.and_then(|m| m.refused),
+        "violation": m.and_then(|m| m.violation).map(|(v, f)| serde_json::json!([v.name(), f.0])),
+        "whole_from": m.and_then(|m| m.whole_from).map(|f| f.0),
+        "reach_k": m.map(|m| [m.reach_k.0, m.reach_k.1]),
+        "joins": m.map(|m| m.joins.iter().map(|&(j, g, n)| [j.0, g.0, n as u64]).collect::<Vec<_>>()),
+        "restepped": m.map(|m| m.restepped),
+        "handed": m.map(|m| m.end.is_some_and(|e| e.violation.is_none()) && m.violation.is_none()),
+        "end_frame_leaf_writes": m.map(|m| m.end_frame_leaf_writes),
+        "row_missing_owed": m.and_then(|m| m.row_missing_owed),
+        "row_missing_why": m.and_then(|m| m.row_missing_why.clone()),
+        "tail_keys": m.map(|m| [m.tail_keys.0, m.tail_keys.1]),
+    })
+}
+
+/// Re-solve step 4, L4's default-on piece 4 (@engine-architect's plan ruling): masked against whole re-run jobs, each
+/// job timed. Modes: `whole` (masked jobs on, every job refused at its start: the live loop's cost the same as
+/// `masked`'s), `masked`, and the live-only pair `live_off` (masked jobs off) and `live_switch` (as `whole`), run
+/// `PE_L4_LIVE_FRAMES` frames each (default 900) once per scene. Scenes at 500 balls: four swatters, four still hands,
+/// `annex` (three still hands at the pit, member 3 swatting a 20-ball annex 9 m along x, the only member in burst
+/// mode), and `annex_busy` (the same with members 0-2 swatting the pit, so the annex is a small share of what's awake). Every scene has the burst mode on, so late entries start jobs; its seed and holds are the same in every
+/// mode. `PE_L4_REPS` reps (default 4) alternate whole and masked; `PE_L4_SCENES` and `PE_L4_MODES` pick some;
+/// `PE_RESOLVE_FRAMES` frames each (default 2700, 30 s). One JSON line per run to `PE_RESOLVE_OUT/l4-p4.jsonl`, each
+/// member's live tick times and every job it ended. It measures and decides nothing.
+#[test]
+#[ignore = "L4's default-on piece 4's measurements: run on purpose, in release"]
+fn l4_piece4_runs() {
+    use pe_replica::l4log::{L4LogReport, L4Logs};
+    use std::sync::Mutex;
+    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|f| f.parse().ok()).unwrap_or(d);
+    let frames = env("PE_RESOLVE_FRAMES", 2700);
+    let live_frames = env("PE_L4_LIVE_FRAMES", 900);
+    let reps = env("PE_L4_REPS", 4);
+    let scenes_only = std::env::var("PE_L4_SCENES").ok();
+    let modes_only = std::env::var("PE_L4_MODES").ok();
+    let picked = |only: &Option<String>, x: &str| only.as_ref().is_none_or(|o| o.split(',').any(|y| y == x));
+    let mean =
+        |v: &[u32]| if v.is_empty() { 0.0 } else { v.iter().map(|&x| f64::from(x)).sum::<f64>() / v.len() as f64 };
+    let q = |v: &[u32], p: f64| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v.get(((v.len().max(1) - 1) as f64 * p).round() as usize).copied().unwrap_or(0)
+    };
+    let out = std::env::var_os("PE_RESOLVE_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().expect("this binary").parent().expect("its folder").to_path_buf());
+    std::fs::create_dir_all(&out).expect("the output folder");
+    let path = out.join("l4-p4.jsonl");
+    let hold = env("PE_L4_HOLD_MS", 800);
+    // (c): keys at every cut kept young, and every key grouped (test knobs: they size what fixes 1 and 2 would give).
+    // PE_L4_GROUPED=1 the grouped knob alone; PE_L4_SIG_ROOTS=1 the post-F6 rooting rule.
+    let aligned = env("PE_L4_ALIGNED", 0) == 1;
+    let grouped = aligned || env("PE_L4_GROUPED", 0) == 1;
+    let sig_roots = env("PE_L4_SIG_ROOTS", 0) == 1;
+    let cut_every = u64::from(RATE.hz()).div_ceil(10);
+    let base = Scenario {
+        frames,
+        balls: 500,
+        burst: true,
+        burst_hold_ms: hold,
+        reruns: true,
+        keyframes: if aligned { Keyframes::Young(cut_every) } else { Keyframes::Log4 },
+        grouped_always: grouped,
+        sig_roots,
+        ..Scenario::default()
+    };
+    let annex = Annex { member: 3, balls: 20, at: [9.0, 0.0, 0.0] };
+    let scenes: [(&str, Scenario); 4] = [
+        ("swat*4", Scenario { tracks: vec![Track::Swat; 4], ..base.clone() }),
+        ("still*4", Scenario { tracks: vec![Track::Still; 4], ..base.clone() }),
+        (
+            "annex",
+            Scenario {
+                tracks: vec![Track::Still, Track::Still, Track::Still, Track::Swat],
+                annex: Some(annex),
+                burst_member: annex.member,
+                ..base.clone()
+            },
+        ),
+        (
+            "annex_busy",
+            Scenario {
+                tracks: vec![Track::Swat, Track::Swat, Track::Swat, Track::Swat],
+                annex: Some(annex),
+                burst_member: annex.member,
+                ..base.clone()
+            },
+        ),
+    ];
+    let mut lines = String::new();
+    // Each scene's reps alternate the order of whole and masked; the live-only pair comes last, once per scene.
+    let mut runs: Vec<(usize, usize, &str, u64)> = Vec::new();
+    for rep in 0..reps as usize {
+        let order = if rep % 2 == 0 { ["whole", "masked"] } else { ["masked", "whole"] };
+        for k in 0..scenes.len() {
+            runs.extend(order.map(|mode| (rep, k, mode, frames)));
+        }
+    }
+    for k in 0..scenes.len() {
+        runs.extend(["live_off", "live_switch"].map(|mode| (0, k, mode, live_frames)));
+    }
+    for (rep, k, mode, run_frames) in runs {
+        let (name, s0) = &scenes[k];
+        {
+            if !picked(&scenes_only, name) || !picked(&modes_only, mode) {
+                continue;
+            }
+            let sinks: Vec<Arc<Mutex<L4LogReport>>> =
+                (0..s0.tracks.len()).map(|_| Arc::new(Mutex::new(L4LogReport::default()))).collect();
+            let held = sinks.clone();
+            let logs = L4Logs { couplings: false, moves: false, rows: false };
+            let s = Scenario {
+                frames: run_frames,
+                replica_hook: Some(ReplicaHook(Arc::new(move |i, r| r.with_l4_logs(logs, held[i].clone())))),
+                masked_jobs: mode != "live_off",
+                masked_refuse_all: mode == "whole" || mode == "live_switch",
+                ..s0.clone()
+            };
+            let r = run(&s);
+            let members: Vec<serde_json::Value> = (r.members.iter().zip(&sinks))
+                .map(|(m, sink)| {
+                    let l = sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    serde_json::json!({
+                        "tick_ms": m.tick_ms.json(),
+                        "stepped": m.stats.phases.stepped,
+                        "resimulated": m.stats.phases.resimulated,
+                        "reruns": reruns_json(&l.reruns),
+                        // Finality, for the Pending caveat of the post-F6 knob: final cuts seen, the highest, and the
+                        // cuts a job left unanswered or held waiting.
+                        "final_cuts": m.final_frames.len(),
+                        "final_max": m.final_frames.iter().next_back().map(|f| f.0),
+                        "unmatched": l.reruns.unmatched,
+                        "final_waits": l.reruns.final_waits,
+                        "jobs": l.jobs.iter().map(job_json).collect::<Vec<_>>(),
+                        "keys": {
+                            "grouped": { "n": l.key_grouped_ns.len(), "us_mean": mean(&l.key_grouped_ns) / 1e3,
+                                "us_p95": f64::from(q(&l.key_grouped_ns, 0.95)) / 1e3,
+                                "bytes_mean": mean(&l.key_grouped_bytes), "bytes_max": q(&l.key_grouped_bytes, 1.0) },
+                            "whole": { "n": l.key_whole_ns.len(), "us_mean": mean(&l.key_whole_ns) / 1e3,
+                                "us_p95": f64::from(q(&l.key_whole_ns, 0.95)) / 1e3,
+                                "bytes_mean": mean(&l.key_whole_bytes), "bytes_max": q(&l.key_whole_bytes, 1.0) },
+                        },
+                    })
+                })
+                .collect();
+            let line = serde_json::json!({
+                "scene": name, "mode": mode, "rep": rep, "frames": run_frames, "wall_s": r.wall_s, "aligned": aligned,
+                "grouped": grouped, "sig_roots": sig_roots,
+                "members": members,
+            });
+            println!("{line}");
+            lines.push_str(&line.to_string());
+            lines.push('\n');
+            std::fs::write(&path, &lines).expect("the jsonl");
+        }
+    }
+    println!("wrote {}", path.display());
 }
 
 /// A member's re-run jobs for the l4-step0 rows: started and how they ended, each job's base kind, and how masked
