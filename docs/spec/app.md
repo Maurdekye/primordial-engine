@@ -211,7 +211,8 @@ later; v0.1.1, @ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-ha
 ticks, ~22 ms, left the 11-28 live test's host re-simulating 82 % of its stepping at ~36 rollbacks a second). So the
 other player's hand pushes land at most 100 ms later on this machine. Anything else rolls back at once, with whatever
 is held: an edit (this member's own included), a grab, release, throw, push or hand mode, a grip or jump edge, a
-`Move` whose stick comes to rest or leaves it (a walk's start or stop), a pose with none before it within 8 frames, and this member's own close or open in the tick. Only re-simulation waits:
+`Move` whose stick comes to rest or leaves it (a walk's start or stop), `Move`s that would misplace the body more than
+3 cm (mark (b), below), a pose with none before it within 8 frames, and this member's own close or open in the tick. Only re-simulation waits:
 frames stepped for the first time have every entry, and a vote or finalize re-steps the cut's exact entries from a
 keyframe wherever the live history differs, so batching changes no root and machines may batch differently. A held
 frame below the final cut's is let go at the cut's frame, where finalize rebased the live history, never below the
@@ -229,6 +230,12 @@ mark is the stick's rest, not its size or direction, so no threshold decides it:
 sample off rest, and steering never does [V, release, 1 ms frames: B's drawn body speed held against rolled back at
 once, walking and stopping 5.0 and 5.0 against 5.0 and 5.0 (13.0 after the stop before the preview); a curve 5.185
 against 5.044; room-scale 1.0 and sway 0.094, equal; at a sixth of the rollbacks].
+A change of direction keeps the stick off rest, so it is held and previewed too, and the body walks on the older
+direction until the release. Mark (b) bounds that: the held `Move`s' commanded velocity changes in world axes (heading
+and stick yaw included) times how many frames late each came, summed since the last release and each counted once, may
+misplace the body by at most 3 cm; past that the change goes at once [V, release, link 100 ms: a sidestep or a quarter
+turn at full stick left the body 56 cm out held, 0 with the mark; a smooth curve within 2.9 cm at 65 rollbacks against
+353 rolled back at once].
 `PE_COALESCE_MS=<ms>` sets the window (0 turns it off; `PE_COALESCE_TICKS=1`, the friend kit's older switch, still
 turns it off); `SimStats::coalesce` counts what it did. The budget's keep-up floor covers the window: it takes the
 largest need of the calls whose present lies within the window's frames (rounded up, plus one) of the newest, each
