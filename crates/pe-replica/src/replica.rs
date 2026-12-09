@@ -2947,7 +2947,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // P6 step 5, back-to-back swaps: T replaces an earlier swap's T1 (whose held state `release` then drops), and
         // the covered cuts' vectors at T1 go with it: `rerun_root` folds each cut's set again, to T.
         self.swap_exact = (self.rerun_floor.is_none() || self.swap_exact) && self.rerun_low >= self.floor_frame();
-        self.rerun_floor = Some((t, root));
+        // The standing swap this one replaces, if any: its T carries over below (`rerun_passed`).
+        let replaced = self.rerun_floor.replace((t, root));
         self.rerun_live_rebased = false;
         // (ii): T's key is pinned from the install on, replacing an earlier T's pin.
         self.pin_floor(self.floor_frame());
@@ -2956,6 +2957,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // The stranded run's first-seen frames stay (@fable-reviewer): a cut no line can root stays stranded across
         // back-to-back swaps, so it still ages; one that roots from the new T ends the run (`rerun_root`).
         self.rerun_passed.retain(|f, _| *f < t);
+        // A standing swap's T below this one's: the live line there is that swap's held state, which `rerun_passed`
+        // lacks (a swap leaves its own T out, since a cut at T roots from T's held state), and this swap replaces it as
+        // the base, so `release` lets it go. Its vector and root carry over as a frame the line passed, so a cut there
+        // going final later still roots from the swap's line (C2) instead of `Damaged`. This copy's own record of the
+        // frame, if it passed it, replaces it below (newest wins). Reached whenever a later job starts above the earlier
+        // T and swaps before that T's cut is final (the re-sim budget's routing makes it likelier; a job on a thread of
+        // its own, likelier still). `PASSED_KEPT`'s cap drops the oldest first, so a long run of passed frames can drop
+        // it again (@engine-architect's Low). The frames between the earlier T and the later job's base are in neither
+        // swap's record: a known limit (replica.md, back-to-back swaps).
+        if let Some((old, old_root)) = replaced
+            && old < t
+            && let Some(vector) = self.held_here(&old_root).map(|h| h.vector.clone())
+        {
+            self.rerun_passed.insert(old, (vector, old_root));
+        }
         self.rerun_passed.extend(swap.passed.into_iter().filter(|(f, ..)| *f < t).map(|(f, v, h)| (f, (v, h))));
         while self.rerun_passed.len() > crate::rerun::PASSED_KEPT {
             self.rerun_passed.pop_first();
