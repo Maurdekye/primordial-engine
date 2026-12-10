@@ -1479,11 +1479,13 @@ mod tests {
         assert!(report.left_behind.is_empty(), "{:?}", report.left_behind);
         let saved = pe_world::content::Content::decode(&std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap())
             .expect("the save decodes");
-        // A new home starts in the courtyard and its arrival marker, with none of the built-ins in it (the user's
-        // rulings, 11-28 and v0.2.0).
+        // A new home starts in the courtyard, with its arrival marker and its dawn ambience, and none of the built-ins
+        // in it (the user's rulings, 11-28 and v0.2.0).
         let mut tops: Vec<String> = saved.tops().filter_map(|t| saved.top_view(t)).map(|v| v.name).collect();
         tops.sort();
-        assert_eq!(tops, [pe_world::preset::ARRIVAL, pe_world::preset::courtyard::ROOT]);
+        let courtyard =
+            [pe_world::preset::ARRIVAL, pe_world::preset::courtyard::ROOT, pe_world::preset::courtyard::AMBIENCE];
+        assert_eq!(tops, courtyard);
         let second = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("My Domain again");
         assert_eq!(second.label, crate::home::DEFAULT_LABEL);
         second.stop(&AtomicBool::new(false));
