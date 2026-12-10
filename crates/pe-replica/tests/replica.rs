@@ -2223,7 +2223,10 @@ fn a_slice_steps_what_advance_leaves_not_only_the_reserve() {
 /// its frames allow, so a re-step far dearer than its cost says (each read here 2 ms against ~1 us) can't hold a tick:
 /// on the measured 5-minute row a catching-up budget's leftover ran 219 frames in 231 ms in one slice. The cut is above
 /// the inline distance (360 frames), so its root is worked across calls. Each call after the walk steps at least a
-/// frame, no call reaches 100 ms, and the root is still the twin's.
+/// frame, no call reaches 100 ms, and the root is still the twin's. The 100 ms bound is a wall-clock assertion, so it
+/// holds in release only (integration-queue.md): a debug build under CI's parallel load once took 376 ms in one call on
+/// the macOS runner (run 48407844356) where its calls take about 22 ms here, before and after 10ad19b54 alike. The
+/// split into calls and the twin's root hold in both profiles.
 #[test]
 fn a_slice_stops_at_its_wall_ceiling_when_its_frames_cost_more_than_said() {
     const AT: u64 = 600;
@@ -2249,7 +2252,9 @@ fn a_slice_stops_at_its_wall_ceiling_when_its_frames_cost_more_than_said() {
         calls += 1;
         assert!(calls < 4 * AT, "no root after {calls} calls");
     }
-    assert!(longest < Duration::from_millis(100), "a call took {longest:?}, past 100 ms");
+    if !cfg!(debug_assertions) {
+        assert!(longest < Duration::from_millis(100), "a call took {longest:?}, past 100 ms");
+    }
     assert!(calls > 4, "the {AT}-frame re-step at 2 ms a frame came in {calls} calls");
     assert_eq!(root, Some(want), "the ceiling's re-step gives the twin's root");
 }
