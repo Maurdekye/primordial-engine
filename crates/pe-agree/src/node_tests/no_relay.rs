@@ -112,6 +112,23 @@ fn dead_pair(n: u32, dark_ms: i64, seed: u64, relay: bool) -> Seen {
     watch(&mut s, a, 0, from, until, until + 15_000)
 }
 
+/// n members at 120 Hz, two hands a frame and an edit every 10 frames each, but the last member A is idle: it submits
+/// nothing and only announces its heads. A's link to member 0 (C) is down both ways for 10 s from 3 s; then 15 s more.
+fn idle_dead_pair(n: u32, seed: u64) -> Seen {
+    let mut s = Sim::with(n, seed, |c| c.relay = false);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); n as usize];
+    s.edit_every = vec![10; n as usize];
+    let a = n as usize - 1;
+    s.per_frame[a] = None;
+    s.edit_every[a] = 0;
+    s.every_ms[a] = 0;
+    let (from, until) = (3_000, 13_000);
+    s.links_down = vec![(a, 0, from, until), (0, a, from, until)];
+    s.run(from - 500);
+    watch(&mut s, a, 0, from, until, until + 15_000)
+}
+
 /// n members at 120 Hz, two hands a frame each; every message to or from the last member is about 100 ms slower and
 /// lost with a 5% chance, for the whole run. Watched: its entries at member 0, from 2 s to 14 s.
 fn lossy_member(n: u32, seed: u64, relay: bool) -> Seen {
@@ -159,6 +176,24 @@ fn one_dead_link_at_four_members_delays_entries_but_voids_none() {
         show(&format!("n = 4, 10 s dark, seed {seed}"), &off, &on);
         assert_eq!(off.late, 0, "seed {seed}: entries over the dead link voided as late");
         assert!(off.lag.2 < 1_000, "seed {seed}: the final cut stopped: {off:?}");
+    }
+}
+
+/// (Dead-pair item, @engine-architect's ruling) An idle member across a dead link doesn't hold the settled frame of
+/// the member it can't reach: its signed head announcements reach that member through the others, so the horizon reads
+/// its advancing next-stamp frame. Red before: member 0's settled frame stood still for the whole dark window, and its
+/// players were told they weren't settling because of a player everyone else settles with.
+#[test]
+fn an_idle_member_across_a_dead_link_doesnt_hold_the_settled_frame() {
+    for (n, seed) in [(3, 541), (4, 542)] {
+        let seen = idle_dead_pair(n, seed);
+        eprintln!("n = {n}, idle member, 10 s dark, seed {seed}: {seen:?}");
+        assert_eq!(seen.late, 0, "n = {n}, seed {seed}: entries voided as late");
+        assert!(
+            seen.lag.0 < 1_000,
+            "n = {n}, seed {seed}: member 0's settled frame stood still in the window: {seen:?}"
+        );
+        assert!(seen.lag.2 < 1_000, "n = {n}, seed {seed}: member 0's settled frame stopped: {seen:?}");
     }
 }
 
