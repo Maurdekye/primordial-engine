@@ -804,6 +804,13 @@ impl<S: WorldSource + 'static> Api<S> {
                         "This machine's clock is catching up; try again.".to_string(),
                         Some("Apply again in a moment.".to_string()),
                     ),
+                    // (Stamp-ahead item) Stamped further ahead of this machine's clock than the session takes at
+                    // once; retryable at a lower stamp (@neon-reviewer's Low 5).
+                    SubmitError::StampAhead => (
+                        RefusalCode::NotReady,
+                        "This change was stamped too far ahead of this machine's clock; try again.".to_string(),
+                        Some("Apply again in a moment.".to_string()),
+                    ),
                     // S3 v1.18: this machine signed its rate's worth for the frame; retryable a frame or so on.
                     SubmitError::OverRate => (
                         RefusalCode::NotReady,

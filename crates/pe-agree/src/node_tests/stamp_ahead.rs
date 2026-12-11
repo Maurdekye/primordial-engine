@@ -173,9 +173,16 @@ fn an_honest_stamp_lead_is_never_held_back() {
 /// (15 s) that loses the fork (its id sorts higher), handed first so it links and is held back, then a sibling at the
 /// present, which takes the chain off it. Once the present is within reach of the far stamp, only the sibling is in
 /// effect on either node. Red with the linked-path check at release removed.
+///
+/// (@neon-reviewer's High and Medium 2) Node 1 sets no bound, so it has the far entry in effect, not held back: once
+/// the sibling wins, both void it as `Fork`, and node 0's held-back set is empty right after the refork.
 #[test]
 fn a_held_back_entry_on_a_losing_branch_never_takes_effect() {
-    let mut s = Sim::new(4, 576);
+    let mut s = Sim::with_each(4, 576, |i, c| {
+        if i == 1 {
+            c.stamp_ahead_s = f64::INFINITY;
+        }
+    });
     s.clock = Clock(60);
     s.every_ms[3] = 0;
     s.run(1_000);
@@ -196,13 +203,18 @@ fn a_held_back_entry_on_a_losing_branch_never_takes_effect() {
     }
     let t = s.now / MS;
     s.run(t + 200);
-    for i in 0..2 {
-        assert_eq!(s.nodes[i].held_ahead().0, 1, "member {i}: the far entry isn't held back");
-    }
+    assert_eq!(s.nodes[0].held_ahead().0, 1, "member 0: the far entry isn't held back");
+    assert_eq!(s.nodes[1].held_ahead().0, 0, "member 1 sets no bound: the far entry is in effect there");
     // Then its sibling, which wins the fork: the far entry is off the linked path while still held back.
     let second = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![eb])));
     for i in 0..2 {
         s.nodes[i].receive(k3, Lane::Action, &second, HostTime(s.now)).expect("taken");
+    }
+    assert_eq!(s.nodes[0].held_ahead().0, 0, "the refork left the losing entry held back");
+    let fork = Some(pe_seams::agree::VoidReason::Fork);
+    for i in 0..2 {
+        let r = pe_seams::EntrySource::void_reason(&s.nodes[i], &ida);
+        assert_eq!(r, fork, "member {i}: the far entry on the losing branch isn't void as Fork");
     }
     let t = s.now / MS;
     s.run(t + 6_000);
@@ -226,4 +238,69 @@ fn submit_refuses_an_own_stamp_past_reach() {
     let rate = u64::from(s.clock.0);
     let e = s.builders[0].next_unsigned(Class::Input, Frame(present.0 + 11 * rate), vec![0u8; 8].into());
     assert_eq!(s.nodes[0].submit(e).err(), Some(SubmitError::StampAhead));
+}
+
+/// (@neon-reviewer's High) A re-base never leaves an entry both held back and in effect. A node that hasn't ticked
+/// (no present: its reach is its start frame plus 10 s) holds back an entry 15 s past its start; a re-base to a frame
+/// 9 s on brings it within reach, and the re-link puts it in effect. After the next tick it is in effect once at its
+/// frame. Red before: the re-base kept it held back too, and the tick put it in effect a second time.
+#[test]
+fn a_rebase_never_leaves_an_entry_held_back_and_in_effect() {
+    let (keys, mut node, _) = lone_node(10);
+    let rate = 60u64;
+    let mut b = EntryBuilder::new(&keys, 1);
+    let far = Frame(15 * rate);
+    let e = b.next(Class::Input, far, Bytes::from_static(b"x"));
+    let id = e.id();
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
+    let _ = node.receive(keys.key(1), Lane::Action, &bytes, HostTime(0));
+    assert_eq!(node.held_ahead().0, 1, "held back before the re-base");
+    let table: Vec<(MemberKey, u32)> = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+    node.rebase(crate::JoinBase { frame: Frame(9 * rate), table, heads: Vec::new() });
+    let _ = node.tick(HostTime(9 * SEC), &Clock(60));
+    let n = node.entries_at(far).map_or(0, |v| v.iter().filter(|x| x.id() == id).count());
+    assert_eq!(n, 1, "in effect {n} times at its frame");
+    assert_eq!(node.held_ahead().0, 0);
+}
+
+/// (@neon-reviewer's Medium 3) Before the first tick a far stamp buys no queue room either: the span runs from the
+/// start frame, the stamp counted at most to the start frame plus 10 s. A lone node that hasn't ticked; an author spends
+/// its burst at frame 0, then sends three times 10 s of its rate stamped 60 s on. Red before: the span ran to the raw
+/// stamp.
+#[test]
+fn before_the_first_tick_a_far_stamped_batch_buys_no_queue_room() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node(11);
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let at = HostTime(0);
+    let send = |node: &mut Node, es: Vec<pe_seams::SignedEntry>| {
+        for c in es.chunks(64) {
+            let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(c.to_vec())), at);
+        }
+    };
+    send(&mut node, (0..budget.burst).map(|_| b.next(Class::Input, Frame(0), Bytes::from_static(b"x"))).collect());
+    let room = budget.per_s as usize * 10;
+    let es = (0..3 * room).map(|i| b.next(Class::Input, Frame(3_600 + (i / 4) as u64), Bytes::from_static(b"x")));
+    send(&mut node, es.collect());
+    let (waiting, shed) = (node.deferred_entries(), node.shed_entries());
+    let bound = 2 * budget.burst as usize + room;
+    eprintln!("before the first tick: {waiting} waiting, {shed} shed (bound {bound})");
+    assert!(waiting <= bound, "{waiting} waiting before the first tick, more than {bound}");
+}
+
+/// The setting's check: below pe-app's largest lead plus the frame tolerance, or NaN, is refused.
+#[test]
+fn stamp_ahead_s_below_the_largest_lead_is_refused() {
+    let (keys, _, _) = lone_node(12);
+    let cfg = |s: f64| {
+        let mut c = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut());
+        c.stamp_ahead_s = s;
+        c.validate()
+    };
+    assert!(cfg(10.0).is_ok());
+    assert!(cfg(f64::INFINITY).is_ok());
+    for bad in [3.0, 0.0, -1.0, f64::NAN] {
+        assert!(matches!(cfg(bad), Err(crate::node::ConfigError::StampAhead { .. })), "{bad} wasn't refused");
+    }
 }

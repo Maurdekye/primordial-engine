@@ -1337,6 +1337,9 @@ impl Node {
         self.final_by_frame.clear();
         self.final_bytes = 0;
         self.predicted.clear();
+        // (Stamp-ahead item, @neon-reviewer's High) With the prediction: the re-link below holds back again what is
+        // still out of reach, so an entry is never both held back and in effect.
+        self.held_ahead.clear();
         // Each chain's seq linked before the re-base: it relinks through these before the present set may change.
         let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
         self.pred_head.clear();
@@ -1774,7 +1777,8 @@ impl Node {
             // New content signed by the author: its silence clock moves to the entry's stamp ("Silent members").
             let h = self.heard_new.entry(author).or_insert(st);
             *h = (*h).max(st);
-            let stamp = self.present.map_or(e.entry.stamp, |p| e.entry.stamp.min(p));
+            // At most the present (the start frame before the first tick, @neon-reviewer's Medium 3).
+            let stamp = e.entry.stamp.min(self.present.unwrap_or(self.started_at));
             let a = self.acting.entry(author).or_insert(stamp);
             *a = (*a).max(stamp);
             self.joined.remove(&author);
@@ -1947,7 +1951,8 @@ impl Node {
         // (Stamp-ahead item, @design-reviewer's M1, @engine-architect) The stamp counts at most to this member's reach:
         // a far stamp buys no queue room. Within reach nothing changes (an honest lead is below it); past it, a raw
         // `held_high` above reach makes the span 0, so the author gets its burst. Saturating either way.
-        let to = self.present.map_or(stamp, |p| p.max(stamp.min(self.reach())));
+        // Before the first tick, from the start frame (@neon-reviewer's Medium 3).
+        let to = self.present.unwrap_or(self.started_at).max(stamp.min(self.reach()));
         let frames = from.map_or(to.0, |f| to.0.saturating_sub(f.0));
         let per_frame = b.per_s / f64::from(self.rate_hz.max(1));
         (b.burst as f64 + per_frame * frames as f64).min((usize::MAX / 2) as f64) as usize
@@ -3297,7 +3302,16 @@ impl Node {
     /// still on its chain's linked path (a refork, a re-base, a kick or a leave may have taken it off since) and not
     /// void.
     fn release_ahead(&mut self) {
+        // (@neon-reviewer's High) An author out of the present set whose membership ended at or below the settled
+        // frame (a kick or a leave that can no longer be undone here): its held-back entries never take effect, so
+        // they go. One whose exit isn't settled yet stays, in case a fork's choice undoes it.
+        if !self.held_ahead.is_empty() {
+            let settled = self.settled_frame();
+            let (members, fold) = (&self.cfg.members, &self.fold);
+            self.held_ahead.retain(|(_, k, _)| members.contains(&k.author) || fold.is_member_at(&k.author, settled));
+        }
         let reach = self.reach();
+        let mut touched = BTreeSet::new();
         while let Some(&(stamp, key, id)) = self.held_ahead.first() {
             if stamp > reach {
                 break;
@@ -3305,6 +3319,10 @@ impl Node {
             self.held_ahead.pop_first();
             let Some(e) = self.log.get(&key, &id).cloned() else { continue };
             if !self.kept.contains(&key.author) || self.void_reasons.contains_key(&id) || !self.on_linked_path(&e) {
+                continue;
+            }
+            // Never twice in effect (@neon-reviewer's defence in depth).
+            if self.predicted.get(&stamp).is_some_and(|v| v.iter().any(|(x, _)| *x == id)) {
                 continue;
             }
             if let Some(b) = self.base
@@ -3315,7 +3333,11 @@ impl Node {
                 self.events.push(AgreeEvent::BelowBase { at: stamp, author: key.author });
             }
             self.predicted.entry(stamp).or_default().push((id, e));
-            self.rebuild(stamp);
+            touched.insert(stamp);
+        }
+        // Each frame rebuilt once (@neon-reviewer's Low 4).
+        for f in touched {
+            self.rebuild(f);
         }
     }
 
@@ -3449,6 +3471,17 @@ impl Node {
             if v.len() != before {
                 touched.insert(*f);
             }
+        }
+        // (Stamp-ahead item, @neon-reviewer's High and Medium 2) Held-back entries at or above `seq` go the same way:
+        // void as `Fork` like the predicted ones, so members with different bounds void alike; what the winning branch
+        // links back is held back again (or put in effect) and its reason cleared, as below.
+        let held: Vec<(Frame, ChainKey, EntryRef)> = (self.held_ahead.iter())
+            .filter(|(_, k, id)| *k == key && self.log.get(k, id).is_some_and(|e| e.entry.seq >= seq))
+            .copied()
+            .collect();
+        for t in held {
+            self.held_ahead.remove(&t);
+            lost.push((t.2, t.0));
         }
         // (M2 F6, the coordinator's ruling on void reasons) What the fork rule took off the prediction is void as
         // `Fork`, not unexplained: a replica that applied it says so (it once fell back to `Late`). What the winning
@@ -5426,7 +5459,7 @@ impl Agreement for Node {
             receive_deferred_ns: self.receive_times.deferred,
             receive_other_ns: self.receive_times.other,
             longest_entry_ns: self.receive_times.longest_entry,
-            held_ahead: self.held_ahead().0,
+            held_ahead: self.held_ahead.len(),
             held_ahead_bytes: self.held_ahead().1,
         }
     }
