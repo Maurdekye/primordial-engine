@@ -3236,6 +3236,35 @@ impl Sim {
     }
 
     /// Whether `me` holds the admin grant in the agreed world (C2), as `access` reads it.
+    /// (crate::kick) A test harness's admin kick: the one present member whose key starts with `short` (hex), kicked by
+    /// this member with the same `Remove{key, Admin}` an admin's kick writes, at `stamp` on this member's chain.
+    /// Refused unless this member is an admin; a prefix naming no other present member, or more than one, is refused.
+    fn harness_kick(&mut self, short: &str, stamp: Frame) -> Result<String, String> {
+        let me = self.local_member().ok_or("`kick` needs a session with a member")?;
+        if !self.is_admin(Some(me)) {
+            return Err("`kick` is refused: this member isn't an admin".into());
+        }
+        let hex = |k: &MemberKey| k.0.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let named: Vec<MemberKey> =
+            self.agree.present().into_iter().filter(|k| *k != me && hex(k).starts_with(short)).collect();
+        let key = match named[..] {
+            [k] => k,
+            [] => return Err(format!("`kick`: no other present member's key starts with {short}")),
+            _ => {
+                return Err(format!(
+                    "`kick`: {} present members' keys start with {short}; give more of it",
+                    named.len()
+                ));
+            }
+        };
+        let l = self.local.as_mut().ok_or("`kick` needs a session with a member")?;
+        let payload = pe_seams::Remove { key, reason: pe_seams::RemoveReason::Admin }.encode();
+        let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload);
+        let signed = self.agree.submit(entry).map_err(|e| format!("`kick`: the Remove wasn't signed: {e:?}"))?;
+        l.chain.took(&signed);
+        Ok(format!("kick: wrote the Remove of {} at frame {}", crate::leave::player(key), stamp.0))
+    }
+
     fn is_admin(&self, me: Option<MemberKey>) -> bool {
         me.is_some_and(|m| {
             crate::api::agreed_of(&*self.replica)
@@ -3939,6 +3968,13 @@ impl Sim {
                 Err(_) => self.stats.hook_entries_refused += 1,
             }
             hook.entry_written(written, now, &*self.agree);
+        }
+        // A test harness's admin kick (crate::kick): the console's ask, taken at this frame.
+        if !leaving && let Some(short) = crate::kick::take_asked() {
+            match self.harness_kick(&short, stamp) {
+                Ok(said) => crate::out!("{said}"),
+                Err(e) => crate::err!("pe-app: {e}"),
+            }
         }
         if leaving && let Some(api) = &mut self.api {
             for (ticket, _) in api.ports.queue.drain(usize::MAX) {

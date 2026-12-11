@@ -45,6 +45,7 @@ pub mod home;
 pub mod image;
 pub mod index;
 pub mod join;
+pub mod kick;
 pub mod lag;
 pub mod leave;
 pub mod local;

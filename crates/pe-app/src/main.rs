@@ -247,6 +247,8 @@ struct Options {
     inject_fault_at: Option<Frame>,
     /// `--arm-fault`: the console's typed `fault` injects that test fault at the next frame.
     arm_fault: bool,
+    /// `--arm-kick`: the console's `kick <short key>` writes an admin's kick (pe_app::kick, for test harnesses).
+    arm_kick: bool,
     /// `--slow-frame <ms>`: every simulated frame waits that long, and the console's `slow <ms>` changes it
     /// (pe_app::slowframe; K4's R3').
     slow_frame: Option<u32>,
@@ -279,6 +281,7 @@ fn options() -> Options {
         preset: None,
         inject_fault_at: None,
         arm_fault: false,
+        arm_kick: false,
         slow_frame: None,
         check_replay: false,
         log: None,
@@ -334,6 +337,7 @@ fn options() -> Options {
                 })
             }
             "--arm-fault" => o.arm_fault = true,
+            "--arm-kick" => o.arm_kick = true,
             "--slow-frame" => o.slow_frame = Some(args.next().and_then(|a| a.parse().ok()).unwrap_or_else(|| usage())),
             "--hands" => o.hands = Some(args.next().filter(|h| !h.is_empty()).unwrap_or_else(|| usage())),
             "--check-replay" => o.check_replay = true,
@@ -554,6 +558,14 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 }
                 continue;
             }
+            // A test harness's admin kick (pe_app::kick): `kick <short key>`, with --arm-kick.
+            if let Some(arg) = line.strip_prefix("kick").filter(|a| a.is_empty() || a.starts_with(' ')) {
+                match pe_app::kick::on_command(arg) {
+                    Ok(said) => pe_app::out!("{said}"),
+                    Err(e) => pe_app::err!("pe-app: {e}"),
+                }
+                continue;
+            }
             if line == "fault" {
                 match pe_app::fault::on_command(pe_app::fault::armed().as_deref()) {
                     Ok(said) => pe_app::out!("{said}"),
@@ -619,7 +631,8 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
             pe_app::err!(
                 "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <address>`, `cancel`, \
                  `status <address>`, `visibility closed|lan|internet`, `hands <routine|file|stop>`, \
-                 `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `slow <ms>` (with \
+                 `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `kick <short key>` (with \
+                 --arm-kick), `slow <ms>` (with \
                  --slow-frame), `replay` (--check-replay), `hand-mode closed|reach`, `draw latched|simulated`, \
                  `groups on|off`, `markers on|off` or `lag on|off`"
             );
@@ -700,6 +713,10 @@ fn main() {
     // `--check-replay` replays from the genesis record, which only the opener has, and a test fault would replay too.
     if options.check_replay && !matches!(options.shared, Some(Shared::Open)) {
         fail("--check-replay needs --open: only the opener's session starts at frame 0");
+    }
+    if options.arm_kick {
+        pe_app::kick::arm();
+        pe_app::out!("pe-app: `kick <short key>` is armed (a test harness's admin kick; not the player-facing kick)");
     }
     if options.check_replay && (options.arm_fault || options.inject_fault_at.is_some()) {
         fail("--check-replay excludes a test fault: the replay would compute the fault again");
