@@ -1066,10 +1066,12 @@ fn an_entry_stamped_at_the_last_frame_ends_a_rejudge() {
 
 /// (M2 F6, @engine-architect's condition on 4af89dcf3) An admin stamps an `Admit` at the last frame (`u64::MAX`). It
 /// opens nothing, since no frame follows it, and reading when the key's membership opened overflows nothing (a debug
-/// build would panic in `opening_admit`).
+/// build would panic in `opening_admit`). (Stamp-ahead item) With `stamp_ahead_s` unbounded, so the `Admit` is signed
+/// and in effect at once: with the default, `submit` refuses it and the others hold it back (stamp_ahead.rs), and this
+/// row keeps guarding the fold's arithmetic for a member that sets no bound.
 #[test]
 fn an_admit_stamped_at_the_last_frame_opens_nothing() {
-    let mut s = Sim::new(3, 49);
+    let mut s = Sim::with(3, 49, |c| c.stamp_ahead_s = f64::INFINITY);
     s.run(1_000);
     let d = MemberKey([0xD2; 32]);
     let e = s.builders[0].next_unsigned(Class::Protocol, Frame(u64::MAX), crate::node::Admit::new(d, 1).encode());
