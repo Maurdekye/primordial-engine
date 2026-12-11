@@ -3970,7 +3970,10 @@ impl Sim {
             hook.entry_written(written, now, &*self.agree);
         }
         // A test harness's admin kick (crate::kick): the console's ask, taken at this frame.
-        if !leaving && let Some(short) = crate::kick::take_asked() {
+        if !leaving
+            && crate::kick::armed()
+            && let Some(short) = crate::kick::take_asked()
+        {
             match self.harness_kick(&short, stamp) {
                 Ok(said) => crate::out!("{said}"),
                 Err(e) => crate::err!("pe-app: {e}"),

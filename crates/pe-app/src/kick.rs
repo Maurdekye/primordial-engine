@@ -30,15 +30,22 @@ pub fn armed() -> bool {
 
 /// The console's `kick` with its arguments (after the word): records the ask for the simulation thread.
 pub fn on_command(args: &str) -> Result<String, String> {
-    if !armed() {
+    let short = parse(armed(), args)?;
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(short.clone());
+    Ok(format!("kick: asked for {short}; the session writes it at its next frame"))
+}
+
+/// The key prefix `kick` names (lower-case hex), or the refusal: refused unless `armed`; empty or non-hex is a usage
+/// error. Pure, so its row touches neither the armed flag nor the ask that every Sim's tick reads.
+fn parse(armed: bool, args: &str) -> Result<String, String> {
+    if !armed {
         return Err("`kick` is refused: this machine wasn't started with --arm-kick".into());
     }
     let short = args.trim().to_ascii_lowercase();
     if short.is_empty() || !short.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("usage: kick <short key> (hex, as the players' names show it)".into());
     }
-    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(short.clone());
-    Ok(format!("kick: asked for {short}; the session writes it at its next frame"))
+    Ok(short)
 }
 
 /// The ask the console recorded, taken once.
@@ -50,17 +57,12 @@ pub fn take_asked() -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Refused unarmed; a non-hex or empty argument is a usage error; an armed ask is recorded once.
+    /// Refused unarmed; a non-hex or empty argument is a usage error; an armed prefix is read in lower case.
     #[test]
-    fn kick_is_refused_unarmed_and_records_one_ask_armed() {
-        ARMED.store(false, Ordering::SeqCst);
-        assert!(on_command(" 1a2b").unwrap_err().contains("--arm-kick"));
-        arm();
-        assert!(on_command(" ").unwrap_err().starts_with("usage"));
-        assert!(on_command(" zz").unwrap_err().starts_with("usage"));
-        assert!(on_command(" 1A2B").is_ok());
-        assert_eq!(take_asked().as_deref(), Some("1a2b"));
-        assert_eq!(take_asked(), None);
-        ARMED.store(false, Ordering::SeqCst);
+    fn kick_is_refused_unarmed_and_reads_a_hex_prefix_armed() {
+        assert!(parse(false, " 1a2b").unwrap_err().contains("--arm-kick"));
+        assert!(parse(true, " ").unwrap_err().starts_with("usage"));
+        assert!(parse(true, " zz").unwrap_err().starts_with("usage"));
+        assert_eq!(parse(true, " 1A2B").as_deref(), Ok("1a2b"));
     }
 }
