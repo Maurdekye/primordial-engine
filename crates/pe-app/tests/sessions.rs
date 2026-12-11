@@ -115,22 +115,58 @@ fn threads(pid: u32) -> usize {
 fn children(pid: u32) -> Vec<String> {
     #[cfg(windows)]
     {
+        // The first line is the process's own start, then one line per process naming it as parent, each as
+        // "<start> <pid> <name>"; starts are file times (100 ns ticks, UTC).
         let q = format!(
-            "Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' | ForEach-Object {{ \"$($_.ProcessId) $($_.Name)\" }}"
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CreationDate.ToFileTimeUtc(); \
+             Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' | \
+             ForEach-Object {{ \"$($_.CreationDate.ToFileTimeUtc()) $($_.ProcessId) $($_.Name)\" }}"
         );
         let out = Command::new("powershell").args(["-NoProfile", "-Command", &q]).output().expect("powershell");
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect()
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (own, listing) = text.trim().split_once('\n').unwrap_or((text.trim(), ""));
+        let own = own.trim().parse().unwrap_or_else(|_| panic!("no start time for {pid}: {text:?}"));
+        born_after(own, listing)
     }
     #[cfg(not(windows))]
     {
         let out = Command::new("pgrep").args(["-P", &pid.to_string()]).output().expect("pgrep");
         String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
     }
+}
+
+/// The processes of `listing` ("<start> <pid> <name>" per line) that are children of a process that started at
+/// `parent`, as "<pid> <name>". Windows keeps a process's ParentProcessId after that parent exits and reuses the
+/// PID, so processes started long before ours can name it as their parent: boot-time csrss.exe and wininit.exe,
+/// whose smss.exe exited at boot (tier 2 run 48860969459), or a pwsh.exe (candidate run 48136663641). Only a
+/// process that started at or after ours can be its child. A line whose start doesn't parse is kept, so a reading
+/// that fails counts as a child rather than hiding one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn born_after(parent: u64, listing: &str) -> Vec<String> {
+    // Not trimmed at the front: a process whose start can't be read prints as " <pid> <name>", and trimming would
+    // take its PID for its start.
+    listing
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| match l.split_once(' ') {
+            Some((start, rest)) => match start.parse::<u64>() {
+                Ok(_) => Some(rest.to_string()),
+                Err(_) => Some(l.to_string()),
+            },
+            None => Some(l.to_string()),
+        })
+        .collect()
+}
+
+#[test]
+fn a_process_older_than_the_one_it_names_as_parent_is_not_its_child() {
+    // Ours started at tick 1,000. csrss.exe and wininit.exe started at boot and name our reused PID; the
+    // conhost.exe started after us is a real child; an unreadable start is kept.
+    let listing =
+        "900 736 csrss.exe\n950 860 wininit.exe\n1000 1200 same-tick.exe\n1500 4321 conhost.exe\r\n 4400 x.exe\n";
+    assert_eq!(born_after(1_000, listing), ["1200 same-tick.exe", "4321 conhost.exe", "4400 x.exe"]);
+    assert_eq!(born_after(1_000, ""), Vec::<String>::new());
 }
 
 /// The steady thread count: the lowest of a few readings a moment apart, since short-lived threads (a clock sample, a
