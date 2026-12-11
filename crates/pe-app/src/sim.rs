@@ -15334,6 +15334,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// (M2 F6; S1's S-leave, @shader-lang) At 3 players C leaves and no link goes down here: since F6 the fold takes C
+    /// out at once and pe-net refuses C's link itself, so no LinkDown may ever come. A and B still say C left, once
+    /// each, from the fold's `Left` once it settles (crate::news), and a LinkDown that comes later adds nothing.
+    #[test]
+    fn at_three_players_a_leave_is_told_once_with_no_link_going_down() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let c = trio[2].2;
+        for s in trio.iter_mut() {
+            let _ = s.0.take_notices();
+        }
+        trio[2].0.leave();
+        f += 1;
+        tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        for _ in 0..240 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+        }
+        let told = |s: &mut Sim| s.take_notices().into_iter().filter(|n| *n == crate::leave::left(c)).count();
+        for i in 0..2 {
+            assert_eq!(trio[i].0.other_members(), vec![trio[1 - i].2], "member {i}: C is out");
+            assert_eq!(told(&mut trio[i].0), 1, "member {i} says C left, once");
+        }
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: c });
+        f += 1;
+        tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+        assert_eq!(told(&mut trio[0].0), 0, "the link going down later says nothing more");
+    }
+
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi (@coordinator-opus), with
     /// the redial (@ticket:primordial-engine/pe-net-pe-app-redial-a-member-s-link-after-an-ou): at n = 2 a member that
     /// drops without a `Leave` comes back if its link does, on the same connection or a redialled one, and can't once
