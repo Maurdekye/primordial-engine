@@ -304,3 +304,54 @@ fn stamp_ahead_s_below_the_largest_lead_is_refused() {
         assert!(matches!(cfg(bad), Err(crate::node::ConfigError::StampAhead { .. })), "{bad} wasn't refused");
     }
 }
+
+/// (@engine-architect's row) A bound only changes timing, also for a departed author. n = 4 (seed 578), 60 Hz: member
+/// 3 is idle; nodes 0 (bound 10 s) and 1 (unbounded) are handed member 3's entry 20 s ahead. Member 0 kicks member 3,
+/// the kick settles, and member 0 admits it again, below the entry's stamp (an ordinary rejoin). Past the stamp, nodes
+/// 0 and 1 hold the same entries at that frame. Red with a held-back entry dropped once its author's exit settled.
+#[test]
+fn a_departed_author_s_held_back_entry_is_decided_alike_whatever_the_bound() {
+    use pe_seams::{Remove, RemoveReason};
+    let mut s = Sim::with_each(4, 578, |i, c| {
+        if i == 1 {
+            c.stamp_ahead_s = f64::INFINITY;
+        }
+    });
+    s.clock = Clock(60);
+    s.every_ms[3] = 0;
+    s.run(1_000);
+    let k3 = s.keys.key(3);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let far = Frame(present.0 + 20 * 60);
+    let e = s.builders[3].clone().next(Class::Input, far, Bytes::from(vec![7u8; 8]));
+    let id = e.id();
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
+    for i in 0..2 {
+        s.nodes[i].receive(k3, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    }
+    let t = s.now / MS;
+    s.run(t + 200);
+    assert_eq!((s.nodes[0].held_ahead().0, s.nodes[1].held_ahead().0), (1, 0), "held back at node 0 only");
+    // Member 0 kicks member 3, and the kick settles.
+    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = Remove { key: k3, reason: RemoveReason::Admin }.encode();
+    let kick = s.builders[0].next_unsigned(Class::Protocol, at, payload);
+    let kick = s.nodes[0].submit(kick).expect("own Remove");
+    s.submitted[0].push(kick.id());
+    s.submitted_at[0].push(at);
+    let t = s.now / MS;
+    s.run(t + 2_000);
+    assert!(!Agreement::present(&s.nodes[0]).contains(&k3), "member 3 still present after the kick");
+    assert!(s.nodes[0].settled_frame() > at, "the kick hasn't settled");
+    // Admitted again, below the far entry's stamp.
+    let _ = admit(&mut s, 0, 3, 1);
+    let readmit = *s.submitted_at[0].last().unwrap();
+    assert!(readmit < far, "re-admitted at {readmit:?}, below the entry's {far:?}");
+    let t = s.now / MS;
+    s.run(t + 20_000);
+    let now = s.clock.frame_at(HostTime(s.now)).unwrap();
+    assert!(now > far, "the run passed the entry's stamp");
+    let at_far = |i: usize| s.nodes[i].entries_at(far).map(|v| v.iter().any(|x| x.id() == id));
+    eprintln!("re-admitted at {readmit:?}; at {far:?}: node 0 {:?}, node 1 {:?}", at_far(0), at_far(1));
+    assert_eq!(at_far(0), at_far(1), "the two bounds decided the departed author's entry differently");
+}

@@ -2854,10 +2854,9 @@ impl Node {
                 if let Some(st) =
                     self.pred_head.get(&key).and_then(|(_, h)| self.log.get(&key, h)).map(|e| e.entry.stamp)
                 {
-                    // (Stamp-ahead item) Raw, as the stamp `defer_allowance` measures to: both ends of that span
-                    // are raw stamps in saturating arithmetic, so a held-back head enters no overflow or walk, and an
-                    // honest author whose clock runs far ahead keeps its allowance (a cap on one end alone would
-                    // shrink it to a burst).
+                    // (Stamp-ahead item) Raw: `defer_allowance` counts the span from it to the new entry's stamp,
+                    // that stamp at most this member's reach, in saturating arithmetic. Past reach a raw head makes the
+                    // span 0 (the burst); an honest author whose clock runs far ahead keeps its allowance.
                     let h = self.held_high.entry(author).or_insert(st);
                     *h = (*h).max(st);
                 }
@@ -3299,17 +3298,14 @@ impl Node {
     }
 
     /// (Stamp-ahead item) Each tick: puts in effect the held-back entries now within reach, each at its stamp, if it is
-    /// still on its chain's linked path (a refork, a re-base, a kick or a leave may have taken it off since) and not
-    /// void.
+    /// still on its chain's linked path and not void (a refork voids a losing branch's held-back entries as `Fork`; a
+    /// re-base clears the set and re-links).
     fn release_ahead(&mut self) {
-        // (@neon-reviewer's High) An author out of the present set whose membership ended at or below the settled
-        // frame (a kick or a leave that can no longer be undone here): its held-back entries never take effect, so
-        // they go. One whose exit isn't settled yet stays, in case a fork's choice undoes it.
-        if !self.held_ahead.is_empty() {
-            let settled = self.settled_frame();
-            let (members, fold) = (&self.cfg.members, &self.fold);
-            self.held_ahead.retain(|(_, k, _)| members.contains(&k.author) || fold.is_member_at(&k.author, settled));
-        }
+        // A departed author's held-back entries stay until they come within reach, then go into `predicted` like any
+        // entry, and the member filter decides them at their place, as at a member whose bound already had them in
+        // effect: a bound only ever changes timing (@engine-architect, @design-reviewer, @neon-reviewer; a kicked
+        // player re-admitted below the stamp is an ordinary rejoin). The set can't grow for a departed author: its
+        // entries are refused at intake.
         let reach = self.reach();
         let mut touched = BTreeSet::new();
         while let Some(&(stamp, key, id)) = self.held_ahead.first() {

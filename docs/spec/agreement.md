@@ -62,8 +62,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   the entry is in effect there. `Refused { kind: StampAhead }` is raised once per author and admission, for admins (the planned
   admin wording is "held back: stamped ahead of this machine's clock", since a fast honest clock raises it too; no
   pe-app text shows it yet); it is never a fault. The held-back set follows the linked path: a refork voids its lost
-  branch's held-back entries as `Fork` (alike at every member, whatever its bound), a re-base clears and re-links it,
-  and an author out of the present set whose exit is settled loses its held-back entries. `submit` refuses an own entry stamped past the bound (`SubmitError::StampAhead`). Tests:
+  branch's held-back entries as `Fork` (alike at every member, whatever its bound), and a re-base clears and re-links
+  it. A departed author's held-back entries stay until they come within reach; then the member filter decides them at
+  their place, as at a member whose bound had them in effect already, so a bound only ever changes timing (a kicked
+  player re-admitted below the stamp is an ordinary rejoin). `submit` refuses an own entry stamped past the bound (`SubmitError::StampAhead`). Tests:
   node_tests/stamp_ahead.rs (red before: an entry 15 s ahead was in effect at its frame on arrival).
 - **Pending, applied at its stamp** (S3 v1.20; before it, pending entries stamped below the final frame were never
   applied). A held entry no final cut includes yet is pending. The replica applies it at its stamp, like a predicted
