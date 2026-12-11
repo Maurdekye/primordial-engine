@@ -3434,6 +3434,7 @@ mod scale;
 /// What agreement costs each member as n grows (design-reviewer's scale evaluation; measurements run by hand), and
 /// silent authors' lateness reports (scale fix 5.3).
 mod scale_eval;
+mod stamp_ahead;
 
 /// Frame signatures through the node (M2 F1, S3 v1.26).
 mod frame_sigs;
