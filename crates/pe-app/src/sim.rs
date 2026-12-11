@@ -819,7 +819,7 @@ pub struct Sim {
     /// (S1, M2) When the cut log last got a `settled` line, and the state it last wrote for each of this machine's
     /// pairs, by the other member (crate::cutlog).
     cut_log_settled: Option<HostTime>,
-    cut_log_pairs: std::collections::BTreeMap<MemberKey, String>,
+    cut_log_pairs: std::collections::BTreeMap<MemberKey, &'static str>,
     /// `--inject-fault-at`'s fault ([`crate::fault`]): this process's armed one, which its replica injects. The loop
     /// prints its announcement and fails the self-test once it has fired.
     fault: Option<Arc<crate::fault::Fault>>,
@@ -4241,7 +4241,7 @@ impl Sim {
                     };
                     let state = pair_state_name(&v.state);
                     if self.cut_log_pairs.get(&peer).is_none_or(|s| *s != state) {
-                        log.pair(now, &peer, &state);
+                        log.pair(now, &peer, state);
                         self.cut_log_pairs.insert(peer, state);
                     }
                 }
@@ -5006,9 +5006,13 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
 }
 
 /// (S1, M2) A pair state's name in the cut log's `pair` line: `InStep`, `CatchingUp`, `Desynced` or `Unknown`.
-fn pair_state_name(s: &pe_seams::PairState) -> String {
-    let d = format!("{s:?}");
-    d.split([' ', '{', '(']).next().unwrap_or_default().to_string()
+fn pair_state_name(s: &pe_seams::PairState) -> &'static str {
+    match s {
+        pe_seams::PairState::Unknown => "Unknown",
+        pe_seams::PairState::InStep { .. } => "InStep",
+        pe_seams::PairState::CatchingUp { .. } => "CatchingUp",
+        pe_seams::PairState::Desynced { .. } => "Desynced",
+    }
 }
 
 #[cfg(test)]
