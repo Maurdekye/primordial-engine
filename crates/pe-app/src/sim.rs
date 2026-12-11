@@ -1777,10 +1777,21 @@ impl Sim {
                 self.quiet.remove(&peer);
                 return;
             }
+            // (M2 F6) The fold had it out first: crate::news told its leave from agreement's `Left` already, or tells it
+            // here at once if that line still waits for its frame to settle (once either way).
+            if self.news.left_was_told(peer) {
+                self.quiet.remove(&peer);
+                self.set_link_note(None);
+                self.refresh_lost_note();
+                return;
+            }
+            self.news.left_told(peer);
             crate::leave::left(peer)
         } else if self.holds_leave_of(peer, present) {
             // At 3 players or more the rest confirm the `Leave` without it while they make the quorum (sim-rules 1.9).
             self.stranded.insert(peer);
+            // Told here, so the fold's `Left` that follows says nothing more (crate::news).
+            self.news.left_told(peer);
             if self.rest() == crate::leave::Rest::Ends {
                 crate::leave::stranded(peer)
             } else {
@@ -3824,6 +3835,8 @@ impl Sim {
         if self.was_member.1 != Some(rev) {
             self.was_member.1 = Some(rev);
             self.was_member.0.extend(self.agree.present());
+            // Only a leave of a member this machine knew is news (crate::news; @engine-architect's condition 1).
+            self.news.know(self.agree.present());
         }
         for (peer, up) in links {
             match up {

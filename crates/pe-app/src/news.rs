@@ -7,7 +7,13 @@
 //!   member's says it was removed.
 //! - An admission without hands is told to the joiner and to the admins.
 //! - A kick is told to every other member. A kick that loses its effect says the member is back.
-//! - `Joined` and `Left` are told only when `undone`: the join and leave flows already tell them when they happen.
+//! - Another member's `Left` is told like a kick: "Player C left the session." Since F6 the fold takes a leaver out
+//!   at once, and pe-net then refuses its link itself, so the link going down (`Sim::link_down`, the leave flow's
+//!   line before F6) may never come. It is told only for a member this machine knew as a member
+//!   ([`News::know`]), so a joiner or a re-based member gets no burst of lines for people who left before. It is
+//!   told once: `Sim::link_down` tells it instead if the link goes before it is told ([`News::left_told`]), and a forged admin
+//!   claim, which applies as its author's leave, keeps its own line instead.
+//! - `Joined` is told only when `undone`: the join flow already tells it when it happens.
 //! - **This machine's own membership** is the join alignment's (A7, `Sim::check_own_removal`): it tells the player
 //!   of their own kick, void admission or closed place at once, and that end latches, so a later undoing changes
 //!   nothing here. News says nothing about this machine's own membership events, and the own forged-claim line (the
@@ -47,6 +53,7 @@ enum What {
     Forged(MemberKey),
     NoHands(MemberKey),
     Kicked(MemberKey),
+    Left(MemberKey),
     Undone,
 }
 
@@ -73,6 +80,10 @@ pub struct News {
     order: VecDeque<EntryRef>,
     /// Members whose kick was told, so its undoing says they're back.
     kicks_told: BTreeSet<MemberKey>,
+    /// Members whose leave was told, here or by the link flow ([`News::left_told`]), so it is told once.
+    lefts_told: BTreeSet<MemberKey>,
+    /// Members this machine knew as members ([`News::know`]): only their leaves are told.
+    known: BTreeSet<MemberKey>,
 }
 
 impl News {
@@ -117,7 +128,13 @@ impl News {
             let held = self.waiting.iter().position(|w| w.entry == Some(r.entry));
             match lines {
                 Some(_) if held.is_some() || self.told.contains_key(&r.entry) => {}
-                Some((what, line, retract)) => self.wait(what, Some(r.entry), r.frame, now, line, retract),
+                Some((what, line, retract)) => {
+                    // A forged claim applies as its author's leave and says why: not also that it left.
+                    if let What::Forged(author) = what {
+                        self.cancel(What::Left(author));
+                    }
+                    self.wait(what, Some(r.entry), r.frame, now, line, retract)
+                }
                 // Still noted, only not for this viewer (an admin no longer): nothing is reversed.
                 None if noted(r).is_some() => {}
                 None => {
@@ -152,6 +169,18 @@ impl News {
                         self.wait(What::Undone, None, at, now, kick_undone(member), None);
                     }
                 }
+                AgreeEvent::Joined { member, undone: false, .. } => {
+                    // Back in: a later leave is news again.
+                    self.lefts_told.remove(&member);
+                }
+                AgreeEvent::Left { member, at, undone: false } => {
+                    let forged = self.waiting.iter().any(|w| w.what == What::Forged(member))
+                        || self.told.values().any(|(w, _)| *w == What::Forged(member));
+                    let pending = self.waiting.iter().any(|w| w.what == What::Left(member));
+                    if self.known.contains(&member) && !forged && !pending && !self.lefts_told.contains(&member) {
+                        self.wait(What::Left(member), None, at, now, crate::leave::left(member), None);
+                    }
+                }
                 AgreeEvent::Joined { member, at, undone: true, .. } => {
                     // The admission's undoing says it all: a no-hands note waiting or told on it goes with it.
                     self.cancel(What::NoHands(member));
@@ -159,6 +188,11 @@ impl News {
                     self.wait(What::Undone, None, at, now, join_undone(member), None);
                 }
                 AgreeEvent::Left { member, at, undone: true } => {
+                    // Undone before it was told: never told.
+                    if self.cancel(What::Left(member)) {
+                        continue;
+                    }
+                    self.lefts_told.remove(&member);
                     // A forged claim applies as its author's leave: its undoing reverses the forgery's line.
                     if self.cancel(What::Forged(member)) {
                         continue;
@@ -187,6 +221,9 @@ impl News {
                 (What::Kicked(m), ..) => {
                     self.kicks_told.insert(m);
                 }
+                (What::Left(m), ..) => {
+                    self.lefts_told.insert(m);
+                }
                 (what, Some(e), retract) => {
                     self.told.insert(e, (what, retract));
                     self.order.push_back(e);
@@ -213,6 +250,25 @@ impl News {
         retract: Option<String>,
     ) {
         self.waiting.push(Waiting { what, entry, frame, since, line, retract });
+    }
+
+    /// `members` are members as this machine knows them (the app passes every key it has had in its present set):
+    /// only a known member's leave is told, never one replayed from before this machine knew it.
+    pub fn know(&mut self, members: impl IntoIterator<Item = MemberKey>) {
+        self.known.extend(members);
+    }
+
+    /// Whether `m`'s leave was told: the link flow then says nothing more. One still waiting to settle isn't: the link
+    /// going down tells it at once instead ([`News::left_told`]).
+    pub fn left_was_told(&self, m: MemberKey) -> bool {
+        self.lefts_told.contains(&m)
+    }
+
+    /// The link flow told `m`'s leave (`Sim::link_down`): a line waiting about it goes, and a later `Left` is not told
+    /// again.
+    pub fn left_told(&mut self, m: MemberKey) {
+        self.cancel(What::Left(m));
+        self.lefts_told.insert(m);
     }
 
     /// Drop a waiting line about `what`: whether there was one.
@@ -456,6 +512,8 @@ mod tests {
         assert_eq!(later(&mut news, secs(t, 10)), NONE);
     }
 
+    /// A join is told here only when it lost its effect; so is a leave of a member this machine never knew (a joiner's
+    /// replayed past, @engine-architect's condition 1).
     #[test]
     fn a_join_or_leave_is_told_here_only_when_it_lost_its_effect() {
         let t = Instant::now();
@@ -472,5 +530,87 @@ mod tests {
         let mut news = News::default();
         news.events(&[joined(true), left(true)], Some(C), t);
         assert_eq!(later(&mut news, t), NONE);
+    }
+
+    /// (M2 F6; S1's S-leave) Another member's leave is told from the fold's `Left`, once, after it settles or two
+    /// seconds: only for a member this machine knew, never to the leaver itself, not again when the link goes down
+    /// later, and again only after the member is back in.
+    #[test]
+    fn a_known_member_s_leave_is_told_once_when_it_settles() {
+        let t = Instant::now();
+        let left = |undone| AgreeEvent::Left { member: C, at: Frame(7), undone };
+        let mut news = News::default();
+        news.know([ME, B, C]);
+        news.events(&[left(false)], Some(ME), t);
+        assert!(!news.left_was_told(C), "waiting: a link going down now tells it at once");
+        assert_eq!(news.take_due(Some(Frame(7)), t), NONE, "frame 7 not settled yet");
+        assert_eq!(news.take_due(Some(Frame(8)), t), vec![crate::leave::left(C)], "settled: told");
+        news.events(&[left(false)], Some(ME), secs(t, 1));
+        assert_eq!(later(&mut news, secs(t, 1)), NONE, "told once");
+        assert!(news.left_was_told(C), "told: the link flow says nothing more");
+        // Back in, then gone again: news again.
+        news.events(
+            &[AgreeEvent::Joined { member: C, at: Frame(20), undone: false, by: ME, full: false }],
+            Some(ME),
+            t,
+        );
+        news.events(&[AgreeEvent::Left { member: C, at: Frame(30), undone: false }], Some(ME), t);
+        assert_eq!(later(&mut news, t), vec![crate::leave::left(C)], "a second leave after a rejoin");
+        // The leaver's own machine: its own leave is A7's and the quit's.
+        let mut news = News::default();
+        news.know([ME, B, C]);
+        news.events(&[left(false)], Some(C), t);
+        assert_eq!(later(&mut news, t), NONE);
+    }
+
+    /// Either order, one line (@engine-architect's condition 2): the link flow told it first, so the fold's `Left`
+    /// says nothing; or the fold's line is waiting when the link goes, and the link flow asks first.
+    #[test]
+    fn a_leave_the_link_flow_told_first_is_not_told_again() {
+        let t = Instant::now();
+        let mut news = News::default();
+        news.know([ME, C]);
+        news.left_told(C);
+        news.events(&[AgreeEvent::Left { member: C, at: Frame(7), undone: false }], Some(ME), t);
+        assert_eq!(later(&mut news, t), NONE);
+        // A line waiting when the link flow tells it instead goes.
+        let mut news = News::default();
+        news.know([ME, C]);
+        news.events(&[AgreeEvent::Left { member: C, at: Frame(7), undone: false }], Some(ME), t);
+        news.left_told(C);
+        assert_eq!(later(&mut news, t), NONE);
+    }
+
+    /// A leave undone before it was told is never told; one undone after says the member is still here. A forged
+    /// admin claim applies as its author's leave and keeps its own line, whichever comes first.
+    #[test]
+    fn an_undone_leave_and_a_forged_claim_s_leave_tell_their_own_lines() {
+        let t = Instant::now();
+        let left = |undone| AgreeEvent::Left { member: B, at: Frame(10), undone };
+        let mut news = News::default();
+        news.know([ME, B]);
+        news.events(&[left(false)], Some(ME), t);
+        news.events(&[left(true)], Some(ME), secs(t, 1));
+        assert_eq!(news.take_due(None, secs(t, 9)), NONE, "undone while waiting");
+        news.events(&[left(false)], Some(ME), t);
+        assert_eq!(later(&mut news, t), vec![crate::leave::left(B)]);
+        news.events(&[left(true)], Some(ME), secs(t, 3));
+        assert_eq!(news.take_due(None, secs(t, 5)), vec![leave_undone(B)], "undone after: still here");
+        for event_first in [true, false] {
+            let mut news = News::default();
+            news.know([ME, B, C]);
+            if event_first {
+                news.events(&[left(false)], Some(C), t);
+                news.records(&forged(), Some(C), false, t);
+            } else {
+                news.records(&forged(), Some(C), false, t);
+                news.events(&[left(false)], Some(C), t);
+            }
+            assert_eq!(
+                later(&mut news, t),
+                vec![removed_seen(B)],
+                "the forgery's line only (event first {event_first})"
+            );
+        }
     }
 }
