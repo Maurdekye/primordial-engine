@@ -431,7 +431,8 @@ impl NodeConfig {
             return Err(ConfigError::SigEvery);
         }
         // (Stamp-ahead item) An honest stamp lead must take effect at once. One positive test, so NaN refuses.
-        if !(self.stamp_ahead_s >= MIN_STAMP_AHEAD_S + self.frame_tolerance_s.max(0.0)) {
+        let ok = self.stamp_ahead_s >= MIN_STAMP_AHEAD_S + self.frame_tolerance_s.max(0.0);
+        if !ok {
             return Err(ConfigError::StampAhead { stamp_ahead_s: self.stamp_ahead_s });
         }
         Ok(())
