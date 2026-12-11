@@ -151,6 +151,7 @@ fn born_after(parent: u64, listing: &str) -> Vec<String> {
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| match l.split_once(' ') {
             Some((start, rest)) => match start.parse::<u64>() {
+                Ok(start) if start < parent => None,
                 Ok(_) => Some(rest.to_string()),
                 Err(_) => Some(l.to_string()),
             },
