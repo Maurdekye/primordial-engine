@@ -1944,8 +1944,10 @@ impl Node {
     fn defer_allowance(&self, author: MemberKey, stamp: Frame) -> usize {
         let b = self.cfg.rate_budget(self.rate_hz);
         let from = self.held_high.get(&author).copied().or_else(|| Some(self.opened_at(&author)));
-        // (Stamp-ahead item) Raw stamps at both ends, in saturating arithmetic: a far-ahead one enters no overflow.
-        let to = self.present.map_or(stamp, |p| p.max(stamp));
+        // (Stamp-ahead item, @design-reviewer's M1, @engine-architect) The stamp counts at most to this member's reach:
+        // a far stamp buys no queue room. Within reach nothing changes (an honest lead is below it); past it, a raw
+        // `held_high` above reach makes the span 0, so the author gets its burst. Saturating either way.
+        let to = self.present.map_or(stamp, |p| p.max(stamp.min(self.reach())));
         let frames = from.map_or(to.0, |f| to.0.saturating_sub(f.0));
         let per_frame = b.per_s / f64::from(self.rate_hz.max(1));
         (b.burst as f64 + per_frame * frames as f64).min((usize::MAX / 2) as f64) as usize
@@ -3282,6 +3284,8 @@ impl Node {
     /// per author and admission (for admins: it may be a fast clock, not a fault).
     fn hold_ahead(&mut self, key: ChainKey, e: &SignedEntry) {
         self.held_ahead.insert((e.entry.stamp, key, e.id()));
+        // Once per author and admission: a refork that re-links a held entry (or another of the author's) raises
+        // nothing again under the same admission.
         let opened = self.opened_at(&key.author);
         if self.ahead_raised.get(&key.author) != Some(&opened) {
             self.ahead_raised.insert(key.author, opened);
@@ -5422,6 +5426,8 @@ impl Agreement for Node {
             receive_deferred_ns: self.receive_times.deferred,
             receive_other_ns: self.receive_times.other,
             longest_entry_ns: self.receive_times.longest_entry,
+            held_ahead: self.held_ahead().0,
+            held_ahead_bytes: self.held_ahead().1,
         }
     }
 

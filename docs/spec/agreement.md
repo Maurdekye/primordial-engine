@@ -113,8 +113,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       bytes still count against the cap, and once live and leaked bytes reach it the store is broken as on a failed
       write), up
       to the author's **honest allowance**: what it can have made since its linked head here (or its admission), at
-      the per-frame rate, plus a burst, up to the later of the present and the new entry's stamp (raw stamps, in
-      saturating arithmetic; from the linked head, not the newest entry held: a flush
+      the per-frame rate, plus a burst, up to the later of the present and the new entry's stamp, the stamp counted
+      at most to the present plus `stamp_ahead_s` (section 2), so a far stamp buys no queue room (from the linked
+      head, not the newest entry held: a flush
       arrives out of order, and a high seq taken in first would shrink the allowance and shed an honest backlog). The allowance is in stamps, never in
       arrival rate, and is not capped by the history kept: an honest member back from minutes dark brings minutes of
       entries. Ten minutes of two hands a frame at 60 Hz is about 72,000 entries, about 19 MB per author [I] (that
@@ -198,9 +199,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       more entries than `per_s` times the span of their stamps (from the queue's earliest, but no earlier than the
       final cut's frame, up to the new one's, capped at this member's present) plus the burst, the new entry is
       dropped with no fault and no `Refused` event (`Node::stall_drops()` counts it), and the range refetch brings it
-      back. An author that packs more entries into its stamps than its rate allows is refused as before; the span is
-      measured only up to this member's present, so stamping ahead buys no room (an entry stamped far ahead is held
-      back from effect, section 2). Before the first tick (no present) nothing is excused. [V, pe-agree sim, n = 2,
+      back. An author that packs more entries into its stamps than its rate allows is refused as before. Before the
+      first tick (no present) nothing is excused. [V, pe-agree sim, n = 2,
       60 Hz, two hands a frame, member 1's messages held 25 s, the four-second cap] Before: 2,060 blame events. After:
       none, 994 stall drops. Not changed by it [V, the same run, with and without]: 2,584 (2,503 with K8 too) of the
       author's entries end void as `Late`, because the overflow's entries come back by range only after the cuts have

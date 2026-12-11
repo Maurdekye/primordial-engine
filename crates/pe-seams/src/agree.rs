@@ -548,6 +548,10 @@ pub struct AgreeStats {
     pub receive_deferred_ns: u64,
     pub receive_other_ns: u64,
     pub longest_entry_ns: u64,
+    /// (Stamp-ahead item) Linked entries held back here, stamped past this member's present plus `stamp_ahead_s`, and
+    /// their bytes (an estimate: payload plus 200 a record). 0 from a source without them.
+    pub held_ahead: usize,
+    pub held_ahead_bytes: usize,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].
