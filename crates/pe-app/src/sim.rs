@@ -3235,7 +3235,6 @@ impl Sim {
         }
     }
 
-    /// Whether `me` holds the admin grant in the agreed world (C2), as `access` reads it.
     /// (crate::kick) A test harness's admin kick: the one present member whose key starts with `short` (hex), kicked by
     /// this member with the same `Remove{key, Admin}` an admin's kick writes, at `stamp` on this member's chain.
     /// Refused unless this member is an admin; a prefix naming no other present member, or more than one, is refused.
@@ -3259,12 +3258,13 @@ impl Sim {
         };
         let l = self.local.as_mut().ok_or("`kick` needs a session with a member")?;
         let payload = pe_seams::Remove { key, reason: pe_seams::RemoveReason::Admin }.encode();
-        let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload);
+        let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload.to_vec());
         let signed = self.agree.submit(entry).map_err(|e| format!("`kick`: the Remove wasn't signed: {e:?}"))?;
         l.chain.took(&signed);
         Ok(format!("kick: wrote the Remove of {} at frame {}", crate::leave::player(key), stamp.0))
     }
 
+    /// Whether `me` holds the admin grant in the agreed world (C2), as `access` reads it.
     fn is_admin(&self, me: Option<MemberKey>) -> bool {
         me.is_some_and(|m| {
             crate::api::agreed_of(&*self.replica)
@@ -3961,7 +3961,7 @@ impl Sim {
             && let Some(payload) =
                 hook.take_entry(&AdmitFacts(ReplicaFacts(&*self.replica), unstepped_script, stamp), &*self.agree, now)
         {
-            let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload);
+            let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload.to_vec());
             let written = self.agree.submit(entry).map(|signed| l.chain.took(&signed));
             match written {
                 Ok(()) => self.stats.hook_entries += 1,
