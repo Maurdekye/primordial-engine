@@ -409,6 +409,9 @@ fn an_announcement_from_before_the_current_admission_is_not_taken_forwarded() {
     let k2 = s.keys.key(2);
     let old_present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let old = signed_heads(&s, 2, Frame(old_present.0 + 10));
+    // Member 2 acts no more, so node 0 holds no announcement of its newer than `old` when `old` comes: only the
+    // admission check can drop it (@neon-reviewer: with member 2 announcing, never-back dropped it anyway).
+    s.absent[2] = true;
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let payload = Remove { key: k2, reason: RemoveReason::Admin }.encode();
     let e = s.builders[1].next_unsigned(Class::Protocol, present, payload);
@@ -422,10 +425,11 @@ fn an_announcement_from_before_the_current_admission_is_not_taken_forwarded() {
     let t = s.now / MS;
     s.run(t + 500);
     assert!(old.next < at, "the old announcement {:?} is below the new admission {at:?}", old.next);
-    // Member 2 is idle and its link quiet from here, so only the forwarded copy could be a life sign.
-    s.deaf = Some((0, s.now / MS, i64::MAX));
     let t = s.now / MS;
     let before = Agreement::last_heard(&s.nodes[0], k2);
     hand_heads(&mut s, 1, old, t + 300).expect("dropped quietly");
     assert_eq!(Agreement::last_heard(&s.nodes[0], k2), before, "an announcement from before the admission was taken");
+    // Member 2 is a member again on node 0: one at its new admission is taken, and is a life sign.
+    forward(&mut s, 1, 2, at, t + 600).expect("taken");
+    assert_eq!(Agreement::last_heard(&s.nodes[0], k2), Some(HostTime((t + 600) * MS)), "member 2 not re-admitted");
 }
