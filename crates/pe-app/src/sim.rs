@@ -816,6 +816,10 @@ pub struct Sim {
     settling: crate::settling::Settling,
     /// The status line's part about settling (crate::settling).
     status_settling: Option<String>,
+    /// (S1, M2) When the cut log last got a `settled` line, and the state it last wrote for each of this machine's
+    /// pairs, by the other member (crate::cutlog).
+    cut_log_settled: Option<HostTime>,
+    cut_log_pairs: std::collections::BTreeMap<MemberKey, String>,
     /// `--inject-fault-at`'s fault ([`crate::fault`]): this process's armed one, which its replica injects. The loop
     /// prints its announcement and fails the self-test once it has fired.
     fault: Option<Arc<crate::fault::Fault>>,
@@ -1520,6 +1524,8 @@ impl Sim {
             joiners: crate::responding::Joining::default(),
             settling: crate::settling::Settling::default(),
             status_settling: None,
+            cut_log_settled: None,
+            cut_log_pairs: std::collections::BTreeMap::new(),
             fault: crate::fault::armed(),
             replay: None,
             replaying: None,
@@ -3239,7 +3245,7 @@ impl Sim {
 
     /// Who holds the settled frame (crate::settling; M2 F6 D item 9): "Changes aren't settling: waiting on <player>."
     /// on the status line once the present is 2 s past h, and for admins the remedy and the implausible indicator.
-    fn watch_settling(&mut self, p: Frame) {
+    fn watch_settling(&mut self, p: Frame, now: HostTime) {
         // Nothing to read while none is named and `h` isn't held long: the holder, the grant and the sets cost a pass
         // over the members each (@fable-reviewer).
         let horizon = self.agree.horizon();
@@ -3267,6 +3273,10 @@ impl Sim {
             crate::out!("{line}");
         }
         if said.status != self.status_settling {
+            // (S1, M2) The cut log's `note`, so a checker reads when the line showed (crate::cutlog).
+            if let Some(log) = &mut self.cut_log {
+                log.note(now, said.status.as_deref());
+            }
             self.status_settling = said.status;
             self.show_status();
         }
@@ -4166,6 +4176,7 @@ impl Sim {
         if let Some(point) = &report.signed {
             self.signed_points.push(*point);
         }
+        let me = self.local_member();
         if let Some(log) = &mut self.cut_log {
             if let Some(fc) = &report.passed {
                 for (cut, f) in report.finalized.iter().filter(|(c, _)| *c == fc.cut.at) {
@@ -4175,6 +4186,29 @@ impl Sim {
             // (M2 F6) The frame signature passed this tick, with its root.
             if let Some(point) = &report.signed {
                 log.record_signed(now, self.agree.line(), point.frame, &point.root);
+            }
+            // (S1, M2) The settled frame once a second, and each of this machine's pairs when its state changes.
+            if self.cut_log_settled.is_none_or(|t| now.0.saturating_sub(t.0) >= 1_000_000_000) {
+                self.cut_log_settled = Some(now);
+                if let Some(h) = self.agree.horizon() {
+                    log.settled(now, h, p);
+                }
+            }
+            if let Some(me) = me {
+                for v in self.agree.pair_states() {
+                    let peer = if v.a == me {
+                        v.b
+                    } else if v.b == me {
+                        v.a
+                    } else {
+                        continue;
+                    };
+                    let state = pair_state_name(&v.state);
+                    if self.cut_log_pairs.get(&peer).is_none_or(|s| *s != state) {
+                        log.pair(now, &peer, &state);
+                        self.cut_log_pairs.insert(peer, state);
+                    }
+                }
             }
             log.poll(now);
         }
@@ -4214,7 +4248,7 @@ impl Sim {
         self.settling.events(&events);
         // After this tick's events, so a joiner admitted in it is already shown as joining (@neon-reviewer).
         if !self.importing() {
-            self.watch_settling(p);
+            self.watch_settling(p, now);
         }
         self.stats.phases.events_counts_ns += phases::since(part);
         let part = Instant::now();
@@ -4933,6 +4967,12 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         let _ = r.join();
     }
     sim.stats
+}
+
+/// (S1, M2) A pair state's name in the cut log's `pair` line: `InStep`, `CatchingUp`, `Desynced` or `Unknown`.
+fn pair_state_name(s: &pe_seams::PairState) -> String {
+    let d = format!("{s:?}");
+    d.split([' ', '{', '(']).next().unwrap_or_default().to_string()
 }
 
 #[cfg(test)]
@@ -8276,6 +8316,28 @@ pub(crate) mod tests {
         assert!(both.len() + 2 >= lens[0].max(lens[1]), "{} cuts in both logs, of {lens:?}", both.len());
         for (l, r) in both {
             assert_eq!(&l.root, r, "cut {} at frame {}: the two machines logged different roots", l.height, l.frame);
+        }
+        // (S1, M2) A `settled` line about once a second, each within a second of its present, and the pair with the
+        // other member logged, ending in step (crate::cutlog's settled and pair lines).
+        for (i, b) in logs.iter().enumerate() {
+            let text = b.text();
+            let settled: Vec<(u64, u64)> = (text.lines())
+                .filter_map(|l| l.strip_prefix("settled "))
+                .map(|l| {
+                    let field = |k: &str| {
+                        l.split(' ').find_map(|w| w.strip_prefix(k)).and_then(|v| v.parse::<u64>().ok()).unwrap()
+                    };
+                    (field("frame="), field("present="))
+                })
+                .collect();
+            let secs = FRAMES / u64::from(RATE.hz());
+            assert!(settled.len() as u64 + 2 >= secs, "member {i}: {} settled lines in {secs} s", settled.len());
+            let last = settled.last().copied().expect("a settled line");
+            assert!(last.0 + u64::from(RATE.hz()) >= last.1, "member {i}: settled {last:?} more than 1 s behind");
+            let other: String = keys.key(1 - i).0[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let pairs: Vec<&str> = text.lines().filter(|l| l.starts_with("pair ")).collect();
+            let mine = pairs.iter().rev().find(|l| l.contains(&format!("peer={other}")));
+            assert!(mine.is_some_and(|l| l.ends_with("state=InStep")), "member {i}: pair lines {pairs:?}");
         }
     }
 

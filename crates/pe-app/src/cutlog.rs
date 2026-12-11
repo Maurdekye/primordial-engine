@@ -34,6 +34,21 @@
 //!   revoted the reference's root: it shows once, `agreed`, after a gap in `t`. The split itself is in `--log`
 //!   (pe-diverge's `RootSplitStarted` and `RootSplitEnded`).
 //!
+//! **Settling and pairs** (S1 on M2; @shader-lang's s1check.py parses these names exactly, so a change to them is
+//! told to it first):
+//!
+//! ```text
+//! settled t=<s> frame=<n> present=<n>
+//! pair t=<s> peer=<16 hex> state=<InStep|CatchingUp|Desynced|Unknown>
+//! note t=<s> text=<the settling line, or ->
+//! ```
+//!
+//! - `settled`: once a second of host time, this machine's settled frame (pe-agree's h) and its present.
+//! - `pair`: each pair that includes this machine, when its state changes, and once when the pair is first seen.
+//!   `peer` is the other member's key's first 8 bytes in hex.
+//! - `note`: the settling line on the status ("Changes aren't settling: waiting on ...", crate::settling) when it
+//!   changes, `-` when it goes away.
+//!
 //! **Rollbacks** (1.11; @coordinator-opus) go in the same file, one line each, so the self-test checker
 //! reads them beside the cuts:
 //!
@@ -187,6 +202,39 @@ impl CutLog {
             r.voided.join(",")
         );
         if wrote.is_ok() {
+            self.lines += 1;
+            self.unflushed = true;
+            self.poll(now);
+        }
+    }
+
+    /// (S1, M2) This machine's settled frame and its present at `now`: [`crate::sim::Sim`] writes one a second.
+    pub fn settled(&mut self, now: HostTime, frame: pe_seams::Frame, present: pe_seams::Frame) {
+        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
+        let wrote = writeln!(self.out, "settled t={t:.3} frame={} present={}", frame.0, present.0);
+        self.wrote(now, wrote.is_ok());
+    }
+
+    /// (S1, M2) A pair of this machine's with `peer` read `state` at `now` (`InStep`, `CatchingUp`, `Desynced` or
+    /// `Unknown`): written when it changes, and once for each pair when it is first seen.
+    pub fn pair(&mut self, now: HostTime, peer: &pe_seams::MemberKey, state: &str) {
+        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
+        let peer: String = peer.0[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let wrote = writeln!(self.out, "pair t={t:.3} peer={peer} state={state}");
+        self.wrote(now, wrote.is_ok());
+    }
+
+    /// (S1, M2) The settling line shown to the player changed at `now` (crate::settling): its text, or `-` when it
+    /// went away. Line breaks in it are written as spaces, so each note stays one line.
+    pub fn note(&mut self, now: HostTime, text: Option<&str>) {
+        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
+        let text = text.map_or_else(|| "-".to_string(), |s| s.replace(['\n', '\r'], " "));
+        let wrote = writeln!(self.out, "note t={t:.3} text={text}");
+        self.wrote(now, wrote.is_ok());
+    }
+
+    fn wrote(&mut self, now: HostTime, ok: bool) {
+        if ok {
             self.lines += 1;
             self.unflushed = true;
             self.poll(now);
@@ -358,6 +406,30 @@ mod tests {
         assert_eq!((parsed[1].height, parsed[1].frame, parsed[1].result.as_str()), (2, 12, "diverged"));
         assert_eq!(parsed[1].mine.as_deref(), Some("02".repeat(32).as_str()));
         assert_eq!(parsed[0].mine, None);
+    }
+
+    /// (S1, M2) The settled, pair and note lines, in the names s1check.py parses.
+    #[test]
+    fn settled_pair_and_note_lines_read_as_the_checker_parses_them() {
+        let buf = Shared::default();
+        let mut log = CutLog::to_writer(Box::new(buf.clone()), HostTime(0)).expect("a log");
+        log.settled(HostTime(1_500_000_000), pe_seams::Frame(84), pe_seams::Frame(90));
+        log.pair(HostTime(2_000_000_000), &pe_seams::MemberKey([0xab; 32]), "CatchingUp");
+        log.note(HostTime(2_500_000_000), Some("Changes aren't settling: waiting on Player abab.\nmore"));
+        log.note(HostTime(3_000_000_000), None);
+        drop(log);
+        let text = buf.text();
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "settled t=1.500 frame=84 present=90",
+                "pair t=2.000 peer=abababababababab state=CatchingUp",
+                "note t=2.500 text=Changes aren't settling: waiting on Player abab. more",
+                "note t=3.000 text=-",
+            ]
+        );
+        assert!(parse(&text).is_empty(), "they aren't cut lines");
     }
 
     #[test]
