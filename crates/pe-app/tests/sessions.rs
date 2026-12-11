@@ -153,9 +153,9 @@ fn born_after(parent: u64, listing: &str) -> Vec<String> {
             Some((start, rest)) => match start.parse::<u64>() {
                 Ok(start) if start < parent => None,
                 Ok(_) => Some(rest.to_string()),
-                Err(_) => Some(l.to_string()),
+                Err(_) => Some(l.trim().to_string()),
             },
-            None => Some(l.to_string()),
+            None => Some(l.trim().to_string()),
         })
         .collect()
 }
