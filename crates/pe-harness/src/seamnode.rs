@@ -323,6 +323,7 @@ fn fault_code(k: FaultKind) -> u16 {
         FaultKind::Equivocation => 6,
         FaultKind::RateExceeded => 7,
         FaultKind::Protocol => 8,
+        FaultKind::StampAhead => 9,
     }
 }
 
