@@ -5198,7 +5198,8 @@ impl Agreement for Node {
 
     fn give_up_hole(&mut self, low: Frame) {
         let others: Vec<MemberKey> = self.cfg.members.iter().copied().filter(|k| *k != self.me).collect();
-        self.sigs.give_up_pairs_of(self.me, &others, low);
+        // At this member's present: a frame below it that is compared only from now on is late.
+        self.sigs.give_up_pairs_of(self.me, &others, low, self.sig_present());
     }
 
     fn sig_events(&mut self) -> Vec<pe_seams::SigEvent> {
