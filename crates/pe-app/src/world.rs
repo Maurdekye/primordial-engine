@@ -118,7 +118,7 @@ pub fn probed<W: WorldModel>(replica: ReplicaImpl<W>) -> ReplicaImpl<W> {
 /// Where the `i`-th admitted member's hands start, before its first hand input moves them: at chest height over the
 /// pit's near edge, 0.6 m apart along it. In VR the display draws the local hands at the headset's late-latched
 /// poses wherever this is.
-fn hand_spawn(i: usize) -> Pos {
+pub(crate) fn hand_spawn(i: usize) -> Pos {
     Pos::ORIGIN.checked_add(Offset([0.6 * i as f64, 1.2, 1.5])).unwrap_or(Pos::ORIGIN)
 }
 

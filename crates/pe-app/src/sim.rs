@@ -8377,6 +8377,78 @@ pub(crate) mod tests {
         }
     }
 
+    /// (S1 harness, crate::kick) The console's `kick <short key>`, as the simulation thread carries it out: three members
+    /// over the hub, member 0 an admin, member 1 not. Member 1's kick of member 2 is refused ("isn't an admin") and
+    /// writes nothing; a prefix naming nobody is refused; member 0's kick writes the `Remove{key, Admin}` an admin's kick
+    /// writes, and every member then has member 2 out of its present set.
+    #[test]
+    fn the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin() {
+        use pe_agree::Node;
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(31, 3);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let mut sims = Vec::new();
+        for i in 0..3 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = crate::genesis::world_node(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let mut world =
+                pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            // Member 1 may edit but isn't an admin; the others are admins, as the ball pit seats them.
+            for (j, m) in members.iter().enumerate() {
+                let perms = if *m == keys.key(1) {
+                    pe_world::perm::EDIT | pe_world::perm::AGENT
+                } else {
+                    pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT
+                };
+                world.admit(line, *m, perms, Frame(0), crate::world::hand_spawn(j)).expect("admitted");
+            }
+            let mut rc = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
+            rc.local = Some(me);
+            let pw = crate::fault::FaultWorld::new(pe_replica::PeWorld::new(world, pe_seams::DomainId(0)), None);
+            let replica = pe_replica::ReplicaImpl::new(pw, rc).expect("a replica").with_runner(runner());
+            let sim = Sim::new(
+                Box::new(node),
+                Box::new(replica),
+                clock.clone(),
+                Arc::new(FrameSlot::new()),
+                Budget::new(RATE),
+            )
+            .with_local(me, keys.nonce(i, 0), Arc::new(StillHands([0.0, 1.0, -0.4 + 0.3 * i as f32])))
+            .with_transport(Box::new(Port::new(me, hub.clone())), None);
+            sims.push(sim);
+        }
+        let run = |sims: &mut Vec<Sim>, from: u64, to: u64| {
+            for f in from..=to {
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                for s in sims.iter_mut() {
+                    s.tick(now).expect("ticked");
+                }
+            }
+        };
+        run(&mut sims, 1, 120);
+        let target = keys.key(2);
+        let short: String = target.0[..4].iter().map(|b| format!("{b:02x}")).collect();
+        // A second ahead of the present: past any stamp lead the hands used, within `stamp_ahead_s`.
+        let stamp = Frame(120 + 60);
+        let refused = sims[1].harness_kick(&short, stamp).expect_err("member 1 isn't an admin");
+        assert_eq!(refused, "`kick` is refused: this member isn't an admin");
+        let nobody = sims[0].harness_kick("ffffffffffff", stamp).expect_err("no such member");
+        assert!(nobody.contains("no other present member"), "{nobody}");
+        let said = sims[0].harness_kick(&short, stamp).expect("member 0 is an admin");
+        assert!(said.starts_with("kick: wrote the Remove of "), "{said}");
+        run(&mut sims, 121, 360);
+        for (i, s) in sims.iter().enumerate().take(2) {
+            assert!(!s.agree.present().contains(&target), "member {i}: member 2 still present after the kick");
+        }
+    }
+
     /// [`FinalLag`]'s summary: exact below 1024 frames, one bucket above, and the `Debug` the end line prints.
     #[test]
     fn the_final_lag_summarizes_its_samples() {
