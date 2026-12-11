@@ -46,6 +46,23 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   highest stamp through its final head, so a verdict walks only the cut's new segment (Medium 3).
   - **Not built yet:** the floor per key across chains (a new chain's entries may not be stamped below the key's last
     stamp on any chain this member holds; model v1 checks the restart case). It comes with restart, section 8.
+- **Held back when stamped far ahead** (stamp-ahead item; design note stamp-ahead-design-d2.md, approved by
+  @design-reviewer and @engine-architect, @coordinator-opus's ruling: hold back, don't drop). An entry stamped more than
+  `stamp_ahead_s` (10 s; local, at least pe-app's largest stamp lead, 3 s, plus the frame tolerance) past this
+  member's present (its start frame before it has one) links in chain order as any entry does: its chain's head and
+  highest stamp move to it, and its successors stamped below it void `BackStamped` alike at every member, whatever
+  their bound. But it is **held back**: it takes no effect at its frame (it is in no frame's set, the membership fold
+  doesn't read it, it starts no re-judge and raises no `BelowBase`) until this member's present comes within
+  `stamp_ahead_s` of its stamp, checked each tick; then it is **in effect** at its stamp, if it is still on its chain's
+  linked path (a refork, a re-base, a kick or a leave may have taken it off). Where a linked head's stamp is read as a
+  frame (the horizon, the silence clock), it counts at most up to the present plus the frame tolerance, as an
+  announcement does. So a stamp near `u64::MAX` enters no arithmetic or walk, and a member whose clock runs far ahead
+  holds nobody's settled frame back: the fault stays with it. Whether an entry is in effect yet is local timing, like an
+  entry still in flight: a member settles nothing at or past a stamp before its own present passes it, by which time
+  the entry is in effect there. `Refused { kind: StampAhead }` is raised once per author and admission, for admins (it
+  reads "held back: stamped N s ahead of this machine's clock", since a fast honest clock raises it too); it is never a
+  fault. `submit` refuses an own entry stamped past the bound (`SubmitError::StampAhead`). Tests:
+  node_tests/stamp_ahead.rs (red before: an entry 15 s ahead was in effect at its frame on arrival).
 - **Pending, applied at its stamp** (S3 v1.20; before it, pending entries stamped below the final frame were never
   applied). A held entry no final cut includes yet is pending. The replica applies it at its stamp, like a predicted
   one ([`EntrySource::entries_at`]), and the first cut whose head passes it makes it final there; it is never part of a
@@ -96,7 +113,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       bytes still count against the cap, and once live and leaked bytes reach it the store is broken as on a failed
       write), up
       to the author's **honest allowance**: what it can have made since its linked head here (or its admission), at
-      the per-frame rate, plus a burst, up to the present (from the linked head, not the newest entry held: a flush
+      the per-frame rate, plus a burst, up to the later of the present and the new entry's stamp (raw stamps, in
+      saturating arithmetic; from the linked head, not the newest entry held: a flush
       arrives out of order, and a high seq taken in first would shrink the allowance and shed an honest backlog). The allowance is in stamps, never in
       arrival rate, and is not capped by the history kept: an honest member back from minutes dark brings minutes of
       entries. Ten minutes of two hands a frame at 60 Hz is about 72,000 entries, about 19 MB per author [I] (that
@@ -180,8 +198,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       more entries than `per_s` times the span of their stamps (from the queue's earliest, but no earlier than the
       final cut's frame, up to the new one's, capped at this member's present) plus the burst, the new entry is
       dropped with no fault and no `Refused` event (`Node::stall_drops()` counts it), and the range refetch brings it
-      back. An author that packs more entries into its stamps than its rate allows, or stamps them ahead of the
-      present, is refused as before. Before the first tick (no present) nothing is excused. [V, pe-agree sim, n = 2,
+      back. An author that packs more entries into its stamps than its rate allows is refused as before; the span is
+      measured only up to this member's present, so stamping ahead buys no room (an entry stamped far ahead is held
+      back from effect, section 2). Before the first tick (no present) nothing is excused. [V, pe-agree sim, n = 2,
       60 Hz, two hands a frame, member 1's messages held 25 s, the four-second cap] Before: 2,060 blame events. After:
       none, 994 stall drops. Not changed by it [V, the same run, with and without]: 2,584 (2,503 with K8 too) of the
       author's entries end void as `Late`, because the overflow's entries come back by range only after the cuts have

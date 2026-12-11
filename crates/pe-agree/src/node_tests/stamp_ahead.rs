@@ -108,18 +108,13 @@ fn a_member_whose_clock_runs_fifteen_seconds_ahead_holds_nobody_back() {
 /// member 1 sets no bound. n = 4 (seed 574): member 3 is idle; nodes 0-2 are handed a twin chain of member 3's: an
 /// entry 60 s ahead, then three stamped at the present (back-stamped behind it). Every member voids the three alike,
 /// whatever its bound. Returns each of nodes 0-2's void reasons for the three.
-fn different_bounds(mutation: Option<crate::mutants::Mutation>) -> Vec<Vec<Option<pe_seams::agree::VoidReason>>> {
+fn different_bounds(park: bool) -> Vec<Vec<Option<pe_seams::agree::VoidReason>>> {
     let mut s = Sim::with_each(4, 574, |i, c| {
         if i == 1 {
             c.stamp_ahead_s = f64::INFINITY;
         }
-        #[cfg(feature = "mutants")]
-        if i == 0 {
-            c.mutation = mutation;
-        }
     });
-    #[cfg(not(feature = "mutants"))]
-    let _ = mutation;
+    s.nodes[0].park_beside_chain = park;
     s.every_ms[3] = 0;
     s.run(1_000);
     let rate = u64::from(s.clock.0);
@@ -142,7 +137,7 @@ fn different_bounds(mutation: Option<crate::mutants::Mutation>) -> Vec<Vec<Optio
 
 #[test]
 fn members_with_different_bounds_void_a_far_entrys_successors_alike() {
-    let v = different_bounds(None);
+    let v = different_bounds(false);
     eprintln!("void reasons per member: {v:?}");
     let back = Some(pe_seams::agree::VoidReason::BackStamped);
     assert!(v.iter().all(|m| m.iter().all(|r| *r == back)), "not every member voided them BackStamped: {v:?}");
@@ -150,10 +145,9 @@ fn members_with_different_bounds_void_a_far_entrys_successors_alike() {
 
 /// The control: a member that parks the far entry beside its chain leaves its successors undecided there, while the
 /// others void them: the members split. Red, as the design note says.
-#[cfg(feature = "mutants")]
 #[test]
 fn parked_beside_its_chain_a_far_entry_splits_the_members() {
-    let v = different_bounds(Some(crate::mutants::Mutation::StampAheadOutOfChain));
+    let v = different_bounds(true);
     eprintln!("void reasons per member, member 0 parking: {v:?}");
     assert_ne!(v[0], v[1], "parking beside the chain should leave member 0's verdicts undecided: {v:?}");
 }

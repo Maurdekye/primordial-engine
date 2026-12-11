@@ -944,6 +944,11 @@ pub struct Node {
     /// (Tests only) `submit` signs past the own budget: the sim's flooder.
     #[cfg(test)]
     pub(crate) own_unbudgeted: bool,
+    /// (Tests only; the stamp-ahead item's red control, @engine-architect) Park an entry stamped past this member's
+    /// reach beside its chain instead of linking it: its successors stay unlinked here, so their verdicts are never
+    /// decided here. A test switch rather than a `Mutation`, so the control runs in every test build.
+    #[cfg(test)]
+    pub(crate) park_beside_chain: bool,
     /// The current epoch's governance state (agreement.md 8): who may admit.
     gov: GovState,
     /// The start record of the epoch this member is in, if it began at a reconfiguring cut: what a joiner admitted at
@@ -1577,6 +1582,8 @@ impl Node {
             own_tokens: None,
             #[cfg(test)]
             own_unbudgeted: false,
+            #[cfg(test)]
+            park_beside_chain: false,
             start: None,
             spill: None,
             spill_misses: std::cell::Cell::new(0),
@@ -3526,9 +3533,9 @@ impl Node {
             linked += 1;
             let e = (*e).clone();
             let id = e.id();
-            // (Mutation, the stamp-ahead item's red control, @engine-architect) Park a far-ahead entry beside its chain
-            // instead of linking it: its successors stay unlinked here, so their verdicts are never decided here.
-            if self.mutated(Mutation::StampAheadOutOfChain) && e.entry.stamp > self.reach() {
+            // (Tests only, the stamp-ahead item's red control) Parked beside the chain instead of linked.
+            #[cfg(test)]
+            if self.park_beside_chain && e.entry.stamp > self.reach() {
                 self.held_ahead.insert((e.entry.stamp, key, id));
                 break;
             }

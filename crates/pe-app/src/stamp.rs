@@ -402,6 +402,13 @@ mod tests {
 
     /// The world's input delay (app.md 3.2; the user's rulings, 2026-11-29): the same lead on every
     /// action, whatever the reports say, rising or falling, and never above the genesis cap.
+    /// (Stamp-ahead item) The largest lead this driver stamps with takes effect at once on every member: pe-agree holds
+    /// back only an entry stamped past `stamp_ahead_s`, which is at least `MIN_STAMP_AHEAD_S` plus the tolerance.
+    #[test]
+    fn the_largest_lead_fits_agreement_s_stamp_bound() {
+        assert!(LeadConfig::MAX_LEAD.as_secs_f64() <= pe_agree::node::MIN_STAMP_AHEAD_S);
+    }
+
     #[test]
     fn the_world_s_input_delay_never_moves() {
         for delay in [0u8, 3, crate::genesis::MAX_INPUT_DELAY_FRAMES] {
